@@ -204,6 +204,14 @@ impl OracleSessionTemplate {
         Expr::from_bytes_with_ctx(bytes, &self.functions)
     }
 
+    /// Returns the process-wide template's function-bearing [`TaskContext`] for
+    /// decoding protobuf physical plan leaves without allocating a fresh
+    /// session.
+    #[must_use]
+    pub(crate) fn task_context(&self) -> &TaskContext {
+        &self.functions
+    }
+
     /// Returns one Oracle session state under `config` with an empty immutable
     /// catalog list so one query's tables never reach another.
     #[must_use]

@@ -117,6 +117,68 @@ use crate::vortex::variant::reader::shredded_leaf_in;
 #[derive(Clone, Debug)]
 pub struct WyrdVariantPlanVTable;
 
+/// Deferred full `ParquetVariant` fallback plan for [`WyrdVariantPlanMode::DirectTyped`].
+///
+/// Built and optimized lazily on the first split whose path-local residual
+/// `AllNull` proof fails, avoiding `build_narrowed_eval` and an extra
+/// `vortex::scan::plan::optimize` pass on every file open when all residuals
+/// are null.
+#[derive(Clone, Debug)]
+struct LazyFallbackPlan {
+    /// Original un-narrowed Variant plan node.
+    plan: Plan<WyrdVariantPlanVTable>,
+    /// Enclosing `Eval` expression over the Variant column.
+    expr: BoundExpression,
+    /// Exact logical null count of the Variant column, when recorded by the writer.
+    null_count: Option<u64>,
+    /// Memoized optimized fallback plan once built.
+    optimized: std::sync::Arc<std::sync::OnceLock<PlanRef>>,
+}
+
+impl LazyFallbackPlan {
+    /// Returns the optimized fallback plan, building and caching it on first
+    /// fallback use.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if narrowing or optimizing the fallback plan
+    /// fails.
+    fn get_or_build(&self, session: &VortexSession) -> VortexResult<PlanRef> {
+        if let Some(plan) = self.optimized.get() {
+            return Ok(plan.clone());
+        }
+        let fallback_raw = if let Some(narrowed) =
+            build_narrowed_eval(&self.plan, &self.expr, self.null_count, session)?
+        {
+            narrowed
+        } else {
+            let unchanged_slots: PlanSlots = (0..=TYPED_VALUE_SLOT)
+                .map(|slot| self.plan.slot(slot))
+                .collect::<VortexResult<Vec<_>>>()?
+                .into_iter()
+                .collect();
+            let marked = PlanParts {
+                vtable: WyrdVariantPlanVTable,
+                dtype: self.plan.dtype().clone(),
+                row_count: self.plan.row_count(),
+                slots: unchanged_slots,
+                data: WyrdVariantPlanData {
+                    mode: WyrdVariantPlanMode::Pack {
+                        pruned: true,
+                        null_count: self.null_count,
+                    },
+                },
+            }
+            .into_typed()
+            .into_plan();
+            EvalPlan::try_new(self.expr.clone(), marked)?.into_plan()
+        };
+        let built = optimize(fallback_raw, session)?;
+        let _ = self.optimized.set(built.clone());
+        Ok(built)
+    }
+}
+
 /// Execution mode for a [`WyrdVariantPlanVTable`] node.
 #[derive(Clone, Debug)]
 enum WyrdVariantPlanMode {
@@ -130,12 +192,12 @@ enum WyrdVariantPlanMode {
     /// Residual-guarded direct typed-read node: slot 0 holds a metadata-only `AllNull` proof over
     /// every touched path-local residual. When all residuals are proven all-null on a split,
     /// execution runs `direct_plan` without reading `metadata` or residual `value` segments;
-    /// otherwise it falls back to `fallback_plan`.
+    /// otherwise it lazily builds and runs `fallback_plan`.
     DirectTyped {
         /// Optimized direct typed-leaf plan (skipping `metadata` and residual `value`).
         direct_plan: PlanRef,
-        /// Optimized path-pruned full `ParquetVariant` fallback plan.
-        fallback_plan: PlanRef,
+        /// Lazily built path-pruned full `ParquetVariant` fallback plan.
+        fallback_plan: LazyFallbackPlan,
     },
 }
 
@@ -492,32 +554,12 @@ fn reduce_direct_typed(
     }
 
     let direct_plan = optimize(raw_direct, session)?;
-    let fallback_raw = if let Some(narrowed) = build_narrowed_eval(plan, expr, null_count, session)?
-    {
-        narrowed
-    } else {
-        let unchanged_slots: PlanSlots = (0..=TYPED_VALUE_SLOT)
-            .map(|slot| plan.slot(slot))
-            .collect::<VortexResult<Vec<_>>>()?
-            .into_iter()
-            .collect();
-        let marked = PlanParts {
-            vtable: WyrdVariantPlanVTable,
-            dtype: plan.dtype().clone(),
-            row_count: plan.row_count(),
-            slots: unchanged_slots,
-            data: WyrdVariantPlanData {
-                mode: WyrdVariantPlanMode::Pack {
-                    pruned: true,
-                    null_count,
-                },
-            },
-        }
-        .into_typed()
-        .into_plan();
-        EvalPlan::try_new(expr.clone(), marked)?.into_plan()
+    let fallback_plan = LazyFallbackPlan {
+        plan: plan.clone(),
+        expr: expr.clone(),
+        null_count,
+        optimized: std::sync::Arc::new(std::sync::OnceLock::new()),
     };
-    let fallback_plan = optimize(fallback_raw, session)?;
 
     let mut slots = PlanSlots::with_capacity(1);
     slots.push(Some(LazyPlanRef::ready(residual_proof)));
@@ -997,7 +1039,7 @@ enum DirectTypedPhase {
 /// reads) or `fallback_plan` via a nested [`Scan`] state machine.
 struct DirectTypedSource {
     direct_plan: PlanRef,
-    fallback_plan: PlanRef,
+    fallback_plan: LazyFallbackPlan,
     rows: Range<u64>,
     mask: Mask,
     residuals_all_null: bool,
@@ -1008,7 +1050,16 @@ struct DirectTypedSource {
 }
 
 impl DirectTypedSource {
-    fn new(direct_plan: PlanRef, fallback_plan: PlanRef, rows: Range<u64>, mask: Mask) -> Self {
+    /// Creates a [`DirectTypedSource`] positioned in the initial
+    /// residual-checking phase for `rows` and `mask`, deferring
+    /// `fallback_plan` construction until a non-null residual proves the
+    /// direct path cannot answer the scan.
+    fn new(
+        direct_plan: PlanRef,
+        fallback_plan: LazyFallbackPlan,
+        rows: Range<u64>,
+        mask: Mask,
+    ) -> Self {
         Self {
             direct_plan,
             fallback_plan,
@@ -1058,7 +1109,7 @@ impl Source for DirectTypedSource {
                     let chosen = if self.residuals_all_null {
                         self.direct_plan.clone()
                     } else {
-                        self.fallback_plan.clone()
+                        self.fallback_plan.get_or_build(cx.session())?
                     };
                     let scan = Scan::try_new(
                         cx.session().clone(),

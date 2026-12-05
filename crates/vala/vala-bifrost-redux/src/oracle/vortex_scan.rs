@@ -900,12 +900,49 @@ pub(super) fn bind_warehouse_source(
     storage: &Arc<BifrostIcebergStorage>,
     tenant: DataTenantId,
 ) -> Arc<dyn FileSource> {
+    bind_warehouse_source_with_options(source, storage, tenant, true)
+}
+
+/// Like [`bind_warehouse_source`], with explicit control over whether warehouse
+/// segment cache misses are admitted into the node's [`RangeCache`].
+pub(super) fn bind_warehouse_source_with_options(
+    source: &VortexSource,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    cache_writes: bool,
+) -> Arc<dyn FileSource> {
     tenant_reads(
         source.clone(),
         &HotObjects::Warehouse(Arc::clone(storage)),
         tenant,
-        true,
+        cache_writes,
     )
+    .with_batch_size(8_192)
+}
+
+/// Internal Vortex metrics-registry marker recording the `RangeCache`
+/// write-admission decision bound to a [`VortexSource`].
+const RANGE_CACHE_WRITES_METRIC: &str = "wyrd.range_cache.writes";
+
+/// Returns the `RangeCache` write-admission decision recorded when `source`
+/// was bound via [`vortex_source_with_options`] or
+/// [`bind_warehouse_source_with_options`], if present.
+#[must_use]
+pub(super) fn source_cache_writes(source: &VortexSource) -> Option<bool> {
+    source
+        .metrics_registry()
+        .snapshot()
+        .into_iter()
+        .find_map(|metric| {
+            if metric.name() == RANGE_CACHE_WRITES_METRIC {
+                match metric.value() {
+                    vortex::metrics::MetricValue::Counter(counter) => Some(counter.value() != 0),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
 }
 
 /// Installs on `source` the reads of `objects` as `tenant`: the tenant-proving
@@ -917,6 +954,9 @@ fn tenant_reads(
     tenant: DataTenantId,
     cache_writes: bool,
 ) -> Arc<dyn FileSource> {
+    vortex::metrics::MetricBuilder::new(source.metrics_registry().as_ref())
+        .counter(RANGE_CACHE_WRITES_METRIC)
+        .add(u64::from(cache_writes));
     let (store, cache, ranges, metadata_resources) = match objects {
         HotObjects::Warehouse(storage) => (
             Arc::clone(storage.storage().objects()),

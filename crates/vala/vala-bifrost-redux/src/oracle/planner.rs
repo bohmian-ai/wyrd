@@ -24,6 +24,128 @@ const PARSE_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Byte ceiling for cached pre-bind logical plan templates per [`OraclePlanner`].
 const LOGICAL_PLAN_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Byte ceiling for cached post-bind, post-optimization logical plan templates
+/// per [`OraclePlanner`].
+const OPTIMIZED_LOGICAL_PLAN_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Byte ceiling for cached local, persisted-only physical plan templates per
+/// [`OraclePlanner`].
+const PHYSICAL_PLAN_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Hashable, equality-comparable projection of [`QueryParam`] for plan cache
+/// keys.
+///
+/// Floats compare by IEEE-754 bit pattern so `Eq` and `Hash` are total and
+/// distinct NaN or signed-zero bindings never alias.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum CacheableQueryParam {
+    /// SQL `NULL`.
+    Null,
+    /// Boolean scalar.
+    Bool(bool),
+    /// 64-bit signed integer scalar.
+    Int(i64),
+    /// 64-bit IEEE-754 float scalar stored as raw bits.
+    Float(u64),
+    /// UTF-8 string scalar.
+    String(String),
+}
+
+impl CacheableQueryParam {
+    /// Converts `params` into their cache-key representation in positional
+    /// order.
+    #[must_use]
+    pub(super) fn from_slice(params: &[QueryParam]) -> Vec<Self> {
+        params
+            .iter()
+            .map(|param| match param {
+                QueryParam::Null => Self::Null,
+                QueryParam::Bool(value) => Self::Bool(*value),
+                QueryParam::Int(value) => Self::Int(*value),
+                QueryParam::Float(value) => Self::Float(value.to_bits()),
+                QueryParam::String(value) => Self::String(value.clone()),
+            })
+            .collect()
+    }
+
+    /// Estimates heap bytes retained by this parameter value.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::String(value) => value.len(),
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 0,
+        }
+    }
+}
+
+/// Canonical verification-table row-visibility scope for plan cache keys.
+///
+/// Queries that touch no `bifrost.verification.*` table use
+/// [`Self::NotApplicable`]. Queries that touch managed verification tables
+/// carry either [`Self::TenantWide`] or the sorted, deduplicated set of
+/// granted card scopes so two principals with different row visibility never
+/// share a cached plan.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum VerificationRowScope {
+    /// Query touches no `bifrost.verification.*` table.
+    NotApplicable,
+    /// Principal holds tenant-wide `Executions:Read` (`card_objects` is `None`).
+    TenantWide,
+    /// Principal holds only the listed `(kind_wire_name, card_name, uid)` card
+    /// scopes, sorted and deduplicated.
+    Scoped(Vec<(&'static str, String, Option<String>)>),
+}
+
+impl VerificationRowScope {
+    /// Derives the canonical verification row-visibility scope for `context`
+    /// over `cuts`.
+    #[must_use]
+    pub(super) fn for_query(context: &AuthorizedQueryContext, cuts: &[PinnedSealedTable]) -> Self {
+        let touches_verification = cuts.iter().any(|cut| {
+            cut.binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+        });
+        if !touches_verification {
+            return Self::NotApplicable;
+        }
+        let Some(objects) = context.principal.effective_permissions.card_objects(
+            &wyrd_runtime::Resource::Executions,
+            &wyrd_runtime::Action::Read,
+        ) else {
+            return Self::TenantWide;
+        };
+        let mut scopes: Vec<(&'static str, String, Option<String>)> = objects
+            .iter()
+            .map(|scope| match scope {
+                wyrd_runtime::CardPermissionScope::Family { kind, name } => {
+                    (kind.wire_name(), name.as_str().to_owned(), None)
+                }
+                wyrd_runtime::CardPermissionScope::Version { kind, name, uid } => (
+                    kind.wire_name(),
+                    name.as_str().to_owned(),
+                    Some(uid.as_str().to_owned()),
+                ),
+            })
+            .collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        Self::Scoped(scopes)
+    }
+
+    /// Estimates heap bytes retained by this scope key.
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::NotApplicable | Self::TenantWide => 0,
+            Self::Scoped(entries) => entries
+                .iter()
+                .map(|(_, name, uid)| {
+                    std::mem::size_of::<(&'static str, String, Option<String>)>()
+                        + name.len()
+                        + uid.as_ref().map_or(0, String::len)
+                })
+                .sum(),
+        }
+    }
+}
+
 /// Cache key for pre-bind, pre-authorization `LogicalPlan` templates.
 ///
 /// Keyed by `(sql, [(table_uid, current_schema_id)])` so schema evolution
@@ -31,6 +153,95 @@ const LOGICAL_PLAN_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// parameter binding, and payload-column authorization still run fresh on
 /// every query after rebinding `TableScan::source` to the current cut.
 pub(super) type LogicalPlanCacheKey = (String, Vec<(TableUid, i32)>);
+
+/// Cache key for post-bind, post-optimization `LogicalPlan` templates.
+///
+/// Explicitly includes `tenant_id` alongside `(TableUid, current_schema_id)`
+/// pairs, bound parameter values, verification row-visibility scope, and
+/// whether distributed planner settings shaped logical optimization.
+/// Payload-column authorization still runs fresh on every hit after rebinding
+/// `TableScan::source` to the current cut's providers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct OptimizedLogicalPlanCacheKey {
+    /// Authenticated tenant isolating every cache lookup.
+    pub(super) tenant_id: DataTenantId,
+    /// Validated SQL text.
+    pub(super) sql: String,
+    /// Bound parameter values in positional order.
+    pub(super) params: Vec<CacheableQueryParam>,
+    /// Pinned table identities and schema revisions.
+    pub(super) tables: Vec<(TableUid, i32)>,
+    /// Canonical verification row-visibility scope for the caller.
+    pub(super) verification_scope: VerificationRowScope,
+    /// Whether distributed planner settings shaped logical optimization.
+    pub(super) is_distributed: bool,
+}
+
+/// Cache key for local, persisted-only, snapshot-pinned physical plans.
+///
+/// Keyed by authenticated tenant, SQL text, bound parameter values, pinned
+/// `(TableUid, current_schema_id, current_snapshot_id)` tuples, verification
+/// row-visibility scope, and the pod's partition cap. Any snapshot advance,
+/// schema evolution, parameter change, or tenant difference misses the cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct PhysicalPlanCacheKey {
+    /// Authenticated tenant isolating every cache lookup.
+    pub(super) tenant_id: DataTenantId,
+    /// Validated SQL text.
+    pub(super) sql: String,
+    /// Bound parameter values in positional order.
+    pub(super) params: Vec<CacheableQueryParam>,
+    /// Pinned table identities, schema revisions, and Iceberg snapshot IDs.
+    pub(super) snapshots: Vec<(TableUid, i32, Option<i64>)>,
+    /// Canonical verification row-visibility scope for the caller.
+    pub(super) verification_scope: VerificationRowScope,
+    /// Pod-level partition cap derived from CPU and locality ratio.
+    pub(super) partition_cap: usize,
+}
+
+/// Pre-encoded Vortex scan leaf preserved alongside a cached physical plan so
+/// every execution decodes a fresh [`vortex_datafusion::VortexSource`] with its
+/// own `ExecutionPlanMetricsSet` and tenant-bound reader factory.
+pub(super) struct CachedVortexLeaf {
+    /// `VortexPhysicalCodec`-encoded `DataSourceExec` payload.
+    pub(super) encoded: Vec<u8>,
+    /// Whether this scan admits newly read segments into `RangeCache`.
+    pub(super) cache_writes: bool,
+    /// Pre-pruned file count from statistics (restored onto fresh `df_metrics`).
+    pub(super) pruned_stats: usize,
+    /// Pre-pruned file count from Bloom filters (restored onto fresh `df_metrics`).
+    pub(super) pruned_bloom: usize,
+}
+
+/// Inputs to [`OraclePlanner::put_physical_plan`] describing one local,
+/// persisted-only physical plan template ready for snapshot-pinned caching.
+pub(super) struct PhysicalPlanTemplate {
+    /// Optimized physical plan template (reset per execution before running).
+    pub(super) plan: Arc<dyn ExecutionPlan>,
+    /// Pre-encoded Vortex scan leaves in post-order traversal order.
+    pub(super) vortex_leaves: Vec<CachedVortexLeaf>,
+    /// Per-table live-listing scopes needed to prove zero live routes on hit.
+    pub(super) listing_scopes: Vec<(String, crate::scan_sizing::ScanScope)>,
+    /// Sized target partitions chosen for this snapshot cut.
+    pub(super) target_partitions: usize,
+    /// Sized row-group count for `oracle_query_row_groups_sized_total`.
+    pub(super) sized_row_groups: u64,
+    /// Whether the plan touches `bifrost.gateway.calls` sensitive payload
+    /// columns.
+    pub(super) touches_gateway_payload: bool,
+}
+
+/// Cached local, persisted-only physical execution plan coupled with its shared
+/// memory-ledger reservation so eviction never releases charges while a
+/// borrower holds it.
+pub(super) struct ChargedPhysicalPlan {
+    /// The cached physical plan template and its per-leaf metadata.
+    pub(super) template: PhysicalPlanTemplate,
+    /// Conservative retained heap bytes charged to the Oracle memory root.
+    retained_bytes: usize,
+    /// Ownership of `retained_bytes` on the Oracle memory root.
+    _reservation: crate::resources::MetadataReservation,
+}
 
 /// Cached pre-bind logical plan template coupled with its shared memory-ledger
 /// reservation so eviction never releases charges while a borrower holds it.
@@ -55,19 +266,177 @@ fn estimate_parsed_query_bytes(sql: &str, tables: &[TableRef]) -> usize {
         .max(256)
 }
 
+/// Estimates conservative retained heap bytes for one Arrow field and any
+/// nested child fields.
+fn estimate_arrow_field_bytes(field: &arrow::datatypes::Field) -> usize {
+    let meta_bytes: usize = field
+        .metadata()
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
+    let nested_bytes = match field.data_type() {
+        arrow::datatypes::DataType::Struct(children) => children
+            .iter()
+            .map(|child| estimate_arrow_field_bytes(child))
+            .sum(),
+        arrow::datatypes::DataType::List(child)
+        | arrow::datatypes::DataType::LargeList(child)
+        | arrow::datatypes::DataType::ListView(child)
+        | arrow::datatypes::DataType::LargeListView(child)
+        | arrow::datatypes::DataType::FixedSizeList(child, _)
+        | arrow::datatypes::DataType::Map(child, _) => estimate_arrow_field_bytes(child),
+        arrow::datatypes::DataType::Union(fields, _) => fields
+            .iter()
+            .map(|(_, child)| estimate_arrow_field_bytes(child))
+            .sum(),
+        _ => 0,
+    };
+    std::mem::size_of::<arrow::datatypes::Field>()
+        .saturating_add(field.name().len())
+        .saturating_add(meta_bytes)
+        .saturating_add(nested_bytes)
+}
+
+/// Estimates conservative retained heap bytes for one Arrow schema.
+fn estimate_arrow_schema_bytes(schema: &arrow::datatypes::Schema) -> usize {
+    let fields_bytes: usize = schema
+        .fields()
+        .iter()
+        .map(|field| estimate_arrow_field_bytes(field))
+        .sum();
+    let meta_bytes: usize = schema
+        .metadata()
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
+    std::mem::size_of::<arrow::datatypes::Schema>()
+        .saturating_add(fields_bytes)
+        .saturating_add(meta_bytes)
+}
+
+/// Estimates conservative retained heap bytes for one logical expression tree,
+/// including folded scalar literal buffers and column/alias strings.
+fn estimate_logical_expr_bytes(expr: &datafusion::logical_expr::Expr) -> usize {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::logical_expr::Expr;
+
+    let mut total = 0_usize;
+    let _ = expr.apply(|node| {
+        total = total.saturating_add(std::mem::size_of::<Expr>());
+        match node {
+            Expr::Literal(scalar, metadata) => {
+                total = total.saturating_add(scalar.size());
+                if let Some(meta) = metadata {
+                    for (k, v) in meta.to_hashmap() {
+                        total = total.saturating_add(k.len().saturating_add(v.len()));
+                    }
+                }
+            }
+            Expr::Column(col) => {
+                total = total.saturating_add(col.name.len());
+                if let Some(relation) = &col.relation {
+                    total = total.saturating_add(relation.table().len());
+                }
+            }
+            Expr::Alias(alias) => {
+                total = total.saturating_add(alias.name.len());
+            }
+            _ => {}
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    total
+}
+
+/// Estimates conservative retained heap bytes for one logical plan tree,
+/// walking all subqueries, node schemas, and retained expressions.
+fn estimate_logical_tree_bytes(plan: &datafusion::logical_expr::LogicalPlan) -> usize {
+    use datafusion::common::tree_node::TreeNodeRecursion;
+
+    let mut total = 0_usize;
+    let _ = plan.apply_with_subqueries(|node| {
+        total = total
+            .saturating_add(512)
+            .saturating_add(estimate_arrow_schema_bytes(node.schema().as_arrow()));
+        let _ = node.apply_expressions(|expr| {
+            total = total.saturating_add(estimate_logical_expr_bytes(expr));
+            Ok(TreeNodeRecursion::Continue)
+        });
+        Ok(TreeNodeRecursion::Continue)
+    });
+    total
+}
+
+/// Estimates conservative retained heap bytes for one physical expression tree,
+/// including folded scalar literal buffers.
+fn estimate_physical_expr_bytes(expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>) -> usize {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::physical_expr::expressions::Literal;
+
+    let mut total = 0_usize;
+    let _ = expr.apply(|node| {
+        total = total.saturating_add(128);
+        if let Some(lit) = (node.as_ref() as &dyn std::any::Any).downcast_ref::<Literal>() {
+            total = total.saturating_add(lit.value().size());
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    total
+}
+
+/// Estimates conservative retained heap bytes for one physical plan tree,
+/// walking operators, output schemas, physical expressions, and scan file
+/// lists or in-memory batches.
+fn estimate_physical_tree_bytes(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::datasource::memory::MemorySourceConfig;
+    use datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
+    use datafusion::datasource::source::DataSourceExec;
+
+    let mut total = 0_usize;
+    let _ = plan.apply(|node| {
+        total = total
+            .saturating_add(1024)
+            .saturating_add(estimate_arrow_schema_bytes(node.schema().as_ref()));
+        let _ = node.apply_expressions(&mut |expr| {
+            total = total.saturating_add(estimate_physical_expr_bytes(expr));
+            Ok(TreeNodeRecursion::Continue)
+        });
+        if let Some(exec) = (node.as_ref() as &dyn std::any::Any).downcast_ref::<DataSourceExec>() {
+            let source_any = exec.data_source().as_ref() as &dyn std::any::Any;
+            if let Some(config) = source_any.downcast_ref::<FileScanConfig>() {
+                total = total
+                    .saturating_add(estimate_arrow_schema_bytes(config.file_schema().as_ref()));
+                for file in config.file_groups.iter().flat_map(FileGroup::iter) {
+                    let partition_bytes: usize = file
+                        .partition_values
+                        .iter()
+                        .map(datafusion::scalar::ScalarValue::size)
+                        .sum();
+                    total = total
+                        .saturating_add(std::mem::size_of::<
+                            datafusion::datasource::listing::PartitionedFile,
+                        >())
+                        .saturating_add(file.object_meta.location.as_ref().len())
+                        .saturating_add(partition_bytes);
+                }
+            } else if let Some(mem) = source_any.downcast_ref::<MemorySourceConfig>() {
+                for batch in mem.partitions().iter().flatten() {
+                    total = total.saturating_add(batch.get_array_memory_size());
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    total
+}
+
 /// Estimates conservative retained heap bytes for one pre-bind logical plan
 /// template entry.
 fn estimate_logical_plan_bytes(
     key: &LogicalPlanCacheKey,
     plan: &datafusion::logical_expr::LogicalPlan,
 ) -> usize {
-    use datafusion::common::tree_node::TreeNode as _;
-
-    let mut nodes = 0_usize;
-    let _ = plan.apply(|_| {
-        nodes = nodes.saturating_add(1);
-        Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
-    });
     std::mem::size_of::<ChargedLogicalPlan>()
         .saturating_add(key.0.len())
         .saturating_add(
@@ -75,8 +444,77 @@ fn estimate_logical_plan_bytes(
                 .len()
                 .saturating_mul(std::mem::size_of::<(TableUid, i32)>()),
         )
-        .saturating_add(nodes.saturating_mul(512))
+        .saturating_add(estimate_logical_tree_bytes(plan))
         .max(512)
+}
+
+/// Estimates conservative retained heap bytes for one post-optimization logical
+/// plan template entry.
+fn estimate_optimized_logical_plan_bytes(
+    key: &OptimizedLogicalPlanCacheKey,
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> usize {
+    let params_bytes: usize = key
+        .params
+        .iter()
+        .map(|p| std::mem::size_of::<CacheableQueryParam>() + p.heap_bytes())
+        .sum();
+    std::mem::size_of::<ChargedLogicalPlan>()
+        .saturating_add(key.sql.len())
+        .saturating_add(params_bytes)
+        .saturating_add(
+            key.tables
+                .len()
+                .saturating_mul(std::mem::size_of::<(TableUid, i32)>()),
+        )
+        .saturating_add(key.verification_scope.heap_bytes())
+        .saturating_add(estimate_logical_tree_bytes(plan))
+        .max(512)
+}
+
+/// Estimates conservative retained heap bytes for one cached physical plan
+/// template entry.
+fn estimate_physical_plan_bytes(
+    key: &PhysicalPlanCacheKey,
+    template: &PhysicalPlanTemplate,
+) -> usize {
+    let plan_bytes = estimate_physical_tree_bytes(&template.plan);
+    let leaves_bytes: usize = template
+        .vortex_leaves
+        .iter()
+        .map(|leaf| std::mem::size_of::<CachedVortexLeaf>().saturating_add(leaf.encoded.len()))
+        .sum();
+    let scopes_bytes: usize = template
+        .listing_scopes
+        .iter()
+        .map(|(fqn, scope)| {
+            let cols: usize = scope
+                .columns
+                .iter()
+                .map(|col| std::mem::size_of::<String>().saturating_add(col.len()))
+                .sum();
+            let filters: usize = scope.filters.iter().map(estimate_logical_expr_bytes).sum();
+            fqn.len().saturating_add(cols).saturating_add(filters)
+        })
+        .sum();
+    let params_bytes: usize = key
+        .params
+        .iter()
+        .map(|p| std::mem::size_of::<CacheableQueryParam>().saturating_add(p.heap_bytes()))
+        .sum();
+    std::mem::size_of::<ChargedPhysicalPlan>()
+        .saturating_add(key.sql.len())
+        .saturating_add(params_bytes)
+        .saturating_add(key.snapshots.len().saturating_mul(std::mem::size_of::<(
+            TableUid,
+            i32,
+            Option<i64>,
+        )>()))
+        .saturating_add(key.verification_scope.heap_bytes())
+        .saturating_add(leaves_bytes)
+        .saturating_add(scopes_bytes)
+        .saturating_add(plan_bytes)
+        .max(1024)
 }
 
 /// One validated request's only parse: the statement planning lowers and the
@@ -115,6 +553,15 @@ pub struct OraclePlanner {
     /// Bounded cache of pre-bind logical plan templates keyed by SQL text and
     /// table `(TableUid, current_schema_id)` pairs.
     logical_cache: mini_moka::sync::Cache<LogicalPlanCacheKey, Arc<ChargedLogicalPlan>>,
+    /// Bounded cache of post-bind, post-optimization logical plan templates
+    /// keyed by tenant, SQL, params, schema IDs, verification scope, and
+    /// distributed planning mode.
+    optimized_logical_cache:
+        mini_moka::sync::Cache<OptimizedLogicalPlanCacheKey, Arc<ChargedLogicalPlan>>,
+    /// Bounded cache of local, persisted-only, snapshot-pinned physical plans
+    /// keyed by tenant, SQL, params, snapshot IDs, verification scope, and
+    /// partition cap.
+    physical_cache: mini_moka::sync::Cache<PhysicalPlanCacheKey, Arc<ChargedPhysicalPlan>>,
 }
 
 impl std::fmt::Debug for OraclePlanner {
@@ -124,6 +571,11 @@ impl std::fmt::Debug for OraclePlanner {
             .field("config", &self.config)
             .field("parse_cache_entries", &self.parse_cache.entry_count())
             .field("logical_cache_entries", &self.logical_cache.entry_count())
+            .field(
+                "optimized_logical_cache_entries",
+                &self.optimized_logical_cache.entry_count(),
+            )
+            .field("physical_cache_entries", &self.physical_cache.entry_count())
             .finish_non_exhaustive()
     }
 }
@@ -131,8 +583,9 @@ impl std::fmt::Debug for OraclePlanner {
 impl OraclePlanner {
     /// Creates a planner with bounded synchronous validation settings.
     ///
-    /// Parse and logical-template caches admit entries only once
-    /// [`Self::with_metadata_resources`] attaches the shared Oracle memory root.
+    /// Parse, logical-template, optimized-logical, and physical-plan caches
+    /// admit entries only once [`Self::with_metadata_resources`] attaches the
+    /// shared Oracle memory root.
     #[must_use]
     pub fn new(config: OracleConfig) -> Self {
         let parse_cache = mini_moka::sync::Cache::builder()
@@ -147,17 +600,31 @@ impl OraclePlanner {
                 u32::try_from(entry.retained_bytes).unwrap_or(u32::MAX)
             })
             .build();
+        let optimized_logical_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(OPTIMIZED_LOGICAL_PLAN_CACHE_MAX_BYTES)
+            .weigher(|_, entry: &Arc<ChargedLogicalPlan>| {
+                u32::try_from(entry.retained_bytes).unwrap_or(u32::MAX)
+            })
+            .build();
+        let physical_cache = mini_moka::sync::Cache::builder()
+            .max_capacity(PHYSICAL_PLAN_CACHE_MAX_BYTES)
+            .weigher(|_, entry: &Arc<ChargedPhysicalPlan>| {
+                u32::try_from(entry.retained_bytes).unwrap_or(u32::MAX)
+            })
+            .build();
         Self {
             config,
             metadata_resources: None,
             parse_cache,
             logical_cache,
+            optimized_logical_cache,
+            physical_cache,
         }
     }
 
-    /// Attaches the shared Oracle metadata-memory issuer so parse and
-    /// logical-template cache entries are admitted and charged on the process
-    /// memory ledger.
+    /// Attaches the shared Oracle metadata-memory issuer so parse,
+    /// logical-template, optimized-logical, and physical-plan cache entries
+    /// are admitted and charged on the process memory ledger.
     #[must_use]
     pub fn with_metadata_resources(
         mut self,
@@ -177,7 +644,8 @@ impl OraclePlanner {
     }
 
     /// Reserves retained bytes on the shared ledger and stores a pre-bind
-    /// logical plan template under `key`, skipping caching on refusal.
+    /// logical plan template under `key`, skipping caching on ceiling overflow
+    /// or ledger refusal.
     pub(super) fn put_logical_plan(
         &self,
         key: LogicalPlanCacheKey,
@@ -187,6 +655,9 @@ impl OraclePlanner {
             return;
         };
         let retained_bytes = estimate_logical_plan_bytes(&key, &plan);
+        if !u64::try_from(retained_bytes).is_ok_and(|bytes| bytes <= LOGICAL_PLAN_CACHE_MAX_BYTES) {
+            return;
+        }
         let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
             return;
         };
@@ -198,6 +669,101 @@ impl OraclePlanner {
                 _reservation: reservation,
             }),
         );
+    }
+
+    /// Returns a cached post-bind, post-optimization logical plan template for
+    /// `key`, if present.
+    #[must_use]
+    pub(super) fn get_optimized_logical_plan(
+        &self,
+        key: &OptimizedLogicalPlanCacheKey,
+    ) -> Option<Arc<ChargedLogicalPlan>> {
+        self.optimized_logical_cache.get(key)
+    }
+
+    /// Reserves retained bytes on the shared ledger and stores a stripped
+    /// post-bind, post-optimization logical plan template under `key`,
+    /// skipping caching on ceiling overflow or ledger refusal.
+    pub(super) fn put_optimized_logical_plan(
+        &self,
+        key: OptimizedLogicalPlanCacheKey,
+        plan: datafusion::logical_expr::LogicalPlan,
+    ) {
+        let Some(resources) = &self.metadata_resources else {
+            return;
+        };
+        let retained_bytes = estimate_optimized_logical_plan_bytes(&key, &plan);
+        if !u64::try_from(retained_bytes)
+            .is_ok_and(|bytes| bytes <= OPTIMIZED_LOGICAL_PLAN_CACHE_MAX_BYTES)
+        {
+            return;
+        }
+        let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
+            return;
+        };
+        self.optimized_logical_cache.insert(
+            key,
+            Arc::new(ChargedLogicalPlan {
+                plan,
+                retained_bytes,
+                _reservation: reservation,
+            }),
+        );
+    }
+
+    /// Returns a cached snapshot-pinned physical plan template for `key`, if
+    /// present.
+    #[must_use]
+    pub(super) fn get_physical_plan(
+        &self,
+        key: &PhysicalPlanCacheKey,
+    ) -> Option<Arc<ChargedPhysicalPlan>> {
+        self.physical_cache.get(key)
+    }
+
+    /// Reserves retained bytes on the shared ledger and stores a
+    /// snapshot-pinned physical plan template under `key`, skipping caching on
+    /// ceiling overflow or ledger refusal.
+    pub(super) fn put_physical_plan(
+        &self,
+        key: PhysicalPlanCacheKey,
+        template: PhysicalPlanTemplate,
+    ) {
+        let Some(resources) = &self.metadata_resources else {
+            return;
+        };
+        let retained_bytes = estimate_physical_plan_bytes(&key, &template);
+        if !u64::try_from(retained_bytes).is_ok_and(|bytes| bytes <= PHYSICAL_PLAN_CACHE_MAX_BYTES)
+        {
+            return;
+        }
+        let Ok(reservation) = resources.try_reserve_metadata(retained_bytes) else {
+            return;
+        };
+        self.physical_cache.insert(
+            key,
+            Arc::new(ChargedPhysicalPlan {
+                template,
+                retained_bytes,
+                _reservation: reservation,
+            }),
+        );
+    }
+
+    /// Evicts `key` from the physical plan cache when live routes or restore
+    /// failure invalidate a persisted-only template.
+    pub(super) fn invalidate_physical_plan(&self, key: &PhysicalPlanCacheKey) {
+        self.physical_cache.invalidate(key);
+    }
+
+    /// Evicts `key` from the physical plan cache and flushes pending eviction
+    /// tasks for tests.
+    #[cfg(test)]
+    pub(super) fn invalidate_physical_plan_for_test(&self, key: &PhysicalPlanCacheKey) {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+
+        self.physical_cache.invalidate(key);
+        self.physical_cache.sync();
     }
 
     /// Checks one request against the floor that needs no parse: its public
@@ -266,11 +832,16 @@ impl OraclePlanner {
                 .map_err(|_| BifrostError::QueryExecutionFailed)?;
         let (statement, tables) = parsed?;
         let retained_bytes = estimate_parsed_query_bytes(&request.sql, &tables);
-        let reservation = self
-            .metadata_resources
-            .as_ref()
-            .and_then(|resources| resources.try_reserve_metadata(retained_bytes).ok())
-            .map(Arc::new);
+        let within_ceiling =
+            u64::try_from(retained_bytes).is_ok_and(|bytes| bytes <= PARSE_CACHE_MAX_BYTES);
+        let reservation = if within_ceiling {
+            self.metadata_resources
+                .as_ref()
+                .and_then(|resources| resources.try_reserve_metadata(retained_bytes).ok())
+                .map(Arc::new)
+        } else {
+            None
+        };
         let should_cache = reservation.is_some();
         let parsed = ParsedQuery {
             statement: Arc::new(statement),
@@ -742,5 +1313,312 @@ mod tests {
         drop(uncached_parsed);
         drop(fill);
         assert_eq!(used(), idle);
+    }
+
+    /// Identical SQL queries on `bifrost.verification.*` across tenant-wide,
+    /// family-scoped, exact-version-scoped, and revoked principals within the
+    /// same tenant produce distinct [`VerificationRowScope`] keys and never
+    /// collide in either the optimized logical or physical plan cache.
+    ///
+    /// # Panics
+    ///
+    /// Panics if verification scopes collapse to `NotApplicable` or collide
+    /// across principals within the same tenant.
+    #[tokio::test]
+    async fn verification_row_scope_distinguishes_tenant_wide_family_version_and_revoked() {
+        use super::{
+            ExecutionPlan, OptimizedLogicalPlanCacheKey, OracleConfig, OraclePlanner,
+            PhysicalPlanCacheKey, PhysicalPlanTemplate, PinnedSealedTable, TableRef, TableUid,
+            TenantTableBinding, VerificationRowScope,
+        };
+        use crate::namespaces::BifrostNamespace;
+        use wyrd_runtime::{CardPermissionScope, Permission, PermissionScope};
+        use wyrd_spec::envelope::CardKind;
+        use wyrd_spec::ids::{CardName, CardUid};
+
+        let tenant = DataTenantId::new_v7();
+        let make_ctx = |permissions: &[Permission]| {
+            let mut ctx = super::super::tests::payload_context(permissions);
+            ctx.principal.tenant_id = tenant;
+            ctx.data_tenant_id = tenant;
+            ctx
+        };
+        let make_cut = |namespace: BifrostNamespace, name: &str| {
+            let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, name)))
+                .expect("tenant table binding");
+            PinnedSealedTable {
+                binding,
+                table_uid: TableUid::from_bytes([11; 16]),
+                iceberg_table: super::super::exec::tests::projection_fixture_table(),
+                snapshot_id: Some(1),
+                snapshot_digest: "d1".to_owned(),
+                iceberg_file_paths: Arc::new(std::collections::BTreeSet::new()),
+                iceberg_files: Arc::new(Vec::new()),
+                cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
+                hot_files: Vec::new(),
+                hot_manifest_digest: "h1".to_owned(),
+                estimated_bytes: 0,
+                publication_revisions: std::collections::HashMap::new(),
+            }
+        };
+
+        let verification_cut = make_cut(BifrostNamespace::Verification, "results");
+        let traces_cut = make_cut(BifrostNamespace::Traces, "spans");
+
+        let tenant_wide_ctx = make_ctx(&[Permission::executions_read_any()]);
+        let family_ctx = make_ctx(
+            &[Permission::executions_read_any().at(PermissionScope::Card(
+                CardPermissionScope::family(
+                    CardKind::Agent,
+                    CardName::new("alpha").expect("card name"),
+                ),
+            ))],
+        );
+        let version_ctx = make_ctx(
+            &[Permission::executions_read_any().at(PermissionScope::Card(
+                CardPermissionScope::version(
+                    CardKind::Agent,
+                    CardName::new("alpha").expect("card name"),
+                    CardUid::from_uuid(uuid::Uuid::now_v7()).expect("card uid"),
+                ),
+            ))],
+        );
+        let revoked_ctx = make_ctx(&[Permission::bifrost_query_read()]);
+
+        // Non-verification tables stay NotApplicable.
+        assert_eq!(
+            VerificationRowScope::for_query(&tenant_wide_ctx, std::slice::from_ref(&traces_cut)),
+            VerificationRowScope::NotApplicable
+        );
+
+        let scope_wide = VerificationRowScope::for_query(
+            &tenant_wide_ctx,
+            std::slice::from_ref(&verification_cut),
+        );
+        let scope_family =
+            VerificationRowScope::for_query(&family_ctx, std::slice::from_ref(&verification_cut));
+        let scope_version =
+            VerificationRowScope::for_query(&version_ctx, std::slice::from_ref(&verification_cut));
+        let scope_revoked =
+            VerificationRowScope::for_query(&revoked_ctx, std::slice::from_ref(&verification_cut));
+
+        assert_eq!(scope_wide, VerificationRowScope::TenantWide);
+        assert!(
+            matches!(scope_family, VerificationRowScope::Scoped(ref entries) if entries.len() == 1)
+        );
+        assert!(
+            matches!(scope_version, VerificationRowScope::Scoped(ref entries) if entries.len() == 1)
+        );
+        assert_eq!(scope_revoked, VerificationRowScope::Scoped(Vec::new()));
+
+        let all_scopes = [&scope_wide, &scope_family, &scope_version, &scope_revoked];
+        for (i, left) in all_scopes.iter().enumerate() {
+            assert_ne!(*left, &VerificationRowScope::NotApplicable);
+            for (j, right) in all_scopes.iter().enumerate() {
+                if i != j {
+                    assert_ne!(left, right, "distinct principals must have distinct scopes");
+                }
+            }
+        }
+
+        // Verify both optimized logical and physical caches isolate these keys within the same tenant.
+        let oracle = crate::resources::OracleResources::for_test();
+        let planner =
+            OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
+        let sql = "SELECT * FROM bifrost.verification.results".to_owned();
+        let table_uid = verification_cut.table_uid;
+        let opt_key = |verification_scope| OptimizedLogicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.clone(),
+            params: Vec::new(),
+            tables: vec![(table_uid, 0)],
+            verification_scope,
+            is_distributed: false,
+        };
+        let empty_logical = datafusion::logical_expr::LogicalPlan::EmptyRelation(
+            datafusion::logical_expr::EmptyRelation {
+                produce_one_row: false,
+                schema: Arc::new(datafusion::common::DFSchema::empty()),
+            },
+        );
+        planner.put_optimized_logical_plan(opt_key(scope_wide.clone()), empty_logical);
+        assert!(
+            planner
+                .get_optimized_logical_plan(&opt_key(scope_wide.clone()))
+                .is_some()
+        );
+        assert!(
+            planner
+                .get_optimized_logical_plan(&opt_key(scope_family.clone()))
+                .is_none(),
+            "family-scoped principal must never hit tenant-wide optimized logical cache"
+        );
+        assert!(
+            planner
+                .get_optimized_logical_plan(&opt_key(scope_version.clone()))
+                .is_none(),
+            "version-scoped principal must never hit tenant-wide optimized logical cache"
+        );
+        assert!(
+            planner
+                .get_optimized_logical_plan(&opt_key(scope_revoked.clone()))
+                .is_none(),
+            "revoked principal must never hit tenant-wide optimized logical cache"
+        );
+
+        let phys_key = |verification_scope| PhysicalPlanCacheKey {
+            tenant_id: tenant,
+            sql: sql.clone(),
+            params: Vec::new(),
+            snapshots: vec![(table_uid, 0, Some(1))],
+            verification_scope,
+            partition_cap: 4,
+        };
+        let empty_phys: Arc<dyn ExecutionPlan> =
+            Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(
+                arrow::datatypes::Schema::empty(),
+            )));
+        planner.put_physical_plan(
+            phys_key(scope_wide.clone()),
+            PhysicalPlanTemplate {
+                plan: empty_phys,
+                vortex_leaves: Vec::new(),
+                listing_scopes: Vec::new(),
+                target_partitions: 1,
+                sized_row_groups: 0,
+                touches_gateway_payload: false,
+            },
+        );
+        assert!(planner.get_physical_plan(&phys_key(scope_wide)).is_some());
+        assert!(
+            planner.get_physical_plan(&phys_key(scope_family)).is_none(),
+            "family-scoped principal must never hit tenant-wide physical cache"
+        );
+        assert!(
+            planner
+                .get_physical_plan(&phys_key(scope_version))
+                .is_none(),
+            "version-scoped principal must never hit tenant-wide physical cache"
+        );
+        assert!(
+            planner
+                .get_physical_plan(&phys_key(scope_revoked))
+                .is_none(),
+            "revoked principal must never hit tenant-wide physical cache"
+        );
+    }
+
+    /// Plans retaining oversized folded literals (exceeding the 32 MiB cache
+    /// ceiling) are weighed accurately and rejected before admission in all
+    /// plan caches without charging the shared memory ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an oversized literal is undercounted or admitted to any plan
+    /// cache.
+    #[test]
+    fn oversized_folded_literal_is_weighed_and_rejected_from_plan_caches() {
+        use super::{
+            ExecutionPlan, LogicalPlanCacheKey, OptimizedLogicalPlanCacheKey, OracleConfig,
+            OraclePlanner, PhysicalPlanCacheKey, PhysicalPlanTemplate, VerificationRowScope,
+            estimate_logical_tree_bytes, estimate_physical_plan_bytes,
+        };
+        use datafusion::logical_expr::{LogicalPlanBuilder, lit};
+        use datafusion::physical_expr::expressions::Literal as PhysLiteral;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::projection::ProjectionExec;
+        use datafusion::scalar::ScalarValue;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let planner =
+            OraclePlanner::new(OracleConfig::default()).with_metadata_resources(oracle.metadata());
+
+        let oversized_len = (33 * 1024 * 1024) as usize;
+        let big_scalar = ScalarValue::Utf8(Some("x".repeat(oversized_len)));
+
+        // 1. Logical plan with oversized folded literal.
+        let logical = LogicalPlanBuilder::empty(true)
+            .project(vec![lit(big_scalar.clone()).alias("huge")])
+            .expect("project")
+            .build()
+            .expect("build logical");
+        let logical_bytes = estimate_logical_tree_bytes(&logical);
+        assert!(
+            logical_bytes >= oversized_len,
+            "logical estimator must account for folded literal bytes, got {logical_bytes}"
+        );
+
+        let logical_key: LogicalPlanCacheKey = ("SELECT repeat('x', 34603008)".to_owned(), vec![]);
+        planner.put_logical_plan(logical_key.clone(), logical.clone());
+        assert!(
+            planner.get_logical_plan(&logical_key).is_none(),
+            "oversized logical plan must be rejected before admission"
+        );
+
+        let opt_key = OptimizedLogicalPlanCacheKey {
+            tenant_id: DataTenantId::new_v7(),
+            sql: "SELECT repeat('x', 34603008)".to_owned(),
+            params: Vec::new(),
+            tables: Vec::new(),
+            verification_scope: VerificationRowScope::NotApplicable,
+            is_distributed: false,
+        };
+        planner.put_optimized_logical_plan(opt_key.clone(), logical);
+        assert!(
+            planner.get_optimized_logical_plan(&opt_key).is_none(),
+            "oversized optimized logical plan must be rejected before admission"
+        );
+        assert_eq!(
+            used(),
+            idle,
+            "rejected logical plans must not charge ledger"
+        );
+
+        // 2. Physical plan with oversized folded literal.
+        let empty: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(arrow::datatypes::Schema::empty())));
+        let phys_lit: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+            Arc::new(PhysLiteral::new(big_scalar));
+        let proj: Arc<dyn ExecutionPlan> = Arc::new(
+            ProjectionExec::try_new(vec![(phys_lit, "huge".to_owned())], empty).expect("proj"),
+        );
+        let phys_template = PhysicalPlanTemplate {
+            plan: proj,
+            vortex_leaves: Vec::new(),
+            listing_scopes: Vec::new(),
+            target_partitions: 1,
+            sized_row_groups: 0,
+            touches_gateway_payload: false,
+        };
+        let phys_key = PhysicalPlanCacheKey {
+            tenant_id: DataTenantId::new_v7(),
+            sql: "SELECT repeat('x', 34603008)".to_owned(),
+            params: Vec::new(),
+            snapshots: Vec::new(),
+            verification_scope: VerificationRowScope::NotApplicable,
+            partition_cap: 4,
+        };
+        let phys_bytes = estimate_physical_plan_bytes(&phys_key, &phys_template);
+        assert!(
+            phys_bytes >= oversized_len,
+            "physical estimator must account for folded literal bytes, got {phys_bytes}"
+        );
+        planner.put_physical_plan(phys_key.clone(), phys_template);
+        assert!(
+            planner.get_physical_plan(&phys_key).is_none(),
+            "oversized physical plan must be rejected before admission"
+        );
+        assert_eq!(
+            used(),
+            idle,
+            "rejected physical plan must not charge ledger"
+        );
     }
 }

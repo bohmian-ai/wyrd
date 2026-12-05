@@ -29,7 +29,7 @@ pub const ORACLE_REMOTE_SCAN_TAG: &str = "wyrd.oracle.remote_scan";
 /// this revision, so a worker built from another revision refuses the plan at
 /// preflight instead of decoding it differently. It must equal the
 /// `datafusion` revision in the workspace `[patch.crates-io]`.
-pub const ORACLE_DATAFUSION_REVISION: &str = "3b4854d7883c8c141455b425f884669a1d918e18";
+pub const ORACLE_DATAFUSION_REVISION: &str = "005c5051e6ccc62b4c3c594c7fbb778530e7922e";
 
 /// The pinned Vortex fork revision every Oracle peer must be built from.
 ///
@@ -37,7 +37,7 @@ pub const ORACLE_DATAFUSION_REVISION: &str = "3b4854d7883c8c141455b425f884669a1d
 /// encoding, whose meaning changes with that build as `DataFusion`'s does
 /// with its own. It must equal the `vortex-datafusion` revision in the
 /// workspace manifest.
-pub const ORACLE_VORTEX_REVISION: &str = "f237b21ee6c8b776e2bc75adedf80190303eb0cd";
+pub const ORACLE_VORTEX_REVISION: &str = "87831634cd5dfa9c904a8abe6a7a471788c6c21d";
 
 /// Commits `revision` and [`ORACLE_VORTEX_REVISION`], each length-prefixed,
 /// to a peer digest.

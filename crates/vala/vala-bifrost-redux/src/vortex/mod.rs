@@ -482,6 +482,7 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
         .and_then(|()| session.enable_edition(WYRD_2026_11_0))
         .expect("a fresh Vortex session enables the frozen core and wyrd editions");
     session.register(PartitionSession::default());
+    session.register(vortex::expr::stats::StatsSession::default());
     session
 });
 

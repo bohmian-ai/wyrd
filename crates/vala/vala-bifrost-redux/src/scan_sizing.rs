@@ -142,7 +142,7 @@ impl OraclePartitioning {
 /// prune by `pruning` and count columns by `covers`. It is a
 /// hint for sizing a plan, never for answering it: a conjunct that cannot be
 /// planned is dropped, which can only keep more bytes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanScope {
     /// Columns the query reads; empty means every column.
     pub columns: Vec<String>,

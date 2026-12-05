@@ -1296,7 +1296,8 @@ fn decode_vortex_int_col(
     array: &VortexArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<DecodedIntCol> {
-    if let Some(constant) = array.as_opt::<Constant>() {
+    let (peeled, _) = peel_vortex_slices(array);
+    if let Some(constant) = peeled.as_opt::<Constant>() {
         let scalar = constant.scalar();
         if scalar.is_null() {
             return Ok(DecodedIntCol::Constant(None));
@@ -1315,23 +1316,19 @@ fn decode_vortex_int_col(
         return Ok(DecodedIntCol::Constant(val));
     }
 
-    if let Some(dict) = array.as_opt::<Dict>() {
-        let codes_arr = dict.codes();
+    if let Some((codes_arr, values_arr)) = unwrap_vortex_dict(array)? {
         let codes_mask = codes_arr
             .validity()
             .and_then(|v| v.execute_mask(codes_arr.len(), ctx))
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let codes_prim = codes_arr
-            .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let values_arr = dict.values();
         let values_mask = values_arr
             .validity()
             .and_then(|v| v.execute_mask(values_arr.len(), ctx))
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let values_prim = values_arr
-            .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let codes = decode_dict_codes(&codes_prim, &codes_mask, values_prim.len())?;
@@ -2299,69 +2296,73 @@ impl Int64Int32CountTable {
     }
 }
 
-/// 56-byte 1-hop inline slot for `KeyShape::Int64Int32` under the `Q32`
-/// aggregate shape (`COUNT(*), SUM(i32), AVG(i32)`), keeping key and all three
-/// accumulators on a single cache line.
+/// Packed 32-byte 1-hop inline slot for non-null `KeyShape::Int64Int32` under
+/// the `Q32` aggregate shape (`COUNT(*), SUM(i32), AVG(i32)`), fitting 2 slots
+/// per 64-byte cache line with zero padding.
+///
+/// Because this table only admits non-null keys and non-null aggregate inputs,
+/// `count` serves simultaneously as `COUNT(*)`, the `SUM` non-null count, and
+/// the `AVG` non-null count. Any null input or `u32::MAX` count overflow
+/// signals the caller to fall back to [`FixedHashTable`].
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Int64Int32CountSumAvgSlot {
-    /// Primary `Int64` group key (`0` when null).
+    /// Primary non-null `Int64` group key.
     k0: i64,
-    /// Secondary `Int32` group key (`0` when null).
+    /// Secondary non-null `Int32` group key.
     k1: i32,
-    /// Key null bitmask (bit 0 = `k0` null, bit 1 = `k1` null).
-    null_bits: u8,
-    /// Explicit alignment padding to 8-byte boundary.
-    _pad: [u8; 3],
-    /// Running `COUNT(*)` total for this group.
-    count: u64,
+    /// Running `COUNT(*)` total for this group (also the non-null count for
+    /// both `SUM` and `AVG`).
+    count: u32,
     /// Running `SUM` total for the first aggregate column.
     sum0: i64,
-    /// Non-null input count for the `SUM` aggregate (`0` yields SQL `NULL`).
-    cnt0: u64,
     /// Running `f64` sum for the `AVG` aggregate column.
     sum1: f64,
-    /// Non-null input count for the `AVG` aggregate (`0` yields SQL `NULL`).
-    cnt1: u64,
 }
+
+const _: () = assert!(
+    size_of::<Int64Int32CountSumAvgSlot>() == 32,
+    "Int64Int32CountSumAvgSlot must be exactly 32 bytes (2 slots per 64-byte cache line)"
+);
 
 impl Int64Int32CountSumAvgSlot {
     /// Converts this inline slot into a `(FixedEntry, [AccSlot; 3])` pair with
     /// `count_or_acc_idx` set to `acc_base`.
     #[inline]
     fn into_entry_and_accs(self, acc_base: usize) -> (FixedEntry, [AccSlot; 3]) {
+        let count_u64 = u64::from(self.count);
         let entry = FixedEntry {
-            hash: hash_i64_i32(self.k0, self.k1, self.null_bits),
+            hash: hash_i64_i32(self.k0, self.k1, 0),
             key: FixedKey {
                 k0: self.k0,
                 k1: self.k1,
-                null_bits: self.null_bits,
+                null_bits: 0,
             },
             count_or_acc_idx: acc_base,
         };
         let accs = [
             AccSlot {
-                val: self.count,
+                val: count_u64,
                 count: 0,
             },
             AccSlot {
                 val: self.sum0.cast_unsigned(),
-                count: self.cnt0,
+                count: count_u64,
             },
             AccSlot {
                 val: self.sum1.to_bits(),
-                count: self.cnt1,
+                count: count_u64,
             },
         ];
         (entry, accs)
     }
 }
 
-/// Dedicated 1-hop 56-byte [`FlatTagTable<Int64Int32CountSumAvgSlot>`] for
-/// high-cardinality `Q32` (`(i64, i32)` + `COUNT(*), SUM(i32), AVG(i32)`) Phase
-/// 2 aggregation, eliminating 2-hop `FixedHashTable` indirection, per-insert
-/// `Vec::push`/`Vec::resize`, per-row `AggOp` dispatch, and full-table Top-K
-/// scans.
+/// Dedicated 1-hop 32-byte [`FlatTagTable<Int64Int32CountSumAvgSlot>`] for
+/// high-cardinality non-null `Q32` (`(i64, i32)` + `COUNT(*), SUM(i32),
+/// AVG(i32)`) Phase 2 aggregation, fitting 2 slots per 64-byte cache line and
+/// eliminating 2-hop `FixedHashTable` indirection, per-insert `Vec::push`,
+/// per-row `AggOp` dispatch, and full-table Top-K scans.
 struct Int64Int32CountSumAvgTable {
     table: FlatTagTable<Int64Int32CountSumAvgSlot>,
 }
@@ -2398,106 +2399,95 @@ impl Int64Int32CountSumAvgTable {
         self.table.allocation_size()
     }
 
-    /// Accumulates one `(key, v0, v1)` row into this 1-hop table.
+    /// Accumulates one non-null `(k0, k1, v0, v1)` row into this 1-hop table.
+    ///
+    /// Returns `false` if incrementing the group's `u32` count would overflow
+    /// [`u32::MAX`], signaling the caller to fall back to [`FixedHashTable`].
     #[inline]
-    fn insert_row(&mut self, hash: u64, key: FixedKey, v0: Option<i32>, v1: Option<i32>) {
+    fn try_insert_row(&mut self, hash: u64, k0: i64, k1: i32, v0: i32, v1: i32) -> bool {
         let th = table_hash(hash);
         let (slot, inserted) = self.table.get_or_insert_with(
             th,
-            |s| s.k0 == key.k0 && s.k1 == key.k1 && s.null_bits == key.null_bits,
-            |s| table_hash(hash_i64_i32(s.k0, s.k1, s.null_bits)),
-            || {
-                let (sum0, cnt0) = match v0 {
-                    Some(v) => (i64::from(v), 1_u64),
-                    None => (0, 0),
-                };
-                let (sum1, cnt1) = match v1 {
-                    Some(v) => (f64::from(v), 1_u64),
-                    None => (0.0, 0),
-                };
-                Int64Int32CountSumAvgSlot {
-                    k0: key.k0,
-                    k1: key.k1,
-                    null_bits: key.null_bits,
-                    _pad: [0; 3],
-                    count: 1,
-                    sum0,
-                    cnt0,
-                    sum1,
-                    cnt1,
-                }
+            |s| s.k0 == k0 && s.k1 == k1,
+            |s| table_hash(hash_i64_i32(s.k0, s.k1, 0)),
+            || Int64Int32CountSumAvgSlot {
+                k0,
+                k1,
+                count: 1,
+                sum0: i64::from(v0),
+                sum1: f64::from(v1),
             },
         );
         if !inserted {
-            slot.count = slot.count.wrapping_add(1);
-            if let Some(v) = v0 {
-                slot.sum0 = slot.sum0.wrapping_add(i64::from(v));
-                slot.cnt0 = slot.cnt0.wrapping_add(1);
-            }
-            if let Some(v) = v1 {
-                slot.sum1 += f64::from(v);
-                slot.cnt1 = slot.cnt1.wrapping_add(1);
-            }
+            let Some(new_count) = slot.count.checked_add(1) else {
+                return false;
+            };
+            slot.count = new_count;
+            slot.sum0 = slot.sum0.wrapping_add(i64::from(v0));
+            slot.sum1 += f64::from(v1);
         }
+        true
     }
 
     /// Merges a pre-aggregated `[CountStar, Sum, Avg]` accumulator triplet from
     /// a Phase 1 [`FixedHashTable`] into this 1-hop table.
+    ///
+    /// Returns `false` if the key or either aggregate has nulls, or if the
+    /// merged `COUNT(*)` would exceed [`u32::MAX`], signaling the caller to
+    /// fall back to [`FixedHashTable`].
     #[inline]
-    fn merge_slots(
+    fn try_merge_slots(
         &mut self,
         hash: u64,
         key: FixedKey,
         s_count: AccSlot,
         s_sum: AccSlot,
         s_avg: AccSlot,
-    ) {
-        let th = table_hash(hash);
-        let c = s_count.val;
+    ) -> bool {
+        if key.null_bits != 0 || s_sum.count != s_count.val || s_avg.count != s_count.val {
+            return false;
+        }
+        let Ok(c) = u32::try_from(s_count.val) else {
+            return false;
+        };
         let s0 = if s_sum.count > 0 {
             s_sum.val.cast_signed()
         } else {
             0
         };
-        let c0 = s_sum.count;
         let s1 = if s_avg.count > 0 {
             f64::from_bits(s_avg.val)
         } else {
             0.0
         };
-        let c1 = s_avg.count;
+        let th = table_hash(hash);
         let (slot, inserted) = self.table.get_or_insert_with(
             th,
-            |s| s.k0 == key.k0 && s.k1 == key.k1 && s.null_bits == key.null_bits,
-            |s| table_hash(hash_i64_i32(s.k0, s.k1, s.null_bits)),
+            |s| s.k0 == key.k0 && s.k1 == key.k1,
+            |s| table_hash(hash_i64_i32(s.k0, s.k1, 0)),
             || Int64Int32CountSumAvgSlot {
                 k0: key.k0,
                 k1: key.k1,
-                null_bits: key.null_bits,
-                _pad: [0; 3],
                 count: c,
                 sum0: s0,
-                cnt0: c0,
                 sum1: s1,
-                cnt1: c1,
             },
         );
         if !inserted {
-            slot.count = slot.count.wrapping_add(c);
-            if c0 > 0 {
-                slot.sum0 = slot.sum0.wrapping_add(s0);
-                slot.cnt0 = slot.cnt0.wrapping_add(c0);
-            }
-            if c1 > 0 {
-                slot.sum1 += s1;
-                slot.cnt1 = slot.cnt1.wrapping_add(c1);
-            }
+            let Some(new_count) = slot.count.checked_add(c) else {
+                return false;
+            };
+            slot.count = new_count;
+            slot.sum0 = slot.sum0.wrapping_add(s0);
+            slot.sum1 += s1;
         }
+        true
     }
 
     /// Streams the Top-`limit` slots ordered by `COUNT(*)` (`descending` or
     /// ascending) directly from this table into `(out_entries, out_accs)` using
-    /// a bounded `limit`-element heap and scalar `worst_count` register.
+    /// a bounded `limit`-element heap and scalar `worst_count` register,
+    /// reading only the 4-byte `slot.count` for rejected slots.
     fn top_k_count_entries(
         &self,
         limit: usize,
@@ -2510,23 +2500,47 @@ impl Int64Int32CountSumAvgTable {
         }
         let mut heap: Vec<Int64Int32CountSumAvgSlot> =
             Vec::with_capacity(limit.min(self.table.len()));
-        let mut worst_count = if descending { 0_u64 } else { u64::MAX };
-        self.table.for_each(|&slot| {
-            if heap.len() < limit {
-                heap.push(slot);
-                let pos = heap.len() - 1;
-                top_k_slot_sift_up(&mut heap, pos, descending, |s| s.count);
-                if heap.len() == limit {
+        if descending {
+            let mut worst_count = 0_u32;
+            self.table.for_each(|slot| {
+                let c = slot.count;
+                if c <= worst_count && heap.len() == limit {
+                    return;
+                }
+                if heap.len() < limit {
+                    heap.push(*slot);
+                    let pos = heap.len() - 1;
+                    top_k_slot_sift_up(&mut heap, pos, true, |s| u64::from(s.count));
+                    if heap.len() == limit {
+                        worst_count = heap[0].count;
+                    }
+                } else {
+                    heap[0] = *slot;
+                    top_k_slot_sift_down(&mut heap, 0, true, |s| u64::from(s.count));
                     worst_count = heap[0].count;
                 }
-            } else if (descending && slot.count > worst_count)
-                || (!descending && slot.count < worst_count)
-            {
-                heap[0] = slot;
-                top_k_slot_sift_down(&mut heap, 0, descending, |s| s.count);
-                worst_count = heap[0].count;
-            }
-        });
+            });
+        } else {
+            let mut worst_count = u32::MAX;
+            self.table.for_each(|slot| {
+                let c = slot.count;
+                if c >= worst_count && heap.len() == limit {
+                    return;
+                }
+                if heap.len() < limit {
+                    heap.push(*slot);
+                    let pos = heap.len() - 1;
+                    top_k_slot_sift_up(&mut heap, pos, false, |s| u64::from(s.count));
+                    if heap.len() == limit {
+                        worst_count = heap[0].count;
+                    }
+                } else {
+                    heap[0] = *slot;
+                    top_k_slot_sift_down(&mut heap, 0, false, |s| u64::from(s.count));
+                    worst_count = heap[0].count;
+                }
+            });
+        }
         out_entries.reserve(heap.len());
         out_accs.reserve(heap.len() * 3);
         for slot in heap {
@@ -4897,11 +4911,12 @@ impl WorkerState {
         };
         let p = shards.len();
         // Tight non-null fast path for Q32 (`(i64, i32)` + `COUNT(*), SUM(i16/i32), AVG(i16/i32)`),
-        // covering `Constant`, `VortexPrim`, Arrow primitive, and non-null `Dict` agg columns.
+        // covering `Constant`, `VortexPrim`, Arrow primitive, and non-null `Dict` for both `k1_col`
+        // (`ClientIP`) and aggregate columns (`IsRefresh`, `ResolutionWidth`).
         // Requires `Int16`/`Int32` op input types so `ScatterVals::new` matches `ScatterVals::I32`.
         if matches!(i32_src, Int32KeySource::Column(_))
             && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
-            && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
+            && let Some(k1_fast) = k1_col.as_fast_non_null_i32_col()
             && let AggMode::General(ops) = agg_mode
             && ops.iter().all(|op| {
                 matches!(
@@ -4936,9 +4951,8 @@ impl WorkerState {
                 }
                 let v0_col = &non_count_cols[0];
                 let v1_col = &non_count_cols[1];
-                for r in 0..num_rows {
-                    let k0 = k0_vals[r];
-                    let k1 = k1_vals[r];
+                for (r, &k0) in k0_vals.iter().enumerate().take(num_rows) {
+                    let k1 = k1_fast.get(r);
                     let hash = hash_i64_i32(k0, k1, 0);
                     let part = hash_to_partition(hash, p);
                     shards[part].add_row_q32_non_null(
@@ -4957,11 +4971,10 @@ impl WorkerState {
         if matches!(i32_src, Int32KeySource::Column(_))
             && matches!(agg_mode, AggMode::Empty | AggMode::CountOnly)
             && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
-            && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
+            && let Some(k1_fast) = k1_col.as_fast_non_null_i32_col()
         {
-            for r in 0..num_rows {
-                let k0 = k0_vals[r];
-                let k1 = k1_vals[r];
+            for (r, &k0) in k0_vals.iter().enumerate().take(num_rows) {
+                let k1 = k1_fast.get(r);
                 let key = FixedKey {
                     k0,
                     k1,
@@ -4976,11 +4989,10 @@ impl WorkerState {
         // Non-null key slice fast path for general aggregates when agg cols are nullable/i64/other.
         if matches!(i32_src, Int32KeySource::Column(_))
             && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
-            && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
+            && let Some(k1_fast) = k1_col.as_fast_non_null_i32_col()
         {
-            for r in 0..num_rows {
-                let k0 = k0_vals[r];
-                let k1 = k1_vals[r];
+            for (r, &k0) in k0_vals.iter().enumerate().take(num_rows) {
+                let k1 = k1_fast.get(r);
                 let key = FixedKey {
                     k0,
                     k1,
@@ -7284,9 +7296,11 @@ fn stream_phase2_fixed(
             return;
         }
 
-        // Dedicated 1-hop 56-byte `FlatTagTable<Int64Int32CountSumAvgSlot>`
-        // fast path for high-cardinality `Q32` (`(i64, i32)` +
-        // `COUNT(*), SUM(i32), AVG(i32)`).
+        // Dedicated 1-hop 32-byte `FlatTagTable<Int64Int32CountSumAvgSlot>`
+        // fast path for high-cardinality non-null `Q32` (`(i64, i32)` +
+        // `COUNT(*), SUM(i32), AVG(i32)`). Automatically falls back per
+        // sub-bucket to `FixedHashTable` if any null key/value or `u32::MAX`
+        // count overflow is encountered.
         let is_q32_count_sum_avg = matches!(key_shape, KeyShape::Int64Int32 { .. })
             && matches!(
                 &agg_mode,
@@ -7316,19 +7330,23 @@ fn stream_phase2_fixed(
 
             for sb in 0..FIXED_SUB_BUCKETS {
                 q32_table.clear_for_reuse();
-                for shard in &shards {
+                let mut sb_needs_fallback = false;
+                'q32_shards: for shard in &shards {
                     match shard {
                         FixedPhase1Shard::Table { table: src, .. } => {
                             for e in &src.entries {
                                 if hash_to_sub_bucket(e.hash) == sb {
                                     let base = e.count_or_acc_idx;
-                                    q32_table.merge_slots(
+                                    if !q32_table.try_merge_slots(
                                         e.hash,
                                         e.key,
                                         src.acc_slots[base],
                                         src.acc_slots[base + 1],
                                         src.acc_slots[base + 2],
-                                    );
+                                    ) {
+                                        sb_needs_fallback = true;
+                                        break 'q32_shards;
+                                    }
                                 }
                             }
                         }
@@ -7340,13 +7358,16 @@ fn stream_phase2_fixed(
                             for e in &pre_table.entries {
                                 if hash_to_sub_bucket(e.hash) == sb {
                                     let base = e.count_or_acc_idx;
-                                    q32_table.merge_slots(
+                                    if !q32_table.try_merge_slots(
                                         e.hash,
                                         e.key,
                                         pre_table.acc_slots[base],
                                         pre_table.acc_slots[base + 1],
                                         pre_table.acc_slots[base + 2],
-                                    );
+                                    ) {
+                                        sb_needs_fallback = true;
+                                        break 'q32_shards;
+                                    }
                                 }
                             }
                             let rows = &sub_rows[sb];
@@ -7357,15 +7378,18 @@ fn stream_phase2_fixed(
                                     prefetch_slice_element(vals, (i + PREFETCH_LOOKAHEAD) * 2);
                                 }
                                 let v_base = i * 2;
-                                let (v0, v1) = if r.null_bits & 0x0c == 0 {
-                                    (Some(vals[v_base]), Some(vals[v_base + 1]))
-                                } else {
-                                    (
-                                        (r.null_bits & 0x04 == 0).then_some(vals[v_base]),
-                                        (r.null_bits & 0x08 == 0).then_some(vals[v_base + 1]),
+                                if r.null_bits != 0
+                                    || !q32_table.try_insert_row(
+                                        r.hash,
+                                        r.k0,
+                                        r.k1,
+                                        vals[v_base],
+                                        vals[v_base + 1],
                                     )
-                                };
-                                q32_table.insert_row(r.hash, r.fixed_key(), v0, v1);
+                                {
+                                    sb_needs_fallback = true;
+                                    break 'q32_shards;
+                                }
                                 processed += 1;
                                 if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
                                     tokio::task::consume_budget().await;
@@ -7382,56 +7406,158 @@ fn stream_phase2_fixed(
                             + top_k_accs.capacity() * size_of::<AccSlot>(),
                     )?;
                 }
-                if !q32_table.is_empty() {
-                    if let Some(tk) = top_k {
-                        if tk.sort_col_idx == key_shape.num_keys() && tk.limit <= TOP_K_HEAP_LIMIT {
-                            q32_table.top_k_count_entries(
-                                tk.limit,
-                                tk.descending,
-                                &mut top_k_entries,
-                                &mut top_k_accs,
-                            );
+                if !sb_needs_fallback {
+                    if !q32_table.is_empty() {
+                        if let Some(tk) = top_k {
+                            if tk.sort_col_idx == key_shape.num_keys()
+                                && tk.limit <= TOP_K_HEAP_LIMIT
+                            {
+                                q32_table.top_k_count_entries(
+                                    tk.limit,
+                                    tk.descending,
+                                    &mut top_k_entries,
+                                    &mut top_k_accs,
+                                );
+                            } else {
+                                q32_table.drain_to_entries(&mut sub_entries, &mut sub_accs);
+                                let top_idx = select_top_k_fixed(
+                                    &sub_entries,
+                                    &sub_accs,
+                                    &key_shape,
+                                    &agg_mode,
+                                    tk,
+                                );
+                                for idx in top_idx {
+                                    let e = sub_entries[idx];
+                                    let dst_base = top_k_accs.len();
+                                    let src_base = e.count_or_acc_idx;
+                                    top_k_accs
+                                        .extend_from_slice(&sub_accs[src_base..src_base + 3]);
+                                    top_k_entries.push(FixedEntry {
+                                        hash: e.hash,
+                                        key: e.key,
+                                        count_or_acc_idx: dst_base,
+                                    });
+                                }
+                            }
+                            reservation.try_resize(
+                                q32_table.allocated_bytes()
+                                    + sub_entries.capacity() * size_of::<FixedEntry>()
+                                    + sub_accs.capacity() * size_of::<AccSlot>()
+                                    + top_k_entries.capacity() * size_of::<FixedEntry>()
+                                    + top_k_accs.capacity() * size_of::<AccSlot>(),
+                            )?;
                         } else {
                             q32_table.drain_to_entries(&mut sub_entries, &mut sub_accs);
-                            let top_idx = select_top_k_fixed(
-                                &sub_entries,
-                                &sub_accs,
-                                &key_shape,
-                                &agg_mode,
-                                tk,
-                            );
-                            for idx in top_idx {
-                                let e = sub_entries[idx];
-                                let dst_base = top_k_accs.len();
-                                let src_base = e.count_or_acc_idx;
-                                top_k_accs.extend_from_slice(&sub_accs[src_base..src_base + 3]);
-                                top_k_entries.push(FixedEntry {
-                                    hash: e.hash,
-                                    key: e.key,
-                                    count_or_acc_idx: dst_base,
-                                });
+                            reservation.try_resize(
+                                q32_table.allocated_bytes()
+                                    + sub_entries.capacity() * size_of::<FixedEntry>()
+                                    + sub_accs.capacity() * size_of::<AccSlot>()
+                                    + top_k_entries.capacity() * size_of::<FixedEntry>()
+                                    + top_k_accs.capacity() * size_of::<AccSlot>(),
+                            )?;
+                            for chunk in sub_entries.chunks(OUTPUT_BATCH_ROWS) {
+                                let batch = materialize_fixed_batch(
+                                    chunk,
+                                    &sub_accs,
+                                    &key_shape,
+                                    &agg_mode,
+                                    &schema,
+                                )?;
+                                baseline.record_output(batch.num_rows());
+                                yield batch;
+                                tokio::task::consume_budget().await;
                             }
                         }
+                    }
+                    tokio::task::consume_budget().await;
+                    continue;
+                }
+
+                // Sub-bucket-scoped fallback for nullable inputs or `u32::MAX`
+                // count overflow; drop `fb` at the end of `sb` so subsequent
+                // sub-buckets stay on the packed 32-byte table.
+                q32_table = Int64Int32CountSumAvgTable::new();
+                sub_entries = Vec::new();
+                sub_accs = Vec::new();
+                let mut fb = FixedHashTable::new(&agg_mode);
+                let AggMode::General(ops) = &agg_mode else {
+                    unreachable!("is_q32_count_sum_avg requires AggMode::General");
+                };
+                for shard in &shards {
+                    match shard {
+                        FixedPhase1Shard::Table { table: src, .. } => {
+                            fold_fixed_table_sub_bucket(src, sb, &agg_mode, num_aggs, &mut fb);
+                        }
+                        FixedPhase1Shard::Scattered {
+                            pre_table,
+                            sub_rows,
+                            sub_vals: ScatterVals::I32 { sub_vals: vals_vec, .. },
+                        } => {
+                            fold_fixed_table_sub_bucket(
+                                pre_table, sb, &agg_mode, num_aggs, &mut fb,
+                            );
+                            let rows = &sub_rows[sb];
+                            let vals = &vals_vec[sb];
+                            for (i, r) in rows.iter().enumerate() {
+                                if i + PREFETCH_LOOKAHEAD < rows.len() {
+                                    fb.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
+                                    prefetch_slice_element(vals, (i + PREFETCH_LOOKAHEAD) * 2);
+                                }
+                                let idx = fb.get_or_insert(r.hash, r.fixed_key(), true);
+                                let base = fb.entries[idx].count_or_acc_idx;
+                                let v_base = i * 2;
+                                fb.acc_slots[base].val =
+                                    fb.acc_slots[base].val.wrapping_add(1);
+                                let v0 = (r.null_bits & 0x04 == 0).then(|| i64::from(vals[v_base]));
+                                let v1 =
+                                    (r.null_bits & 0x08 == 0).then(|| i64::from(vals[v_base + 1]));
+                                fb.acc_slots[base + 1].accumulate_row(ops[1], v0);
+                                fb.acc_slots[base + 2].accumulate_row(ops[2], v1);
+                                processed += 1;
+                                if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
+                                    tokio::task::consume_budget().await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    reservation.try_resize(
+                        fb.allocated_bytes()
+                            + top_k_entries.capacity() * size_of::<FixedEntry>()
+                            + top_k_accs.capacity() * size_of::<AccSlot>(),
+                    )?;
+                }
+                if !fb.is_empty() {
+                    if let Some(tk) = top_k {
+                        let top_idx = select_top_k_fixed(
+                            &fb.entries,
+                            &fb.acc_slots,
+                            &key_shape,
+                            &agg_mode,
+                            tk,
+                        );
+                        for idx in top_idx {
+                            let e = fb.entries[idx];
+                            let dst_base = top_k_accs.len();
+                            let src_base = e.count_or_acc_idx;
+                            top_k_accs.extend_from_slice(&fb.acc_slots[src_base..src_base + 3]);
+                            top_k_entries.push(FixedEntry {
+                                hash: e.hash,
+                                key: e.key,
+                                count_or_acc_idx: dst_base,
+                            });
+                        }
                         reservation.try_resize(
-                            q32_table.allocated_bytes()
-                                + sub_entries.capacity() * size_of::<FixedEntry>()
-                                + sub_accs.capacity() * size_of::<AccSlot>()
+                            fb.allocated_bytes()
                                 + top_k_entries.capacity() * size_of::<FixedEntry>()
                                 + top_k_accs.capacity() * size_of::<AccSlot>(),
                         )?;
                     } else {
-                        q32_table.drain_to_entries(&mut sub_entries, &mut sub_accs);
-                        reservation.try_resize(
-                            q32_table.allocated_bytes()
-                                + sub_entries.capacity() * size_of::<FixedEntry>()
-                                + sub_accs.capacity() * size_of::<AccSlot>()
-                                + top_k_entries.capacity() * size_of::<FixedEntry>()
-                                + top_k_accs.capacity() * size_of::<AccSlot>(),
-                        )?;
-                        for chunk in sub_entries.chunks(OUTPUT_BATCH_ROWS) {
+                        for chunk in fb.entries.chunks(OUTPUT_BATCH_ROWS) {
                             let batch = materialize_fixed_batch(
                                 chunk,
-                                &sub_accs,
+                                &fb.acc_slots,
                                 &key_shape,
                                 &agg_mode,
                                 &schema,
@@ -7442,6 +7568,11 @@ fn stream_phase2_fixed(
                         }
                     }
                 }
+                drop(fb);
+                reservation.try_resize(
+                    top_k_entries.capacity() * size_of::<FixedEntry>()
+                        + top_k_accs.capacity() * size_of::<AccSlot>(),
+                )?;
                 tokio::task::consume_budget().await;
             }
 
@@ -14626,9 +14757,12 @@ mod tests {
                 let h = hash_i64_i32(k0, k1, 0);
                 count_tbl.insert_count(h, key, cnt);
                 for r in 0..cnt {
-                    let v0 = Some(i32::try_from(r % 2).expect("fits"));
-                    let v1 = Some(1000 + k1);
-                    q32_tbl.insert_row(h, key, v0, v1);
+                    let v0 = i32::try_from(r % 2).expect("fits");
+                    let v1 = 1000 + k1;
+                    assert!(
+                        q32_tbl.try_insert_row(h, k0, k1, v0, v1),
+                        "non-null row under u32::MAX must insert into 32-byte Q32 table"
+                    );
                 }
             }
 
@@ -15186,6 +15320,489 @@ mod tests {
             canonical_sorted_rows(&v64_out),
             canonical_sorted_rows(&a64_out),
             "Int64 Constant+Dict agg inputs must match Arrow parity after scattering"
+        );
+    }
+
+    /// Verifies the packed 32-byte [`Int64Int32CountSumAvgSlot`] fast path and
+    /// its automatic fallbacks:
+    /// 1. `Dict`-encoded `ClientIP` hits `Q32_NON_NULL_FAST_PATH_HITS` and
+    ///    matches Arrow parity across 1-hop Phase 2.
+    /// 2. `u32::MAX` count overflow returns `false` from `try_insert_row` /
+    ///    `try_merge_slots` and falls back seamlessly in `stream_phase2_fixed`
+    ///    with exact `u64` counts.
+    /// 3. Nullable keys and nullable `SUM`/`AVG` inputs in `Scattered` shards
+    ///    fall back cleanly in `stream_phase2_fixed` and match Arrow parity.
+    #[tokio::test]
+    async fn vortex_agg_q32_packed_32b_slot_dict_key_overflow_and_nullable_fallback() {
+        use arrow::array::{Float64Array, Int16Array, Int32Array, Int64Array};
+        use vortex::array::arrays::{ConstantArray, DictArray};
+        use vortex::scalar::Scalar;
+
+        assert_eq!(size_of::<Int64Int32CountSumAvgSlot>(), 32);
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        let shape = KeyShape::Int64Int32 {
+            i64_col: 0,
+            i32_src: Int32KeySource::Column(1),
+            output_order: [KeySlot::Int64, KeySlot::Int32],
+        };
+        let mode = AggMode::General(vec![
+            AggOp::CountStar,
+            AggOp::Sum {
+                col_idx: 2,
+                input_type: IntInputType::Int16,
+            },
+            AggOp::Avg {
+                col_idx: 3,
+                input_type: IntInputType::Int16,
+            },
+        ]);
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, true),
+            Field::new("ClientIP", DataType::Int32, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+        ]));
+
+        // 1. Dict-encoded ClientIP must hit Q32_NON_NULL_FAST_PATH_HITS.
+        let n = 6_000_usize;
+        let watch_ids: Vec<i64> = (0..n)
+            .map(|i| i64::try_from(i % 2_500).expect("fits").wrapping_mul(997))
+            .collect();
+        let ip_dict_vals: Vec<i32> = vec![10_001, 10_002, 10_003, 10_004, 10_005];
+        let ip_codes: Vec<u16> = (0..n)
+            .map(|i| u16::try_from(i % ip_dict_vals.len()).expect("fits"))
+            .collect();
+        let ip_expanded: Vec<i32> = ip_codes
+            .iter()
+            .map(|&c| ip_dict_vals[usize::from(c)])
+            .collect();
+        let res_vals: Vec<i16> = (0..n)
+            .map(|i| i16::try_from(800 + (i % 4) * 200).expect("fits"))
+            .collect();
+
+        let dict_ip_chunk = StructArray::try_new(
+            ["WatchID", "ClientIP", "IsRefresh", "ResolutionWidth"].into(),
+            vec![
+                PrimitiveArray::from_iter(watch_ids.clone()).into_array(),
+                DictArray::try_new(
+                    PrimitiveArray::from_iter(ip_codes).into_array(),
+                    PrimitiveArray::from_iter(ip_dict_vals).into_array(),
+                )
+                .expect("ip dict")
+                .into_array(),
+                ConstantArray::new(Scalar::from(1_i16), n).into_array(),
+                PrimitiveArray::from_iter(res_vals.clone()).into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("dict ip chunk")
+        .into_array();
+
+        let before_hits = Q32_NON_NULL_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        let mut w_dict = WorkerState::new(&shape, &mode, 1, 1, &task_ctx, 0);
+        w_dict
+            .ingest_batch(
+                VortexScanBatch::Vortex(dict_ip_chunk),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("dict ip ingest");
+        w_dict.finish(&mode).expect("dict ip finish");
+        let after_hits = Q32_NON_NULL_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        assert!(
+            after_hits >= before_hits + n as u64,
+            "Dict ClientIP must hit Q32_NON_NULL_FAST_PATH_HITS (delta={})",
+            after_hits - before_hits
+        );
+
+        let arrow_dict_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, false),
+            Field::new("ClientIP", DataType::Int32, false),
+            Field::new("IsRefresh", DataType::Int16, false),
+            Field::new("ResolutionWidth", DataType::Int16, false),
+        ]));
+        let arrow_dict_batch = RecordBatch::try_new(
+            arrow_dict_schema,
+            vec![
+                Arc::new(Int64Array::from(watch_ids)),
+                Arc::new(Int32Array::from(ip_expanded)),
+                Arc::new(Int16Array::from(vec![1_i16; n])),
+                Arc::new(Int16Array::from(res_vals)),
+            ],
+        )
+        .expect("arrow dict batch");
+        let mut w_arrow_dict = WorkerState::new(&shape, &mode, 1, 1, &task_ctx, 1);
+        w_arrow_dict
+            .ingest_batch(
+                VortexScanBatch::Arrow(arrow_dict_batch),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("arrow dict ingest");
+        w_arrow_dict.finish(&mode).expect("arrow dict finish");
+
+        let top_k = Some(TopKSpec {
+            sort_col_idx: 2,
+            descending: true,
+            nulls_first: false,
+            limit: 10,
+        });
+        let (v_dict_out, a_dict_out) = match (w_dict, w_arrow_dict) {
+            (WorkerState::Fixed { shards: vs, .. }, WorkerState::Fixed { shards: as_, .. }) => {
+                let vb: Vec<RecordBatch> = stream_phase2_fixed(
+                    vs,
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    0,
+                    BaselineMetrics::new(&metrics, 0),
+                )
+                .try_collect()
+                .await
+                .expect("vortex dict ip p2");
+                let ab: Vec<RecordBatch> = stream_phase2_fixed(
+                    as_,
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    1,
+                    BaselineMetrics::new(&metrics, 1),
+                )
+                .try_collect()
+                .await
+                .expect("arrow dict ip p2");
+                (vb, ab)
+            }
+            _ => unreachable!("expected Fixed worker state"),
+        };
+        assert_eq!(
+            canonical_sorted_rows(&v_dict_out),
+            canonical_sorted_rows(&a_dict_out),
+            "Dict ClientIP 32-byte 1-hop Phase 2 Top-K must match Arrow"
+        );
+
+        // 2. Unit & Phase 2 u32::MAX overflow fallback.
+        let mut tbl = Int64Int32CountSumAvgTable::new();
+        let k_ovf = FixedKey::from_i64_i32(Some(42), Some(7));
+        let h_ovf = hash_i64_i32(42, 7, 0);
+        let max_u32 = u64::from(u32::MAX);
+        assert!(
+            tbl.try_merge_slots(
+                h_ovf,
+                k_ovf,
+                AccSlot {
+                    val: max_u32,
+                    count: 0,
+                },
+                AccSlot {
+                    val: max_u32,
+                    count: max_u32,
+                },
+                AccSlot {
+                    val: (max_u32 as f64).to_bits(),
+                    count: max_u32,
+                },
+            ),
+            "exact u32::MAX count must fit in 32-byte slot"
+        );
+        assert!(
+            !tbl.try_insert_row(h_ovf, 42, 7, 1, 1),
+            "incrementing past u32::MAX must return false for fallback"
+        );
+        assert!(
+            !tbl.try_merge_slots(
+                h_ovf,
+                k_ovf,
+                AccSlot {
+                    val: max_u32 + 1,
+                    count: 0,
+                },
+                AccSlot {
+                    val: max_u32 + 1,
+                    count: max_u32 + 1,
+                },
+                AccSlot {
+                    val: ((max_u32 + 1) as f64).to_bits(),
+                    count: max_u32 + 1,
+                },
+            ),
+            "merging count > u32::MAX must return false for fallback"
+        );
+
+        // End-to-end stream_phase2_fixed overflow fallback with a `Scattered` shard
+        // (`any_scattered == true`) so the packed 32-byte table genuinely enters,
+        // accumulates a companion key `k_keep` in the same sub-bucket, overflows on
+        // `k_ovf` (`u32::MAX + 5`), replays all rows in that sub-bucket into
+        // `FixedHashTable`, and still processes `k_other` in another sub-bucket.
+        let sb_ovf = hash_to_sub_bucket(h_ovf);
+        let (keep_k0, keep_k1) = (1_i64..10_000)
+            .map(|k| (k, 11_i32))
+            .find(|&(k0, k1)| k0 != 42 && hash_to_sub_bucket(hash_i64_i32(k0, k1, 0)) == sb_ovf)
+            .expect("find companion key in same sub-bucket");
+        let h_keep = hash_i64_i32(keep_k0, keep_k1, 0);
+        let k_keep = FixedKey::from_i64_i32(Some(keep_k0), Some(keep_k1));
+
+        let (other_k0, other_k1) = (1_i64..10_000)
+            .map(|k| (k, 22_i32))
+            .find(|&(k0, k1)| hash_to_sub_bucket(hash_i64_i32(k0, k1, 0)) != sb_ovf)
+            .expect("find key in different sub-bucket");
+        let h_other = hash_i64_i32(other_k0, other_k1, 0);
+        let sb_other = hash_to_sub_bucket(h_other);
+
+        let mut pre = FixedHashTable::new(&mode);
+        let idx_keep = pre.get_or_insert(h_keep, k_keep, true);
+        let base_keep = pre.entries[idx_keep].count_or_acc_idx;
+        pre.acc_slots[base_keep] = AccSlot { val: 3, count: 0 };
+        pre.acc_slots[base_keep + 1] = AccSlot { val: 30, count: 3 };
+        pre.acc_slots[base_keep + 2] = AccSlot {
+            val: 60.0_f64.to_bits(),
+            count: 3,
+        };
+        let idx_ovf = pre.get_or_insert(h_ovf, k_ovf, true);
+        let base_ovf = pre.entries[idx_ovf].count_or_acc_idx;
+        pre.acc_slots[base_ovf] = AccSlot {
+            val: max_u32,
+            count: 0,
+        };
+        pre.acc_slots[base_ovf + 1] = AccSlot {
+            val: max_u32,
+            count: max_u32,
+        };
+        pre.acc_slots[base_ovf + 2] = AccSlot {
+            val: ((max_u32 as f64) * 2.0).to_bits(),
+            count: max_u32,
+        };
+
+        let mut sub_rows: Vec<Vec<FixedScatterRow>> =
+            (0..FIXED_SUB_BUCKETS).map(|_| Vec::new()).collect();
+        let mut sub_vals: Vec<Vec<i32>> = (0..FIXED_SUB_BUCKETS).map(|_| Vec::new()).collect();
+        // 2 scattered rows for k_keep BEFORE overflow, then 5 scattered rows for k_ovf
+        // (first one overflows u32::MAX -> triggers replay of pre_table + sub_rows[sb_ovf]).
+        for _ in 0..2 {
+            sub_rows[sb_ovf].push(FixedScatterRow {
+                hash: h_keep,
+                k0: keep_k0,
+                k1: keep_k1,
+                count: 1,
+                null_bits: 0,
+            });
+            sub_vals[sb_ovf].extend_from_slice(&[5, 20]);
+        }
+        for _ in 0..5 {
+            sub_rows[sb_ovf].push(FixedScatterRow {
+                hash: h_ovf,
+                k0: 42,
+                k1: 7,
+                count: 1,
+                null_bits: 0,
+            });
+            sub_vals[sb_ovf].extend_from_slice(&[1, 2]);
+        }
+        for _ in 0..2 {
+            sub_rows[sb_other].push(FixedScatterRow {
+                hash: h_other,
+                k0: other_k0,
+                k1: other_k1,
+                count: 1,
+                null_bits: 0,
+            });
+            sub_vals[sb_other].extend_from_slice(&[7, 14]);
+        }
+
+        let ovf_batches: Vec<RecordBatch> = stream_phase2_fixed(
+            vec![FixedPhase1Shard::Scattered {
+                pre_table: Box::new(pre),
+                sub_rows,
+                sub_vals: ScatterVals::I32 {
+                    sub_vals,
+                    stride: 2,
+                },
+            }],
+            Vec::new(),
+            shape.clone(),
+            mode.clone(),
+            None,
+            Arc::clone(&out_schema),
+            Arc::clone(&task_ctx),
+            2,
+            BaselineMetrics::new(&metrics, 2),
+        )
+        .try_collect()
+        .await
+        .expect("overflow fallback p2");
+
+        let mut got_ovf: std::collections::HashMap<(i64, i32), (i64, i64, f64)> =
+            std::collections::HashMap::new();
+        for b in &ovf_batches {
+            let k0_arr = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("k0");
+            let k1_arr = b
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("k1");
+            let c_arr = b
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count");
+            let s_arr = b
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum");
+            let a_arr = b
+                .column(4)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .expect("avg");
+            for r in 0..b.num_rows() {
+                got_ovf.insert(
+                    (k0_arr.value(r), k1_arr.value(r)),
+                    (c_arr.value(r), s_arr.value(r), a_arr.value(r)),
+                );
+            }
+        }
+        assert_eq!(
+            got_ovf.len(),
+            3,
+            "expected exactly 3 groups across sub-buckets"
+        );
+        let expected_c = i64::try_from(max_u32 + 5).expect("fits i64");
+        let (ovf_c, ovf_s, ovf_a) = got_ovf[&(42, 7)];
+        assert_eq!(ovf_c, expected_c);
+        assert_eq!(ovf_s, expected_c);
+        assert!((ovf_a - 2.0).abs() < 1e-9, "expected avg=2.0, got {ovf_a}");
+        let (keep_c, keep_s, keep_a) = got_ovf[&(keep_k0, keep_k1)];
+        assert_eq!(keep_c, 5);
+        assert_eq!(keep_s, 40);
+        assert!(
+            (keep_a - 20.0).abs() < 1e-9,
+            "expected avg=20.0, got {keep_a}"
+        );
+        let (other_c, other_s, other_a) = got_ovf[&(other_k0, other_k1)];
+        assert_eq!(other_c, 2);
+        assert_eq!(other_s, 14);
+        assert!(
+            (other_a - 14.0).abs() < 1e-9,
+            "expected avg=14.0, got {other_a}"
+        );
+
+        // 3. Nullable keys + nullable SUM/AVG inputs in Scattered shards must fall back cleanly.
+        let n_null = 12_000_usize;
+        let null_watch: Vec<Option<i64>> = (0..n_null)
+            .map(|i| {
+                if i % 500 == 0 {
+                    None
+                } else {
+                    Some(i64::try_from(i % 5_500).expect("fits"))
+                }
+            })
+            .collect();
+        let null_ip: Vec<Option<i32>> = (0..n_null)
+            .map(|i| {
+                if i % 700 == 0 {
+                    None
+                } else {
+                    Some(i32::try_from((i % 5_500) % 1000).expect("fits"))
+                }
+            })
+            .collect();
+        let null_refresh: Vec<Option<i16>> = (0..n_null)
+            .map(|i| if i % 3 == 0 { None } else { Some(1) })
+            .collect();
+        let null_res: Vec<Option<i16>> = (0..n_null)
+            .map(|i| if i % 4 == 0 { None } else { Some(1920) })
+            .collect();
+        let nullable_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, true),
+            Field::new("ClientIP", DataType::Int32, true),
+            Field::new("IsRefresh", DataType::Int16, true),
+            Field::new("ResolutionWidth", DataType::Int16, true),
+        ]));
+        let nullable_batch = RecordBatch::try_new(
+            nullable_schema,
+            vec![
+                Arc::new(Int64Array::from(null_watch)),
+                Arc::new(Int32Array::from(null_ip)),
+                Arc::new(Int16Array::from(null_refresh)),
+                Arc::new(Int16Array::from(null_res)),
+            ],
+        )
+        .expect("nullable batch");
+
+        let mut w_null = WorkerState::new(&shape, &mode, 1, 1, &task_ctx, 3);
+        w_null
+            .ingest_batch(
+                VortexScanBatch::Arrow(nullable_batch.clone()),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("nullable ingest");
+        w_null.finish(&mode).expect("nullable finish");
+
+        // Reference via DataFusion SQL over the same RecordBatch.
+        let ref_ctx = SessionContext::new();
+        ref_ctx
+            .register_batch("hits", nullable_batch)
+            .expect("register nullable");
+        let ref_batches = ref_ctx
+            .sql(r#"SELECT "WatchID", "ClientIP", COUNT(*) AS c, SUM("IsRefresh") AS s, AVG("ResolutionWidth") AS a FROM hits GROUP BY "WatchID", "ClientIP""#)
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+
+        let null_out = match w_null {
+            WorkerState::Fixed { shards, .. } => {
+                assert!(
+                    shards
+                        .iter()
+                        .any(|s| matches!(s, FixedPhase1Shard::Scattered { .. })),
+                    "nullable Q32 test must enter Scattered mode to exercise Phase 2 fallback"
+                );
+                stream_phase2_fixed(
+                    shards,
+                    Vec::new(),
+                    shape,
+                    mode,
+                    None,
+                    out_schema,
+                    task_ctx,
+                    3,
+                    BaselineMetrics::new(&metrics, 3),
+                )
+                .try_collect::<Vec<RecordBatch>>()
+                .await
+                .expect("nullable fallback p2")
+            }
+            _ => unreachable!("expected Fixed worker state"),
+        };
+        assert_eq!(
+            canonical_sorted_rows(&null_out),
+            canonical_sorted_rows(&ref_batches),
+            "nullable Q32 Phase 2 fallback must match DataFusion SQL reference exactly"
         );
     }
 }

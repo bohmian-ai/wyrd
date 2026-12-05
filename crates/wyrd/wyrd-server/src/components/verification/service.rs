@@ -75,7 +75,7 @@ mod evidence;
 mod feedback;
 mod inspection;
 
-pub(crate) use inspection::Presented;
+pub(crate) use inspection::{InputDownload, Presented};
 
 /// Audit operation of a binding status read.
 const GET_BINDING: &str = "verification.binding.read";

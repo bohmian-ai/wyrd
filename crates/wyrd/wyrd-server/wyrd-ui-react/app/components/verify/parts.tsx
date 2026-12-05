@@ -4,7 +4,7 @@
  * ActionNote. Markup and class names follow the Svelte sources; the styles
  * live in `verify.css` under `.wyrd-verify`.
  */
-import { useMemo, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { EXECUTION_MARKS, type Problem } from 'wyrd-ai-ui/loaders';
 import type { ActionState } from 'wyrd-ai-ui/contract';
 import { tokenize, type GutterLine, type Language } from 'wyrd-ai-ui/highlight';
@@ -127,5 +127,44 @@ export function ActionButton({
       </button>
       <ActionNote state={state} />
     </span>
+  );
+}
+
+/** Copy `text` to the clipboard and say so on the control; a refused clipboard says that instead. */
+export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+  const [said, setSaid] = useState<string>();
+  async function copy() {
+    setSaid(await navigator.clipboard.writeText(text).then(() => 'Copied', () => 'Copy refused'));
+    setTimeout(() => setSaid(undefined), 1500);
+  }
+  return (
+    <button type="button" className="tool copy" onClick={copy} aria-live="polite">
+      {said ?? label}
+    </button>
+  );
+}
+
+/** One row of tabs. The owner holds the selected tab and renders its content. */
+export function Tabs<T extends string>({ label, tabs, value, onChange, small = false }: { label: string; tabs: readonly { readonly id: T; readonly label: string; readonly count?: number | string }[]; value: T; onChange: (id: T) => void; small?: boolean }) {
+  return (
+    <div className={small ? 'tabs small' : 'tabs'} role="tablist" aria-label={label}>
+      {tabs.map((tab) => (
+        <button key={tab.id} type="button" role="tab" data-tab={tab.id} aria-selected={tab.id === value} onClick={() => onChange(tab.id)}>
+          {tab.label}
+          {tab.count !== undefined && <span className="count">{tab.count}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A disclosure that draws its content only once opened, so a large value costs nothing until it is read. */
+export function Disclosure({ summary, open: opened = false, children }: { summary: ReactNode; open?: boolean; children: ReactNode }) {
+  const [open, setOpen] = useState(opened);
+  return (
+    <details className="disclosure" open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary>{summary}</summary>
+      {open && children}
+    </details>
   );
 }

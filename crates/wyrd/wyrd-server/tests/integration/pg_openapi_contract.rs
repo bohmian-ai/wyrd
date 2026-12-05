@@ -1829,6 +1829,10 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
             ("/v1/verification/executions/{execution_id}/feedback", "get"),
             ("/v1/verification/executions/{execution_id}/feedback", "put"),
             (
+                "/v1/verification/executions/{execution_id}/inputs/{slot}/download",
+                "get"
+            ),
+            (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"
             ),

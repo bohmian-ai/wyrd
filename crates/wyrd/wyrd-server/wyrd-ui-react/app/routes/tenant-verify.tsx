@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useLoaderData, useNavigate } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
@@ -24,6 +24,7 @@ import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
+import { Filter } from 'lucide-react';
 import { cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
 
@@ -94,6 +95,7 @@ export default function TenantVerify() {
   const data = useLoaderData<typeof loader>();
   const navigate = useNavigate();
   const themeMode = useThemeMode();
+  const [filtersOpen, setFiltersOpen] = useState(true);
 
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
@@ -284,14 +286,26 @@ export default function TenantVerify() {
                   </button>
                 ))}
               </span>
+              <button
+                type="button"
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((o) => !o)}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1.5 rounded-[2px] border px-2.5 text-[12px] text-[var(--text)] cursor-pointer',
+                  filtersOpen ? 'border-[var(--selected-border)] bg-[var(--selected)]' : 'border-[var(--border)] bg-[var(--surface)]'
+                )}
+              >
+                <Filter className="h-3 w-3" />
+                Filters{current.where.length ? ` · ${current.where.length}` : ''}
+              </button>
               {totalExecutions !== undefined && (
                 <span className="ml-auto text-[var(--muted)]">{totalExecutions.toLocaleString('en-US')} executions</span>
               )}
             </div>
 
             {/* Split: 1:1 FacetRail + 1:1 RecordTable with working row click */}
-            <div className="grid grid-cols-1 items-start gap-4 min-[721px]:grid-cols-[minmax(180px,220px)_minmax(0,1fr)]">
-              <div className="space-y-3">
+            <div className={cn('grid grid-cols-1 items-start gap-4', filtersOpen && 'min-[721px]:grid-cols-[minmax(180px,220px)_minmax(0,1fr)]')}>
+              <div className="space-y-3" hidden={!filtersOpen}>
                 {combinedRail && (
                   <LiveFacetRail
                     rail={combinedRail}

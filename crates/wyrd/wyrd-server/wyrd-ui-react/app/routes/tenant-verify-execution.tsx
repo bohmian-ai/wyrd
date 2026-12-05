@@ -1,35 +1,61 @@
 /**
- * One exact verification execution: breadcrumb, refresh and copy link, then
- * the shared inspector. The URL holds the selected node, invocation attempt,
- * output and details, so reload, a copied link and Back restore the same
- * selection; refresh rereads recorded state and keeps the graph where it is.
+ * One exact verification execution: breadcrumb, refresh, copy link and
+ * cancel, then the workbench. The loader reads the execution once, completed
+ * details included. The link holds the tab, the selected node, invocation
+ * attempt, output and finding, so reload, a copied link and Back restore the
+ * same view; changing the selection only navigates and reads nothing again.
+ * Refresh rereads recorded state and keeps the view where it is.
  */
 import { useRef, useState } from 'react';
-import { useLoaderData, useNavigate, useRevalidator } from 'react-router';
-import type { LoaderFunctionArgs } from 'react-router';
-import type { ActionIntent, ActionState } from 'wyrd-ai-ui/contract';
+import { useLoaderData, useNavigate, useRevalidator, useSearchParams } from 'react-router';
+import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
+import { failed, type ActionIntent, type ActionState } from 'wyrd-ai-ui/contract';
+import { EXECUTION_PAGE, settled } from 'wyrd-ai-ui/execution';
 import { loadPanel, validateIntent, type ExecutionInput, type Problem, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { readExecution, writeExecution } from '$lib/verify-host';
-import { ActionButton, EmptyState } from '~/components/verify/parts';
-import { VerificationExecution } from '~/components/verify/VerificationExecution';
+import { ActionButton, ActionNote, EmptyState } from '~/components/verify/parts';
+import { VerificationExecution, type ExecutionSelection, type ExecutionTab, type InspectorView } from '~/components/verify/VerificationExecution';
 import { requireTenantSession } from '~/server/session';
 
+/** The server's answer for an execution that ran directly: it has a result and no queued record, so no recorded progress. */
+const NOT_QUEUED = 'WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND';
+/** The link parameters that change what the loader reads; every other one only selects what is drawn. */
+const READS = ['invocations', 'publications', 'details'] as const;
+
+/**
+ * Read the execution once: status, definition, publications, completed
+ * details (unless the link says `details=0`), and recorded progress. The
+ * shared loader skips progress for a judged execution, so one further read
+ * adds it: the pipeline marks every step and lists its attempts wherever the
+ * reader lands. Nothing here depends on the selected node, tab or finding.
+ */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const executionId = params.executionId ?? '';
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const loaded = await loadPanel('VerificationExecution', readExecution(executionId, url.searchParams), {
-    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
-    signal: request.signal,
-  });
-  return {
-    tenantKey,
-    executionId,
-    problem: 'code' in loaded ? (loaded as Problem) : undefined,
-    execution: 'code' in loaded ? undefined : (loaded as VerificationExecutionProps),
-  };
+  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+  const page = Object.fromEntries(['invocations', 'publications'].flatMap((name) => (url.searchParams.get(name) ? [[name, url.searchParams.get(name)]] : [])));
+  const loaded = await loadPanel('VerificationExecution', { executionId, node: 'outputs', ...(url.searchParams.get('details') === '0' ? {} : { details: true }), ...page }, { executor, signal: request.signal });
+  if ('code' in loaded) return { tenantKey, executionId, problem: loaded as Problem, result: undefined };
+  let result = (loaded as VerificationExecutionProps).result;
+  if (result.state === 'populated' && !result.data.invocations) {
+    const [read] = await executor.run([{ op: 'verification.list_invocations', execution_id: executionId, limit: EXECUTION_PAGE }], request.signal);
+    if (read.ok) result = { ...result, data: { ...result.data, invocations: { state: 'populated', data: read.value } } };
+    else if (read.problem.code !== NOT_QUEUED) result = { ...result, data: { ...result.data, invocations: failed(read.problem) } };
+  }
+  return { tenantKey, executionId, problem: undefined, result };
 }
+
+/** A selection change reads nothing again; a page cursor, an explicit refresh and a write do. */
+export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+  if (formMethod || currentUrl.pathname !== nextUrl.pathname || currentUrl.search === nextUrl.search) return defaultShouldRevalidate;
+  return READS.some((name) => currentUrl.searchParams.get(name) !== nextUrl.searchParams.get(name));
+}
+
+const TABS: readonly ExecutionTab[] = ['review', 'pipeline', 'requirements', 'artifacts'];
+const VIEWS: readonly InspectorView[] = ['output', 'inputs', 'artifacts', 'declaration'];
+const among = <T extends string>(all: readonly T[], value: string | null) => all.find((each) => each === value);
 
 export const meta = ({ params }: { params: { executionId?: string } }) => [{ title: `${params.executionId ?? ''} · Verify · Wyrd` }];
 
@@ -43,8 +69,20 @@ export default function TenantVerifyExecution() {
   const data = useLoaderData<typeof loader>();
   const routerNavigate = useNavigate();
   const revalidator = useRevalidator();
+  const [params] = useSearchParams();
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const here = `${base}/verify/executions/${encodeURIComponent(data.executionId)}`;
+  /** What the link selects, read from the link alone: the loader never sees it. */
+  const { executionId: _id, details: _details, invocations, publications, ...chosen } = readExecution(data.executionId, params) as unknown as ExecutionInput;
+  const selection: ExecutionSelection = { ...chosen, tab: among(TABS, params.get('tab')), view: among(VIEWS, params.get('view')) };
+  /** The link for `next`, keeping the page cursors and a `details=0` the reader asked for. */
+  function linkTo({ tab, view, ...next }: ExecutionSelection, page: Pick<ExecutionInput, 'invocations' | 'publications'> = {}): string {
+    const search = new URLSearchParams(writeExecution({ ...next, invocations, publications, ...page }));
+    if (tab) search.set('tab', tab);
+    if (view) search.set('view', view);
+    if (params.get('details') === '0') search.set('details', '0');
+    return search.size ? `${here}?${search}` : here;
+  }
   const [actions, setActions] = useState<Record<string, ActionState>>({});
   const set = (name: string, state?: ActionState) =>
     setActions((all) => {
@@ -136,7 +174,7 @@ export default function TenantVerifyExecution() {
         () => true,
         () => false,
       );
-      const result = latest.current.execution?.result;
+      const result = latest.current.result;
       const shown = read && result?.state === 'populated' ? result.data.status.approvals?.find((each) => each.approval_id === input.approval_id) : undefined;
       if (response?.ok && typeof body?.status === 'string')
         return { state: 'success', message: `Accepted by the server: ${body.status} ${input.approval_id} (decided by ${body.actor_id} at ${body.decided_at}). The same execution continues; no new work was started.` };
@@ -176,13 +214,13 @@ export default function TenantVerifyExecution() {
   function onaction(intent: ActionIntent) {
     const valid = validateIntent('VerificationExecution', intent);
     if ('code' in valid) return set(intent.name, { state: 'error', problem: valid });
-    const shown = data.execution?.input;
     const input = valid.input as Record<string, unknown>;
     switch (valid.name) {
-      case 'execution.select':
-        return void navigate(valid.name, `${here}${writeExecution(input as Omit<ExecutionInput, 'executionId'>)}`);
-      case 'execution.page':
-        return void navigate(valid.name, `${here}${writeExecution({ ...shown, ...input })}`);
+      case 'execution.page': {
+        // A cursor of the execution's own pages rereads it; a member or reviewer page is the selection's own read.
+        const { invocations: nextInvocations, publications: nextPublications, ...own } = input as Pick<ExecutionInput, 'invocations' | 'publications' | 'members' | 'feedback'>;
+        return void navigate(valid.name, linkTo({ ...selection, ...own }, { ...(nextInvocations && { invocations: nextInvocations }), ...(nextPublications && { publications: nextPublications }) }));
+      }
       case 'execution.open':
         return void navigate(valid.name, `${base}/verify/executions/${encodeURIComponent(input.execution_id as string)}`, true);
       case 'card.open':
@@ -196,17 +234,10 @@ export default function TenantVerifyExecution() {
         return void decide(input as Parameters<typeof decide>[0]);
       case 'finding.feedback':
         return void feedback(input as Parameters<typeof feedback>[0]);
-      case 'publication.download': {
-        const producer = input.producer as NonNullable<ExecutionInput['producer']>;
-        const query = new URLSearchParams({ step: input.step_id as string, name: input.name as string, attempt: String(producer.attempt) });
-        if (producer.item_index != null) query.set('item', String(producer.item_index));
-        if (producer.iteration_index != null) query.set('iteration', String(producer.iteration_index));
-        if (typeof input.path === 'string') query.set('path', input.path);
-        // An attachment response leaves this page in place.
-        return void window.open(`${here}/download?${query}`, '_self');
-      }
     }
   }
+
+  const status = data.result?.state === 'populated' ? data.result.data.status.status : undefined;
 
   return (
     <div className="wyrd-verify">
@@ -219,10 +250,24 @@ export default function TenantVerifyExecution() {
         <span className="tools">
           <ActionButton variant="link" label="Refresh" state={actions.refresh} onClick={refresh} />
           <ActionButton variant="link" lead="⧉" label="Copy link" state={actions.copy} onClick={copy} />
+          {status && !settled(status) ? <ActionButton variant="link" label="Cancel" state={actions['execution.cancel']} onClick={() => void cancel()} /> : <ActionNote state={actions['execution.cancel']} />}
         </span>
       </header>
       <div className="content">
-        {data.problem ? <EmptyState state="error" problem={data.problem} /> : data.execution ? <VerificationExecution {...data.execution} actions={actions} onaction={onaction} /> : null}
+        {data.problem ? (
+          <EmptyState state="error" problem={data.problem} />
+        ) : data.result ? (
+          <VerificationExecution
+            executionId={data.executionId}
+            base={here}
+            result={data.result}
+            selection={selection}
+            detailsOff={params.get('details') === '0'}
+            actions={actions}
+            onaction={onaction}
+            onselect={(next) => void routerNavigate(linkTo(next), { preventScrollReset: true })}
+          />
+        ) : null}
       </div>
     </div>
   );

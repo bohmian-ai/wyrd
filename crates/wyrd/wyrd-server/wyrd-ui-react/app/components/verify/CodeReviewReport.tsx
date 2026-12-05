@@ -1,21 +1,21 @@
 /**
- * React port of `CodeReviewReport.svelte` and `FindingFeedback.svelte`.
- *
- * The code review report the server selected from one completed execution's
- * retained step outputs, read as review content: summary, per-severity counts
- * and coverage, then expandable findings with their explanation, retained
- * source excerpts, remediation, unapplied suggestion and how GitHub delivery
- * prepares them. Which output is the report, where each anchor's lines are
- * retained and how a finding is placed on GitHub are the server's inspection;
- * this view only slices the referenced text. Severity describes a finding and
- * is never the verdict.
+ * The code review workbench: the report the server selected from one
+ * completed execution's retained step outputs, read the way a reviewer
+ * triages it. A summary and filter bar, a navigator of findings by file or
+ * severity, and one focused finding at a time with its retained source first,
+ * then the suggested change, the explanation, the remediation and the
+ * reader's feedback. Which output is the report, where each anchor's lines
+ * are retained and how a finding is placed on GitHub are the server's
+ * inspection; this view only slices the referenced text. Severity describes a
+ * finding and is never the verdict.
  */
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { CardTypes } from 'wyrd-ai';
 import type { ActionProps } from 'wyrd-ai-ui/contract';
 import type { Part } from 'wyrd-ai-ui/execution';
 import { LANGUAGES, languageOfPath, type GutterLine } from 'wyrd-ai-ui/highlight';
-import { ActionNote, Code } from './parts';
+import { useResource } from './artifacts';
+import { ActionNote, Code, CopyButton, Tabs } from './parts';
 
 const FEEDBACK = 'finding.feedback';
 const ASSESSMENTS: Record<CardTypes.FindingAssessment, string> = { correct: 'Correct', incorrect: 'Incorrect', not_actionable: 'Not actionable' };
@@ -225,6 +225,7 @@ function FindingFeedback({ execution_id, target, page, actions = {}, onaction }:
 }
 
 const SEVERITY: Record<CardTypes.Severity, string> = { critical: '■', high: '▲', medium: '◆', low: '○' };
+const SEVERITIES = Object.keys(SEVERITY) as CardTypes.Severity[];
 /** Why an anchor's lines are not in retained source, for a reader. */
 const REFUSED: Record<CardTypes.AnchorProblemReason, string> = {
   anchor_commit_mismatch: 'the anchor names another commit than the reviewed source',
@@ -234,6 +235,7 @@ const REFUSED: Record<CardTypes.AnchorProblemReason, string> = {
 };
 /** The most characters of the raw report drawn. */
 const RAW = 65_536;
+const UNPLACED = 'No source location';
 
 const where = (source: CardTypes.ReportSource) => (source.item == null ? `steps.${source.step}.output` : `steps.${source.step}.output[${source.item}]`);
 const range = (anchor: CardTypes.SourceAnchor) => (anchor.start_line === anchor.end_line ? `${anchor.start_line}` : `${anchor.start_line}–${anchor.end_line}`);
@@ -262,329 +264,419 @@ interface ExcerptLine {
 }
 type Excerpt = { readonly why: string; readonly lines?: undefined } | { readonly ref: string; readonly lines: ExcerptLine[]; readonly changed: boolean };
 
-interface CodeReviewReportProps extends ActionProps {
-  /** The execution's completed details, with the server's review inspection. */
-  details: CardTypes.VerificationDetails;
-  /** The finding open in the report. */
-  finding?: string;
-  /** Feedback on the open finding. */
-  feedback?: Part<CardTypes.FindingFeedbackPage>;
-  /** Open a finding (or none), or a step's completed value that returns to `finding`. */
-  onselect: (next: { node: string; finding?: string }) => void;
+/**
+ * The excerpt of `anchor` the server places in retained source: its lines
+ * and two either side, cut from the referenced text. A refusal is kept as
+ * the server recorded it and never moved to another line.
+ */
+function excerpt(steps: readonly CardTypes.StepResult[], found: CardTypes.FindingInspection | undefined, role: CardTypes.AnchorRole, index: number, anchor: CardTypes.SourceAnchor): Excerpt {
+  const source = found?.anchors.find((each) => each.role === role && each.index === index)?.source;
+  if (!source) return { why: 'The server did not place this anchor in retained source.' };
+  if (source.state === 'refused') return { why: `No excerpt: ${REFUSED[source.reason]} (${source.reason}). The anchor is kept exactly as recorded.` };
+  const text = at(steps.find((each) => each.id === source.step)?.output, source.pointer);
+  if (text === undefined) return { why: 'No excerpt: the retained source text is not in these completed details.' };
+  const all = text.replace(/\n$/, '').split('\n');
+  const last = source.first_line + all.length - 1;
+  const from = Math.max(source.first_line, anchor.start_line - 2);
+  const to = Math.min(last, anchor.end_line + 2);
+  const lines = all.slice(from - source.first_line, to - source.first_line + 1).map((line, offset) => ({ no: from + offset, text: line, hit: from + offset >= anchor.start_line && from + offset <= anchor.end_line }));
+  return { ref: `steps.${source.step}.output${source.pointer}`, lines, changed: source.changed };
 }
 
-export function CodeReviewReport({ details, finding, feedback, actions = {}, onaction, onselect }: CodeReviewReportProps) {
-  const review = details.review ?? undefined;
-  const steps = details.outcome.steps;
-  const output = (source: CardTypes.ReportSource): unknown => {
-    const value = steps.find((each) => each.id === source.step)?.output;
-    return source.item == null ? value : Array.isArray(value) ? value[source.item] : undefined;
-  };
-  const report = review?.state === 'selected' ? (output(review.source) as CardTypes.CodeReviewReport | undefined) : undefined;
-  const placed = review?.state === 'selected' ? new Map(review.findings.map((each) => [each.id, each])) : new Map<string, CardTypes.FindingInspection>();
-  const missing = !!report && !!finding && !report.findings.some((each) => each.id === finding);
-  const counts = report ? (Object.keys(SEVERITY) as CardTypes.Severity[]).map((severity) => [severity, report.findings.filter((each) => each.severity === severity).length] as const) : [];
-
-  /**
-   * The excerpt of `anchor` the server places in retained source: its lines
-   * and two either side, cut from the referenced text. A refusal is kept as
-   * the server recorded it and never moved to another line.
-   */
-  function excerpt(found: CardTypes.FindingInspection | undefined, role: CardTypes.AnchorRole, index: number, anchor: CardTypes.SourceAnchor): Excerpt {
-    const source = found?.anchors.find((each) => each.role === role && each.index === index)?.source;
-    if (!source) return { why: 'The server did not place this anchor in retained source.' };
-    if (source.state === 'refused') return { why: `No excerpt: ${REFUSED[source.reason]} (${source.reason}). The anchor is kept exactly as recorded.` };
-    const text = at(steps.find((each) => each.id === source.step)?.output, source.pointer);
-    if (text === undefined) return { why: 'No excerpt: the retained source text is not in these completed details.' };
-    const all = text.replace(/\n$/, '').split('\n');
-    const last = source.first_line + all.length - 1;
-    const from = Math.max(source.first_line, anchor.start_line - 2);
-    const to = Math.min(last, anchor.end_line + 2);
-    const lines = all.slice(from - source.first_line, to - source.first_line + 1).map((line, offset) => ({ no: from + offset, text: line, hit: from + offset >= anchor.start_line && from + offset <= anchor.end_line }));
-    return { ref: `steps.${source.step}.output${source.pointer}`, lines, changed: source.changed };
-  }
-
-  /** Open a finding card in the link; closing the open card clears it. */
-  function toggled(id: string, open: boolean) {
-    if (open && finding !== id) onselect({ node: 'report', finding: id });
-    else if (!open && finding === id) onselect({ node: 'report' });
-  }
-
-  const anchorBlock = (found: CardTypes.FindingInspection | undefined, role: CardTypes.AnchorRole, index: number, anchor: CardTypes.SourceAnchor) => {
-    const cut = excerpt(found, role, index, anchor);
-    return (
-      <div key={index} className="anchor" data-anchor={`${role}:${anchor.path}:${anchor.start_line}`}>
-        <div className="anchor-head">
-          <span className="mono">
-            {anchor.path}:{range(anchor)}
-          </span>
-          <span className="small muted mono">@ {short(anchor.commit)}</span>
-          {cut.lines && (
-            <>
-              <span className="tag" data-anchor-placement={cut.changed ? 'changed' : 'context'}>
-                {cut.changed ? 'changed line' : 'context'}
-              </span>
-              <span className="tag" data-language-label>
-                {LANGUAGES[languageOfPath(anchor.path)]}
-              </span>
-              <span className="small muted mono push" title="Retained text this excerpt is cut from">
-                {cut.ref}
-              </span>
-            </>
-          )}
-        </div>
-        {cut.lines ? (
-          <Code text={joined(cut.lines)} language={languageOfPath(anchor.path)} gutter={gutter(cut.lines)} label={`Retained source of ${anchor.path}`} />
-        ) : (
-          <p className="note small" data-no-excerpt>
-            {cut.why}
-          </p>
-        )}
-      </div>
-    );
-  };
-
-  const sevBadge = (severity: CardTypes.Severity) => (
+function SeverityBadge({ severity }: { severity: CardTypes.Severity }) {
+  return (
     <span className="badge sev" data-severity={severity}>
       <span aria-hidden="true">{SEVERITY[severity]}</span>
       {severity}
     </span>
   );
+}
 
-  let body;
-  if (!review) {
-    body = (
-      <p className="note" data-report-state="none">
-        The server returned no review inspection for these completed details, so no report is shown. The verdict and GitHub delivery are recorded separately.
-      </p>
-    );
-  } else if (review.state === 'unavailable') {
-    body = (
-      <p className="note" data-report-state="unavailable">
-        The report cannot be inspected now ({review.reason.replaceAll('_', ' ')}). Every other completed fact stays readable, and the verdict is unchanged.
-      </p>
-    );
-  } else if (review.state === 'no_retained_envelope') {
-    body = (
-      <p className="note" data-report-state="no_retained_envelope">
-        No retained step value of this execution is a code_review report. Capture may have omitted one, so this is not proof that no report was written.
-      </p>
-    );
-  } else if (review.state === 'invalid') {
-    body = (
-      <div className="note" data-report-state="invalid">
-        <p>
-          The value at <b className="mono">{where(review.source)}</b> is a code_review envelope but not a usable report: <b className="mono">{review.reason}</b>. {review.message} It is not shown as a report.
+/** One anchor: where it points, then its retained lines or the server's reason there are none. */
+function Anchor({ cut, anchor, role }: { cut: Excerpt; anchor: CardTypes.SourceAnchor; role: CardTypes.AnchorRole }) {
+  return (
+    <div className="anchor" data-anchor={`${role}:${anchor.path}:${anchor.start_line}`}>
+      <div className="anchor-head">
+        <span className="mono">
+          {anchor.path}:{range(anchor)}
+        </span>
+        <span className="small muted mono">@ {short(anchor.commit)}</span>
+        {cut.lines && (
+          <>
+            <span className="tag" data-anchor-placement={cut.changed ? 'changed' : 'context'}>
+              {cut.changed ? 'changed line' : 'context'}
+            </span>
+            <span className="tag" data-language-label>
+              {LANGUAGES[languageOfPath(anchor.path)]}
+            </span>
+            <span className="small muted mono push" title="Retained text this excerpt is cut from">
+              {cut.ref}
+            </span>
+          </>
+        )}
+      </div>
+      {cut.lines ? (
+        <Code text={joined(cut.lines)} language={languageOfPath(anchor.path)} gutter={gutter(cut.lines)} label={`Retained source of ${anchor.path}`} />
+      ) : (
+        <p className="note small refusal" data-no-excerpt>
+          {cut.why}
         </p>
-      </div>
-    );
-  } else if (review.state === 'ambiguous') {
-    body = (
-      <div className="note" data-report-state="ambiguous">
-        <p>{review.candidates} step values are code_review envelopes, so none is chosen as the report. Wyrd does not guess between them.</p>
-        <div className="cites">
-          {review.sources.map((source) => (
-            <button key={where(source)} type="button" className="tool" onClick={() => onselect({ node: `step:${source.step}` })}>
-              {where(source)}
-            </button>
-          ))}
-        </div>
-      </div>
-    );
-  } else if (!report) {
-    body = (
-      <p className="note" data-report-state="uncaptured">
-        No report can be shown: no captured value is available at <b className="mono">{where(review.source)}</b>. The verdict and GitHub delivery are recorded separately.
-      </p>
-    );
-  } else {
-    const source = review.source;
-    body = (
-      <>
-        <div className="summary" data-report-summary>
-          <p className="prose">{report.summary}</p>
-          <div className="metrics">
-            {counts.map(([severity, count]) => (
-              <span key={severity} className="metric" data-count={severity}>
-                <b>{count}</b>
-                {sevBadge(severity)}
-              </span>
-            ))}
-            <span className="metric">
-              <b>{report.findings.length}</b>
-              <span>findings</span>
-            </span>
-            <span className="metric" data-coverage={report.coverage.complete ? 'complete' : 'incomplete'}>
-              <b>{report.coverage.complete ? '■' : '!'}</b>
-              <span>{report.coverage.complete ? 'complete coverage' : 'incomplete coverage'}</span>
-            </span>
-          </div>
-          {report.coverage.limitations.length ? (
-            <div>
-              <span className="label">Limitations</span>
-              <ul>
-                {report.coverage.limitations.map((limitation, index) => (
-                  <li key={index}>{limitation}</li>
-                ))}
-              </ul>
-            </div>
-          ) : (
-            <p className="small muted">No coverage limitations recorded.</p>
-          )}
-        </div>
-        <p className="note small">Findings posted to the GitHub review; authored requirements determine the pass/fail verdict.</p>
+      )}
+    </div>
+  );
+}
 
-        {missing && (
-          <p className="banner warn" role="status" data-finding-missing>
-            Finding {finding} is not in this report. No other finding was opened in its place.
-          </p>
-        )}
+/** The open finding's feedback, read for that finding alone and read again with the page after a save. */
+function Feedback({ base, cursor, ...props }: Omit<FindingFeedbackProps, 'page'> & { base: string; cursor?: string }) {
+  const { step, item, finding } = props.target;
+  const query = new URLSearchParams({ step, finding, ...(item == null ? {} : { item: String(item) }), ...(cursor ? { cursor } : {}) });
+  const { data } = useResource<Part<CardTypes.FindingFeedbackPage>>(`${base}/feedback?${query}`, { keep: () => false, auto: true });
+  return (
+    <>
+      <FindingFeedback {...props} page={data} />
+      {!data && (
+        <p className="small muted" role="status">
+          Reading feedback…
+        </p>
+      )}
+    </>
+  );
+}
 
-        {!report.findings.length ? (
-          <p className="note" data-no-findings>
-            <b>No findings in this report.</b> {report.coverage.complete ? 'Coverage is complete. An empty report is review content, not a verdict.' : 'Coverage is incomplete, so this is not a clean review.'}
-          </p>
-        ) : (
-          <div className="findings">
-            {report.findings.map((each) => {
-              const found = placed.get(each.id);
-              const edit = each.remediation?.suggested_edit;
-              const current = edit ? excerpt(found, 'suggested_edit', 0, edit.location) : undefined;
-              const language = edit ? languageOfPath(edit.location.path) : 'text';
-              const hit = current?.lines?.filter((line) => line.hit);
-              return (
-                <details
-                  key={each.id}
-                  className="finding"
-                  data-finding={each.id}
-                  data-severity={each.severity}
-                  open={each.id === finding || (!finding && report.findings.length <= 5)}
-                  onToggle={(event) => toggled(each.id, event.currentTarget.open)}
-                >
-                  <summary>
-                    {sevBadge(each.severity)}
-                    <span className="mono small muted">{each.id}</span>
-                    <span className="title">{each.title}</span>
-                    {each.locations[0] && (
-                      <span className="mono small">
-                        {each.locations[0].path}:{range(each.locations[0])}
-                      </span>
-                    )}
-                    <span className="tag">
-                      confidence <b>{each.confidence}</b>
-                    </span>
-                  </summary>
-                  <div className="field">
-                    <span className="label">Explanation</span>
-                    <p className="prose">{each.explanation}</p>
-                  </div>
-                  <div className="field">
-                    <span className="label">Locations · {each.locations.length}</span>
-                    {each.locations.length ? each.locations.map((anchor, index) => anchorBlock(found, 'location', index, anchor)) : <p className="small muted">No source location.</p>}
-                  </div>
-                  <div className="field">
-                    <span className="label">Evidence · {each.evidence.length}</span>
-                    {each.evidence.length ? each.evidence.map((anchor, index) => anchorBlock(found, 'evidence', index, anchor)) : <p className="small muted">No supporting source cited.</p>}
-                  </div>
-                  <div className="field">
-                    <span className="label">Remediation</span>
-                    {each.remediation ? (
-                      <>
-                        <p className="prose">{each.remediation.explanation}</p>
-                        {edit && current ? (
-                          <details className="fix" data-suggestion>
-                            <summary>
-                              <span className="tag">Unapplied suggestion</span> replaces{' '}
-                              <span className="mono">
-                                {edit.location.path}:{range(edit.location)}
-                              </span>{' '}
-                              @ <span className="mono">{short(edit.location.commit)}</span>{' '}
-                              <span className="tag" data-language-label>
-                                {LANGUAGES[language]}
-                              </span>
-                            </summary>
-                            <div className="fix-grid">
-                              <div>
-                                <span className="label">Current lines · retained source</span>
-                                {hit ? <Code text={joined(hit)} language={language} gutter={hit.map((line) => ({ no: line.no, mark: 'del' }))} label="Current lines" /> : <p className="note small">{current.lines ? undefined : current.why}</p>}
-                              </div>
-                              <div>
-                                <span className="label">Suggested replacement</span>
-                                <Code text={edit.replacement} language={language} gutter={edit.replacement.split('\n').map(() => ({ no: '+', mark: 'add' }))} label="Suggested replacement" />
-                              </div>
-                            </div>
-                            <p className="small muted">Not applied. Wyrd never edits source; GitHub may offer it as a suggestion in the COMMENT review.</p>
-                          </details>
-                        ) : (
-                          <p className="small muted">No suggested replacement.</p>
-                        )}
-                      </>
-                    ) : (
-                      <p className="small muted">The report offers no remediation for this finding.</p>
-                    )}
-                  </div>
-                  <div className="field" data-on-github={found?.comment.placement}>
-                    <span className="label">In the GitHub review</span>
-                    <p className="small">
-                      {!found ? (
-                        'The server did not place this finding.'
-                      ) : found.comment.placement === 'refused' ? (
-                        <>
-                          Check summary only, with <span className="mono">{found.comment.reason}</span>: {REFUSED[found.comment.reason]}. It is not moved to another line.
-                        </>
-                      ) : found.comment.placement === 'inline' ? (
-                        <>
-                          Inline comment on{' '}
-                          <span className="mono">
-                            {each.locations[0]?.path}:{each.locations[0] ? range(each.locations[0]) : ''}
-                          </span>
-                          {found.comment.suggestion ? ', with the suggested replacement as a GitHub suggestion' : ''}, and a line in the Check summary.
-                        </>
-                      ) : (
-                        'Check summary only: the location is outside the head-side diff.'
-                      )}{' '}
-                      <span className="muted">Delivery outcome for the run is recorded under GitHub delivery above.</span>
-                    </p>
-                  </div>
-                  {each.id === finding && (
-                    <div className="field">
-                      <FindingFeedback
-                        execution_id={details.execution_id}
-                        target={{ step: source.step, ...(source.item == null ? {} : { item: source.item }), finding: each.id }}
-                        page={feedback}
-                        actions={actions}
-                        onaction={onaction}
-                      />
-                    </div>
-                  )}
-                </details>
-              );
-            })}
-          </div>
-        )}
-        <details className="finding" data-raw>
-          <summary>
-            <span className="title">Raw report value</span>
-            <span className="tag mono">{where(source)}</span>
-          </summary>
-          <Code text={raw(report)} language="json" label="Raw report value" />
-        </details>
-      </>
-    );
-  }
+interface WorkbenchProps extends ActionProps {
+  /** The execution's resource-route base, for on-demand reads. */
+  base: string;
+  details: CardTypes.VerificationDetails;
+  /** The finding the link names; absent, the first shown finding is open. */
+  finding?: string;
+  /** Continue the open finding's other reviewers from this cursor. */
+  feedbackCursor?: string;
+  /** The execution's GitHub delivery, as the host words it. */
+  delivery?: ReactNode;
+  onfinding: (id: string) => void;
+  /** Open a step in the Pipeline tab. */
+  onstep: (step: string) => void;
+}
+
+function Workbench({ base, details, finding, feedbackCursor, delivery, actions, onaction, onfinding, onstep, report, review }: WorkbenchProps & { report: CardTypes.CodeReviewReport; review: CardTypes.ReviewInspectionSelected }) {
+  const steps = details.outcome.steps;
+  const [severity, setSeverity] = useState<CardTypes.Severity | 'all'>('all');
+  const [grouping, setGrouping] = useState<'file' | 'severity'>('file');
+  const placed = useMemo(() => new Map(review.findings.map((each) => [each.id, each])), [review]);
+
+  /** The navigator: the findings the filter shows, grouped, in the order Prev and Next walk them. */
+  const groups = useMemo(() => {
+    const shown = report.findings.filter((each) => severity === 'all' || each.severity === severity);
+    const by = new Map<string, CardTypes.Finding[]>(grouping === 'severity' ? SEVERITIES.map((each) => [each, []]) : []);
+    for (const each of shown) {
+      const key = grouping === 'severity' ? each.severity : (each.locations[0]?.path ?? UNPLACED);
+      const list = by.get(key);
+      if (list) list.push(each);
+      else by.set(key, [each]);
+    }
+    return [...by].filter(([, list]) => list.length);
+  }, [report, severity, grouping]);
+  const ordered = groups.flatMap(([, list]) => list);
+  const missing = !!finding && !report.findings.some((each) => each.id === finding);
+  const open = finding ? report.findings.find((each) => each.id === finding) : ordered[0];
+  const index = open ? ordered.indexOf(open) : -1;
+  const step = (delta: number) => {
+    const next = ordered[index < 0 ? 0 : index + delta];
+    if (next && next !== open) onfinding(next.id);
+  };
+
+  // j/k and the arrows walk the navigator, except while the reader types.
+  useEffect(() => {
+    function key(event: KeyboardEvent) {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if ((event.target as Element | null)?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      const delta = event.key === 'j' || event.key === 'ArrowDown' ? 1 : event.key === 'k' || event.key === 'ArrowUp' ? -1 : 0;
+      if (!delta) return;
+      event.preventDefault();
+      step(delta);
+    }
+    window.addEventListener('keydown', key);
+    return () => window.removeEventListener('keydown', key);
+  });
+
+  const found = open ? placed.get(open.id) : undefined;
+  const first = open?.locations[0];
+  const firstCut = open && first ? excerpt(steps, found, 'location', 0, first) : undefined;
+  const edit = open?.remediation?.suggested_edit;
+  const current = edit ? excerpt(steps, found, 'suggested_edit', 0, edit.location) : undefined;
+  const replaced = current?.lines?.filter((line) => line.hit) ?? [];
+  const added = edit?.replacement.split('\n') ?? [];
+  const source = review.source;
 
   return (
-    /* The host's panel titles the report; this names its source. */
-    <div className="report" data-report>
-      {(review?.state === 'selected' || review?.state === 'invalid') && (
-        <div className="head">
-          <span className="small muted mono">{where(review.source)} · code_review v1</span>
-          <button type="button" className="tool push" onClick={() => onselect({ node: `step:${review.source.step}`, finding })}>
-            Producer step · {review.source.step}
+    <>
+      <div className="review-bar" data-report-summary>
+        <p className="prose">{report.summary}</p>
+        <div className="review-tools">
+          <div className="pills" role="group" aria-label="Filter by severity">
+            <button type="button" className="pill" aria-pressed={severity === 'all'} onClick={() => setSeverity('all')}>
+              All <b>{report.findings.length}</b>
+            </button>
+            {SEVERITIES.map((each) => (
+              <button key={each} type="button" className="pill" data-severity={each} data-count={each} aria-pressed={severity === each} onClick={() => setSeverity(each)}>
+                <span aria-hidden="true">{SEVERITY[each]}</span> {each} <b>{report.findings.filter((one) => one.severity === each).length}</b>
+              </button>
+            ))}
+          </div>
+          <Tabs
+            small
+            label="Group findings"
+            value={grouping}
+            onChange={setGrouping}
+            tabs={[
+              { id: 'file', label: 'By file' },
+              { id: 'severity', label: 'By severity' },
+            ]}
+          />
+          <span className="tag" data-coverage={report.coverage.complete ? 'complete' : 'incomplete'} title={report.coverage.limitations.join('\n') || 'No coverage limitations recorded.'}>
+            {report.coverage.complete ? '■ complete coverage' : '! incomplete coverage'}
+            {report.coverage.limitations.length > 0 && <b>· {report.coverage.limitations.length} limitations</b>}
+          </span>
+          {delivery}
+          <span className="push" />
+          <span className="small muted mono">{where(source)}</span>
+          <button type="button" className="tool" onClick={() => onstep(source.step)}>
+            Producer step →
           </button>
         </div>
+        {report.coverage.limitations.length > 0 && (
+          <details className="limits">
+            <summary>Coverage limitations · {report.coverage.limitations.length}</summary>
+            <ul>
+              {report.coverage.limitations.map((limitation, at) => (
+                <li key={at}>{limitation}</li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </div>
+
+      {missing && (
+        <p className="banner warn" role="status" data-finding-missing>
+          Finding {finding} is not in this report. No other finding was opened in its place.
+        </p>
       )}
-      {body}
+
+      {!report.findings.length ? (
+        <p className="note" data-no-findings>
+          <b>No findings in this report.</b> {report.coverage.complete ? 'Coverage is complete. An empty report is review content, not a verdict.' : 'Coverage is incomplete, so this is not a clean review.'}
+        </p>
+      ) : (
+        <div className="review-cols">
+          <nav className="review-nav" aria-label="Findings">
+            {groups.map(([name, list]) => (
+              <div key={name} className="group">
+                <div className="group-head" title={name}>
+                  {grouping === 'severity' ? <SeverityBadge severity={name as CardTypes.Severity} /> : <span className="mono">{name}</span>}
+                  <span className="muted">{list.length}</span>
+                </div>
+                {list.map((each) => (
+                  <button key={each.id} type="button" className="item" data-finding={each.id} data-severity={each.severity} aria-current={each === open ? 'true' : undefined} onClick={() => onfinding(each.id)}>
+                    <span className="dot" title={each.severity} aria-label={each.severity}>
+                      {SEVERITY[each.severity]}
+                    </span>
+                    <span className="text">
+                      <span className="title">{each.title}</span>
+                      {each.locations[0] && (
+                        <span className="mono small muted">
+                          {grouping === 'severity' ? `${each.locations[0].path}:` : 'L'}
+                          {range(each.locations[0])}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ))}
+            {!ordered.length && <p className="small muted">No finding has this severity.</p>}
+          </nav>
+
+          {open ? (
+            <article className="review-main" data-open-finding={open.id} data-severity={open.severity}>
+              <header className="finding-head">
+                <div className="row">
+                  <SeverityBadge severity={open.severity} />
+                  <h2 className="title">{open.title}</h2>
+                  <span className="push" />
+                  <span className="stepper" role="group" aria-label="Walk findings">
+                    <button type="button" className="tool" disabled={index <= 0} title="Previous finding (k or ↑)" onClick={() => step(-1)}>
+                      ← Prev
+                    </button>
+                    <span className="small muted mono" data-finding-position>
+                      {index < 0 ? '–' : index + 1} of {ordered.length}
+                    </span>
+                    <button type="button" className="tool" disabled={index < 0 ? !ordered.length : index >= ordered.length - 1} title="Next finding (j or ↓)" onClick={() => step(1)}>
+                      Next →
+                    </button>
+                  </span>
+                </div>
+                <div className="row">
+                  {first ? (
+                    <span className="mono small">
+                      {first.path}:{range(first)} <span className="muted">@ {short(first.commit)}</span>
+                    </span>
+                  ) : (
+                    <span className="small muted">No source location</span>
+                  )}
+                  {firstCut?.lines && (
+                    <span className="tag" data-anchor-placement={firstCut.changed ? 'changed' : 'context'}>
+                      {firstCut.changed ? 'changed line' : 'context'}
+                    </span>
+                  )}
+                  <span
+                    className="tag"
+                    data-on-github={found?.comment.placement}
+                    title={
+                      !found
+                        ? 'The server did not place this finding.'
+                        : found.comment.placement === 'refused'
+                          ? `Check summary only: ${REFUSED[found.comment.reason]} (${found.comment.reason}). It is not moved to another line.`
+                          : found.comment.placement === 'inline'
+                            ? `Inline comment${found.comment.suggestion ? ' with the suggested replacement as a GitHub suggestion' : ''}, and a line in the Check summary.`
+                            : 'Check summary only: the location is outside the head-side diff.'
+                    }
+                  >
+                    GitHub <b>{!found ? 'not placed' : found.comment.placement === 'inline' ? 'inline comment' : 'summary only'}</b>
+                  </span>
+                  <span className="tag">
+                    confidence <b>{open.confidence}</b>
+                  </span>
+                  <span className="mono small muted">{open.id}</span>
+                </div>
+              </header>
+
+              <section className="field" aria-label="Retained source">
+                {open.locations.length ? (
+                  open.locations.map((anchor, at) => <Anchor key={at} role="location" anchor={anchor} cut={at === 0 && firstCut ? firstCut : excerpt(steps, found, 'location', at, anchor)} />)
+                ) : (
+                  <p className="small muted">This finding has no source location.</p>
+                )}
+              </section>
+
+              {edit && (
+                <section className="field" data-suggestion aria-label="Suggested change">
+                  <div className="anchor-head">
+                    <span className="label">Suggested change</span>
+                    <span className="mono small">
+                      {edit.location.path}:{range(edit.location)} <span className="muted">@ {short(edit.location.commit)}</span>
+                    </span>
+                    <span className="push" />
+                    <CopyButton text={edit.replacement} />
+                  </div>
+                  <Code
+                    text={[...replaced.map((line) => line.text), ...added].join('\n')}
+                    language={languageOfPath(edit.location.path)}
+                    gutter={[...replaced.map((line): GutterLine => ({ no: line.no, mark: 'del' })), ...added.map((): GutterLine => ({ no: '+', mark: 'add' }))]}
+                    label="Suggested change"
+                  />
+                  {!current?.lines && <p className="note small refusal">{current?.why}</p>}
+                  <p className="small muted">Not applied. Wyrd never edits source; GitHub may offer it as a suggestion in the COMMENT review.</p>
+                </section>
+              )}
+
+              <section className="field" aria-label="Explanation">
+                <span className="label">Explanation</span>
+                <p className="prose">{open.explanation}</p>
+              </section>
+
+              <section className="field" aria-label="Remediation">
+                <span className="label">Remediation</span>
+                {open.remediation ? <p className="prose">{open.remediation.explanation}</p> : <p className="small muted">The report offers no remediation for this finding.</p>}
+              </section>
+
+              {open.evidence.length > 0 && (
+                <section className="field" aria-label="Evidence">
+                  <span className="label">Supporting evidence · {open.evidence.length}</span>
+                  {open.evidence.map((anchor, at) => (
+                    <Anchor key={at} role="evidence" anchor={anchor} cut={excerpt(steps, found, 'evidence', at, anchor)} />
+                  ))}
+                </section>
+              )}
+
+              <Feedback
+                key={open.id}
+                base={base}
+                cursor={feedbackCursor}
+                execution_id={details.execution_id}
+                target={{ step: source.step, ...(source.item == null ? {} : { item: source.item }), finding: open.id }}
+                actions={actions}
+                onaction={onaction}
+              />
+
+              <details className="rawreport" data-raw>
+                <summary>
+                  Raw report value <span className="tag mono">{where(source)}</span>
+                </summary>
+                <Code text={raw(report)} language="json" label="Raw report value" />
+              </details>
+            </article>
+          ) : (
+            <article className="review-main">
+              <p className="note">{missing ? 'Choose a finding in the navigator.' : 'No finding matches this filter.'}</p>
+            </article>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** The Review tab: the workbench for a selected report, else the server's own reason there is none to read. */
+export function CodeReviewReport(props: WorkbenchProps) {
+  const { details, onstep } = props;
+  const review = details.review ?? undefined;
+  const output = (source: CardTypes.ReportSource): unknown => {
+    const value = details.outcome.steps.find((each) => each.id === source.step)?.output;
+    return source.item == null ? value : Array.isArray(value) ? value[source.item] : undefined;
+  };
+  const report = review?.state === 'selected' ? (output(review.source) as CardTypes.CodeReviewReport | undefined) : undefined;
+
+  return (
+    <div className="report" data-report>
+      {!review ? (
+        <p className="note" data-report-state="none">
+          The server returned no review inspection for these completed details, so no report is shown. The verdict and GitHub delivery are recorded separately.
+        </p>
+      ) : review.state === 'unavailable' ? (
+        <p className="note" data-report-state="unavailable">
+          The report cannot be inspected now ({review.reason.replaceAll('_', ' ')}). Every other completed fact stays readable, and the verdict is unchanged.
+        </p>
+      ) : review.state === 'no_retained_envelope' ? (
+        <p className="note" data-report-state="no_retained_envelope">
+          No retained step value of this execution is a code_review report. Capture may have omitted one, so this is not proof that no report was written.
+        </p>
+      ) : review.state === 'invalid' ? (
+        <div className="note" data-report-state="invalid">
+          <p>
+            The value at <b className="mono">{where(review.source)}</b> is a code_review envelope but not a usable report: <b className="mono">{review.reason}</b>. {review.message} It is not shown as a report.
+          </p>
+          <button type="button" className="tool" onClick={() => onstep(review.source.step)}>
+            Producer step →
+          </button>
+        </div>
+      ) : review.state === 'ambiguous' ? (
+        <div className="note" data-report-state="ambiguous">
+          <p>{review.candidates} step values are code_review envelopes, so none is chosen as the report. Wyrd does not guess between them.</p>
+          <div className="cites">
+            {review.sources.map((source) => (
+              <button key={where(source)} type="button" className="tool" onClick={() => onstep(source.step)}>
+                {where(source)}
+              </button>
+            ))}
+          </div>
+        </div>
+      ) : !report ? (
+        <p className="note" data-report-state="uncaptured">
+          No report can be shown: no captured value is available at <b className="mono">{where(review.source)}</b>. The verdict and GitHub delivery are recorded separately.
+        </p>
+      ) : (
+        <Workbench {...props} report={report} review={review} />
+      )}
     </div>
   );
 }

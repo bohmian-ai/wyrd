@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use wyrd_spec::error::{WyrdError, WyrdProblem};
-use wyrd_spec::ids::{ApprovalId, BindingId, ExecutionId};
+use wyrd_spec::ids::{ApprovalId, BindingId, ExecutionId, SlotName};
 use wyrd_spec::storage::DownloadInitResponse;
 use wyrd_spec::verification::execution::{
     ApprovalReceipt, CancelExecutionResponse, DecideApprovalRequest, EnqueueVerificationResponse,
@@ -29,7 +29,7 @@ use wyrd_spec::verification::{
     MAX_EXECUTE_BODY_BYTES, PublicationName, TaskId, VerificationBindingStatus,
 };
 
-use super::service::VerificationControl;
+use super::service::{InputDownload, VerificationControl};
 use crate::components::auth::Caller;
 use crate::components::storage::routes::extract_idempotency_key;
 use crate::http::error::{WyrdErrorResponse, path_rejection, query_rejection};
@@ -55,6 +55,7 @@ pub fn verification_router() -> OpenApiRouter<AppState> {
         .routes(routes!(get_publication))
         .routes(routes!(download_publication))
         .routes(routes!(publication_content))
+        .routes(routes!(download_input))
         .routes(routes!(cancel_execution))
         .routes(routes!(decide_approval))
         .routes(routes!(finding_feedback, save_finding_feedback))
@@ -630,6 +631,85 @@ async fn publication_content(
         Body::from_stream(stream),
     )
         .into_response())
+}
+
+/// Download the bytes of one `InputDeclaration::File` input recorded on an
+/// execution.
+///
+/// Streams the stored bytes directly on the local storage backend, or responds
+/// with a `307 Temporary Redirect` to a presigned download URL on cloud
+/// backends. Authorizes `executions:read` on the execution's trusted parent.
+///
+/// # Errors
+/// Returns a stable Wyrd error when the path is invalid, the caller lacks
+/// `executions:read` on the execution's trusted parent, the execution or input
+/// slot is absent, the slot is not a file declaration, or storage fails.
+#[utoipa::path(
+    get,
+    path = "/verification/executions/{execution_id}/inputs/{slot}/download",
+    params(
+        ("execution_id" = ExecutionId, Path, description = "Execution ID"),
+        ("slot" = SlotName, Path, description = "Declared file input slot name")
+    ),
+    responses(
+        (status = 200, description = "The stored input file bytes", body = [u8],
+         content_type = "application/octet-stream"),
+        (status = 307, description = "Redirect to presigned cloud storage URL"),
+        (status = 400, description = "Invalid path or input slot is not a file \
+          (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal lacks executions:read on the execution's \
+          trusted parent (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 404, description = "No such execution in the caller's tenant or no such stored \
+          object (WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND, WYRD_STORAGE_404_OBJECT_NOT_FOUND)",
+         body = WyrdProblem),
+        (status = 500, description = "The retained input record is malformed or the storage \
+          backend failed (WYRD_STORAGE_500_BACKEND, WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "Query visibility, storage, registry, or token verification \
+          is unavailable; retry (WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE, \
+          WYRD_STORAGE_503_BACKEND_UNAVAILABLE, WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Verification"
+)]
+#[tracing::instrument(
+    skip(state, caller, path),
+    fields(operation = "verification.execution.input.download")
+)]
+async fn download_input(
+    State(state): State<AppState>,
+    caller: Caller,
+    path: Result<Path<(ExecutionId, SlotName)>, PathRejection>,
+) -> Result<Response, WyrdErrorResponse> {
+    let Path((execution_id, slot)) = path.map_err(|rejection| path_rejection(&rejection))?;
+    match VerificationControl::new(&state)
+        .download_input(&caller, execution_id, &slot)
+        .await?
+    {
+        InputDownload::Stream { stream, len } => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::CONTENT_LENGTH, &len.to_string()),
+            ],
+            Body::from_stream(stream),
+        )
+            .into_response()),
+        InputDownload::Redirect(url) => {
+            let location = header::HeaderValue::from_str(&url).map_err(|error| {
+                WyrdErrorResponse::from(WyrdError::internal(format!(
+                    "invalid presigned redirect url: {error}"
+                )))
+            })?;
+            Ok((
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, location)],
+            )
+                .into_response())
+        }
+    }
 }
 
 /// Cancel a queued execution and answer its status after the fence commits.

@@ -3606,3 +3606,162 @@ async fn worker_target_runs_only_queued_work() {
     }
     server.shutdown().await.expect("worker server shuts down");
 }
+
+/// Downloading a declared file input returns the exact stored bytes under
+/// `executions:read` on the execution's trusted parent, hides executions whose
+/// parent is outside the caller's grant, refuses callers without
+/// `executions:read`, and rejects missing or non-file slots with stable codes.
+///
+/// # Panics
+/// Panics when the test server fails to start, an upload or execution fails,
+/// or any download status, header, body, or error code expectation fails.
+#[tokio::test(flavor = "current_thread")]
+async fn input_file_downloads_enforce_parent_authority_and_return_exact_bytes() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let fixture = Fixture::seed(&server).await;
+    let document = fixture
+        .seed
+        .verifier("vf-input-dl-doc", &document_answer_is_one())
+        .await
+        .expect("document Verifier registers");
+    let (_, editor) = user(&server, "vf-input-dl-editor", &["editor"]).await;
+
+    // Upload the evidence file and execute a direct verification referencing it.
+    let (status, planned) = plan_file(&server, &editor, DOCUMENT).await;
+    assert_eq!(status, StatusCode::OK, "{planned}");
+    let upload_id = planned_upload(&planned);
+    let (status, stored) = put_local(&server, &editor, &upload_id, DOCUMENT).await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    let (status, completed) = upload_op(&server, &editor, &upload_id, "complete").await;
+    assert_eq!(status, StatusCode::OK, "{completed}");
+
+    let (status, judged) = execute(
+        &server,
+        &editor,
+        document_request(&fixture, &document, DOCUMENT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{judged}");
+    let doc_exec_id = execution_id(&judged);
+    // Wait until Bifrost visibility catches up on the direct execution.
+    let _ = visible_execution(&server, &editor, doc_exec_id).await;
+
+    // Also run a JSON-only execution to verify non-file slots are rejected.
+    let (status, json_judged) = execute(
+        &server,
+        &editor,
+        fixture.request(&fixture.assertion, json!(1)).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json_judged}");
+    let json_exec_id = execution_id(&json_judged);
+    let _ = visible_execution(&server, &editor, json_exec_id).await;
+
+    for (role, permission) in [
+        ("id_executions", Permission::executions_read_any()),
+        ("id_cards", Permission::card_read()),
+        ("id_operators", Permission::operator_invoke()),
+    ] {
+        server
+            .seed_role(role, &[permission])
+            .await
+            .expect("role seeds");
+    }
+    let (exact_id, exact) = user(&server, "id-exact", &[]).await;
+    bind_at(
+        &server,
+        &as_user(exact_id, &exact),
+        "id_executions",
+        &fixture.service,
+    )
+    .await;
+    let (elsewhere_id, elsewhere) = user(&server, "id-elsewhere", &[]).await;
+    bind_at(
+        &server,
+        &as_user(elsewhere_id, &elsewhere),
+        "id_executions",
+        &document,
+    )
+    .await;
+    let (cards_id, cards) = user(&server, "id-cards", &[]).await;
+    bind_at(&server, &as_user(cards_id, &cards), "id_cards", &document).await;
+    let (_, operators_only) = user(&server, "id-operators", &["id_operators"]).await;
+
+    let url = format!("/v1/verification/executions/{doc_exec_id}/inputs/doc/download");
+
+    // 1. Authorized parent reader receives exact bytes and headers.
+    let response = server
+        .oneshot_authenticated(
+            &exact,
+            Request::builder()
+                .method(Method::GET)
+                .uri(&url)
+                .body(Body::empty())
+                .expect("download request builds"),
+        )
+        .await
+        .expect("download request responds");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(axum::http::header::CONTENT_TYPE),
+        Some(&axum::http::HeaderValue::from_static(
+            "application/octet-stream"
+        ))
+    );
+    assert_eq!(
+        response.headers().get(axum::http::header::CONTENT_LENGTH),
+        Some(
+            &axum::http::HeaderValue::from_str(&DOCUMENT.len().to_string())
+                .expect("content-length header")
+        )
+    );
+    let bytes = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("download body reads");
+    assert_eq!(bytes.as_ref(), DOCUMENT);
+
+    // 2. Wrong-parent readers see 404 (hidden); caller without executions:read sees 403.
+    for refused in [&elsewhere, &cards] {
+        let (status, problem) = get(&server, refused, &url).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+        assert_eq!(problem["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
+    }
+
+    let (status, problem) = get(&server, &operators_only, &url).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{problem}");
+    assert_eq!(problem["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+
+    // 3. Missing slot and non-file (JSON) slot both return 400 validation.
+    let (status, problem) = get(
+        &server,
+        &exact,
+        &format!("/v1/verification/executions/{doc_exec_id}/inputs/missing/download"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION");
+
+    let (status, problem) = get(
+        &server,
+        &exact,
+        &format!("/v1/verification/executions/{json_exec_id}/inputs/answer/download"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["code"], "WYRD_SPEC_400_VALIDATION");
+
+    // 4. Unknown execution ID returns 404.
+    let unknown = ExecutionId::new(Uuid::now_v7()).expect("uuid7");
+    let (status, problem) = get(
+        &server,
+        &exact,
+        &format!("/v1/verification/executions/{unknown}/inputs/document/download"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{problem}");
+    assert_eq!(problem["code"], "WYRD_VERIFICATION_404_EXECUTION_NOT_FOUND");
+
+    server.shutdown().await.expect("test server shuts down");
+}

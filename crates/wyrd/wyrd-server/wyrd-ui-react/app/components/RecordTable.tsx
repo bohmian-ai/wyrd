@@ -60,7 +60,8 @@ export function LiveRecordTable({
 
   const [wrap, setWrap] = useState(false);
   const [colsOpen, setColsOpen] = useState(false);
-  const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  /** Columns the reader toggled here; any other column follows its default. */
+  const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
 
   const loaded = result.state === 'populated' ? result.data : result.state === 'empty' ? { rows: result.data.rows, counts: undefined } : undefined;
@@ -71,7 +72,13 @@ export function LiveRecordTable({
     () => (rows ? (projection ?? rows.columns.map((c) => c.name)) : []),
     [rows, projection]
   );
-  const visible = useMemo(() => columns.filter((c) => !hidden.has(c)), [columns, hidden]);
+  /** Session is shown by default only when it says something: a row on this page has one, or the list is grouped by it. */
+  const sessionless = useMemo(() => {
+    if (signal !== 'executions' || !rows || input.groupBy === 'group_id') return false;
+    const at = columnIndex(rows, 'group_id');
+    return rows.rows.every((r) => !r[at]);
+  }, [signal, rows, input.groupBy]);
+  const visible = useMemo(() => columns.filter((c) => chosen.get(c) ?? !(c === 'group_id' && sessionless)), [columns, chosen, sessionless]);
 
   const extrasBefore = signal === 'spans' ? 'duration_nano' : 'status_code';
   const extraCount = signal === 'traces' || signal === 'spans' ? 2 : 0;
@@ -151,9 +158,7 @@ export function LiveRecordTable({
       if (next.length) onColumns(next);
       return;
     }
-    const next = new Set(hidden);
-    if (!next.delete(col)) next.add(col);
-    if (columns.some((c) => !next.has(c))) setHidden(next);
+    if (visible.length > 1 || !visible.includes(col)) setChosen(new Map(chosen).set(col, !visible.includes(col)));
   };
 
   const downloadCsv = () => {
@@ -185,10 +190,14 @@ export function LiveRecordTable({
   const pad = signal === 'executions' ? 'px-2' : 'px-3.5';
   const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap');
   const cell = cn(pad, signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
+  /** Execution columns that take exactly their content's width and never wrap or clip, so a pill is never cut mid-word. */
+  const tight = (col: string) => signal === 'executions' && ['recorded_at', 'run_id', 'service_name', 'status', 'verdict'].includes(col);
   const pinned = (col: string) =>
-    signal === 'executions' && (col === 'status' || col === 'verdict')
-      ? cn('w-[112px]', col === 'verdict' && 'text-right')
-      : undefined;
+    tight(col)
+      ? cn('w-px whitespace-nowrap', col === 'verdict' && 'text-right')
+      : signal === 'executions' && (col === 'verifier_card_uid' || col === 'subject_name')
+        ? 'min-w-[200px]'
+        : undefined;
 
   if (result.state === 'loading') {
     return (
@@ -357,6 +366,14 @@ export function LiveRecordTable({
       );
     }
 
+    if (signal === 'executions' && col === 'subject_name') {
+      return (
+        <span className="text-[var(--text)]" title={str}>
+          {str.split('@')[0]}
+        </span>
+      );
+    }
+
     if (signal === 'executions' && col === 'recorded_at' && str) {
       const formatted = Date.now() - Date.parse(str) < 86_400_000 ? str.slice(11, 19) : cellText(col, val);
       return (
@@ -441,7 +458,8 @@ export function LiveRecordTable({
       )}
 
       <div className="overflow-x-auto">
-        <table className={cn('w-full text-left', signal === 'executions' && 'min-w-[720px] table-fixed')}>
+        {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
+        <table className="w-full text-left">
           <thead>
             <tr className="border-b border-[var(--border-soft)] font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
               {visible.map((col) => (
@@ -515,7 +533,7 @@ export function LiveRecordTable({
                               className={cn(
                                 cell,
                                 pinned(col),
-                                wrap ? 'whitespace-normal break-words' : 'max-w-[360px] truncate whitespace-nowrap'
+                                !tight(col) && (wrap ? 'whitespace-normal break-words' : 'max-w-[360px] truncate whitespace-nowrap')
                               )}
                             >
                               {renderCell(col, row)}

@@ -79,7 +79,7 @@ function parseObject(val: unknown): Record<string, unknown> {
 }
 
 /** Lightweight collapsible JSON tree (Logfire pattern) using Wyrd palette tokens. */
-function JsonNode({ value, depth = 0 }: { value: unknown; depth?: number }) {
+export function JsonNode({ value, depth = 0 }: { value: unknown; depth?: number }) {
   const [open, setOpen] = useState(depth < 1);
   if (value === null) return <span className="text-[var(--muted)]">null</span>;
   if (typeof value === 'boolean') return <span className="text-[var(--declare)]">{String(value)}</span>;

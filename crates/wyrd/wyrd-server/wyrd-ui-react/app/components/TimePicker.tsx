@@ -29,12 +29,16 @@ function midnight(ms: number, zone: Zone): number {
 export function readInstant(text: string, zone: Zone, now: number): number | undefined {
   const value = text.trim().toLowerCase();
   if (value === 'now') return now;
-  if (value === 'yesterday') return midnight(now, zone) - UNITS.d;
+  // The midnight of the instant just before today's: a fixed 24 hours back is wrong on a daylight-saving day.
+  if (value === 'yesterday') return midnight(midnight(now, zone) - 1, zone);
   const relative = /^now\s*-\s*(\d{1,5})\s*([smhdw])$/.exec(value);
   if (relative) return now - Number(relative[1]) * UNITS[relative[2] as keyof typeof UNITS];
   const iso = /^(\d{4}-\d\d-\d\d)(?:[t ](\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?))?(z|[+-]\d\d:?\d\d)?$/.exec(value);
   if (!iso) return undefined;
   const [, date, time = '00:00', offset] = iso;
+  // Date.parse rolls a day a month lacks (February 30) into the next month; such a date is not a date.
+  const day = new Date(`${date}T00:00Z`);
+  if (Number.isNaN(day.getTime()) || day.toISOString().slice(0, 10) !== date) return undefined;
   const ms = Date.parse(`${date}T${time}${offset ?? (zone === 'utc' ? 'Z' : '')}`);
   return Number.isNaN(ms) ? undefined : ms;
 }

@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::{Bytes, BytesMut};
+#[cfg(test)]
 use object_store::path::Path;
 use vortex::buffer::ByteBuffer;
 
@@ -35,14 +36,14 @@ pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 4 * 1024 * 1024;
 /// serialize on the cache.
 pub(crate) struct RangeCache {
     /// Bytes by object path and span, weighed by actual retained bytes.
-    entries: mini_moka::sync::Cache<(Path, Span), Entry>,
+    entries: mini_moka::sync::Cache<(Arc<str>, Span), Entry>,
     /// Configured byte ceiling for this cache.
     limit: u64,
     /// The Oracle memory root every cached allocation is charged to.
     resources: OracleMetadataResources,
     /// In-flight Vortex read buffers already wrapped in a shared charged
     /// allocation by [`Self::prepare_segment_read`], keyed by `(ptr_addr, len)`
-    /// so [`Self::put_segment_buffer`] can adopt them zero-copy even while the
+    /// so [`Self::put_segment_buffer_arc`] can adopt them zero-copy even while the
     /// Vortex cache adapter retains its handle for the active scan.
     staged_segments: Mutex<HashMap<(usize, usize), Weak<ChargedSegmentBacking>>>,
 }
@@ -166,7 +167,8 @@ impl RangeCache {
     /// `bifrost_range_cache_misses_total`.
     #[cfg(test)]
     pub(crate) fn get(&self, path: &Path, range: &Range<u64>) -> Option<Bytes> {
-        self.lookup(path, Span::Range(range.clone()))
+        let key: Arc<str> = Arc::from(path.as_ref());
+        self.lookup(&key, Span::Range(range.clone()))
             .map(|entry| entry.bytes)
     }
 
@@ -175,34 +177,57 @@ impl RangeCache {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn peek(&self, path: &Path, range: &Range<u64>) -> Option<Bytes> {
+        let key: Arc<str> = Arc::from(path.as_ref());
         self.entries
-            .get(&(path.clone(), Span::Range(range.clone())))
+            .get(&(key, Span::Range(range.clone())))
             .map(|entry| entry.bytes)
     }
 
-    /// Returns the cached bytes of Vortex segment `segment` in `path` and
-    /// the byte alignment they were stored at, counted as a hit or miss in
-    /// `bifrost_range_cache_hits_total` / `bifrost_range_cache_misses_total`.
+    /// Test convenience wrapper around [`Self::get_segment_arc`] accepting a
+    /// [`Path`].
+    #[cfg(test)]
     pub(crate) fn get_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
+        let key: Arc<str> = Arc::from(path.as_ref());
+        self.get_segment_arc(&key, segment)
+    }
+
+    /// Returns the cached bytes of Vortex segment `segment` in `path` and the
+    /// byte alignment they were stored at, counted as a hit or miss in
+    /// `bifrost_range_cache_hits_total` / `bifrost_range_cache_misses_total`.
+    ///
+    /// Accepts a pre-shared `Arc<str>` path so per-segment lookups avoid
+    /// allocating a `String` on every hit.
+    pub(crate) fn get_segment_arc(&self, path: &Arc<str>, segment: u32) -> Option<(Bytes, usize)> {
         self.lookup(path, Span::Segment(segment))
             .map(|entry| (entry.bytes, entry.alignment))
+    }
+
+    /// Test convenience wrapper around [`Self::peek_segment_arc`] accepting a
+    /// [`Path`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn peek_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
+        let key: Arc<str> = Arc::from(path.as_ref());
+        self.peek_segment_arc(&key, segment)
     }
 
     /// Returns the cached bytes and alignment of Vortex segment `segment` in
     /// `path` without recording a cache hit or miss counter.
     ///
     /// Used by speculative cache-only probes (such as Bloom filter sizing) that
-    /// never fall back to object-store IO on a miss.
+    /// never fall back to object-store IO on a miss. Accepts a pre-shared
+    /// `Arc<str>` path so speculative per-segment probes avoid allocating a
+    /// `String`.
     #[must_use]
-    pub(crate) fn peek_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
+    pub(crate) fn peek_segment_arc(&self, path: &Arc<str>, segment: u32) -> Option<(Bytes, usize)> {
         self.entries
-            .get(&(path.clone(), Span::Segment(segment)))
+            .get(&(Arc::clone(path), Span::Segment(segment)))
             .map(|entry| (entry.bytes, entry.alignment))
     }
 
     /// Wraps a newly read, uniquely owned Vortex [`ByteBuffer`] in a shared
     /// ledger-charged backing allocation so the active scan and
-    /// [`Self::put_segment_buffer`] can share the exact allocation zero-copy.
+    /// [`Self::put_segment_buffer_arc`] can share the exact allocation zero-copy.
     ///
     /// Returns `buffer` unchanged when it is empty, exceeds
     /// [`MAX_CACHED_RANGE_BYTES`] or [`Self::limit_bytes`], is already shared,
@@ -269,7 +294,15 @@ impl RangeCache {
     /// pins a larger read. Segments above [`MAX_CACHED_RANGE_BYTES`] or
     /// [`Self::limit_bytes`] are skipped without allocating; memory refusals
     /// count in `bifrost_range_cache_refusals_total`.
+    #[cfg(test)]
     pub(crate) fn put_segment_buffer(&self, path: &Path, segment: u32, buffer: ByteBuffer) {
+        let key: Arc<str> = Arc::from(path.as_ref());
+        self.put_segment_buffer_arc(&key, segment, buffer);
+    }
+
+    /// Like `put_segment_buffer`, accepting a pre-shared `Arc<str>` path so
+    /// segment admission avoids cloning `Path` per segment.
+    pub(crate) fn put_segment_buffer_arc(&self, path: &Arc<str>, segment: u32, buffer: ByteBuffer) {
         let len = buffer.len();
         if len > MAX_CACHED_RANGE_BYTES || u64::try_from(len).unwrap_or(u64::MAX) > self.limit {
             return;
@@ -284,7 +317,7 @@ impl RangeCache {
             let charged_bytes = owner.charged_bytes;
             let cached = Bytes::from_owner(SharedChargedSegment(owner));
             self.entries.insert(
-                (path.clone(), Span::Segment(segment)),
+                (Arc::clone(path), Span::Segment(segment)),
                 Entry {
                     bytes: cached,
                     alignment,
@@ -313,7 +346,7 @@ impl RangeCache {
                 });
                 let cached = Bytes::from_owner(SharedChargedSegment(owner));
                 self.entries.insert(
-                    (path.clone(), Span::Segment(segment)),
+                    (Arc::clone(path), Span::Segment(segment)),
                     Entry {
                         bytes: cached,
                         alignment,
@@ -349,7 +382,7 @@ impl RangeCache {
                             _reservation: reservation,
                         });
                         self.entries.insert(
-                            (path.clone(), Span::Segment(segment)),
+                            (Arc::clone(path), Span::Segment(segment)),
                             Entry {
                                 bytes: cached,
                                 alignment,
@@ -383,12 +416,13 @@ impl RangeCache {
     /// without another copy.
     #[cfg(test)]
     pub(crate) fn put_segment(&self, path: &Path, segment: u32, bytes: &[u8], alignment: usize) {
-        self.insert_aligned_copy(path, Span::Segment(segment), bytes, alignment);
+        let key: Arc<str> = Arc::from(path.as_ref());
+        self.insert_aligned_copy(&key, Span::Segment(segment), bytes, alignment);
     }
 
     /// Looks up one entry, counting the hit or miss.
-    fn lookup(&self, path: &Path, span: Span) -> Option<Entry> {
-        let entry = self.entries.get(&(path.clone(), span));
+    fn lookup(&self, path: &Arc<str>, span: Span) -> Option<Entry> {
+        let entry = self.entries.get(&(Arc::clone(path), span));
         let counter = if entry.is_some() {
             "bifrost_range_cache_hits_total"
         } else {
@@ -443,7 +477,7 @@ impl RangeCache {
         };
         let cached = Bytes::from_owner(charged);
         self.entries.insert(
-            (path.clone(), Span::Range(range)),
+            (Arc::from(path.as_ref()), Span::Range(range)),
             Entry {
                 bytes: cached.clone(),
                 alignment: 1,
@@ -455,7 +489,7 @@ impl RangeCache {
 
     /// Caches a charged copy of `bytes` starting at an `alignment`-byte
     /// boundary; the padding that alignment needs is charged with it.
-    fn insert_aligned_copy(&self, path: &Path, span: Span, bytes: &[u8], alignment: usize) {
+    fn insert_aligned_copy(&self, path: &Arc<str>, span: Span, bytes: &[u8], alignment: usize) {
         if bytes.len() > MAX_CACHED_RANGE_BYTES
             || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit
         {
@@ -480,7 +514,7 @@ impl RangeCache {
         };
         let bytes = Bytes::from_owner(charged).slice(start..start + bytes.len());
         self.entries.insert(
-            (path.clone(), span),
+            (Arc::clone(path), span),
             Entry {
                 bytes,
                 alignment,
@@ -697,7 +731,7 @@ mod tests {
         let held = cache.get(&path, &(0..4_096)).expect("the range is cached");
         cache
             .entries
-            .invalidate(&(path.clone(), Span::Range(0..4_096)));
+            .invalidate(&(Arc::from(path.as_ref()), Span::Range(0..4_096)));
         cache.entries.sync();
         assert_eq!(used(), idle + 4_096, "a held evicted range stays charged");
         drop(held);
@@ -757,7 +791,7 @@ mod tests {
 
         cache
             .entries
-            .invalidate(&(path.clone(), Span::Range(0..2_048)));
+            .invalidate(&(Arc::from(path.as_ref()), Span::Range(0..2_048)));
         cache.entries.sync();
         assert_eq!(
             used(),
@@ -847,7 +881,9 @@ mod tests {
         assert_eq!(alignment, 64);
 
         // Evict from cache while active scan (`held`) and borrower (`cached`) still live.
-        cache.entries.invalidate(&(path.clone(), Span::Segment(7)));
+        cache
+            .entries
+            .invalidate(&(Arc::from(path.as_ref()), Span::Segment(7)));
         cache.entries.sync();
         assert_eq!(
             used(),

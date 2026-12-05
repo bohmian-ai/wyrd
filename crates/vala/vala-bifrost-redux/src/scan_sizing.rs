@@ -530,17 +530,15 @@ impl<'scope> ScanSizer<'scope> {
         }
     }
 
-    /// The scope's planned filters as one Vortex filter, through the
-    /// expression converter the Bifrost Vortex scan uses, or `None` when no
-    /// conjunct converts. A conjunct that does not convert is dropped,
-    /// recorded as [`SizingFallback::DroppedConjunct`].
+    /// The scope's planned filters as one Vortex filter, through `converter`,
+    /// or `None` when no conjunct converts. A conjunct that does not convert
+    /// is dropped, recorded as [`SizingFallback::DroppedConjunct`].
     #[must_use]
-    pub(crate) fn vortex_filter(
+    pub(crate) fn vortex_filter_with_converter(
         &self,
-        session: &vortex::session::VortexSession,
+        converter: &dyn vortex_datafusion::convert::ExpressionConverter,
     ) -> Option<vortex::expr::Expression> {
         let predicate = self.pruning.as_ref()?.predicate();
-        let converter = crate::vortex::variant::get::expression_converter(session);
         vortex::expr::and_collect(
             datafusion::physical_expr::split_conjunction(predicate.orig_expr())
                 .into_iter()
@@ -558,6 +556,20 @@ impl<'scope> ScanSizer<'scope> {
                         })
                 }),
         )
+    }
+
+    /// The scope's planned filters as one Vortex filter, through the
+    /// expression converter the Bifrost Vortex scan uses, or `None` when no
+    /// conjunct converts. A conjunct that does not convert is dropped,
+    /// recorded as [`SizingFallback::DroppedConjunct`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn vortex_filter(
+        &self,
+        session: &vortex::session::VortexSession,
+    ) -> Option<vortex::expr::Expression> {
+        let converter = crate::vortex::variant::get::expression_converter(session);
+        self.vortex_filter_with_converter(converter.as_ref())
     }
 
     /// Returns the decoded bytes of the scope's columns in the memtable

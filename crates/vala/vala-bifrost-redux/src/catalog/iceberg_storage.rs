@@ -86,7 +86,8 @@ impl BifrostIcebergStorage {
         }
     }
 
-    /// Converts an Iceberg location into the operator-relative key it names.
+    /// Validates and strips this storage's warehouse prefix from `location`,
+    /// returning a borrowed operator-relative key without allocating.
     ///
     /// This is the adapter's authority boundary. The operator is already rooted
     /// at the warehouse, so a key is only meaningful relative to it; anything
@@ -105,11 +106,12 @@ impl BifrostIcebergStorage {
     /// filesystem-absolute path, a traversing segment — is refused.
     ///
     /// # Errors
-    /// Returns [`IcebergErrorKind::DataInvalid`] when the location carries a
+    ///
+    /// Returns [`IcebergErrorKind::DataInvalid`] when `location` carries a
     /// query or fragment, names an authority outside the active warehouse, is
     /// filesystem-absolute, is the warehouse root itself, or contains an empty
     /// or `.`/`..` path segment.
-    pub(crate) fn relativize(&self, location: &str) -> IcebergResult<String> {
+    pub(crate) fn relativize_str<'a>(&self, location: &'a str) -> IcebergResult<&'a str> {
         let refuse = |reason: &str| {
             Err(IcebergError::new(
                 IcebergErrorKind::DataInvalid,
@@ -144,7 +146,17 @@ impl BifrostIcebergStorage {
         {
             return refuse("the location contains an empty or traversing path segment");
         }
-        Ok(relative.to_owned())
+        Ok(relative)
+    }
+
+    /// Validates and strips this storage's warehouse prefix from `location`,
+    /// returning an owned relative key.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any validation error from [`Self::relativize_str`].
+    pub(crate) fn relativize(&self, location: &str) -> IcebergResult<String> {
+        self.relativize_str(location).map(str::to_owned)
     }
 
     /// Borrows the storage owner whose store every read and write of this

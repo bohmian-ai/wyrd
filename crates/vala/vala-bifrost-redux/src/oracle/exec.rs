@@ -1566,6 +1566,10 @@ pub(crate) fn set_time_bounds(
 /// pruning synchronously in memory against each file's recorded Iceberg column
 /// bounds without invoking async `iceberg::scan::TableScan::plan_files`.
 ///
+/// Reuses `precomputed_sizer` when the caller already compiled a [`ScanSizer`]
+/// for the exact `filters`, avoiding redundant `DFSchema` and `PruningPredicate`
+/// construction on hot filtered queries.
+///
 /// Refuses encrypted files and snapshots carrying delete files identically to
 /// [`published_files`]. Any column with NaN counts, missing bounds, or an
 /// unsupported type fails open so files are never falsely pruned.
@@ -1579,6 +1583,7 @@ fn cached_published_files(
     snapshot: &crate::catalog::CachedPinnedSnapshot,
     schema: &SchemaRef,
     filters: &[Expr],
+    precomputed_sizer: Option<&crate::scan_sizing::ScanSizer<'_>>,
 ) -> DataFusionResult<Vec<HotFileSource>> {
     if snapshot.has_key_metadata {
         return Err(QueryCatalogError::external(
@@ -1604,16 +1609,20 @@ fn cached_published_files(
     if filters.is_empty() {
         return Ok(snapshot.data_files.iter().map(to_source).collect());
     }
-    let scope = crate::scan_sizing::ScanScope {
-        columns: Vec::new(),
-        filters: filters.to_vec(),
-    };
-    let sizer = crate::scan_sizing::ScanSizer::new(&scope, schema);
     let stats = CachedSnapshotPruningStatistics {
         files: &snapshot.data_files,
         schema,
     };
-    let keep = sizer.keep_with(&stats);
+    let keep = if let Some(sizer) = precomputed_sizer {
+        sizer.keep_with(&stats)
+    } else {
+        let scope = crate::scan_sizing::ScanScope {
+            columns: Vec::new(),
+            filters: filters.to_vec(),
+        };
+        let sizer = crate::scan_sizing::ScanSizer::new(&scope, schema);
+        sizer.keep_with(&stats)
+    };
     Ok(snapshot
         .data_files
         .iter()
@@ -1921,6 +1930,120 @@ const fn should_admit_range_cache_writes(
     compressed_scan_bytes <= cache_limit_bytes
 }
 
+/// Computes projected compressed segment bytes across `files` using each
+/// file's cached [`crate::vortex::evidence::VortexFileSizingSummary`] when
+/// available, falling back to full on-disk `size_bytes` when a file's footer
+/// summary is unavailable or field-ID resolution is uncertain.
+///
+/// When `required_schema` carries Iceberg `PARQUET:field_id` metadata on every
+/// field, projected field IDs are collected once into a borrowed membership
+/// set and resolved against each cached file's sealed `storage_schema` so
+/// renamed columns still map to their original footer summary names. When
+/// `required_schema` carries no field IDs, column names are matched directly
+/// via `Schema::fields().find(...)` without allocating errors. Partial field-ID
+/// coverage or unmapped summary columns conservatively fall back to full
+/// on-disk `size_bytes`.
+///
+/// Used by [`OracleTableProvider::persisted_input`] on `PrePrunedPlan` memo
+/// misses (for example when an above-scan filter prevents memoizing
+/// `PrePrunedPlan`) so `RangeCache` write admission still compares projected
+/// column working-set bytes against `cache.limit_bytes()` instead of summing
+/// all on-disk columns.
+#[must_use]
+fn projected_compressed_bytes(
+    files: &[HotFileSource],
+    footers: &[Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>],
+    required_schema: &Schema,
+) -> u64 {
+    use crate::tables::fields::PARQUET_FIELD_ID;
+
+    /// Strategy for mapping `required_schema` columns to each file's original
+    /// footer summary column names.
+    enum ProjectionMatch<'a> {
+        /// No columns are projected (e.g. `SELECT COUNT(*)`).
+        Empty,
+        /// Every projected field carries `PARQUET:field_id`.
+        ByFieldId(std::collections::HashSet<&'a str>),
+        /// No projected field carries `PARQUET:field_id`; match by exact name.
+        ByName,
+        /// Mixed field-ID presence makes rename-safe resolution uncertain.
+        Uncertain,
+    }
+
+    let strategy = if required_schema.fields().is_empty() {
+        ProjectionMatch::Empty
+    } else {
+        let mut ids = std::collections::HashSet::with_capacity(required_schema.fields().len());
+        let mut missing_id = false;
+        for field in required_schema.fields() {
+            if let Some(id) = field.metadata().get(PARQUET_FIELD_ID) {
+                ids.insert(id.as_str());
+            } else {
+                missing_id = true;
+            }
+        }
+        if ids.is_empty() {
+            ProjectionMatch::ByName
+        } else if missing_id {
+            ProjectionMatch::Uncertain
+        } else {
+            ProjectionMatch::ByFieldId(ids)
+        }
+    };
+
+    files
+        .iter()
+        .enumerate()
+        .map(|(idx, file)| {
+            let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            let Some(cached) = footers.get(idx).and_then(Option::as_ref) else {
+                return on_disk;
+            };
+            match &strategy {
+                ProjectionMatch::Empty => {
+                    cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |_| false)
+                }
+                ProjectionMatch::ByName => {
+                    cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |name| {
+                            required_schema.fields().find(name).is_some()
+                        })
+                }
+                ProjectionMatch::Uncertain => on_disk,
+                ProjectionMatch::ByFieldId(required_ids) => {
+                    let storage_schema = cached.storage_schema();
+                    let storage_has_all_ids = !storage_schema.fields().is_empty()
+                        && storage_schema
+                            .fields()
+                            .iter()
+                            .all(|field| field.metadata().contains_key(PARQUET_FIELD_ID));
+                    if !storage_has_all_ids {
+                        return on_disk;
+                    }
+                    let uncertain = std::cell::Cell::new(false);
+                    let bytes = cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |name| {
+                            let Some((_, field)) = storage_schema.fields().find(name) else {
+                                uncertain.set(true);
+                                return false;
+                            };
+                            let Some(id) = field.metadata().get(PARQUET_FIELD_ID) else {
+                                uncertain.set(true);
+                                return false;
+                            };
+                            required_ids.contains(id.as_str())
+                        });
+                    if uncertain.get() { on_disk } else { bytes }
+                }
+            }
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
 /// Returns whether `RangeCache` writes should be admitted for a scan over
 /// `files` with optional memoized `compressed_bytes` from [`OracleTableProvider::scan_size`],
 /// using `cache_limit_bytes` as the admission ceiling.
@@ -2128,18 +2251,18 @@ impl OracleTableProvider {
         let mut results = Vec::with_capacity(files.len());
         let mut misses = Vec::new();
         for (idx, file) in files.iter().enumerate() {
-            let Ok(path) = self.objects.relativize(&file.location) else {
+            let Ok(path) = self.objects.relativize_str(&file.location) else {
                 results.push(None);
                 continue;
             };
             let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
             if let Some(hit) =
-                super::vortex_scan::try_get_cached_vortex_file(cache, &path, tenant, size)
+                super::vortex_scan::try_get_cached_vortex_file(cache, path, tenant, size)
             {
                 results.push(Some(hit));
             } else {
                 results.push(None);
-                misses.push((idx, path, size));
+                misses.push((idx, path.to_owned(), size));
             }
         }
         if misses.is_empty() {
@@ -2172,34 +2295,57 @@ impl OracleTableProvider {
         results
     }
 
-    /// Plans the files one scan under the pushed `filters` reads, reusing
-    /// the previous plan when it was made with the same filters.
-    ///
-    /// Lists the pinned snapshot's published files Iceberg keeps under
-    /// `filters` and appends the hot files, keeps those [`Self::keep`] cannot
-    /// rule out under `filters`, and loads the kept files' footers through
-    /// [`Self::cache_footers`]. Sizing and the physical scan both call this,
-    /// so one query lists, prunes, and looks its footers up once.
+    /// Test convenience wrapper around [`Self::planned_files_with_key`] that
+    /// normalizes `filters` on the fly with no pre-compiled sizer.
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` error when Iceberg cannot list the snapshot's
-    /// files or a listed file is refused (see [`published_files`]).
+    /// Propagates any error from [`Self::planned_files_with_key`].
+    #[cfg(test)]
     async fn planned_files(
         &self,
         state: &dyn Session,
         filters: &[Expr],
     ) -> DataFusionResult<Arc<PlannedFiles>> {
         let filter_key = normalize_filter_key(filters);
+        self.planned_files_with_key(state, filters, &filter_key, None)
+            .await
+    }
+
+    /// Plans the files one scan under the pushed `filters` reads, reusing
+    /// the previous plan when it was made with the same pre-normalized
+    /// `filter_key`.
+    ///
+    /// Lists the pinned snapshot's published files Iceberg keeps under
+    /// `filters` and appends the hot files, keeps those [`Self::keep`] cannot
+    /// rule out under `filters`, and loads the kept files' footers through
+    /// [`Self::cache_footers`]. Accepts an optional pre-compiled
+    /// `precomputed_sizer` (when the caller already built a
+    /// [`crate::scan_sizing::ScanSizer`] for the exact `filters`) so hot
+    /// filtered queries avoid duplicate filter normalization and
+    /// `PruningPredicate` compilation. Sizing and the physical scan both call
+    /// this, so one query lists, prunes, and looks its footers up once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `DataFusion` error when Iceberg cannot list the snapshot's
+    /// files or a listed file is refused (see [`published_files`]).
+    async fn planned_files_with_key(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+        filter_key: &[Expr],
+        precomputed_sizer: Option<&crate::scan_sizing::ScanSizer<'_>>,
+    ) -> DataFusionResult<Arc<PlannedFiles>> {
         if let Ok(planned) = self.planned.lock()
             && let Some((_, files)) = planned
                 .iter()
-                .find(|(planned_filters, _)| *planned_filters == filter_key)
+                .find(|(planned_filters, _)| planned_filters.as_slice() == filter_key)
         {
             return Ok(Arc::clone(files));
         }
         let mut files = if let Some(snapshot) = &self.cached_snapshot {
-            cached_published_files(snapshot, &self.physical_schema, filters)?
+            cached_published_files(snapshot, &self.physical_schema, filters, precomputed_sizer)?
         } else {
             let published = self.iceberg.scan(state, None, filters, None).await?;
             let published = published
@@ -2219,14 +2365,18 @@ impl OracleTableProvider {
             });
         let (kept, pre_dropped_bounds) = if has_bounded_time {
             let total = files.len();
-            let pushed = crate::scan_sizing::ScanScope {
-                columns: Vec::new(),
-                filters: filters.to_vec(),
+            let keep = if let Some(sizer) = precomputed_sizer {
+                self.keep(&files, sizer)
+            } else {
+                let pushed = crate::scan_sizing::ScanScope {
+                    columns: Vec::new(),
+                    filters: filters.to_vec(),
+                };
+                self.keep(
+                    &files,
+                    &crate::scan_sizing::ScanSizer::new(&pushed, &self.physical_schema),
+                )
             };
-            let keep = self.keep(
-                &files,
-                &crate::scan_sizing::ScanSizer::new(&pushed, &self.physical_schema),
-            );
             let kept: Vec<HotFileSource> = files
                 .into_iter()
                 .zip(keep)
@@ -2245,7 +2395,7 @@ impl OracleTableProvider {
             footers,
         });
         if let Ok(mut memo) = self.planned.lock() {
-            insert_bounded_memo(&mut memo, filter_key, Arc::clone(&planned));
+            insert_bounded_memo(&mut memo, filter_key.to_vec(), Arc::clone(&planned));
         }
         Ok(planned)
     }
@@ -2264,7 +2414,7 @@ impl OracleTableProvider {
     /// Estimates what one scan of this table reads, before its physical plan
     /// exists: the bytes, and the row groups of its Parquet files.
     ///
-    /// The files are those [`Self::planned_files`] keeps under `pushed`, the
+    /// The files are those [`Self::planned_files_with_key`] keeps under `pushed`, the
     /// same files [`Self::persisted_input`] scans, less those [`Self::keep`]
     /// rules out under the scope's filters, which may add conjuncts evaluated
     /// above the scan. Each remaining file is sized by
@@ -2283,7 +2433,11 @@ impl OracleTableProvider {
         scope: &crate::scan_sizing::ScanScope,
     ) -> DataFusionResult<crate::scan_sizing::ScanSize> {
         let sizer = crate::scan_sizing::ScanSizer::new(scope, &self.physical_schema);
-        let planned = self.planned_files(state, pushed).await?;
+        let filter_key = normalize_filter_key(pushed);
+        let matches_pushed = scope_filters_match_pushed(pushed, &scope.filters);
+        let planned = self
+            .planned_files_with_key(state, pushed, &filter_key, matches_pushed.then_some(&sizer))
+            .await?;
         let pre_dropped_bounds = planned.pre_dropped_bounds;
         let scope_keep = self.keep(&planned.kept, &sizer);
         let mut scope_dropped_bounds = 0_usize;
@@ -2295,8 +2449,10 @@ impl OracleTableProvider {
                 scope_dropped_bounds += 1;
             }
         }
-        let vortex_filter = if sizer.has_pruning() {
-            sizer.vortex_filter(&super::vortex_scan::oracle_vortex_session())
+        let vortex_filter = if !candidates.is_empty() && sizer.has_pruning() {
+            sizer.vortex_filter_with_converter(
+                super::vortex_scan::oracle_expression_converter().as_ref(),
+            )
         } else {
             None
         };
@@ -2415,8 +2571,7 @@ impl OracleTableProvider {
                 }
             }
         }
-        if scope_filters_match_pushed(pushed, &scope.filters) {
-            let filter_key = normalize_filter_key(pushed);
+        if matches_pushed {
             let plan = PrePrunedPlan {
                 surviving_files,
                 kept_splits,
@@ -2494,8 +2649,10 @@ impl OracleTableProvider {
         has_live_routes: bool,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let options = state.config().options();
-        let planned = self.planned_files(state, filters).await?;
         let filter_key = normalize_filter_key(filters);
+        let planned = self
+            .planned_files_with_key(state, filters, &filter_key, None)
+            .await?;
         let pre_pruned = self.pruned.lock().ok().and_then(|guard| {
             guard
                 .iter()
@@ -2521,6 +2678,13 @@ impl OracleTableProvider {
             ),
         };
         let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
+            let compressed_bytes = compressed_bytes.or_else(|| {
+                Some(projected_compressed_bytes(
+                    &files,
+                    &planned.footers,
+                    required_schema,
+                ))
+            });
             should_admit_cache_writes_for_scan(&files, compressed_bytes, cache.limit_bytes())
         });
         let allow_exact = matches!(objects, HotObjects::Warehouse(_))
@@ -6740,5 +6904,316 @@ pub(super) mod tests {
                 "memo miss on large files must conservatively reject cache writes"
             );
         }
+    }
+
+    /// On a `PrePrunedPlan` memo miss (for example when an above-scan filter
+    /// prevents memoizing `PrePrunedPlan`), `projected_compressed_bytes` uses
+    /// each file's cached `VortexFileSizingSummary` for projected columns and
+    /// falls back to full on-disk `size_bytes` only for files whose footer
+    /// summary is unavailable:
+    /// 1. Projected columns fit under `cache_limit_bytes` even when total
+    ///    `file.size_bytes` exceeds it -> admits cache writes (`true`).
+    /// 2. Projected columns exceed `cache_limit_bytes` -> rejects (`false`).
+    /// 3. Missing footer summary -> falls back to `file.size_bytes` for that
+    ///    file while keeping cached summaries for other files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction or any admission assertion fails.
+    #[tokio::test]
+    async fn range_cache_admission_on_memo_miss_uses_projected_footer_summary() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let make_large_batch = |seed: u64, duration: i64| -> RecordBatch {
+            let mut state: u64 = seed;
+            let mut next_ascii = || -> char {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+                (b'a' + idx) as char
+            };
+            let n = 512_usize;
+            let payloads: Vec<String> = (0..n)
+                .map(|_| (0..256).map(|_| next_ascii()).collect())
+                .collect();
+            let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+            let durations: Vec<Option<i64>> = (0..n).map(|_| Some(duration)).collect();
+            let times: Vec<i64> = (0..n)
+                .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+                .collect();
+            RecordBatch::try_new(
+                Arc::clone(&write_schema),
+                vec![
+                    Arc::new(StringArray::from(payloads)) as ArrayRef,
+                    Arc::new(Int64Array::from(durations)) as ArrayRef,
+                    Arc::new(StringArray::from(statuses)) as ArrayRef,
+                    Arc::new(TimestampMicrosecondArray::from(times).with_timezone("+00:00"))
+                        as ArrayRef,
+                ],
+            )
+            .expect("large batch")
+        };
+
+        let batch_a = make_large_batch(0x517c_c1b7_2722_0a95, 100);
+        let batch_b = make_large_batch(0x9e37_79b9_7f4a_7c15, 200);
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, batch_a), (tenant, batch_b)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+
+        // Simulate an above-scan filter (pushed is empty, scope has a filter),
+        // which intentionally skips storing `PrePrunedPlan` in `self.pruned`.
+        let above_scan_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").gt(lit(50_i64))],
+        };
+        let _ = provider
+            .scan_size(&ctx.state(), &[], &above_scan_scope)
+            .await
+            .expect("scan_size");
+        assert!(
+            provider.pruned.lock().expect("pruned").is_empty(),
+            "above-scan filter must leave pruned memo empty (memo miss)"
+        );
+
+        let planned = provider
+            .planned_files(&ctx.state(), &[])
+            .await
+            .expect("planned_files");
+        assert_eq!(planned.kept.len(), 2);
+        assert!(
+            planned.footers.iter().all(Option::is_some),
+            "both files must have cached footer summaries"
+        );
+
+        let total_on_disk: u64 = planned
+            .kept
+            .iter()
+            .map(|f| u64::try_from(f.size_bytes).expect("size"))
+            .sum();
+        let narrow_schema = Schema::new(vec![
+            write_schema
+                .field_with_name("duration_ms")
+                .expect("field")
+                .clone(),
+        ]);
+        let wide_schema = Schema::new(vec![
+            write_schema
+                .field_with_name("unused_payload")
+                .expect("field")
+                .clone(),
+        ]);
+
+        let narrow_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &narrow_schema);
+        let wide_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &wide_schema);
+
+        assert!(
+            narrow_compressed < wide_compressed && wide_compressed <= total_on_disk,
+            "narrow ({narrow_compressed}) must be strictly smaller than wide ({wide_compressed}) <= on-disk ({total_on_disk})"
+        );
+
+        // Ceiling sits strictly between narrow projected bytes and wide/on-disk bytes.
+        let ceiling = u64::midpoint(narrow_compressed, wide_compressed);
+        assert!(
+            total_on_disk > ceiling,
+            "total on-disk bytes ({total_on_disk}) must exceed ceiling ({ceiling})"
+        );
+
+        // Case 1: Memo miss with cached footer summaries where projected columns
+        // fit under `ceiling` -> admits cache writes even though total
+        // `file.size_bytes` exceeds `ceiling`.
+        assert!(
+            should_admit_cache_writes_for_scan(&planned.kept, Some(narrow_compressed), ceiling),
+            "narrow projection on memo miss must admit cache writes"
+        );
+
+        // Case 2: Memo miss where projected columns exceed `ceiling` -> rejects.
+        assert!(
+            !should_admit_cache_writes_for_scan(&planned.kept, Some(wide_compressed), ceiling),
+            "wide projection exceeding ceiling on memo miss must reject cache writes"
+        );
+
+        // Case 3: Missing footer summary for one file -> falls back to full
+        // on-disk `size_bytes` for that file while using cached summary for the
+        // other file.
+        let partial_footers = vec![planned.footers[0].clone(), None];
+        let partial_compressed =
+            projected_compressed_bytes(&planned.kept, &partial_footers, &narrow_schema);
+        let file0_narrow =
+            projected_compressed_bytes(&planned.kept[..1], &planned.footers[..1], &narrow_schema);
+        let file1_on_disk = u64::try_from(planned.kept[1].size_bytes).expect("file1 size");
+        assert_eq!(
+            partial_compressed,
+            file0_narrow.saturating_add(file1_on_disk),
+            "missing footer must fall back to on-disk size_bytes for that file only"
+        );
+        assert!(
+            !should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(partial_compressed),
+                file1_on_disk.saturating_sub(1),
+            ),
+            "fallback to on-disk size_bytes must reject when exceeding ceiling"
+        );
+    }
+
+    /// On a `PrePrunedPlan` memo miss reading a **renamed** column (same
+    /// Iceberg `PARQUET:field_id`, different Arrow field name),
+    /// `projected_compressed_bytes` resolves the field ID against each cached
+    /// file's sealed `storage_schema` to account for the original summary
+    /// column's compressed bytes:
+    /// 1. Renamed wide column exceeding `cache_limit_bytes` rejects
+    ///    `RangeCache` writes (`false`) instead of contributing 0 bytes.
+    /// 2. Renamed wide column fitting under `cache_limit_bytes` admits
+    ///    `RangeCache` writes (`true`).
+    /// 3. Partial `PARQUET:field_id` metadata conservatively falls back to
+    ///    full on-disk `size_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction or any admission assertion fails.
+    #[tokio::test]
+    async fn range_cache_admission_on_memo_miss_resolves_renamed_column_by_field_id() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_ascii = || -> char {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+            (b'a' + idx) as char
+        };
+        let n = 512_usize;
+        let payloads: Vec<String> = (0..n)
+            .map(|_| (0..256).map(|_| next_ascii()).collect())
+            .collect();
+        let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+        let durations: Vec<Option<i64>> = (0..n).map(|_| Some(100)).collect();
+        let times: Vec<i64> = (0..n)
+            .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(StringArray::from(payloads)) as ArrayRef,
+                Arc::new(Int64Array::from(durations)) as ArrayRef,
+                Arc::new(StringArray::from(statuses)) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+        )
+        .expect("large batch");
+
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+
+        let planned = provider
+            .planned_files(&ctx.state(), &[])
+            .await
+            .expect("planned_files");
+        assert_eq!(planned.kept.len(), 1);
+        assert!(planned.footers[0].is_some());
+
+        let original_payload = write_schema
+            .field_with_name("unused_payload")
+            .expect("unused_payload field");
+        assert!(
+            original_payload
+                .metadata()
+                .contains_key(crate::tables::fields::PARQUET_FIELD_ID),
+            "fixture field must carry PARQUET:field_id"
+        );
+        let original_schema = Schema::new(vec![original_payload.clone()]);
+        let renamed_payload = original_payload.clone().with_name("renamed_payload");
+        let renamed_schema = Schema::new(vec![renamed_payload]);
+
+        let original_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &original_schema);
+        let renamed_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &renamed_schema);
+        assert!(
+            original_compressed > 0,
+            "original payload column must report positive compressed bytes"
+        );
+        assert_eq!(
+            renamed_compressed, original_compressed,
+            "renamed column with matching PARQUET:field_id must resolve to original summary column bytes"
+        );
+
+        // Exceeding cache ceiling -> rejects RangeCache writes.
+        assert!(
+            !should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(renamed_compressed),
+                renamed_compressed.saturating_sub(1),
+            ),
+            "renamed column exceeding cache ceiling must reject RangeCache writes"
+        );
+        // Fitting within cache ceiling -> admits RangeCache writes.
+        assert!(
+            should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(renamed_compressed),
+                renamed_compressed,
+            ),
+            "renamed column fitting under cache ceiling must admit RangeCache writes"
+        );
+
+        // Partial PARQUET:field_id metadata -> conservative fallback to on-disk size_bytes.
+        let duration_no_id = write_schema
+            .field_with_name("duration_ms")
+            .expect("duration_ms")
+            .clone()
+            .with_metadata(std::collections::HashMap::new());
+        let partial_id_schema = Schema::new(vec![
+            original_payload.clone().with_name("renamed_payload"),
+            duration_no_id,
+        ]);
+        let on_disk = u64::try_from(planned.kept[0].size_bytes).expect("size");
+        assert_eq!(
+            projected_compressed_bytes(&planned.kept, &planned.footers, &partial_id_schema),
+            on_disk,
+            "partial PARQUET:field_id metadata must conservatively fall back to file.size_bytes"
+        );
     }
 }

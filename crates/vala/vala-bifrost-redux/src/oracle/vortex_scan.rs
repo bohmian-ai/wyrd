@@ -171,8 +171,9 @@ impl VortexReadAt for StaleMarkingReads {
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
-    /// The object's path in the cache.
-    path: Path,
+    /// The object's normalized path in the cache, shared across segment lookups
+    /// to avoid cloning a `String` per segment.
+    path: Arc<str>,
     /// Whether misses should admit newly read segments into `cache`.
     ///
     /// Bulk scans larger than `cache.limit_bytes()` set this to `false` so
@@ -191,7 +192,7 @@ impl SegmentCache for CachedSegments {
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
         Ok(self
             .cache
-            .get_segment(&self.path, *id)
+            .get_segment_arc(&self.path, *id)
             .map(|(bytes, alignment)| ByteBuffer::from(bytes).aligned(Alignment::new(alignment))))
     }
 
@@ -205,13 +206,13 @@ impl SegmentCache for CachedSegments {
     /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         if self.cache_writes {
-            self.cache.put_segment_buffer(&self.path, *id, buffer);
+            self.cache.put_segment_buffer_arc(&self.path, *id, buffer);
         }
         Ok(())
     }
 }
 
-/// A cache-only [`SegmentSource`] backed strictly by [`RangeCache::peek_segment`].
+/// A cache-only [`SegmentSource`] backed strictly by [`RangeCache::peek_segment_arc`].
 ///
 /// Used during single-pass `ScanSizer` pruning so speculative zone-map and
 /// `wyrd.bloom.v2` probes never trigger remote object-store IO or inflate
@@ -220,13 +221,13 @@ impl SegmentCache for CachedSegments {
 struct CacheOnlySegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
-    /// The object's path in the cache.
-    path: Path,
+    /// The object's normalized path in the cache.
+    path: Arc<str>,
 }
 
 impl SegmentSource for CacheOnlySegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
-        let hit = self.cache.peek_segment(&self.path, *id);
+        let hit = self.cache.peek_segment_arc(&self.path, *id);
         let result = match hit {
             Some((bytes, alignment)) => Ok(BufferHandle::new_host(
                 ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
@@ -259,10 +260,10 @@ pub(crate) struct CachedOpenedVortexFile {
     /// [`RangeCache`] is attached so it never pins the initial tail-read
     /// buffer or issues object-store IO during `ScanSizer` pruning.
     file: Arc<VortexFile>,
-    /// Shared footer and seal-metadata entry served to `VortexOpener` on
-    /// execution hits so physical scans reuse the parsed footer and metadata
-    /// even if the ordinary footer cache evicted them.
-    cached_metadata: Arc<CachedVortexMetadata>,
+    /// Pre-built execution-facing [`FileMetadata`] handle sharing this entry's
+    /// [`MetadataReservation`] so `OpenedFileMetadataCache::get` serves hits
+    /// with a single `Arc::clone` and zero heap allocation.
+    file_metadata: Arc<dyn FileMetadata>,
     /// Sealed storage schema validated for the entry's [`DataTenantId`].
     storage_schema: SchemaRef,
     /// Precomputed per-column sizing and pruning metadata derived once from
@@ -275,8 +276,9 @@ pub(crate) struct CachedOpenedVortexFile {
     owner: Weak<FileMetadataCache>,
     /// Retained bytes charged to the Oracle metadata memory ledger.
     charged_bytes: usize,
-    /// Memory ledger reservation held while any `Arc` owner retains this entry.
-    _reservation: Option<MetadataReservation>,
+    /// Shared memory ledger reservation held while any `Arc` owner (either
+    /// this entry or a handed-out [`ChargedOpenedFileMetadata`]) retains it.
+    _reservation: Option<Arc<MetadataReservation>>,
 }
 
 impl fmt::Debug for CachedOpenedVortexFile {
@@ -332,10 +334,10 @@ impl CachedOpenedVortexFile {
 
 /// Bounded, ledger-charged cross-query cache of validated [`VortexFile`]s and
 /// their [`CachedVortexMetadata`] handles, keyed strictly by
-/// `(Path, DataTenantId)`.
+/// `(normalized_path, DataTenantId)`.
 struct OpenedVortexFileCache {
     /// Cached opened files weighed by `charged_bytes`.
-    entries: mini_moka::sync::Cache<(Path, DataTenantId), Arc<CachedOpenedVortexFile>>,
+    entries: mini_moka::sync::Cache<(String, DataTenantId), Arc<CachedOpenedVortexFile>>,
 }
 
 impl OpenedVortexFileCache {
@@ -359,7 +361,19 @@ impl OpenedVortexFileCache {
         tenant: DataTenantId,
         size: u64,
     ) -> Option<Arc<CachedOpenedVortexFile>> {
-        let entry = self.get_for_owner(owner, path, tenant)?;
+        self.get_by_str(owner, path.as_ref(), tenant, size)
+    }
+
+    /// Returns the cached opened file for normalized `(path, tenant)` if it
+    /// belongs to `owner` and matches `size`.
+    fn get_by_str(
+        &self,
+        owner: &Arc<FileMetadataCache>,
+        path: &str,
+        tenant: DataTenantId,
+        size: u64,
+    ) -> Option<Arc<CachedOpenedVortexFile>> {
+        let entry = self.get_for_owner_str(owner, path, tenant)?;
         if entry.object_meta.size == size {
             metrics::counter!("bifrost_vortex_file_cache_hits_total").increment(1);
             Some(entry)
@@ -376,9 +390,23 @@ impl OpenedVortexFileCache {
         path: &Path,
         tenant: DataTenantId,
     ) -> Option<Arc<CachedOpenedVortexFile>> {
-        let entry = self.entries.get(&(path.clone(), tenant))?;
-        let owner_weak = Arc::downgrade(owner);
-        if entry.owner.strong_count() > 0 && entry.owner.ptr_eq(&owner_weak) {
+        self.get_for_owner_str(owner, path.as_ref(), tenant)
+    }
+
+    /// Returns the cached opened file for normalized `(path, tenant)` if it
+    /// belongs to `owner`, using a zero-atomic pointer comparison against the
+    /// live `owner` `Arc`.
+    fn get_for_owner_str(
+        &self,
+        owner: &Arc<FileMetadataCache>,
+        path: &str,
+        tenant: DataTenantId,
+    ) -> Option<Arc<CachedOpenedVortexFile>> {
+        let entry = self.entries.get(&(path.to_owned(), tenant))?;
+        // `owner` is a live `&Arc`, and `entry.owner` holds a `Weak` keeping its
+        // `ArcInner` allocation address unique until dropped, so pointer equality
+        // is exact without bumping `owner`'s weak refcount across cores.
+        if std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(owner)) {
             Some(entry)
         } else {
             None
@@ -386,8 +414,9 @@ impl OpenedVortexFileCache {
     }
 
     /// Inserts a validated `entry` for `(path, tenant)`.
-    fn insert(&self, path: Path, tenant: DataTenantId, entry: Arc<CachedOpenedVortexFile>) {
-        self.entries.insert((path, tenant), entry);
+    fn insert(&self, path: &Path, tenant: DataTenantId, entry: Arc<CachedOpenedVortexFile>) {
+        self.entries
+            .insert((path.as_ref().to_owned(), tenant), entry);
     }
 
     /// Evicts one `(path, tenant)` entry and flushes pending maintenance so
@@ -396,7 +425,7 @@ impl OpenedVortexFileCache {
     fn invalidate_and_sync(&self, path: &Path, tenant: DataTenantId) {
         use mini_moka::sync::ConcurrentCacheExt as _;
 
-        self.entries.invalidate(&(path.clone(), tenant));
+        self.entries.invalidate(&(path.as_ref().to_owned(), tenant));
         self.entries.sync();
     }
 }
@@ -473,31 +502,31 @@ fn estimate_opened_file_bytes(
         .saturating_add(sizing_summary.estimated_heap_bytes())
 }
 
-/// Execution-facing [`FileMetadata`] wrapper that binds the owning
-/// [`CachedOpenedVortexFile`] (and its [`MetadataReservation`]) to the
-/// [`CachedFileMetadataEntry`] handed to `VortexOpener`.
+/// Execution-facing [`FileMetadata`] wrapper that binds [`CachedVortexMetadata`]
+/// to its shared [`MetadataReservation`] before handing it to `VortexOpener`.
 ///
-/// Delegating [`FileMetadata::as_any`] to `entry.cached_metadata` preserves
+/// Delegating [`FileMetadata::as_any`] to `cached_metadata` preserves
 /// downstream `downcast_ref::<CachedVortexMetadata>()` while guaranteeing that
 /// cache eviction cannot release the Oracle metadata ledger charge while an
 /// active scan still holds the metadata.
 struct ChargedOpenedFileMetadata {
-    /// Cached opened file whose [`MetadataReservation`] accounts for the
-    /// retained footer and seal metadata.
-    entry: Arc<CachedOpenedVortexFile>,
+    /// Cached footer and seal metadata segments.
+    cached_metadata: Arc<CachedVortexMetadata>,
+    /// Shared memory ledger reservation kept alive until the last owner drops.
+    _reservation: Option<Arc<MetadataReservation>>,
 }
 
 impl FileMetadata for ChargedOpenedFileMetadata {
     fn as_any(&self) -> &dyn std::any::Any {
-        self.entry.cached_metadata.as_any()
+        self.cached_metadata.as_any()
     }
 
     fn memory_size(&self) -> usize {
-        self.entry.cached_metadata.memory_size()
+        self.cached_metadata.memory_size()
     }
 
     fn extra_info(&self) -> datafusion::common::HashMap<String, String> {
-        self.entry.cached_metadata.extra_info()
+        self.cached_metadata.extra_info()
     }
 }
 
@@ -530,7 +559,7 @@ impl Cache<Path, CachedFileMetadataEntry> for OpenedFileMetadataCache {
             let object_meta = entry.object_meta.clone();
             return Some(CachedFileMetadataEntry::new(
                 object_meta,
-                Arc::new(ChargedOpenedFileMetadata { entry }) as Arc<dyn FileMetadata>,
+                Arc::clone(&entry.file_metadata),
             ));
         }
         self.inner.get(key)
@@ -664,7 +693,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
         let cache = self.ranges.as_ref()?;
         Some(Arc::new(CachedSegments {
             cache: Arc::clone(cache),
-            path: file.path().clone(),
+            path: Arc::from(file.path().as_ref()),
             cache_writes: self.cache_writes,
         }))
     }
@@ -726,7 +755,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                         .clone()
                         .with_segment_source(Arc::new(CacheOnlySegments {
                             cache: Arc::clone(ranges),
-                            path: file.path().clone(),
+                            path: Arc::from(file.path().as_ref()),
                         }))
                 }
                 None => vortex_file.clone(),
@@ -739,7 +768,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             let reservation = match &self.metadata_resources {
                 Some(resources) => {
                     if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
-                        Some(res)
+                        Some(Arc::new(res))
                     } else {
                         metrics::counter!("bifrost_vortex_file_cache_refusals_total").increment(1);
                         return Ok(Some(storage_schema));
@@ -747,12 +776,16 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 }
                 None => None,
             };
+            let file_metadata: Arc<dyn FileMetadata> = Arc::new(ChargedOpenedFileMetadata {
+                cached_metadata,
+                _reservation: reservation.clone(),
+            });
             opened_vortex_file_cache().insert(
-                file.path().clone(),
+                file.path(),
                 self.tenant,
                 Arc::new(CachedOpenedVortexFile {
                     file: Arc::new(sizing_file),
-                    cached_metadata,
+                    file_metadata,
                     storage_schema: Arc::clone(&storage_schema),
                     sizing_summary,
                     object_meta: file.object_meta.clone(),
@@ -776,6 +809,13 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
 static ORACLE_VORTEX_SESSION: LazyLock<VortexSession> =
     LazyLock::new(|| bifrost_session(laned_vortex_runtime()));
 
+/// Process-wide Oracle [`vortex_datafusion::convert::ExpressionConverter`]
+/// bound to [`ORACLE_VORTEX_SESSION`], avoiding per-scan converter and UDF-map
+/// allocations.
+static ORACLE_EXPRESSION_CONVERTER: LazyLock<
+    Arc<dyn vortex_datafusion::convert::ExpressionConverter>,
+> = LazyLock::new(|| crate::vortex::variant::get::expression_converter(&ORACLE_VORTEX_SESSION));
+
 /// Returns a cheap clone of the shared process-wide Oracle [`VortexSession`].
 ///
 /// Every Oracle scan, distributed stage codec, and footer open shares this
@@ -784,6 +824,14 @@ static ORACLE_VORTEX_SESSION: LazyLock<VortexSession> =
 #[must_use]
 pub(super) fn oracle_vortex_session() -> VortexSession {
     ORACLE_VORTEX_SESSION.clone()
+}
+
+/// Returns a cheap clone of the shared process-wide Oracle
+/// [`vortex_datafusion::convert::ExpressionConverter`].
+#[must_use]
+pub(super) fn oracle_expression_converter()
+-> Arc<dyn vortex_datafusion::convert::ExpressionConverter> {
+    Arc::clone(&ORACLE_EXPRESSION_CONVERTER)
 }
 
 /// The file source of a hot leaf over Vortex objects in `objects`, read as
@@ -827,7 +875,7 @@ pub(super) fn vortex_source_with_options(
     if let Some(concurrency) = scan_concurrency {
         source = source.with_scan_concurrency(concurrency);
     }
-    tenant_reads(source, &session, objects, tenant, cache_writes).with_batch_size(8_192)
+    tenant_reads(source, objects, tenant, cache_writes).with_batch_size(8_192)
 }
 
 /// The codec that carries a Vortex file scan in a distributed stage plan.
@@ -854,7 +902,6 @@ pub(super) fn bind_warehouse_source(
 ) -> Arc<dyn FileSource> {
     tenant_reads(
         source.clone(),
-        &oracle_vortex_session(),
         &HotObjects::Warehouse(Arc::clone(storage)),
         tenant,
         true,
@@ -863,10 +910,9 @@ pub(super) fn bind_warehouse_source(
 
 /// Installs on `source` the reads of `objects` as `tenant`: the tenant-proving
 /// reader factory over the objects' store and byte cache, the footer cache for
-/// warehouse objects, and the Variant-aware expression converter of `session`.
+/// warehouse objects, and the shared Variant-aware expression converter.
 fn tenant_reads(
     source: VortexSource,
-    session: &VortexSession,
     objects: &HotObjects,
     tenant: DataTenantId,
     cache_writes: bool,
@@ -894,7 +940,7 @@ fn tenant_reads(
         tenant,
     };
     let source = source
-        .with_expression_converter(crate::vortex::variant::get::expression_converter(session))
+        .with_expression_converter(oracle_expression_converter())
         .with_vortex_reader_factory(Arc::new(factory));
     Arc::new(match cache {
         Some(cache) => source.with_file_metadata_cache(Arc::new(OpenedFileMetadataCache {
@@ -905,9 +951,22 @@ fn tenant_reads(
     })
 }
 
+/// Returns whether `path` is already in canonical `object_store::path::Path`
+/// form so `Path::from(path).as_ref() == path` without allocating a `Path`.
+#[must_use]
+fn is_canonical_object_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+}
+
 /// Synchronously looks up a validated warehouse [`CachedOpenedVortexFile`] in
 /// the process-level [`OpenedVortexFileCache`] without allocating a
-/// `PartitionedFile` or spawning an async future.
+/// `PartitionedFile`, `Path`, or async future on canonical warehouse paths.
 ///
 /// Used by `OracleTableProvider::cache_footers` as a zero-overhead fast path
 /// when every file in the scan is already warm in cache.
@@ -918,8 +977,12 @@ pub(super) fn try_get_cached_vortex_file(
     tenant: DataTenantId,
     size: u64,
 ) -> Option<Arc<CachedOpenedVortexFile>> {
-    let location = Path::from(path);
-    opened_vortex_file_cache().get(cache, &location, tenant, size)
+    if is_canonical_object_path(path) {
+        opened_vortex_file_cache().get_by_str(cache, path, tenant, size)
+    } else {
+        let location = Path::from(path);
+        opened_vortex_file_cache().get(cache, &location, tenant, size)
+    }
 }
 
 /// Opens and validates one warehouse Vortex object for `tenant`, reusing the
@@ -931,7 +994,7 @@ pub(super) fn try_get_cached_vortex_file(
 /// or re-verifying the seal. On a miss, opens through [`cache_footer`],
 /// validates the tenant seal via [`VortexSeal::read_schema`], builds the
 /// cache-only sizing `LayoutReader` (backed strictly by
-/// [`RangeCache::peek_segment`] so sizing never triggers remote IO), charges
+/// [`RangeCache::peek_segment_arc`] so sizing never triggers remote IO), charges
 /// [`OracleMetadataResources`], and caches the validated entry.
 ///
 /// # Errors
@@ -972,7 +1035,7 @@ pub(super) async fn open_cached_vortex_file(
             .clone()
             .with_segment_source(Arc::new(CacheOnlySegments {
                 cache: Arc::clone(ranges),
-                path: meta.location.clone(),
+                path: Arc::from(meta.location.as_ref()),
             })),
         None => vortex_file.clone(),
     };
@@ -984,7 +1047,7 @@ pub(super) async fn open_cached_vortex_file(
     let (reservation, should_cache) = match metadata_resources {
         Some(resources) => {
             if let Ok(res) = resources.try_reserve_metadata(charged_bytes) {
-                (Some(res), true)
+                (Some(Arc::new(res)), true)
             } else {
                 metrics::counter!("bifrost_vortex_file_cache_refusals_total").increment(1);
                 (None, false)
@@ -992,10 +1055,14 @@ pub(super) async fn open_cached_vortex_file(
         }
         None => (None, true),
     };
+    let file_metadata: Arc<dyn FileMetadata> = Arc::new(ChargedOpenedFileMetadata {
+        cached_metadata,
+        _reservation: reservation.clone(),
+    });
     let location = meta.location.clone();
     let entry = Arc::new(CachedOpenedVortexFile {
         file: Arc::new(sizing_file),
-        cached_metadata,
+        file_metadata,
         storage_schema,
         sizing_summary,
         object_meta: meta,
@@ -1004,7 +1071,7 @@ pub(super) async fn open_cached_vortex_file(
         _reservation: reservation,
     });
     if should_cache {
-        opened_vortex_file_cache().insert(location, tenant, Arc::clone(&entry));
+        opened_vortex_file_cache().insert(&location, tenant, Arc::clone(&entry));
     }
     Ok(entry)
 }
@@ -1055,7 +1122,7 @@ pub(super) async fn cache_footer(
     if let Some(ranges) = ranges {
         options = options.with_segment_cache(Arc::new(CachedSegments {
             cache: Arc::clone(ranges),
-            path: meta.location.clone(),
+            path: Arc::from(meta.location.as_ref()),
             cache_writes: true,
         }));
     }
@@ -1641,7 +1708,7 @@ pub(crate) mod tests {
         }
         let segments = CachedSegments {
             cache,
-            path,
+            path: Arc::from(path.as_ref()),
             cache_writes: true,
         };
         let mut waiting: Vec<_> = (0..7).map(|id| segments.get(SegmentId::from(id))).collect();
@@ -1904,7 +1971,7 @@ pub(crate) mod tests {
         let path = Path::from("tenant/spans/hot.vortex");
         let hot_writer = CachedSegments {
             cache: Arc::clone(&cache),
-            path: path.clone(),
+            path: Arc::from(path.as_ref()),
             cache_writes: true,
         };
         hot_writer
@@ -1914,7 +1981,7 @@ pub(crate) mod tests {
 
         let bulk_reader = CachedSegments {
             cache: Arc::clone(&cache),
-            path: path.clone(),
+            path: Arc::from(path.as_ref()),
             cache_writes: false,
         };
         // Bulk scan still benefits from hot cached segment 1.
@@ -2646,7 +2713,7 @@ pub(crate) mod tests {
         let adapter = SegmentCacheSourceAdapter::new(
             Arc::new(CachedSegments {
                 cache: Arc::clone(&cache),
-                path: path.clone(),
+                path: Arc::from(path.as_ref()),
                 cache_writes: true,
             }),
             Arc::new(SingleReadSegmentSource {

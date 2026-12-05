@@ -453,6 +453,24 @@ impl OracleQueryScanStats {
                     .push(config.file_source.metrics().clone());
             }
         }
+        if let Some(fused) = plan.downcast_ref::<super::vortex_agg::VortexAggregateExec>() {
+            let config = fused.file_scan_config();
+            stats.partitions_scanned = stats
+                .partitions_scanned
+                .saturating_add(config.file_groups.len() as u64);
+            stats.planned_files.extend(
+                config
+                    .file_groups
+                    .iter()
+                    .flat_map(FileGroup::iter)
+                    .map(|file| file.object_meta.location.clone()),
+            );
+            if local_metrics {
+                stats
+                    .physical_metrics
+                    .push(config.file_source.metrics().clone());
+            }
+        }
         if let Some(source) = plan.downcast_ref::<LiveScribeExec>() {
             stats.remote_handles.push(Arc::clone(source.scan_metrics()));
         }

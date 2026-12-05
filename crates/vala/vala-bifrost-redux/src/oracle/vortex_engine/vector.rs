@@ -442,10 +442,22 @@ impl CachedStrDict {
         (entry.gstr, entry.hash)
     }
 
+    /// Returns the number of entries in this dictionary.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.lazy.len()
+    }
+
     /// Returns whether dictionary entry `idx` is non-null.
     #[inline]
     pub(crate) fn is_valid(&self, idx: usize) -> bool {
         self.validity.value(idx)
+    }
+
+    /// Returns `true` when dictionary entry `idx` is a non-null empty string `""`.
+    #[inline]
+    pub(crate) fn is_empty_str_code(&self, idx: usize) -> bool {
+        self.validity.value(idx) && varbinview_bytes_at(&self.values, idx).is_empty()
     }
 }
 
@@ -1083,6 +1095,438 @@ macro_rules! downcast_prim {
             .downcast_ref::<$ty>()
             .map(|a| ($f)(a.value($idx)))
     };
+}
+
+/// Resolves an entire numeric [`VortexColumn`] segment into `out_vals` (`i64`)
+/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`),
+/// hoisting `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim`
+/// outside the row loop.
+///
+/// Returns `Ok(has_nulls)`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+pub(crate) fn resolve_i64_segment(
+    col: &VortexColumn,
+    len: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+    out_vals: &mut Vec<i64>,
+    out_valid: &mut Vec<u8>,
+) -> DataFusionResult<bool> {
+    out_vals.clear();
+    out_valid.clear();
+    out_vals.reserve(len);
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            if validity.all_true() {
+                for r in 0..len {
+                    out_vals.push(read_prim_i64(array, off + r).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if validity.value(off + r) {
+                        out_vals.push(read_prim_i64(array, off + r).unwrap_or(0));
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
+            if codes_validity.all_true() && cached.validity.all_true() {
+                for r in 0..len {
+                    let code = read_dict_code(codes, off + r);
+                    out_vals.push(read_prim_i64(&cached.values, code).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    let idx = off + r;
+                    if codes_validity.value(idx)
+                        && let Some(v) = cached.get_i64(read_dict_code(codes, idx))
+                    {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            if let Some(v) = scalar_as_i64(scalar) {
+                out_vals.resize(len, v);
+                Ok(false)
+            } else {
+                out_vals.resize(len, 0);
+                out_valid.resize(len, 0);
+                Ok(len > 0)
+            }
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let off = *offset;
+            if array.null_count() == 0 {
+                for r in 0..len {
+                    out_vals.push(read_arrow_i64(array.as_ref(), off + r).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if let Some(v) = read_arrow_i64(array.as_ref(), off + r) {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+    }
+}
+
+/// Resolves an entire unsigned numeric [`VortexColumn`] segment into `out_vals` (`u64`)
+/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`), hoisting
+/// `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim` outside the row loop.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+pub(crate) fn resolve_u64_segment(
+    col: &VortexColumn,
+    len: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+    out_vals: &mut Vec<u64>,
+    out_valid: &mut Vec<u8>,
+) -> DataFusionResult<bool> {
+    out_vals.clear();
+    out_valid.clear();
+    out_vals.reserve(len);
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            if validity.all_true() {
+                for r in 0..len {
+                    out_vals.push(read_prim_u64(array, off + r).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if validity.value(off + r) {
+                        out_vals.push(read_prim_u64(array, off + r).unwrap_or(0));
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
+            if codes_validity.all_true() && cached.validity.all_true() {
+                for r in 0..len {
+                    let code = read_dict_code(codes, off + r);
+                    out_vals.push(read_prim_u64(&cached.values, code).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    let idx = off + r;
+                    if codes_validity.value(idx)
+                        && let Some(v) = cached.get_u64(read_dict_code(codes, idx))
+                    {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            if let Some(v) = scalar_as_u64(scalar) {
+                out_vals.resize(len, v);
+                Ok(false)
+            } else {
+                out_vals.resize(len, 0);
+                out_valid.resize(len, 0);
+                Ok(len > 0)
+            }
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let off = *offset;
+            if array.null_count() == 0 {
+                for r in 0..len {
+                    out_vals.push(read_arrow_u64(array.as_ref(), off + r).unwrap_or(0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if let Some(v) = read_arrow_u64(array.as_ref(), off + r) {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+    }
+}
+
+/// Resolves an entire floating-point [`VortexColumn`] segment into `out_vals` (`f64`)
+/// and `out_valid` (`u8` `0`/`1`, populated only when `has_nulls == true`), hoisting
+/// `VortexColumn` dispatch and `DictValuesCache::get_or_decode_prim` outside the row loop.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+pub(crate) fn resolve_f64_segment(
+    col: &VortexColumn,
+    len: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+    out_vals: &mut Vec<f64>,
+    out_valid: &mut Vec<u8>,
+) -> DataFusionResult<bool> {
+    out_vals.clear();
+    out_valid.clear();
+    out_vals.reserve(len);
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            if validity.all_true() {
+                for r in 0..len {
+                    out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if validity.value(off + r) {
+                        out_vals.push(read_prim_f64(array, off + r).unwrap_or(0.0));
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0.0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
+            if codes_validity.all_true() && cached.validity.all_true() {
+                for r in 0..len {
+                    let code = read_dict_code(codes, off + r);
+                    out_vals.push(read_prim_f64(&cached.values, code).unwrap_or(0.0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    let idx = off + r;
+                    if codes_validity.value(idx)
+                        && let Some(v) = cached.get_f64(read_dict_code(codes, idx))
+                    {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0.0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            if let Some(v) = scalar_as_f64(scalar) {
+                out_vals.resize(len, v);
+                Ok(false)
+            } else {
+                out_vals.resize(len, 0.0);
+                out_valid.resize(len, 0);
+                Ok(len > 0)
+            }
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let off = *offset;
+            if array.null_count() == 0 {
+                for r in 0..len {
+                    out_vals.push(read_arrow_f64(array.as_ref(), off + r).unwrap_or(0.0));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if let Some(v) = read_arrow_f64(array.as_ref(), off + r) {
+                        out_vals.push(v);
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(0.0);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
+    }
+}
+
+/// Resolves validity flags (`0` = null, `1` = valid) for an entire [`VortexColumn`]
+/// segment, hoisting dictionary lookup outside the row loop.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+pub(crate) fn resolve_valid_segment(
+    col: &VortexColumn,
+    len: usize,
+    scratch: &mut WorkerScratch<'_>,
+    out_valid: &mut Vec<u8>,
+) -> DataFusionResult<()> {
+    out_valid.clear();
+    out_valid.reserve(len);
+    match col {
+        VortexColumn::Primitive {
+            validity, offset, ..
+        } => {
+            let off = *offset;
+            if validity.all_true() {
+                out_valid.resize(len, 1);
+            } else {
+                for r in 0..len {
+                    out_valid.push(u8::from(validity.value(off + r)));
+                }
+            }
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            out_valid.resize(len, u8::from(!scalar.is_null()));
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let off = *offset;
+            if array.null_count() == 0 {
+                out_valid.resize(len, 1);
+            } else {
+                for r in 0..len {
+                    out_valid.push(u8::from(!array.is_null(off + r)));
+                }
+            }
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                let cached = scratch.get_or_decode_str(values)?;
+                if codes_validity.all_true() && cached.validity.all_true() {
+                    out_valid.resize(len, 1);
+                } else {
+                    for r in 0..len {
+                        let idx = off + r;
+                        let ok = codes_validity.value(idx)
+                            && cached.is_valid(read_dict_code(codes, idx));
+                        out_valid.push(u8::from(ok));
+                    }
+                }
+            } else {
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                if codes_validity.all_true() && cached.validity.all_true() {
+                    out_valid.resize(len, 1);
+                } else {
+                    for r in 0..len {
+                        let idx = off + r;
+                        let ok = codes_validity.value(idx)
+                            && cached.is_valid(read_dict_code(codes, idx));
+                        out_valid.push(u8::from(ok));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads element `idx` of a Vortex [`PrimitiveArray`] as signed `Option<i64>`.

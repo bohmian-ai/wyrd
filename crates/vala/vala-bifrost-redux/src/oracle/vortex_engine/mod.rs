@@ -289,7 +289,8 @@ impl VortexAggregateExec {
                     let bytes = state
                         .allocated_bytes()
                         .saturating_add(arena.allocated_bytes())
-                        .saturating_add(dict_cache.allocated_bytes());
+                        .saturating_add(dict_cache.allocated_bytes())
+                        .saturating_add(bufs.allocated_bytes());
                     tracked.sync(bytes).map_err(Phase1Error::from_df)?;
                 }
 
@@ -333,7 +334,8 @@ impl VortexAggregateExec {
                         let bytes = state
                             .allocated_bytes()
                             .saturating_add(arena.allocated_bytes())
-                            .saturating_add(dict_cache.allocated_bytes());
+                            .saturating_add(dict_cache.allocated_bytes())
+                            .saturating_add(bufs.allocated_bytes());
                         tracked.sync(bytes).map_err(Phase1Error::from_df)?;
                     }
                 }
@@ -553,9 +555,9 @@ fn assemble_phase1_data(
             }))
         }
         KeyLayout::FixedPlusStr(_) => {
-            let mut main_parts: [PartitionInput<(u64, german_str::GermanStr)>; NUM_PARTITIONS] =
-                std::array::from_fn(|_| PartitionInput::default());
-            let mut empty_parts: [PartitionInput<u64>; NUM_PARTITIONS] =
+            let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
+                NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
+            let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
                 std::array::from_fn(|_| PartitionInput::default());
             for (w_idx, st) in worker_states.into_iter().enumerate() {
                 if let WorkerState::FixedPlusStr { main, empty_str } = st {

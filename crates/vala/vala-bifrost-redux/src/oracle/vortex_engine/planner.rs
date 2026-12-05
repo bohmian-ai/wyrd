@@ -101,21 +101,21 @@ fn try_fuse_node(
     node: &Arc<dyn ExecutionPlan>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    // 1. SortExec(fetch = Some(K)) directly above AggregateExec (never crossing FilterExec).
+    // 1. SortExec(fetch = Some(K)) over optional CoalescePartitionsExec / ProjectionExec
+    //    directly above AggregateExec (strictly never crossing FilterExec / HAVING).
     if let Some(sort) = node.downcast_ref::<SortExec>()
         && let Some(limit) = sort.fetch()
     {
-        let (agg_node, had_coalesce) = peel_single_coalesce(sort.input());
+        let (agg_node, wrappers) = peel_pass_through_wrappers(sort.input());
+        let had_coalesce = wrappers
+            .iter()
+            .any(|w| matches!(w, PassThroughWrapper::Coalesce));
         let agg_needs_hash = parent_requires_hash && !had_coalesce && sort.preserve_partitioning();
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(spec) = extract_top_k_spec(sort, limit)
+            && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
             && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, agg_needs_hash)
         {
-            let child: Arc<dyn ExecutionPlan> = if had_coalesce {
-                Arc::new(CoalescePartitionsExec::new(fused))
-            } else {
-                fused
-            };
+            let child = rewrap_pass_through(fused, &wrappers)?;
             let new_sort = SortExec::new(sort.expr().clone(), child)
                 .with_fetch(Some(limit))
                 .with_preserve_partitioning(sort.preserve_partitioning());
@@ -123,70 +123,159 @@ fn try_fuse_node(
         }
     }
 
-    // 2. Unordered GlobalLimitExec(skip = 0, fetch = Some(K)) directly above AggregateExec.
+    // 2. Unordered GlobalLimitExec(skip = 0, fetch = Some(K)) over optional
+    //    CoalescePartitionsExec / LocalLimitExec / ProjectionExec above AggregateExec.
     if let Some(glim) = node.downcast_ref::<GlobalLimitExec>()
         && glim.skip() == 0
         && let Some(limit) = glim.fetch()
     {
-        let (agg_node, had_coalesce) = peel_single_coalesce(glim.input());
+        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(glim.input(), limit);
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(limit), false)
+            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), false)
         {
-            let child: Arc<dyn ExecutionPlan> = if had_coalesce {
-                Arc::new(CoalescePartitionsExec::new(fused))
-            } else {
-                fused
-            };
+            let child = rewrap_limit_wrappers(fused, &wrappers)?;
             return Some(Arc::new(GlobalLimitExec::new(child, 0, Some(limit))));
         }
     }
 
-    // 3. Unordered LocalLimitExec(fetch = K) directly above AggregateExec.
+    // 3. Unordered LocalLimitExec(fetch = K) over optional Coalesce/Projection above AggregateExec.
     if let Some(llim) = node.downcast_ref::<LocalLimitExec>() {
         let limit = llim.fetch();
-        let (agg_node, had_coalesce) = peel_single_coalesce(llim.input());
+        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(llim.input(), limit);
+        let had_coalesce = wrappers
+            .iter()
+            .any(|w| matches!(w, LimitWrapper::Coalesce(_)));
         let agg_needs_hash = parent_requires_hash && !had_coalesce;
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(limit), agg_needs_hash)
+            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), agg_needs_hash)
         {
-            let child: Arc<dyn ExecutionPlan> = if had_coalesce {
-                Arc::new(CoalescePartitionsExec::new(fused))
-            } else {
-                fused
-            };
+            let child = rewrap_limit_wrappers(fused, &wrappers)?;
             return Some(Arc::new(LocalLimitExec::new(child, limit)));
         }
     }
 
-    // 3b. CoalescePartitionsExec(fetch = Some(K)) folded from GlobalLimitExec by LimitPushdown.
+    // 3b. CoalescePartitionsExec(fetch = Some(K)) folded from GlobalLimitExec by LimitPushdown
+    //     (may sit above LocalLimitExec(fetch=K) and/or ProjectionExec above AggregateExec).
     if let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>()
         && let Some(limit) = coalesce.fetch()
-        && let Some(agg) = coalesce.input().downcast_ref::<AggregateExec>()
-        && let Some(fused) = try_fuse_aggregate(agg, None, Some(limit), false)
     {
-        return Some(Arc::new(
-            CoalescePartitionsExec::new(fused).with_fetch(Some(limit)),
-        ));
+        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(coalesce.input(), limit);
+        if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
+            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), false)
+        {
+            let child = rewrap_limit_wrappers(fused, &wrappers)?;
+            return Some(Arc::new(
+                CoalescePartitionsExec::new(child).with_fetch(Some(limit)),
+            ));
+        }
     }
 
     // 4. Standalone AggregateExec (Final, Single, 2-level SingleDistinctToGroupBy, or follower Partial).
+    //    If DataFusion's LimitPushdown pushed `fetch = Some(K)` directly onto `AggregateExec`,
+    //    honor it as an unordered `LIMIT K` semi-join + `LocalLimitExec(K)` cap.
     if let Some(agg) = node.downcast_ref::<AggregateExec>() {
-        return try_fuse_aggregate(agg, None, None, parent_requires_hash);
+        return try_fuse_aggregate(agg, None, agg.fetch(), parent_requires_hash);
     }
 
     None
 }
 
-/// Peels at most one fetch-free `CoalescePartitionsExec` (never crossing `FilterExec`
-/// or a fetch-bearing `CoalescePartitionsExec`).
-fn peel_single_coalesce(plan: &Arc<dyn ExecutionPlan>) -> (&Arc<dyn ExecutionPlan>, bool) {
-    if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
-        && c.fetch().is_none()
-    {
-        (c.input(), true)
-    } else {
-        (plan, false)
+/// Pass-through wrappers allowed between `SortExec(fetch=K)` and `AggregateExec`
+/// (strictly never crossing `FilterExec` or `HAVING`).
+enum PassThroughWrapper<'a> {
+    Coalesce,
+    Projection(&'a ProjectionExec),
+}
+
+/// Peels fetch-free `CoalescePartitionsExec` and pass-through `ProjectionExec`
+/// layers below `SortExec(fetch=K)` (outermost first).
+fn peel_pass_through_wrappers(
+    mut plan: &Arc<dyn ExecutionPlan>,
+) -> (&Arc<dyn ExecutionPlan>, Vec<PassThroughWrapper<'_>>) {
+    let mut wrappers = Vec::new();
+    loop {
+        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
+            && c.fetch().is_none()
+        {
+            wrappers.push(PassThroughWrapper::Coalesce);
+            plan = c.input();
+        } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
+            wrappers.push(PassThroughWrapper::Projection(p));
+            plan = p.input();
+        } else {
+            return (plan, wrappers);
+        }
     }
+}
+
+/// Re-wraps `child` with the peeled `SortExec` pass-through wrappers in reverse order.
+fn rewrap_pass_through(
+    mut child: Arc<dyn ExecutionPlan>,
+    wrappers: &[PassThroughWrapper<'_>],
+) -> Option<Arc<dyn ExecutionPlan>> {
+    for w in wrappers.iter().rev() {
+        child = match w {
+            PassThroughWrapper::Coalesce => Arc::new(CoalescePartitionsExec::new(child)),
+            PassThroughWrapper::Projection(p) => {
+                Arc::new(ProjectionExec::try_new(p.expr().to_vec(), child).ok()?)
+            }
+        };
+    }
+    Some(child)
+}
+
+/// Wrappers allowed between an unordered `LIMIT K` operator and `AggregateExec`.
+enum LimitWrapper<'a> {
+    Coalesce(Option<usize>),
+    LocalLimit(usize),
+    Projection(&'a ProjectionExec),
+}
+
+/// Peels `CoalescePartitionsExec`, `LocalLimitExec`, and `ProjectionExec` below
+/// an unordered `LIMIT` operator (never crossing `SortExec` or `FilterExec`),
+/// tracking the tightest `fetch` bound.
+fn peel_limit_wrappers(
+    mut plan: &Arc<dyn ExecutionPlan>,
+    mut limit: usize,
+) -> (&Arc<dyn ExecutionPlan>, Vec<LimitWrapper<'_>>, usize) {
+    let mut wrappers = Vec::new();
+    loop {
+        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>() {
+            if let Some(f) = c.fetch() {
+                limit = limit.min(f);
+            }
+            wrappers.push(LimitWrapper::Coalesce(c.fetch()));
+            plan = c.input();
+        } else if let Some(l) = plan.downcast_ref::<LocalLimitExec>() {
+            limit = limit.min(l.fetch());
+            wrappers.push(LimitWrapper::LocalLimit(l.fetch()));
+            plan = l.input();
+        } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
+            wrappers.push(LimitWrapper::Projection(p));
+            plan = p.input();
+        } else {
+            return (plan, wrappers, limit);
+        }
+    }
+}
+
+/// Re-wraps `child` with the peeled unordered-limit wrappers in reverse order.
+fn rewrap_limit_wrappers(
+    mut child: Arc<dyn ExecutionPlan>,
+    wrappers: &[LimitWrapper<'_>],
+) -> Option<Arc<dyn ExecutionPlan>> {
+    for w in wrappers.iter().rev() {
+        child = match w {
+            LimitWrapper::Coalesce(f) => {
+                Arc::new(CoalescePartitionsExec::new(child).with_fetch(*f))
+            }
+            LimitWrapper::LocalLimit(k) => Arc::new(LocalLimitExec::new(child, *k)),
+            LimitWrapper::Projection(p) => {
+                Arc::new(ProjectionExec::try_new(p.expr().to_vec(), child).ok()?)
+            }
+        };
+    }
+    Some(child)
 }
 
 /// Peels fetch-free `CoalescePartitionsExec` and `RepartitionExec` exchange wrappers
@@ -205,26 +294,47 @@ fn peel_exchange(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
     }
 }
 
-/// Extracts a [`TopKSpec`] from a `SortExec(fetch = Some(limit))` whose sort
-/// expressions are direct column references into the aggregate's output schema.
-fn extract_top_k_spec(sort: &SortExec, limit: usize) -> Option<TopKSpec> {
+/// Extracts a [`TopKSpec`] from a `SortExec(fetch = Some(limit))`, tracing each
+/// sort column back through any peeled pass-through `ProjectionExec` layers to
+/// the underlying `AggregateExec` output column index.
+fn extract_top_k_spec_through_wrappers(
+    sort: &SortExec,
+    limit: usize,
+    wrappers: &[PassThroughWrapper<'_>],
+) -> Option<TopKSpec> {
     let mut sort_cols = Vec::with_capacity(sort.expr().len());
     for lex in sort.expr() {
-        let col = (lex.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let mut expr = Arc::clone(&lex.expr);
+        for w in wrappers {
+            if let PassThroughWrapper::Projection(p) = w {
+                let col = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                expr = Arc::clone(&p.expr().get(col.index())?.expr);
+            }
+        }
+        if (expr.as_ref() as &dyn Any)
+            .downcast_ref::<Literal>()
+            .is_some()
+        {
+            continue;
+        }
+        let col = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
         sort_cols.push(TopKSortCol {
             output_col: col.index(),
             descending: lex.options.descending,
             nulls_first: lex.options.nulls_first,
         });
     }
+    if sort_cols.is_empty() {
+        return None;
+    }
     Some(TopKSpec { limit, sort_cols })
 }
 
 /// Returns `true` when `agg` has any unsupported clause (`GROUPING SETS`/multiple
-/// grouping sets, built-in `fetch`, or `FILTER (WHERE ...)` on any aggregate).
-fn has_unsupported_agg_clauses(agg: &AggregateExec) -> bool {
+/// grouping sets, built-in `fetch` when `!allow_fetch`, or `FILTER (WHERE ...)`).
+fn has_unsupported_agg_clauses(agg: &AggregateExec, allow_fetch: bool) -> bool {
     agg.group_expr().groups().len() > 1
-        || agg.fetch().is_some()
+        || (!allow_fetch && agg.fetch().is_some())
         || agg.filter_expr().iter().any(Option::is_some)
 }
 
@@ -292,9 +402,17 @@ fn try_fuse_aggregate(
     unordered_limit: Option<usize>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    if has_unsupported_agg_clauses(outer) {
+    let allow_outer_fetch = top_k.is_none();
+    if has_unsupported_agg_clauses(outer, allow_outer_fetch) {
         return None;
     }
+    let outer_fetch = outer.fetch();
+    let merged_limit = match (unordered_limit, outer_fetch) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     // Preserve DataFusion Hash partitioning contract when an upstream operator
     // (such as HashJoinExec) relies on HashPartitioned output from this aggregate.
     if parent_requires_hash && matches!(outer.properties().partitioning, Partitioning::Hash(_, _)) {
@@ -302,14 +420,16 @@ fn try_fuse_aggregate(
     }
 
     // Check for 2-level nested `SingleDistinctToGroupBy` first.
-    if matches!(
-        outer.mode(),
-        AggregateMode::Final
-            | AggregateMode::FinalPartitioned
-            | AggregateMode::Single
-            | AggregateMode::SinglePartitioned
-    ) && let Some(fused) =
-        try_fuse_single_distinct_to_group_by(outer, top_k.clone(), unordered_limit)
+    if outer_fetch.is_none()
+        && matches!(
+            outer.mode(),
+            AggregateMode::Final
+                | AggregateMode::FinalPartitioned
+                | AggregateMode::Single
+                | AggregateMode::SinglePartitioned
+        )
+        && let Some(fused) =
+            try_fuse_single_distinct_to_group_by(outer, top_k.clone(), merged_limit)
     {
         return Some(fused);
     }
@@ -319,7 +439,9 @@ fn try_fuse_aggregate(
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             let child = peel_exchange(outer.input());
             let partial = child.downcast_ref::<AggregateExec>()?;
-            if *partial.mode() != AggregateMode::Partial || has_unsupported_agg_clauses(partial) {
+            if *partial.mode() != AggregateMode::Partial
+                || has_unsupported_agg_clauses(partial, false)
+            {
                 return None;
             }
             (AggregateOutputMode::Final, partial)
@@ -329,7 +451,7 @@ fn try_fuse_aggregate(
         }
         AggregateMode::Partial => {
             // Distributed follower Partial mode: no TopK or unordered_limit pushdown.
-            if top_k.is_some() || unordered_limit.is_some() {
+            if top_k.is_some() || merged_limit.is_some() {
                 return None;
             }
             (AggregateOutputMode::Partial, outer)
@@ -400,7 +522,7 @@ fn try_fuse_aggregate(
     let layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
     let has_distinct = aggs.iter().any(AggKind::is_count_distinct);
-    let effective_limit = match unordered_limit {
+    let effective_limit = match merged_limit {
         Some(k)
             if !matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_)) && !has_distinct =>
         {
@@ -408,6 +530,10 @@ fn try_fuse_aggregate(
         }
         _ => None,
     };
+    // If `outer` itself carried `fetch = Some(k)`, we must preserve that row cap.
+    if outer_fetch.is_some() && effective_limit.is_none() {
+        return None;
+    }
 
     let output_partitions = match layout {
         KeyLayout::Empty => 1,
@@ -416,8 +542,8 @@ fn try_fuse_aggregate(
     };
 
     let scatter_spec = ScatterSpec::build(&aggs);
-    Some(Arc::new(VortexAggregateExec::from_spec(
-        VortexAggregateSpec {
+    let exec: Arc<dyn ExecutionPlan> =
+        Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
             file_scan_config: leaf.file_scan_config,
             vortex_source: leaf.vortex_source,
             needed_scan_cols,
@@ -429,8 +555,12 @@ fn try_fuse_aggregate(
             unordered_limit: effective_limit,
             output_partitions,
             output_schema: outer.schema(),
-        },
-    )))
+        }));
+    if let Some(k) = outer_fetch {
+        Some(Arc::new(LocalLimitExec::new(exec, k)))
+    } else {
+        Some(exec)
+    }
 }
 
 /// Matches DataFusion's 2-level `SingleDistinctToGroupBy` plan shape:
@@ -446,7 +576,9 @@ fn try_fuse_single_distinct_to_group_by(
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             let child = peel_exchange(outer.input());
             let partial = child.downcast_ref::<AggregateExec>()?;
-            if *partial.mode() != AggregateMode::Partial || has_unsupported_agg_clauses(partial) {
+            if *partial.mode() != AggregateMode::Partial
+                || has_unsupported_agg_clauses(partial, false)
+            {
                 return None;
             }
             partial
@@ -457,14 +589,14 @@ fn try_fuse_single_distinct_to_group_by(
 
     // Directly below `outer_bottom` must be the inner grouping AggregateExec.
     let inner_top = peel_exchange(outer_bottom.input()).downcast_ref::<AggregateExec>()?;
-    if has_unsupported_agg_clauses(inner_top) {
+    if has_unsupported_agg_clauses(inner_top, false) {
         return None;
     }
     let inner_bottom = match inner_top.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
             let c = peel_exchange(inner_top.input());
             let p = c.downcast_ref::<AggregateExec>()?;
-            if *p.mode() != AggregateMode::Partial || has_unsupported_agg_clauses(p) {
+            if *p.mode() != AggregateMode::Partial || has_unsupported_agg_clauses(p, false) {
                 return None;
             }
             p

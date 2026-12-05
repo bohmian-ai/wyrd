@@ -31,7 +31,8 @@ use super::german_str::{GermanStr, StrStore};
 use super::key_layout::{decode_german_str_array, emit_prim_array, emit_timestamp_array};
 use super::vector::{
     DecodedSegment, WorkerScratch, col_is_valid_row, read_f64_col_row, read_i64_col_row,
-    read_str_col_row, read_u64_col_row,
+    read_str_col_row, read_u64_col_row, resolve_f64_segment, resolve_i64_segment,
+    resolve_str_segment, resolve_u64_segment, resolve_valid_segment,
 };
 
 /// Whether [`VortexAggregateExec`] emits final SQL aggregate values or
@@ -238,6 +239,215 @@ impl AccSlot {
     #[inline]
     pub(crate) fn add_count(&mut self, delta: u64) {
         self.lo = self.lo.wrapping_add(delta);
+    }
+
+    /// Updates this slot across an entire [`DecodedSegment`] (used by global
+    /// `Empty`-key aggregation), hoisting `VortexColumn` dispatch and
+    /// `DictValuesCache::get_or_decode_prim` outside the row loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn update_from_segment_batch(
+        &mut self,
+        kind: &AggKind,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut super::phase1::SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        let len = seg.len;
+        let i64_buf = &mut bufs.i64_buf;
+        let u64_buf = &mut bufs.u64_buf;
+        let f64_buf = &mut bufs.f64_buf;
+        let valid_buf = &mut bufs.valid_buf;
+        let str_buf = &mut bufs.aux_str_buf;
+        match kind {
+            AggKind::CountStar => {
+                self.lo = self.lo.wrapping_add(len as u64);
+            }
+            AggKind::Count { proj_col, .. } => {
+                resolve_valid_segment(&seg.columns[*proj_col], len, scratch, valid_buf)?;
+                let non_nulls: u64 = valid_buf.iter().map(|&b| u64::from(b)).sum();
+                self.lo = self.lo.wrapping_add(non_nulls);
+            }
+            AggKind::Sum {
+                proj_col,
+                output_type,
+                ..
+            } => match output_type {
+                DataType::Float32 | DataType::Float64 => {
+                    let has_nulls = resolve_f64_segment(
+                        &seg.columns[*proj_col],
+                        len,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                        f64_buf,
+                        valid_buf,
+                    )?;
+                    if has_nulls {
+                        for (r, &v) in f64_buf.iter().enumerate() {
+                            if valid_buf[r] != 0 {
+                                self.update_sum_f64(v);
+                            }
+                        }
+                    } else {
+                        for &v in f64_buf.iter() {
+                            self.update_sum_f64(v);
+                        }
+                    }
+                }
+                DataType::UInt64 => {
+                    let has_nulls = resolve_u64_segment(
+                        &seg.columns[*proj_col],
+                        len,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                        u64_buf,
+                        valid_buf,
+                    )?;
+                    if has_nulls {
+                        for (r, &v) in u64_buf.iter().enumerate() {
+                            if valid_buf[r] != 0 {
+                                self.update_sum_u64(v);
+                            }
+                        }
+                    } else {
+                        for &v in u64_buf.iter() {
+                            self.update_sum_u64(v);
+                        }
+                    }
+                }
+                _ => {
+                    let has_nulls = resolve_i64_segment(
+                        &seg.columns[*proj_col],
+                        len,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                        i64_buf,
+                        valid_buf,
+                    )?;
+                    if has_nulls {
+                        for (r, &v) in i64_buf.iter().enumerate() {
+                            if valid_buf[r] != 0 {
+                                self.update_sum_i64(v);
+                            }
+                        }
+                    } else {
+                        for &v in i64_buf.iter() {
+                            self.update_sum_i64(v);
+                        }
+                    }
+                }
+            },
+            AggKind::Avg { proj_col, .. } => {
+                let has_nulls = resolve_f64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    f64_buf,
+                    valid_buf,
+                )?;
+                if has_nulls {
+                    for (r, &v) in f64_buf.iter().enumerate() {
+                        if valid_buf[r] != 0 {
+                            self.update_avg_f64(v);
+                        }
+                    }
+                } else {
+                    for &v in f64_buf.iter() {
+                        self.update_avg_f64(v);
+                    }
+                }
+            }
+            AggKind::Min {
+                proj_col,
+                data_type,
+            }
+            | AggKind::Max {
+                proj_col,
+                data_type,
+            } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        let has_nulls = resolve_f64_segment(
+                            &seg.columns[*proj_col],
+                            len,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                            f64_buf,
+                            valid_buf,
+                        )?;
+                        if has_nulls {
+                            for (r, &v) in f64_buf.iter().enumerate() {
+                                if valid_buf[r] != 0 {
+                                    self.update_minmax_f64(v, is_min);
+                                }
+                            }
+                        } else {
+                            for &v in f64_buf.iter() {
+                                self.update_minmax_f64(v, is_min);
+                            }
+                        }
+                    }
+                    DataType::UInt64 => {
+                        let has_nulls = resolve_u64_segment(
+                            &seg.columns[*proj_col],
+                            len,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                            u64_buf,
+                            valid_buf,
+                        )?;
+                        if has_nulls {
+                            for (r, &v) in u64_buf.iter().enumerate() {
+                                if valid_buf[r] != 0 {
+                                    self.update_minmax_u64(v, is_min);
+                                }
+                            }
+                        } else {
+                            for &v in u64_buf.iter() {
+                                self.update_minmax_u64(v, is_min);
+                            }
+                        }
+                    }
+                    _ => {
+                        let has_nulls = resolve_i64_segment(
+                            &seg.columns[*proj_col],
+                            len,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                            i64_buf,
+                            valid_buf,
+                        )?;
+                        if has_nulls {
+                            for (r, &v) in i64_buf.iter().enumerate() {
+                                if valid_buf[r] != 0 {
+                                    self.update_minmax_i64(v, is_min);
+                                }
+                            }
+                        } else {
+                            for &v in i64_buf.iter() {
+                                self.update_minmax_i64(v, is_min);
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for &(gs, _) in str_buf.iter() {
+                    if !gs.is_null() {
+                        self.update_minmax_bytes(gs, &store, is_min);
+                    }
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+        }
+        Ok(())
     }
 
     /// Updates this slot from one row of a [`DecodedSegment`].
@@ -970,6 +1180,15 @@ impl<T: Copy + Default> NullableVec<T> {
             + self.nulls.as_ref().map_or(0, |n| n.len().div_ceil(8))
     }
 
+    /// Appends a known non-null value (zero null-bitmap overhead when no nulls exist).
+    #[inline]
+    fn push_non_null(&mut self, v: T) {
+        if let Some(nb) = self.nulls.as_mut() {
+            nb.append_non_null();
+        }
+        self.values.push(v);
+    }
+
     /// Appends an optional value, initializing `nulls` lazily on the first `None`.
     #[inline]
     fn push_opt(&mut self, opt: Option<T>) {
@@ -1051,6 +1270,88 @@ impl TypedScatterCol {
             Self::U64(v) => v.allocated_bytes(),
             Self::F64(v) => v.allocated_bytes(),
             Self::Str(v) => v.capacity() * size_of::<GermanStr>(),
+        }
+    }
+
+    /// Appends row `row` from a pre-resolved segment scatter column (zero per-row
+    /// `VortexColumn` or `DictValuesCache` dispatch, and zero null-branching when
+    /// `has_nulls == false`).
+    #[inline]
+    pub(crate) fn push_from_resolved(&mut self, src: &ResolvedScatterCol, row: usize) {
+        match (self, src) {
+            (Self::Bool(dst), ResolvedScatterCol::Bool(v)) => dst.push(v[row]),
+            (
+                Self::I16(dst),
+                ResolvedScatterCol::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+            ) => {
+                if *has_nulls {
+                    dst.push_opt((valid[row] != 0).then(|| i16::try_from(vals[row]).unwrap_or(0)));
+                } else {
+                    dst.push_non_null(i16::try_from(vals[row]).unwrap_or(0));
+                }
+            }
+            (
+                Self::I32(dst),
+                ResolvedScatterCol::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+            ) => {
+                if *has_nulls {
+                    dst.push_opt((valid[row] != 0).then(|| i32::try_from(vals[row]).unwrap_or(0)));
+                } else {
+                    dst.push_non_null(i32::try_from(vals[row]).unwrap_or(0));
+                }
+            }
+            (
+                Self::I64(dst),
+                ResolvedScatterCol::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+            ) => {
+                if *has_nulls {
+                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
+                } else {
+                    dst.push_non_null(vals[row]);
+                }
+            }
+            (
+                Self::U64(dst),
+                ResolvedScatterCol::U64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+            ) => {
+                if *has_nulls {
+                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
+                } else {
+                    dst.push_non_null(vals[row]);
+                }
+            }
+            (
+                Self::F64(dst),
+                ResolvedScatterCol::F64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+            ) => {
+                if *has_nulls {
+                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
+                } else {
+                    dst.push_non_null(vals[row]);
+                }
+            }
+            (Self::Str(dst), ResolvedScatterCol::Str(v)) => dst.push(v[row].0),
+            _ => unreachable!("mismatched TypedScatterCol and ResolvedScatterCol"),
         }
     }
 
@@ -1192,6 +1493,127 @@ impl TypedScatterCol {
                 (!g.is_null()).then_some(g)
             }
             _ => None,
+        }
+    }
+}
+
+/// Pre-resolved segment-level scatter column buffer hoisting `VortexColumn` and
+/// `DictValuesCache::get_or_decode_prim` outside the Phase 1 row loop.
+pub(crate) enum ResolvedScatterCol {
+    /// 1-byte validity flags (`0` = null, `1` = valid).
+    Bool(Vec<u8>),
+    /// Resolved `i64` values with optional validity flags (`has_nulls`).
+    I64 {
+        /// Resolved signed integer values (`0` at null positions).
+        vals: Vec<i64>,
+        /// Validity flags (`0` = null, `1` = valid), populated only when `has_nulls`.
+        valid: Vec<u8>,
+        /// Whether any row in the segment is null.
+        has_nulls: bool,
+    },
+    /// Resolved `u64` values with optional validity flags (`has_nulls`).
+    U64 {
+        /// Resolved unsigned integer values (`0` at null positions).
+        vals: Vec<u64>,
+        /// Validity flags (`0` = null, `1` = valid), populated only when `has_nulls`.
+        valid: Vec<u8>,
+        /// Whether any row in the segment is null.
+        has_nulls: bool,
+    },
+    /// Resolved `f64` values with optional validity flags (`has_nulls`).
+    F64 {
+        /// Resolved floating-point values (`0.0` at null positions).
+        vals: Vec<f64>,
+        /// Validity flags (`0` = null, `1` = valid), populated only when `has_nulls`.
+        valid: Vec<u8>,
+        /// Whether any row in the segment is null.
+        has_nulls: bool,
+    },
+    /// Resolved `(GermanStr, hash)` string values.
+    Str(Vec<(GermanStr, u64)>),
+}
+
+impl ResolvedScatterCol {
+    /// Creates an empty reusable [`ResolvedScatterCol`] matching `kind`.
+    #[must_use]
+    pub(crate) fn new(kind: ScatterColKind) -> Self {
+        match kind {
+            ScatterColKind::Bool => Self::Bool(Vec::new()),
+            ScatterColKind::I16 | ScatterColKind::I32 | ScatterColKind::I64 => Self::I64 {
+                vals: Vec::new(),
+                valid: Vec::new(),
+                has_nulls: false,
+            },
+            ScatterColKind::U64 => Self::U64 {
+                vals: Vec::new(),
+                valid: Vec::new(),
+                has_nulls: false,
+            },
+            ScatterColKind::F64 => Self::F64 {
+                vals: Vec::new(),
+                valid: Vec::new(),
+                has_nulls: false,
+            },
+            ScatterColKind::Str => Self::Str(Vec::new()),
+        }
+    }
+
+    /// Estimates heap bytes retained by this reusable segment scatter buffer.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Bool(v) => v.capacity(),
+            Self::I64 { vals, valid, .. } => vals.capacity() * size_of::<i64>() + valid.capacity(),
+            Self::U64 { vals, valid, .. } => vals.capacity() * size_of::<u64>() + valid.capacity(),
+            Self::F64 { vals, valid, .. } => vals.capacity() * size_of::<f64>() + valid.capacity(),
+            Self::Str(v) => v.capacity() * size_of::<(GermanStr, u64)>(),
+        }
+    }
+
+    /// Populates this reusable buffer from `seg.columns[proj_col]` in one
+    /// segment-level pass (hoisting dictionary decoding outside the row loop).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn resolve_from_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        proj_col: usize,
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        let col = &seg.columns[proj_col];
+        let len = seg.len;
+        match self {
+            Self::Bool(v) => resolve_valid_segment(col, len, scratch, v),
+            Self::I64 {
+                vals,
+                valid,
+                has_nulls,
+            } => {
+                *has_nulls =
+                    resolve_i64_segment(col, len, scratch.dict_cache, scratch.ctx, vals, valid)?;
+                Ok(())
+            }
+            Self::U64 {
+                vals,
+                valid,
+                has_nulls,
+            } => {
+                *has_nulls =
+                    resolve_u64_segment(col, len, scratch.dict_cache, scratch.ctx, vals, valid)?;
+                Ok(())
+            }
+            Self::F64 {
+                vals,
+                valid,
+                has_nulls,
+            } => {
+                *has_nulls =
+                    resolve_f64_segment(col, len, scratch.dict_cache, scratch.ctx, vals, valid)?;
+                Ok(())
+            }
+            Self::Str(v) => resolve_str_segment(col, len, scratch, v),
         }
     }
 }

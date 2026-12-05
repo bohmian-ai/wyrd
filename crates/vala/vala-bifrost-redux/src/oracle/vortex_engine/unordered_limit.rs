@@ -33,7 +33,7 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 use super::agg_state::AccSlot;
 use super::count_distinct::GroupKey;
 use super::german_str::{
-    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u64,
+    BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
 };
 use super::key_layout::KeyLayout;
@@ -108,12 +108,12 @@ pub(crate) enum LockedKeys {
         /// Owned pilot byte arena for locked strings `> 12 B`.
         arena: Vec<u8>,
     },
-    /// Locked `(u64, GermanStr)` keys backed by owned pilot byte arena.
+    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena.
     FixedPlusStr {
         /// Probe table mapping combined hash -> slot index `0..keys.len()`.
         table: FlatTagTable<u32>,
         /// Locked `(fixed, str)` keys.
-        keys: Vec<(u64, GermanStr)>,
+        keys: Vec<(u128, GermanStr)>,
         /// Precomputed combined hashes aligned with `keys`.
         hashes: Vec<u64>,
         /// Owned pilot byte arena for locked strings `> 12 B`.
@@ -185,12 +185,12 @@ impl LockedKeys {
             .map(|&idx| idx as usize)
     }
 
-    /// Looks up a `(u64, GermanStr)` key with precomputed `combined_hash`.
+    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`.
     #[inline]
     pub(crate) fn lookup_fixed_plus_str(
         &self,
         combined_hash: u64,
-        fixed: u64,
+        fixed: u128,
         s: GermanStr,
         worker_store: &StrStore<'_>,
     ) -> Option<usize> {
@@ -316,7 +316,7 @@ pub(crate) async fn run_unordered_limit_pilot(
     };
     let mut str_table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
     let mut str_keys: Vec<GermanStr> = Vec::new();
-    let mut fps_keys: Vec<(u64, GermanStr)> = Vec::new();
+    let mut fps_keys: Vec<(u128, GermanStr)> = Vec::new();
     let mut str_hashes: Vec<u64> = Vec::new();
     let mut fixed_buf: Vec<u128> = Vec::new();
     let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
@@ -444,9 +444,8 @@ pub(crate) async fn run_unordered_limit_pilot(
                             &mut str_buf,
                         )?;
                         let wstore = StrStore::single(&local_dicts, scratch_arena.as_slice());
-                        for (&fw, &(gs, sh)) in fixed_buf.iter().zip(&str_buf) {
-                            let fixed = u64::try_from(fw).expect("FixedPlusStr fixed fits in u64");
-                            let h = mix_u64(fixed) ^ sh.rotate_left(17);
+                        for (&fixed, &(gs, sh)) in fixed_buf.iter().zip(&str_buf) {
+                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
                             let lstore = StrStore::single(&[], locked_arena.as_slice());
                             let th = table_hash(h);
                             let next_idx =
@@ -590,7 +589,7 @@ pub(crate) fn emit_locked_results(
             vec![s.decode_keys(&k, &locked_store)?]
         }
         (LockedKeys::FixedPlusStr { keys, arena, .. }, KeyLayout::FixedPlusStr(s)) => {
-            let fk: Vec<u64> = active_indices.iter().map(|&i| keys[i].0).collect();
+            let fk: Vec<u128> = active_indices.iter().map(|&i| keys[i].0).collect();
             let sk: Vec<GermanStr> = active_indices.iter().map(|&i| keys[i].1).collect();
             let locked_store = StrStore::single(&[], arena);
             s.decode_keys(&fk, &sk, &locked_store)?

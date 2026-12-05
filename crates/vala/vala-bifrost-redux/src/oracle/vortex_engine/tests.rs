@@ -1016,3 +1016,154 @@ async fn reset_state_reexecution_produces_identical_results_and_zero_reserved_me
     );
     assert_eq!(task_ctx2.memory_pool().reserved(), 0);
 }
+
+#[tokio::test]
+async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() {
+    let batch = build_test_batch();
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. Q34-style `SELECT 1, k_str, COUNT(*) AS c ... GROUP BY 1, k_str ORDER BY c DESC LIMIT 3`
+    //    must push `top_k=3` through the pass-through `ProjectionExec(1, k_str, c)`!
+    assert_sql_parity(
+        &ctx,
+        "SELECT 1, k_str, COUNT(*) AS c FROM t GROUP BY 1, k_str ORDER BY c DESC, k_str ASC LIMIT 3",
+        "top_k=3",
+    )
+    .await;
+
+    // 2. Q17-style `SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str LIMIT 3`
+    //    (nullable Int64 = 65 bits + Utf8 -> MUST choose FixedPlusStr, NOT RowBytes, AND fire unordered_limit=3!)
+    let q17_sql = "SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str LIMIT 3";
+    let fused = fuse_vortex_plans(
+        ctx.sql(q17_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("layout=FixedPlusStr") && explain.contains("unordered_limit=3"),
+        "Q17-style nullable Int64 + Str query must choose FixedPlusStr and fire unordered_limit=3:\n{explain}"
+    );
+    let lim_batches = collect(fused, ctx.task_ctx()).await.unwrap();
+    let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(lim_rows, 3);
+    let full_lines = batches_to_sorted_lines(
+        &ctx.sql("SELECT k_i64_null, k_str, COUNT(*) FROM t GROUP BY k_i64_null, k_str")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap(),
+    );
+    for line in batches_to_sorted_lines(&lim_batches) {
+        assert!(
+            full_lines.contains(&line),
+            "Q17 unordered_limit returned inexact row: {line}"
+        );
+    }
+
+    // 3. Q32-style Int16 SUM/AVG must scatter at native ScatterColKind::I16 (not I32).
+    let spec = ScatterSpec::build(&[
+        AggKind::Sum {
+            proj_col: 0,
+            input_type: DataType::Int16,
+            output_type: DataType::Int64,
+        },
+        AggKind::Avg {
+            proj_col: 0,
+            input_type: DataType::Int16,
+        },
+    ]);
+    assert_eq!(spec.cols, vec![(0, ScatterColKind::I16)]);
+    assert_sql_parity(
+        &ctx,
+        "SELECT k_i64_nn, k_i32_nn, COUNT(*) AS c, SUM(v_i16), AVG(v_i16) FROM t GROUP BY k_i64_nn, k_i32_nn ORDER BY c DESC, k_i64_nn ASC, k_i32_nn ASC LIMIT 5",
+        "top_k=5",
+    )
+    .await;
+
+    // 4. Q05-style `COUNT(DISTINCT dict_str)` L1 code dedup over Vortex DictArray.
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool);
+    let dict_vals: Vec<Option<&str>> = vec![
+        Some(""),
+        Some("https://example.com/repeated/url/alpha/001"),
+        Some("https://example.com/repeated/url/beta/002"),
+        None,
+    ];
+    let vbv = VarBinViewArray::from_iter_nullable_str(dict_vals).into_array();
+    // 100 rows heavily repeating code 0 ("") and code 3 (NULL) -> only 3 non-null distinct values!
+    let codes = PrimitiveArray::from_iter((0u16..100).map(|i| match i % 10 {
+        0..=6 => 0u16,
+        7 => 1u16,
+        8 => 2u16,
+        _ => 3u16,
+    }))
+    .into_array();
+    let dict_arr = DictArray::try_new(codes, vbv).expect("dict").into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![dict_arr],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    let aggs = vec![AggKind::CountDistinct {
+        proj_col: 0,
+        input_type: DataType::Utf8View,
+    }];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state = WorkerState::new(&KeyLayout::Empty, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::new();
+    let mut bufs = SegmentScratchBufs::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut scratch = WorkerScratch {
+        dict_cache: &mut dict_cache,
+        shared_dicts: &shared_dicts,
+        local_dicts: &mut local_dicts,
+        arena: &mut arena,
+        hasher: &hasher,
+        ctx: &mut vx_ctx,
+    };
+    for seg in &segs {
+        state
+            .ingest_segment(
+                &KeyLayout::Empty,
+                seg,
+                &aggs,
+                &scatter_spec,
+                &mut scratch,
+                &mut bufs,
+            )
+            .expect("ingest");
+    }
+    if let WorkerState::Empty { distinct, .. } = state {
+        assert_eq!(distinct.len(), 1);
+        let (_, parts) = distinct.into_iter().next().unwrap().finish(0);
+        let emitted_pairs: usize = parts
+            .iter()
+            .map(|c| match c {
+                super::count_distinct::DistinctChunkAny::Str(v) => v.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(
+            emitted_pairs, 3,
+            "L1 dict-code dedup must collapse 100 rows to exactly 3 non-null unique dict entries"
+        );
+    } else {
+        panic!("expected Empty WorkerState");
+    }
+}

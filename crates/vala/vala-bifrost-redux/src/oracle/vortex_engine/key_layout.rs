@@ -193,10 +193,10 @@ pub(crate) enum FixedPlusStrOutputSlot {
     Str,
 }
 
-/// Normalized schema for 1–2 fixed-width columns (fitting in `u64`) plus 1 string column.
+/// Normalized schema for 1–2 fixed-width columns (fitting in `u128`) plus 1 string column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FixedPlusStrSchema {
-    /// Packed fixed-width columns (total bits `<= 64`).
+    /// Packed fixed-width columns (total bits `<= 128`, accommodating nullable `Int64` + narrow keys).
     pub(crate) fixed_schema: FixedKeySchema,
     /// The single variable-length string column.
     pub(crate) str_col: StrKeySchema,
@@ -205,7 +205,7 @@ pub(crate) struct FixedPlusStrSchema {
 }
 
 impl FixedPlusStrSchema {
-    /// Decodes `(fixed_u64, GermanStr)` keys back into Arrow arrays in original
+    /// Decodes `(fixed_u128, GermanStr)` keys back into Arrow arrays in original
     /// SQL `GROUP BY` column order.
     ///
     /// # Errors
@@ -213,11 +213,11 @@ impl FixedPlusStrSchema {
     /// Returns [`DataFusionError::Execution`] if UTF-8 decoding fails.
     pub(crate) fn decode_keys(
         &self,
-        fixed_keys: &[u64],
+        fixed_keys: &[u128],
         str_keys: &[GermanStr],
         store: &StrStore<'_>,
     ) -> DataFusionResult<Vec<ArrayRef>> {
-        let fixed_arrays = self.fixed_schema.decode_u64_keys(fixed_keys);
+        let fixed_arrays = self.fixed_schema.decode_u128_keys(fixed_keys);
         let str_array = self.str_col.decode_keys(str_keys, store)?;
         let mut out = Vec::with_capacity(self.output_order.len());
         for slot in &self.output_order {
@@ -326,7 +326,7 @@ pub(crate) enum KeyLayout {
     FixedU128(FixedKeySchema),
     /// Single string/binary key stored as 16-byte [`GermanStr`].
     GermanStr(StrKeySchema),
-    /// Fixed-width key(s) fitting in `u64` plus one [`GermanStr`] key.
+    /// Fixed-width key(s) fitting in `u128` plus one [`GermanStr`] key.
     FixedPlusStr(FixedPlusStrSchema),
     /// Arbitrary multi-column or wide fallback via Arrow [`RowConverter`].
     RowBytes(RowBytesKeySchema),
@@ -380,7 +380,7 @@ impl KeyLayout {
                     fixed_only.push((*proj_col, f.data_type().clone(), f.is_nullable()));
                 }
             }
-            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 64) {
+            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 128) {
                 let (str_proj_col, str_field) = &key_cols[str_pos];
                 return Self::FixedPlusStr(FixedPlusStrSchema {
                     fixed_schema,

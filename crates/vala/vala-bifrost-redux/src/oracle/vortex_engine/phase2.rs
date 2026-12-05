@@ -313,16 +313,22 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, _| BorrowedSortVal::German(k),
-                |ks| Ok(vec![schema.decode_keys(ks, &store)?]),
+                |k, _| BorrowedSortVal::German(k.str),
+                |ks| {
+                    let raw: Vec<GermanStr> = ks.iter().map(|h| h.str).collect();
+                    Ok(vec![schema.decode_keys(&raw, &store)?])
+                },
             ),
             KeyLayout::RowBytes(schema) => run_phase2_parts(
                 parts,
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, _| BorrowedSortVal::German(k),
-                |ks| schema.decode_keys(ks, &store),
+                |k, _| BorrowedSortVal::German(k.str),
+                |ks| {
+                    let raw: Vec<GermanStr> = ks.iter().map(|h| h.str).collect();
+                    schema.decode_keys(&raw, &store)
+                },
             ),
             _ => unreachable!(),
         },
@@ -330,21 +336,21 @@ pub(crate) fn run_phase2_for_output_partition(
             let KeyLayout::FixedPlusStr(schema) = layout else {
                 unreachable!()
             };
-            let fixed_layout_proxy = KeyLayout::FixedU64(schema.fixed_schema.clone());
+            let fixed_layout_proxy = KeyLayout::FixedU128(schema.fixed_schema.clone());
             let mut all_batches = run_phase2_parts(
                 main,
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |(fixed, gs), ci| match schema.output_order[ci] {
+                |(fixed, hgs), ci| match schema.output_order[ci] {
                     FixedPlusStrOutputSlot::Fixed(fi) => {
-                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, u128::from(fixed), fi)
+                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
                     }
-                    FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(gs),
+                    FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(hgs.str),
                 },
                 |ks| {
-                    let fk: Vec<u64> = ks.iter().map(|&(f, _)| f).collect();
-                    let sk: Vec<GermanStr> = ks.iter().map(|&(_, s)| s).collect();
+                    let fk: Vec<u128> = ks.iter().map(|&(f, _)| f).collect();
+                    let sk: Vec<GermanStr> = ks.iter().map(|&(_, s)| s.str).collect();
                     schema.decode_keys(&fk, &sk, &store)
                 },
             )?;
@@ -355,7 +361,7 @@ pub(crate) fn run_phase2_for_output_partition(
                 &mut tracked,
                 |fixed, ci| match schema.output_order[ci] {
                     FixedPlusStrOutputSlot::Fixed(fi) => {
-                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, u128::from(fixed), fi)
+                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
                     }
                     FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
                 },

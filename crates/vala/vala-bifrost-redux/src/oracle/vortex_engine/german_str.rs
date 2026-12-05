@@ -296,6 +296,38 @@ impl GermanStr {
     }
 }
 
+/// 16-byte [`GermanStr`] paired with its precomputed 64-bit hash (24 bytes total).
+///
+/// Used as the [`super::count_distinct::GroupKey`] and [`super::count_distinct::DistinctValue`]
+/// for variable-length strings so Phase 2 sub-bucket scatter and Phase 2 hash-table
+/// probes never re-read `VarBinViewArray` bytes or re-run `hash_bytes_aesni`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HashedGermanStr {
+    /// Compact 16-byte string handle (inline, dict-borrowed, or arena-backed).
+    pub(crate) str: GermanStr,
+    /// Precomputed 64-bit hash of the string bytes (or null sentinel hash).
+    pub(crate) hash: u64,
+}
+
+impl HashedGermanStr {
+    /// Creates a new [`HashedGermanStr`] from `(str, hash)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn new(str: GermanStr, hash: u64) -> Self {
+        Self { str, hash }
+    }
+
+    /// Tags any Phase 1 local arena reference inside `self.str` with `worker_idx`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn with_arena_id(self, worker_idx: u16) -> Self {
+        Self {
+            str: self.str.with_arena_id(worker_idx),
+            hash: self.hash,
+        }
+    }
+}
+
 /// Contiguous worker-local bump arena for non-dictionary strings longer than 12 bytes.
 #[derive(Default, Debug)]
 pub(crate) struct StrArena {

@@ -25,10 +25,13 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
-use super::german_str::{GermanStr, StrStore, mix_u64, mix_u128, table_hash};
+use super::german_str::{GermanStr, HashedGermanStr, StrStore, mix_u64, mix_u128, table_hash};
 use super::key_layout::is_str_or_bin_type;
 use super::phase1::{Phase1ReservationPool, TrackedReservation};
-use super::vector::{DecodedSegment, WorkerScratch, read_i64_col_row, read_str_col_row};
+use super::vector::{
+    DecodedSegment, VortexColumn, WorkerScratch, read_dict_code, resolve_i64_segment,
+    resolve_str_segment,
+};
 
 /// Number of Phase 1 radix partitions (matching `phase1::NUM_PARTITIONS`).
 pub(crate) const DISTINCT_PARTITIONS: usize = 16;
@@ -111,14 +114,14 @@ impl GroupKey for u128 {
     }
 }
 
-impl GroupKey for GermanStr {
+impl GroupKey for HashedGermanStr {
     #[inline]
-    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
-        store.hash_with(self, hasher)
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        self.hash
     }
     #[inline]
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        store.eq(self, other)
+        self.hash == other.hash && store.eq(self.str, other.str)
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -126,14 +129,14 @@ impl GroupKey for GermanStr {
     }
 }
 
-impl GroupKey for (u64, GermanStr) {
+impl GroupKey for (u128, HashedGermanStr) {
     #[inline]
-    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
-        mix_u64(self.0) ^ store.hash_with(self.1, hasher).rotate_left(17)
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u128(self.0) ^ self.1.hash.rotate_left(17)
     }
     #[inline]
     fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
-        self.0 == other.0 && store.eq(self.1, other.1)
+        self.0 == other.0 && self.1.hash == other.1.hash && store.eq(self.1.str, other.1.str)
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -184,14 +187,14 @@ impl DistinctValue for i64 {
     }
 }
 
-impl DistinctValue for GermanStr {
+impl DistinctValue for HashedGermanStr {
     #[inline]
-    fn hash_val(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64 {
-        store.hash_with(self, hasher)
+    fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        self.hash
     }
     #[inline]
     fn eq_val(self, other: Self, store: &StrStore<'_>) -> bool {
-        store.eq(self, other)
+        self.hash == other.hash && store.eq(self.str, other.str)
     }
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
@@ -317,14 +320,14 @@ pub(crate) enum DistinctStreamAny<K: GroupKey> {
         /// Compact `(K, i64)` worker stream.
         stream: DistinctWorkerStream<K, i64>,
     },
-    /// [`GermanStr`] distinct stream.
+    /// [`HashedGermanStr`] distinct stream (precomputed hash avoids Phase 2 re-hashing).
     Str {
         /// Aggregate index in `VortexAggregateExec::aggs`.
         agg_idx: usize,
         /// Projected input column index.
         proj_col: usize,
-        /// Compact `(K, GermanStr)` worker stream.
-        stream: DistinctWorkerStream<K, GermanStr>,
+        /// Compact `(K, HashedGermanStr)` worker stream.
+        stream: DistinctWorkerStream<K, HashedGermanStr>,
     },
 }
 
@@ -356,57 +359,88 @@ impl<K: GroupKey> DistinctStreamAny<K> {
         }
     }
 
-    /// Reads row `row` from `seg` and pushes any non-null value into this stream.
+    /// Ingests an entire [`DecodedSegment`] for grouped `COUNT(DISTINCT)` using
+    /// pre-resolved per-row `(group_key, group_hash)` pairs, hoisting
+    /// `VortexColumn` and `DictValuesCache` lookup outside the row loop.
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
-    #[inline]
-    pub(crate) fn ingest_row(
+    pub(crate) fn ingest_segment_grouped(
         &mut self,
-        group_key: K,
-        group_hash: u64,
+        keys_and_hashes: &[(K, u64)],
         seg: &DecodedSegment,
-        row: usize,
         scratch: &mut WorkerScratch<'_>,
+        i64_buf: &mut Vec<i64>,
+        valid_buf: &mut Vec<u8>,
+        str_buf: &mut Vec<(GermanStr, u64)>,
     ) -> DataFusionResult<()> {
+        let len = seg.len;
         match self {
             Self::I32 {
                 proj_col, stream, ..
             } => {
-                if let Some(v) = read_i64_col_row(
+                let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
-                    row,
+                    len,
                     scratch.dict_cache,
                     scratch.ctx,
-                )? {
-                    let i = i32::try_from(v).unwrap_or(0);
-                    let vh = mix_u64(u64::from(i.cast_unsigned()));
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    stream.push(group_key, group_hash, i, vh, &store);
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                if has_nulls {
+                    for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
+                        if valid_buf[r] != 0 {
+                            let i = i32::try_from(i64_buf[r]).unwrap_or(0);
+                            let vh = mix_u64(u64::from(i.cast_unsigned()));
+                            stream.push(gk, gh, i, vh, &store);
+                        }
+                    }
+                } else {
+                    for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
+                        let i = i32::try_from(v).unwrap_or(0);
+                        let vh = mix_u64(u64::from(i.cast_unsigned()));
+                        stream.push(gk, gh, i, vh, &store);
+                    }
                 }
             }
             Self::I64 {
                 proj_col, stream, ..
             } => {
-                if let Some(v) = read_i64_col_row(
+                let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
-                    row,
+                    len,
                     scratch.dict_cache,
                     scratch.ctx,
-                )? {
-                    let vh = mix_u64(v.cast_unsigned());
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    stream.push(group_key, group_hash, v, vh, &store);
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                if has_nulls {
+                    for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
+                        if valid_buf[r] != 0 {
+                            let v = i64_buf[r];
+                            let vh = mix_u64(v.cast_unsigned());
+                            stream.push(gk, gh, v, vh, &store);
+                        }
+                    }
+                } else {
+                    for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
+                        let vh = mix_u64(v.cast_unsigned());
+                        stream.push(gk, gh, v, vh, &store);
+                    }
                 }
             }
             Self::Str {
                 proj_col, stream, ..
             } => {
-                let (gs, vh) = read_str_col_row(&seg.columns[*proj_col], row, scratch)?;
-                if !gs.is_null() {
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    stream.push(group_key, group_hash, gs, vh, &store);
+                resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for (&(gk, gh), &(gs, vh)) in keys_and_hashes.iter().zip(str_buf.iter()) {
+                    if !gs.is_null() {
+                        stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
+                    }
                 }
             }
         }
@@ -450,14 +484,182 @@ impl<K: GroupKey> DistinctStreamAny<K> {
     }
 }
 
+impl DistinctStreamAny<()> {
+    /// Ingests an entire [`DecodedSegment`] for global (`Empty` key) `COUNT(DISTINCT)`.
+    ///
+    /// When the input column is a [`VortexColumn::Dict`], performs L1 per-segment
+    /// dict-code deduplication via generation-stamped `seen_gen` BEFORE hashing or
+    /// scattering, collapsing repeated dictionary codes (e.g. 88% `""`) to 1 entry
+    /// per unique code per segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "segment-level global distinct ingestion reusing worker scratch buffers"
+    )]
+    pub(crate) fn ingest_segment_global(
+        &mut self,
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        seen_gen: &mut Vec<u32>,
+        gen_counter: &mut u32,
+        i64_buf: &mut Vec<i64>,
+        valid_buf: &mut Vec<u8>,
+        str_buf: &mut Vec<(GermanStr, u64)>,
+    ) -> DataFusionResult<()> {
+        let len = seg.len;
+        match self {
+            Self::Str {
+                proj_col, stream, ..
+            } => {
+                if let VortexColumn::Dict {
+                    codes,
+                    codes_validity,
+                    values,
+                    offset,
+                    ..
+                } = &seg.columns[*proj_col]
+                {
+                    let off = *offset;
+                    let hasher = scratch.hasher;
+                    str_buf.clear();
+                    {
+                        let cached = scratch.get_or_decode_str(values)?;
+                        let dict_len = cached.len();
+                        let cur_gen = next_seen_gen(seen_gen, gen_counter, dict_len);
+                        if codes_validity.all_true() {
+                            for r in 0..len {
+                                let code = read_dict_code(codes, off + r);
+                                if seen_gen[code] != cur_gen {
+                                    seen_gen[code] = cur_gen;
+                                    let (gs, vh) = cached.resolve(code, hasher);
+                                    if !gs.is_null() {
+                                        str_buf.push((gs, vh));
+                                    }
+                                }
+                            }
+                        } else {
+                            for r in 0..len {
+                                let idx = off + r;
+                                if codes_validity.value(idx) {
+                                    let code = read_dict_code(codes, idx);
+                                    if seen_gen[code] != cur_gen {
+                                        seen_gen[code] = cur_gen;
+                                        let (gs, vh) = cached.resolve(code, hasher);
+                                        if !gs.is_null() {
+                                            str_buf.push((gs, vh));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                    for &(gs, vh) in str_buf.iter() {
+                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                    }
+                    return Ok(());
+                }
+                resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for &(gs, vh) in str_buf.iter() {
+                    if !gs.is_null() {
+                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                    }
+                }
+            }
+            Self::I32 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let empty_store = StrStore::new(&[], &[]);
+                if has_nulls {
+                    for (r, &v) in i64_buf.iter().enumerate() {
+                        if valid_buf[r] != 0 {
+                            let i = i32::try_from(v).unwrap_or(0);
+                            stream.push(
+                                (),
+                                0,
+                                i,
+                                mix_u64(u64::from(i.cast_unsigned())),
+                                &empty_store,
+                            );
+                        }
+                    }
+                } else {
+                    for &v in i64_buf.iter() {
+                        let i = i32::try_from(v).unwrap_or(0);
+                        stream.push(
+                            (),
+                            0,
+                            i,
+                            mix_u64(u64::from(i.cast_unsigned())),
+                            &empty_store,
+                        );
+                    }
+                }
+            }
+            Self::I64 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let empty_store = StrStore::new(&[], &[]);
+                if has_nulls {
+                    for (r, &v) in i64_buf.iter().enumerate() {
+                        if valid_buf[r] != 0 {
+                            stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                        }
+                    }
+                } else {
+                    for &v in i64_buf.iter() {
+                        stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Advances the generation stamp for O(1) per-segment dictionary code dedup
+/// without zeroing `seen_gen` on every segment.
+#[inline]
+fn next_seen_gen(seen_gen: &mut Vec<u32>, gen_counter: &mut u32, dict_len: usize) -> u32 {
+    if seen_gen.len() < dict_len {
+        seen_gen.resize(dict_len, 0);
+    }
+    *gen_counter = gen_counter.wrapping_add(1);
+    if *gen_counter == 0 {
+        seen_gen.fill(0);
+        *gen_counter = 1;
+    }
+    *gen_counter
+}
+
 /// One worker's finished distinct chunk for one partition `p`.
 pub(crate) enum DistinctChunkAny<K: GroupKey> {
     /// 32-bit integer pairs.
     I32(Vec<(K, i32)>),
     /// 64-bit integer pairs.
     I64(Vec<(K, i64)>),
-    /// [`GermanStr`] pairs.
-    Str(Vec<(K, GermanStr)>),
+    /// [`HashedGermanStr`] pairs.
+    Str(Vec<(K, HashedGermanStr)>),
 }
 
 impl<K: GroupKey> DistinctChunkAny<K> {
@@ -479,8 +681,8 @@ pub(crate) enum DistinctPartitionChunks<K: GroupKey> {
     I32(Vec<Vec<(K, i32)>>),
     /// 64-bit integer chunks.
     I64(Vec<Vec<(K, i64)>>),
-    /// [`GermanStr`] chunks.
-    Str(Vec<Vec<(K, GermanStr)>>),
+    /// [`HashedGermanStr`] chunks.
+    Str(Vec<Vec<(K, HashedGermanStr)>>),
 }
 
 impl<K: GroupKey> DistinctPartitionChunks<K> {

@@ -96,9 +96,12 @@ pub const VORTEX_COMPRESSION_ENV: &str = "WYRD_BIFROST_VORTEX_COMPRESSION";
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;
 
-/// Maximum uncompressed dictionary size in bytes (`256 KiB`), capping
-/// per-lookup dictionary decode cost on point and trace reads.
-const VORTEX_DICT_MAX_BYTES: usize = 256 * 1024;
+/// Maximum uncompressed dictionary size in bytes (`2 MiB`), matching upstream
+/// Vortex's `DictLayoutConstraints` default. Keeps compressed `OnPair`
+/// dictionary values under [`DATA_BLOCK_TARGET_BYTES`] (`1 MiB`) so point and
+/// trace reads stay fast while avoiding excessive dictionary fragmentation on
+/// high-cardinality long-string columns such as URLs and referers.
+const VORTEX_DICT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default row block size for Vortex repartitioning and zoned statistics.
 const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
@@ -135,9 +138,11 @@ const LONG_TEXT_VALUES_PER_PAGE: usize = 1_024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VortexCompressionPreset {
-    /// Lightweight BtrBlocks everywhere, plus selective Zstd level 1 on long
-    /// non-key UTF-8 chunks (`>= 64 KiB` total and `>= 64 B` mean or `>= 80%`
-    /// long values) with `1024`-value frames.
+    /// Lightweight BtrBlocks everywhere (including dictionary values and zone
+    /// statistics, preserving `OnPair`/`FSST` compressed-domain evaluation),
+    /// plus selective Zstd level 1 on non-dictionary long non-key UTF-8 chunks
+    /// (`>= 64 KiB` total and `>= 64 B` mean or `>= 80%` long values) with
+    /// `1024`-value frames.
     #[default]
     Balanced,
     /// Pure lightweight BtrBlocks (FastLanes/FOR/Dict/FSST/ALP) with zero Zstd.
@@ -378,10 +383,15 @@ fn build_no_dict_leaf(
     Arc::new(constant)
 }
 
-/// Builds a Zstd-exempt lightweight BtrBlocks leaf strategy with dictionary
-/// probing capped at [`VORTEX_DICT_MAX_BYTES`], used for `sort_keys` and
-/// `bloom_columns` under [`VortexCompressionPreset::Balanced`].
-fn build_exempt_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn LayoutStrategy> {
+/// Builds the default [`VortexCompressionPreset::Balanced`] leaf strategy.
+///
+/// Uses lightweight BtrBlocks for dictionary probing, dictionary codes
+/// (excluding `vortex.int.dict`), dictionary values, and zoned statistics so
+/// dictionary-encoded string columns preserve `OnPair`/`FSST` compressed-domain
+/// evaluation (`LIKE`, `GROUP BY`, and point-read `take`) with dictionaries
+/// capped at [`VORTEX_DICT_MAX_BYTES`]. Only non-dictionary fallback chunks
+/// pass through [`LongTextCompressor`] for selective Zstd compression.
+fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn LayoutStrategy> {
     let row_block_size = row_block_size.max(1);
     let row_block_size_nz = NonZeroUsize::new(row_block_size).expect("row_block_size >= 1");
     let full_builder = BtrBlocksCompressorBuilder::from_session(session);
@@ -390,15 +400,17 @@ fn build_exempt_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn 
         codes_builder = codes_builder.exclude_schemes([int_dict_id]);
     }
     let codes_compressor: Arc<dyn CompressorPlugin> = Arc::new(codes_builder.build());
-    let full_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.build());
+    let lightweight_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.clone().build());
+    let fallback_compressor: Arc<dyn CompressorPlugin> =
+        Arc::new(LongTextCompressor::new(full_builder.build()));
 
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
     let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
     let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
     let codes = coalesce_then_compress(buffered.clone(), codes_compressor, row_block_size);
-    let fallback = coalesce_then_compress(buffered, Arc::clone(&full_compressor), row_block_size);
+    let fallback = coalesce_then_compress(buffered, fallback_compressor, row_block_size);
     let compress_then_flat =
-        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&full_compressor));
+        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&lightweight_compressor));
     let dict = DictStrategy::new(
         codes,
         compress_then_flat.clone(),
@@ -410,7 +422,7 @@ fn build_exempt_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn 
             },
             probe_len: row_block_size,
         },
-        full_compressor,
+        lightweight_compressor,
     );
     let zoned = ZonedStrategy::new(
         dict,
@@ -805,22 +817,13 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         let no_dict_compressor: Arc<dyn CompressorPlugin> =
             Arc::new(BtrBlocksCompressorBuilder::from_session(&session).build());
         let no_dict_leaf = build_no_dict_leaf(no_dict_compressor, effective_row_block_size);
-        let exempt_leaf = (compression_preset == VortexCompressionPreset::Balanced)
-            .then(|| build_exempt_leaf(&session, effective_row_block_size));
+        let balanced_leaf = (compression_preset == VortexCompressionPreset::Balanced)
+            .then(|| build_balanced_leaf(&session, effective_row_block_size));
 
         let mut strategy =
             WriteStrategyBuilder::from_session(&session).with_dict_max_bytes(VORTEX_DICT_MAX_BYTES);
         strategy = match compression_preset {
-            VortexCompressionPreset::Balanced => {
-                let probe = BtrBlocksCompressorBuilder::from_session(&session).build();
-                let mut data_builder = BtrBlocksCompressorBuilder::from_session(&session);
-                if let Some(int_dict_id) = int_dict_scheme_id(&session) {
-                    data_builder = data_builder.exclude_schemes([int_dict_id]);
-                }
-                let data = LongTextCompressor::new(data_builder.build());
-                strategy.with_probe_compressor(probe).with_compressor(data)
-            }
-            VortexCompressionPreset::Native => {
+            VortexCompressionPreset::Balanced | VortexCompressionPreset::Native => {
                 strategy.with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session))
             }
             VortexCompressionPreset::Compact => strategy.with_btrblocks_builder(
@@ -828,7 +831,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             ),
         };
         strategy = strategy.with_table_customizer(move |table| {
-            let default_leaf = Arc::clone(table.leaf());
+            let exempt_leaf = Arc::clone(table.leaf());
             let (time_blooms, other_blooms): (Vec<BloomColumn>, Vec<BloomColumn>) =
                 columns.into_iter().partition(|col| {
                     time_column
@@ -836,13 +839,10 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                         .is_some_and(|time| col.path == FieldPath::from_name(time))
                 });
 
-            let mut table = if let Some(ref exempt) = exempt_leaf {
-                let with_exempt = table.with_default_strategy(Arc::clone(exempt));
-                let with_blooms = wyrd_table_strategy(with_exempt, &other_blooms);
-                with_blooms.with_default_strategy(default_leaf)
-            } else {
-                wyrd_table_strategy(table, &other_blooms)
-            };
+            let mut table = wyrd_table_strategy(table, &other_blooms);
+            if let Some(ref balanced) = balanced_leaf {
+                table = table.with_default_strategy(Arc::clone(balanced));
+            }
 
             if !time_blooms.is_empty() {
                 let current_default = Arc::clone(table.leaf());
@@ -851,7 +851,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 table = with_time_blooms.with_default_strategy(current_default);
             }
 
-            if let Some(ref exempt) = exempt_leaf {
+            if balanced_leaf.is_some() {
                 let mut seen_sort_keys = HashSet::new();
                 for sort_key in &sort_keys {
                     if !bloom_names.contains(sort_key)
@@ -860,7 +860,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                     {
                         table = table.with_field_writer(
                             FieldPath::from_name(sort_key.as_str()),
-                            Arc::clone(exempt),
+                            Arc::clone(&exempt_leaf),
                         );
                     }
                 }
@@ -1800,7 +1800,17 @@ pub(crate) mod tests {
     struct ColumnEncodingSummary {
         has_zstd: bool,
         max_zstd_frame_values: u64,
-        has_dict_layout: bool,
+        dict_layout_count: usize,
+        has_onpair: bool,
+        has_fsst: bool,
+    }
+
+    impl ColumnEncodingSummary {
+        /// Returns `true` when at least one `vortex.dict` layout was observed
+        /// under this column.
+        const fn has_dict_layout(&self) -> bool {
+            self.dict_layout_count > 0
+        }
     }
 
     /// Inspects every layout node and decoded flat segment under top-level
@@ -1820,6 +1830,11 @@ pub(crate) mod tests {
                 n_values: u64,
             }
 
+            match array.encoding_id().as_str() {
+                "vortex.onpair" => summary.has_onpair = true,
+                "vortex.fsst" => summary.has_fsst = true,
+                _ => {}
+            }
             if let Some(zstd) = array.as_opt::<Zstd>() {
                 summary.has_zstd = true;
                 let validity = zstd.validity().expect("zstd validity");
@@ -1856,7 +1871,7 @@ pub(crate) mod tests {
         for node in column_layout.depth_first_traversal() {
             let node = node.expect("layout node");
             if node.as_opt::<Dict>().is_some() {
-                summary.has_dict_layout = true;
+                summary.dict_layout_count += 1;
             }
             if let Some(flat) = node.as_opt::<Flat>() {
                 let segment = runtime
@@ -2100,7 +2115,7 @@ pub(crate) mod tests {
 
         let event_time = inspect_column_encodings(&file, "event_time");
         assert!(
-            !event_time.has_dict_layout,
+            !event_time.has_dict_layout(),
             "time_column must skip dictionary probing"
         );
     }
@@ -2137,7 +2152,7 @@ pub(crate) mod tests {
         }
         let event_time = inspect_column_encodings(&file, "event_time");
         assert!(
-            !event_time.has_dict_layout,
+            !event_time.has_dict_layout(),
             "time_column must skip dictionary probing under native preset"
         );
     }
@@ -2215,6 +2230,115 @@ pub(crate) mod tests {
                 compression_preset: None,
             },
             DataTenantId::new_v7(),
+        );
+    }
+
+    #[test]
+    fn high_cardinality_url_dict_coalesces_and_preserves_lightweight_values() {
+        let tenant = DataTenantId::new_v7();
+        let rows = 16_384;
+        // 3,500 distinct ~100-byte URLs (~406 KiB uncompressed dictionary bytes)
+        // exceed the old 256 KiB dictionary budget and fit inside the 2 MiB
+        // budget, so they coalesce into a single DictLayout while keeping
+        // OnPair/FSST values (never Zstd) under Balanced.
+        let url_distinct = 3_500;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, false),
+            Field::new("region", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let url = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    let id = i % url_distinct;
+                    format!(
+                        "https://news.example.org/articles/section-{:02}/topic-{:03}/story-{:05}?utm_source=feed&ref=home",
+                        id % 25,
+                        id % 250,
+                        id
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let region = StringArray::from(
+            (0..rows)
+                .map(|i| format!("region-{:02}", i % 64))
+                .collect::<Vec<_>>(),
+        );
+        let payload = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    Some(format!(
+                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"message\":\"unique diagnostic payload for non-dictionary fallback zstd coverage shard {:04}\"}}",
+                        i % 64
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(url), Arc::new(region), Arc::new(payload)],
+        )
+        .expect("url coalescing batch");
+
+        let (file, _seal) = write_and_round_trip(
+            &batch,
+            VortexWriterOptions {
+                time_column: None,
+                sort_keys: &[],
+                bloom_columns: &[],
+                row_block_size: None,
+                compression_preset: Some(VortexCompressionPreset::Balanced),
+            },
+            tenant,
+        );
+
+        let url_summary = inspect_column_encodings(&file, "url");
+        assert!(
+            url_summary.has_dict_layout(),
+            "repeating URLs must stay dictionary-encoded"
+        );
+        assert_eq!(
+            url_summary.dict_layout_count, 1,
+            "3,500 distinct ~100B URLs (~406 KiB) must coalesce into a single 2 MiB dictionary"
+        );
+        assert!(
+            !url_summary.has_zstd,
+            "dictionary-encoded URL values must stay on lightweight OnPair/FSST rather than Zstd"
+        );
+        assert!(
+            url_summary.has_onpair || url_summary.has_fsst,
+            "dictionary-encoded URL values must use OnPair or FSST compressed string encoding"
+        );
+
+        let region_summary = inspect_column_encodings(&file, "region");
+        assert!(
+            region_summary.has_dict_layout(),
+            "low-cardinality region strings must stay dictionary-encoded"
+        );
+        assert_eq!(
+            region_summary.dict_layout_count, 1,
+            "low-cardinality region strings must remain a single file-wide dictionary"
+        );
+        assert!(
+            !region_summary.has_zstd,
+            "low-cardinality region strings must not use Zstd"
+        );
+
+        let payload_summary = inspect_column_encodings(&file, "payload");
+        assert!(
+            !payload_summary.has_dict_layout(),
+            "unique long JSON payload must fall back out of dictionary encoding"
+        );
+        assert!(
+            payload_summary.has_zstd,
+            "unique long JSON payload fallback must still use selective Zstd under balanced"
+        );
+        assert!(
+            payload_summary.max_zstd_frame_values > 0
+                && payload_summary.max_zstd_frame_values <= 2_048,
+            "balanced Zstd frames must stay <= 2048 values, got {}",
+            payload_summary.max_zstd_frame_values
         );
     }
 }

@@ -2368,32 +2368,85 @@ dependencies = [
  "async-trait",
  "bzip2",
  "chrono",
- "datafusion-catalog",
- "datafusion-catalog-listing",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-datasource-arrow",
- "datafusion-datasource-csv",
- "datafusion-datasource-json",
- "datafusion-datasource-parquet",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-functions",
- "datafusion-functions-aggregate",
- "datafusion-functions-nested",
- "datafusion-functions-table",
- "datafusion-functions-variant",
- "datafusion-functions-window",
- "datafusion-optimizer",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-optimizer",
- "datafusion-physical-plan",
- "datafusion-session",
- "datafusion-sql",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-catalog-listing 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-arrow 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-csv 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-json 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-parquet 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-table 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-variant 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-window 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-optimizer 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-optimizer 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-sql 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "flate2",
+ "futures",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "liblzma",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "parquet",
+ "sqlparser",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "zstd 0.14.5",
+]
+
+[[package]]
+name = "datafusion"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "async-trait",
+ "bzip2",
+ "chrono",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-catalog-listing 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-arrow 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-csv 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-json 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-parquet 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-table 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-variant 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-window 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-optimizer 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-optimizer 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-sql 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "flate2",
  "futures",
  "indexmap 2.14.2",
@@ -2419,14 +2472,38 @@ dependencies = [
  "arrow",
  "async-trait",
  "dashmap 6.2.1",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr",
- "datafusion-physical-plan",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "itertools 0.15.0",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-catalog"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "dashmap 6.2.1",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2442,15 +2519,38 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "async-trait",
- "datafusion-catalog",
- "datafusion-common",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "itertools 0.15.0",
+ "log",
+ "object_store",
+ "percent-encoding",
+]
+
+[[package]]
+name = "datafusion-catalog-listing"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2486,9 +2586,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "datafusion-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-ipc",
+ "arrow-schema",
+ "bohmian-parquet-variant-compute",
+ "chrono",
+ "foldhash 0.2.0",
+ "half",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "libc",
+ "log",
+ "num-traits",
+ "object_store",
+ "parquet",
+ "recursive",
+ "sqlparser",
+ "tokio",
+ "uuid",
+ "web-time",
+]
+
+[[package]]
 name = "datafusion-common-runtime"
 version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
+dependencies = [
+ "futures",
+ "log",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-common-runtime"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
 dependencies = [
  "futures",
  "log",
@@ -2506,16 +2643,53 @@ dependencies = [
  "bytes",
  "bzip2",
  "chrono",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "flate2",
+ "futures",
+ "glob",
+ "itertools 0.15.0",
+ "liblzma",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "pin-project-lite",
+ "rand 0.9.5",
+ "tokio",
+ "tokio-util",
+ "url",
+ "zstd 0.14.5",
+]
+
+[[package]]
+name = "datafusion-datasource"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-compression",
+ "async-trait",
+ "bytes",
+ "bzip2",
+ "chrono",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "flate2",
  "futures",
  "glob",
@@ -2541,15 +2715,39 @@ dependencies = [
  "arrow-ipc",
  "async-trait",
  "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "itertools 0.15.0",
+ "object_store",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-datasource-arrow"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-ipc",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "itertools 0.15.0",
  "object_store",
@@ -2564,15 +2762,38 @@ dependencies = [
  "arrow",
  "async-trait",
  "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "object_store",
+ "regex",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-datasource-csv"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "object_store",
  "regex",
@@ -2587,15 +2808,38 @@ dependencies = [
  "arrow",
  "async-trait",
  "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "object_store",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
+name = "datafusion-datasource-json"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "object_store",
  "tokio",
@@ -2611,20 +2855,52 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions",
- "datafusion-functions-aggregate-common",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-models",
- "datafusion-pruning",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-pruning 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "itertools 0.15.0",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "parquet",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-datasource-parquet"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-pruning 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "itertools 0.15.0",
  "log",
@@ -2648,7 +2924,7 @@ dependencies = [
  "chrono",
  "crossbeam-queue",
  "dashmap 6.2.1",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "datafusion-proto",
  "delegate",
  "futures",
@@ -2677,6 +2953,11 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 
 [[package]]
+name = "datafusion-doc"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+
+[[package]]
 name = "datafusion-execution"
 version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
@@ -2686,9 +2967,34 @@ dependencies = [
  "async-trait",
  "bytes",
  "dashmap 6.2.1",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "log",
+ "object_store",
+ "parking_lot 0.13.0",
+ "pin-project-lite",
+ "rand 0.9.5",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "url",
+]
+
+[[package]]
+name = "datafusion-execution"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-buffer",
+ "async-trait",
+ "bytes",
+ "dashmap 6.2.1",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "log",
  "object_store",
@@ -2710,14 +3016,39 @@ dependencies = [
  "arrow-schema",
  "async-trait",
  "chrono",
- "datafusion-common",
- "datafusion-doc",
- "datafusion-expr-common",
- "datafusion-functions-aggregate-common",
- "datafusion-functions-window-common",
- "datafusion-physical-expr-common",
- "datafusion-proto-common",
- "datafusion-proto-models",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "recursive",
+ "serde",
+ "serde_json",
+ "sqlparser",
+]
+
+[[package]]
+name = "datafusion-expr"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "async-trait",
+ "chrono",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "recursive",
@@ -2732,7 +3063,18 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+]
+
+[[package]]
+name = "datafusion-expr-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "indexmap 2.14.2",
  "itertools 0.15.0",
 ]
@@ -2750,13 +3092,45 @@ dependencies = [
  "blake3",
  "chrono",
  "chrono-tz",
- "datafusion-common",
- "datafusion-doc",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-macros",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "hex",
+ "itertools 0.15.0",
+ "log",
+ "md-5",
+ "memchr",
+ "num-traits",
+ "rand 0.9.5",
+ "regex",
+ "sha2 0.11.0",
+ "uuid",
+]
+
+[[package]]
+name = "datafusion-functions"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-buffer",
+ "arrow-select",
+ "base64 0.23.1",
+ "blake2 0.11.0",
+ "blake3",
+ "chrono",
+ "chrono-tz",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "hex",
  "itertools 0.15.0",
  "log",
@@ -2776,14 +3150,36 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "arrow-select",
- "datafusion-common",
- "datafusion-doc",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions-aggregate-common",
- "datafusion-macros",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "half",
+ "hashbrown 0.17.1",
+ "itertools 0.15.0",
+ "log",
+ "num-traits",
+]
+
+[[package]]
+name = "datafusion-functions-aggregate"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-select",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "half",
  "hashbrown 0.17.1",
  "itertools 0.15.0",
@@ -2797,9 +3193,20 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
- "datafusion-expr-common",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+]
+
+[[package]]
+name = "datafusion-functions-aggregate-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
 ]
 
 [[package]]
@@ -2809,16 +3216,40 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "arrow-ord",
- "datafusion-common",
- "datafusion-doc",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-functions",
- "datafusion-functions-aggregate",
- "datafusion-functions-aggregate-common",
- "datafusion-macros",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "hashbrown 0.17.1",
+ "itertools 0.15.0",
+ "itoa",
+ "log",
+ "memchr",
+]
+
+[[package]]
+name = "datafusion-functions-nested"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-ord",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "hashbrown 0.17.1",
  "itertools 0.15.0",
  "itoa",
@@ -2833,13 +3264,30 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "async-trait",
- "datafusion-catalog",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-physical-expr",
- "datafusion-physical-plan",
- "datafusion-proto-common",
- "datafusion-proto-models",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "parking_lot 0.13.0",
+]
+
+[[package]]
+name = "datafusion-functions-table"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "async-trait",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "parking_lot 0.13.0",
 ]
 
@@ -2852,8 +3300,22 @@ dependencies = [
  "bohmian-parquet-variant",
  "bohmian-parquet-variant-compute",
  "bohmian-parquet-variant-json",
- "datafusion-common",
- "datafusion-expr",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "serde_json",
+]
+
+[[package]]
+name = "datafusion-functions-variant"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "bohmian-parquet-variant",
+ "bohmian-parquet-variant-compute",
+ "bohmian-parquet-variant-json",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "serde_json",
 ]
 
@@ -2863,13 +3325,29 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
- "datafusion-doc",
- "datafusion-expr",
- "datafusion-functions-window-common",
- "datafusion-macros",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "log",
+]
+
+[[package]]
+name = "datafusion-functions-window"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-macros 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "log",
 ]
 
@@ -2878,8 +3356,17 @@ name = "datafusion-functions-window-common"
 version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
- "datafusion-common",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+]
+
+[[package]]
+name = "datafusion-functions-window-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
 ]
 
 [[package]]
@@ -2887,7 +3374,17 @@ name = "datafusion-macros"
 version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
- "datafusion-doc",
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "quote",
+ "syn 3.0.5",
+]
+
+[[package]]
+name = "datafusion-macros"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "datafusion-doc 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "quote",
  "syn 3.0.5",
 ]
@@ -2899,10 +3396,29 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "chrono",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-physical-expr",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "log",
+ "recursive",
+ "regex",
+ "regex-syntax",
+]
+
+[[package]]
+name = "datafusion-optimizer"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "chrono",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "log",
@@ -2918,12 +3434,37 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "arrow-schema",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-functions-aggregate-common",
- "datafusion-physical-expr-common",
- "datafusion-proto-models",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "half",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "memchr",
+ "parking_lot 0.13.0",
+ "petgraph 0.8.3",
+ "recursive",
+ "regex",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-physical-expr"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "half",
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
@@ -2942,11 +3483,25 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-functions",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "itertools 0.15.0",
+]
+
+[[package]]
+name = "datafusion-physical-expr-adapter"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "itertools 0.15.0",
 ]
 
@@ -2957,9 +3512,27 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow",
  "chrono",
- "datafusion-common",
- "datafusion-expr-common",
- "datafusion-proto-models",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "parking_lot 0.13.0",
+ "pin-project",
+ "regex",
+]
+
+[[package]]
+name = "datafusion-physical-expr-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "chrono",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itertools 0.15.0",
@@ -2974,16 +3547,36 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-functions-window",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-pruning",
- "datafusion-session",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-window 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-pruning 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "itertools 0.15.0",
+ "recursive",
+]
+
+[[package]]
+name = "datafusion-physical-optimizer"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-window 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-pruning 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-session 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "itertools 0.15.0",
  "recursive",
 ]
@@ -3001,18 +3594,57 @@ dependencies = [
  "arrow-select",
  "async-trait",
  "bytes",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-expr-common",
- "datafusion-functions",
- "datafusion-functions-aggregate-common",
- "datafusion-functions-window-common",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
- "datafusion-proto-common",
- "datafusion-proto-models",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "half",
+ "hashbrown 0.17.1",
+ "indexmap 2.14.2",
+ "itertools 0.15.0",
+ "log",
+ "num-traits",
+ "parking_lot 0.13.0",
+ "pin-project-lite",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "datafusion-physical-plan"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-ord",
+ "arrow-schema",
+ "arrow-select",
+ "async-trait",
+ "bytes",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-aggregate-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-window-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "half",
  "hashbrown 0.17.1",
@@ -3030,25 +3662,25 @@ dependencies = [
 [[package]]
 name = "datafusion-proto"
 version = "56.0.0"
-source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
 dependencies = [
  "arrow",
- "datafusion-catalog",
- "datafusion-catalog-listing",
- "datafusion-common",
- "datafusion-datasource",
- "datafusion-datasource-arrow",
- "datafusion-datasource-csv",
- "datafusion-datasource-json",
- "datafusion-datasource-parquet",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions-table",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
- "datafusion-proto-common",
- "datafusion-proto-models",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-catalog-listing 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-arrow 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-csv 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-json 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource-parquet 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-table 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-models 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "object_store",
  "prost",
 ]
@@ -3059,7 +3691,17 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "prost",
+]
+
+[[package]]
+name = "datafusion-proto-common"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "prost",
 ]
 
@@ -3068,8 +3710,18 @@ name = "datafusion-proto-models"
 version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
- "datafusion-common",
- "datafusion-proto-common",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "prost",
+]
+
+[[package]]
+name = "datafusion-proto-models"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-proto-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "prost",
 ]
 
@@ -3079,12 +3731,27 @@ version = "56.0.0"
 source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58#d2828f245977883eb7f01b38a8f31b8c6d37ab58"
 dependencies = [
  "arrow",
- "datafusion-common",
- "datafusion-datasource",
- "datafusion-expr-common",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "log",
+]
+
+[[package]]
+name = "datafusion-pruning"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "log",
 ]
 
@@ -3095,10 +3762,25 @@ source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f2459
 dependencies = [
  "arrow-schema",
  "async-trait",
- "datafusion-common",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-physical-plan",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "futures",
+ "parking_lot 0.13.0",
+]
+
+[[package]]
+name = "datafusion-session"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow-schema",
+ "async-trait",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "parking_lot 0.13.0",
 ]
@@ -3112,9 +3794,29 @@ dependencies = [
  "arrow-schema",
  "bigdecimal",
  "chrono",
- "datafusion-common",
- "datafusion-expr",
- "datafusion-functions-nested",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "indexmap 2.14.2",
+ "log",
+ "recursive",
+ "regex",
+ "sqlparser",
+ "stacker",
+]
+
+[[package]]
+name = "datafusion-sql"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5#dc78312d0c28e2183ca47920a3065968947ef3d5"
+dependencies = [
+ "arrow",
+ "arrow-schema",
+ "bigdecimal",
+ "chrono",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "indexmap 2.14.2",
  "log",
  "recursive",
@@ -4502,7 +5204,7 @@ dependencies = [
  "async-trait",
  "backon",
  "ctor 0.2.9",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "derive_builder",
  "futures",
  "iceberg",
@@ -4529,7 +5231,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dashmap 6.2.1",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "iceberg",
  "parquet",
@@ -10021,8 +10723,8 @@ dependencies = [
  "bytes",
  "chrono",
  "crc32c",
- "datafusion",
- "datafusion-datasource",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "datafusion-distributed",
  "datafusion-proto",
  "futures-util",
@@ -10182,7 +10884,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vortex"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "vortex-alp",
  "vortex-array",
@@ -10220,7 +10922,7 @@ dependencies = [
 [[package]]
 name = "vortex-alp"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "alp",
  "fearless_simd",
@@ -10240,7 +10942,7 @@ dependencies = [
 [[package]]
 name = "vortex-array"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arc-swap",
  "arcref",
@@ -10282,7 +10984,7 @@ dependencies = [
 [[package]]
 name = "vortex-array-macros"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10292,7 +10994,7 @@ dependencies = [
 [[package]]
 name = "vortex-arrow"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -10318,7 +11020,7 @@ dependencies = [
 [[package]]
 name = "vortex-btrblocks"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10349,7 +11051,7 @@ dependencies = [
 [[package]]
 name = "vortex-buffer"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "allocator-api2",
  "arrow-buffer",
@@ -10366,7 +11068,7 @@ dependencies = [
 [[package]]
 name = "vortex-bytebool"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -10380,7 +11082,7 @@ dependencies = [
 [[package]]
 name = "vortex-compressor"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "parking_lot 0.12.5",
@@ -10398,7 +11100,7 @@ dependencies = [
 [[package]]
 name = "vortex-compute"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "vortex-buffer",
 ]
@@ -10406,25 +11108,25 @@ dependencies = [
 [[package]]
 name = "vortex-datafusion"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
- "datafusion-catalog",
- "datafusion-common",
- "datafusion-common-runtime",
- "datafusion-datasource",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions",
- "datafusion-functions-nested",
- "datafusion-physical-expr",
- "datafusion-physical-expr-adapter",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
+ "datafusion-catalog 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-common-runtime 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-adapter 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "datafusion-proto",
- "datafusion-pruning",
+ "datafusion-pruning 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "futures",
  "itertools 0.14.0",
  "object_store",
@@ -10441,7 +11143,7 @@ dependencies = [
 [[package]]
 name = "vortex-datetime-parts"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "prost",
@@ -10457,7 +11159,7 @@ dependencies = [
 [[package]]
 name = "vortex-decimal-byte-parts"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "prost",
@@ -10474,7 +11176,7 @@ dependencies = [
 [[package]]
 name = "vortex-edition"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "parking_lot 0.12.5",
  "vortex-error",
@@ -10484,7 +11186,7 @@ dependencies = [
 [[package]]
 name = "vortex-elias-fano"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "prost",
@@ -10497,7 +11199,7 @@ dependencies = [
 [[package]]
 name = "vortex-error"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-schema",
  "flatbuffers",
@@ -10510,7 +11212,7 @@ dependencies = [
 [[package]]
 name = "vortex-expr"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "itertools 0.14.0",
  "parking_lot 0.12.5",
@@ -10526,7 +11228,7 @@ dependencies = [
 [[package]]
 name = "vortex-fastlanes"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "fastlanes",
  "fearless_simd",
@@ -10545,7 +11247,7 @@ dependencies = [
 [[package]]
 name = "vortex-file"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10595,7 +11297,7 @@ dependencies = [
 [[package]]
 name = "vortex-fsst"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "fsst-rs",
  "num-traits",
@@ -10612,7 +11314,7 @@ dependencies = [
 [[package]]
 name = "vortex-functions"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-buffer",
  "itertools 0.14.0",
@@ -10638,7 +11340,7 @@ dependencies = [
 [[package]]
 name = "vortex-io"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "async-channel",
  "async-executor",
@@ -10667,7 +11369,7 @@ dependencies = [
 [[package]]
 name = "vortex-ipc"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "bytes",
  "flatbuffers",
@@ -10683,7 +11385,7 @@ dependencies = [
 [[package]]
 name = "vortex-json"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10701,7 +11403,7 @@ dependencies = [
 [[package]]
 name = "vortex-layout"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arcref",
  "arrow-array",
@@ -10748,7 +11450,7 @@ dependencies = [
 [[package]]
 name = "vortex-mask"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "itertools 0.14.0",
  "vortex-buffer",
@@ -10758,7 +11460,7 @@ dependencies = [
 [[package]]
 name = "vortex-metrics"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "parking_lot 0.12.5",
  "sketches-ddsketch 0.4.2",
@@ -10767,7 +11469,7 @@ dependencies = [
 [[package]]
 name = "vortex-onpair"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "onpair",
@@ -10784,7 +11486,7 @@ dependencies = [
 [[package]]
 name = "vortex-parquet-variant"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -10806,7 +11508,7 @@ dependencies = [
 [[package]]
 name = "vortex-pco"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "pco",
  "prost",
@@ -10820,7 +11522,7 @@ dependencies = [
 [[package]]
 name = "vortex-scan"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "async-lock",
  "async-trait",
@@ -10848,7 +11550,7 @@ dependencies = [
 [[package]]
 name = "vortex-sequence"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "prost",
@@ -10866,7 +11568,7 @@ dependencies = [
 [[package]]
 name = "vortex-session"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arc-swap",
  "lasso",
@@ -10878,7 +11580,7 @@ dependencies = [
 [[package]]
 name = "vortex-sparse"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -10894,7 +11596,7 @@ dependencies = [
 [[package]]
 name = "vortex-utils"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "dashmap 6.2.1",
  "hashbrown 0.17.1",
@@ -10903,7 +11605,7 @@ dependencies = [
 [[package]]
 name = "vortex-uuid"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -10918,7 +11620,7 @@ dependencies = [
 [[package]]
 name = "vortex-zigzag"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "num-traits",
  "vortex-array",
@@ -10933,7 +11635,7 @@ dependencies = [
 [[package]]
 name = "vortex-zstd"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=6e5628f6e4d0facc55fc61879671a6fcc6c544de#6e5628f6e4d0facc55fc61879671a6fcc6c544de"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=8d79d3fd4460ccbf00fb700101c89e3cf57113d1#8d79d3fd4460ccbf00fb700101c89e3cf57113d1"
 dependencies = [
  "itertools 0.14.0",
  "num-traits",
@@ -11460,20 +12162,20 @@ dependencies = [
  "crossbeam-utils",
  "crypto-common 0.1.7",
  "dashmap 6.2.1",
- "datafusion",
- "datafusion-common",
- "datafusion-datasource",
- "datafusion-datasource-arrow",
- "datafusion-datasource-csv",
- "datafusion-datasource-json",
- "datafusion-datasource-parquet",
- "datafusion-execution",
- "datafusion-expr",
- "datafusion-functions-nested",
- "datafusion-functions-table",
- "datafusion-physical-expr",
- "datafusion-physical-expr-common",
- "datafusion-physical-plan",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-arrow 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-csv 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-json 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-datasource-parquet 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-execution 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-nested 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-functions-table 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-expr-common 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
+ "datafusion-physical-plan 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=d2828f245977883eb7f01b38a8f31b8c6d37ab58)",
  "digest 0.10.7",
  "digest 0.11.3",
  "either",
@@ -11822,7 +12524,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "flate2",
  "futures-util",
  "hdrhistogram",
@@ -12362,7 +13064,7 @@ dependencies = [
  "chrono",
  "clap",
  "crc32c",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "flate2",
  "futures-util",
  "glob",
@@ -12727,7 +13429,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "datafusion",
+ "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=dc78312d0c28e2183ca47920a3065968947ef3d5)",
  "datafusion-proto",
  "ed25519-dalek",
  "flate2",

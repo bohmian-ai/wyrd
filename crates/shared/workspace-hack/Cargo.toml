@@ -48,20 +48,20 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["variant"] }
-datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto"] }
-datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8" }
-datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8" }
-datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto"] }
-datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
+datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["variant"] }
+datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto"] }
+datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299" }
+datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299" }
+datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto"] }
+datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["serde", "use_std"] }
@@ -214,20 +214,20 @@ crossbeam-epoch = { version = "0.9" }
 crossbeam-utils = { version = "0.8" }
 crypto-common = { version = "0.1", default-features = false, features = ["getrandom", "std"] }
 dashmap = { version = "6", default-features = false, features = ["raw-api"] }
-datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["variant"] }
-datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
-datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto"] }
-datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["compression", "proto"] }
-datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8" }
-datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto", "recursive_protection"] }
-datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8" }
-datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
-datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto", "recursive_protection"] }
-datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", features = ["proto"] }
-datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "f1dc1c9bcede8c4095f13f7446875aead160e4e8", default-features = false, features = ["proto"] }
+datafusion = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["variant"] }
+datafusion-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["object_store", "parquet", "recursive_protection", "sql", "variant"] }
+datafusion-datasource = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto"] }
+datafusion-datasource-arrow = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["compression", "proto"] }
+datafusion-datasource-csv = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-datasource-json = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-datasource-parquet = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-execution = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299" }
+datafusion-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto", "recursive_protection"] }
+datafusion-functions-nested = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299" }
+datafusion-functions-table = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
+datafusion-physical-expr = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto", "recursive_protection"] }
+datafusion-physical-expr-common = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", features = ["proto"] }
+datafusion-physical-plan = { git = "file:///home/thorrester/Documents/GitHub/datafusion", rev = "507da36c179b111f69093b274834ea5869c56299", default-features = false, features = ["proto"] }
 digest-93f6ce9d446188ac = { package = "digest", version = "0.10", features = ["mac", "oid", "std"] }
 digest-a6292c17cd707f01 = { package = "digest", version = "0.11", features = ["alloc", "mac", "oid"] }
 either = { version = "1", features = ["serde", "use_std"] }

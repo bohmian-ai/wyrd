@@ -72,9 +72,13 @@ use datafusion::physical_plan::{
 use datafusion_distributed::{DistributedExec, DistributedLeafExec};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use tokio::sync::OnceCell;
+use vortex::array::arrays::chunked::ChunkedArrayExt as _;
 use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
-use vortex::array::arrays::{Constant, Dict, PrimitiveArray, StructArray, VarBinViewArray};
+use vortex::array::arrays::{
+    Chunked, Constant, Dict, PrimitiveArray, Slice, StructArray, VarBinViewArray,
+};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
 use vortex::dtype::PType;
@@ -96,13 +100,14 @@ const FIXED_SUB_BUCKETS: usize = 32;
 const ADAPTIVE_SCATTER_THRESHOLD: usize = 4096;
 
 /// Early probe threshold (distinct entries per shard) to detect near-unique
-/// fixed-width keys (`>= 1900` entries in `<= 2048` rows, `< 8%` dedup) and
-/// switch immediately to 32-way scatter before resizing a 4K table (`Q32`).
-const ADAPTIVE_SCATTER_EARLY_ENTRIES: usize = 1900;
+/// fixed-width keys (`>= 900` entries in `<= 1024` rows, `< 12%` dedup) and
+/// switch immediately to 32-way scatter before resizing past 2K slots (`Q16`,
+/// `Q18`, `Q32`).
+const ADAPTIVE_SCATTER_EARLY_ENTRIES: usize = 900;
 
 /// Maximum rows seen at [`ADAPTIVE_SCATTER_EARLY_ENTRIES`] to trigger the early
 /// scatter switch.
-const ADAPTIVE_SCATTER_EARLY_ROWS: u64 = 2048;
+const ADAPTIVE_SCATTER_EARLY_ROWS: u64 = 1024;
 
 /// Maximum entries held in a worker's single L2-resident string table before
 /// flushing into dense per-partition [`FlushedStrPart`] buffers (~512 KiB,
@@ -115,7 +120,7 @@ const PHASE1_STR_L2_FLUSH_ENTRIES: usize = 16_384;
 /// skipping the L2 table to avoid double-copying and redundant Phase 1 hashing
 /// (`Q33`, `Q34`). Shared dictionaries (e.g. `SearchPhrase`) always route
 /// through `l2_table` for cross-chunk deduplication.
-const HIGH_CARD_DICT_DIRECT_THRESHOLD: usize = 8192;
+const HIGH_CARD_DICT_DIRECT_THRESHOLD: usize = 4096;
 
 /// Output `RecordBatch` row count when streaming un-truncated groups.
 const OUTPUT_BATCH_ROWS: usize = 8192;
@@ -176,6 +181,8 @@ static EMPTY_STR_FAST_PATH_HITS: AtomicU64 = AtomicU64::new(0);
 static CONSECUTIVE_DISTINCT_DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static HIGH_CARD_DICT_DIRECT_PART_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static CHUNKED_STR_UNWRAP_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum inline byte length for compact string keys (`<= 12` bytes stored
 /// inline without touching the byte arena).
@@ -774,15 +781,23 @@ impl AccSlot {
 enum DecodedIntCol {
     /// Constant value across all rows in the chunk (`O(1)`).
     Constant(Option<i64>),
-    /// Dictionary-encoded integers (`O(|dict|)` values + codes).
+    /// Dictionary-encoded integers (`O(|dict|)` values + codes) with a
+    /// sub-range `[offset..offset + len)` for zero-copy slicing across
+    /// [`Chunked`] sub-chunks.
     Dict {
-        values: Vec<Option<i64>>,
-        codes: Vec<Option<u32>>,
+        values: Arc<[Option<i64>]>,
+        codes: Arc<[Option<u32>]>,
+        offset: usize,
+        len: usize,
     },
-    /// Zero-copy native Vortex `PrimitiveArray` (`Int16`, `Int32`, or `Int64`).
+    /// Zero-copy native Vortex `PrimitiveArray` (`Int16`, `Int32`, or `Int64`)
+    /// with an optional sub-range `[offset..offset + len)` for zero-copy
+    /// slicing across [`Chunked`] sub-chunks.
     VortexPrim {
         prim: PrimitiveArray,
         validity: Mask,
+        offset: usize,
+        len: usize,
     },
     /// Flat primitive `Int16` array with optional validity mask (`Arrow` fallback).
     Int16 {
@@ -802,6 +817,78 @@ enum DecodedIntCol {
 }
 
 impl DecodedIntCol {
+    /// Returns a slice of this integer column covering
+    /// `slice_offset..slice_offset + slice_len`.
+    ///
+    /// Slicing is `O(1)` and zero-copy for `Constant`, `VortexPrim`, and
+    /// `Dict` (reference-counted handle clones with updated `(offset, len)`),
+    /// and copies only the requested sub-range for the Arrow fallback variants
+    /// (`Int16`, `Int32`, `Int64`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slice_offset + slice_len` exceeds the column length.
+    #[inline]
+    fn slice(&self, slice_offset: usize, slice_len: usize) -> Self {
+        match self {
+            Self::Constant(v) => Self::Constant(*v),
+            Self::VortexPrim {
+                prim,
+                validity,
+                offset,
+                len,
+            } => {
+                assert!(
+                    slice_offset.saturating_add(slice_len) <= *len,
+                    "DecodedIntCol::VortexPrim slice out of bounds: {slice_offset}..{} exceeds len {len}",
+                    slice_offset.saturating_add(slice_len),
+                );
+                Self::VortexPrim {
+                    prim: prim.clone(),
+                    validity: validity.clone(),
+                    offset: *offset + slice_offset,
+                    len: slice_len,
+                }
+            }
+            Self::Dict {
+                values,
+                codes,
+                offset,
+                len,
+            } => {
+                assert!(
+                    slice_offset.saturating_add(slice_len) <= *len,
+                    "DecodedIntCol::Dict slice out of bounds: {slice_offset}..{} exceeds len {len}",
+                    slice_offset.saturating_add(slice_len),
+                );
+                Self::Dict {
+                    values: Arc::clone(values),
+                    codes: Arc::clone(codes),
+                    offset: *offset + slice_offset,
+                    len: slice_len,
+                }
+            }
+            Self::Int16 { values, validity } => Self::Int16 {
+                values: values[slice_offset..slice_offset + slice_len].to_vec(),
+                validity: validity
+                    .as_ref()
+                    .map(|v| v[slice_offset..slice_offset + slice_len].to_vec()),
+            },
+            Self::Int32 { values, validity } => Self::Int32 {
+                values: values[slice_offset..slice_offset + slice_len].to_vec(),
+                validity: validity
+                    .as_ref()
+                    .map(|v| v[slice_offset..slice_offset + slice_len].to_vec()),
+            },
+            Self::Int64 { values, validity } => Self::Int64 {
+                values: values[slice_offset..slice_offset + slice_len].to_vec(),
+                validity: validity
+                    .as_ref()
+                    .map(|v| v[slice_offset..slice_offset + slice_len].to_vec()),
+            },
+        }
+    }
+
     /// Returns a contiguous non-null `&[i64]` slice when available with zero copy.
     #[inline]
     fn as_non_null_i64_slice(&self) -> Option<&[i64]> {
@@ -809,7 +896,11 @@ impl DecodedIntCol {
             Self::VortexPrim {
                 prim,
                 validity: Mask::AllTrue(_),
-            } if prim.ptype() == PType::I64 => Some(prim.as_slice::<i64>()),
+                offset,
+                len,
+            } if prim.ptype() == PType::I64 => {
+                Some(&prim.as_slice::<i64>()[*offset..*offset + *len])
+            }
             Self::Int64 {
                 values,
                 validity: None,
@@ -825,7 +916,11 @@ impl DecodedIntCol {
             Self::VortexPrim {
                 prim,
                 validity: Mask::AllTrue(_),
-            } if prim.ptype() == PType::I32 => Some(prim.as_slice::<i32>()),
+                offset,
+                len,
+            } if prim.ptype() == PType::I32 => {
+                Some(&prim.as_slice::<i32>()[*offset..*offset + *len])
+            }
             Self::Int32 {
                 values,
                 validity: None,
@@ -841,7 +936,11 @@ impl DecodedIntCol {
             Self::VortexPrim {
                 prim,
                 validity: Mask::AllTrue(_),
-            } if prim.ptype() == PType::I16 => Some(prim.as_slice::<i16>()),
+                offset,
+                len,
+            } if prim.ptype() == PType::I16 => {
+                Some(&prim.as_slice::<i16>()[*offset..*offset + *len])
+            }
             Self::Int16 {
                 values,
                 validity: None,
@@ -855,15 +954,26 @@ impl DecodedIntCol {
     fn get_i64(&self, row: usize) -> Option<i64> {
         match self {
             Self::Constant(v) => *v,
-            Self::Dict { values, codes } => codes[row].and_then(|c| values[c as usize]),
-            Self::VortexPrim { prim, validity } => {
-                if !validity.value(row) {
+            Self::Dict {
+                values,
+                codes,
+                offset,
+                ..
+            } => codes[*offset + row].and_then(|c| values[c as usize]),
+            Self::VortexPrim {
+                prim,
+                validity,
+                offset,
+                ..
+            } => {
+                let idx = *offset + row;
+                if !validity.value(idx) {
                     return None;
                 }
                 match prim.ptype() {
-                    PType::I16 => Some(i64::from(prim.as_slice::<i16>()[row])),
-                    PType::I32 => Some(i64::from(prim.as_slice::<i32>()[row])),
-                    PType::I64 => Some(prim.as_slice::<i64>()[row]),
+                    PType::I16 => Some(i64::from(prim.as_slice::<i16>()[idx])),
+                    PType::I32 => Some(i64::from(prim.as_slice::<i32>()[idx])),
+                    PType::I64 => Some(prim.as_slice::<i64>()[idx]),
                     _ => None,
                 }
             }
@@ -1140,7 +1250,13 @@ fn decode_vortex_int_col(
                 )));
             }
         }
-        return Ok(DecodedIntCol::Dict { values, codes });
+        let len = codes.len();
+        return Ok(DecodedIntCol::Dict {
+            values: Arc::from(values),
+            codes: Arc::from(codes),
+            offset: 0,
+            len,
+        });
     }
 
     let prim = array
@@ -1157,7 +1273,173 @@ fn decode_vortex_int_col(
         .validity()
         .and_then(|v| v.execute_mask(prim.len(), ctx))
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    Ok(DecodedIntCol::VortexPrim { prim, validity })
+    let len = prim.len();
+    Ok(DecodedIntCol::VortexPrim {
+        prim,
+        validity,
+        offset: 0,
+        len,
+    })
+}
+
+/// Peels zero or more outer [`Slice`] wrappers from `col`, composing their
+/// ranges into a single optional `Range<usize>` over the innermost child.
+fn peel_vortex_slices(col: &VortexArrayRef) -> (VortexArrayRef, Option<std::ops::Range<usize>>) {
+    let mut cur = col.clone();
+    let mut range: Option<std::ops::Range<usize>> = None;
+    while let Some(slice) = cur.as_opt::<Slice>() {
+        let sr = slice.slice_range();
+        range = Some(match range {
+            None => sr.clone(),
+            Some(inner) => (sr.start + inner.start)..(sr.start + inner.end),
+        });
+        cur = slice.child().clone();
+    }
+    if let Some(r) = &range
+        && r.start == 0
+        && r.end == cur.len()
+    {
+        range = None;
+    }
+    (cur, range)
+}
+
+/// Recursively flattens a [`Chunked`] array (optionally restricted to
+/// `slice_range`) into `(leaf_chunk, row_offset, leaf_len)` triples where no
+/// emitted leaf is itself [`Chunked`].
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if slicing a sub-chunk fails.
+fn push_chunked_leaves(
+    chunked_arr: &VortexArrayRef,
+    slice_range: Option<std::ops::Range<usize>>,
+    base_offset: usize,
+    out: &mut Vec<(VortexArrayRef, usize, usize)>,
+) -> DataFusionResult<()> {
+    let Some(chunked) = chunked_arr.as_opt::<Chunked>() else {
+        let piece = match slice_range {
+            Some(r) if r.start != 0 || r.end != chunked_arr.len() => chunked_arr
+                .slice(r)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            _ => chunked_arr.clone(),
+        };
+        if !piece.is_empty() {
+            let len = piece.len();
+            out.push((piece, base_offset, len));
+        }
+        return Ok(());
+    };
+    let total_len = chunked.len();
+    let (win_start, win_end) = match slice_range {
+        Some(r) => (r.start, r.end),
+        None => (0, total_len),
+    };
+    let mut child_offset = 0_usize;
+    for sub in chunked.non_empty_chunks() {
+        let sub_len = sub.len();
+        let chunk_start = child_offset;
+        let chunk_end = child_offset + sub_len;
+        child_offset = chunk_end;
+        let ov_start = win_start.max(chunk_start);
+        let ov_end = win_end.min(chunk_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let local_start = ov_start - chunk_start;
+        let local_end = ov_end - chunk_start;
+        let out_offset = base_offset + (ov_start - win_start);
+        let (peeled, peeled_range) = peel_vortex_slices(sub);
+        let composed_range = match peeled_range {
+            None => {
+                if local_start == 0 && local_end == sub_len {
+                    None
+                } else {
+                    Some(local_start..local_end)
+                }
+            }
+            Some(pr) => Some((pr.start + local_start)..(pr.start + local_end)),
+        };
+        if peeled.as_opt::<Chunked>().is_some() {
+            push_chunked_leaves(&peeled, composed_range, out_offset, out)?;
+        } else {
+            let piece = match composed_range {
+                Some(r) if r.start != 0 || r.end != peeled.len() => peeled
+                    .slice(r)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                _ => peeled,
+            };
+            if !piece.is_empty() {
+                let len = piece.len();
+                out.push((piece, out_offset, len));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unwraps a [`Chunked`] (or `Slice(Chunked)`) string column into its
+/// non-empty leaf `(sub_chunk, row_offset, sub_len)` triples. Returns `Ok(None)`
+/// with zero allocation when `col` is not chunked.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if slicing a sub-chunk fails.
+fn unwrap_chunked_str_chunks(
+    col: &VortexArrayRef,
+) -> DataFusionResult<Option<Vec<(VortexArrayRef, usize, usize)>>> {
+    let (peeled, range) = peel_vortex_slices(col);
+    if peeled.as_opt::<Chunked>().is_none() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    {
+        CHUNKED_STR_UNWRAP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    let mut leaves = Vec::new();
+    push_chunked_leaves(&peeled, range, 0, &mut leaves)?;
+    Ok(Some(leaves))
+}
+
+/// Unwraps a [`Dict`] or `Slice(Dict)` array into `(codes, values)` so sliced
+/// dictionary sub-chunks retain their original `values` [`VortexArrayRef`]
+/// identity for [`DictValuesCache`] hits and `empty_code` fast paths.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::External`] if slicing the dictionary codes fails.
+fn unwrap_vortex_dict(
+    col: &VortexArrayRef,
+) -> DataFusionResult<Option<(VortexArrayRef, VortexArrayRef)>> {
+    let (peeled, range) = peel_vortex_slices(col);
+    let Some(dict) = peeled.as_opt::<Dict>() else {
+        return Ok(None);
+    };
+    let codes = match range {
+        Some(r) => dict
+            .codes()
+            .slice(r)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        None => dict.codes().clone(),
+    };
+    Ok(Some((codes, dict.values().clone())))
+}
+
+/// Slices a slice of optional aggregate columns to `offset..offset + len`
+/// without allocating when `agg_cols` is empty.
+#[inline]
+fn slice_agg_cols(
+    agg_cols: &[Option<DecodedIntCol>],
+    offset: usize,
+    len: usize,
+) -> Vec<Option<DecodedIntCol>> {
+    if agg_cols.is_empty() {
+        return Vec::new();
+    }
+    agg_cols
+        .iter()
+        .map(|opt| opt.as_ref().map(|c| c.slice(offset, len)))
+        .collect()
 }
 
 /// Decodes a Vortex string array (`Utf8View` / `Utf8`), preserving
@@ -1170,7 +1452,8 @@ fn decode_vortex_str_col<'a>(
     array: &VortexArrayRef,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<DecodedStrCol<'a>> {
-    if let Some(constant) = array.as_opt::<Constant>() {
+    let (peeled, _) = peel_vortex_slices(array);
+    if let Some(constant) = peeled.as_opt::<Constant>() {
         let scalar = constant.scalar();
         if scalar.is_null() {
             return Ok(DecodedStrCol::Constant(None));
@@ -2216,7 +2499,7 @@ impl FixedPhase1Shard {
     }
 
     /// Checks whether a `Table` shard has crossed the early low-dedup threshold
-    /// (`>= 1900` entries in `<= 2048` rows) or the standard high-cardinality
+    /// (`>= 900` entries in `<= 1024` rows) or the standard high-cardinality
     /// threshold (`>= 4096` entries with `> 50%` unique) and transitions it to
     /// 32-way L3-resident flat scatter.
     fn maybe_switch_to_scatter(&mut self, agg_mode: &AggMode, single_i64_compact: bool) {
@@ -4358,19 +4641,35 @@ impl WorkerState {
         distinct_col: Option<&DecodedIntCol>,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
-        if matches!(agg_mode, AggMode::Empty | AggMode::CountOnly)
-            && let Some(onpair) = col.as_opt::<OnPair>()
-        {
-            return self.ingest_single_str_onpair(&onpair, agg_mode, ctx);
+        if let Some(leaves) = unwrap_chunked_str_chunks(col)? {
+            for (sub, offset, sub_len) in leaves {
+                let sub_agg = slice_agg_cols(agg_cols, offset, sub_len);
+                let sub_distinct = distinct_col.map(|c| c.slice(offset, sub_len));
+                self.ingest_single_str_vortex(
+                    sub_len,
+                    &sub,
+                    agg_mode,
+                    &sub_agg,
+                    sub_distinct.as_ref(),
+                    ctx,
+                )?;
+            }
+            return Ok(());
         }
-        if let Some(dict) = col.as_opt::<Dict>() {
-            let codes_arr = dict.codes();
+        if matches!(agg_mode, AggMode::Empty | AggMode::CountOnly) {
+            let (peeled, range) = peel_vortex_slices(col);
+            if range.is_none()
+                && let Some(onpair) = peeled.as_opt::<OnPair>()
+            {
+                return self.ingest_single_str_onpair(&onpair, agg_mode, ctx);
+            }
+        }
+        if let Some((codes_arr, values_arr)) = unwrap_vortex_dict(col)? {
             let codes_mask = codes_arr
                 .validity()
                 .and_then(|v| v.execute_mask(codes_arr.len(), ctx))
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let codes_prim = codes_arr
-                .clone()
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
@@ -4384,7 +4683,7 @@ impl WorkerState {
             else {
                 return Ok(());
             };
-            let (cached, was_cache_hit) = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, was_cache_hit) = dict_cache.get_or_decode(&values_arr, ctx)?;
             let dict_len = cached.values.len();
             let codes = decode_dict_codes(&codes_prim, &codes_mask, dict_len)?;
             let p = parts.len();
@@ -4667,10 +4966,11 @@ impl WorkerState {
         empty_str_shards[part].add_count_run(hash, key, count, agg_mode);
     }
 
-    /// Ingests a native Vortex `Int64Utf8View` batch (`Q16`, `Q17`), routing
-    /// `str == ""` rows via single-integer `empty_code` check and 1-register
-    /// run-length pre-aggregation into fixed-width `empty_str_shards`, and
-    /// non-empty/NULL rows into the single L2-resident `l2_table`.
+    /// Ingests a native Vortex `Int64Utf8View` batch (`Q16`, `Q17`), unwrapping
+    /// [`Chunked`] and [`Slice`] wrappers, routing `str == ""` rows via
+    /// single-integer `empty_code` check and 1-register run-length
+    /// pre-aggregation into fixed-width `empty_str_shards`, and non-empty/NULL
+    /// rows into the single L2-resident `l2_table`.
     ///
     /// # Errors
     ///
@@ -4685,14 +4985,20 @@ impl WorkerState {
         agg_cols: &[Option<DecodedIntCol>],
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
-        if let Some(dict) = str_arr.as_opt::<Dict>() {
-            let codes_arr = dict.codes();
+        if let Some(leaves) = unwrap_chunked_str_chunks(str_arr)? {
+            for (sub, offset, sub_len) in leaves {
+                let sub_k0 = k0_col.slice(offset, sub_len);
+                let sub_agg = slice_agg_cols(agg_cols, offset, sub_len);
+                self.ingest_i64_str_vortex(sub_len, &sub_k0, &sub, agg_mode, &sub_agg, ctx)?;
+            }
+            return Ok(());
+        }
+        if let Some((codes_arr, values_arr)) = unwrap_vortex_dict(str_arr)? {
             let codes_mask = codes_arr
                 .validity()
                 .and_then(|v| v.execute_mask(codes_arr.len(), ctx))
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let codes_prim = codes_arr
-                .clone()
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
@@ -4706,84 +5012,21 @@ impl WorkerState {
             else {
                 return Ok(());
             };
-            let (cached, _) = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, _) = dict_cache.get_or_decode(&values_arr, ctx)?;
             let codes = decode_dict_codes(&codes_prim, &codes_mask, cached.values.len())?;
-            let use_empty_split = !empty_str_shards.is_empty();
-            let empty_code = cached.empty_code;
-            let k0_slice = k0_col.as_non_null_i64_slice();
-            let mut run_key: Option<FixedKey> = None;
-            let mut run_count = 0_usize;
-
-            for (r, &code_opt) in codes.iter().enumerate() {
-                let v0 = match k0_slice {
-                    Some(s) => Some(s[r]),
-                    None => k0_col.get_i64(r),
-                };
-                let fk = FixedKey::from_i64(v0);
-                if use_empty_split && code_opt.is_some() && code_opt == empty_code {
-                    if run_key == Some(fk) {
-                        run_count += 1;
-                    } else {
-                        if let Some(prev) = run_key {
-                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
-                        }
-                        run_key = Some(fk);
-                        run_count = 1;
-                    }
-                    continue;
-                }
-                let h0 = hash_opt_i64(v0);
-                if let Some(c) = code_opt {
-                    let idx = c as usize;
-                    match cached.resolve(idx, byte_hasher) {
-                        LazyDictStr::Inline { hash: sh, key } => {
-                            if use_empty_split && key.len == 0 {
-                                if run_key == Some(fk) {
-                                    run_count += 1;
-                                } else {
-                                    if let Some(prev) = run_key {
-                                        Self::flush_empty_str_run(
-                                            empty_str_shards,
-                                            prev,
-                                            run_count,
-                                            agg_mode,
-                                        );
-                                    }
-                                    run_key = Some(fk);
-                                    run_count = 1;
-                                }
-                                continue;
-                            }
-                            let hash = combine_hashes(h0, sh);
-                            l2_table.add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
-                        }
-                        LazyDictStr::Long { hash: sh } => {
-                            let hash = combine_hashes(h0, sh);
-                            let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
-                        }
-                        LazyDictStr::Null | LazyDictStr::Unresolved => {
-                            let hash = combine_hashes(h0, STR_NULL_HASH);
-                            l2_table.add_row_inline(
-                                hash,
-                                fk,
-                                LocalStrKey::null(),
-                                agg_mode,
-                                agg_cols,
-                                r,
-                            );
-                        }
-                    }
-                } else {
-                    let hash = combine_hashes(h0, STR_NULL_HASH);
-                    l2_table.add_row_inline(hash, fk, LocalStrKey::null(), agg_mode, agg_cols, r);
-                }
-                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
-                    l2_table.flush_into_parts(parts);
-                }
-            }
-            if let Some(prev) = run_key {
-                Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+            let mut loop_ctx = DictStrLoopCtx {
+                l2_table,
+                parts,
+                empty_str_shards,
+                cached,
+                byte_hasher,
+                agg_mode,
+                agg_cols,
+            };
+            if let Some(k0s) = k0_col.as_non_null_i64_slice() {
+                run_i64_str_dict_loop(&mut loop_ctx, &codes, |r| Some(k0s[r]));
+            } else {
+                run_i64_str_dict_loop(&mut loop_ctx, &codes, |r| k0_col.get_i64(r));
             }
             return Ok(());
         }
@@ -4887,10 +5130,11 @@ impl WorkerState {
         }
     }
 
-    /// Ingests a native Vortex `Int64Int32Utf8View` batch (`Q18`), routing
-    /// `str == ""` rows via single-integer `empty_code` check and 1-register
-    /// run-length pre-aggregation into fixed-width `empty_str_shards`, and
-    /// non-empty/NULL rows into the single L2-resident `l2_table`.
+    /// Ingests a native Vortex `Int64Int32Utf8View` batch (`Q18`), unwrapping
+    /// [`Chunked`] and [`Slice`] wrappers, routing `str == ""` rows via
+    /// single-integer `empty_code` check and 1-register run-length
+    /// pre-aggregation into fixed-width `empty_str_shards`, and non-empty/NULL
+    /// rows into the single L2-resident `l2_table`.
     ///
     /// # Errors
     ///
@@ -4906,14 +5150,28 @@ impl WorkerState {
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         let (k0_col, k1_col, i32_src) = int_cols;
-        if let Some(dict) = str_arr.as_opt::<Dict>() {
-            let codes_arr = dict.codes();
+        if let Some(leaves) = unwrap_chunked_str_chunks(str_arr)? {
+            for (sub, offset, sub_len) in leaves {
+                let sub_k0 = k0_col.slice(offset, sub_len);
+                let sub_k1 = k1_col.slice(offset, sub_len);
+                let sub_agg = slice_agg_cols(agg_cols, offset, sub_len);
+                self.ingest_i64_i32_str_vortex(
+                    sub_len,
+                    (&sub_k0, &sub_k1, i32_src),
+                    &sub,
+                    agg_mode,
+                    &sub_agg,
+                    ctx,
+                )?;
+            }
+            return Ok(());
+        }
+        if let Some((codes_arr, values_arr)) = unwrap_vortex_dict(str_arr)? {
             let codes_mask = codes_arr
                 .validity()
                 .and_then(|v| v.execute_mask(codes_arr.len(), ctx))
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let codes_prim = codes_arr
-                .clone()
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
@@ -4927,97 +5185,64 @@ impl WorkerState {
             else {
                 return Ok(());
             };
-            let (cached, _) = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, _) = dict_cache.get_or_decode(&values_arr, ctx)?;
             let codes = decode_dict_codes(&codes_prim, &codes_mask, cached.values.len())?;
-            let use_empty_split = !empty_str_shards.is_empty();
-            let empty_code = cached.empty_code;
-            let k0_slice = k0_col.as_non_null_i64_slice();
-            let k1_i32_slice = k1_col.as_non_null_i32_slice();
+            let mut loop_ctx = DictStrLoopCtx {
+                l2_table,
+                parts,
+                empty_str_shards,
+                cached,
+                byte_hasher,
+                agg_mode,
+                agg_cols,
+            };
             let is_minute = !matches!(i32_src, Int32KeySource::Column(_));
-            let mut run_key: Option<FixedKey> = None;
-            let mut run_count = 0_usize;
-
-            for (r, &code_opt) in codes.iter().enumerate() {
-                let v0 = match k0_slice {
-                    Some(s) => Some(s[r]),
-                    None => k0_col.get_i64(r),
-                };
-                let v1 = match k1_i32_slice {
-                    Some(s) => {
-                        let raw = s[r];
-                        Some(if is_minute {
-                            raw.rem_euclid(3600) / 60
-                        } else {
-                            raw
-                        })
-                    }
-                    None => k1_col.get_i32_key(r, i32_src),
-                };
-                let fk = FixedKey::from_i64_i32(v0, v1);
-                if use_empty_split && code_opt.is_some() && code_opt == empty_code {
-                    if run_key == Some(fk) {
-                        run_count += 1;
-                    } else {
-                        if let Some(prev) = run_key {
-                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
-                        }
-                        run_key = Some(fk);
-                        run_count = 1;
-                    }
-                    continue;
+            match (
+                k0_col.as_non_null_i64_slice(),
+                k1_col.as_non_null_i32_slice(),
+                k1_col.as_non_null_i64_slice(),
+                is_minute,
+            ) {
+                (Some(k0s), Some(k1s), _, false) => {
+                    run_i64_i32_str_dict_loop(
+                        &mut loop_ctx,
+                        &codes,
+                        |r| Some(k0s[r]),
+                        |r| Some(k1s[r]),
+                    );
                 }
-                let hf = hash_i64_i32(fk.k0, fk.k1, fk.null_bits);
-                if let Some(c) = code_opt {
-                    let idx = c as usize;
-                    match cached.resolve(idx, byte_hasher) {
-                        LazyDictStr::Inline { hash: sh, key } => {
-                            if use_empty_split && key.len == 0 {
-                                if run_key == Some(fk) {
-                                    run_count += 1;
-                                } else {
-                                    if let Some(prev) = run_key {
-                                        Self::flush_empty_str_run(
-                                            empty_str_shards,
-                                            prev,
-                                            run_count,
-                                            agg_mode,
-                                        );
-                                    }
-                                    run_key = Some(fk);
-                                    run_count = 1;
-                                }
-                                continue;
-                            }
-                            let hash = combine_hashes(hf, sh);
-                            l2_table.add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
-                        }
-                        LazyDictStr::Long { hash: sh } => {
-                            let hash = combine_hashes(hf, sh);
-                            let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
-                        }
-                        LazyDictStr::Null | LazyDictStr::Unresolved => {
-                            let hash = combine_hashes(hf, STR_NULL_HASH);
-                            l2_table.add_row_inline(
-                                hash,
-                                fk,
-                                LocalStrKey::null(),
-                                agg_mode,
-                                agg_cols,
-                                r,
-                            );
-                        }
-                    }
-                } else {
-                    let hash = combine_hashes(hf, STR_NULL_HASH);
-                    l2_table.add_row_inline(hash, fk, LocalStrKey::null(), agg_mode, agg_cols, r);
+                (Some(k0s), Some(k1s), _, true) => {
+                    run_i64_i32_str_dict_loop(
+                        &mut loop_ctx,
+                        &codes,
+                        |r| Some(k0s[r]),
+                        |r| Some(k1s[r].rem_euclid(3600) / 60),
+                    );
                 }
-                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
-                    l2_table.flush_into_parts(parts);
+                (Some(k0s), None, Some(k1s), true) => {
+                    run_i64_i32_str_dict_loop(
+                        &mut loop_ctx,
+                        &codes,
+                        |r| Some(k0s[r]),
+                        |r| i32::try_from(k1s[r].rem_euclid(3600) / 60).ok(),
+                    );
                 }
-            }
-            if let Some(prev) = run_key {
-                Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                (Some(k0s), None, Some(k1s), false) => {
+                    run_i64_i32_str_dict_loop(
+                        &mut loop_ctx,
+                        &codes,
+                        |r| Some(k0s[r]),
+                        |r| i32::try_from(k1s[r]).ok(),
+                    );
+                }
+                _ => {
+                    run_i64_i32_str_dict_loop(
+                        &mut loop_ctx,
+                        &codes,
+                        |r| k0_col.get_i64(r),
+                        |r| k1_col.get_i32_key(r, i32_src),
+                    );
+                }
             }
             return Ok(());
         }
@@ -5048,14 +5273,41 @@ impl WorkerState {
             return;
         };
         let use_empty_split = !empty_str_shards.is_empty();
+        let k0_slice = k0_col.as_non_null_i64_slice();
+        let k1_i32_slice = k1_col.as_non_null_i32_slice();
+        let k1_i64_slice = k1_col.as_non_null_i64_slice();
+        let is_minute = !matches!(i32_src, Int32KeySource::Column(_));
+        let read_fk = |r: usize| {
+            let v0 = match k0_slice {
+                Some(s) => Some(s[r]),
+                None => k0_col.get_i64(r),
+            };
+            let v1 = if let Some(s) = k1_i32_slice {
+                let raw = s[r];
+                Some(if is_minute {
+                    raw.rem_euclid(3600) / 60
+                } else {
+                    raw
+                })
+            } else if let Some(s) = k1_i64_slice {
+                let raw = s[r];
+                if is_minute {
+                    i32::try_from(raw.rem_euclid(3600) / 60).ok()
+                } else {
+                    i32::try_from(raw).ok()
+                }
+            } else {
+                k1_col.get_i32_key(r, i32_src)
+            };
+            FixedKey::from_i64_i32(v0, v1)
+        };
         if let DecodedStrCol::Constant(opt) = str_col {
             let bytes = opt.as_deref();
             if use_empty_split && bytes == Some(b"".as_slice()) {
                 let mut run_key: Option<FixedKey> = None;
                 let mut run_count = 0_usize;
                 for r in 0..num_rows {
-                    let fk =
-                        FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
+                    let fk = read_fk(r);
                     if run_key == Some(fk) {
                         run_count += 1;
                     } else {
@@ -5073,7 +5325,7 @@ impl WorkerState {
             }
             let sh = hash_opt_bytes_with(byte_hasher, bytes);
             for r in 0..num_rows {
-                let fk = FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
+                let fk = read_fk(r);
                 let hash = combine_hashes(hash_i64_i32(fk.k0, fk.k1, fk.null_bits), sh);
                 l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
                 if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
@@ -5085,7 +5337,7 @@ impl WorkerState {
         let mut run_key: Option<FixedKey> = None;
         let mut run_count = 0_usize;
         for r in 0..num_rows {
-            let fk = FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
+            let fk = read_fk(r);
             let bytes = str_col.get_bytes(r);
             if use_empty_split && bytes == Some(b"".as_slice()) {
                 if run_key == Some(fk) {
@@ -5111,6 +5363,223 @@ impl WorkerState {
         if let Some(prev) = run_key {
             Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
         }
+    }
+}
+
+/// Borrowed worker state shared by monomorphized native dictionary ingestion
+/// loops (`Q16`, `Q17`, `Q18`).
+struct DictStrLoopCtx<'a> {
+    /// Worker-local L2-resident hash table for non-empty/NULL string keys.
+    l2_table: &'a mut LocalStrHashTable,
+    /// Per-output-partition flushed string buffers receiving `l2_table` spills.
+    parts: &'a mut [FlushedStrPart],
+    /// Dedicated fixed-width shards for the `str == ""` fast path when active.
+    empty_str_shards: &'a mut [FixedPhase1Shard],
+    /// Decoded dictionary values cache entry for the current Vortex `Dict`.
+    cached: &'a mut CachedDictValues,
+    /// Worker byte hasher seeded with [`BYTE_HASHER_SEED`].
+    byte_hasher: &'a LocalByteHasher,
+    /// Active aggregate accumulator mode (`Empty`, `CountOnly`, or `General`).
+    agg_mode: &'a AggMode,
+    /// Decoded integer aggregate input columns aligned with the current chunk.
+    agg_cols: &'a [Option<DecodedIntCol>],
+}
+
+/// Monomorphized inner loop for `Int64Utf8View` (`Q16`, `Q17`) over native
+/// Vortex dictionary codes, allowing direct `&[i64]` indexing without per-row
+/// validity or variant dispatch.
+#[inline]
+fn run_i64_str_dict_loop<F0>(ctx: &mut DictStrLoopCtx<'_>, codes: &[Option<u32>], read_k0: F0)
+where
+    F0: Fn(usize) -> Option<i64>,
+{
+    let use_empty_split = !ctx.empty_str_shards.is_empty();
+    let empty_code = ctx.cached.empty_code;
+    let mut run_key: Option<FixedKey> = None;
+    let mut run_count = 0_usize;
+
+    for (r, &code_opt) in codes.iter().enumerate() {
+        let v0 = read_k0(r);
+        let fk = FixedKey::from_i64(v0);
+        if use_empty_split && code_opt.is_some() && code_opt == empty_code {
+            if run_key == Some(fk) {
+                run_count += 1;
+            } else {
+                if let Some(prev) = run_key {
+                    WorkerState::flush_empty_str_run(
+                        ctx.empty_str_shards,
+                        prev,
+                        run_count,
+                        ctx.agg_mode,
+                    );
+                }
+                run_key = Some(fk);
+                run_count = 1;
+            }
+            continue;
+        }
+        let h0 = hash_opt_i64(v0);
+        if let Some(c) = code_opt {
+            let idx = c as usize;
+            match ctx.cached.resolve(idx, ctx.byte_hasher) {
+                LazyDictStr::Inline { hash: sh, key } => {
+                    if use_empty_split && key.len == 0 {
+                        if run_key == Some(fk) {
+                            run_count += 1;
+                        } else {
+                            if let Some(prev) = run_key {
+                                WorkerState::flush_empty_str_run(
+                                    ctx.empty_str_shards,
+                                    prev,
+                                    run_count,
+                                    ctx.agg_mode,
+                                );
+                            }
+                            run_key = Some(fk);
+                            run_count = 1;
+                        }
+                        continue;
+                    }
+                    let hash = combine_hashes(h0, sh);
+                    ctx.l2_table
+                        .add_row_inline(hash, fk, key, ctx.agg_mode, ctx.agg_cols, r);
+                }
+                LazyDictStr::Long { hash: sh } => {
+                    let hash = combine_hashes(h0, sh);
+                    let bytes = Some(varbinview_bytes_at(&ctx.cached.values, idx));
+                    ctx.l2_table
+                        .add_row(hash, fk, bytes, ctx.agg_mode, ctx.agg_cols, r);
+                }
+                LazyDictStr::Null | LazyDictStr::Unresolved => {
+                    let hash = combine_hashes(h0, STR_NULL_HASH);
+                    ctx.l2_table.add_row_inline(
+                        hash,
+                        fk,
+                        LocalStrKey::null(),
+                        ctx.agg_mode,
+                        ctx.agg_cols,
+                        r,
+                    );
+                }
+            }
+        } else {
+            let hash = combine_hashes(h0, STR_NULL_HASH);
+            ctx.l2_table.add_row_inline(
+                hash,
+                fk,
+                LocalStrKey::null(),
+                ctx.agg_mode,
+                ctx.agg_cols,
+                r,
+            );
+        }
+        if ctx.l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+            ctx.l2_table.flush_into_parts(ctx.parts);
+        }
+    }
+    if let Some(prev) = run_key {
+        WorkerState::flush_empty_str_run(ctx.empty_str_shards, prev, run_count, ctx.agg_mode);
+    }
+}
+
+/// Monomorphized inner loop for `Int64Int32Utf8View` (`Q18`) over native Vortex
+/// dictionary codes, allowing direct `&[i64]` / `&[i32]` slice indexing without
+/// per-row validity or variant dispatch.
+#[inline]
+fn run_i64_i32_str_dict_loop<F0, F1>(
+    ctx: &mut DictStrLoopCtx<'_>,
+    codes: &[Option<u32>],
+    read_k0: F0,
+    read_k1: F1,
+) where
+    F0: Fn(usize) -> Option<i64>,
+    F1: Fn(usize) -> Option<i32>,
+{
+    let use_empty_split = !ctx.empty_str_shards.is_empty();
+    let empty_code = ctx.cached.empty_code;
+    let mut run_key: Option<FixedKey> = None;
+    let mut run_count = 0_usize;
+
+    for (r, &code_opt) in codes.iter().enumerate() {
+        let fk = FixedKey::from_i64_i32(read_k0(r), read_k1(r));
+        if use_empty_split && code_opt.is_some() && code_opt == empty_code {
+            if run_key == Some(fk) {
+                run_count += 1;
+            } else {
+                if let Some(prev) = run_key {
+                    WorkerState::flush_empty_str_run(
+                        ctx.empty_str_shards,
+                        prev,
+                        run_count,
+                        ctx.agg_mode,
+                    );
+                }
+                run_key = Some(fk);
+                run_count = 1;
+            }
+            continue;
+        }
+        let hf = hash_i64_i32(fk.k0, fk.k1, fk.null_bits);
+        if let Some(c) = code_opt {
+            let idx = c as usize;
+            match ctx.cached.resolve(idx, ctx.byte_hasher) {
+                LazyDictStr::Inline { hash: sh, key } => {
+                    if use_empty_split && key.len == 0 {
+                        if run_key == Some(fk) {
+                            run_count += 1;
+                        } else {
+                            if let Some(prev) = run_key {
+                                WorkerState::flush_empty_str_run(
+                                    ctx.empty_str_shards,
+                                    prev,
+                                    run_count,
+                                    ctx.agg_mode,
+                                );
+                            }
+                            run_key = Some(fk);
+                            run_count = 1;
+                        }
+                        continue;
+                    }
+                    let hash = combine_hashes(hf, sh);
+                    ctx.l2_table
+                        .add_row_inline(hash, fk, key, ctx.agg_mode, ctx.agg_cols, r);
+                }
+                LazyDictStr::Long { hash: sh } => {
+                    let hash = combine_hashes(hf, sh);
+                    let bytes = Some(varbinview_bytes_at(&ctx.cached.values, idx));
+                    ctx.l2_table
+                        .add_row(hash, fk, bytes, ctx.agg_mode, ctx.agg_cols, r);
+                }
+                LazyDictStr::Null | LazyDictStr::Unresolved => {
+                    let hash = combine_hashes(hf, STR_NULL_HASH);
+                    ctx.l2_table.add_row_inline(
+                        hash,
+                        fk,
+                        LocalStrKey::null(),
+                        ctx.agg_mode,
+                        ctx.agg_cols,
+                        r,
+                    );
+                }
+            }
+        } else {
+            let hash = combine_hashes(hf, STR_NULL_HASH);
+            ctx.l2_table.add_row_inline(
+                hash,
+                fk,
+                LocalStrKey::null(),
+                ctx.agg_mode,
+                ctx.agg_cols,
+                r,
+            );
+        }
+        if ctx.l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+            ctx.l2_table.flush_into_parts(ctx.parts);
+        }
+    }
+    if let Some(prev) = run_key {
+        WorkerState::flush_empty_str_run(ctx.empty_str_shards, prev, run_count, ctx.agg_mode);
     }
 }
 
@@ -12296,6 +12765,13 @@ mod tests {
             after_first > before_direct,
             "expected HIGH_CARD_DICT_DIRECT_PART_HITS to fire on unshared 8500-entry Dict(OnPair)"
         );
+        if let WorkerState::Str { l2_table, .. } = &w_vortex {
+            assert_eq!(
+                l2_table.len(),
+                0,
+                "first unshared high-card chunk must bypass l2_table and write directly to parts"
+            );
+        }
         // Second chunk sharing the exact same DictArray::values() Arc (cache hit):
         // must route through l2_table for cross-chunk deduplication, NOT direct-to-part!
         w_vortex
@@ -12306,11 +12782,13 @@ mod tests {
                 &mut vctx,
             )
             .expect("vortex ingest 2");
-        assert_eq!(
-            HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed),
-            after_first,
-            "repeated shared DictArray::values() must route through l2_table, not direct-to-part"
-        );
+        if let WorkerState::Str { l2_table, .. } = &w_vortex {
+            assert!(
+                l2_table.len() > 8_000,
+                "repeated shared DictArray::values() must route through l2_table, not direct-to-part (l2_len={})",
+                l2_table.len()
+            );
+        }
         w_vortex.finish(&mode).expect("vortex finish");
 
         let mut w_arrow = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 1);
@@ -12461,17 +12939,17 @@ mod tests {
         let ctx = SessionContext::new();
         let task_ctx = ctx.task_ctx();
 
-        // 1. Verify early Q32 direct-scatter trigger fires at ADAPTIVE_SCATTER_EARLY_ENTRIES (1900).
+        // 1. Verify early Q32 direct-scatter trigger fires at ADAPTIVE_SCATTER_EARLY_ENTRIES (900).
         let q32_mode = AggMode::CountOnly;
         let mut shard = FixedPhase1Shard::new(&q32_mode);
-        for i in 0_i32..2000 {
+        for i in 0_i32..1024 {
             let k0 = i64::from(i);
             let key = FixedKey::from_i64_i32(Some(k0), Some(i));
             shard.add_row(hash_i64_i32(k0, i, 0), key, &q32_mode, &[], 0);
         }
         assert!(
             matches!(shard, FixedPhase1Shard::Scattered { .. }),
-            "expected FixedPhase1Shard to switch to Scattered at early threshold (1900 entries)"
+            "expected FixedPhase1Shard to switch to Scattered at early threshold (900 entries in <= 1024 rows)"
         );
 
         // 2. Micro-timing proof: Q16 empty-string fast-path split (88% "" with sorted runs of 5)
@@ -12640,5 +13118,672 @@ mod tests {
         } else {
             panic!("expected Fixed worker");
         }
+    }
+
+    /// Proves that a `ChunkedArray` (and a non-zero `Slice` over it) wrapping
+    /// two unshared `Dict(OnPair)` sub-chunks on `SingleUtf8View` (`Q33`)
+    /// unwraps natively (`CHUNKED_STR_UNWRAP_HITS > 0`,
+    /// `HIGH_CARD_DICT_DIRECT_PART_HITS >= 2`) with exact Arrow parity.
+    #[tokio::test]
+    async fn vortex_agg_chunked_dict_onpair_single_str_native_unwrap_and_parity() {
+        use vortex::array::arrays::{ChunkedArray, DictArray};
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        let make_dict_chunk = |prefix: &str,
+                               dict_len: usize,
+                               num_rows: usize,
+                               vctx: &mut ExecutionCtx|
+         -> (VortexArrayRef, Vec<Option<String>>) {
+            let dict_strs: Vec<Option<String>> = (0..dict_len)
+                .map(|i| {
+                    if i == 0 {
+                        None
+                    } else if i % 11 == 0 {
+                        Some(format!("{prefix}{i}"))
+                    } else {
+                        Some(format!(
+                            "https://chunked.clickbench.test/{prefix}/segment/{i:06}"
+                        ))
+                    }
+                })
+                .collect();
+            let raw_vals = VarBinViewArray::from_iter(
+                dict_strs.iter().map(|o| o.as_deref()),
+                DType::Utf8(Nullability::Nullable),
+            );
+            let onpair_vals = vortex_onpair::onpair_compress(
+                &raw_vals.into_array(),
+                vortex_onpair::Config::default(),
+                vctx,
+            )
+            .expect("onpair compress");
+            let codes: Vec<Option<u16>> = (0..num_rows)
+                .map(|r| {
+                    if r % 89 == 0 {
+                        None
+                    } else {
+                        Some(u16::try_from(r % dict_len).expect("code fits in u16"))
+                    }
+                })
+                .collect();
+            let arrow_rows: Vec<Option<String>> = codes
+                .iter()
+                .map(|opt_c| opt_c.and_then(|c| dict_strs[c as usize].clone()))
+                .collect();
+            let dict_arr = DictArray::try_new(
+                PrimitiveArray::from_option_iter(codes).into_array(),
+                onpair_vals,
+            )
+            .expect("dict over onpair")
+            .into_array();
+            (dict_arr, arrow_rows)
+        };
+
+        let (dict0, rows0) = make_dict_chunk("c0", 4_500, 5_000, &mut vctx);
+        let (dict1, rows1) = make_dict_chunk("c1", 4_600, 5_500, &mut vctx);
+        let chunked = ChunkedArray::try_new(vec![dict0, dict1], DType::Utf8(Nullability::Nullable))
+            .expect("chunked dict")
+            .into_array();
+
+        let mut all_rows = rows0;
+        all_rows.extend(rows1);
+
+        // Slice across the chunk boundary with a non-zero offset to test
+        // both `Slice(Chunked([Dict, Dict]))` and `Slice(Dict)` unwrapping.
+        let slice_start = 137_usize;
+        let slice_end = 10_211_usize;
+        let sliced_col = chunked
+            .slice(slice_start..slice_end)
+            .expect("slice chunked");
+        let sliced_len = slice_end - slice_start;
+        let struct_arr = StructArray::try_new(
+            ["url"].into(),
+            vec![sliced_col],
+            sliced_len,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        let arrow_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "url",
+                DataType::Utf8View,
+                true,
+            )])),
+            vec![Arc::new(StringViewArray::from(
+                all_rows[slice_start..slice_end]
+                    .iter()
+                    .map(|o| o.as_deref())
+                    .collect::<Vec<_>>(),
+            ))],
+        )
+        .expect("arrow batch");
+
+        let shape = KeyShape::SingleUtf8View { col_idx: 0 };
+        let mode = AggMode::CountOnly;
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8View, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+
+        let before_chunked = CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed);
+        let before_direct = HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed);
+
+        let mut w_vortex = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 0);
+        w_vortex
+            .ingest_batch(
+                VortexScanBatch::Vortex(struct_arr),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("vortex ingest");
+        w_vortex.finish(&mode).expect("vortex finish");
+
+        assert!(
+            CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed) > before_chunked,
+            "expected CHUNKED_STR_UNWRAP_HITS to increment on Slice(Chunked([Dict, Dict]))"
+        );
+        assert!(
+            HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed) >= before_direct + 2,
+            "expected both unshared 4500+ Dict(OnPair) sub-chunks to hit direct-to-part"
+        );
+
+        let mut w_arrow = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 1);
+        w_arrow
+            .ingest_batch(
+                VortexScanBatch::Arrow(arrow_batch),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("arrow ingest");
+        w_arrow.finish(&mode).expect("arrow finish");
+
+        let mut vortex_out = Vec::new();
+        if let WorkerState::Str { parts, .. } = w_vortex {
+            for (p, part) in parts.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_str(
+                    vec![part],
+                    Vec::new(),
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("vortex p2");
+                vortex_out.extend(bs);
+            }
+        }
+        let mut arrow_out = Vec::new();
+        if let WorkerState::Str { parts, .. } = w_arrow {
+            for (p, part) in parts.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_str(
+                    vec![part],
+                    Vec::new(),
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("arrow p2");
+                arrow_out.extend(bs);
+            }
+        }
+        assert_eq!(
+            canonical_sorted_rows(&vortex_out),
+            canonical_sorted_rows(&arrow_out),
+            "Chunked Dict(OnPair) SingleUtf8View must match Arrow exactly"
+        );
+    }
+
+    /// Proves that `ChunkedArray` wrapping two `Dict` sub-chunks (88% `""`) on
+    /// `Int64Utf8View` (`Q16`) and `Int64Int32Utf8View` (`Q18`, including
+    /// `TimestampSecondsMinuteFromInt64`, NULLs, and non-zero slice offsets)
+    /// unwraps natively (`CHUNKED_STR_UNWRAP_HITS > 0`,
+    /// `EMPTY_STR_FAST_PATH_HITS >= 88%`) with exact Arrow parity.
+    #[tokio::test]
+    async fn vortex_agg_chunked_dict_q16_q18_empty_str_and_direct_slice_parity() {
+        use vortex::array::arrays::{ChunkedArray, DictArray};
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        let make_sp_dict = |n_rows: usize, seed: usize| -> (VortexArrayRef, Vec<Option<String>>) {
+            let dict_strs: Vec<Option<String>> = (0..64_usize)
+                .map(|i| {
+                    if i == 0 {
+                        Some(String::new())
+                    } else if i == 1 {
+                        None
+                    } else {
+                        Some(format!("phrase_{seed}_{i}"))
+                    }
+                })
+                .collect();
+            let vals = VarBinViewArray::from_iter(
+                dict_strs.iter().map(|o| o.as_deref()),
+                DType::Utf8(Nullability::Nullable),
+            )
+            .into_array();
+            let codes: Vec<Option<u16>> = (0..n_rows)
+                .map(|r| match (r % 100).cmp(&88) {
+                    Ordering::Less => Some(0),
+                    Ordering::Equal => None,
+                    Ordering::Greater => {
+                        Some(u16::try_from((r + seed) % 63 + 1).expect("code fits"))
+                    }
+                })
+                .collect();
+            let arrow_rows = codes
+                .iter()
+                .map(|opt_c| opt_c.and_then(|c| dict_strs[c as usize].clone()))
+                .collect();
+            let dict =
+                DictArray::try_new(PrimitiveArray::from_option_iter(codes).into_array(), vals)
+                    .expect("sp dict")
+                    .into_array();
+            (dict, arrow_rows)
+        };
+
+        let n0 = 4_000_usize;
+        let n1 = 4_500_usize;
+        let total = n0 + n1;
+        let (sp0, mut sp_rows) = make_sp_dict(n0, 1);
+        let (sp1, sp_rows1) = make_sp_dict(n1, 2);
+        sp_rows.extend(sp_rows1);
+        let chunked_sp = ChunkedArray::try_new(vec![sp0, sp1], DType::Utf8(Nullability::Nullable))
+            .expect("chunked sp")
+            .into_array();
+
+        // Slice across the chunk boundary with a non-zero offset.
+        let slice_start = 250_usize;
+        let slice_end = total - 150;
+        let sliced_len = slice_end - slice_start;
+        let sliced_sp = chunked_sp
+            .slice(slice_start..slice_end)
+            .expect("slice chunked sp");
+
+        // --- Q16 (non-null direct &[i64] slice) ---
+        let uids_non_null: Vec<i64> = (0..sliced_len)
+            .map(|r| i64::try_from((r / 4) % 900).expect("fits") * 1009)
+            .collect();
+        let q16_struct = StructArray::try_new(
+            ["uid", "sp"].into(),
+            vec![
+                PrimitiveArray::from_iter(uids_non_null.clone()).into_array(),
+                sliced_sp.clone(),
+            ],
+            sliced_len,
+            Validity::NonNullable,
+        )
+        .expect("q16 struct")
+        .into_array();
+        let q16_arrow = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("uid", DataType::Int64, false),
+                Field::new("sp", DataType::Utf8View, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(uids_non_null)),
+                Arc::new(StringViewArray::from(
+                    sp_rows[slice_start..slice_end]
+                        .iter()
+                        .map(|o| o.as_deref())
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("q16 arrow");
+        let q16_shape = KeyShape::Int64Utf8View {
+            i64_col: 0,
+            str_col: 1,
+            output_order: [KeySlot::Int64, KeySlot::Utf8],
+        };
+        let q16_schema = Arc::new(Schema::new(vec![
+            Field::new("uid", DataType::Int64, false),
+            Field::new("sp", DataType::Utf8View, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+
+        let before_chunked = CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed);
+        let before_empty = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        let mut w_q16_v = WorkerState::new(&q16_shape, &AggMode::CountOnly, 4, 4, &task_ctx, 0);
+        w_q16_v
+            .ingest_batch(
+                VortexScanBatch::Vortex(q16_struct),
+                &q16_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("q16 vortex");
+        w_q16_v.finish(&AggMode::CountOnly).expect("q16 finish");
+        let q16_empty_hits = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) - before_empty;
+        assert!(
+            CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed) > before_chunked,
+            "Q16 must unwrap ChunkedArray natively"
+        );
+        assert!(
+            q16_empty_hits * 100 >= (sliced_len as u64) * 87,
+            "Q16 empty-str fast path must cover >= 88% rows, got {q16_empty_hits}/{sliced_len}"
+        );
+
+        let mut w_q16_a = WorkerState::new(&q16_shape, &AggMode::CountOnly, 4, 4, &task_ctx, 1);
+        w_q16_a
+            .ingest_batch(
+                VortexScanBatch::Arrow(q16_arrow),
+                &q16_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("q16 arrow");
+        w_q16_a.finish(&AggMode::CountOnly).expect("q16 a finish");
+
+        let collect_str_worker = |worker: WorkerState, shape: KeyShape, schema: SchemaRef| {
+            let task_ctx = Arc::clone(&task_ctx);
+            let metrics = metrics.clone();
+            async move {
+                let mut out = Vec::new();
+                if let WorkerState::Str {
+                    parts,
+                    empty_str_shards,
+                    ..
+                } = worker
+                {
+                    let mut empty_iter = empty_str_shards.into_iter();
+                    for (p, part) in parts.into_iter().enumerate() {
+                        let es = empty_iter.next().into_iter().collect();
+                        let bs: Vec<RecordBatch> = stream_phase2_str(
+                            vec![part],
+                            es,
+                            Vec::new(),
+                            shape.clone(),
+                            AggMode::CountOnly,
+                            None,
+                            Arc::clone(&schema),
+                            Arc::clone(&task_ctx),
+                            p,
+                            BaselineMetrics::new(&metrics, p),
+                        )
+                        .try_collect()
+                        .await
+                        .expect("p2");
+                        out.extend(bs);
+                    }
+                }
+                out
+            }
+        };
+
+        let q16_v_out =
+            collect_str_worker(w_q16_v, q16_shape.clone(), Arc::clone(&q16_schema)).await;
+        let q16_a_out = collect_str_worker(w_q16_a, q16_shape, q16_schema).await;
+        assert_eq!(
+            canonical_sorted_rows(&q16_v_out),
+            canonical_sorted_rows(&q16_a_out),
+            "Q16 Chunked Dict must match Arrow exactly"
+        );
+
+        // --- Q18: both non-null TimestampSecondsMinuteFromInt64 direct slice AND nullable fallback ---
+        for nullable_keys in [false, true] {
+            let uids: Vec<Option<i64>> = (0..sliced_len)
+                .map(|r| {
+                    if nullable_keys && r % 37 == 0 {
+                        None
+                    } else {
+                        Some(i64::try_from((r / 3) % 700).expect("fits") * 17)
+                    }
+                })
+                .collect();
+            let event_times: Vec<Option<i64>> = (0..sliced_len)
+                .map(|r| {
+                    if nullable_keys && r % 41 == 0 {
+                        None
+                    } else {
+                        Some(1_372_636_800_i64 + i64::try_from(r * 13).expect("fits"))
+                    }
+                })
+                .collect();
+            let uid_vortex = if nullable_keys {
+                PrimitiveArray::from_option_iter(uids.clone()).into_array()
+            } else {
+                PrimitiveArray::from_iter(uids.iter().map(|v| v.expect("non-null"))).into_array()
+            };
+            let et_vortex = if nullable_keys {
+                PrimitiveArray::from_option_iter(event_times.clone()).into_array()
+            } else {
+                PrimitiveArray::from_iter(event_times.iter().map(|v| v.expect("non-null")))
+                    .into_array()
+            };
+            let q18_struct = StructArray::try_new(
+                ["uid", "et", "sp"].into(),
+                vec![uid_vortex, et_vortex, sliced_sp.clone()],
+                sliced_len,
+                Validity::NonNullable,
+            )
+            .expect("q18 struct")
+            .into_array();
+            let q18_arrow = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("uid", DataType::Int64, nullable_keys),
+                    Field::new("et", DataType::Int64, nullable_keys),
+                    Field::new("sp", DataType::Utf8View, true),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(Int64Array::from(event_times)),
+                    Arc::new(StringViewArray::from(
+                        sp_rows[slice_start..slice_end]
+                            .iter()
+                            .map(|o| o.as_deref())
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("q18 arrow");
+            let q18_shape = KeyShape::Int64Int32Utf8View {
+                i64_col: 0,
+                i32_src: Int32KeySource::TimestampSecondsMinuteFromInt64(1),
+                str_col: 2,
+                output_order: [KeySlot::Int64, KeySlot::Int32, KeySlot::Utf8],
+            };
+            let q18_schema = Arc::new(Schema::new(vec![
+                Field::new("uid", DataType::Int64, true),
+                Field::new("m", DataType::Int32, true),
+                Field::new("sp", DataType::Utf8View, true),
+                Field::new("c", DataType::Int64, false),
+            ]));
+
+            let before_c = CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed);
+            let before_e = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+            let mut w_v = WorkerState::new(&q18_shape, &AggMode::CountOnly, 4, 4, &task_ctx, 0);
+            w_v.ingest_batch(
+                VortexScanBatch::Vortex(q18_struct),
+                &q18_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("q18 vortex");
+            w_v.finish(&AggMode::CountOnly).expect("q18 v finish");
+            assert!(
+                CHUNKED_STR_UNWRAP_HITS.load(AtomicOrdering::Relaxed) > before_c,
+                "Q18 must unwrap ChunkedArray natively (nullable_keys={nullable_keys})"
+            );
+            let q18_e = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) - before_e;
+            assert!(
+                q18_e * 100 >= (sliced_len as u64) * 87,
+                "Q18 empty-str fast path must cover >= 88% rows (nullable_keys={nullable_keys}, hits={q18_e}/{sliced_len})"
+            );
+
+            let mut w_a = WorkerState::new(&q18_shape, &AggMode::CountOnly, 4, 4, &task_ctx, 1);
+            w_a.ingest_batch(
+                VortexScanBatch::Arrow(q18_arrow),
+                &q18_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("q18 arrow");
+            w_a.finish(&AggMode::CountOnly).expect("q18 a finish");
+
+            let v_out = collect_str_worker(w_v, q18_shape.clone(), Arc::clone(&q18_schema)).await;
+            let a_out = collect_str_worker(w_a, q18_shape, q18_schema).await;
+            assert_eq!(
+                canonical_sorted_rows(&v_out),
+                canonical_sorted_rows(&a_out),
+                "Q18 Chunked Dict must match Arrow exactly (nullable_keys={nullable_keys})"
+            );
+        }
+    }
+
+    /// Proves that the early adaptive scatter threshold triggers at `<= 1024`
+    /// rows (`>= 900` distinct entries) for low-dedup shards while staying in
+    /// `Table` mode for small repeating cycles (e.g. 200-key cycles) and
+    /// high-dedup shards, with exact Phase 2 merge parity.
+    #[tokio::test]
+    async fn vortex_agg_early_scatter_at_1024_rows_and_parity() {
+        let mode = AggMode::CountOnly;
+
+        // 1. Low-dedup (900 distinct in 900 rows <= 1024) switches immediately on add_count_run.
+        let mut run_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..900 {
+            let key = FixedKey::from_i64(Some(i));
+            run_shard.add_count_run(hash_opt_i64(Some(i)), key, 1, &mode);
+        }
+        assert!(
+            matches!(run_shard, FixedPhase1Shard::Scattered { .. }),
+            "add_count_run must trigger early scatter at 900 entries in <= 1024 rows"
+        );
+
+        // 2. SingleInt64 compact scatter also triggers at 900 entries in <= 1024 rows.
+        let mut i64_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..900 {
+            i64_shard.add_row_single_i64_non_null(hash_opt_i64(Some(i)), i, &mode);
+        }
+        assert!(
+            matches!(i64_shard, FixedPhase1Shard::ScatteredI64 { .. }),
+            "add_row_single_i64_non_null must trigger early ScatteredI64 at 900 entries"
+        );
+
+        // 3. Small repeating 200-key cycle (even with 200 unique in the first 200 rows)
+        //    and high-dedup 900-key shard (900 distinct over 2700 rows > 1024) stay in Table mode.
+        let mut cycle_shard = FixedPhase1Shard::new(&mode);
+        for r in 0_i64..2_000 {
+            let k = r % 200;
+            let key = FixedKey::from_i64(Some(k));
+            cycle_shard.add_row(hash_opt_i64(Some(k)), key, &mode, &[], 0);
+        }
+        assert!(
+            matches!(cycle_shard, FixedPhase1Shard::Table { .. }),
+            "small 200-key repeating cycle must remain in Table mode"
+        );
+        let mut dedup_shard = FixedPhase1Shard::new(&mode);
+        for r in 0_i64..2_700 {
+            let k = r / 3;
+            let key = FixedKey::from_i64(Some(k));
+            dedup_shard.add_row(hash_opt_i64(Some(k)), key, &mode, &[], 0);
+        }
+        assert!(
+            matches!(dedup_shard, FixedPhase1Shard::Table { .. }),
+            "high-dedup shard (900 entries in 2700 rows) must remain in Table mode"
+        );
+
+        // 4. End-to-end Phase 1 + Phase 2 exact parity across the early scatter boundary.
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        let n = 6_000_usize;
+        let k0s: Vec<i64> = (0..n)
+            .map(|i| i64::try_from(i % 4_500).expect("fits"))
+            .collect();
+        let k1s: Vec<i32> = (0..n)
+            .map(|i| i32::try_from(i % 997).expect("fits"))
+            .collect();
+        let struct_arr = StructArray::try_new(
+            ["k0", "k1"].into(),
+            vec![
+                PrimitiveArray::from_iter(k0s.clone()).into_array(),
+                PrimitiveArray::from_iter(k1s.clone()).into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("fixed struct")
+        .into_array();
+        let arrow_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k0", DataType::Int64, false),
+                Field::new("k1", DataType::Int32, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(k0s)),
+                Arc::new(Int32Array::from(k1s)),
+            ],
+        )
+        .expect("fixed arrow");
+        let shape = KeyShape::Int64Int32 {
+            i64_col: 0,
+            i32_src: Int32KeySource::Column(1),
+            output_order: [KeySlot::Int64, KeySlot::Int32],
+        };
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("k0", DataType::Int64, false),
+            Field::new("k1", DataType::Int32, false),
+            Field::new("c", DataType::Int64, false),
+        ]));
+
+        let mut w_v = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 0);
+        w_v.ingest_batch(
+            VortexScanBatch::Vortex(struct_arr),
+            &shape,
+            &mode,
+            &mut vctx,
+        )
+        .expect("vortex ingest");
+        w_v.finish(&mode).expect("vortex finish");
+        let mut w_a = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 1);
+        w_a.ingest_batch(
+            VortexScanBatch::Arrow(arrow_batch),
+            &shape,
+            &mode,
+            &mut vctx,
+        )
+        .expect("arrow ingest");
+        w_a.finish(&mode).expect("arrow finish");
+
+        let mut v_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_v {
+            assert!(
+                shards
+                    .iter()
+                    .any(|s| matches!(s, FixedPhase1Shard::Scattered { .. })),
+                "expected at least one partition shard to trigger early scatter"
+            );
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("vortex p2");
+                v_out.extend(bs);
+            }
+        }
+        let mut a_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_a {
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("arrow p2");
+                a_out.extend(bs);
+            }
+        }
+        assert_eq!(
+            canonical_sorted_rows(&v_out),
+            canonical_sorted_rows(&a_out),
+            "early scatter at 200/256 must match Arrow exactly"
+        );
     }
 }

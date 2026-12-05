@@ -1,0 +1,1342 @@
+//! Unified [`VortexColumn`] vector abstraction and single-boundary
+//! common-refinement peeling over [`VortexScanBatch`].
+//!
+//! Every incoming [`VortexScanBatch`] is peeled **once** at batch ingestion:
+//! outer and per-column `vortex.chunked` and `vortex.slice` wrappers are
+//! resolved via `(offset, len)` windows without calling `VortexArray::slice()`.
+//! `vortex.shared` wrappers on dictionary values are unwrapped so identity
+//! keys on the underlying array, and `vortex.ext` temporal extension arrays
+//! and scalars (`Date32`, `Date64`, `Timestamp`) are unwrapped to their
+//! primitive storage so they flow through native fast paths.
+
+use std::sync::Arc;
+
+use arrow::array::{
+    ArrayRef as ArrowArrayRef, BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
+};
+use arrow::datatypes::DataType;
+use datafusion::common::hash_utils::LocalByteHasher;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use vortex::array::arrays::chunked::ChunkedArrayExt as _;
+use vortex::array::arrays::dict::DictArraySlotsExt as _;
+use vortex::array::arrays::extension::ExtensionArrayExt as _;
+use vortex::array::arrays::slice::SliceArraySlotsExt as _;
+use vortex::array::arrays::struct_::StructArrayExt as _;
+use vortex::array::arrays::{
+    Chunked, Constant, Dict, Extension, PrimitiveArray, Slice, StructArray, VarBinViewArray,
+};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::arrow::ExecuteArrowExt as _;
+use vortex::dtype::{DType, PType};
+use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
+use vortex::mask::Mask;
+use vortex::scalar::Scalar;
+use vortex_datafusion::VortexScanBatch;
+
+use super::german_str::{
+    GermanStr, SharedBorrowedDictRegistry, StrArena, hash_opt_bytes, varbinview_allocated_bytes,
+    varbinview_bytes_at,
+};
+
+/// Maximum number of decoded dictionaries retained in a worker's MRU cache.
+const DICT_CACHE_CAPACITY: usize = 16;
+
+/// Unified representation of one non-chunked, non-sliced column segment.
+pub(crate) enum VortexColumn {
+    /// Canonical Vortex primitive array sliced by `(offset, len)`.
+    Primitive {
+        /// Backing primitive array.
+        array: PrimitiveArray,
+        /// Validity mask aligned with `array`.
+        validity: Mask,
+        /// Start row offset inside `array`.
+        offset: usize,
+        /// Segment row count.
+        len: usize,
+    },
+    /// Native Vortex dictionary array with `vortex.shared` (and temporal
+    /// `vortex.ext`) peeled from `values`.
+    Dict {
+        /// Decoded dictionary codes sliced by `(offset, len)`.
+        codes: PrimitiveArray,
+        /// Validity mask of `codes`.
+        codes_validity: Mask,
+        /// Unwrapped dictionary values array (primitive or utf8/binary).
+        values: VortexArrayRef,
+        /// Start row offset inside `codes`.
+        offset: usize,
+        /// Segment row count.
+        len: usize,
+    },
+    /// Constant Vortex column repeating one scalar `len` times.
+    Constant {
+        /// Constant scalar value (temporal extension already unwrapped).
+        scalar: Scalar,
+        /// Segment row count.
+        len: usize,
+    },
+    /// Arrow fallback array (from `VortexScanBatch::Arrow` or non-primitive/non-dict Vortex).
+    ArrowFallback {
+        /// Arrow array covering at least `offset..offset + len`.
+        array: ArrowArrayRef,
+        /// Start row offset inside `array`.
+        offset: usize,
+        /// Segment row count.
+        len: usize,
+    },
+}
+
+/// One peeled, common-refinement batch segment whose columns all share the same
+/// row count `len` with zero nested `Chunked` or `Slice` wrappers.
+pub(crate) struct DecodedSegment {
+    /// Row count of this segment.
+    pub(crate) len: usize,
+    /// Projected columns aligned to the caller's requested column indices.
+    pub(crate) columns: Vec<VortexColumn>,
+}
+
+/// Borrowed per-worker scratch handles passed to segment and row readers during
+/// Phase 1 ingestion.
+pub(crate) struct WorkerScratch<'a> {
+    /// Worker-local decoded dictionary cache.
+    pub(crate) dict_cache: &'a mut DictValuesCache,
+    /// Shared zero-copy borrowed dictionary registry.
+    pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
+    /// Worker-local cached snapshot of shared borrowed dictionaries (refreshed
+    /// ONLY on `DictValuesCache` miss, never per segment or per row).
+    pub(crate) local_dicts: &'a mut Vec<Arc<VarBinViewArray>>,
+    /// Worker-local bump arena for non-dict strings `> 12 B`.
+    pub(crate) arena: &'a mut StrArena,
+    /// Fixed-seed AES-NI byte hasher.
+    pub(crate) hasher: &'a LocalByteHasher,
+    /// Vortex execution context.
+    pub(crate) ctx: &'a mut ExecutionCtx,
+}
+
+impl WorkerScratch<'_> {
+    /// Looks up or decodes a string dictionary, refreshing `self.local_dicts`
+    /// ONLY when a new dictionary slot is registered.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if decoding or memory reservation fails.
+    #[inline]
+    pub(crate) fn get_or_decode_str(
+        &mut self,
+        values_arr: &VortexArrayRef,
+    ) -> DataFusionResult<&mut CachedStrDict> {
+        let (cached, was_hit) =
+            self.dict_cache
+                .get_or_decode_str(values_arr, self.shared_dicts, self.ctx)?;
+        if !was_hit || (cached.dict_slot as usize) >= self.local_dicts.len() {
+            *self.local_dicts = self.shared_dicts.snapshot();
+        }
+        Ok(cached)
+    }
+}
+
+/// Unwraps any outer `vortex.shared` wrappers on `array`.
+pub(crate) fn unwrap_shared(mut array: VortexArrayRef) -> VortexArrayRef {
+    while let Some(shared) = array.as_opt::<Shared>() {
+        array = shared.current_array_ref().clone();
+    }
+    array
+}
+
+/// Unwraps any temporal `vortex.ext` scalar wrapper (e.g., `Date32`, `Date64`,
+/// `Timestamp`) to its underlying primitive storage scalar.
+fn unwrap_ext_scalar(mut scalar: Scalar) -> Scalar {
+    while let Some(ext) = scalar.as_extension_opt() {
+        scalar = ext.to_storage_scalar();
+    }
+    scalar
+}
+
+/// Unwraps a primitive-backed `vortex.ext` array (e.g., `vortex.date` or
+/// `vortex.timestamp`) to its primitive storage array when possible.
+fn unwrap_prim_extension(mut array: VortexArrayRef) -> VortexArrayRef {
+    while let Some(ext) = array.as_opt::<Extension>() {
+        let storage = ext.storage_array().clone();
+        if storage.dtype().is_primitive() {
+            array = storage;
+        } else {
+            break;
+        }
+    }
+    array
+}
+
+/// Peels a [`VortexScanBatch`] once at ingestion into common-refinement
+/// [`DecodedSegment`]s containing only the columns in `needed_cols`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if Vortex array execution or Arrow conversion fails.
+pub(crate) fn peel_scan_batch(
+    batch: VortexScanBatch,
+    needed_cols: &[usize],
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Vec<DecodedSegment>> {
+    match batch {
+        VortexScanBatch::Arrow(rb) => {
+            let len = rb.num_rows();
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            let columns = needed_cols
+                .iter()
+                .map(|&col_idx| VortexColumn::ArrowFallback {
+                    array: Arc::clone(rb.column(col_idx)),
+                    offset: 0,
+                    len,
+                })
+                .collect();
+            Ok(vec![DecodedSegment { len, columns }])
+        }
+        VortexScanBatch::Vortex(chunk) => {
+            if chunk.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut outer_slices = Vec::new();
+            peel_chunked_and_slice(&chunk, 0, chunk.len(), &mut outer_slices);
+
+            let mut segments = Vec::with_capacity(outer_slices.len());
+            for (leaf, base_off, base_len) in outer_slices {
+                if base_len == 0 {
+                    continue;
+                }
+                let struct_arr = leaf
+                    .execute::<StructArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+
+                if needed_cols.is_empty() {
+                    segments.push(DecodedSegment {
+                        len: base_len,
+                        columns: Vec::new(),
+                    });
+                    continue;
+                }
+
+                let mut col_runs: Vec<Vec<(VortexArrayRef, usize, usize)>> =
+                    Vec::with_capacity(needed_cols.len());
+                for &col_idx in needed_cols {
+                    let mut runs = Vec::new();
+                    peel_chunked_and_slice(
+                        struct_arr.unmasked_field(col_idx),
+                        base_off,
+                        base_len,
+                        &mut runs,
+                    );
+                    col_runs.push(runs);
+                }
+
+                let mut boundaries = Vec::with_capacity(8);
+                boundaries.push(0usize);
+                boundaries.push(base_len);
+                for runs in &col_runs {
+                    let mut pos = 0usize;
+                    for &(_, _, rlen) in runs {
+                        pos += rlen;
+                        boundaries.push(pos);
+                    }
+                }
+                boundaries.sort_unstable();
+                boundaries.dedup();
+
+                let mut cursors: Vec<(usize, usize)> = vec![(0, 0); needed_cols.len()];
+                for win in boundaries.windows(2) {
+                    let seg_len = win[1] - win[0];
+                    if seg_len == 0 {
+                        continue;
+                    }
+                    let mut seg_cols = Vec::with_capacity(needed_cols.len());
+                    for (ci, runs) in col_runs.iter().enumerate() {
+                        let (run_idx, run_consumed) = &mut cursors[ci];
+                        let (arr_ref, run_off, run_len) = &runs[*run_idx];
+                        let col =
+                            build_vortex_column(arr_ref, *run_off + *run_consumed, seg_len, ctx)?;
+                        seg_cols.push(col);
+                        *run_consumed += seg_len;
+                        if *run_consumed == *run_len {
+                            *run_idx += 1;
+                            *run_consumed = 0;
+                        }
+                    }
+                    segments.push(DecodedSegment {
+                        len: seg_len,
+                        columns: seg_cols,
+                    });
+                }
+            }
+            Ok(segments)
+        }
+    }
+}
+
+/// Recursively peels `vortex.chunked` and `vortex.slice` wrappers over window
+/// `[offset..offset + len]` without ever calling `VortexArray::slice()`.
+fn peel_chunked_and_slice(
+    arr: &VortexArrayRef,
+    offset: usize,
+    len: usize,
+    out: &mut Vec<(VortexArrayRef, usize, usize)>,
+) {
+    if len == 0 {
+        return;
+    }
+    if let Some(sliced) = arr.as_opt::<Slice>() {
+        let range = sliced.slice_range();
+        peel_chunked_and_slice(sliced.child(), range.start + offset, len, out);
+        return;
+    }
+    if let Some(chunked) = arr.as_opt::<Chunked>() {
+        let mut remaining = len;
+        let mut skip = offset;
+        for chunk in chunked.iter_chunks() {
+            let clen = chunk.len();
+            if skip >= clen {
+                skip -= clen;
+                continue;
+            }
+            let take = remaining.min(clen - skip);
+            peel_chunked_and_slice(chunk, skip, take, out);
+            skip = 0;
+            remaining -= take;
+            if remaining == 0 {
+                break;
+            }
+        }
+        return;
+    }
+    out.push((arr.clone(), offset, len));
+}
+
+/// Converts one peeled Vortex leaf array window `(offset, len)` into a [`VortexColumn`].
+fn build_vortex_column(
+    arr: &VortexArrayRef,
+    offset: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<VortexColumn> {
+    if let Some(constant) = arr.as_opt::<Constant>() {
+        return Ok(VortexColumn::Constant {
+            scalar: unwrap_ext_scalar(constant.scalar().clone()),
+            len,
+        });
+    }
+    if let Some(dict) = arr.as_opt::<Dict>() {
+        let unwrapped_vals = unwrap_prim_extension(unwrap_shared(dict.values().clone()));
+        // Only keep native Dict for primitive or utf8/binary values; Dict over
+        // Bool/Decimal/Struct falls back cleanly to Arrow.
+        if unwrapped_vals.dtype().is_primitive()
+            || matches!(unwrapped_vals.dtype(), DType::Utf8(_) | DType::Binary(_))
+        {
+            let codes = dict
+                .codes()
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let codes_validity = codes
+                .as_ref()
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(codes.len(), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            return Ok(VortexColumn::Dict {
+                codes,
+                codes_validity,
+                values: unwrapped_vals,
+                offset,
+                len,
+            });
+        }
+    }
+    let storage = unwrap_prim_extension(arr.clone());
+    if storage.dtype().is_primitive() {
+        let prim = storage
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = prim
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .execute_mask(prim.len(), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        return Ok(VortexColumn::Primitive {
+            array: prim,
+            validity,
+            offset,
+            len,
+        });
+    }
+    let arrow_arr = arr
+        .clone()
+        .execute_arrow(None, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    Ok(VortexColumn::ArrowFallback {
+        array: arrow_arr,
+        offset,
+        len,
+    })
+}
+
+/// Lazily resolved `(GermanStr, hash)` entry for one dictionary value index.
+#[derive(Clone, Copy)]
+struct ResolvedDictStr {
+    gstr: GermanStr,
+    hash: u64,
+    resolved: bool,
+}
+
+impl Default for ResolvedDictStr {
+    fn default() -> Self {
+        Self {
+            gstr: GermanStr::NULL,
+            hash: 0,
+            resolved: false,
+        }
+    }
+}
+
+/// Cached decoded string dictionary values and lazy per-code [`GermanStr`]
+/// metadata for one unwrapped dictionary values array.
+pub(crate) struct CachedStrDict {
+    /// Underlying unwrapped dictionary values array (keyed by `ptr_eq`).
+    pub(crate) source_values: VortexArrayRef,
+    /// Decoded `VarBinViewArray` shared with [`SharedBorrowedDictRegistry`].
+    pub(crate) values: Arc<VarBinViewArray>,
+    /// Validity mask of `values`.
+    pub(crate) validity: Mask,
+    /// Slot index inside [`SharedBorrowedDictRegistry`].
+    pub(crate) dict_slot: u32,
+    /// Lazily populated per-code `(GermanStr, hash)` table.
+    lazy: Vec<ResolvedDictStr>,
+}
+
+impl CachedStrDict {
+    /// Returns heap bytes owned by this worker's lazy resolution table.
+    pub(crate) fn worker_allocated_bytes(&self) -> usize {
+        self.lazy.capacity() * size_of::<ResolvedDictStr>()
+    }
+
+    /// Resolves dictionary value `idx` lazily to `(GermanStr, hash)`.
+    #[inline]
+    pub(crate) fn resolve(&mut self, idx: usize, hasher: &LocalByteHasher) -> (GermanStr, u64) {
+        let entry = &mut self.lazy[idx];
+        if !entry.resolved {
+            if self.validity.value(idx) {
+                let bytes = varbinview_bytes_at(&self.values, idx);
+                let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
+                entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
+                entry.hash = hash_opt_bytes(hasher, Some(bytes));
+            } else {
+                entry.gstr = GermanStr::NULL;
+                entry.hash = hash_opt_bytes(hasher, None);
+            }
+            entry.resolved = true;
+        }
+        (entry.gstr, entry.hash)
+    }
+
+    /// Returns whether dictionary entry `idx` is non-null.
+    #[inline]
+    pub(crate) fn is_valid(&self, idx: usize) -> bool {
+        self.validity.value(idx)
+    }
+}
+
+/// Cached decoded primitive dictionary values for one unwrapped dictionary array.
+pub(crate) struct CachedPrimDict {
+    /// Underlying unwrapped dictionary values array (keyed by `ptr_eq`).
+    pub(crate) source_values: VortexArrayRef,
+    /// Decoded primitive values array.
+    pub(crate) values: PrimitiveArray,
+    /// Validity mask of `values`.
+    pub(crate) validity: Mask,
+    /// Estimated heap bytes of `values`.
+    allocated_bytes: usize,
+}
+
+impl CachedPrimDict {
+    /// Returns whether dictionary entry `idx` is non-null.
+    #[inline]
+    pub(crate) fn is_valid(&self, idx: usize) -> bool {
+        self.validity.value(idx)
+    }
+
+    /// Reads dictionary entry `idx` as `Option<i64>`.
+    #[inline]
+    pub(crate) fn get_i64(&self, idx: usize) -> Option<i64> {
+        self.validity
+            .value(idx)
+            .then(|| read_prim_i64(&self.values, idx))
+            .flatten()
+    }
+
+    /// Reads dictionary entry `idx` as `Option<u64>`.
+    #[inline]
+    pub(crate) fn get_u64(&self, idx: usize) -> Option<u64> {
+        self.validity
+            .value(idx)
+            .then(|| read_prim_u64(&self.values, idx))
+            .flatten()
+    }
+
+    /// Reads dictionary entry `idx` as `Option<f64>`.
+    #[inline]
+    pub(crate) fn get_f64(&self, idx: usize) -> Option<f64> {
+        self.validity
+            .value(idx)
+            .then(|| read_prim_f64(&self.values, idx))
+            .flatten()
+    }
+
+    /// Reads dictionary entry `idx` as `Option<u64>` raw bits for key packing.
+    #[inline]
+    pub(crate) fn get_fixed_bits(&self, idx: usize) -> Option<u64> {
+        self.validity
+            .value(idx)
+            .then(|| read_prim_bits(&self.values, idx))
+            .flatten()
+    }
+}
+
+/// Moves entry `pos` to the front of `entries` (MRU policy).
+#[inline]
+fn mru_touch<T>(entries: &mut Vec<T>, pos: usize) {
+    if pos != 0 {
+        let entry = entries.remove(pos);
+        entries.insert(0, entry);
+    }
+}
+
+/// Per-worker MRU cache of decoded string and primitive dictionaries keyed by
+/// unwrapped [`VortexArrayRef::ptr_eq`].
+#[derive(Default)]
+pub(crate) struct DictValuesCache {
+    str_entries: Vec<CachedStrDict>,
+    prim_entries: Vec<CachedPrimDict>,
+}
+
+impl DictValuesCache {
+    /// Returns total worker-local heap bytes retained by this cache.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let str_bytes: usize = self
+            .str_entries
+            .iter()
+            .map(CachedStrDict::worker_allocated_bytes)
+            .sum();
+        let prim_bytes: usize = self.prim_entries.iter().map(|e| e.allocated_bytes).sum();
+        str_bytes.saturating_add(prim_bytes)
+    }
+
+    /// Drops all cached dictionary entries.
+    pub(crate) fn clear(&mut self) {
+        self.str_entries.clear();
+        self.prim_entries.clear();
+    }
+
+    /// Looks up or decodes a string dictionary (`VarBinViewArray`), registering
+    /// it once in `shared_dicts` for zero-copy [`GermanStr`] references.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex decoding or memory reservation fails.
+    pub(crate) fn get_or_decode_str(
+        &mut self,
+        values_arr: &VortexArrayRef,
+        shared_dicts: &SharedBorrowedDictRegistry,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(&mut CachedStrDict, bool)> {
+        if let Some(pos) = self
+            .str_entries
+            .iter()
+            .position(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
+        {
+            mru_touch(&mut self.str_entries, pos);
+            return Ok((&mut self.str_entries[0], true));
+        }
+
+        let values = Arc::new(
+            values_arr
+                .clone()
+                .execute::<VarBinViewArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?,
+        );
+        let validity = values
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .execute_mask(values.len(), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let decoded_bytes = varbinview_allocated_bytes(&values, &validity);
+        let dict_slot = shared_dicts.register(values_arr, &values, decoded_bytes)?;
+
+        let entry = CachedStrDict {
+            source_values: values_arr.clone(),
+            lazy: vec![ResolvedDictStr::default(); values.len()],
+            values,
+            validity,
+            dict_slot,
+        };
+        if self.str_entries.len() >= DICT_CACHE_CAPACITY {
+            self.str_entries.pop();
+        }
+        self.str_entries.insert(0, entry);
+        Ok((&mut self.str_entries[0], false))
+    }
+
+    /// Looks up or decodes a primitive dictionary (`PrimitiveArray`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex primitive decoding fails.
+    pub(crate) fn get_or_decode_prim(
+        &mut self,
+        values_arr: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<&CachedPrimDict> {
+        if let Some(pos) = self
+            .prim_entries
+            .iter()
+            .position(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
+        {
+            mru_touch(&mut self.prim_entries, pos);
+            return Ok(&self.prim_entries[0]);
+        }
+
+        let values = values_arr
+            .clone()
+            .execute::<PrimitiveArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = values
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .execute_mask(values.len(), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let allocated_bytes = values.len().saturating_mul(values.ptype().byte_width());
+        let entry = CachedPrimDict {
+            source_values: values_arr.clone(),
+            values,
+            validity,
+            allocated_bytes,
+        };
+        if self.prim_entries.len() >= DICT_CACHE_CAPACITY {
+            self.prim_entries.pop();
+        }
+        self.prim_entries.insert(0, entry);
+        Ok(&self.prim_entries[0])
+    }
+}
+
+/// Reads dictionary code at `idx` from a [`PrimitiveArray`] as `usize`.
+#[inline]
+pub(crate) fn read_dict_code(codes: &PrimitiveArray, idx: usize) -> usize {
+    match codes.ptype() {
+        PType::U8 => usize::from(codes.as_slice::<u8>()[idx]),
+        PType::U16 => usize::from(codes.as_slice::<u16>()[idx]),
+        PType::U32 => usize::try_from(codes.as_slice::<u32>()[idx]).unwrap_or(0),
+        PType::U64 => usize::try_from(codes.as_slice::<u64>()[idx]).unwrap_or(0),
+        PType::I8 => usize::try_from(codes.as_slice::<i8>()[idx]).unwrap_or(0),
+        PType::I16 => usize::try_from(codes.as_slice::<i16>()[idx]).unwrap_or(0),
+        PType::I32 => usize::try_from(codes.as_slice::<i32>()[idx]).unwrap_or(0),
+        PType::I64 => usize::try_from(codes.as_slice::<i64>()[idx]).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Checks whether row `row` of `col` is non-null without copying strings or
+/// converting numeric types (used by `COUNT(col)` on any Arrow/Vortex type).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+#[inline]
+pub(crate) fn col_is_valid_row(
+    col: &VortexColumn,
+    row: usize,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    match col {
+        VortexColumn::Primitive {
+            validity, offset, ..
+        } => Ok(validity.value(*offset + row)),
+        VortexColumn::Constant { scalar, .. } => Ok(!scalar.is_null()),
+        VortexColumn::ArrowFallback { array, offset, .. } => Ok(!array.is_null(*offset + row)),
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !codes_validity.value(idx) {
+                return Ok(false);
+            }
+            let code = read_dict_code(codes, idx);
+            if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+                let cached = scratch.get_or_decode_str(values)?;
+                Ok(cached.is_valid(code))
+            } else {
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                Ok(cached.is_valid(code))
+            }
+        }
+    }
+}
+
+/// Resolves row `row` of a string [`VortexColumn`] into `(GermanStr, hash)`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+#[inline]
+pub(crate) fn read_str_col_row(
+    col: &VortexColumn,
+    row: usize,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<(GermanStr, u64)> {
+    match col {
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !codes_validity.value(idx) {
+                return Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)));
+            }
+            let code = read_dict_code(codes, idx);
+            let hasher = scratch.hasher;
+            let cached = scratch.get_or_decode_str(values)?;
+            Ok(cached.resolve(code, hasher))
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            if scalar.is_null() {
+                Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)))
+            } else if let Some(s) = scalar.as_utf8_opt().and_then(|u| u.value()) {
+                let bytes = s.as_bytes();
+                Ok((
+                    GermanStr::from_bytes_in_arena(bytes, scratch.arena),
+                    hash_opt_bytes(scratch.hasher, Some(bytes)),
+                ))
+            } else if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
+                let bytes = b.as_slice();
+                Ok((
+                    GermanStr::from_bytes_in_arena(bytes, scratch.arena),
+                    hash_opt_bytes(scratch.hasher, Some(bytes)),
+                ))
+            } else {
+                Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)))
+            }
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let opt = read_arrow_bytes(array.as_ref(), *offset + row);
+            Ok((
+                GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
+                hash_opt_bytes(scratch.hasher, opt),
+            ))
+        }
+        VortexColumn::Primitive { .. } => {
+            Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)))
+        }
+    }
+}
+
+/// Resolves an entire string [`VortexColumn`] segment into `(GermanStr, hash)`
+/// pairs once per segment, hoisting dictionary lookup and `VortexColumn`
+/// dispatch outside the row loop.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+pub(crate) fn resolve_str_segment(
+    col: &VortexColumn,
+    len: usize,
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    out.clear();
+    out.reserve(len);
+    match col {
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let hasher = scratch.hasher;
+            let cached = scratch.get_or_decode_str(values)?;
+            let null_h = hash_opt_bytes(hasher, None);
+            if codes_validity.all_true() {
+                match codes.ptype() {
+                    PType::U8 => {
+                        for &c in &codes.as_slice::<u8>()[*offset..*offset + len] {
+                            out.push(cached.resolve(usize::from(c), hasher));
+                        }
+                    }
+                    PType::U16 => {
+                        for &c in &codes.as_slice::<u16>()[*offset..*offset + len] {
+                            out.push(cached.resolve(usize::from(c), hasher));
+                        }
+                    }
+                    PType::U32 => {
+                        for &c in &codes.as_slice::<u32>()[*offset..*offset + len] {
+                            out.push(cached.resolve(usize::try_from(c).unwrap_or(0), hasher));
+                        }
+                    }
+                    _ => {
+                        for r in 0..len {
+                            let code = read_dict_code(codes, *offset + r);
+                            out.push(cached.resolve(code, hasher));
+                        }
+                    }
+                }
+            } else {
+                for r in 0..len {
+                    let idx = *offset + r;
+                    if codes_validity.value(idx) {
+                        let code = read_dict_code(codes, idx);
+                        out.push(cached.resolve(code, hasher));
+                    } else {
+                        out.push((GermanStr::NULL, null_h));
+                    }
+                }
+            }
+        }
+        VortexColumn::Constant { .. } => {
+            let pair = read_str_col_row(col, 0, scratch)?;
+            out.resize(len, pair);
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let arr = array.as_ref();
+            for r in 0..len {
+                let opt = read_arrow_bytes(arr, *offset + r);
+                out.push((
+                    GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
+                    hash_opt_bytes(scratch.hasher, opt),
+                ));
+            }
+        }
+        VortexColumn::Primitive { .. } => {
+            let null_h = hash_opt_bytes(scratch.hasher, None);
+            out.resize(len, (GermanStr::NULL, null_h));
+        }
+    }
+    Ok(())
+}
+
+/// Reads row `row` of an integer/temporal [`VortexColumn`] as `Option<i64>`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+#[inline]
+pub(crate) fn read_i64_col_row(
+    col: &VortexColumn,
+    row: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<i64>> {
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            Ok(validity
+                .value(idx)
+                .then(|| read_prim_i64(array, idx))
+                .flatten())
+        }
+        VortexColumn::Constant { scalar, .. } => Ok(scalar_as_i64(scalar)),
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            Ok(read_arrow_i64(array.as_ref(), *offset + row))
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !codes_validity.value(idx) {
+                return Ok(None);
+            }
+            let code = read_dict_code(codes, idx);
+            Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_i64(code))
+        }
+    }
+}
+
+/// Reads row `row` of an unsigned integer [`VortexColumn`] as `Option<u64>`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+#[inline]
+pub(crate) fn read_u64_col_row(
+    col: &VortexColumn,
+    row: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<u64>> {
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            Ok(validity
+                .value(idx)
+                .then(|| read_prim_u64(array, idx))
+                .flatten())
+        }
+        VortexColumn::Constant { scalar, .. } => Ok(scalar_as_u64(scalar)),
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            Ok(read_arrow_u64(array.as_ref(), *offset + row))
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !codes_validity.value(idx) {
+                return Ok(None);
+            }
+            let code = read_dict_code(codes, idx);
+            Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_u64(code))
+        }
+    }
+}
+
+/// Reads row `row` of a numeric [`VortexColumn`] as `Option<f64>`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails.
+#[inline]
+pub(crate) fn read_f64_col_row(
+    col: &VortexColumn,
+    row: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<f64>> {
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            Ok(validity
+                .value(idx)
+                .then(|| read_prim_f64(array, idx))
+                .flatten())
+        }
+        VortexColumn::Constant { scalar, .. } => Ok(scalar_as_f64(scalar)),
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            Ok(read_arrow_f64(array.as_ref(), *offset + row))
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !codes_validity.value(idx) {
+                return Ok(None);
+            }
+            let code = read_dict_code(codes, idx);
+            Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_f64(code))
+        }
+    }
+}
+
+/// Resolves an entire fixed-width key [`VortexColumn`] segment into canonical
+/// `Option<u64>` bits once per segment (hoisting `VortexColumn` & dict lookup
+/// out of the row loop).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
+pub(crate) fn resolve_fixed_bits_segment(
+    col: &VortexColumn,
+    dt: &DataType,
+    len: usize,
+    dict_cache: &mut DictValuesCache,
+    ctx: &mut ExecutionCtx,
+    out: &mut Vec<Option<u64>>,
+) -> DataFusionResult<()> {
+    out.clear();
+    out.reserve(len);
+    match col {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            if validity.all_true() {
+                for r in 0..len {
+                    out.push(read_prim_bits(array, *offset + r));
+                }
+            } else {
+                for r in 0..len {
+                    let idx = *offset + r;
+                    out.push(
+                        validity
+                            .value(idx)
+                            .then(|| read_prim_bits(array, idx))
+                            .flatten(),
+                    );
+                }
+            }
+        }
+        VortexColumn::Constant { scalar, .. } => {
+            out.resize(len, scalar_as_fixed_bits(scalar, dt));
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            offset,
+            ..
+        } => {
+            let cached = dict_cache.get_or_decode_prim(values, ctx)?;
+            if codes_validity.all_true() {
+                for r in 0..len {
+                    let code = read_dict_code(codes, *offset + r);
+                    out.push(cached.get_fixed_bits(code));
+                }
+            } else {
+                for r in 0..len {
+                    let idx = *offset + r;
+                    out.push(
+                        codes_validity
+                            .value(idx)
+                            .then(|| cached.get_fixed_bits(read_dict_code(codes, idx)))
+                            .flatten(),
+                    );
+                }
+            }
+        }
+        VortexColumn::ArrowFallback { array, offset, .. } => {
+            let arr = array.as_ref();
+            for r in 0..len {
+                out.push(read_arrow_fixed_bits(arr, *offset + r, dt));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalizes `f32` bits for SQL grouping equality (`-0.0 -> +0.0`, all `NaN` identical).
+#[inline]
+pub(crate) fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Canonicalizes `f64` bits for SQL grouping equality (`-0.0 -> +0.0`, all `NaN` identical).
+#[inline]
+pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Downcasts an Arrow array to `$ty` and applies `$f` to `arr.value($idx)`.
+macro_rules! downcast_prim {
+    ($array:expr, $idx:expr, $ty:ty, $f:expr) => {
+        $array
+            .as_any()
+            .downcast_ref::<$ty>()
+            .map(|a| ($f)(a.value($idx)))
+    };
+}
+
+/// Reads element `idx` of a Vortex [`PrimitiveArray`] as signed `Option<i64>`.
+#[inline]
+fn read_prim_i64(array: &PrimitiveArray, idx: usize) -> Option<i64> {
+    match array.ptype() {
+        PType::I8 => Some(i64::from(array.as_slice::<i8>()[idx])),
+        PType::I16 => Some(i64::from(array.as_slice::<i16>()[idx])),
+        PType::I32 => Some(i64::from(array.as_slice::<i32>()[idx])),
+        PType::I64 => Some(array.as_slice::<i64>()[idx]),
+        PType::U8 => Some(i64::from(array.as_slice::<u8>()[idx])),
+        PType::U16 => Some(i64::from(array.as_slice::<u16>()[idx])),
+        PType::U32 => Some(i64::from(array.as_slice::<u32>()[idx])),
+        PType::U64 => Some(array.as_slice::<u64>()[idx].cast_signed()),
+        _ => None,
+    }
+}
+
+/// Reads element `idx` of a Vortex [`PrimitiveArray`] as unsigned `Option<u64>`.
+#[inline]
+fn read_prim_u64(array: &PrimitiveArray, idx: usize) -> Option<u64> {
+    match array.ptype() {
+        PType::U8 => Some(u64::from(array.as_slice::<u8>()[idx])),
+        PType::U16 => Some(u64::from(array.as_slice::<u16>()[idx])),
+        PType::U32 => Some(u64::from(array.as_slice::<u32>()[idx])),
+        PType::U64 => Some(array.as_slice::<u64>()[idx]),
+        _ => read_prim_i64(array, idx).map(i64::cast_unsigned),
+    }
+}
+
+/// Reads element `idx` of a Vortex [`PrimitiveArray`] as `Option<f64>`.
+#[inline]
+fn read_prim_f64(array: &PrimitiveArray, idx: usize) -> Option<f64> {
+    match array.ptype() {
+        PType::I8 => Some(f64::from(array.as_slice::<i8>()[idx])),
+        PType::I16 => Some(f64::from(array.as_slice::<i16>()[idx])),
+        PType::I32 => Some(f64::from(array.as_slice::<i32>()[idx])),
+        PType::I64 => Some(array.as_slice::<i64>()[idx] as f64),
+        PType::U8 => Some(f64::from(array.as_slice::<u8>()[idx])),
+        PType::U16 => Some(f64::from(array.as_slice::<u16>()[idx])),
+        PType::U32 => Some(f64::from(array.as_slice::<u32>()[idx])),
+        PType::U64 => Some(array.as_slice::<u64>()[idx] as f64),
+        PType::F32 => Some(f64::from(array.as_slice::<f32>()[idx])),
+        PType::F64 => Some(array.as_slice::<f64>()[idx]),
+        PType::F16 => None,
+    }
+}
+
+/// Reads raw fixed-width key bits from element `idx` of a Vortex [`PrimitiveArray`].
+#[inline]
+fn read_prim_bits(array: &PrimitiveArray, idx: usize) -> Option<u64> {
+    match array.ptype() {
+        PType::I8 => Some(u64::from(array.as_slice::<i8>()[idx].cast_unsigned())),
+        PType::I16 => Some(u64::from(array.as_slice::<i16>()[idx].cast_unsigned())),
+        PType::I32 => Some(u64::from(array.as_slice::<i32>()[idx].cast_unsigned())),
+        PType::I64 => Some(array.as_slice::<i64>()[idx].cast_unsigned()),
+        PType::U8 => Some(u64::from(array.as_slice::<u8>()[idx])),
+        PType::U16 => Some(u64::from(array.as_slice::<u16>()[idx])),
+        PType::U32 => Some(u64::from(array.as_slice::<u32>()[idx])),
+        PType::U64 => Some(array.as_slice::<u64>()[idx]),
+        PType::F32 => Some(u64::from(canonical_f32_bits(array.as_slice::<f32>()[idx]))),
+        PType::F64 => Some(canonical_f64_bits(array.as_slice::<f64>()[idx])),
+        PType::F16 => None,
+    }
+}
+
+/// Extracts a signed `i64` from a Vortex [`Scalar`] (unwrapping extension scalars).
+#[inline]
+fn scalar_as_i64(scalar: &Scalar) -> Option<i64> {
+    if scalar.is_null() {
+        return None;
+    }
+    scalar.as_primitive_opt()?.as_::<i64>()
+}
+
+/// Extracts an unsigned `u64` from a Vortex [`Scalar`] (unwrapping extension scalars).
+#[inline]
+fn scalar_as_u64(scalar: &Scalar) -> Option<u64> {
+    if scalar.is_null() {
+        return None;
+    }
+    scalar.as_primitive_opt()?.as_::<u64>()
+}
+
+/// Extracts an `f64` from a Vortex [`Scalar`] (unwrapping extension scalars).
+#[inline]
+fn scalar_as_f64(scalar: &Scalar) -> Option<f64> {
+    if scalar.is_null() {
+        return None;
+    }
+    let p = scalar.as_primitive_opt()?;
+    p.as_::<f64>()
+        .or_else(|| p.as_::<u64>().map(|v| v as f64))
+        .or_else(|| p.as_::<i64>().map(|v| v as f64))
+}
+
+/// Extracts raw fixed-width key bits from a Vortex [`Scalar`] (unwrapping extension scalars).
+#[inline]
+fn scalar_as_fixed_bits(scalar: &Scalar, dt: &DataType) -> Option<u64> {
+    if scalar.is_null() {
+        return None;
+    }
+    if matches!(dt, DataType::Boolean) {
+        return scalar.as_bool_opt()?.value().map(u64::from);
+    }
+    let p = scalar.as_primitive_opt()?;
+    match dt {
+        DataType::Int8 => p.as_::<i8>().map(|v| u64::from(v.cast_unsigned())),
+        DataType::Int16 => p.as_::<i16>().map(|v| u64::from(v.cast_unsigned())),
+        DataType::Int32 | DataType::Date32 => p.as_::<i32>().map(|v| u64::from(v.cast_unsigned())),
+        DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
+            p.as_::<i64>().map(i64::cast_unsigned)
+        }
+        DataType::UInt8 => p.as_::<u8>().map(u64::from),
+        DataType::UInt16 => p.as_::<u16>().map(u64::from),
+        DataType::UInt32 => p.as_::<u32>().map(u64::from),
+        DataType::UInt64 => p.as_::<u64>(),
+        DataType::Float32 => p.as_::<f32>().map(|v| u64::from(canonical_f32_bits(v))),
+        DataType::Float64 => p.as_::<f64>().map(canonical_f64_bits),
+        _ => None,
+    }
+}
+
+/// Reads element `idx` of an Arrow [`Array`] as signed `Option<i64>`.
+#[inline]
+fn read_arrow_i64(array: &dyn arrow::array::Array, idx: usize) -> Option<i64> {
+    if array.is_null(idx) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Int8 => downcast_prim!(array, idx, Int8Array, i64::from),
+        DataType::Int16 => downcast_prim!(array, idx, Int16Array, i64::from),
+        DataType::Int32 => downcast_prim!(array, idx, Int32Array, i64::from),
+        DataType::Int64 => downcast_prim!(array, idx, Int64Array, |v| v),
+        DataType::UInt8 => downcast_prim!(array, idx, UInt8Array, i64::from),
+        DataType::UInt16 => downcast_prim!(array, idx, UInt16Array, i64::from),
+        DataType::UInt32 => downcast_prim!(array, idx, UInt32Array, i64::from),
+        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, u64::cast_signed),
+        DataType::Date32 => downcast_prim!(array, idx, Date32Array, i64::from),
+        DataType::Date64 => downcast_prim!(array, idx, Date64Array, |v| v),
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Second, _) => {
+            downcast_prim!(array, idx, TimestampSecondArray, |v| v)
+        }
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, _) => {
+            downcast_prim!(array, idx, TimestampMillisecondArray, |v| v)
+        }
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
+            downcast_prim!(array, idx, TimestampMicrosecondArray, |v| v)
+        }
+        DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
+            downcast_prim!(array, idx, TimestampNanosecondArray, |v| v)
+        }
+        _ => None,
+    }
+}
+
+/// Reads element `idx` of an Arrow [`Array`] as unsigned `Option<u64>`.
+#[inline]
+fn read_arrow_u64(array: &dyn arrow::array::Array, idx: usize) -> Option<u64> {
+    if array.is_null(idx) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::UInt8 => downcast_prim!(array, idx, UInt8Array, u64::from),
+        DataType::UInt16 => downcast_prim!(array, idx, UInt16Array, u64::from),
+        DataType::UInt32 => downcast_prim!(array, idx, UInt32Array, u64::from),
+        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, |v| v),
+        _ => read_arrow_i64(array, idx).map(i64::cast_unsigned),
+    }
+}
+
+/// Reads element `idx` of an Arrow [`Array`] as `Option<f64>`.
+#[inline]
+fn read_arrow_f64(array: &dyn arrow::array::Array, idx: usize) -> Option<f64> {
+    if array.is_null(idx) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Float32 => downcast_prim!(array, idx, Float32Array, f64::from),
+        DataType::Float64 => downcast_prim!(array, idx, Float64Array, |v| v),
+        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, |v| v as f64),
+        _ => read_arrow_i64(array, idx).map(|v| v as f64),
+    }
+}
+
+/// Reads raw fixed-width key bits from element `idx` of an Arrow [`Array`].
+#[inline]
+fn read_arrow_fixed_bits(
+    array: &dyn arrow::array::Array,
+    idx: usize,
+    dt: &DataType,
+) -> Option<u64> {
+    if array.is_null(idx) {
+        return None;
+    }
+    match dt {
+        DataType::Boolean => downcast_prim!(array, idx, BooleanArray, u64::from),
+        DataType::Int8 => {
+            downcast_prim!(array, idx, Int8Array, |v: i8| u64::from(v.cast_unsigned()))
+        }
+        DataType::Int16 => {
+            downcast_prim!(array, idx, Int16Array, |v: i16| u64::from(
+                v.cast_unsigned()
+            ))
+        }
+        DataType::Int32 => {
+            downcast_prim!(array, idx, Int32Array, |v: i32| u64::from(
+                v.cast_unsigned()
+            ))
+        }
+        DataType::Int64 => downcast_prim!(array, idx, Int64Array, i64::cast_unsigned),
+        DataType::UInt8 => downcast_prim!(array, idx, UInt8Array, u64::from),
+        DataType::UInt16 => downcast_prim!(array, idx, UInt16Array, u64::from),
+        DataType::UInt32 => downcast_prim!(array, idx, UInt32Array, u64::from),
+        DataType::UInt64 => downcast_prim!(array, idx, UInt64Array, |v| v),
+        DataType::Date32 => {
+            downcast_prim!(array, idx, Date32Array, |v: i32| u64::from(
+                v.cast_unsigned()
+            ))
+        }
+        DataType::Date64 => downcast_prim!(array, idx, Date64Array, i64::cast_unsigned),
+        DataType::Float32 => {
+            downcast_prim!(array, idx, Float32Array, |v| u64::from(canonical_f32_bits(
+                v
+            )))
+        }
+        DataType::Float64 => downcast_prim!(array, idx, Float64Array, canonical_f64_bits),
+        DataType::Timestamp(_, _) => read_arrow_i64(array, idx).map(i64::cast_unsigned),
+        _ => None,
+    }
+}
+
+/// Reads an optional byte slice from an Arrow string or binary array at `idx`.
+#[inline]
+pub(crate) fn read_arrow_bytes(array: &dyn arrow::array::Array, idx: usize) -> Option<&[u8]> {
+    if array.is_null(idx) {
+        return None;
+    }
+    if let Some(a) = array.as_any().downcast_ref::<StringViewArray>() {
+        Some(a.value(idx).as_bytes())
+    } else if let Some(a) = array.as_any().downcast_ref::<StringArray>() {
+        Some(a.value(idx).as_bytes())
+    } else if let Some(a) = array.as_any().downcast_ref::<LargeStringArray>() {
+        Some(a.value(idx).as_bytes())
+    } else if let Some(a) = array.as_any().downcast_ref::<arrow::array::BinaryArray>() {
+        Some(a.value(idx))
+    } else if let Some(a) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        Some(a.value(idx))
+    } else if let Some(a) = array
+        .as_any()
+        .downcast_ref::<arrow::array::BinaryViewArray>()
+    {
+        Some(a.value(idx))
+    } else {
+        None
+    }
+}

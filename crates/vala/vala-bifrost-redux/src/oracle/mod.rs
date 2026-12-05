@@ -113,7 +113,9 @@ pub fn query_lifecycle_observer_for_test() -> std::sync::Arc<query_stream::Query
 pub(crate) mod session;
 mod tail_discovery;
 pub mod telemetry;
+#[cfg(test)]
 pub(crate) mod vortex_agg;
+pub(crate) mod vortex_engine;
 pub(crate) mod vortex_scan;
 
 use telemetry::{
@@ -3020,7 +3022,7 @@ impl Oracle {
                     self.catalog.objects(),
                     context.data_tenant_id,
                 ) {
-                    let root = vortex_agg::fuse_vortex_aggregates(root);
+                    let root = vortex_engine::fuse_vortex_plans(root);
                     metrics::counter!("oracle_query_row_groups_sized_total")
                         .increment(cached.template.sized_row_groups);
                     #[cfg(feature = "test-support")]
@@ -3182,7 +3184,7 @@ impl Oracle {
             self.planner.put_physical_plan(phys_key, template);
             root = restored;
         }
-        root = vortex_agg::fuse_vortex_aggregates(root);
+        root = vortex_engine::fuse_vortex_plans(root);
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
             root: match explanation {

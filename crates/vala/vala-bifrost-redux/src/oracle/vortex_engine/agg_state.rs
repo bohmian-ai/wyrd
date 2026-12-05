@@ -1,0 +1,1197 @@
+//! Orthogonal composable accumulators (`Final` and `Partial` output schemas)
+//! and Structure-of-Arrays (SoA) native-width [`TypedScatterCol`] buffers.
+//!
+//! Every aggregate function is represented by an [`AggKind`] and backed by a
+//! compact 16-byte [`AccSlot`]. [`AccSlot`] emits both:
+//! - [`AggregateOutputMode::Final`] — final SQL result arrays (`COUNT`, `SUM`,
+//!   `AVG`, `MIN`, `MAX`, `COUNT(DISTINCT)`).
+//! - [`AggregateOutputMode::Partial`] — DataFusion's exact intermediate
+//!   accumulator state arrays so distributed follower pods execute
+//!   `VortexAggregateExec(Partial)` seamlessly underneath the leader's
+//!   `AggregateExec(Final)`.
+//!
+//! During Phase 1 radix scatter, [`ScatterSpec`] deduplicates input columns
+//! across aggregates and scatters each referenced column at its native width
+//! (`u8` validity-only for `COUNT(col)`, `i16`, `i32`, `i64`, `u64`, `f64`, or
+//! `GermanStr`) with a lazily allocated [`NullBufferBuilder`]; `COUNT(*)`
+//! scatters `0 B/row`.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use arrow::array::{ArrayRef, Float64Builder, Int64Builder, NullBufferBuilder, UInt64Builder};
+use arrow::datatypes::{
+    DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+    Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+
+use super::german_str::{GermanStr, StrStore};
+use super::key_layout::{decode_german_str_array, emit_prim_array, emit_timestamp_array};
+use super::vector::{
+    DecodedSegment, WorkerScratch, col_is_valid_row, read_f64_col_row, read_i64_col_row,
+    read_str_col_row, read_u64_col_row,
+};
+
+/// Whether [`VortexAggregateExec`] emits final SQL aggregate values or
+/// DataFusion's intermediate `Partial` accumulator state arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AggregateOutputMode {
+    /// Emit final aggregate result columns (single-node coordinator).
+    Final,
+    /// Emit DataFusion intermediate `Partial` state columns (distributed follower).
+    Partial,
+}
+
+/// Supported orthogonal aggregate operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AggKind {
+    /// `COUNT(*)` or `COUNT(1)`.
+    CountStar,
+    /// `COUNT(col)` (counts non-null values of any column type).
+    Count {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input column data type.
+        input_type: DataType,
+    },
+    /// `SUM(col)` accumulating into `i64`, `u64`, or `f64`.
+    Sum {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input column data type.
+        input_type: DataType,
+        /// Final/partial sum output data type (`Int64`, `UInt64`, or `Float64`).
+        output_type: DataType,
+    },
+    /// `AVG(col)` accumulating `(count: u64, sum: f64)`.
+    Avg {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input column data type.
+        input_type: DataType,
+    },
+    /// `MIN(col)` over numeric, date, or timestamp types.
+    Min {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input/output column data type.
+        data_type: DataType,
+    },
+    /// `MAX(col)` over numeric, date, or timestamp types.
+    Max {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input/output column data type.
+        data_type: DataType,
+    },
+    /// `MIN(col)` over UTF-8 or binary string types.
+    MinBytes {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input/output column data type.
+        data_type: DataType,
+    },
+    /// `MAX(col)` over UTF-8 or binary string types.
+    MaxBytes {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input/output column data type.
+        data_type: DataType,
+    },
+    /// `COUNT(DISTINCT col)` over `Int32`, `Int64`, or string/binary columns.
+    CountDistinct {
+        /// Column index in the scan's needed-column projection.
+        proj_col: usize,
+        /// Input column data type.
+        input_type: DataType,
+    },
+}
+
+impl AggKind {
+    /// Returns `true` when this aggregate uses floating-point accumulation.
+    #[inline]
+    pub(crate) fn is_float(&self) -> bool {
+        match self {
+            Self::Sum { output_type, .. } => {
+                matches!(output_type, DataType::Float64 | DataType::Float32)
+            }
+            Self::Avg { .. } => true,
+            Self::Min { data_type, .. } | Self::Max { data_type, .. } => {
+                matches!(data_type, DataType::Float32 | DataType::Float64)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this aggregate requires unsigned `u64` semantics.
+    #[inline]
+    pub(crate) fn is_unsigned_u64(&self) -> bool {
+        match self {
+            Self::Sum { output_type, .. } => matches!(output_type, DataType::UInt64),
+            Self::Min { data_type, .. } | Self::Max { data_type, .. } => {
+                matches!(data_type, DataType::UInt64)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` when this aggregate is `COUNT(DISTINCT col)`.
+    #[inline]
+    pub(crate) const fn is_count_distinct(&self) -> bool {
+        matches!(self, Self::CountDistinct { .. })
+    }
+
+    /// Returns the number of Arrow output columns emitted by this aggregate in `mode`.
+    #[inline]
+    pub(crate) const fn output_col_count(&self, mode: AggregateOutputMode) -> usize {
+        match (self, mode) {
+            (Self::Avg { .. }, AggregateOutputMode::Partial) => 2,
+            _ => 1,
+        }
+    }
+
+    /// Returns the exact Arrow [`DataType`]s emitted by this aggregate in
+    /// [`AggregateOutputMode::Partial`], used by the planner to validate schema compatibility.
+    pub(crate) fn partial_state_types(&self) -> Vec<DataType> {
+        match self {
+            Self::CountStar | Self::Count { .. } | Self::CountDistinct { .. } => {
+                vec![DataType::Int64]
+            }
+            Self::Sum { output_type, .. } => vec![output_type.clone()],
+            Self::Avg { .. } => vec![DataType::UInt64, DataType::Float64],
+            Self::Min { data_type, .. }
+            | Self::Max { data_type, .. }
+            | Self::MinBytes { data_type, .. }
+            | Self::MaxBytes { data_type, .. } => vec![data_type.clone()],
+        }
+    }
+
+    /// Returns the referenced `proj_col` and its [`ScatterColKind`], or `None`
+    /// when this aggregate requires no scattered input column (`CountStar` or `CountDistinct`).
+    pub(crate) fn scatter_requirement(&self) -> Option<(usize, ScatterColKind)> {
+        match self {
+            Self::CountStar | Self::CountDistinct { .. } => None,
+            Self::Count { proj_col, .. } => Some((*proj_col, ScatterColKind::Bool)),
+            Self::Sum {
+                proj_col,
+                input_type,
+                ..
+            }
+            | Self::Avg {
+                proj_col,
+                input_type,
+            } => Some((*proj_col, ScatterColKind::from_data_type(input_type))),
+            Self::Min {
+                proj_col,
+                data_type,
+            }
+            | Self::Max {
+                proj_col,
+                data_type,
+            }
+            | Self::MinBytes {
+                proj_col,
+                data_type,
+            }
+            | Self::MaxBytes {
+                proj_col,
+                data_type,
+            } => Some((*proj_col, ScatterColKind::from_data_type(data_type))),
+        }
+    }
+}
+
+/// Compact 16-byte accumulator state slot for one `(group, aggregate)` pair.
+///
+/// Encoding by [`AggKind`]:
+/// - `CountStar` / `Count` / `CountDistinct`: `lo = count as u64`, `hi = 0`.
+/// - `Sum` (signed/unsigned int): `lo = sum bits`, `hi = has_val as u64`.
+/// - `Sum` (float): `lo = sum.to_bits()`, `hi = has_val as u64`.
+/// - `Avg`: `lo = sum.to_bits()`, `hi = count as u64`.
+/// - `Min` / `Max` (signed/unsigned int): `lo = val bits`, `hi = has_val as u64`.
+/// - `Min` / `Max` (float): `lo = val.to_bits()`, `hi = has_val as u64`.
+/// - `MinBytes` / `MaxBytes`: `(lo, hi) = GermanStr::to_u64_pair()` (`GermanStr::NULL` when empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AccSlot {
+    /// First 64-bit state word.
+    pub(crate) lo: u64,
+    /// Second 64-bit state word.
+    pub(crate) hi: u64,
+}
+
+impl AccSlot {
+    /// Returns the initial identity accumulator state for `kind`.
+    #[inline]
+    pub(crate) const fn init(kind: &AggKind) -> Self {
+        match kind {
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let (lo, hi) = GermanStr::NULL.to_u64_pair();
+                Self { lo, hi }
+            }
+            _ => Self { lo: 0, hi: 0 },
+        }
+    }
+
+    /// Updates a `CountStar` slot by `delta`.
+    #[inline]
+    pub(crate) fn add_count(&mut self, delta: u64) {
+        self.lo = self.lo.wrapping_add(delta);
+    }
+
+    /// Updates this slot from one row of a [`DecodedSegment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or memory reservation fails.
+    #[inline]
+    pub(crate) fn update_from_segment(
+        &mut self,
+        kind: &AggKind,
+        seg: &DecodedSegment,
+        row: usize,
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        match kind {
+            AggKind::CountStar => {
+                self.lo = self.lo.wrapping_add(1);
+            }
+            AggKind::Count { proj_col, .. } => {
+                if col_is_valid_row(&seg.columns[*proj_col], row, scratch)? {
+                    self.lo = self.lo.wrapping_add(1);
+                }
+            }
+            AggKind::Sum {
+                proj_col,
+                output_type,
+                ..
+            } => match output_type {
+                DataType::Float32 | DataType::Float64 => {
+                    if let Some(v) = read_f64_col_row(
+                        &seg.columns[*proj_col],
+                        row,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                    )? {
+                        self.update_sum_f64(v);
+                    }
+                }
+                DataType::UInt64 => {
+                    if let Some(v) = read_u64_col_row(
+                        &seg.columns[*proj_col],
+                        row,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                    )? {
+                        self.update_sum_u64(v);
+                    }
+                }
+                _ => {
+                    if let Some(v) = read_i64_col_row(
+                        &seg.columns[*proj_col],
+                        row,
+                        scratch.dict_cache,
+                        scratch.ctx,
+                    )? {
+                        self.update_sum_i64(v);
+                    }
+                }
+            },
+            AggKind::Avg { proj_col, .. } => {
+                if let Some(v) = read_f64_col_row(
+                    &seg.columns[*proj_col],
+                    row,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                )? {
+                    self.update_avg_f64(v);
+                }
+            }
+            AggKind::Min {
+                proj_col,
+                data_type,
+            }
+            | AggKind::Max {
+                proj_col,
+                data_type,
+            } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        if let Some(v) = read_f64_col_row(
+                            &seg.columns[*proj_col],
+                            row,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                        )? {
+                            self.update_minmax_f64(v, is_min);
+                        }
+                    }
+                    DataType::UInt64 => {
+                        if let Some(v) = read_u64_col_row(
+                            &seg.columns[*proj_col],
+                            row,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                        )? {
+                            self.update_minmax_u64(v, is_min);
+                        }
+                    }
+                    _ => {
+                        if let Some(v) = read_i64_col_row(
+                            &seg.columns[*proj_col],
+                            row,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                        )? {
+                            self.update_minmax_i64(v, is_min);
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                let (gs, _) = read_str_col_row(&seg.columns[*proj_col], row, scratch)?;
+                if !gs.is_null() {
+                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                    self.update_minmax_bytes(gs, &store, is_min);
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+        }
+        Ok(())
+    }
+
+    /// Updates this slot from a scattered SoA value at `row`.
+    #[inline]
+    pub(crate) fn update_from_scatter(
+        &mut self,
+        kind: &AggKind,
+        scatter_col: Option<&TypedScatterCol>,
+        row: usize,
+        run_len: u64,
+        store: &StrStore<'_>,
+    ) {
+        match kind {
+            AggKind::CountStar => {
+                self.lo = self.lo.wrapping_add(run_len);
+            }
+            AggKind::Count { .. } => {
+                if let Some(col) = scatter_col
+                    && col.is_valid(row)
+                {
+                    self.lo = self.lo.wrapping_add(run_len);
+                }
+            }
+            AggKind::Sum { output_type, .. } => {
+                if let Some(col) = scatter_col {
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = col.get_f64(row) {
+                                self.update_sum_f64(v * (run_len as f64));
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = col.get_u64(row) {
+                                self.update_sum_u64(v.wrapping_mul(run_len));
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = col.get_i64(row) {
+                                self.update_sum_i64(v.wrapping_mul(run_len.cast_signed()));
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::Avg { .. } => {
+                if let Some(col) = scatter_col
+                    && let Some(v) = col.get_f64(row)
+                {
+                    let prev_sum = if self.hi == 0 {
+                        0.0
+                    } else {
+                        f64::from_bits(self.lo)
+                    };
+                    self.lo = (prev_sum + v * (run_len as f64)).to_bits();
+                    self.hi = self.hi.wrapping_add(run_len);
+                }
+            }
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                if let Some(col) = scatter_col {
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = col.get_f64(row) {
+                                self.update_minmax_f64(v, is_min);
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = col.get_u64(row) {
+                                self.update_minmax_u64(v, is_min);
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = col.get_i64(row) {
+                                self.update_minmax_i64(v, is_min);
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                if let Some(col) = scatter_col
+                    && let Some(gs) = col.get_str(row)
+                {
+                    self.update_minmax_bytes(gs, store, is_min);
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+        }
+    }
+
+    /// Merges another partial [`AccSlot`] of the same `kind` into `self`.
+    #[inline]
+    pub(crate) fn merge(&mut self, kind: &AggKind, other: Self, store: &StrStore<'_>) {
+        match kind {
+            AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+                self.lo = self.lo.wrapping_add(other.lo);
+            }
+            AggKind::Sum { output_type, .. } => {
+                if other.hi == 0 {
+                    return;
+                }
+                match output_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        self.update_sum_f64(f64::from_bits(other.lo));
+                    }
+                    DataType::UInt64 => self.update_sum_u64(other.lo),
+                    _ => self.update_sum_i64(other.lo.cast_signed()),
+                }
+            }
+            AggKind::Avg { .. } => {
+                if other.hi == 0 {
+                    return;
+                }
+                let prev = if self.hi == 0 {
+                    0.0
+                } else {
+                    f64::from_bits(self.lo)
+                };
+                self.lo = (prev + f64::from_bits(other.lo)).to_bits();
+                self.hi = self.hi.wrapping_add(other.hi);
+            }
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                if other.hi == 0 {
+                    return;
+                }
+                let is_min = matches!(kind, AggKind::Min { .. });
+                match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        self.update_minmax_f64(f64::from_bits(other.lo), is_min);
+                    }
+                    DataType::UInt64 => self.update_minmax_u64(other.lo, is_min),
+                    _ => self.update_minmax_i64(other.lo.cast_signed(), is_min),
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let gs = GermanStr::from_u64_pair(other.lo, other.hi);
+                if !gs.is_null() {
+                    self.update_minmax_bytes(gs, store, matches!(kind, AggKind::MinBytes { .. }));
+                }
+            }
+        }
+    }
+
+    /// Tags any arena-backed [`GermanStr`] inside `MinBytes`/`MaxBytes` slots
+    /// with `worker_idx` before handing off to Phase 2.
+    #[inline]
+    pub(crate) fn tag_arena_id(&mut self, kind: &AggKind, worker_idx: u16) {
+        if matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. }) {
+            let gs = GermanStr::from_u64_pair(self.lo, self.hi).with_arena_id(worker_idx);
+            let (lo, hi) = gs.to_u64_pair();
+            self.lo = lo;
+            self.hi = hi;
+        }
+    }
+
+    /// Adds signed integer `v` into a `SUM` slot.
+    #[inline]
+    fn update_sum_i64(&mut self, v: i64) {
+        if self.hi == 0 {
+            self.lo = v.cast_unsigned();
+            self.hi = 1;
+        } else {
+            self.lo = self.lo.cast_signed().wrapping_add(v).cast_unsigned();
+        }
+    }
+
+    /// Adds unsigned integer `v` into a `SUM` slot.
+    #[inline]
+    fn update_sum_u64(&mut self, v: u64) {
+        if self.hi == 0 {
+            self.lo = v;
+            self.hi = 1;
+        } else {
+            self.lo = self.lo.wrapping_add(v);
+        }
+    }
+
+    /// Adds floating-point `v` into a `SUM` slot.
+    #[inline]
+    fn update_sum_f64(&mut self, v: f64) {
+        if self.hi == 0 {
+            self.lo = v.to_bits();
+            self.hi = 1;
+        } else {
+            self.lo = (f64::from_bits(self.lo) + v).to_bits();
+        }
+    }
+
+    /// Accumulates one floating-point sample `v` into an `AVG` `(sum, count)` slot.
+    #[inline]
+    fn update_avg_f64(&mut self, v: f64) {
+        let prev = if self.hi == 0 {
+            0.0
+        } else {
+            f64::from_bits(self.lo)
+        };
+        self.lo = (prev + v).to_bits();
+        self.hi = self.hi.wrapping_add(1);
+    }
+
+    /// Updates a signed integer `MIN`/`MAX` slot with `v`.
+    #[inline]
+    fn update_minmax_i64(&mut self, v: i64, is_min: bool) {
+        let replace = if self.hi == 0 {
+            true
+        } else if is_min {
+            v < self.lo.cast_signed()
+        } else {
+            v > self.lo.cast_signed()
+        };
+        if replace {
+            self.lo = v.cast_unsigned();
+            self.hi = 1;
+        }
+    }
+
+    /// Updates an unsigned integer `MIN`/`MAX` slot with `v`.
+    #[inline]
+    fn update_minmax_u64(&mut self, v: u64, is_min: bool) {
+        let replace = if self.hi == 0 {
+            true
+        } else if is_min {
+            v < self.lo
+        } else {
+            v > self.lo
+        };
+        if replace {
+            self.lo = v;
+            self.hi = 1;
+        }
+    }
+
+    /// Updates a floating-point `MIN`/`MAX` slot with `v` using `f64::total_cmp`.
+    #[inline]
+    fn update_minmax_f64(&mut self, v: f64, is_min: bool) {
+        let target = if is_min {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        if self.hi == 0 || v.total_cmp(&f64::from_bits(self.lo)) == target {
+            self.lo = v.to_bits();
+            self.hi = 1;
+        }
+    }
+
+    /// Updates a string/binary `MIN`/`MAX` slot with `gs`.
+    #[inline]
+    fn update_minmax_bytes(&mut self, gs: GermanStr, store: &StrStore<'_>, is_min: bool) {
+        let cur = GermanStr::from_u64_pair(self.lo, self.hi);
+        let target = if is_min {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        };
+        if cur.is_null() || store.cmp_non_null(gs, cur) == target {
+            let (lo, hi) = gs.to_u64_pair();
+            self.lo = lo;
+            self.hi = hi;
+        }
+    }
+
+    /// Evaluates this slot to a signed `Option<i64>` for Top-K comparison.
+    #[inline]
+    pub(crate) fn final_i64_opt(self, kind: &AggKind) -> Option<i64> {
+        match kind {
+            AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+                Some(self.lo.cast_signed())
+            }
+            AggKind::Sum { .. } | AggKind::Min { .. } | AggKind::Max { .. } => {
+                (self.hi != 0).then_some(self.lo.cast_signed())
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates this slot to an unsigned `Option<u64>` for Top-K comparison.
+    #[inline]
+    pub(crate) fn final_u64_opt(self, kind: &AggKind) -> Option<u64> {
+        match kind {
+            AggKind::Sum { .. } | AggKind::Min { .. } | AggKind::Max { .. } => {
+                (self.hi != 0).then_some(self.lo)
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates this slot to a final `Option<f64>` for float Top-K comparison.
+    #[inline]
+    pub(crate) fn final_f64_opt(self, kind: &AggKind) -> Option<f64> {
+        match kind {
+            AggKind::Sum { .. } | AggKind::Min { .. } | AggKind::Max { .. } => {
+                (self.hi != 0).then_some(f64::from_bits(self.lo))
+            }
+            AggKind::Avg { .. } => {
+                (self.hi != 0).then(|| f64::from_bits(self.lo) / (self.hi as f64))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Emits Arrow output array(s) for aggregate `agg_idx` across `num_groups`
+/// stored in row-major `slots` (`slots[group * num_aggs + agg_idx]`).
+///
+/// Supports both [`AggregateOutputMode::Final`] and [`AggregateOutputMode::Partial`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if UTF-8 decoding fails.
+pub(crate) fn emit_agg_arrays(
+    kind: &AggKind,
+    mode: AggregateOutputMode,
+    slots: &[AccSlot],
+    num_groups: usize,
+    num_aggs: usize,
+    agg_idx: usize,
+    store: &StrStore<'_>,
+) -> DataFusionResult<Vec<ArrayRef>> {
+    let get = |g: usize| slots[g * num_aggs + agg_idx];
+    match kind {
+        AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+            let mut b = Int64Builder::with_capacity(num_groups);
+            for g in 0..num_groups {
+                b.append_value(get(g).lo.cast_signed());
+            }
+            Ok(vec![Arc::new(b.finish())])
+        }
+        AggKind::Sum { output_type, .. } => match output_type {
+            DataType::Int64 => Ok(vec![emit_prim_array::<Int64Type>(num_groups, |g| {
+                let s = get(g);
+                (s.hi != 0).then_some(s.lo.cast_signed())
+            })]),
+            DataType::UInt64 => Ok(vec![emit_prim_array::<UInt64Type>(num_groups, |g| {
+                let s = get(g);
+                (s.hi != 0).then_some(s.lo)
+            })]),
+            DataType::Float64 => Ok(vec![emit_prim_array::<Float64Type>(num_groups, |g| {
+                let s = get(g);
+                (s.hi != 0).then_some(f64::from_bits(s.lo))
+            })]),
+            other => Err(DataFusionError::Execution(format!(
+                "unsupported SUM output type: {other:?}"
+            ))),
+        },
+        AggKind::Avg { .. } => match mode {
+            AggregateOutputMode::Final => {
+                let mut b = Float64Builder::with_capacity(num_groups);
+                for g in 0..num_groups {
+                    let s = get(g);
+                    b.append_option((s.hi != 0).then(|| f64::from_bits(s.lo) / (s.hi as f64)));
+                }
+                Ok(vec![Arc::new(b.finish())])
+            }
+            AggregateOutputMode::Partial => {
+                // DataFusion Avg::state_fields = [count: UInt64, sum: Float64].
+                // When count == 0, emit NULL for both count and sum so DataFusion's
+                // AvgGroupsAccumulator::merge_batch yields NULL (never 0.0 / 0.0 = NaN).
+                let mut cnt = UInt64Builder::with_capacity(num_groups);
+                let mut sum = Float64Builder::with_capacity(num_groups);
+                for g in 0..num_groups {
+                    let s = get(g);
+                    if s.hi == 0 {
+                        cnt.append_null();
+                        sum.append_null();
+                    } else {
+                        cnt.append_value(s.hi);
+                        sum.append_value(f64::from_bits(s.lo));
+                    }
+                }
+                Ok(vec![Arc::new(cnt.finish()), Arc::new(sum.finish())])
+            }
+        },
+        AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+            Ok(vec![emit_typed_minmax(data_type, num_groups, get)?])
+        }
+        AggKind::MinBytes { data_type, .. } | AggKind::MaxBytes { data_type, .. } => {
+            let strs: Vec<GermanStr> = (0..num_groups)
+                .map(|g| {
+                    let s = get(g);
+                    GermanStr::from_u64_pair(s.lo, s.hi)
+                })
+                .collect();
+            Ok(vec![decode_german_str_array(data_type, &strs, store)?])
+        }
+    }
+}
+
+/// Decodes a numeric/date/timestamp `MIN`/`MAX` slot sequence into a typed Arrow array.
+fn emit_typed_minmax(
+    dt: &DataType,
+    num_groups: usize,
+    get: impl Fn(usize) -> AccSlot,
+) -> DataFusionResult<ArrayRef> {
+    let opt_slot = |g: usize| {
+        let s = get(g);
+        (s.hi != 0).then_some(s.lo)
+    };
+    match dt {
+        DataType::Int8 => Ok(emit_prim_array::<Int8Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| i8::try_from(lo.cast_signed()).unwrap_or(0))
+        })),
+        DataType::Int16 => Ok(emit_prim_array::<Int16Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| i16::try_from(lo.cast_signed()).unwrap_or(0))
+        })),
+        DataType::Int32 => Ok(emit_prim_array::<Int32Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| i32::try_from(lo.cast_signed()).unwrap_or(0))
+        })),
+        DataType::Int64 => Ok(emit_prim_array::<Int64Type>(num_groups, |g| {
+            opt_slot(g).map(u64::cast_signed)
+        })),
+        DataType::UInt8 => Ok(emit_prim_array::<UInt8Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| lo.to_le_bytes()[0])
+        })),
+        DataType::UInt16 => Ok(emit_prim_array::<UInt16Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| {
+                let bs = lo.to_le_bytes();
+                u16::from_le_bytes([bs[0], bs[1]])
+            })
+        })),
+        DataType::UInt32 => Ok(emit_prim_array::<UInt32Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| {
+                let bs = lo.to_le_bytes();
+                u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])
+            })
+        })),
+        DataType::UInt64 => Ok(emit_prim_array::<UInt64Type>(num_groups, opt_slot)),
+        DataType::Float32 => Ok(emit_prim_array::<Float32Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "f64 MIN/MAX state narrowed back to original Float32 column type"
+                )]
+                let v = f64::from_bits(lo) as f32;
+                v
+            })
+        })),
+        DataType::Float64 => Ok(emit_prim_array::<Float64Type>(num_groups, |g| {
+            opt_slot(g).map(f64::from_bits)
+        })),
+        DataType::Date32 => Ok(emit_prim_array::<Date32Type>(num_groups, |g| {
+            opt_slot(g).map(|lo| i32::try_from(lo.cast_signed()).unwrap_or(0))
+        })),
+        DataType::Date64 => Ok(emit_prim_array::<Date64Type>(num_groups, |g| {
+            opt_slot(g).map(u64::cast_signed)
+        })),
+        DataType::Timestamp(TimeUnit::Second, tz) => Ok(
+            emit_timestamp_array::<TimestampSecondType>(num_groups, tz.clone(), |g| {
+                opt_slot(g).map(u64::cast_signed)
+            }),
+        ),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            Ok(emit_timestamp_array::<TimestampMillisecondType>(
+                num_groups,
+                tz.clone(),
+                |g| opt_slot(g).map(u64::cast_signed),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            Ok(emit_timestamp_array::<TimestampMicrosecondType>(
+                num_groups,
+                tz.clone(),
+                |g| opt_slot(g).map(u64::cast_signed),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            Ok(emit_timestamp_array::<TimestampNanosecondType>(
+                num_groups,
+                tz.clone(),
+                |g| opt_slot(g).map(u64::cast_signed),
+            ))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported MIN/MAX output type: {other:?}"
+        ))),
+    }
+}
+
+/// Native physical storage width for one scattered SoA column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScatterColKind {
+    /// 1-byte validity-only flag (`0` = null, `1` = non-null) for `COUNT(col)`
+    /// on any Arrow type (bool, decimal, string, numeric) without copying bytes.
+    Bool,
+    /// 2-byte signed integer (`Int8`, `Int16`, `UInt8`).
+    I16,
+    /// 4-byte signed integer (`Int32`, `UInt16`, `Date32`).
+    I32,
+    /// 8-byte signed integer (`Int64`, `UInt32`, `Date64`, `Timestamp`).
+    I64,
+    /// 8-byte unsigned integer (`UInt64`).
+    U64,
+    /// 8-byte floating-point (`Float32`, `Float64`).
+    F64,
+    /// 16-byte [`GermanStr`] (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, etc.).
+    Str,
+}
+
+impl ScatterColKind {
+    /// Selects the narrowest native scatter width for `dt`.
+    #[inline]
+    pub(crate) const fn from_data_type(dt: &DataType) -> Self {
+        match dt {
+            DataType::Int8 | DataType::Int16 | DataType::UInt8 => Self::I16,
+            DataType::Int32 | DataType::UInt16 | DataType::Date32 => Self::I32,
+            DataType::UInt64 => Self::U64,
+            DataType::Float32 | DataType::Float64 => Self::F64,
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => Self::Str,
+            _ => Self::I64,
+        }
+    }
+}
+
+/// Deduplicated SoA scatter column descriptor shared by Phase 1 and Phase 2.
+#[derive(Debug, Clone)]
+pub(crate) struct ScatterSpec {
+    /// Unique `(proj_col, ScatterColKind)` columns to scatter (`empty` for `COUNT(*)`).
+    pub(crate) cols: Vec<(usize, ScatterColKind)>,
+    /// For each `AggKind` in `aggs`, the index in `self.cols` (or `None` for `CountStar`/`CountDistinct`).
+    pub(crate) agg_to_col: Vec<Option<usize>>,
+}
+
+impl ScatterSpec {
+    /// Builds a deduplicated [`ScatterSpec`] from `aggs`.
+    ///
+    /// A validity-only `COUNT(col)` ([`ScatterColKind::Bool`]) shares any richer
+    /// scatter column already present for the same `proj_col`, and is upgraded
+    /// in place if a subsequent aggregate needs the typed values of `proj_col`.
+    #[must_use]
+    pub(crate) fn build(aggs: &[AggKind]) -> Self {
+        let mut cols: Vec<(usize, ScatterColKind)> = Vec::new();
+        let mut agg_to_col = Vec::with_capacity(aggs.len());
+        for agg in aggs {
+            if let Some((proj_col, kind)) = agg.scatter_requirement() {
+                if kind == ScatterColKind::Bool {
+                    if let Some(pos) = cols.iter().position(|(p, _)| *p == proj_col) {
+                        agg_to_col.push(Some(pos));
+                    } else {
+                        let pos = cols.len();
+                        cols.push((proj_col, kind));
+                        agg_to_col.push(Some(pos));
+                    }
+                } else if let Some(pos) = cols.iter().position(|c| *c == (proj_col, kind)) {
+                    agg_to_col.push(Some(pos));
+                } else if let Some(pos) = cols
+                    .iter()
+                    .position(|&(p, k)| p == proj_col && k == ScatterColKind::Bool)
+                {
+                    cols[pos].1 = kind;
+                    agg_to_col.push(Some(pos));
+                } else {
+                    let pos = cols.len();
+                    cols.push((proj_col, kind));
+                    agg_to_col.push(Some(pos));
+                }
+            } else {
+                agg_to_col.push(None);
+            }
+        }
+        Self { cols, agg_to_col }
+    }
+
+    /// Returns the number of scattered input columns (`0` for `COUNT(*)` / `DISTINCT`).
+    #[inline]
+    pub(crate) fn num_cols(&self) -> usize {
+        self.cols.len()
+    }
+
+    /// Allocates empty [`TypedScatterCol`] vectors matching `self.cols`.
+    pub(crate) fn new_empty_cols(&self) -> Vec<TypedScatterCol> {
+        self.cols
+            .iter()
+            .map(|&(_, kind)| TypedScatterCol::new(kind))
+            .collect()
+    }
+}
+
+/// Generic compact vector paired with a lazily allocated validity bitmap.
+///
+/// When no `NULL` is observed, `nulls` stays `None` (zero extra memory or bitmap work).
+pub(crate) struct NullableVec<T> {
+    /// Packed values (`T::default()` at null positions).
+    values: Vec<T>,
+    /// Lazily allocated validity bitmap.
+    nulls: Option<NullBufferBuilder>,
+}
+
+impl<T: Copy + Default> NullableVec<T> {
+    /// Creates an empty [`NullableVec`].
+    #[must_use]
+    const fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            nulls: None,
+        }
+    }
+
+    /// Returns estimated heap bytes retained by this vector and its null bitmap.
+    fn allocated_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<T>()
+            + self.nulls.as_ref().map_or(0, |n| n.len().div_ceil(8))
+    }
+
+    /// Appends an optional value, initializing `nulls` lazily on the first `None`.
+    #[inline]
+    fn push_opt(&mut self, opt: Option<T>) {
+        if let Some(v) = opt {
+            if let Some(nb) = self.nulls.as_mut() {
+                nb.append_non_null();
+            }
+            self.values.push(v);
+        } else {
+            let nb = self.nulls.get_or_insert_with(|| {
+                let mut b = NullBufferBuilder::new(self.values.len() + 64);
+                b.append_n_non_nulls(self.values.len());
+                b
+            });
+            nb.append_null();
+            self.values.push(T::default());
+        }
+    }
+
+    /// Returns `true` when `row` is non-null.
+    #[inline]
+    fn is_valid(&self, row: usize) -> bool {
+        self.nulls.as_ref().is_none_or(|b| b.is_valid(row))
+    }
+
+    /// Reads `row` as `Option<T>`.
+    #[inline]
+    fn get(&self, row: usize) -> Option<T> {
+        self.is_valid(row).then(|| self.values[row])
+    }
+
+    /// Copies row `src_row` from `src` into `self`.
+    #[inline]
+    fn push_from(&mut self, src: &Self, src_row: usize) {
+        self.push_opt(src.get(src_row));
+    }
+}
+
+/// Structure-of-Arrays (SoA) native-width scatter buffer with lazy validity tracking.
+pub(crate) enum TypedScatterCol {
+    /// 1-byte validity-only column (`0` = null, `1` = valid).
+    Bool(Vec<u8>),
+    /// 2-byte signed integer column.
+    I16(NullableVec<i16>),
+    /// 4-byte signed integer column.
+    I32(NullableVec<i32>),
+    /// 8-byte signed integer column.
+    I64(NullableVec<i64>),
+    /// 8-byte unsigned integer column.
+    U64(NullableVec<u64>),
+    /// 8-byte floating-point column.
+    F64(NullableVec<f64>),
+    /// 16-byte [`GermanStr`] column (`GermanStr::NULL` encodes null natively).
+    Str(Vec<GermanStr>),
+}
+
+impl TypedScatterCol {
+    /// Creates an empty [`TypedScatterCol`] of `kind`.
+    #[must_use]
+    pub(crate) fn new(kind: ScatterColKind) -> Self {
+        match kind {
+            ScatterColKind::Bool => Self::Bool(Vec::new()),
+            ScatterColKind::I16 => Self::I16(NullableVec::new()),
+            ScatterColKind::I32 => Self::I32(NullableVec::new()),
+            ScatterColKind::I64 => Self::I64(NullableVec::new()),
+            ScatterColKind::U64 => Self::U64(NullableVec::new()),
+            ScatterColKind::F64 => Self::F64(NullableVec::new()),
+            ScatterColKind::Str => Self::Str(Vec::new()),
+        }
+    }
+
+    /// Returns estimated heap bytes reserved by this column.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Bool(v) => v.capacity(),
+            Self::I16(v) => v.allocated_bytes(),
+            Self::I32(v) => v.allocated_bytes(),
+            Self::I64(v) => v.allocated_bytes(),
+            Self::U64(v) => v.allocated_bytes(),
+            Self::F64(v) => v.allocated_bytes(),
+            Self::Str(v) => v.capacity() * size_of::<GermanStr>(),
+        }
+    }
+
+    /// Appends one row from `seg.columns[proj_col]` at `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    #[inline]
+    pub(crate) fn push_from_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        proj_col: usize,
+        row: usize,
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Bool(v) => {
+                v.push(u8::from(col_is_valid_row(
+                    &seg.columns[proj_col],
+                    row,
+                    scratch,
+                )?));
+            }
+            Self::I16(v) => {
+                let opt =
+                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
+                v.push_opt(opt.map(|x| i16::try_from(x).unwrap_or(0)));
+            }
+            Self::I32(v) => {
+                let opt =
+                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
+                v.push_opt(opt.map(|x| i32::try_from(x).unwrap_or(0)));
+            }
+            Self::I64(v) => {
+                let opt =
+                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
+                v.push_opt(opt);
+            }
+            Self::U64(v) => {
+                let opt =
+                    read_u64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
+                v.push_opt(opt);
+            }
+            Self::F64(v) => {
+                let opt =
+                    read_f64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
+                v.push_opt(opt);
+            }
+            Self::Str(v) => {
+                let (gs, _) = read_str_col_row(&seg.columns[proj_col], row, scratch)?;
+                v.push(gs);
+            }
+        }
+        Ok(())
+    }
+
+    /// Copies row `src_row` from `src` into `self` (used during Phase 2 sub-bucket scatter).
+    #[inline]
+    pub(crate) fn push_from_col(&mut self, src: &Self, src_row: usize) {
+        match (self, src) {
+            (Self::Bool(dst), Self::Bool(s)) => dst.push(s[src_row]),
+            (Self::I16(dst), Self::I16(s)) => dst.push_from(s, src_row),
+            (Self::I32(dst), Self::I32(s)) => dst.push_from(s, src_row),
+            (Self::I64(dst), Self::I64(s)) => dst.push_from(s, src_row),
+            (Self::U64(dst), Self::U64(s)) => dst.push_from(s, src_row),
+            (Self::F64(dst), Self::F64(s)) => dst.push_from(s, src_row),
+            (Self::Str(dst), Self::Str(s)) => dst.push(s[src_row]),
+            _ => unreachable!("mismatched TypedScatterCol kinds"),
+        }
+    }
+
+    /// Tags any arena-backed [`GermanStr`] values in this column with `worker_idx`.
+    pub(crate) fn tag_arena_id(&mut self, worker_idx: u16) {
+        if let Self::Str(values) = self {
+            for v in values.iter_mut() {
+                *v = v.with_arena_id(worker_idx);
+            }
+        }
+    }
+
+    /// Returns `true` when `row` is non-null.
+    #[inline]
+    pub(crate) fn is_valid(&self, row: usize) -> bool {
+        match self {
+            Self::Bool(v) => v[row] != 0,
+            Self::I16(v) => v.is_valid(row),
+            Self::I32(v) => v.is_valid(row),
+            Self::I64(v) => v.is_valid(row),
+            Self::U64(v) => v.is_valid(row),
+            Self::F64(v) => v.is_valid(row),
+            Self::Str(v) => !v[row].is_null(),
+        }
+    }
+
+    /// Reads `row` as `Option<i64>`.
+    #[inline]
+    pub(crate) fn get_i64(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::I16(v) => v.get(row).map(i64::from),
+            Self::I32(v) => v.get(row).map(i64::from),
+            Self::I64(v) => v.get(row),
+            Self::U64(v) => v.get(row).map(u64::cast_signed),
+            Self::Bool(_) | Self::F64(_) | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<u64>`.
+    #[inline]
+    pub(crate) fn get_u64(&self, row: usize) -> Option<u64> {
+        match self {
+            Self::U64(v) => v.get(row),
+            Self::I16(v) => v.get(row).and_then(|x| u64::try_from(x).ok()),
+            Self::I32(v) => v.get(row).and_then(|x| u64::try_from(x).ok()),
+            Self::I64(v) => v.get(row).map(i64::cast_unsigned),
+            Self::Bool(_) | Self::F64(_) | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<f64>`.
+    #[inline]
+    pub(crate) fn get_f64(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::I16(v) => v.get(row).map(f64::from),
+            Self::I32(v) => v.get(row).map(f64::from),
+            Self::I64(v) => v.get(row).map(|x| x as f64),
+            Self::U64(v) => v.get(row).map(|x| x as f64),
+            Self::F64(v) => v.get(row),
+            Self::Bool(_) | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<GermanStr>` (non-null).
+    #[inline]
+    pub(crate) fn get_str(&self, row: usize) -> Option<GermanStr> {
+        match self {
+            Self::Str(v) => {
+                let g = v[row];
+                (!g.is_null()).then_some(g)
+            }
+            _ => None,
+        }
+    }
+}

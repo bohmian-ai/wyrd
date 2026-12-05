@@ -425,6 +425,26 @@ impl OracleQueryScanStats {
         self.files_scanned = self.files_scanned.saturating_sub(self.pruning.files_pruned);
     }
 
+    /// Records partition count, planned file paths, and optional local metrics
+    /// from one [`FileScanConfig`].
+    fn record_file_scan_config(config: &FileScanConfig, local_metrics: bool, stats: &mut Self) {
+        stats.partitions_scanned = stats
+            .partitions_scanned
+            .saturating_add(config.file_groups.len() as u64);
+        stats.planned_files.extend(
+            config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .map(|file| file.object_meta.location.clone()),
+        );
+        if local_metrics {
+            stats
+                .physical_metrics
+                .push(config.file_source.metrics().clone());
+        }
+    }
+
     /// Visits each physical node exactly once, accumulating leaf scan evidence.
     ///
     /// A network boundary returns its stage plan as a child, and a split leaf
@@ -437,39 +457,14 @@ impl OracleQueryScanStats {
         if let Some(source) = plan.downcast_ref::<DataSourceExec>()
             && let Some(config) = source.data_source().downcast_ref::<FileScanConfig>()
         {
-            stats.partitions_scanned = stats
-                .partitions_scanned
-                .saturating_add(config.file_groups.len() as u64);
-            stats.planned_files.extend(
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .map(|file| file.object_meta.location.clone()),
-            );
-            if local_metrics {
-                stats
-                    .physical_metrics
-                    .push(config.file_source.metrics().clone());
-            }
+            Self::record_file_scan_config(config, local_metrics, stats);
         }
+        #[cfg(test)]
         if let Some(fused) = plan.downcast_ref::<super::vortex_agg::VortexAggregateExec>() {
-            let config = fused.file_scan_config();
-            stats.partitions_scanned = stats
-                .partitions_scanned
-                .saturating_add(config.file_groups.len() as u64);
-            stats.planned_files.extend(
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .map(|file| file.object_meta.location.clone()),
-            );
-            if local_metrics {
-                stats
-                    .physical_metrics
-                    .push(config.file_source.metrics().clone());
-            }
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
+        if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
         if let Some(source) = plan.downcast_ref::<LiveScribeExec>() {
             stats.remote_handles.push(Arc::clone(source.scan_metrics()));

@@ -450,6 +450,129 @@ impl AccSlot {
         Ok(())
     }
 
+    /// Updates this slot with a pre-aggregated dictionary value at index `code`
+    /// occurring `run_len` times (used by Same-Dict Co-Pre-Aggregation in Phase 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    #[inline]
+    pub(crate) fn update_from_dict_entry(
+        &mut self,
+        kind: &AggKind,
+        seg: &DecodedSegment,
+        code: usize,
+        run_len: u64,
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        match kind {
+            AggKind::CountStar => {
+                self.lo = self.lo.wrapping_add(run_len);
+            }
+            AggKind::Count { proj_col, .. } => {
+                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
+                    let valid = if matches!(
+                        values.dtype(),
+                        vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
+                    ) {
+                        scratch.get_or_decode_str(values)?.is_valid(code)
+                    } else {
+                        scratch
+                            .dict_cache
+                            .get_or_decode_prim(values, scratch.ctx)?
+                            .is_valid(code)
+                    };
+                    if valid {
+                        self.lo = self.lo.wrapping_add(run_len);
+                    }
+                }
+            }
+            AggKind::Sum {
+                proj_col,
+                output_type,
+                ..
+            } => {
+                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
+                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = cached.get_f64(code) {
+                                self.update_sum_f64(v * (run_len as f64));
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = cached.get_u64(code) {
+                                self.update_sum_u64(v.wrapping_mul(run_len));
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = cached.get_i64(code) {
+                                self.update_sum_i64(v.wrapping_mul(run_len.cast_signed()));
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::Avg { proj_col, .. } => {
+                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
+                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                    if let Some(v) = cached.get_f64(code) {
+                        let prev = if self.hi == 0 {
+                            0.0
+                        } else {
+                            f64::from_bits(self.lo)
+                        };
+                        self.lo = (prev + v * (run_len as f64)).to_bits();
+                        self.hi = self.hi.wrapping_add(run_len);
+                    }
+                }
+            }
+            AggKind::Min {
+                proj_col,
+                data_type,
+            }
+            | AggKind::Max {
+                proj_col,
+                data_type,
+            } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
+                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = cached.get_f64(code) {
+                                self.update_minmax_f64(v, is_min);
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = cached.get_u64(code) {
+                                self.update_minmax_u64(v, is_min);
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = cached.get_i64(code) {
+                                self.update_minmax_i64(v, is_min);
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
+                    let hasher = scratch.hasher;
+                    let (gs, _) = scratch.get_or_decode_str(values)?.resolve(code, hasher);
+                    if !gs.is_null() {
+                        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                        self.update_minmax_bytes(gs, &store, is_min);
+                    }
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+        }
+        Ok(())
+    }
+
     /// Updates this slot from one row of a [`DecodedSegment`].
     ///
     /// # Errors
@@ -1180,6 +1303,12 @@ impl<T: Copy + Default> NullableVec<T> {
             + self.nulls.as_ref().map_or(0, |n| n.len().div_ceil(8))
     }
 
+    /// Reserves capacity for at least `additional` more elements.
+    #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.values.reserve(additional);
+    }
+
     /// Appends a known non-null value (zero null-bitmap overhead when no nulls exist).
     #[inline]
     fn push_non_null(&mut self, v: T) {
@@ -1220,10 +1349,15 @@ impl<T: Copy + Default> NullableVec<T> {
         self.is_valid(row).then(|| self.values[row])
     }
 
-    /// Copies row `src_row` from `src` into `self`.
+    /// Copies row `src_row` from `src` into `self` with a fast zero-branch path
+    /// when `src` contains no nulls.
     #[inline]
     fn push_from(&mut self, src: &Self, src_row: usize) {
-        self.push_opt(src.get(src_row));
+        if let Some(sn) = &src.nulls {
+            self.push_opt(sn.is_valid(src_row).then(|| src.values[src_row]));
+        } else {
+            self.push_non_null(src.values[src_row]);
+        }
     }
 }
 
@@ -1257,6 +1391,20 @@ impl TypedScatterCol {
             ScatterColKind::U64 => Self::U64(NullableVec::new()),
             ScatterColKind::F64 => Self::F64(NullableVec::new()),
             ScatterColKind::Str => Self::Str(Vec::new()),
+        }
+    }
+
+    /// Reserves capacity for at least `additional` more rows.
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::Bool(v) => v.reserve(additional),
+            Self::I16(v) => v.reserve(additional),
+            Self::I32(v) => v.reserve(additional),
+            Self::I64(v) => v.reserve(additional),
+            Self::U64(v) => v.reserve(additional),
+            Self::F64(v) => v.reserve(additional),
+            Self::Str(v) => v.reserve(additional),
         }
     }
 

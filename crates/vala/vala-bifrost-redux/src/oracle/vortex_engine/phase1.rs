@@ -477,6 +477,48 @@ impl<K: GroupKey> WorkerKeyState<K> {
         Ok(())
     }
 
+    /// Ingests one pre-aggregated dictionary code run `(key, hash, code, count)`
+    /// into the worker's L2 table (flushing to `flushed_parts` if L2 fills),
+    /// updating every aggregate slot from the same dictionary at `code`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn ingest_same_dict_code_run(
+        &mut self,
+        key_hash: (K, u64),
+        code: Option<usize>,
+        count: u64,
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        let (key, hash) = key_hash;
+        if count == 0 {
+            return Ok(());
+        }
+        let slot_idx = self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+        if self.num_aggs > 0 {
+            let base = slot_idx * self.num_aggs;
+            if let Some(c) = code {
+                for (ai, kind) in aggs.iter().enumerate() {
+                    self.l2_accs[base + ai].update_from_dict_entry(kind, seg, c, count, scratch)?;
+                }
+            } else {
+                // Null dictionary code: only CountStar increments; all other aggs ignore NULL.
+                for (ai, kind) in aggs.iter().enumerate() {
+                    if matches!(kind, AggKind::CountStar) {
+                        self.l2_accs[base + ai].add_count(count);
+                    }
+                }
+            }
+        }
+        if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+            self.flush_l2_to_parts();
+        }
+        Ok(())
+    }
+
     /// Ingests a pre-aggregated run `(key, hash, count)` for count-star / empty
     /// aggregates (used by L1 single-column dictionary code pre-aggregation).
     #[inline]
@@ -858,9 +900,9 @@ impl WorkerState {
                 })?;
             }
             (Self::GermanStr(state), KeyLayout::GermanStr(schema)) => {
-                // Fast L1 dict-code pre-aggregation for `GROUP BY dict_str` with CountStar/empty aggs.
-                let is_count_star_only = aggs.iter().all(|a| matches!(a, AggKind::CountStar));
-                if is_count_star_only
+                // Fast L1 dict-code pre-aggregation (both CountStar-only and Same-Dict
+                // Co-Pre-Aggregation where all aggregate inputs share the key's Dict codes!).
+                if state.distinct_streams.is_empty()
                     && let VortexColumn::Dict {
                         codes,
                         codes_validity,
@@ -869,66 +911,91 @@ impl WorkerState {
                         ..
                     } = &seg.columns[schema.proj_col]
                 {
-                    let off = *offset;
-                    let hasher = scratch.hasher;
-                    let cached = scratch.get_or_decode_str(values)?;
-                    let dict_len = cached.len();
-                    if dict_len <= 65_536 {
-                        if bufs.dict_counts.len() < dict_len {
-                            bufs.dict_counts.resize(dict_len, 0);
-                        }
-                        bufs.active_codes.clear();
-                        let mut null_count = 0u64;
-                        if codes_validity.all_true() {
-                            for r in 0..seg.len {
-                                let code = read_dict_code(codes, off + r);
-                                if bufs.dict_counts[code] == 0 {
-                                    bufs.active_codes
-                                        .push(u32::try_from(code).expect("dict code fits in u32"));
-                                }
-                                bufs.dict_counts[code] += 1;
+                    let is_count_star_only = aggs.iter().all(|a| matches!(a, AggKind::CountStar));
+                    let all_same_dict = !is_count_star_only
+                        && aggs_share_same_dict(aggs, seg, codes, *offset, codes_validity);
+                    if is_count_star_only || all_same_dict {
+                        let off = *offset;
+                        let hasher = scratch.hasher;
+                        let dict_len = scratch.get_or_decode_str(values)?.len();
+                        let max_dict = if is_count_star_only { 65_536 } else { 32_768 };
+                        if dict_len <= max_dict {
+                            if bufs.dict_counts.len() < dict_len {
+                                bufs.dict_counts.resize(dict_len, 0);
                             }
-                        } else {
-                            for r in 0..seg.len {
-                                let idx = off + r;
-                                if codes_validity.value(idx) {
-                                    let code = read_dict_code(codes, idx);
+                            bufs.active_codes.clear();
+                            let mut null_count = 0u64;
+                            if codes_validity.all_true() {
+                                for r in 0..seg.len {
+                                    let code = read_dict_code(codes, off + r);
                                     if bufs.dict_counts[code] == 0 {
                                         bufs.active_codes.push(
                                             u32::try_from(code).expect("dict code fits in u32"),
                                         );
                                     }
                                     bufs.dict_counts[code] += 1;
-                                } else {
-                                    null_count += 1;
+                                }
+                            } else {
+                                for r in 0..seg.len {
+                                    let idx = off + r;
+                                    if codes_validity.value(idx) {
+                                        let code = read_dict_code(codes, idx);
+                                        if bufs.dict_counts[code] == 0 {
+                                            bufs.active_codes.push(
+                                                u32::try_from(code).expect("dict code fits in u32"),
+                                            );
+                                        }
+                                        bufs.dict_counts[code] += 1;
+                                    } else {
+                                        null_count += 1;
+                                    }
                                 }
                             }
+                            let mut resolved_runs: Vec<(HashedGermanStr, Option<usize>, u64)> =
+                                Vec::with_capacity(bufs.active_codes.len() + 1);
+                            {
+                                let cached = scratch.get_or_decode_str(values)?;
+                                for &c32 in &bufs.active_codes {
+                                    let c = c32 as usize;
+                                    let cnt = u64::from(bufs.dict_counts[c]);
+                                    bufs.dict_counts[c] = 0;
+                                    let (gs, h) = cached.resolve(c, hasher);
+                                    resolved_runs.push((HashedGermanStr::new(gs, h), Some(c), cnt));
+                                }
+                            }
+                            if null_count > 0 {
+                                let nh = hash_opt_bytes(hasher, None);
+                                resolved_runs.push((
+                                    HashedGermanStr::new(GermanStr::NULL, nh),
+                                    None,
+                                    null_count,
+                                ));
+                            }
+                            if is_count_star_only {
+                                for (hk, _, cnt) in resolved_runs {
+                                    state.ingest_count_run(
+                                        hk,
+                                        hk.hash,
+                                        cnt,
+                                        aggs,
+                                        scratch.local_dicts,
+                                        scratch.arena,
+                                    );
+                                }
+                            } else {
+                                for (hk, code_opt, cnt) in resolved_runs {
+                                    state.ingest_same_dict_code_run(
+                                        (hk, hk.hash),
+                                        code_opt,
+                                        cnt,
+                                        seg,
+                                        aggs,
+                                        scratch,
+                                    )?;
+                                }
+                            }
+                            return Ok(());
                         }
-                        let mut resolved_runs: Vec<(HashedGermanStr, u64)> =
-                            Vec::with_capacity(bufs.active_codes.len() + 1);
-                        for &c32 in &bufs.active_codes {
-                            let c = c32 as usize;
-                            let cnt = u64::from(bufs.dict_counts[c]);
-                            bufs.dict_counts[c] = 0;
-                            let (gs, h) = cached.resolve(c, hasher);
-                            resolved_runs.push((HashedGermanStr::new(gs, h), cnt));
-                        }
-                        if null_count > 0 {
-                            let nh = hash_opt_bytes(hasher, None);
-                            resolved_runs
-                                .push((HashedGermanStr::new(GermanStr::NULL, nh), null_count));
-                        }
-                        for (hk, cnt) in resolved_runs {
-                            state.ingest_count_run(
-                                hk,
-                                hk.hash,
-                                cnt,
-                                aggs,
-                                scratch.local_dicts,
-                                scratch.arena,
-                            );
-                        }
-                        return Ok(());
                     }
                 }
                 resolve_str_segment(
@@ -1084,6 +1151,66 @@ impl WorkerState {
             _ => unreachable!("mismatched WorkerState and KeyLayout"),
         }
         Ok(())
+    }
+}
+
+/// Returns `true` when every non-`CountStar` aggregate in `aggs` reads from a
+/// [`VortexColumn::Dict`] sharing the exact same `codes` buffer, `offset`, and
+/// `codes_validity` as the group key's dictionary column.
+fn aggs_share_same_dict(
+    aggs: &[AggKind],
+    seg: &DecodedSegment,
+    key_codes: &vortex::array::arrays::PrimitiveArray,
+    key_offset: usize,
+    key_validity: &vortex::mask::Mask,
+) -> bool {
+    let key_ptr = prim_data_ptr(key_codes);
+    for agg in aggs {
+        let proj_col = match agg {
+            AggKind::CountStar => continue,
+            AggKind::CountDistinct { .. } => return false,
+            AggKind::Count { proj_col, .. }
+            | AggKind::Sum { proj_col, .. }
+            | AggKind::Avg { proj_col, .. }
+            | AggKind::Min { proj_col, .. }
+            | AggKind::Max { proj_col, .. }
+            | AggKind::MinBytes { proj_col, .. }
+            | AggKind::MaxBytes { proj_col, .. } => *proj_col,
+        };
+        let VortexColumn::Dict {
+            codes,
+            codes_validity,
+            offset,
+            ..
+        } = &seg.columns[proj_col]
+        else {
+            return false;
+        };
+        let same_buf = codes.ptype() == key_codes.ptype()
+            && codes.len() == key_codes.len()
+            && prim_data_ptr(codes) == key_ptr;
+        if !same_buf || *offset != key_offset || codes_validity != key_validity {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns the raw data pointer address of a [`PrimitiveArray`]'s backing buffer
+/// for identity comparison across shared dictionary code arrays.
+#[inline]
+fn prim_data_ptr(arr: &vortex::array::arrays::PrimitiveArray) -> usize {
+    use vortex::dtype::PType;
+    match arr.ptype() {
+        PType::U8 => arr.as_slice::<u8>().as_ptr() as usize,
+        PType::U16 => arr.as_slice::<u16>().as_ptr() as usize,
+        PType::U32 => arr.as_slice::<u32>().as_ptr() as usize,
+        PType::U64 => arr.as_slice::<u64>().as_ptr() as usize,
+        PType::I8 => arr.as_slice::<i8>().as_ptr() as usize,
+        PType::I16 => arr.as_slice::<i16>().as_ptr() as usize,
+        PType::I32 => arr.as_slice::<i32>().as_ptr() as usize,
+        PType::I64 => arr.as_slice::<i64>().as_ptr() as usize,
+        _ => 0,
     }
 }
 

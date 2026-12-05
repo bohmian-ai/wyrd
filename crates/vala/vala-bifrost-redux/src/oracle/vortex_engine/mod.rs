@@ -21,6 +21,7 @@
 
 pub(crate) mod agg_state;
 pub(crate) mod count_distinct;
+pub(crate) mod dict_eval;
 pub(crate) mod german_str;
 pub(crate) mod key_layout;
 pub(crate) mod morsel;
@@ -58,6 +59,7 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use self::count_distinct::{DistinctPartitionChunks, GroupKey};
+use self::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
 use self::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
 use self::key_layout::KeyLayout;
 use self::morsel::MorselScheduler;
@@ -107,6 +109,8 @@ pub(crate) struct VortexAggregateSpec {
     pub(crate) vortex_source: Arc<VortexSource>,
     /// Scan column indices projected for keys and aggregate inputs.
     pub(crate) needed_scan_cols: Vec<usize>,
+    /// Computed columns materialized onto `DecodedSegment::columns[needed_scan_cols.len()..]`.
+    pub(crate) computed_cols: Vec<ComputedColSpec>,
     /// Orthogonal physical key layout.
     pub(crate) layout: KeyLayout,
     /// Composable aggregate operations.
@@ -185,6 +189,7 @@ impl VortexAggregateExec {
                 limit,
                 layout: &spec.layout,
                 needed_cols: &spec.needed_scan_cols,
+                computed_cols: &spec.computed_cols,
                 scheduler: &scheduler,
                 vortex_source: &spec.vortex_source,
                 file_scan_config: &spec.file_scan_config,
@@ -250,6 +255,7 @@ impl VortexAggregateExec {
                 let mut state =
                     WorkerState::new(&spec_w.layout, &spec_w.aggs, &spec_w.scatter_spec, locked_c);
                 let mut dict_cache = DictValuesCache::default();
+                let mut eval_cache = DictEvalCache::default();
                 let mut local_dicts = sdicts.snapshot();
                 let mut arena = StrArena::new();
                 let mut bufs = SegmentScratchBufs::default();
@@ -263,17 +269,25 @@ impl VortexAggregateExec {
 
                 // 1. Replay any pilot batches assigned to this worker.
                 for batch in replayed {
-                    let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
+                    let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                         .map_err(Phase1Error::from_df)?;
-                    let mut scratch = WorkerScratch {
-                        dict_cache: &mut dict_cache,
-                        shared_dicts: &sdicts,
-                        local_dicts: &mut local_dicts,
-                        arena: &mut arena,
-                        hasher: &hasher,
-                        ctx: &mut ctx,
-                    };
-                    for seg in &segs {
+                    for seg in &mut segs {
+                        materialize_computed_cols(
+                            seg,
+                            &spec_w.computed_cols,
+                            &mut eval_cache,
+                            &sess,
+                            &mut ctx,
+                        )
+                        .map_err(Phase1Error::from_df)?;
+                        let mut scratch = WorkerScratch {
+                            dict_cache: &mut dict_cache,
+                            shared_dicts: &sdicts,
+                            local_dicts: &mut local_dicts,
+                            arena: &mut arena,
+                            hasher: &hasher,
+                            ctx: &mut ctx,
+                        };
                         worker_rows = worker_rows.saturating_add(seg.len as u64);
                         state
                             .ingest_segment(
@@ -290,6 +304,7 @@ impl VortexAggregateExec {
                         .allocated_bytes()
                         .saturating_add(arena.allocated_bytes())
                         .saturating_add(dict_cache.allocated_bytes())
+                        .saturating_add(eval_cache.allocated_bytes())
                         .saturating_add(bufs.allocated_bytes());
                     tracked.sync(bytes).map_err(Phase1Error::from_df)?;
                 }
@@ -308,17 +323,25 @@ impl VortexAggregateExec {
                     let mut stream = open_fut.await.map_err(Phase1Error::from_df)?;
                     while let Some(item) = stream.next().await {
                         let batch = item.map_err(Phase1Error::from_df)?;
-                        let segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
+                        let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                             .map_err(Phase1Error::from_df)?;
-                        let mut scratch = WorkerScratch {
-                            dict_cache: &mut dict_cache,
-                            shared_dicts: &sdicts,
-                            local_dicts: &mut local_dicts,
-                            arena: &mut arena,
-                            hasher: &hasher,
-                            ctx: &mut ctx,
-                        };
-                        for seg in &segs {
+                        for seg in &mut segs {
+                            materialize_computed_cols(
+                                seg,
+                                &spec_w.computed_cols,
+                                &mut eval_cache,
+                                &sess,
+                                &mut ctx,
+                            )
+                            .map_err(Phase1Error::from_df)?;
+                            let mut scratch = WorkerScratch {
+                                dict_cache: &mut dict_cache,
+                                shared_dicts: &sdicts,
+                                local_dicts: &mut local_dicts,
+                                arena: &mut arena,
+                                hasher: &hasher,
+                                ctx: &mut ctx,
+                            };
                             worker_rows = worker_rows.saturating_add(seg.len as u64);
                             state
                                 .ingest_segment(
@@ -335,12 +358,14 @@ impl VortexAggregateExec {
                             .allocated_bytes()
                             .saturating_add(arena.allocated_bytes())
                             .saturating_add(dict_cache.allocated_bytes())
+                            .saturating_add(eval_cache.allocated_bytes())
                             .saturating_add(bufs.allocated_bytes());
                         tracked.sync(bytes).map_err(Phase1Error::from_df)?;
                     }
                 }
 
                 dict_cache.clear();
+                eval_cache.clear();
                 let final_bytes = state
                     .allocated_bytes()
                     .saturating_add(arena.allocated_bytes());

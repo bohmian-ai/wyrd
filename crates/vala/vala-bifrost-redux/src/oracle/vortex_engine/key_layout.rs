@@ -647,7 +647,12 @@ pub(crate) fn decode_german_str_array(
 
 /// Converts a [`VortexColumn`] segment into a sliced Arrow [`ArrayRef`] cast to
 /// `target_type` for the `RowBytes` fallback path.
-fn vortex_col_to_arrow_slice(
+/// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] of type `dt`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if Arrow conversion or casting fails.
+pub(crate) fn vortex_col_to_arrow_slice(
     col: &VortexColumn,
     target_type: &DataType,
     ctx: &mut vortex::array::ExecutionCtx,

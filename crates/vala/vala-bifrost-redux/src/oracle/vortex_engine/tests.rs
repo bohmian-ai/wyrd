@@ -803,7 +803,8 @@ async fn planner_safety_filter_where_lossy_cast_hash_join_and_rowbytes_topk() {
         batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
     );
 
-    // 2. Lossy CAST (Float64 -> Int64) inside SUM MUST NOT fuse.
+    // 2. Lossy CAST (Float64 -> Int64) inside SUM MUST NOT be lossily unwrapped;
+    //    Wave B evaluates `CastExpr` faithfully as a ComputedColSpec with exact SQL parity!
     let cast_sql = "SELECT k_i32_nn, SUM(CAST(v_f64 AS BIGINT)) FROM t GROUP BY k_i32_nn";
     let baseline = ctx
         .sql(cast_sql)
@@ -820,14 +821,10 @@ async fn planner_safety_filter_where_lossy_cast_hash_join_and_rowbytes_topk() {
             .await
             .unwrap(),
     );
-    let explain = displayable(fused.as_ref()).indent(true).to_string();
-    assert!(
-        !explain.contains("VortexAggregateExec"),
-        "lossy Float64->Int64 cast must not fuse:\n{explain}"
-    );
     assert_eq!(
         batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
         batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+        "CAST(v_f64 AS BIGINT) inside SUM must preserve exact SQL truncation parity"
     );
 
     // 3. HashJoinExec over two FinalPartitioned aggregates MUST preserve hash partitioning parity.
@@ -1166,4 +1163,265 @@ async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() 
     } else {
         panic!("expected Empty WorkerState");
     }
+}
+
+#[tokio::test]
+async fn wave_b_q28_q18_q27_dict_lifted_expressions_and_having_guard_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Int64, true),
+        Field::new("counter_id", DataType::Int32, false),
+        Field::new("event_time", DataType::Int32, false),
+        Field::new("referer", DataType::Utf8, true),
+        Field::new("url", DataType::Utf8, true),
+        Field::new("phrase", DataType::Utf8, true),
+    ]));
+    let n = 400i32;
+    let user_id: Vec<Option<i64>> = (0..n)
+        .map(|i| (i % 19 != 0).then(|| i64::from(i % 11) * 1_000_000))
+        .collect();
+    let counter_id: Vec<i32> = (0..n).map(|i| i % 9).collect();
+    let event_time: Vec<i32> = (0..n).map(|i| 1_373_846_400 + (i % 7) * 60).collect();
+    let referer: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 6 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("https://www.example.com/path/alpha/123".to_owned()),
+            3 => Some("http://news.example.org/story/456".to_owned()),
+            4 => Some("https://www.example.com/other/page/789".to_owned()),
+            _ => Some("https://docs.wyrd.dev/reference/vortex".to_owned()),
+        })
+        .collect();
+    let url: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 4 {
+            0 => None,
+            1 => Some(String::new()),
+            2 => Some("https://example.com/short".to_owned()),
+            _ => Some("https://example.com/a/much/longer/url/with/utf8/🚀".to_owned()),
+        })
+        .collect();
+    let phrase: Vec<Option<String>> = (0..n)
+        .map(|i| match i % 3 {
+            0 => Some(String::new()),
+            1 => Some("vortex olap".to_owned()),
+            _ => None,
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(user_id)) as ArrayRef,
+            Arc::new(Int32Array::from(counter_id)),
+            Arc::new(Int32Array::from(event_time)),
+            Arc::new(StringArray::from(referer)),
+            Arc::new(StringArray::from(url)),
+            Arc::new(StringArray::from(phrase)),
+        ],
+    )
+    .expect("wave b batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // 1. Q28-style REGEXP_REPLACE + AVG(octet_length) + MIN + HAVING (TopK MUST NOT cross HAVING!)
+    let q28_sql = "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                   AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) \
+                   FROM t WHERE referer <> '' \
+                   GROUP BY k HAVING COUNT(*) > 50 \
+                   ORDER BY l DESC, k ASC LIMIT 25";
+    let baseline = ctx
+        .sql(q28_sql)
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let fused = fuse_vortex_plans(
+        ctx.sql(q28_sql)
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap(),
+    );
+    let explain = displayable(fused.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("VortexAggregateExec") && !explain.contains("top_k="),
+        "Q28 must fuse without pushing top_k across HAVING:\n{explain}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused, ctx.task_ctx()).await.unwrap()),
+        "Q28 SQL parity mismatch"
+    );
+
+    // 2. Q18-style extract(minute FROM to_timestamp_seconds(event_time)) + nullable Int64 + Str -> FixedPlusStr!
+    assert_sql_parity(
+        &ctx,
+        "SELECT user_id, extract(minute FROM to_timestamp_seconds(event_time)) AS m, phrase, COUNT(*) AS c \
+         FROM t GROUP BY user_id, m, phrase ORDER BY c DESC, user_id ASC, m ASC, phrase ASC LIMIT 10",
+        "layout=FixedPlusStr",
+    )
+    .await;
+
+    // 3. Q27-style AVG(octet_length(url))
+    assert_sql_parity(
+        &ctx,
+        "SELECT counter_id, AVG(octet_length(url)) AS l, COUNT(*) AS c \
+         FROM t GROUP BY counter_id ORDER BY l DESC, counter_id ASC LIMIT 10",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 4. COALESCE(referer, 'missing') with NULL values
+    assert_sql_parity(
+        &ctx,
+        "SELECT COALESCE(referer, 'missing') AS r, COUNT(*) FROM t GROUP BY r",
+        "layout=GermanStr",
+    )
+    .await;
+
+    // 5. Boolean computed expression over Dict column (`GROUP BY referer IS NULL`)
+    assert_sql_parity(
+        &ctx,
+        "SELECT referer IS NULL AS is_null_ref, COUNT(*) FROM t GROUP BY is_null_ref",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 6. Self-referencing alias (`counter_id + 1 AS counter_id`) inside nested ProjectionExec
+    //    must compose cleanly via TreeNodeRecursion::Jump without re-traversing substituted nodes!
+    assert_sql_parity(
+        &ctx,
+        "SELECT counter_id, COUNT(*) FROM (SELECT counter_id + 1 AS counter_id FROM t) sub GROUP BY counter_id",
+        "layout=FixedU64",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dict() {
+    use datafusion::physical_expr::expressions::{CastExpr, Column};
+    use vortex::layout::arrays::shared::SharedArrayExt as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+
+    // 1. Native ByteLength over Dict(Shared(OnPair)) MUST NOT decompress OnPair!
+    let raw_vals: Vec<Option<&str>> = vec![
+        Some("https://example.com/alpha/001"),
+        Some("🚀🎉_utf8_bytes"),
+        Some(""),
+        None,
+    ];
+    let vbv = VarBinViewArray::from_iter_nullable_str(raw_vals).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair");
+    let shared = Shared::new(onpair.into_array());
+    let codes = PrimitiveArray::from_iter([0u16, 1, 2, 3, 0, 1, 2, 0]).into_array();
+    let dict_arr = DictArray::try_new(codes, shared.clone().into_array())
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![dict_arr],
+        8,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+
+    // Build an `octet_length(col0)` ComputedColSpec.
+    let in_schema = super::dict_eval::single_col_schema(&Field::new("url", DataType::Utf8, true));
+    let df_ctx = SessionContext::new();
+    let octet_fn = df_ctx.state().scalar_functions()["octet_length"].clone();
+    let octet_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> =
+        Arc::new(datafusion::physical_expr::ScalarFunctionExpr::new(
+            "octet_length",
+            octet_fn,
+            vec![Arc::new(Column::new("url", 0))],
+            Arc::new(Field::new("len", DataType::Int32, true)),
+            datafusion::config::ConfigOptions::default().into(),
+        ));
+    let spec = super::dict_eval::ComputedColSpec::new(
+        octet_expr,
+        vec![0],
+        Arc::clone(&in_schema),
+        Arc::new(Field::new("len", DataType::Int32, true)),
+    );
+    assert_eq!(
+        spec.native_kernel,
+        Some(super::dict_eval::NativeKernel::ByteLength)
+    );
+    let mut eval_cache = super::dict_eval::DictEvalCache::default();
+    super::dict_eval::materialize_computed_cols(
+        &mut segs[0],
+        &[spec],
+        &mut eval_cache,
+        &session,
+        &mut vx_ctx,
+    )
+    .expect("materialize byte_length");
+    assert!(
+        !shared.is_cached(),
+        "Native ByteLength over Dict(Shared(OnPair)) MUST NOT decompress OnPair!"
+    );
+
+    // 2. Fallible CAST(str AS INT) over Dict with an unreferenced invalid entry MUST NOT fail!
+    let dict_vals = VarBinViewArray::from_iter_nullable_str(vec![
+        Some("42"),
+        Some("100"),
+        Some("not_an_integer"), // unreferenced by codes!
+    ])
+    .into_array();
+    let codes = PrimitiveArray::from_iter([0u16, 1, 0, 1]).into_array();
+    let dict_arr = DictArray::try_new(codes, dict_vals)
+        .expect("dict")
+        .into_array();
+    let struct_arr = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![dict_arr],
+        4,
+        Validity::NonNullable,
+    )
+    .expect("struct")
+    .into_array();
+    let mut segs =
+        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
+    let cast_schema = super::dict_eval::single_col_schema(&Field::new("s", DataType::Utf8, true));
+    let cast_expr: Arc<dyn datafusion::physical_expr::PhysicalExpr> = Arc::new(CastExpr::new(
+        Arc::new(Column::new("s", 0)),
+        DataType::Int32,
+        None,
+    ));
+    let cast_spec = super::dict_eval::ComputedColSpec::new(
+        cast_expr,
+        vec![0],
+        cast_schema,
+        Arc::new(Field::new("c", DataType::Int32, true)),
+    );
+    let mut eval_cache2 = super::dict_eval::DictEvalCache::default();
+    super::dict_eval::materialize_computed_cols(
+        &mut segs[0],
+        &[cast_spec],
+        &mut eval_cache2,
+        &session,
+        &mut vx_ctx,
+    )
+    .expect("fallible CAST on unreferenced dict entry must fall back cleanly without failing");
+    let mut dict_cache = DictValuesCache::default();
+    let mut vals = Vec::new();
+    let mut valid = Vec::new();
+    let has_nulls = super::vector::resolve_i64_segment(
+        &segs[0].columns[1],
+        4,
+        &mut dict_cache,
+        &mut vx_ctx,
+        &mut vals,
+        &mut valid,
+    )
+    .expect("resolve cast");
+    assert!(!has_nulls);
+    assert_eq!(vals, vec![42, 100, 42, 100]);
 }

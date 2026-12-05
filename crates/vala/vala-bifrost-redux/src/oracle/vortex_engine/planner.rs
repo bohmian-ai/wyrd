@@ -22,10 +22,13 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, FieldRef, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
+use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
@@ -38,6 +41,7 @@ use vortex_datafusion::VortexSource;
 
 use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
 use super::count_distinct::DistinctValKind;
+use super::dict_eval::ComputedColSpec;
 use super::key_layout::{KeyLayout, is_str_or_bin_type};
 use super::top_k::{TopKSortCol, TopKSpec};
 use super::{VortexAggregateExec, VortexAggregateSpec};
@@ -353,31 +357,79 @@ fn sanitize_top_k(layout: &KeyLayout, top_k: Option<TopKSpec>) -> Option<TopKSpe
     Some(spec)
 }
 
-/// Matched leaf Vortex scan and optional pure-column `ProjectionExec` mapping.
+/// One output column of a matched Vortex leaf (either a raw scan column or a
+/// non-volatile expression already composed onto the raw scan schema).
+#[derive(Clone)]
+enum LeafCol {
+    /// Direct raw scan column index in `raw_schema`.
+    Scan(usize),
+    /// Non-volatile expression referencing raw scan columns `0..raw_schema.fields().len()`.
+    Expr(Arc<dyn PhysicalExpr>),
+}
+
+/// Matched leaf Vortex scan and optional non-volatile `ProjectionExec` chain.
 struct MatchedLeaf {
     file_scan_config: FileScanConfig,
     vortex_source: Arc<VortexSource>,
-    /// Maps input column index seen by the aggregate -> column index in the raw scan output.
-    col_map: Vec<usize>,
+    /// Raw Arrow schema emitted by `DataSourceExec(VortexSource)`.
+    raw_schema: SchemaRef,
+    /// Per-column mapping from aggregate input column index to `LeafCol`.
+    cols: Vec<LeafCol>,
     /// Schema seen by the aggregate (after optional `ProjectionExec`).
     input_schema: SchemaRef,
 }
 
-/// Matches `DataSourceExec(VortexSource)` with an optional pure-column `ProjectionExec`.
+/// Composes `expr` (expressed over `leaf.input_schema`) down onto `leaf.raw_schema`
+/// by substituting every `Column(i)` with `leaf.cols[i]`, rejecting volatile expressions.
+fn compose_expr_onto_raw(
+    expr: &Arc<dyn PhysicalExpr>,
+    leaf: &MatchedLeaf,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    if is_volatile(expr) {
+        return None;
+    }
+    Arc::clone(expr)
+        .transform_down(|node| {
+            if let Some(col) = (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                let leaf_col = leaf.cols.get(col.index()).ok_or_else(|| {
+                    datafusion::error::DataFusionError::Plan("column out of bounds".to_owned())
+                })?;
+                let replacement: Arc<dyn PhysicalExpr> = match leaf_col {
+                    LeafCol::Scan(scan_idx) => {
+                        let f = leaf.raw_schema.field(*scan_idx);
+                        Arc::new(Column::new(f.name(), *scan_idx))
+                    }
+                    LeafCol::Expr(inner) => Arc::clone(inner),
+                };
+                return Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump));
+            }
+            Ok(Transformed::no(node))
+        })
+        .ok()
+        .map(|t| t.data)
+}
+
+/// Matches `DataSourceExec(VortexSource)` with optional non-volatile `ProjectionExec`
+/// layers (supporting both pure `Column` refs and computed expressions like
+/// `REGEXP_REPLACE`, `octet_length`, `date_part(to_timestamp_seconds(...))`, etc.).
 fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
     let plan = peel_exchange(plan);
     if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
-        let mut col_map = Vec::with_capacity(proj.expr().len());
-        for pexpr in proj.expr() {
-            let col = (pexpr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            col_map.push(col.index());
-        }
         let inner = match_vortex_leaf(proj.input())?;
-        let mapped: Vec<usize> = col_map.into_iter().map(|i| inner.col_map[i]).collect();
+        let mut cols = Vec::with_capacity(proj.expr().len());
+        for pexpr in proj.expr() {
+            let composed = compose_expr_onto_raw(&pexpr.expr, &inner)?;
+            if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                cols.push(LeafCol::Scan(col.index()));
+            } else {
+                cols.push(LeafCol::Expr(composed));
+            }
+        }
         return Some(MatchedLeaf {
             file_scan_config: inner.file_scan_config,
             vortex_source: inner.vortex_source,
-            col_map: mapped,
+            raw_schema: inner.raw_schema,
+            cols,
             input_schema: proj.schema(),
         });
     }
@@ -385,13 +437,154 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
     let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
     let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
     let schema = ds.schema();
-    let col_map = (0..schema.fields().len()).collect();
+    let cols = (0..schema.fields().len()).map(LeafCol::Scan).collect();
     Some(MatchedLeaf {
         file_scan_config: fsc.clone(),
         vortex_source: Arc::new(vs.clone()),
-        col_map,
+        raw_schema: Arc::clone(&schema),
+        cols,
         input_schema: schema,
     })
+}
+
+/// Two-phase column reference resolved to final `DecodedSegment::columns` indices
+/// once all raw scan columns have been interned.
+#[derive(Debug, Clone, Copy)]
+enum ColRef {
+    /// Raw scan column at index `p` inside `needed_scan_cols`.
+    Scan(usize),
+    /// Computed column at index `c` inside `computed_cols` (final index = `needed_scan_cols.len() + c`).
+    Computed(usize),
+}
+
+/// Planner accumulator collecting unique raw scan columns and deduplicated
+/// [`ComputedColSpec`]s before resolving final [`ColRef`]s.
+struct ColBuilder {
+    needed_scan_cols: Vec<usize>,
+    computed_cols: Vec<ComputedColSpec>,
+    computed_keys: Vec<(String, Vec<usize>, DataType)>,
+}
+
+impl ColBuilder {
+    /// Creates an empty [`ColBuilder`].
+    fn new() -> Self {
+        Self {
+            needed_scan_cols: Vec::new(),
+            computed_cols: Vec::new(),
+            computed_keys: Vec::new(),
+        }
+    }
+
+    /// Interns a non-volatile `expr` (expressed over `leaf.input_schema`) as either
+    /// a raw scan column or a deduplicated [`ComputedColSpec`].
+    fn intern_expr(
+        &mut self,
+        expr: &Arc<dyn PhysicalExpr>,
+        leaf: &MatchedLeaf,
+        out_name: Option<&str>,
+    ) -> Option<(ColRef, FieldRef)> {
+        let composed = compose_expr_onto_raw(expr, leaf)?;
+        if let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>() {
+            let scan_idx = col.index();
+            let proj_col = intern_col(&mut self.needed_scan_cols, scan_idx);
+            let mut field = leaf.raw_schema.field(scan_idx).clone();
+            if let Some(n) = out_name
+                && !n.is_empty()
+            {
+                field = field.with_name(n);
+            }
+            return Some((ColRef::Scan(proj_col), Arc::new(field)));
+        }
+
+        // Collect all unique raw scan columns referenced by `composed` and rewrite
+        // `Column` indices to `0..input_proj_cols.len()`.
+        let mut input_scan_cols: Vec<usize> = Vec::new();
+        let mut input_proj_cols: Vec<usize> = Vec::new();
+        let rewritten = composed
+            .transform_down(|node| {
+                if let Some(col) = (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
+                    let scan_idx = col.index();
+                    let local_idx =
+                        if let Some(pos) = input_scan_cols.iter().position(|&c| c == scan_idx) {
+                            pos
+                        } else {
+                            let pos = input_scan_cols.len();
+                            input_scan_cols.push(scan_idx);
+                            input_proj_cols.push(intern_col(&mut self.needed_scan_cols, scan_idx));
+                            pos
+                        };
+                    let f = leaf.raw_schema.field(scan_idx);
+                    return Ok(Transformed::yes(
+                        Arc::new(Column::new(f.name(), local_idx)) as Arc<dyn PhysicalExpr>
+                    ));
+                }
+                Ok(Transformed::no(node))
+            })
+            .ok()?
+            .data;
+
+        let input_fields: Vec<FieldRef> = input_scan_cols
+            .iter()
+            .map(|&s| Arc::new(leaf.raw_schema.field(s).clone()))
+            .collect();
+        let input_schema = Arc::new(Schema::new(input_fields));
+        let mut out_field = rewritten.return_field(&input_schema).ok()?.as_ref().clone();
+        if let Some(n) = out_name
+            && !n.is_empty()
+        {
+            out_field = out_field.with_name(n);
+        }
+        let out_field_ref: FieldRef = Arc::new(out_field);
+
+        let dedup_key = (
+            format!("{rewritten:?}"),
+            input_proj_cols.clone(),
+            out_field_ref.data_type().clone(),
+        );
+        let comp_idx = if let Some(pos) = self.computed_keys.iter().position(|k| *k == dedup_key) {
+            pos
+        } else {
+            let pos = self.computed_cols.len();
+            self.computed_keys.push(dedup_key);
+            self.computed_cols.push(ComputedColSpec::new(
+                rewritten,
+                input_proj_cols,
+                input_schema,
+                Arc::clone(&out_field_ref),
+            ));
+            pos
+        };
+        Some((ColRef::Computed(comp_idx), out_field_ref))
+    }
+
+    /// Resolves a [`ColRef`] to its final index inside `DecodedSegment::columns`.
+    #[inline]
+    fn resolve(&self, col_ref: ColRef) -> usize {
+        match col_ref {
+            ColRef::Scan(p) => p,
+            ColRef::Computed(c) => self.needed_scan_cols.len() + c,
+        }
+    }
+}
+
+/// Resolves all [`ColRef`] placeholders inside an [`AggKind`] after all scan
+/// columns have been interned.
+fn resolve_agg_col_ref(agg: &mut AggKind, col_ref: Option<ColRef>, builder: &ColBuilder) {
+    let Some(cr) = col_ref else {
+        return;
+    };
+    let resolved = builder.resolve(cr);
+    match agg {
+        AggKind::CountStar => {}
+        AggKind::Count { proj_col, .. }
+        | AggKind::Sum { proj_col, .. }
+        | AggKind::Avg { proj_col, .. }
+        | AggKind::Min { proj_col, .. }
+        | AggKind::Max { proj_col, .. }
+        | AggKind::MinBytes { proj_col, .. }
+        | AggKind::MaxBytes { proj_col, .. }
+        | AggKind::CountDistinct { proj_col, .. } => *proj_col = resolved,
+    }
 }
 
 /// Matches a 1-phase or 2-phase `AggregateExec` (or 2-level `SingleDistinctToGroupBy`
@@ -461,34 +654,31 @@ fn try_fuse_aggregate(
 
     let leaf = match_vortex_leaf(bottom_agg.input())?;
 
-    // Extract GROUP BY columns (pure Column refs in Wave A; dict_eval arrives in Wave B).
-    let mut needed_scan_cols: Vec<usize> = Vec::new();
-    let mut key_cols: Vec<(usize, FieldRef)> =
+    // Extract GROUP BY columns (pure Column refs or non-volatile computed expressions).
+    let mut builder = ColBuilder::new();
+    let mut pending_keys: Vec<(ColRef, FieldRef)> =
         Vec::with_capacity(bottom_agg.group_expr().expr().len());
     for (expr, name) in bottom_agg.group_expr().expr() {
-        let col = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        let scan_col = leaf.col_map[col.index()];
-        let proj_col = intern_col(&mut needed_scan_cols, scan_col);
-        let field = Arc::new(
-            leaf.input_schema
-                .field(col.index())
-                .as_ref()
-                .clone()
-                .with_name(name.clone()),
-        );
-        key_cols.push((proj_col, field));
+        let (col_ref, field) = builder.intern_expr(expr, &leaf, Some(name.as_str()))?;
+        pending_keys.push((col_ref, field));
     }
 
-    // Extract aggregate functions from bottom_agg (which sees raw input columns).
-    let mut aggs = Vec::with_capacity(bottom_agg.aggr_expr().len());
+    // Extract aggregate functions from bottom_agg (which sees leaf.input_schema).
+    let mut pending_aggs: Vec<(AggKind, Option<ColRef>)> =
+        Vec::with_capacity(bottom_agg.aggr_expr().len());
     for aggr_expr in bottom_agg.aggr_expr() {
-        let kind = match_aggr_expr(
-            aggr_expr,
-            &leaf.col_map,
-            &leaf.input_schema,
-            &mut needed_scan_cols,
-            output_mode,
-        )?;
+        let matched = match_aggr_expr(aggr_expr, &leaf, &mut builder, output_mode)?;
+        pending_aggs.push(matched);
+    }
+
+    // Resolve all ColRefs now that `builder.needed_scan_cols` is finalized.
+    let key_cols: Vec<(usize, FieldRef)> = pending_keys
+        .into_iter()
+        .map(|(cr, f)| (builder.resolve(cr), f))
+        .collect();
+    let mut aggs = Vec::with_capacity(pending_aggs.len());
+    for (mut kind, col_ref) in pending_aggs {
+        resolve_agg_col_ref(&mut kind, col_ref, &builder);
         aggs.push(kind);
     }
 
@@ -546,7 +736,8 @@ fn try_fuse_aggregate(
         Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
             file_scan_config: leaf.file_scan_config,
             vortex_source: leaf.vortex_source,
-            needed_scan_cols,
+            needed_scan_cols: builder.needed_scan_cols,
+            computed_cols: builder.computed_cols,
             layout,
             aggs,
             scatter_spec,
@@ -620,47 +811,34 @@ fn try_fuse_single_distinct_to_group_by(
     }
 
     let leaf = match_vortex_leaf(inner_bottom.input())?;
-    let mut needed_scan_cols: Vec<usize> = Vec::new();
+    let mut builder = ColBuilder::new();
 
     // Map outer group keys through inner_bottom.group_expr().
-    let mut key_cols: Vec<(usize, FieldRef)> = Vec::with_capacity(outer_group_len);
+    let mut pending_keys: Vec<(ColRef, FieldRef)> = Vec::with_capacity(outer_group_len);
     for (i, (expr, name)) in inner_bottom.group_expr().expr()[..outer_group_len]
         .iter()
         .enumerate()
     {
-        let col = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        let scan_col = leaf.col_map[col.index()];
-        let proj_col = intern_col(&mut needed_scan_cols, scan_col);
-        let out_name = outer_bottom.group_expr().expr()[i].1.clone();
-        let field = Arc::new(
-            leaf.input_schema
-                .field(col.index())
-                .as_ref()
-                .clone()
-                .with_name(if out_name.is_empty() {
-                    name.clone()
-                } else {
-                    out_name
-                }),
-        );
-        key_cols.push((proj_col, field));
+        let out_name = &outer_bottom.group_expr().expr()[i].1;
+        let effective_name = if out_name.is_empty() {
+            name.as_str()
+        } else {
+            out_name.as_str()
+        };
+        let (col_ref, field) = builder.intern_expr(expr, &leaf, Some(effective_name))?;
+        pending_keys.push((col_ref, field));
     }
 
     // Map the distinct column (last inner group key).
     let (distinct_expr, _) = &inner_bottom.group_expr().expr()[outer_group_len];
-    let distinct_col = (distinct_expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-    let distinct_scan_col = leaf.col_map[distinct_col.index()];
-    let distinct_type = leaf
-        .input_schema
-        .field(distinct_col.index())
-        .data_type()
-        .clone();
+    let (distinct_col_ref, distinct_field) = builder.intern_expr(distinct_expr, &leaf, None)?;
+    let distinct_type = distinct_field.data_type().clone();
     DistinctValKind::from_data_type(&distinct_type)?;
-    let distinct_proj_col = intern_col(&mut needed_scan_cols, distinct_scan_col);
 
     // Match each outer aggregate: either `count(inner_group[outer_group_len])` -> CountDistinct,
     // or a side aggregate referencing one of `inner_bottom.aggr_expr()`.
-    let mut aggs = Vec::with_capacity(outer_bottom.aggr_expr().len());
+    let mut pending_aggs: Vec<(AggKind, Option<ColRef>)> =
+        Vec::with_capacity(outer_bottom.aggr_expr().len());
     let mut saw_distinct = false;
     for outer_aggr in outer_bottom.aggr_expr() {
         if outer_aggr.is_distinct() || !outer_aggr.order_bys().is_empty() {
@@ -671,24 +849,24 @@ fn try_fuse_single_distinct_to_group_by(
         let col = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()?;
         if outer_aggr.fun().name() == "count" && col.index() == outer_group_len {
             saw_distinct = true;
-            aggs.push(AggKind::CountDistinct {
-                proj_col: distinct_proj_col,
-                input_type: distinct_type.clone(),
-            });
+            pending_aggs.push((
+                AggKind::CountDistinct {
+                    proj_col: 0,
+                    input_type: distinct_type.clone(),
+                },
+                Some(distinct_col_ref),
+            ));
         } else if col.index() >= inner_group_len {
             let inner_agg_idx = col.index() - inner_group_len;
             let inner_aggr = inner_bottom.aggr_expr().get(inner_agg_idx)?;
-            let kind = match_aggr_expr(
-                inner_aggr,
-                &leaf.col_map,
-                &leaf.input_schema,
-                &mut needed_scan_cols,
-                AggregateOutputMode::Final,
-            )?;
+            let (kind, col_ref) =
+                match_aggr_expr(inner_aggr, &leaf, &mut builder, AggregateOutputMode::Final)?;
             match (outer_aggr.fun().name(), &kind) {
                 ("sum", AggKind::Sum { .. } | AggKind::CountStar | AggKind::Count { .. })
                 | ("min", AggKind::Min { .. } | AggKind::MinBytes { .. })
-                | ("max", AggKind::Max { .. } | AggKind::MaxBytes { .. }) => aggs.push(kind),
+                | ("max", AggKind::Max { .. } | AggKind::MaxBytes { .. }) => {
+                    pending_aggs.push((kind, col_ref));
+                }
                 _ => return None,
             }
         } else {
@@ -697,6 +875,15 @@ fn try_fuse_single_distinct_to_group_by(
     }
     if !saw_distinct {
         return None;
+    }
+    let key_cols: Vec<(usize, FieldRef)> = pending_keys
+        .into_iter()
+        .map(|(cr, f)| (builder.resolve(cr), f))
+        .collect();
+    let mut aggs = Vec::with_capacity(pending_aggs.len());
+    for (mut kind, col_ref) in pending_aggs {
+        resolve_agg_col_ref(&mut kind, col_ref, &builder);
+        aggs.push(kind);
     }
     let layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
@@ -712,7 +899,8 @@ fn try_fuse_single_distinct_to_group_by(
         VortexAggregateSpec {
             file_scan_config: leaf.file_scan_config,
             vortex_source: leaf.vortex_source,
-            needed_scan_cols,
+            needed_scan_cols: builder.needed_scan_cols,
+            computed_cols: builder.computed_cols,
             layout,
             aggs,
             scatter_spec,
@@ -725,14 +913,14 @@ fn try_fuse_single_distinct_to_group_by(
     )))
 }
 
-/// Converts one DataFusion [`AggregateFunctionExpr`] into an orthogonal [`AggKind`].
+/// Converts one DataFusion [`AggregateFunctionExpr`] into an orthogonal [`AggKind`]
+/// and optional [`ColRef`] (supporting both direct columns and non-volatile computed inputs).
 fn match_aggr_expr(
     aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
-    col_map: &[usize],
-    input_schema: &SchemaRef,
-    needed_scan_cols: &mut Vec<usize>,
+    leaf: &MatchedLeaf,
+    builder: &mut ColBuilder,
     mode: AggregateOutputMode,
-) -> Option<AggKind> {
+) -> Option<(AggKind, Option<ColRef>)> {
     if !aggr.order_bys().is_empty() {
         return None;
     }
@@ -743,40 +931,42 @@ fn match_aggr_expr(
         if mode == AggregateOutputMode::Partial || name != "count" || args.len() != 1 {
             return None;
         }
-        let col = (args[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        let dt = input_schema.field(col.index()).data_type().clone();
+        let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
+        let dt = field.data_type().clone();
         DistinctValKind::from_data_type(&dt)?;
-        let proj_col = intern_col(needed_scan_cols, col_map[col.index()]);
-        return Some(AggKind::CountDistinct {
-            proj_col,
-            input_type: dt,
-        });
+        return Some((
+            AggKind::CountDistinct {
+                proj_col: 0,
+                input_type: dt,
+            },
+            Some(col_ref),
+        ));
     }
 
     match name {
         "count" => {
             if args.is_empty() {
-                return Some(AggKind::CountStar);
+                return Some((AggKind::CountStar, None));
             }
             if args.len() == 1 {
                 if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
                     return if lit.value().is_null() {
                         None
                     } else {
-                        Some(AggKind::CountStar)
+                        Some((AggKind::CountStar, None))
                     };
                 }
-                if let Some(col) = (args[0].as_ref() as &dyn Any).downcast_ref::<Column>() {
-                    let field = input_schema.field(col.index());
-                    if !field.is_nullable() {
-                        return Some(AggKind::CountStar);
-                    }
-                    let proj_col = intern_col(needed_scan_cols, col_map[col.index()]);
-                    return Some(AggKind::Count {
-                        proj_col,
-                        input_type: field.data_type().clone(),
-                    });
+                let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
+                if !field.is_nullable() {
+                    return Some((AggKind::CountStar, None));
                 }
+                return Some((
+                    AggKind::Count {
+                        proj_col: 0,
+                        input_type: field.data_type().clone(),
+                    },
+                    Some(col_ref),
+                ));
             }
             None
         }
@@ -791,64 +981,73 @@ fn match_aggr_expr(
             ) {
                 return None;
             }
-            let col = unwrap_lossless_numeric_col(&args[0], input_schema, &output_type)?;
-            let input_type = input_schema.field(col.index()).data_type().clone();
+            let inner_expr =
+                unwrap_lossless_numeric_expr(&args[0], &leaf.input_schema, &output_type);
+            let (col_ref, field) = builder.intern_expr(&inner_expr, leaf, None)?;
+            let input_type = field.data_type().clone();
             if !is_numeric_agg_input(&input_type) {
                 return None;
             }
-            let proj_col = intern_col(needed_scan_cols, col_map[col.index()]);
-            Some(AggKind::Sum {
-                proj_col,
-                input_type,
-                output_type,
-            })
+            Some((
+                AggKind::Sum {
+                    proj_col: 0,
+                    input_type,
+                    output_type,
+                },
+                Some(col_ref),
+            ))
         }
         "avg" => {
             if args.len() != 1 || *aggr.field().data_type() != DataType::Float64 {
                 return None;
             }
-            let col = unwrap_lossless_numeric_col(&args[0], input_schema, &DataType::Float64)?;
-            let input_type = input_schema.field(col.index()).data_type().clone();
+            let inner_expr =
+                unwrap_lossless_numeric_expr(&args[0], &leaf.input_schema, &DataType::Float64);
+            let (col_ref, field) = builder.intern_expr(&inner_expr, leaf, None)?;
+            let input_type = field.data_type().clone();
             if !is_numeric_agg_input(&input_type) {
                 return None;
             }
-            let proj_col = intern_col(needed_scan_cols, col_map[col.index()]);
-            Some(AggKind::Avg {
-                proj_col,
-                input_type,
-            })
+            Some((
+                AggKind::Avg {
+                    proj_col: 0,
+                    input_type,
+                },
+                Some(col_ref),
+            ))
         }
         "min" | "max" => {
             if args.len() != 1 {
                 return None;
             }
-            let col = (args[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let dt = input_schema.field(col.index()).data_type().clone();
-            let proj_col = intern_col(needed_scan_cols, col_map[col.index()]);
+            let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
+            let dt = field.data_type().clone();
             if is_str_or_bin_type(&dt) {
-                if name == "min" {
-                    Some(AggKind::MinBytes {
-                        proj_col,
+                let kind = if name == "min" {
+                    AggKind::MinBytes {
+                        proj_col: 0,
                         data_type: dt,
-                    })
+                    }
                 } else {
-                    Some(AggKind::MaxBytes {
-                        proj_col,
+                    AggKind::MaxBytes {
+                        proj_col: 0,
                         data_type: dt,
-                    })
-                }
+                    }
+                };
+                Some((kind, Some(col_ref)))
             } else if is_minmax_numeric_type(&dt) {
-                if name == "min" {
-                    Some(AggKind::Min {
-                        proj_col,
+                let kind = if name == "min" {
+                    AggKind::Min {
+                        proj_col: 0,
                         data_type: dt,
-                    })
+                    }
                 } else {
-                    Some(AggKind::Max {
-                        proj_col,
+                    AggKind::Max {
+                        proj_col: 0,
                         data_type: dt,
-                    })
-                }
+                    }
+                };
+                Some((kind, Some(col_ref)))
             } else {
                 None
             }
@@ -857,35 +1056,36 @@ fn match_aggr_expr(
     }
 }
 
-/// Unwraps a direct [`Column`] or a strictly lossless same-family widening
-/// [`CastExpr`] around a [`Column`]:
-/// - `Int8 | Int16 | Int32 | Int64 -> Int64`
-/// - `UInt8 | UInt16 | UInt32 | UInt64 -> UInt64`
-/// - `Int* | UInt* | Float32 | Float64 -> Float64` ONLY when `agg_output_type == Float64`.
-fn unwrap_lossless_numeric_col<'a>(
-    expr: &'a Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+/// Unwraps a strictly lossless same-family widening [`CastExpr`] around any
+/// non-volatile expression so `SUM`/`AVG` preserve native narrow scatter widths
+/// (`Int16 -> ScatterColKind::I16`, etc.) without unwrapping lossy casts.
+fn unwrap_lossless_numeric_expr(
+    expr: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
     agg_output_type: &DataType,
-) -> Option<&'a Column> {
-    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
-        return Some(col);
+) -> Arc<dyn PhysicalExpr> {
+    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
+        && let Ok(src_dt) = cast.expr().data_type(input_schema)
+    {
+        let lossless = match cast.cast_type() {
+            DataType::Int64 => matches!(
+                src_dt,
+                DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+            ),
+            DataType::UInt64 => matches!(
+                src_dt,
+                DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            ),
+            DataType::Float64 => {
+                *agg_output_type == DataType::Float64 && is_numeric_agg_input(&src_dt)
+            }
+            _ => false,
+        };
+        if lossless {
+            return Arc::clone(cast.expr());
+        }
     }
-    let cast = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()?;
-    let col = (cast.expr().as_ref() as &dyn Any).downcast_ref::<Column>()?;
-    let src_dt = input_schema.field(col.index()).data_type();
-    let lossless = match cast.cast_type() {
-        DataType::Int64 => matches!(
-            src_dt,
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-        ),
-        DataType::UInt64 => matches!(
-            src_dt,
-            DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-        ),
-        DataType::Float64 => *agg_output_type == DataType::Float64 && is_numeric_agg_input(src_dt),
-        _ => false,
-    };
-    lossless.then_some(col)
+    Arc::clone(expr)
 }
 
 /// Interns `scan_col` into `needed`, returning its projected column index.

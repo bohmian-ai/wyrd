@@ -32,12 +32,14 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::agg_state::AccSlot;
 use super::count_distinct::GroupKey;
+use super::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
 use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
 };
 use super::key_layout::KeyLayout;
 use super::morsel::MorselScheduler;
+use super::phase1::TrackedReservation;
 use super::phase2::Phase2Context;
 use super::top_k::build_output_batches;
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment};
@@ -235,6 +237,8 @@ pub(crate) struct PilotContext<'a> {
     pub(crate) layout: &'a KeyLayout,
     /// Scan column projection indices.
     pub(crate) needed_cols: &'a [usize],
+    /// Computed columns materialized onto `DecodedSegment::columns`.
+    pub(crate) computed_cols: &'a [ComputedColSpec],
     /// Work-stealing scheduler to pop the pilot morsel from.
     pub(crate) scheduler: &'a MorselScheduler,
     /// Underlying Vortex source.
@@ -266,6 +270,7 @@ pub(crate) async fn run_unordered_limit_pilot(
         limit,
         layout,
         needed_cols,
+        computed_cols,
         scheduler,
         vortex_source,
         file_scan_config,
@@ -295,6 +300,9 @@ pub(crate) async fn run_unordered_limit_pilot(
     let mut replayed_batches = Vec::new();
     let mut rows_seen = 0usize;
     let mut dict_cache = DictValuesCache::default();
+    let mut eval_cache = DictEvalCache::default();
+    let mut pilot_scratch_res =
+        TrackedReservation::new("VortexAggregateExec::pilot_scratch", memory_pool);
     let mut local_dicts = shared_dicts.snapshot();
     let mut scratch_arena = StrArena::new();
     let mut locked_arena = StrArena::new();
@@ -343,8 +351,15 @@ pub(crate) async fn run_unordered_limit_pilot(
             };
             replayed_batches.push(batch);
 
-            let segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
-            for seg in &segments {
+            let mut segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
+            for seg in &mut segments {
+                materialize_computed_cols(seg, computed_cols, &mut eval_cache, session, &mut ctx)?;
+                pilot_scratch_res.sync(
+                    eval_cache
+                        .allocated_bytes()
+                        .saturating_add(dict_cache.allocated_bytes())
+                        .saturating_add(scratch_arena.allocated_bytes()),
+                )?;
                 rows_seen += seg.len;
                 match layout {
                     KeyLayout::FixedU32(schema) => {

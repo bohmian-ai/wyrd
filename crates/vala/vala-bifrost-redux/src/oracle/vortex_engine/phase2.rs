@@ -124,7 +124,11 @@ impl<K: GroupKey> Phase2Table<K> {
         Self {
             table: FlatTagTable::with_capacity(cap),
             keys: Vec::with_capacity(cap),
-            hashes: Vec::with_capacity(cap),
+            hashes: if K::STORES_HASH {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
             accs: Vec::with_capacity(cap * num_aggs),
         }
     }
@@ -153,23 +157,35 @@ impl<K: GroupKey> Phase2Table<K> {
         hash: u64,
         aggs: &[AggKind],
         store: &StrStore<'_>,
+        hasher: &LocalByteHasher,
     ) -> (usize, bool) {
         let th = table_hash(hash);
         let next_idx = u32::try_from(self.keys.len()).expect("partition groups fit in u32");
         let keys_ref: &[K] = &self.keys;
         let hashes_ref: &[u64] = &self.hashes;
-        let (&mut idx, inserted) = self.table.get_or_insert_with(
-            th,
-            |&slot| {
-                let s = slot as usize;
-                hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
-            },
-            |&slot| table_hash(hashes_ref[slot as usize]),
-            || next_idx,
-        );
+        let (&mut idx, inserted) = if K::STORES_HASH {
+            self.table.get_or_insert_with(
+                th,
+                |&slot| {
+                    let s = slot as usize;
+                    hashes_ref[s] == hash && keys_ref[s].eq_key(key, store)
+                },
+                |&slot| table_hash(hashes_ref[slot as usize]),
+                || next_idx,
+            )
+        } else {
+            self.table.get_or_insert_with(
+                th,
+                |&slot| keys_ref[slot as usize].eq_key(key, store),
+                |&slot| table_hash(keys_ref[slot as usize].hash_key(store, hasher)),
+                || next_idx,
+            )
+        };
         if inserted {
             self.keys.push(key);
-            self.hashes.push(hash);
+            if K::STORES_HASH {
+                self.hashes.push(hash);
+            }
             for kind in aggs {
                 self.accs.push(AccSlot::init(kind));
             }
@@ -468,18 +484,35 @@ fn execute_phase2_partition<K: GroupKey>(
     };
     let sb_mask = (num_sb - 1) as u64;
 
+    let total_flushed: usize = inp.flushed.iter().map(|f| f.keys.len()).sum();
+    let total_scattered: usize = inp.scattered.iter().map(|s| s.keys.len()).sum();
+    let flushed_cap = total_flushed.div_ceil(num_sb);
+    let scattered_cap = total_scattered.div_ceil(num_sb);
+    let scattered_has_rle = inp.scattered.iter().any(|s| !s.run_lens.is_empty());
+
     let mut sb_flushed: Vec<FlushedPart<K>> = (0..num_sb)
         .map(|_| FlushedPart {
-            keys: Vec::new(),
-            accs: Vec::new(),
+            keys: Vec::with_capacity(flushed_cap),
+            accs: Vec::with_capacity(flushed_cap * num_aggs),
         })
         .collect();
     let mut sb_scattered: Vec<PartitionScatter<K>> = (0..num_sb)
-        .map(|_| PartitionScatter::new(scatter_spec))
+        .map(|_| {
+            let mut sp = PartitionScatter::new(scatter_spec);
+            sp.keys.reserve(scattered_cap);
+            if scattered_has_rle {
+                sp.run_lens.reserve(scattered_cap);
+            }
+            for col in &mut sp.cols {
+                col.reserve(scattered_cap);
+            }
+            sp
+        })
         .collect();
 
-    // Scatter flushed chunks by bits [4..10) or [4..9), stream-freeing each Phase 1 chunk.
-    let mut sb_bytes = 0usize;
+    // Charge pre-reserved sub-bucket buffers up front.
+    let mut sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
+    tracked.sync(sb_bytes)?;
     for chunk in inp.flushed.drain(..) {
         let freed = chunk.allocated_bytes();
         for (i, &k) in chunk.keys.iter().enumerate() {
@@ -672,7 +705,7 @@ fn apply_distinct_into_table<K: GroupKey>(
     for (agg_idx, chunks) in distinct {
         chunks.dedup(p2.store, p2.hasher, p2.memory_pool, p1_opt, |k| {
             let h = k.hash_key(p2.store, p2.hasher);
-            let (slot, inserted) = p2_table.probe_or_insert(k, h, p2.aggs, p2.store);
+            let (slot, inserted) = p2_table.probe_or_insert(k, h, p2.aggs, p2.store, p2.hasher);
             p2_table.accs[slot * num_aggs + agg_idx].add_count(1);
             if inserted {
                 tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
@@ -733,7 +766,7 @@ fn merge_into_table<K: GroupKey>(
                 prefetch_slice_element(&chunk.keys, ahead);
             }
             let k = chunk.keys[i];
-            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store);
+            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
             if inserted {
                 tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
             }
@@ -772,7 +805,7 @@ fn merge_into_table<K: GroupKey>(
                 prefetch_slice_element(&sp.keys, ahead);
             }
             let k = sp.keys[i];
-            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store);
+            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
             if inserted {
                 tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
             }

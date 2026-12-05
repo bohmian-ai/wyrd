@@ -46,6 +46,13 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 /// Orthogonal group-key trait shared by [`super::phase1`], [`super::phase2`],
 /// and [`DistinctWorkerStream`].
 pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
+    /// Whether `Phase2Table<Self>` should store a side `hashes: Vec<u64>` array.
+    ///
+    /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is
+    /// 3 cycles (`mix_u64`/`mix_u128`), saving ~33% table memory on `u128` keys.
+    /// `true` for variable-length string keys.
+    const STORES_HASH: bool = false;
+
     /// Computes the 64-bit hash of `self` using `store` and `hasher`.
     fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
@@ -115,6 +122,8 @@ impl GroupKey for u128 {
 }
 
 impl GroupKey for HashedGermanStr {
+    const STORES_HASH: bool = true;
+
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         self.hash
@@ -130,6 +139,8 @@ impl GroupKey for HashedGermanStr {
 }
 
 impl GroupKey for (u128, HashedGermanStr) {
+    const STORES_HASH: bool = true;
+
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self.0) ^ self.1.hash.rotate_left(17)

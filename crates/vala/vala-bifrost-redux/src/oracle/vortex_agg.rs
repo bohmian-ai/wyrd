@@ -95,6 +95,28 @@ const FIXED_SUB_BUCKETS: usize = 32;
 /// L3-resident flat scatter.
 const ADAPTIVE_SCATTER_THRESHOLD: usize = 4096;
 
+/// Early probe threshold (distinct entries per shard) to detect near-unique
+/// fixed-width keys (`>= 1900` entries in `<= 2048` rows, `< 8%` dedup) and
+/// switch immediately to 32-way scatter before resizing a 4K table (`Q32`).
+const ADAPTIVE_SCATTER_EARLY_ENTRIES: usize = 1900;
+
+/// Maximum rows seen at [`ADAPTIVE_SCATTER_EARLY_ENTRIES`] to trigger the early
+/// scatter switch.
+const ADAPTIVE_SCATTER_EARLY_ROWS: u64 = 2048;
+
+/// Maximum entries held in a worker's single L2-resident string table before
+/// flushing into dense per-partition [`FlushedStrPart`] buffers (~512 KiB,
+/// 100% L2-resident).
+const PHASE1_STR_L2_FLUSH_ENTRIES: usize = 16_384;
+
+/// Minimum dictionary cardinality in `SingleUtf8View` (`Empty`/`CountOnly`)
+/// for an unshared (`!was_cache_hit`) dictionary where chunk-local
+/// `code_counts` writes directly to per-partition [`FlushedStrPart`] buffers,
+/// skipping the L2 table to avoid double-copying and redundant Phase 1 hashing
+/// (`Q33`, `Q34`). Shared dictionaries (e.g. `SearchPhrase`) always route
+/// through `l2_table` for cross-chunk deduplication.
+const HIGH_CARD_DICT_DIRECT_THRESHOLD: usize = 8192;
+
 /// Output `RecordBatch` row count when streaming un-truncated groups.
 const OUTPUT_BATCH_ROWS: usize = 8192;
 
@@ -148,6 +170,12 @@ static COUNT_DISTINCT_EXEC_HITS: AtomicU64 = AtomicU64::new(0);
 static UNORDERED_LIMIT_SEMIJOIN_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static ONPAIR_PREAGG_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static EMPTY_STR_FAST_PATH_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static CONSECUTIVE_DISTINCT_DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static HIGH_CARD_DICT_DIRECT_PART_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum inline byte length for compact string keys (`<= 12` bytes stored
 /// inline without touching the byte arena).
@@ -575,6 +603,15 @@ struct MergedStrKey {
 }
 
 impl MergedStrKey {
+    /// Constructs an inline empty-string (`""`) key requiring zero arena bytes.
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            len: 0,
+            data: [0; INLINE_STR_MAX],
+        }
+    }
+
     /// Resolves this key to `Option<&[u8]>` against the Phase 1 worker arenas.
     #[inline]
     fn as_bytes<'a>(&'a self, arenas: &'a [Vec<u8>]) -> Option<&'a [u8]> {
@@ -2022,6 +2059,10 @@ struct FixedScatterRow {
     hash: u64,
     k0: i64,
     k1: i32,
+    /// Run-length count for `CountOnly` pre-aggregated runs (always `>= 1`; `1`
+    /// for un-collapsed single rows). Packs into existing struct padding with
+    /// zero size increase (24 bytes total).
+    count: u16,
     null_bits: u8,
 }
 
@@ -2174,12 +2215,17 @@ impl FixedPhase1Shard {
         }
     }
 
-    /// Checks whether a `Table` shard has crossed the high-cardinality
-    /// threshold and transitions it to 32-way L3-resident flat scatter.
+    /// Checks whether a `Table` shard has crossed the early low-dedup threshold
+    /// (`>= 1900` entries in `<= 2048` rows) or the standard high-cardinality
+    /// threshold (`>= 4096` entries with `> 50%` unique) and transitions it to
+    /// 32-way L3-resident flat scatter.
     fn maybe_switch_to_scatter(&mut self, agg_mode: &AggMode, single_i64_compact: bool) {
         let should_switch = match self {
             Self::Table { table, rows_seen } => {
-                table.len() >= ADAPTIVE_SCATTER_THRESHOLD && (table.len() as u64) * 2 > *rows_seen
+                (table.len() >= ADAPTIVE_SCATTER_EARLY_ENTRIES
+                    && *rows_seen <= ADAPTIVE_SCATTER_EARLY_ROWS)
+                    || (table.len() >= ADAPTIVE_SCATTER_THRESHOLD
+                        && (table.len() as u64) * 2 > *rows_seen)
             }
             Self::Scattered { .. } | Self::ScatteredI64 { .. } => false,
         };
@@ -2236,7 +2282,9 @@ impl FixedPhase1Shard {
                 } else {
                     table.insert_count(hash, key, 1);
                 }
-                if table.len() == ADAPTIVE_SCATTER_THRESHOLD {
+                if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
+                    || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                {
                     self.maybe_switch_to_scatter(agg_mode, true);
                 }
             }
@@ -2248,9 +2296,58 @@ impl FixedPhase1Shard {
                     hash,
                     k0,
                     k1: 0,
+                    count: 1,
                     null_bits: 0,
                 });
             }
+        }
+    }
+
+    /// Accumulates or scatters a consecutive run of `count` identical fixed-width
+    /// keys under `Empty` or `CountOnly` (used by the empty-string fast path on
+    /// `Q16` and `Q18`).
+    #[inline]
+    fn add_count_run(&mut self, hash: u64, key: FixedKey, count: usize, agg_mode: &AggMode) {
+        match self {
+            Self::Table { table, rows_seen } => {
+                *rows_seen = rows_seen.wrapping_add(count as u64);
+                if matches!(agg_mode, AggMode::Empty) {
+                    table.insert_empty(hash, key);
+                } else {
+                    table.insert_count(hash, key, count);
+                }
+                if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
+                    || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                {
+                    self.maybe_switch_to_scatter(agg_mode, false);
+                }
+            }
+            Self::Scattered { sub_rows, .. } => {
+                let sb = hash_to_sub_bucket(hash);
+                if matches!(agg_mode, AggMode::Empty) {
+                    sub_rows[sb].push(FixedScatterRow {
+                        hash,
+                        k0: key.k0,
+                        k1: key.k1,
+                        count: 1,
+                        null_bits: key.null_bits,
+                    });
+                } else {
+                    let mut rem = count;
+                    while rem > 0 {
+                        let chunk = rem.min(usize::from(u16::MAX));
+                        sub_rows[sb].push(FixedScatterRow {
+                            hash,
+                            k0: key.k0,
+                            k1: key.k1,
+                            count: u16::try_from(chunk).expect("chunk capped at u16::MAX"),
+                            null_bits: key.null_bits,
+                        });
+                        rem -= chunk;
+                    }
+                }
+            }
+            Self::ScatteredI64 { .. } => {}
         }
     }
 
@@ -2279,7 +2376,9 @@ impl FixedPhase1Shard {
                         }
                     }
                 }
-                if table.len() == ADAPTIVE_SCATTER_THRESHOLD {
+                if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
+                    || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                {
                     self.maybe_switch_to_scatter(agg_mode, false);
                 }
             }
@@ -2363,6 +2462,7 @@ impl FixedPhase1Shard {
                     hash,
                     k0: key.k0,
                     k1: key.k1,
+                    count: 1,
                     null_bits,
                 });
             }
@@ -2408,7 +2508,9 @@ impl FixedPhase1Shard {
                     };
                     table.acc_slots[base + i].accumulate_row(*op, input);
                 }
-                if table.len() == ADAPTIVE_SCATTER_THRESHOLD {
+                if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
+                    || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                {
                     self.maybe_switch_to_scatter(agg_mode, false);
                 }
             }
@@ -2420,6 +2522,7 @@ impl FixedPhase1Shard {
                     hash,
                     k0,
                     k1,
+                    count: 1,
                     null_bits: 0,
                 });
                 if let ScatterVals::I32 {
@@ -2502,16 +2605,77 @@ impl LocalStrHashTable {
             + self.distinct_pairs.capacity() * size_of::<(u32, i64)>()
     }
 
-    /// Converts this Phase 1 shard into a [`FlushedStrPart`] at worker EOF,
-    /// dropping the [`FlatTagTable`] probe array and moving `entries`,
-    /// `acc_slots`, `arena`, and `distinct_pairs` with zero copying.
-    fn into_flushed_part(self) -> FlushedStrPart {
-        FlushedStrPart {
-            entries: self.entries,
-            acc_slots: self.acc_slots,
-            arena: self.arena,
-            distinct_pairs: self.distinct_pairs,
+    /// Returns the number of distinct entries currently buffered in this L2 table.
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when this L2 table contains no entries.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Flushes all entries, aggregate slots, arena-backed string bytes, and
+    /// distinct pairs from this L2-resident table into per-partition
+    /// [`FlushedStrPart`] buffers, then clears the table while retaining its
+    /// capacity for L2-hot reuse.
+    fn flush_into_parts(&mut self, parts: &mut [FlushedStrPart]) {
+        if self.entries.is_empty() {
+            return;
         }
+        let p = parts.len();
+        let has_distinct = !self.distinct_pairs.is_empty();
+        let mut remap: Vec<(usize, u32)> = if has_distinct {
+            Vec::with_capacity(self.entries.len())
+        } else {
+            Vec::new()
+        };
+        let num_aggs = self.num_aggs;
+        for entry in &self.entries {
+            let part = hash_to_partition(entry.hash, p);
+            let dst = &mut parts[part];
+            let new_idx = u32::try_from(dst.entries.len()).expect("partition entries fit in u32");
+            if has_distinct {
+                remap.push((part, new_idx));
+            }
+            let str_key = if entry.key.str_key.is_inline_or_null() {
+                entry.key.str_key
+            } else {
+                let bytes = entry.key.str_key.as_bytes(&self.arena);
+                LocalStrKey::from_opt_bytes(bytes, &mut dst.arena)
+            };
+            let count_or_acc_idx = if num_aggs > 0 {
+                let dst_base = dst.acc_slots.len();
+                let src_base = entry.count_or_acc_idx;
+                dst.acc_slots
+                    .extend_from_slice(&self.acc_slots[src_base..src_base + num_aggs]);
+                dst_base
+            } else {
+                entry.count_or_acc_idx
+            };
+            dst.entries.push(StrEntry {
+                hash: entry.hash,
+                key: StrCompositeKey {
+                    k0: entry.key.k0,
+                    k1: entry.key.k1,
+                    null_bits: entry.key.null_bits,
+                    str_key,
+                },
+                count_or_acc_idx,
+            });
+        }
+        if has_distinct {
+            for (old_idx, dv) in self.distinct_pairs.drain(..) {
+                let (part, new_idx) = remap[old_idx as usize];
+                parts[part].distinct_pairs.push((new_idx, dv));
+            }
+        }
+        self.table.clear();
+        self.entries.clear();
+        self.acc_slots.clear();
+        self.arena.clear();
     }
 
     /// Finds or inserts `(fixed, str_bytes)` with precomputed `hash`.
@@ -2948,6 +3112,9 @@ struct CachedDictValues {
     values_validity: Mask,
     decoded_bytes: usize,
     lazy: Vec<LazyDictStr>,
+    /// Dictionary code corresponding to the non-null empty string `""`, if
+    /// present in `values` (checked once per shared dictionary).
+    empty_code: Option<u32>,
 }
 
 impl CachedDictValues {
@@ -2994,6 +3161,9 @@ impl DictValuesCache {
     /// Looks up `values_arr` by `Arc` pointer identity, decoding and caching it
     /// on miss (evicting the least-recently-used entry past [`DICT_CACHE_CAPACITY`]).
     ///
+    /// Returns `(&mut CachedDictValues, was_cache_hit)` so callers can detect
+    /// repeated shared dictionaries and keep them on the L2 pre-aggregation path.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::External`] if Vortex `VarBinViewArray` or
@@ -3002,7 +3172,7 @@ impl DictValuesCache {
         &mut self,
         values_arr: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<&mut CachedDictValues> {
+    ) -> DataFusionResult<(&mut CachedDictValues, bool)> {
         if let Some(pos) = self
             .entries
             .iter()
@@ -3012,7 +3182,7 @@ impl DictValuesCache {
                 let entry = self.entries.remove(pos);
                 self.entries.insert(0, entry);
             }
-            return Ok(&mut self.entries[0]);
+            return Ok((&mut self.entries[0], true));
         }
         let values = values_arr
             .clone()
@@ -3023,6 +3193,11 @@ impl DictValuesCache {
             .and_then(|v| v.execute_mask(values.len(), ctx))
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let decoded_bytes = varbinview_decoded_bytes(&values, &values_validity);
+        let empty_code = (0..values.len()).find_map(|idx| {
+            (values_validity.value(idx) && varbinview_bytes_at(&values, idx).is_empty())
+                .then(|| u32::try_from(idx).ok())
+                .flatten()
+        });
         let lazy = vec![LazyDictStr::Unresolved; values.len()];
         if self.entries.len() >= DICT_CACHE_CAPACITY {
             self.entries.pop();
@@ -3035,9 +3210,10 @@ impl DictValuesCache {
                 values_validity,
                 decoded_bytes,
                 lazy,
+                empty_code,
             },
         );
-        Ok(&mut self.entries[0])
+        Ok((&mut self.entries[0], false))
     }
 }
 
@@ -3064,6 +3240,44 @@ impl FlushedStrPart {
             + self.arena.capacity()
             + self.distinct_pairs.capacity() * size_of::<(u32, i64)>()
     }
+
+    /// Appends a pre-counted inline/null string entry directly to this
+    /// partition buffer without touching the L2 hash table.
+    #[inline]
+    fn push_count_inline(
+        &mut self,
+        hash: u64,
+        fixed: FixedKey,
+        str_key: LocalStrKey,
+        count: usize,
+        is_empty_agg: bool,
+    ) {
+        self.entries.push(StrEntry {
+            hash,
+            key: StrCompositeKey {
+                k0: fixed.k0,
+                k1: fixed.k1,
+                null_bits: fixed.null_bits,
+                str_key,
+            },
+            count_or_acc_idx: if is_empty_agg { 0 } else { count },
+        });
+    }
+
+    /// Appends a pre-counted arena-backed string entry directly to this
+    /// partition buffer, copying bytes once straight into `self.arena`.
+    #[inline]
+    fn push_count_bytes(
+        &mut self,
+        hash: u64,
+        fixed: FixedKey,
+        bytes: Option<&[u8]>,
+        count: usize,
+        is_empty_agg: bool,
+    ) {
+        let str_key = LocalStrKey::from_opt_bytes(bytes, &mut self.arena);
+        self.push_count_inline(hash, fixed, str_key, count, is_empty_agg);
+    }
 }
 
 /// Partitioned Phase 1 output handed to one Phase 2 output partition.
@@ -3075,6 +3289,9 @@ enum PartitionInputs {
     },
     Str {
         shards: Vec<FlushedStrPart>,
+        /// Disjoint fixed-width shards holding `str == ""` groups for composite
+        /// `Int64Utf8View` / `Int64Int32Utf8View` `Empty`/`CountOnly` queries.
+        empty_shards: Vec<FixedPhase1Shard>,
         reservations: Vec<MemoryReservation>,
     },
     /// Pre-materialized exact result batch produced by the `Q17` unordered-limit
@@ -3118,6 +3335,9 @@ enum WorkerState {
         acc: GlobalAcc,
         /// Partitioned non-null `i64` values for global `COUNT(DISTINCT i64)` (`Q04`).
         distinct_parts: Vec<Vec<i64>>,
+        /// Last non-null `i64` distinct value scattered by this worker for
+        /// 1-register consecutive-run deduplication on sorted streams.
+        prev_distinct_i64: Option<i64>,
         reservation: Option<MemoryReservation>,
     },
     Fixed {
@@ -3127,18 +3347,29 @@ enum WorkerState {
         /// Partitioned `(RegionID, UserID)` pairs for `SingleInt32` + `COUNT(DISTINCT i64)`
         /// (`Q08`, `Q09`).
         distinct_i32_parts: Vec<Vec<DistinctI32I64>>,
+        /// Last `(k1, null_bit, distinct_val)` scattered by this worker for
+        /// 1-register consecutive-run deduplication (`Q08`, `Q09`).
+        prev_distinct_i32_pair: Option<(i32, u8, i64)>,
         reservation: MemoryReservation,
     },
     Str {
-        /// Per-partition Phase 1 hash tables (`0..P`), deduplicating across the
-        /// entire worker lifetime with zero 16K flush-and-clear overhead.
-        shards: Vec<LocalStrHashTable>,
+        /// Single L2-resident pre-aggregation table (`<= 16,384` entries, ~512 KiB)
+        /// that absorbs repeated keys in L2 cache before flushing into `parts`.
+        l2_table: LocalStrHashTable,
+        /// Dense partitioned Phase 1 output buffers (`0..P`) handed to Phase 2.
+        parts: Vec<FlushedStrPart>,
+        /// Dedicated fixed-width partitioned shards for `str == ""` on composite
+        /// `(i64, str)` / `(i64, i32, str)` `Empty`/`CountOnly` queries (`Q16`, `Q18`).
+        empty_str_shards: Vec<FixedPhase1Shard>,
         /// Small MRU cache of decoded `DictArray::values()` keyed by `Arc` pointer.
         dict_cache: DictValuesCache,
         /// Fixed-seed AES-NI byte hasher shared identically across all workers.
         byte_hasher: LocalByteHasher,
         /// Reusable chunk-local compressed-domain pre-aggregator for `OnPair` columns.
         onpair_scratch: Box<OnPairChunkPreAgg>,
+        /// Last `(l2_entry_idx, distinct_i64)` pushed to `l2_table.distinct_pairs`
+        /// for 1-register consecutive-run deduplication (`Q13`), cleared on flush.
+        prev_distinct_str: Option<(u32, i64)>,
         reservation: MemoryReservation,
     },
 }
@@ -3167,6 +3398,7 @@ impl WorkerState {
                 Self::Global {
                     acc: GlobalAcc::new(agg_mode),
                     distinct_parts,
+                    prev_distinct_i64: None,
                     reservation,
                 }
             }
@@ -3190,23 +3422,39 @@ impl WorkerState {
                     shards,
                     direct_dict_i32: None,
                     distinct_i32_parts,
+                    prev_distinct_i32_pair: None,
                     reservation,
                 }
             }
             KeyShape::SingleUtf8View { .. }
             | KeyShape::Int64Utf8View { .. }
             | KeyShape::Int64Int32Utf8View { .. } => {
-                let shards = (0..output_partitions)
-                    .map(|_| LocalStrHashTable::new(agg_mode))
+                let parts = (0..output_partitions)
+                    .map(|_| FlushedStrPart::default())
                     .collect();
+                let use_empty_str_split =
+                    matches!(
+                        key_shape,
+                        KeyShape::Int64Utf8View { .. } | KeyShape::Int64Int32Utf8View { .. }
+                    ) && matches!(agg_mode, AggMode::Empty | AggMode::CountOnly);
+                let empty_str_shards = if use_empty_str_split {
+                    (0..output_partitions)
+                        .map(|_| FixedPhase1Shard::new(agg_mode))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let reservation =
                     MemoryConsumer::new(format!("VortexAggregateExec[p1:{worker_idx}]"))
                         .register(context.memory_pool());
                 Self::Str {
-                    shards,
+                    l2_table: LocalStrHashTable::new(agg_mode),
+                    parts,
+                    empty_str_shards,
                     dict_cache: DictValuesCache::default(),
                     byte_hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
                     onpair_scratch: Box::new(OnPairChunkPreAgg::new()),
+                    prev_distinct_str: None,
                     reservation,
                 }
             }
@@ -3249,6 +3497,7 @@ impl WorkerState {
                 direct_dict_i32,
                 distinct_i32_parts,
                 reservation,
+                ..
             } => {
                 let shard_bytes: usize = shards.iter().map(FixedPhase1Shard::allocated_bytes).sum();
                 let dict_bytes = direct_dict_i32
@@ -3269,16 +3518,24 @@ impl WorkerState {
                 Ok(())
             }
             Self::Str {
-                shards,
+                l2_table,
+                parts,
+                empty_str_shards,
                 dict_cache,
                 onpair_scratch,
                 reservation,
                 ..
             } => {
-                let shard_bytes: usize =
-                    shards.iter().map(LocalStrHashTable::allocated_bytes).sum();
-                let bytes =
-                    shard_bytes + dict_cache.allocated_bytes() + onpair_scratch.allocated_bytes();
+                let parts_bytes: usize = parts.iter().map(FlushedStrPart::allocated_bytes).sum();
+                let empty_bytes: usize = empty_str_shards
+                    .iter()
+                    .map(FixedPhase1Shard::allocated_bytes)
+                    .sum();
+                let bytes = l2_table.allocated_bytes()
+                    + parts_bytes
+                    + empty_bytes
+                    + dict_cache.allocated_bytes()
+                    + onpair_scratch.allocated_bytes();
                 let reserved = reservation.size();
                 if force
                     || (reserved == 0 && bytes > 0)
@@ -3311,10 +3568,18 @@ impl WorkerState {
                 }
             }
             Self::Str {
+                l2_table,
+                parts,
                 dict_cache,
                 onpair_scratch,
+                prev_distinct_str,
                 ..
             } => {
+                if !l2_table.is_empty() {
+                    l2_table.flush_into_parts(parts);
+                }
+                *l2_table = LocalStrHashTable::new(agg_mode);
+                *prev_distinct_str = None;
                 dict_cache.clear();
                 **onpair_scratch = OnPairChunkPreAgg::new();
             }
@@ -3373,6 +3638,7 @@ impl WorkerState {
                         if let Self::Global {
                             acc,
                             distinct_parts,
+                            prev_distinct_i64,
                             ..
                         } = self
                         {
@@ -3381,6 +3647,7 @@ impl WorkerState {
                                 ingest_global_distinct_vortex(
                                     &fields[d_col_idx],
                                     distinct_parts,
+                                    prev_distinct_i64,
                                     ctx,
                                 )?;
                             }
@@ -3493,13 +3760,19 @@ impl WorkerState {
                         if let Self::Global {
                             acc,
                             distinct_parts,
+                            prev_distinct_i64,
                             ..
                         } = self
                         {
                             acc.accumulate_batch(num_rows, agg_mode, &agg_cols);
                             if let Some(d_col_idx) = distinct_col_idx {
                                 let d_col = decode_arrow_int_col(&batch, d_col_idx)?;
-                                ingest_global_distinct_decoded(num_rows, &d_col, distinct_parts);
+                                ingest_global_distinct_decoded(
+                                    num_rows,
+                                    &d_col,
+                                    distinct_parts,
+                                    prev_distinct_i64,
+                                );
                             }
                         }
                     }
@@ -3630,6 +3903,7 @@ impl WorkerState {
                 shards,
                 direct_dict_i32,
                 distinct_i32_parts,
+                prev_distinct_i32_pair,
                 ..
             } = self
             else {
@@ -3665,6 +3939,7 @@ impl WorkerState {
             let codes = decode_dict_codes(&codes_prim, &codes_mask, dict_len)?;
             let dp = distinct_i32_parts.len();
             let d_slice = distinct_col.and_then(DecodedIntCol::as_non_null_i64_slice);
+            let mut prev_pair = *prev_distinct_i32_pair;
 
             for (r, code_opt) in codes.iter().enumerate() {
                 let slot_idx = match code_opt {
@@ -3702,6 +3977,15 @@ impl WorkerState {
                         } else {
                             (0, 2_u8)
                         };
+                        if prev_pair == Some((k1, null_bit, dv)) {
+                            #[cfg(test)]
+                            {
+                                CONSECUTIVE_DISTINCT_DEDUP_HITS
+                                    .fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                            continue;
+                        }
+                        prev_pair = Some((k1, null_bit, dv));
                         let pair = DistinctI32I64 {
                             distinct_val: dv,
                             k1,
@@ -3713,6 +3997,7 @@ impl WorkerState {
                     }
                 }
             }
+            *prev_distinct_i32_pair = prev_pair;
             return Ok(());
         }
         let k1_col = decode_vortex_int_col(col, ctx)?;
@@ -3733,6 +4018,7 @@ impl WorkerState {
         let Self::Fixed {
             shards,
             distinct_i32_parts,
+            prev_distinct_i32_pair,
             ..
         } = self
         else {
@@ -3742,6 +4028,7 @@ impl WorkerState {
         let dp = distinct_i32_parts.len();
         let k1_slice = k1_col.as_non_null_i32_slice();
         let d_slice = distinct_col.and_then(DecodedIntCol::as_non_null_i64_slice);
+        let mut prev_pair = *prev_distinct_i32_pair;
 
         for r in 0..num_rows {
             let opt_k1 = match k1_slice {
@@ -3758,6 +4045,14 @@ impl WorkerState {
                     None => distinct_col.and_then(|c| c.get_i64(r)),
                 };
                 if let Some(dv) = dv_opt {
+                    if prev_pair == Some((key.k1, key.null_bits, dv)) {
+                        #[cfg(test)]
+                        {
+                            CONSECUTIVE_DISTINCT_DEDUP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        continue;
+                    }
+                    prev_pair = Some((key.k1, key.null_bits, dv));
                     let pair = DistinctI32I64 {
                         distinct_val: dv,
                         k1: key.k1,
@@ -3769,6 +4064,7 @@ impl WorkerState {
                 }
             }
         }
+        *prev_distinct_i32_pair = prev_pair;
     }
 
     /// Ingests a decoded `SingleInt64` batch into this worker's fixed shards.
@@ -3922,7 +4218,8 @@ impl WorkerState {
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<()> {
         let Self::Str {
-            shards,
+            l2_table,
+            parts,
             byte_hasher,
             onpair_scratch,
             ..
@@ -3985,7 +4282,9 @@ impl WorkerState {
             }
         }
 
-        let p = shards.len();
+        let p = parts.len();
+        let is_empty_agg = matches!(agg_mode, AggMode::Empty);
+        let direct_to_parts = onpair_scratch.groups.len() >= HIGH_CARD_DICT_DIRECT_THRESHOLD;
         let empty_fixed = FixedKey {
             k0: 0,
             k1: 0,
@@ -3997,41 +4296,54 @@ impl WorkerState {
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let bytes = onpair_scratch.decode_scratch.as_slice();
             let hash = byte_hasher.hash_bytes(bytes);
-            let part = hash_to_partition(hash, p);
-            if matches!(agg_mode, AggMode::Empty) {
-                let _ = shards[part].get_or_insert(hash, empty_fixed, Some(bytes), false);
+            let cnt = usize::try_from(g.count).unwrap_or(usize::MAX);
+            if direct_to_parts {
+                let part = hash_to_partition(hash, p);
+                parts[part].push_count_bytes(hash, empty_fixed, Some(bytes), cnt, is_empty_agg);
             } else {
-                shards[part].add_count(
-                    hash,
-                    empty_fixed,
-                    Some(bytes),
-                    usize::try_from(g.count).unwrap_or(usize::MAX),
-                );
+                if is_empty_agg {
+                    let _ = l2_table.get_or_insert(hash, empty_fixed, Some(bytes), false);
+                } else {
+                    l2_table.add_count(hash, empty_fixed, Some(bytes), cnt);
+                }
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
             }
         }
         if null_count > 0 {
-            let part = hash_to_partition(STR_NULL_HASH, p);
-            if matches!(agg_mode, AggMode::Empty) {
-                let _ = shards[part].get_or_insert_inline(
+            let cnt = usize::try_from(null_count).unwrap_or(usize::MAX);
+            if direct_to_parts {
+                let part = hash_to_partition(STR_NULL_HASH, p);
+                parts[part].push_count_inline(
                     STR_NULL_HASH,
                     empty_fixed,
                     LocalStrKey::null(),
-                    false,
+                    cnt,
+                    is_empty_agg,
                 );
             } else {
-                shards[part].add_count_inline(
-                    STR_NULL_HASH,
-                    empty_fixed,
-                    LocalStrKey::null(),
-                    usize::try_from(null_count).unwrap_or(usize::MAX),
-                );
+                if is_empty_agg {
+                    let _ = l2_table.get_or_insert_inline(
+                        STR_NULL_HASH,
+                        empty_fixed,
+                        LocalStrKey::null(),
+                        false,
+                    );
+                } else {
+                    l2_table.add_count_inline(STR_NULL_HASH, empty_fixed, LocalStrKey::null(), cnt);
+                }
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
             }
         }
         Ok(())
     }
 
     /// Ingests a native Vortex `SingleUtf8View` column, exploiting `OnPair`
-    /// compressed-domain pre-aggregation and `DictValuesCache` shared dict fast paths.
+    /// compressed-domain pre-aggregation, high-cardinality `Dict` direct-to-part
+    /// writes (`Q33`, `Q34`), and `DictValuesCache` shared dict fast paths.
     ///
     /// # Errors
     ///
@@ -4062,18 +4374,20 @@ impl WorkerState {
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
-                shards,
+                l2_table,
+                parts,
                 dict_cache,
                 byte_hasher,
+                prev_distinct_str,
                 ..
             } = self
             else {
                 return Ok(());
             };
-            let cached = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, was_cache_hit) = dict_cache.get_or_decode(dict.values(), ctx)?;
             let dict_len = cached.values.len();
             let codes = decode_dict_codes(&codes_prim, &codes_mask, dict_len)?;
-            let p = shards.len();
+            let p = parts.len();
             let empty_fixed = FixedKey {
                 k0: 0,
                 k1: 0,
@@ -4091,112 +4405,144 @@ impl WorkerState {
                         }
                     }
                 }
+                let is_empty_agg = matches!(agg_mode, AggMode::Empty);
+                // Unshared high-cardinality dicts (e.g. 2 MiB URL Dict(Shared(OnPair)))
+                // are already chunk-deduplicated by `code_counts`: write each
+                // unique entry directly into `parts[part]` with 1 hash and 1
+                // arena copy, skipping `l2_table` entirely. Repeated/shared
+                // dictionaries (`was_cache_hit == true`, e.g. `SearchPhrase`)
+                // stay on `l2_table` for cross-chunk deduplication.
+                if dict_len >= HIGH_CARD_DICT_DIRECT_THRESHOLD && !was_cache_hit {
+                    #[cfg(test)]
+                    {
+                        HIGH_CARD_DICT_DIRECT_PART_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    for (idx, &cnt) in code_counts[..dict_len].iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        match cached.resolve(idx, byte_hasher) {
+                            LazyDictStr::Inline { hash, key } => {
+                                let part = hash_to_partition(hash, p);
+                                parts[part].push_count_inline(
+                                    hash,
+                                    empty_fixed,
+                                    key,
+                                    cnt,
+                                    is_empty_agg,
+                                );
+                            }
+                            LazyDictStr::Long { hash } => {
+                                let bytes = Some(varbinview_bytes_at(&cached.values, idx));
+                                let part = hash_to_partition(hash, p);
+                                parts[part].push_count_bytes(
+                                    hash,
+                                    empty_fixed,
+                                    bytes,
+                                    cnt,
+                                    is_empty_agg,
+                                );
+                            }
+                            LazyDictStr::Null | LazyDictStr::Unresolved => {}
+                        }
+                    }
+                    let null_cnt = code_counts[dict_len];
+                    if null_cnt > 0 {
+                        let part = hash_to_partition(STR_NULL_HASH, p);
+                        parts[part].push_count_inline(
+                            STR_NULL_HASH,
+                            empty_fixed,
+                            LocalStrKey::null(),
+                            null_cnt,
+                            is_empty_agg,
+                        );
+                    }
+                    return Ok(());
+                }
+
+                // Low-cardinality dicts collapse across consecutive chunks in L2 cache.
                 for (idx, &cnt) in code_counts[..dict_len].iter().enumerate() {
                     if cnt == 0 {
                         continue;
                     }
                     match cached.resolve(idx, byte_hasher) {
                         LazyDictStr::Inline { hash, key } => {
-                            let part = hash_to_partition(hash, p);
-                            if matches!(agg_mode, AggMode::Empty) {
-                                let _ = shards[part].get_or_insert_inline(
-                                    hash,
-                                    empty_fixed,
-                                    key,
-                                    false,
-                                );
+                            if is_empty_agg {
+                                let _ =
+                                    l2_table.get_or_insert_inline(hash, empty_fixed, key, false);
                             } else {
-                                shards[part].add_count_inline(hash, empty_fixed, key, cnt);
+                                l2_table.add_count_inline(hash, empty_fixed, key, cnt);
                             }
                         }
                         LazyDictStr::Long { hash } => {
                             let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            let part = hash_to_partition(hash, p);
-                            if matches!(agg_mode, AggMode::Empty) {
-                                let _ = shards[part].get_or_insert(hash, empty_fixed, bytes, false);
+                            if is_empty_agg {
+                                let _ = l2_table.get_or_insert(hash, empty_fixed, bytes, false);
                             } else {
-                                shards[part].add_count(hash, empty_fixed, bytes, cnt);
+                                l2_table.add_count(hash, empty_fixed, bytes, cnt);
                             }
                         }
                         LazyDictStr::Null | LazyDictStr::Unresolved => {}
                     }
+                    if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                        l2_table.flush_into_parts(parts);
+                    }
                 }
                 let null_cnt = code_counts[dict_len];
                 if null_cnt > 0 {
-                    let part = hash_to_partition(STR_NULL_HASH, p);
-                    if matches!(agg_mode, AggMode::Empty) {
-                        let _ = shards[part].get_or_insert_inline(
+                    if is_empty_agg {
+                        let _ = l2_table.get_or_insert_inline(
                             STR_NULL_HASH,
                             empty_fixed,
                             LocalStrKey::null(),
                             false,
                         );
                     } else {
-                        shards[part].add_count_inline(
+                        l2_table.add_count_inline(
                             STR_NULL_HASH,
                             empty_fixed,
                             LocalStrKey::null(),
                             null_cnt,
                         );
                     }
+                    if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                        l2_table.flush_into_parts(parts);
+                    }
                 }
                 return Ok(());
             }
 
             let d_slice = distinct_col.and_then(DecodedIntCol::as_non_null_i64_slice);
+            let mut prev_distinct = *prev_distinct_str;
             for (r, code_opt) in codes.iter().enumerate() {
-                let (part, entry_idx) = if let Some(c) = code_opt {
+                let entry_idx = if let Some(c) = code_opt {
                     let idx = *c as usize;
                     match cached.resolve(idx, byte_hasher) {
                         LazyDictStr::Inline { hash, key } => {
-                            let part = hash_to_partition(hash, p);
-                            let ei = shards[part].add_row_inline(
-                                hash,
-                                empty_fixed,
-                                key,
-                                agg_mode,
-                                agg_cols,
-                                r,
-                            );
-                            (part, ei)
+                            l2_table.add_row_inline(hash, empty_fixed, key, agg_mode, agg_cols, r)
                         }
                         LazyDictStr::Long { hash } => {
                             let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            let part = hash_to_partition(hash, p);
-                            let ei = shards[part].add_row(
-                                hash,
-                                empty_fixed,
-                                bytes,
-                                agg_mode,
-                                agg_cols,
-                                r,
-                            );
-                            (part, ei)
+                            l2_table.add_row(hash, empty_fixed, bytes, agg_mode, agg_cols, r)
                         }
-                        LazyDictStr::Null | LazyDictStr::Unresolved => {
-                            let part = hash_to_partition(STR_NULL_HASH, p);
-                            let ei = shards[part].add_row_inline(
-                                STR_NULL_HASH,
-                                empty_fixed,
-                                LocalStrKey::null(),
-                                agg_mode,
-                                agg_cols,
-                                r,
-                            );
-                            (part, ei)
-                        }
+                        LazyDictStr::Null | LazyDictStr::Unresolved => l2_table.add_row_inline(
+                            STR_NULL_HASH,
+                            empty_fixed,
+                            LocalStrKey::null(),
+                            agg_mode,
+                            agg_cols,
+                            r,
+                        ),
                     }
                 } else {
-                    let part = hash_to_partition(STR_NULL_HASH, p);
-                    let ei = shards[part].add_row_inline(
+                    l2_table.add_row_inline(
                         STR_NULL_HASH,
                         empty_fixed,
                         LocalStrKey::null(),
                         agg_mode,
                         agg_cols,
                         r,
-                    );
-                    (part, ei)
+                    )
                 };
                 if distinct_col.is_some() {
                     let dv_opt = match d_slice {
@@ -4204,12 +4550,25 @@ impl WorkerState {
                         None => distinct_col.and_then(|c| c.get_i64(r)),
                     };
                     if let Some(dv) = dv_opt {
-                        shards[part]
-                            .distinct_pairs
-                            .push((u32::try_from(entry_idx).expect("group fits in u32"), dv));
+                        let key_u32 = u32::try_from(entry_idx).expect("group fits in u32");
+                        if prev_distinct == Some((key_u32, dv)) {
+                            #[cfg(test)]
+                            {
+                                CONSECUTIVE_DISTINCT_DEDUP_HITS
+                                    .fetch_add(1, AtomicOrdering::Relaxed);
+                            }
+                        } else {
+                            prev_distinct = Some((key_u32, dv));
+                            l2_table.distinct_pairs.push((key_u32, dv));
+                        }
                     }
                 }
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                    prev_distinct = None;
+                }
             }
+            *prev_distinct_str = prev_distinct;
             return Ok(());
         }
         let str_col = decode_vortex_str_col(col, ctx)?;
@@ -4217,8 +4576,8 @@ impl WorkerState {
         Ok(())
     }
 
-    /// Ingests a decoded `SingleUtf8View` batch into this worker's per-partition
-    /// string shards.
+    /// Ingests a decoded `SingleUtf8View` batch into this worker's L2 string
+    /// table, flushing into per-partition buffers at [`PHASE1_STR_L2_FLUSH_ENTRIES`].
     fn ingest_single_str_decoded(
         &mut self,
         num_rows: usize,
@@ -4228,14 +4587,15 @@ impl WorkerState {
         distinct_col: Option<&DecodedIntCol>,
     ) {
         let Self::Str {
-            shards,
+            l2_table,
+            parts,
             byte_hasher,
+            prev_distinct_str,
             ..
         } = self
         else {
             return;
         };
-        let p = shards.len();
         let empty_fixed = FixedKey {
             k0: 0,
             k1: 0,
@@ -4246,37 +4606,71 @@ impl WorkerState {
         {
             let bytes = opt.as_deref();
             let hash = hash_opt_bytes_with(byte_hasher, bytes);
-            let part = hash_to_partition(hash, p);
             if matches!(agg_mode, AggMode::Empty) {
-                let _ = shards[part].get_or_insert(hash, empty_fixed, bytes, false);
+                let _ = l2_table.get_or_insert(hash, empty_fixed, bytes, false);
             } else {
-                shards[part].add_count(hash, empty_fixed, bytes, num_rows);
+                l2_table.add_count(hash, empty_fixed, bytes, num_rows);
+            }
+            if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                l2_table.flush_into_parts(parts);
+                *prev_distinct_str = None;
             }
             return;
         }
         let d_slice = distinct_col.and_then(DecodedIntCol::as_non_null_i64_slice);
+        let mut prev_distinct = *prev_distinct_str;
         for r in 0..num_rows {
             let bytes = str_col.get_bytes(r);
             let hash = hash_opt_bytes_with(byte_hasher, bytes);
-            let part = hash_to_partition(hash, p);
-            let entry_idx = shards[part].add_row(hash, empty_fixed, bytes, agg_mode, agg_cols, r);
+            let entry_idx = l2_table.add_row(hash, empty_fixed, bytes, agg_mode, agg_cols, r);
             if distinct_col.is_some() {
                 let dv_opt = match d_slice {
                     Some(s) => Some(s[r]),
                     None => distinct_col.and_then(|c| c.get_i64(r)),
                 };
                 if let Some(dv) = dv_opt {
-                    shards[part]
-                        .distinct_pairs
-                        .push((u32::try_from(entry_idx).expect("group fits in u32"), dv));
+                    let key_u32 = u32::try_from(entry_idx).expect("group fits in u32");
+                    if prev_distinct == Some((key_u32, dv)) {
+                        #[cfg(test)]
+                        {
+                            CONSECUTIVE_DISTINCT_DEDUP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                    } else {
+                        prev_distinct = Some((key_u32, dv));
+                        l2_table.distinct_pairs.push((key_u32, dv));
+                    }
                 }
             }
+            if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                l2_table.flush_into_parts(parts);
+                prev_distinct = None;
+            }
         }
+        *prev_distinct_str = prev_distinct;
     }
 
-    /// Ingests a native Vortex `Int64Utf8View` batch (`Q16`, `Q17`), using
-    /// [`DictValuesCache`] + [`LazyDictStr`] so shared `SearchPhrase`
-    /// dictionaries are never re-decoded or re-hashed across consecutive chunks.
+    /// Flushes a consecutive empty-string run into the dedicated fixed-width
+    /// `empty_str_shards` without touching any string hasher or string arena.
+    #[inline]
+    fn flush_empty_str_run(
+        empty_str_shards: &mut [FixedPhase1Shard],
+        key: FixedKey,
+        count: usize,
+        agg_mode: &AggMode,
+    ) {
+        #[cfg(test)]
+        {
+            EMPTY_STR_FAST_PATH_HITS.fetch_add(count as u64, AtomicOrdering::Relaxed);
+        }
+        let hash = hash_i64_i32(key.k0, key.k1, key.null_bits);
+        let part = hash_to_partition(hash, empty_str_shards.len());
+        empty_str_shards[part].add_count_run(hash, key, count, agg_mode);
+    }
+
+    /// Ingests a native Vortex `Int64Utf8View` batch (`Q16`, `Q17`), routing
+    /// `str == ""` rows via single-integer `empty_code` check and 1-register
+    /// run-length pre-aggregation into fixed-width `empty_str_shards`, and
+    /// non-empty/NULL rows into the single L2-resident `l2_table`.
     ///
     /// # Errors
     ///
@@ -4302,7 +4696,9 @@ impl WorkerState {
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
-                shards,
+                l2_table,
+                parts,
+                empty_str_shards,
                 dict_cache,
                 byte_hasher,
                 ..
@@ -4310,35 +4706,65 @@ impl WorkerState {
             else {
                 return Ok(());
             };
-            let cached = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, _) = dict_cache.get_or_decode(dict.values(), ctx)?;
             let codes = decode_dict_codes(&codes_prim, &codes_mask, cached.values.len())?;
-            let p = shards.len();
+            let use_empty_split = !empty_str_shards.is_empty();
+            let empty_code = cached.empty_code;
             let k0_slice = k0_col.as_non_null_i64_slice();
-            for (r, code_opt) in codes.iter().enumerate() {
+            let mut run_key: Option<FixedKey> = None;
+            let mut run_count = 0_usize;
+
+            for (r, &code_opt) in codes.iter().enumerate() {
                 let v0 = match k0_slice {
                     Some(s) => Some(s[r]),
                     None => k0_col.get_i64(r),
                 };
                 let fk = FixedKey::from_i64(v0);
+                if use_empty_split && code_opt.is_some() && code_opt == empty_code {
+                    if run_key == Some(fk) {
+                        run_count += 1;
+                    } else {
+                        if let Some(prev) = run_key {
+                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                        }
+                        run_key = Some(fk);
+                        run_count = 1;
+                    }
+                    continue;
+                }
                 let h0 = hash_opt_i64(v0);
                 if let Some(c) = code_opt {
-                    let idx = *c as usize;
+                    let idx = c as usize;
                     match cached.resolve(idx, byte_hasher) {
                         LazyDictStr::Inline { hash: sh, key } => {
+                            if use_empty_split && key.len == 0 {
+                                if run_key == Some(fk) {
+                                    run_count += 1;
+                                } else {
+                                    if let Some(prev) = run_key {
+                                        Self::flush_empty_str_run(
+                                            empty_str_shards,
+                                            prev,
+                                            run_count,
+                                            agg_mode,
+                                        );
+                                    }
+                                    run_key = Some(fk);
+                                    run_count = 1;
+                                }
+                                continue;
+                            }
                             let hash = combine_hashes(h0, sh);
-                            let part = hash_to_partition(hash, p);
-                            shards[part].add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
+                            l2_table.add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
                         }
                         LazyDictStr::Long { hash: sh } => {
                             let hash = combine_hashes(h0, sh);
-                            let part = hash_to_partition(hash, p);
                             let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
                         }
                         LazyDictStr::Null | LazyDictStr::Unresolved => {
                             let hash = combine_hashes(h0, STR_NULL_HASH);
-                            let part = hash_to_partition(hash, p);
-                            shards[part].add_row_inline(
+                            l2_table.add_row_inline(
                                 hash,
                                 fk,
                                 LocalStrKey::null(),
@@ -4350,16 +4776,14 @@ impl WorkerState {
                     }
                 } else {
                     let hash = combine_hashes(h0, STR_NULL_HASH);
-                    let part = hash_to_partition(hash, p);
-                    shards[part].add_row_inline(
-                        hash,
-                        fk,
-                        LocalStrKey::null(),
-                        agg_mode,
-                        agg_cols,
-                        r,
-                    );
+                    l2_table.add_row_inline(hash, fk, LocalStrKey::null(), agg_mode, agg_cols, r);
                 }
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
+            }
+            if let Some(prev) = run_key {
+                Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
             }
             return Ok(());
         }
@@ -4368,7 +4792,8 @@ impl WorkerState {
         Ok(())
     }
 
-    /// Ingests a decoded `Int64Utf8View` batch into per-partition string shards.
+    /// Ingests a decoded `Int64Utf8View` batch, routing empty strings into
+    /// `empty_str_shards` when active and non-empty/NULL strings into `l2_table`.
     fn ingest_i64_str_decoded(
         &mut self,
         num_rows: usize,
@@ -4378,17 +4803,43 @@ impl WorkerState {
         agg_cols: &[Option<DecodedIntCol>],
     ) {
         let Self::Str {
-            shards,
+            l2_table,
+            parts,
+            empty_str_shards,
             byte_hasher,
             ..
         } = self
         else {
             return;
         };
-        let p = shards.len();
+        let use_empty_split = !empty_str_shards.is_empty();
         let k0_slice = k0_col.as_non_null_i64_slice();
         if let DecodedStrCol::Constant(opt) = str_col {
             let bytes = opt.as_deref();
+            if use_empty_split && bytes == Some(b"".as_slice()) {
+                let mut run_key: Option<FixedKey> = None;
+                let mut run_count = 0_usize;
+                for r in 0..num_rows {
+                    let v0 = match k0_slice {
+                        Some(s) => Some(s[r]),
+                        None => k0_col.get_i64(r),
+                    };
+                    let fk = FixedKey::from_i64(v0);
+                    if run_key == Some(fk) {
+                        run_count += 1;
+                    } else {
+                        if let Some(prev) = run_key {
+                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                        }
+                        run_key = Some(fk);
+                        run_count = 1;
+                    }
+                }
+                if let Some(prev) = run_key {
+                    Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                }
+                return;
+            }
             let sh = hash_opt_bytes_with(byte_hasher, bytes);
             for r in 0..num_rows {
                 let v0 = match k0_slice {
@@ -4397,11 +4848,15 @@ impl WorkerState {
                 };
                 let fk = FixedKey::from_i64(v0);
                 let hash = combine_hashes(hash_opt_i64(v0), sh);
-                let part = hash_to_partition(hash, p);
-                shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
             }
             return;
         }
+        let mut run_key: Option<FixedKey> = None;
+        let mut run_count = 0_usize;
         for r in 0..num_rows {
             let v0 = match k0_slice {
                 Some(s) => Some(s[r]),
@@ -4409,14 +4864,33 @@ impl WorkerState {
             };
             let fk = FixedKey::from_i64(v0);
             let bytes = str_col.get_bytes(r);
+            if use_empty_split && bytes == Some(b"".as_slice()) {
+                if run_key == Some(fk) {
+                    run_count += 1;
+                } else {
+                    if let Some(prev) = run_key {
+                        Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                    }
+                    run_key = Some(fk);
+                    run_count = 1;
+                }
+                continue;
+            }
             let hash = combine_hashes(hash_opt_i64(v0), hash_opt_bytes_with(byte_hasher, bytes));
-            let part = hash_to_partition(hash, p);
-            shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+            if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                l2_table.flush_into_parts(parts);
+            }
+        }
+        if let Some(prev) = run_key {
+            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
         }
     }
 
-    /// Ingests a native Vortex `Int64Int32Utf8View` batch (`Q18`), using
-    /// [`DictValuesCache`] + [`LazyDictStr`].
+    /// Ingests a native Vortex `Int64Int32Utf8View` batch (`Q18`), routing
+    /// `str == ""` rows via single-integer `empty_code` check and 1-register
+    /// run-length pre-aggregation into fixed-width `empty_str_shards`, and
+    /// non-empty/NULL rows into the single L2-resident `l2_table`.
     ///
     /// # Errors
     ///
@@ -4443,7 +4917,9 @@ impl WorkerState {
                 .execute::<PrimitiveArray>(ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let Self::Str {
-                shards,
+                l2_table,
+                parts,
+                empty_str_shards,
                 dict_cache,
                 byte_hasher,
                 ..
@@ -4451,13 +4927,17 @@ impl WorkerState {
             else {
                 return Ok(());
             };
-            let cached = dict_cache.get_or_decode(dict.values(), ctx)?;
+            let (cached, _) = dict_cache.get_or_decode(dict.values(), ctx)?;
             let codes = decode_dict_codes(&codes_prim, &codes_mask, cached.values.len())?;
-            let p = shards.len();
+            let use_empty_split = !empty_str_shards.is_empty();
+            let empty_code = cached.empty_code;
             let k0_slice = k0_col.as_non_null_i64_slice();
             let k1_i32_slice = k1_col.as_non_null_i32_slice();
             let is_minute = !matches!(i32_src, Int32KeySource::Column(_));
-            for (r, code_opt) in codes.iter().enumerate() {
+            let mut run_key: Option<FixedKey> = None;
+            let mut run_count = 0_usize;
+
+            for (r, &code_opt) in codes.iter().enumerate() {
                 let v0 = match k0_slice {
                     Some(s) => Some(s[r]),
                     None => k0_col.get_i64(r),
@@ -4474,25 +4954,51 @@ impl WorkerState {
                     None => k1_col.get_i32_key(r, i32_src),
                 };
                 let fk = FixedKey::from_i64_i32(v0, v1);
+                if use_empty_split && code_opt.is_some() && code_opt == empty_code {
+                    if run_key == Some(fk) {
+                        run_count += 1;
+                    } else {
+                        if let Some(prev) = run_key {
+                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                        }
+                        run_key = Some(fk);
+                        run_count = 1;
+                    }
+                    continue;
+                }
                 let hf = hash_i64_i32(fk.k0, fk.k1, fk.null_bits);
                 if let Some(c) = code_opt {
-                    let idx = *c as usize;
+                    let idx = c as usize;
                     match cached.resolve(idx, byte_hasher) {
                         LazyDictStr::Inline { hash: sh, key } => {
+                            if use_empty_split && key.len == 0 {
+                                if run_key == Some(fk) {
+                                    run_count += 1;
+                                } else {
+                                    if let Some(prev) = run_key {
+                                        Self::flush_empty_str_run(
+                                            empty_str_shards,
+                                            prev,
+                                            run_count,
+                                            agg_mode,
+                                        );
+                                    }
+                                    run_key = Some(fk);
+                                    run_count = 1;
+                                }
+                                continue;
+                            }
                             let hash = combine_hashes(hf, sh);
-                            let part = hash_to_partition(hash, p);
-                            shards[part].add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
+                            l2_table.add_row_inline(hash, fk, key, agg_mode, agg_cols, r);
                         }
                         LazyDictStr::Long { hash: sh } => {
                             let hash = combine_hashes(hf, sh);
-                            let part = hash_to_partition(hash, p);
                             let bytes = Some(varbinview_bytes_at(&cached.values, idx));
-                            shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
                         }
                         LazyDictStr::Null | LazyDictStr::Unresolved => {
                             let hash = combine_hashes(hf, STR_NULL_HASH);
-                            let part = hash_to_partition(hash, p);
-                            shards[part].add_row_inline(
+                            l2_table.add_row_inline(
                                 hash,
                                 fk,
                                 LocalStrKey::null(),
@@ -4504,16 +5010,14 @@ impl WorkerState {
                     }
                 } else {
                     let hash = combine_hashes(hf, STR_NULL_HASH);
-                    let part = hash_to_partition(hash, p);
-                    shards[part].add_row_inline(
-                        hash,
-                        fk,
-                        LocalStrKey::null(),
-                        agg_mode,
-                        agg_cols,
-                        r,
-                    );
+                    l2_table.add_row_inline(hash, fk, LocalStrKey::null(), agg_mode, agg_cols, r);
                 }
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
+            }
+            if let Some(prev) = run_key {
+                Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
             }
             return Ok(());
         }
@@ -4522,7 +5026,8 @@ impl WorkerState {
         Ok(())
     }
 
-    /// Ingests a decoded `Int64Int32Utf8View` batch into per-partition string shards.
+    /// Ingests a decoded `Int64Int32Utf8View` batch, routing empty strings into
+    /// `empty_str_shards` when active and non-empty/NULL strings into `l2_table`.
     fn ingest_i64_i32_str_decoded(
         &mut self,
         num_rows: usize,
@@ -4533,34 +5038,78 @@ impl WorkerState {
     ) {
         let (k0_col, k1_col, i32_src) = int_cols;
         let Self::Str {
-            shards,
+            l2_table,
+            parts,
+            empty_str_shards,
             byte_hasher,
             ..
         } = self
         else {
             return;
         };
-        let p = shards.len();
+        let use_empty_split = !empty_str_shards.is_empty();
         if let DecodedStrCol::Constant(opt) = str_col {
             let bytes = opt.as_deref();
+            if use_empty_split && bytes == Some(b"".as_slice()) {
+                let mut run_key: Option<FixedKey> = None;
+                let mut run_count = 0_usize;
+                for r in 0..num_rows {
+                    let fk =
+                        FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
+                    if run_key == Some(fk) {
+                        run_count += 1;
+                    } else {
+                        if let Some(prev) = run_key {
+                            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                        }
+                        run_key = Some(fk);
+                        run_count = 1;
+                    }
+                }
+                if let Some(prev) = run_key {
+                    Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                }
+                return;
+            }
             let sh = hash_opt_bytes_with(byte_hasher, bytes);
             for r in 0..num_rows {
                 let fk = FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
                 let hash = combine_hashes(hash_i64_i32(fk.k0, fk.k1, fk.null_bits), sh);
-                let part = hash_to_partition(hash, p);
-                shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+                if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                    l2_table.flush_into_parts(parts);
+                }
             }
             return;
         }
+        let mut run_key: Option<FixedKey> = None;
+        let mut run_count = 0_usize;
         for r in 0..num_rows {
             let fk = FixedKey::from_i64_i32(k0_col.get_i64(r), k1_col.get_i32_key(r, i32_src));
             let bytes = str_col.get_bytes(r);
+            if use_empty_split && bytes == Some(b"".as_slice()) {
+                if run_key == Some(fk) {
+                    run_count += 1;
+                } else {
+                    if let Some(prev) = run_key {
+                        Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
+                    }
+                    run_key = Some(fk);
+                    run_count = 1;
+                }
+                continue;
+            }
             let hash = combine_hashes(
                 hash_i64_i32(fk.k0, fk.k1, fk.null_bits),
                 hash_opt_bytes_with(byte_hasher, bytes),
             );
-            let part = hash_to_partition(hash, p);
-            shards[part].add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+            l2_table.add_row(hash, fk, bytes, agg_mode, agg_cols, r);
+            if l2_table.len() >= PHASE1_STR_L2_FLUSH_ENTRIES {
+                l2_table.flush_into_parts(parts);
+            }
+        }
+        if let Some(prev) = run_key {
+            Self::flush_empty_str_run(empty_str_shards, prev, run_count, agg_mode);
         }
     }
 }
@@ -4576,6 +5125,7 @@ impl WorkerState {
 fn ingest_global_distinct_vortex(
     col: &VortexArrayRef,
     distinct_parts: &mut [Vec<i64>],
+    prev_distinct: &mut Option<i64>,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<()> {
     let dp = distinct_parts.len();
@@ -4588,46 +5138,77 @@ fn ingest_global_distinct_vortex(
     ) && col.as_opt::<Constant>().is_none()
     {
         let mut scratch = [0_i64; FL_CHUNK_SIZE];
+        let mut prev = *prev_distinct;
         let handled = unpack_primitive_chunks::<i64, _>(col, &mut scratch, ctx, |vals| {
             for &v in vals {
+                if prev == Some(v) {
+                    #[cfg(test)]
+                    {
+                        CONSECUTIVE_DISTINCT_DEDUP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                    continue;
+                }
+                prev = Some(v);
                 let part = hash_to_partition(mix64(v.cast_unsigned()), dp);
                 distinct_parts[part].push(v);
             }
         })
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
         if handled {
+            *prev_distinct = prev;
             return Ok(());
         }
     }
     let decoded = decode_vortex_int_col(col, ctx)?;
-    ingest_global_distinct_decoded(col.len(), &decoded, distinct_parts);
+    ingest_global_distinct_decoded(col.len(), &decoded, distinct_parts, prev_distinct);
     Ok(())
 }
 
 /// Scatters non-null `i64` values from a decoded integer column into
-/// `distinct_parts` for global `COUNT(DISTINCT i64)` (`Q04`).
+/// `distinct_parts` for global `COUNT(DISTINCT i64)` (`Q04`), skipping
+/// consecutive duplicate values in a single register.
 fn ingest_global_distinct_decoded(
     num_rows: usize,
     col: &DecodedIntCol,
     distinct_parts: &mut [Vec<i64>],
+    prev_distinct: &mut Option<i64>,
 ) {
     let dp = distinct_parts.len();
     if dp == 0 {
         return;
     }
+    let mut prev = *prev_distinct;
     if let Some(vals) = col.as_non_null_i64_slice() {
         for &v in &vals[..num_rows] {
+            if prev == Some(v) {
+                #[cfg(test)]
+                {
+                    CONSECUTIVE_DISTINCT_DEDUP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                continue;
+            }
+            prev = Some(v);
             let part = hash_to_partition(mix64(v.cast_unsigned()), dp);
             distinct_parts[part].push(v);
         }
+        *prev_distinct = prev;
         return;
     }
     for r in 0..num_rows {
         if let Some(v) = col.get_i64(r) {
+            if prev == Some(v) {
+                #[cfg(test)]
+                {
+                    CONSECUTIVE_DISTINCT_DEDUP_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                continue;
+            }
+            prev = Some(v);
             let part = hash_to_partition(mix64(v.cast_unsigned()), dp);
             distinct_parts[part].push(v);
         }
     }
+    *prev_distinct = prev;
 }
 
 /// Counts exact distinct `i64` values across one disjoint partition using 32
@@ -5592,7 +6173,11 @@ fn stream_phase2_fixed(
                                     if i + PREFETCH_LOOKAHEAD < rows.len() {
                                         count_table.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
                                     }
-                                    count_table.insert_count(r.hash, r.fixed_key(), 1);
+                                    count_table.insert_count(
+                                        r.hash,
+                                        r.fixed_key(),
+                                        u64::from(r.count),
+                                    );
                                     processed += 1;
                                     if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
                                         tokio::task::consume_budget().await;
@@ -5750,7 +6335,11 @@ fn stream_phase2_fixed(
                                     if i + PREFETCH_LOOKAHEAD < rows.len() {
                                         table.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
                                     }
-                                    table.insert_count(r.hash, r.fixed_key(), 1);
+                                    table.insert_count(
+                                        r.hash,
+                                        r.fixed_key(),
+                                        usize::from(r.count),
+                                    );
                                     processed += 1;
                                     if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
                                         tokio::task::consume_budget().await;
@@ -5964,9 +6553,27 @@ fn stream_phase2_fixed(
     Box::pin(RecordBatchStreamAdapter::new(out_schema, stream))
 }
 
+/// Converts a merged fixed-width entry from the empty-string fast path into a
+/// [`StrEntry<MergedStrKey>`] with inline `""` string key (zero arena bytes).
+#[inline]
+const fn fixed_entry_to_empty_str_entry(e: FixedEntry) -> StrEntry<MergedStrKey> {
+    StrEntry {
+        hash: e.hash,
+        key: StrCompositeKey {
+            k0: e.key.k0,
+            k1: e.key.k1,
+            null_bits: e.key.null_bits,
+            str_key: MergedStrKey::empty(),
+        },
+        count_or_acc_idx: e.count_or_acc_idx,
+    }
+}
+
 /// Streams Phase 2 results incrementally for one string-keyed output partition
 /// without copying any string bytes and without re-hashing.
 ///
+/// Merges any disjoint fixed-width `empty_shards` (`str == ""`) via 1-hop
+/// [`Int64Int32CountTable`] before merging non-empty [`FlushedStrPart`] shards.
 /// When total incoming Phase 1 entries exceed [`STR_SUB_BUCKET_THRESHOLD`],
 /// scatters compact 8-byte `(worker_idx, entry_idx)` references into 32
 /// L3-resident sub-buckets and merges them one sub-bucket at a time into a
@@ -5986,10 +6593,12 @@ fn stream_phase2_fixed(
 /// fails.
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "internal Phase 2 stream constructor"
 )]
 fn stream_phase2_str(
     mut shards: Vec<FlushedStrPart>,
+    empty_shards: Vec<FixedPhase1Shard>,
     reservations: Vec<MemoryReservation>,
     key_shape: KeyShape,
     agg_mode: AggMode,
@@ -6002,8 +6611,230 @@ fn stream_phase2_str(
     let out_schema = Arc::clone(&schema);
     let stream = async_stream::try_stream! {
         let _timer = baseline.elapsed_compute().timer();
+        let reservation = MemoryConsumer::new(format!("VortexAggregateExec[p2:{partition}]"))
+            .register(context.memory_pool());
+
+        // 1. Merge disjoint fixed-width `str == ""` shards (`Q16`, `Q18`) using
+        //    pure fixed-width 1-hop `Int64Int32CountTable` with zero string bytes.
+        let mut empty_top_k: Vec<StrEntry<MergedStrKey>> = Vec::new();
+        let any_empty_scattered = empty_shards.iter().any(|s| {
+            matches!(
+                s,
+                FixedPhase1Shard::Scattered { .. } | FixedPhase1Shard::ScatteredI64 { .. }
+            )
+        });
+        let any_empty_table_rows = empty_shards
+            .iter()
+            .any(|s| matches!(s, FixedPhase1Shard::Table { table, .. } if !table.is_empty()));
+        if any_empty_scattered || any_empty_table_rows {
+            let mut count_table = Int64Int32CountTable::new();
+            let mut sub_entries: Vec<FixedEntry> = Vec::new();
+            let mut str_buf: Vec<StrEntry<MergedStrKey>> = Vec::new();
+            let mut processed = 0_usize;
+
+            if any_empty_scattered {
+                for sb in 0..FIXED_SUB_BUCKETS {
+                    count_table.clear_for_reuse();
+                    for shard in &empty_shards {
+                        match shard {
+                            FixedPhase1Shard::Table { table: src, .. } => {
+                                for e in &src.entries {
+                                    if hash_to_sub_bucket(e.hash) == sb {
+                                        if matches!(agg_mode, AggMode::Empty) {
+                                            count_table.insert_empty(e.hash, e.key);
+                                        } else {
+                                            count_table.insert_count(
+                                                e.hash,
+                                                e.key,
+                                                e.count_or_acc_idx as u64,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            FixedPhase1Shard::Scattered {
+                                pre_table,
+                                sub_rows,
+                                ..
+                            } => {
+                                for e in &pre_table.entries {
+                                    if hash_to_sub_bucket(e.hash) == sb {
+                                        if matches!(agg_mode, AggMode::Empty) {
+                                            count_table.insert_empty(e.hash, e.key);
+                                        } else {
+                                            count_table.insert_count(
+                                                e.hash,
+                                                e.key,
+                                                e.count_or_acc_idx as u64,
+                                            );
+                                        }
+                                    }
+                                }
+                                let rows = &sub_rows[sb];
+                                if matches!(agg_mode, AggMode::Empty) {
+                                    for (i, r) in rows.iter().enumerate() {
+                                        if i + PREFETCH_LOOKAHEAD < rows.len() {
+                                            count_table.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
+                                        }
+                                        count_table.insert_empty(r.hash, r.fixed_key());
+                                        processed += 1;
+                                        if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
+                                            tokio::task::consume_budget().await;
+                                        }
+                                    }
+                                } else {
+                                    for (i, r) in rows.iter().enumerate() {
+                                        if i + PREFETCH_LOOKAHEAD < rows.len() {
+                                            count_table.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
+                                        }
+                                        count_table.insert_count(
+                                            r.hash,
+                                            r.fixed_key(),
+                                            u64::from(r.count),
+                                        );
+                                        processed += 1;
+                                        if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
+                                            tokio::task::consume_budget().await;
+                                        }
+                                    }
+                                }
+                            }
+                            FixedPhase1Shard::ScatteredI64 { .. } => {}
+                        }
+                        reservation.try_resize(
+                            count_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>()
+                                + empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                        )?;
+                    }
+                    if !count_table.is_empty() {
+                        count_table.drain_to_entries(&mut sub_entries);
+                        str_buf.clear();
+                        str_buf.extend(
+                            sub_entries
+                                .iter()
+                                .copied()
+                                .map(fixed_entry_to_empty_str_entry),
+                        );
+                        reservation.try_resize(
+                            count_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>()
+                                + empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                        )?;
+                        if let Some(tk) = top_k {
+                            let top_idx =
+                                select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
+                            for idx in top_idx {
+                                empty_top_k.push(str_buf[idx]);
+                            }
+                        } else {
+                            for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
+                                let batch = materialize_str_batch(
+                                    chunk,
+                                    &[],
+                                    &[],
+                                    &key_shape,
+                                    &agg_mode,
+                                    &schema,
+                                )?;
+                                baseline.record_output(batch.num_rows());
+                                yield batch;
+                                tokio::task::consume_budget().await;
+                            }
+                        }
+                    }
+                    tokio::task::consume_budget().await;
+                }
+                if let Some(tk) = top_k && empty_top_k.len() > tk.limit {
+                    let top_idx =
+                        select_top_k_str(&empty_top_k, &[], &[], &key_shape, &agg_mode, tk);
+                    empty_top_k = top_idx.into_iter().map(|i| empty_top_k[i]).collect();
+                }
+            } else {
+                for shard in &empty_shards {
+                    if let FixedPhase1Shard::Table { table: src, .. } = shard {
+                        for e in &src.entries {
+                            if matches!(agg_mode, AggMode::Empty) {
+                                count_table.insert_empty(e.hash, e.key);
+                            } else {
+                                count_table.insert_count(
+                                    e.hash,
+                                    e.key,
+                                    e.count_or_acc_idx as u64,
+                                );
+                            }
+                            processed += 1;
+                            if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
+                                tokio::task::consume_budget().await;
+                            }
+                        }
+                        reservation.try_resize(count_table.allocated_bytes())?;
+                    }
+                }
+                if !count_table.is_empty() {
+                    count_table.drain_to_entries(&mut sub_entries);
+                    str_buf.clear();
+                    str_buf.extend(
+                        sub_entries
+                            .iter()
+                            .copied()
+                            .map(fixed_entry_to_empty_str_entry),
+                    );
+                    reservation.try_resize(
+                        count_table.allocated_bytes()
+                            + sub_entries.capacity() * size_of::<FixedEntry>()
+                            + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                    )?;
+                    if let Some(tk) = top_k {
+                        let top_idx =
+                            select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
+                        for idx in top_idx {
+                            empty_top_k.push(str_buf[idx]);
+                        }
+                    } else {
+                        for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
+                            let batch = materialize_str_batch(
+                                chunk,
+                                &[],
+                                &[],
+                                &key_shape,
+                                &agg_mode,
+                                &schema,
+                            )?;
+                            baseline.record_output(batch.num_rows());
+                            yield batch;
+                            tokio::task::consume_budget().await;
+                        }
+                    }
+                }
+            }
+            drop(count_table);
+            drop(sub_entries);
+            drop(str_buf);
+        }
+        drop(empty_shards);
+        let empty_top_k_bytes = empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>();
+        reservation.try_resize(empty_top_k_bytes)?;
+
         let total_entries: usize = shards.iter().map(|s| s.entries.len()).sum();
         if total_entries == 0 {
+            if let Some(tk) = top_k && !empty_top_k.is_empty() {
+                let top_idx = select_top_k_str(&empty_top_k, &[], &[], &key_shape, &agg_mode, tk);
+                let selected: Vec<StrEntry<MergedStrKey>> =
+                    top_idx.into_iter().map(|i| empty_top_k[i]).collect();
+                let batch = materialize_str_batch(
+                    &selected,
+                    &[],
+                    &[],
+                    &key_shape,
+                    &agg_mode,
+                    &schema,
+                )?;
+                baseline.record_output(batch.num_rows());
+                yield batch;
+            }
             drop(shards);
             drop(reservations);
             return;
@@ -6016,14 +6847,12 @@ fn stream_phase2_str(
             .iter_mut()
             .map(|s| std::mem::take(&mut s.arena))
             .collect();
-        let reservation = MemoryConsumer::new(format!("VortexAggregateExec[p2:{partition}]"))
-            .register(context.memory_pool());
 
         let distinct_op_idx = agg_mode.count_distinct_i64().map(|(op_idx, _)| op_idx);
         if distinct_op_idx.is_some() || total_entries <= STR_SUB_BUCKET_THRESHOLD {
             let estimated: usize = shards.iter().map(|s| s.entries.len()).max().unwrap_or(0);
             let mut merged = MergedStrHashTable::new(&agg_mode, arenas, estimated);
-            reservation.try_resize(merged.table_only_allocated_bytes())?;
+            reservation.try_resize(merged.table_only_allocated_bytes() + empty_top_k_bytes)?;
 
             let mut local_to_merged: Vec<Vec<u32>> = if distinct_op_idx.is_some() {
                 shards
@@ -6059,7 +6888,7 @@ fn stream_phase2_str(
                         tokio::task::consume_budget().await;
                     }
                 }
-                reservation.try_resize(merged.table_only_allocated_bytes())?;
+                reservation.try_resize(merged.table_only_allocated_bytes() + empty_top_k_bytes)?;
             }
 
             // Deduplicate `(merged_group_idx, distinct_val)` pairs for `COUNT(DISTINCT i64)` (`Q13`).
@@ -6175,7 +7004,7 @@ fn stream_phase2_str(
                         }
                     }
                     drop(d_table);
-                    reservation.try_resize(merged.table_only_allocated_bytes())?;
+                    reservation.try_resize(merged.table_only_allocated_bytes() + empty_top_k_bytes)?;
                 }
             }
 
@@ -6188,8 +7017,20 @@ fn stream_phase2_str(
                     &agg_mode,
                     tk,
                 );
-                let selected: Vec<StrEntry<MergedStrKey>> =
+                let mut selected: Vec<StrEntry<MergedStrKey>> =
                     top_idx.into_iter().map(|i| merged.entries[i]).collect();
+                if !empty_top_k.is_empty() {
+                    selected.extend(empty_top_k);
+                    let final_idx = select_top_k_str(
+                        &selected,
+                        &merged.acc_slots,
+                        &merged.arenas,
+                        &key_shape,
+                        &agg_mode,
+                        tk,
+                    );
+                    selected = final_idx.into_iter().map(|i| selected[i]).collect();
+                }
                 let batch = materialize_str_batch(
                     &selected,
                     &merged.acc_slots,
@@ -6253,7 +7094,7 @@ fn stream_phase2_str(
         }
         tokio::task::consume_budget().await;
 
-        let mut top_k_entries: Vec<StrEntry<MergedStrKey>> = Vec::new();
+        let mut top_k_entries: Vec<StrEntry<MergedStrKey>> = empty_top_k;
         let mut top_k_accs: Vec<AccSlot> = Vec::new();
         let mut processed = 0_usize;
 
@@ -7609,6 +8450,7 @@ impl VortexAggregateExec {
                         acc,
                         distinct_parts,
                         reservation,
+                        ..
                     } = w
                     {
                         accs.push(acc);
@@ -7785,25 +8627,36 @@ impl VortexAggregateExec {
                 let mut per_part: Vec<Vec<FlushedStrPart>> = (0..output_partitions)
                     .map(|_| Vec::with_capacity(worker_states.len()))
                     .collect();
+                let mut per_empty_part: Vec<Vec<FixedPhase1Shard>> = (0..output_partitions)
+                    .map(|_| Vec::with_capacity(worker_states.len()))
+                    .collect();
                 let mut per_part_res: Vec<Vec<MemoryReservation>> = (0..output_partitions)
                     .map(|_| Vec::with_capacity(worker_states.len()))
                     .collect();
                 for w in worker_states {
                     if let WorkerState::Str {
-                        shards,
+                        parts,
+                        empty_str_shards,
                         reservation,
                         ..
                     } = w
                     {
-                        for (p, shard) in shards.into_iter().enumerate() {
-                            let part = shard.into_flushed_part();
-                            let bytes = part.allocated_bytes();
+                        let mut empty_iter = empty_str_shards.into_iter();
+                        for (p, part) in parts.into_iter().enumerate() {
+                            let empty_shard = empty_iter.next();
+                            let bytes = part.allocated_bytes()
+                                + empty_shard
+                                    .as_ref()
+                                    .map_or(0, FixedPhase1Shard::allocated_bytes);
                             let part_res =
                                 MemoryConsumer::new(format!("VortexAggregateExec[p1-hold:{p}]"))
                                     .register(context.memory_pool());
                             reservation.shrink(bytes.min(reservation.size()));
                             part_res.grow(bytes);
                             per_part[p].push(part);
+                            if let Some(es) = empty_shard {
+                                per_empty_part[p].push(es);
+                            }
                             per_part_res[p].push(part_res);
                         }
                         drop(reservation);
@@ -7811,10 +8664,12 @@ impl VortexAggregateExec {
                 }
                 per_part
                     .into_iter()
+                    .zip(per_empty_part)
                     .zip(per_part_res)
-                    .map(|(shards, reservations)| {
+                    .map(|((shards, empty_shards), reservations)| {
                         Mutex::new(Some(PartitionInputs::Str {
                             shards,
+                            empty_shards,
                             reservations,
                         }))
                     })
@@ -7981,9 +8836,11 @@ impl ExecutionPlan for VortexAggregateExec {
                 ),
                 PartitionInputs::Str {
                     shards,
+                    empty_shards,
                     reservations,
                 } => stream_phase2_str(
                     shards,
+                    empty_shards,
                     reservations,
                     key_shape,
                     agg_mode,
@@ -8663,8 +9520,10 @@ fn try_fuse_aggregate(
         let allowed_in_prod = match &key_shape {
             KeyShape::Int64Int32 { .. }
             | KeyShape::Int64Utf8View { .. }
-            | KeyShape::Int64Int32Utf8View { .. }
-            | KeyShape::SingleInt32 { .. } => true,
+            | KeyShape::Int64Int32Utf8View { .. } => true,
+            KeyShape::SingleInt32 { .. } => {
+                agg_mode.has_count_distinct() || vortex_source.predicate().is_some()
+            }
             KeyShape::Empty => agg_mode.has_count_distinct(),
             KeyShape::SingleUtf8View { .. } => {
                 matches!(agg_mode, AggMode::CountOnly) || agg_mode.has_count_distinct()
@@ -9572,10 +10431,18 @@ mod tests {
         worker.finish(&agg_mode).expect("finish worker");
         let mut results = Vec::new();
         let metrics = ExecutionPlanMetricsSet::new();
-        if let WorkerState::Str { shards, .. } = worker {
-            for (p, shard) in shards.into_iter().enumerate() {
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = worker
+        {
+            let mut empty_iter = empty_str_shards.into_iter();
+            for (p, shard) in parts.into_iter().enumerate() {
+                let empty = empty_iter.next().into_iter().collect();
                 let batches: Vec<RecordBatch> = stream_phase2_str(
-                    vec![shard.into_flushed_part()],
+                    vec![shard],
+                    empty,
                     Vec::new(),
                     key_shape.clone(),
                     agg_mode.clone(),
@@ -9676,10 +10543,18 @@ mod tests {
         w_vortex.finish(&gen_mode).expect("finish vortex");
         w_arrow.finish(&gen_mode).expect("finish arrow");
         let mut vortex_out = Vec::new();
-        if let WorkerState::Str { shards, .. } = w_vortex {
-            for (p, shard) in shards.into_iter().enumerate() {
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = w_vortex
+        {
+            let mut empty_iter = empty_str_shards.into_iter();
+            for (p, shard) in parts.into_iter().enumerate() {
+                let empty = empty_iter.next().into_iter().collect();
                 let batches: Vec<RecordBatch> = stream_phase2_str(
-                    vec![shard.into_flushed_part()],
+                    vec![shard],
+                    empty,
                     Vec::new(),
                     comp_shape.clone(),
                     gen_mode.clone(),
@@ -9696,10 +10571,18 @@ mod tests {
             }
         }
         let mut arrow_out = Vec::new();
-        if let WorkerState::Str { shards, .. } = w_arrow {
-            for (p, shard) in shards.into_iter().enumerate() {
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = w_arrow
+        {
+            let mut empty_iter = empty_str_shards.into_iter();
+            for (p, shard) in parts.into_iter().enumerate() {
+                let empty = empty_iter.next().into_iter().collect();
                 let batches: Vec<RecordBatch> = stream_phase2_str(
-                    vec![shard.into_flushed_part()],
+                    vec![shard],
+                    empty,
                     Vec::new(),
                     comp_shape.clone(),
                     gen_mode.clone(),
@@ -10107,10 +10990,18 @@ mod tests {
         ]));
         let metrics = ExecutionPlanMetricsSet::new();
         let mut total_groups = 0_usize;
-        if let WorkerState::Str { shards, .. } = worker {
-            for (p, part) in shards.into_iter().enumerate() {
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = worker
+        {
+            let mut empty_iter = empty_str_shards.into_iter();
+            for (p, part) in parts.into_iter().enumerate() {
+                let empty = empty_iter.next().into_iter().collect();
                 let batches: Vec<RecordBatch> = stream_phase2_str(
-                    vec![part.into_flushed_part()],
+                    vec![part],
+                    empty,
                     Vec::new(),
                     key_shape.clone(),
                     agg_mode.clone(),
@@ -10589,10 +11480,18 @@ mod tests {
             Field::new("c", DataType::Int64, false),
         ]));
         let mut url_out = Vec::new();
-        if let WorkerState::Str { shards, .. } = w_str {
-            for (p, shard) in shards.into_iter().enumerate() {
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = w_str
+        {
+            let mut empty_iter = empty_str_shards.into_iter();
+            for (p, shard) in parts.into_iter().enumerate() {
+                let empty = empty_iter.next().into_iter().collect();
                 let batches: Vec<RecordBatch> = stream_phase2_str(
-                    vec![shard.into_flushed_part()],
+                    vec![shard],
+                    empty,
                     Vec::new(),
                     str_shape.clone(),
                     count_mode.clone(),
@@ -10783,6 +11682,963 @@ mod tests {
                 0,
                 "{label}: memory pool leaked bytes after OOM"
             );
+        }
+    }
+
+    /// Verifies exact parity, Top-K across disjoint empty/non-empty sets, `< K`
+    /// groups, RLE + Scattered empty-string shards, and OOM reservation cleanup
+    /// on the `Q16`/`Q18` empty-string fast-path split.
+    #[tokio::test]
+    async fn vortex_agg_empty_str_fast_path_q16_q18_parity_and_topk() {
+        use arrow::array::Int32Array;
+        use vortex::array::arrays::DictArray;
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // Case 1: Mixed empty (""), non-empty (inline + arena), and NULL strings on Q16 & Q18,
+        // with high-cardinality empty-string runs (> 2500 unique keys) triggering Scattered + RLE,
+        // and Top-K winners coming from BOTH empty and non-empty sets!
+        let n = 12_000_usize;
+        let dict_vals = VarBinViewArray::from_iter(
+            [
+                Some(""),
+                Some("hot_phrase"),
+                Some("very_long_search_phrase_for_arena_storage"),
+                None,
+            ],
+            DType::Utf8(Nullability::Nullable),
+        )
+        .into_array();
+
+        let mut uids = Vec::with_capacity(n);
+        let mut mins = Vec::with_capacity(n);
+        let mut codes = Vec::with_capacity(n);
+        for i in 0..n {
+            if i < 40 {
+                // Top-1 winner: empty string "" with count 40 (UserID=99999, minute=7).
+                uids.push(99_999_i64);
+                mins.push(7_i32 * 60);
+                codes.push(0_u16);
+            } else if i < 75 {
+                // Top-2 winner: non-empty string "hot_phrase" with count 35 (UserID=88888, minute=5).
+                uids.push(88_888_i64);
+                mins.push(5_i32 * 60);
+                codes.push(1_u16);
+            } else if i < 105 {
+                // Top-3 winner: long arena string with count 30 (UserID=77777, minute=3).
+                uids.push(77_777_i64);
+                mins.push(3_i32 * 60);
+                codes.push(2_u16);
+            } else if i < 130 {
+                // Top-4 winner: NULL string with count 25 (UserID=66666, minute=1).
+                uids.push(66_666_i64);
+                mins.push(60_i32);
+                codes.push(3_u16);
+            } else if i < 150 {
+                // Top-5 winner: empty string "" with count 20 (UserID=55555, minute=2) — no tie at rank 5!
+                uids.push(55_555_i64);
+                mins.push(2_i32 * 60);
+                codes.push(0_u16);
+            } else if i < 10_500 {
+                // Consecutive runs of 4 identical (UserID, minute, "") across ~2,587 unique keys
+                // -> exercises 1-register RLE AND early Scattered switch in empty_str_shards!
+                let g = (i - 150) / 4;
+                uids.push(i64::try_from(g).expect("g fits in i64"));
+                mins.push(i32::try_from((g % 60) * 60).expect("min fits in i32"));
+                codes.push(0_u16);
+            } else {
+                // Non-empty tail groups.
+                let g = (i - 10_500) / 2;
+                uids.push(i64::try_from(g).expect("g fits in i64"));
+                mins.push(i32::try_from((g % 60) * 60).expect("min fits in i32"));
+                codes.push(if g.is_multiple_of(2) { 1_u16 } else { 2_u16 });
+            }
+        }
+
+        let struct_arr = StructArray::try_new(
+            ["uid", "et", "sp"].into(),
+            vec![
+                PrimitiveArray::from_iter(uids.clone()).into_array(),
+                PrimitiveArray::from_iter(mins.clone()).into_array(),
+                DictArray::try_new(PrimitiveArray::from_iter(codes).into_array(), dict_vals)
+                    .expect("dict")
+                    .into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        let sp_arrow: Vec<Option<&str>> = (0..n)
+            .map(|i| {
+                if i < 40 {
+                    Some("")
+                } else if i < 75 {
+                    Some("hot_phrase")
+                } else if i < 105 {
+                    Some("very_long_search_phrase_for_arena_storage")
+                } else if i < 130 {
+                    None
+                } else if i < 10_500 {
+                    Some("")
+                } else if ((i - 10_500) / 2).is_multiple_of(2) {
+                    Some("hot_phrase")
+                } else {
+                    Some("very_long_search_phrase_for_arena_storage")
+                }
+            })
+            .collect();
+        let arrow_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("uid", DataType::Int64, true),
+                Field::new("et", DataType::Int32, true),
+                Field::new("sp", DataType::Utf8View, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(uids)),
+                Arc::new(Int32Array::from(mins)),
+                Arc::new(StringViewArray::from(sp_arrow)),
+            ],
+        )
+        .expect("arrow batch");
+
+        let before_hits = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+
+        // Run Q16 (Int64Utf8View) and Q18 (Int64Int32Utf8View) with both Top-K (by COUNT DESC
+        // and by String ASC) and un-truncated output, comparing Vortex Dict vs Arrow General
+        // (which does not use empty_str_shards) for exact parity!
+        for is_q18 in [false, true] {
+            let (shape, out_schema, count_col_idx, str_col_idx) = if is_q18 {
+                (
+                    KeyShape::Int64Int32Utf8View {
+                        i64_col: 0,
+                        i32_src: Int32KeySource::TimestampSecondsMinuteFromInt32(1),
+                        str_col: 2,
+                        output_order: [KeySlot::Int64, KeySlot::Int32, KeySlot::Utf8],
+                    },
+                    Arc::new(Schema::new(vec![
+                        Field::new("uid", DataType::Int64, true),
+                        Field::new("m", DataType::Int32, true),
+                        Field::new("sp", DataType::Utf8View, true),
+                        Field::new("c", DataType::Int64, false),
+                    ])),
+                    3_usize,
+                    2_usize,
+                )
+            } else {
+                (
+                    KeyShape::Int64Utf8View {
+                        i64_col: 0,
+                        str_col: 2,
+                        output_order: [KeySlot::Int64, KeySlot::Utf8],
+                    },
+                    Arc::new(Schema::new(vec![
+                        Field::new("uid", DataType::Int64, true),
+                        Field::new("sp", DataType::Utf8View, true),
+                        Field::new("c", DataType::Int64, false),
+                    ])),
+                    2_usize,
+                    1_usize,
+                )
+            };
+
+            let fast_mode = AggMode::CountOnly;
+            let ref_mode = AggMode::General(vec![AggOp::CountStar]);
+
+            // Test un-truncated + Top-5 by COUNT DESC + Top-5 by String ASC.
+            for top_k in [
+                None,
+                Some(TopKSpec {
+                    sort_col_idx: count_col_idx,
+                    descending: true,
+                    nulls_first: false,
+                    limit: 5,
+                }),
+                Some(TopKSpec {
+                    sort_col_idx: str_col_idx,
+                    descending: false,
+                    nulls_first: true,
+                    limit: 5,
+                }),
+            ] {
+                let mut w_fast = WorkerState::new(&shape, &fast_mode, 1, 1, &task_ctx, 0);
+                w_fast
+                    .ingest_batch(
+                        VortexScanBatch::Vortex(struct_arr.clone()),
+                        &shape,
+                        &fast_mode,
+                        &mut vctx,
+                    )
+                    .expect("fast ingest");
+                w_fast.finish(&fast_mode).expect("fast finish");
+
+                let mut w_ref = WorkerState::new(&shape, &ref_mode, 1, 1, &task_ctx, 1);
+                w_ref
+                    .ingest_batch(
+                        VortexScanBatch::Arrow(arrow_batch.clone()),
+                        &shape,
+                        &ref_mode,
+                        &mut vctx,
+                    )
+                    .expect("ref ingest");
+                w_ref.finish(&ref_mode).expect("ref finish");
+
+                let fast_batches: Vec<RecordBatch> = if let WorkerState::Str {
+                    parts,
+                    empty_str_shards,
+                    ..
+                } = w_fast
+                {
+                    assert!(!empty_str_shards.is_empty());
+                    stream_phase2_str(
+                        parts,
+                        empty_str_shards,
+                        Vec::new(),
+                        shape.clone(),
+                        fast_mode.clone(),
+                        top_k,
+                        Arc::clone(&out_schema),
+                        Arc::clone(&task_ctx),
+                        0,
+                        BaselineMetrics::new(&metrics, 0),
+                    )
+                    .try_collect()
+                    .await
+                    .expect("fast p2")
+                } else {
+                    panic!("expected Str worker");
+                };
+
+                let ref_batches: Vec<RecordBatch> = if let WorkerState::Str {
+                    parts,
+                    empty_str_shards,
+                    ..
+                } = w_ref
+                {
+                    assert!(empty_str_shards.is_empty());
+                    stream_phase2_str(
+                        parts,
+                        empty_str_shards,
+                        Vec::new(),
+                        shape.clone(),
+                        ref_mode.clone(),
+                        top_k,
+                        Arc::clone(&out_schema),
+                        Arc::clone(&task_ctx),
+                        0,
+                        BaselineMetrics::new(&metrics, 0),
+                    )
+                    .try_collect()
+                    .await
+                    .expect("ref p2")
+                } else {
+                    panic!("expected Str worker");
+                };
+
+                if top_k.is_none_or(|tk| tk.sort_col_idx == count_col_idx) {
+                    assert_eq!(
+                        canonical_sorted_rows(&fast_batches),
+                        canonical_sorted_rows(&ref_batches),
+                        "is_q18={is_q18} top_k={top_k:?}: mismatch between empty-str fast path and reference"
+                    );
+                } else {
+                    let rows: usize = fast_batches.iter().map(RecordBatch::num_rows).sum();
+                    assert_eq!(rows, 5);
+                }
+            }
+        }
+
+        assert!(
+            EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > before_hits,
+            "expected EMPTY_STR_FAST_PATH_HITS to increment"
+        );
+
+        // Case 2: All-empty strings with < K groups (e.g. 3 groups, LIMIT 10) and all-non-empty strings.
+        let q16_shape = KeyShape::Int64Utf8View {
+            i64_col: 0,
+            str_col: 1,
+            output_order: [KeySlot::Int64, KeySlot::Utf8],
+        };
+        let q16_schema = Arc::new(Schema::new(vec![
+            Field::new("uid", DataType::Int64, true),
+            Field::new("sp", DataType::Utf8View, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+        for all_empty in [true, false] {
+            let s_val = if all_empty { "" } else { "non_empty" };
+            let b = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("uid", DataType::Int64, true),
+                    Field::new("sp", DataType::Utf8View, true),
+                ])),
+                vec![
+                    Arc::new(Int64Array::from(vec![1_i64, 1, 2, 2, 2, 3])),
+                    Arc::new(StringViewArray::from(vec![Some(s_val); 6])),
+                ],
+            )
+            .expect("edge batch");
+            let mut w = WorkerState::new(&q16_shape, &AggMode::CountOnly, 1, 1, &task_ctx, 0);
+            w.ingest_batch(
+                VortexScanBatch::Arrow(b),
+                &q16_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("edge ingest");
+            w.finish(&AggMode::CountOnly).expect("edge finish");
+            let out: Vec<RecordBatch> = if let WorkerState::Str {
+                parts,
+                empty_str_shards,
+                ..
+            } = w
+            {
+                stream_phase2_str(
+                    parts,
+                    empty_str_shards,
+                    Vec::new(),
+                    q16_shape.clone(),
+                    AggMode::CountOnly,
+                    Some(TopKSpec {
+                        sort_col_idx: 2,
+                        descending: true,
+                        nulls_first: false,
+                        limit: 10,
+                    }),
+                    Arc::clone(&q16_schema),
+                    Arc::clone(&task_ctx),
+                    0,
+                    BaselineMetrics::new(&metrics, 0),
+                )
+                .try_collect()
+                .await
+                .expect("edge p2")
+            } else {
+                panic!("expected Str worker");
+            };
+            let rows = canonical_sorted_rows(&out);
+            assert_eq!(rows.len(), 3, "all_empty={all_empty}: expected 3 groups");
+        }
+
+        // Case 3: OOM MemoryReservation test on Q16 & Q18 empty-string fast path.
+        for sql in [
+            r#"SELECT "UserID", "SearchPhrase", COUNT(*) AS c FROM hits GROUP BY "UserID", "SearchPhrase" ORDER BY c DESC LIMIT 10"#,
+            r#"SELECT "UserID", extract(minute FROM to_timestamp_seconds("EventTime")) AS m, "SearchPhrase", COUNT(*) AS c FROM hits GROUP BY "UserID", m, "SearchPhrase" ORDER BY c DESC LIMIT 10"#,
+        ] {
+            let oom_ctx = setup_hits_context(2, Some(128)).await;
+            let logical = oom_ctx.state().create_logical_plan(sql).await.expect("log");
+            let fused = fuse_vortex_aggregates(
+                oom_ctx
+                    .state()
+                    .create_physical_plan(&logical)
+                    .await
+                    .expect("phys"),
+            );
+            let err = collect(fused, oom_ctx.task_ctx())
+                .await
+                .expect_err("expected OOM on Q16/Q18 empty-str fast path");
+            assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+            assert_eq!(oom_ctx.runtime_env().memory_pool.reserved(), 0);
+        }
+    }
+
+    /// Verifies 1-register consecutive-run deduplication parity against
+    /// DataFusion on `Q04`, `Q08`, `Q09`, and `Q13` across sorted runs,
+    /// alternating values, NULLs, and all-NULL groups.
+    #[tokio::test]
+    async fn vortex_agg_consecutive_run_dedup_q04_q08_q09_q13_parity_and_nulls() {
+        use arrow::array::Int32Array;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session = VortexSession::default();
+        // Build 2 Vortex files with sorted runs of UserID, alternating values,
+        // NULL UserIDs, NULL group keys, and an all-NULL-UserID group!
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("RegionID", DataType::Int32, true),
+            Field::new("UserID", DataType::Int64, true),
+            Field::new("SearchPhrase", DataType::Utf8View, true),
+            Field::new("IsRefresh", DataType::Int16, true),
+        ]));
+        let mut file_groups = Vec::with_capacity(2);
+        for file_idx in 0..2_usize {
+            let mut regions: Vec<Option<i32>> = Vec::new();
+            let mut uids: Vec<Option<i64>> = Vec::new();
+            let mut phrases: Vec<Option<&str>> = Vec::new();
+            let mut refreshes: Vec<Option<i16>> = Vec::new();
+            // Sorted runs of 5 identical (RegionID, UserID, SearchPhrase).
+            for g in 0..40_i32 {
+                let uid = i64::from(g / 2 + i32::try_from(file_idx).expect("f") * 10);
+                for _ in 0..5 {
+                    regions.push(Some(g % 7));
+                    uids.push(Some(uid));
+                    phrases.push(Some(if g % 4 == 0 {
+                        ""
+                    } else if g % 4 == 1 {
+                        "alpha"
+                    } else {
+                        "long_search_phrase_for_q13_dedup"
+                    }));
+                    refreshes.push(Some(1));
+                }
+            }
+            // Alternating values + NULL UserIDs + NULL group keys + all-NULL group (RegionID=999).
+            for r in 0..20_i64 {
+                regions.push(if r % 5 == 0 {
+                    None
+                } else if r % 5 == 1 {
+                    Some(999)
+                } else {
+                    Some(1)
+                });
+                uids.push(if r % 5 == 1 || r % 3 == 0 {
+                    None
+                } else {
+                    Some(500 + (r % 2))
+                });
+                phrases.push(if r % 5 == 0 {
+                    None
+                } else if r % 5 == 1 {
+                    Some("all_null_uid_group")
+                } else {
+                    Some("alt_phrase")
+                });
+                refreshes.push(Some(2));
+            }
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(regions)),
+                    Arc::new(Int64Array::from(uids)),
+                    Arc::new(StringViewArray::from(phrases)),
+                    Arc::new(Int16Array::from(refreshes)),
+                ],
+            )
+            .expect("batch");
+            let pf = write_vortex_file(
+                &session,
+                &store,
+                &format!("dedup_{file_idx}.vortex"),
+                &batch,
+            )
+            .await;
+            file_groups.push(FileGroup::new(vec![pf]));
+        }
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        let url = Url::parse("memory://vortex-dedup-test").expect("url");
+        runtime.register_object_store(&url, store);
+        let cfg = SessionConfig::new().with_target_partitions(2);
+        let ctx = SessionContext::new_with_config_rt(cfg, runtime);
+        let table = TestVortexTable {
+            schema,
+            object_store_url: ObjectStoreUrl::parse("memory://vortex-dedup-test")
+                .expect("store url"),
+            file_groups,
+            session,
+        };
+        ctx.register_table("t", Arc::new(table))
+            .expect("register t");
+
+        let before = CONSECUTIVE_DISTINCT_DEDUP_HITS.load(AtomicOrdering::Relaxed);
+        let queries = [
+            ("Q04", r#"SELECT COUNT(DISTINCT "UserID") FROM t"#),
+            (
+                "Q08",
+                r#"SELECT "RegionID", COUNT(DISTINCT "UserID") FROM t GROUP BY "RegionID""#,
+            ),
+            (
+                "Q09",
+                r#"SELECT "RegionID", COUNT(*), SUM("IsRefresh"), AVG("IsRefresh"), COUNT(DISTINCT "UserID") FROM t GROUP BY "RegionID""#,
+            ),
+            (
+                "Q13",
+                r#"SELECT "SearchPhrase", COUNT(*), COUNT(DISTINCT "UserID") FROM t GROUP BY "SearchPhrase""#,
+            ),
+        ];
+        for (label, sql) in queries {
+            let logical = ctx.state().create_logical_plan(sql).await.expect("log");
+            let base = ctx
+                .state()
+                .create_physical_plan(&logical)
+                .await
+                .expect("base");
+            let fused = fuse_vortex_aggregates(
+                ctx.state()
+                    .create_physical_plan(&logical)
+                    .await
+                    .expect("phys"),
+            );
+            assert!(
+                displayable(fused.as_ref())
+                    .indent(true)
+                    .to_string()
+                    .contains("VortexAggregateExec"),
+                "{label}: expected VortexAggregateExec"
+            );
+            let base_out = collect(base, ctx.task_ctx()).await.expect("base exec");
+            let fused_out = collect(fused, ctx.task_ctx()).await.expect("fused exec");
+            assert_eq!(
+                canonical_sorted_rows(&fused_out),
+                canonical_sorted_rows(&base_out),
+                "{label}: consecutive-run dedup parity mismatch"
+            );
+        }
+        assert!(
+            CONSECUTIVE_DISTINCT_DEDUP_HITS.load(AtomicOrdering::Relaxed) > before,
+            "expected CONSECUTIVE_DISTINCT_DEDUP_HITS to increment"
+        );
+    }
+
+    /// Verifies high-cardinality unshared `Dict(OnPair)` direct-to-part writes
+    /// (`Q33`/`Q34`), L2 fallback on repeated shared dictionaries (`SearchPhrase`),
+    /// exact parity against Arrow, and OOM reservation cleanup.
+    #[tokio::test]
+    async fn vortex_agg_high_card_dict_onpair_direct_part_parity_and_oom() {
+        use vortex::array::arrays::DictArray;
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+        let metrics = ExecutionPlanMetricsSet::new();
+
+        // Build an 8,500-entry Dict(values = OnPair, codes = 12,000 rows) crossing
+        // HIGH_CARD_DICT_DIRECT_THRESHOLD (8192), mixing inline, long, and NULL values.
+        let dict_len = 8_500_usize;
+        let dict_strs: Vec<Option<String>> = (0..dict_len)
+            .map(|i| {
+                if i == 0 {
+                    None
+                } else if i % 10 == 0 {
+                    Some(format!("s{i}"))
+                } else {
+                    Some(format!(
+                        "https://example.clickbench.test/path/segment/item_{i:06}"
+                    ))
+                }
+            })
+            .collect();
+        let raw_dict_vals = VarBinViewArray::from_iter(
+            dict_strs.iter().map(|o| o.as_deref()),
+            DType::Utf8(Nullability::Nullable),
+        );
+        let onpair_dict_vals = vortex_onpair::onpair_compress(
+            &raw_dict_vals.into_array(),
+            vortex_onpair::Config::default(),
+            &mut vctx,
+        )
+        .expect("onpair compress dict values");
+
+        let num_rows = 12_000_usize;
+        let codes: Vec<Option<u16>> = (0..num_rows)
+            .map(|r| {
+                if r % 97 == 0 {
+                    None
+                } else {
+                    Some(u16::try_from(r % dict_len).expect("code fits in u16"))
+                }
+            })
+            .collect();
+        let dict_arr = DictArray::try_new(
+            PrimitiveArray::from_option_iter(codes.clone()).into_array(),
+            onpair_dict_vals,
+        )
+        .expect("dict over onpair")
+        .into_array();
+        let struct_arr = StructArray::try_new(
+            ["url"].into(),
+            vec![dict_arr],
+            num_rows,
+            Validity::NonNullable,
+        )
+        .expect("struct")
+        .into_array();
+
+        // Build identical Arrow batch as ground-truth reference.
+        let arrow_vals: Vec<Option<&str>> = codes
+            .iter()
+            .map(|opt_c| opt_c.and_then(|c| dict_strs[c as usize].as_deref()))
+            .collect();
+        let arrow_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "url",
+                DataType::Utf8View,
+                true,
+            )])),
+            vec![Arc::new(StringViewArray::from(arrow_vals))],
+        )
+        .expect("arrow batch");
+
+        let shape = KeyShape::SingleUtf8View { col_idx: 0 };
+        let mode = AggMode::CountOnly;
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8View, true),
+            Field::new("c", DataType::Int64, false),
+        ]));
+
+        let before_direct = HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed);
+        let mut w_vortex = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 0);
+        // First chunk (cache miss): unshared high-cardinality Dict(OnPair) writes directly to parts.
+        w_vortex
+            .ingest_batch(
+                VortexScanBatch::Vortex(struct_arr.clone()),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("vortex ingest 1");
+        let after_first = HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed);
+        assert!(
+            after_first > before_direct,
+            "expected HIGH_CARD_DICT_DIRECT_PART_HITS to fire on unshared 8500-entry Dict(OnPair)"
+        );
+        // Second chunk sharing the exact same DictArray::values() Arc (cache hit):
+        // must route through l2_table for cross-chunk deduplication, NOT direct-to-part!
+        w_vortex
+            .ingest_batch(
+                VortexScanBatch::Vortex(struct_arr.clone()),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("vortex ingest 2");
+        assert_eq!(
+            HIGH_CARD_DICT_DIRECT_PART_HITS.load(AtomicOrdering::Relaxed),
+            after_first,
+            "repeated shared DictArray::values() must route through l2_table, not direct-to-part"
+        );
+        w_vortex.finish(&mode).expect("vortex finish");
+
+        let mut w_arrow = WorkerState::new(&shape, &mode, 4, 4, &task_ctx, 1);
+        w_arrow
+            .ingest_batch(
+                VortexScanBatch::Arrow(arrow_batch.clone()),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("arrow ingest 1");
+        w_arrow
+            .ingest_batch(
+                VortexScanBatch::Arrow(arrow_batch),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("arrow ingest 2");
+        w_arrow.finish(&mode).expect("arrow finish");
+
+        let mut vortex_out = Vec::new();
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = w_vortex
+        {
+            for (p, part) in parts.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_str(
+                    vec![part],
+                    empty_str_shards
+                        .is_empty()
+                        .then(Vec::new)
+                        .unwrap_or_default(),
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("vortex p2");
+                vortex_out.extend(bs);
+            }
+        }
+        let mut arrow_out = Vec::new();
+        if let WorkerState::Str { parts, .. } = w_arrow {
+            for (p, part) in parts.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_str(
+                    vec![part],
+                    Vec::new(),
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    None,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("arrow p2");
+                arrow_out.extend(bs);
+            }
+        }
+        assert_eq!(
+            canonical_sorted_rows(&vortex_out),
+            canonical_sorted_rows(&arrow_out)
+        );
+
+        // OOM MemoryReservation test on high-card Dict(OnPair) direct-to-part path.
+        let oom_ctx = setup_hits_context(2, Some(128)).await;
+        let mut w_oom = WorkerState::new(&shape, &mode, 4, 4, &oom_ctx.task_ctx(), 0);
+        let err = w_oom
+            .ingest_batch(
+                VortexScanBatch::Vortex(struct_arr),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect_err("expected ResourcesExhausted on tight 128-byte pool");
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        drop(w_oom);
+        assert_eq!(oom_ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    /// Verifies production `SingleInt32` fusion policy: `Q08`/`Q09` and filtered
+    /// queries fuse to `VortexAggregateExec`, while unfiltered non-distinct `Q35`
+    /// stays on DataFusion's `DirectRadix`.
+    #[tokio::test]
+    async fn vortex_agg_single_i32_fusion_policy_q08_q09_vs_q35() {
+        let ctx = setup_hits_context(2, None).await;
+        let cases = [
+            (
+                "Q08_distinct",
+                r#"SELECT "ClientIP", COUNT(DISTINCT "UserID") FROM hits GROUP BY "ClientIP""#,
+                true,
+            ),
+            (
+                "Q09_distinct_multi",
+                r#"SELECT "ClientIP", COUNT(DISTINCT "UserID"), SUM("IsRefresh") FROM hits GROUP BY "ClientIP""#,
+                true,
+            ),
+            (
+                "filtered_single_i32",
+                r#"SELECT "ClientIP", COUNT(*) FROM hits WHERE "ClientIP" > 0 GROUP BY "ClientIP""#,
+                true,
+            ),
+            (
+                "Q35_unfiltered_non_distinct",
+                r#"SELECT "ClientIP", COUNT(*) FROM hits GROUP BY "ClientIP""#,
+                false,
+            ),
+        ];
+        for (label, sql, expect_fused) in cases {
+            let logical = ctx.state().create_logical_plan(sql).await.expect("log");
+            let phys = ctx
+                .state()
+                .create_physical_plan(&logical)
+                .await
+                .expect("phys");
+            let rewritten = fuse_vortex_aggregates(phys);
+            let explain = displayable(rewritten.as_ref()).indent(true).to_string();
+            assert_eq!(
+                explain.contains("VortexAggregateExec"),
+                expect_fused,
+                "{label}: expected fused={expect_fused}:\n{explain}"
+            );
+        }
+    }
+
+    /// Verifies early `Q32` direct-scatter switch at 1,900 entries, deterministic
+    /// empty-string fast-path routing on 100K `Q16` rows, and 5x scatter-volume
+    /// reduction from 1-register consecutive-run dedup on 100K `Q08` rows.
+    #[tokio::test]
+    async fn vortex_agg_micro_timing_empty_str_split_and_consecutive_dedup() {
+        use std::time::Instant;
+        use vortex::array::arrays::DictArray;
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+
+        // 1. Verify early Q32 direct-scatter trigger fires at ADAPTIVE_SCATTER_EARLY_ENTRIES (1900).
+        let q32_mode = AggMode::CountOnly;
+        let mut shard = FixedPhase1Shard::new(&q32_mode);
+        for i in 0_i32..2000 {
+            let k0 = i64::from(i);
+            let key = FixedKey::from_i64_i32(Some(k0), Some(i));
+            shard.add_row(hash_i64_i32(k0, i, 0), key, &q32_mode, &[], 0);
+        }
+        assert!(
+            matches!(shard, FixedPhase1Shard::Scattered { .. }),
+            "expected FixedPhase1Shard to switch to Scattered at early threshold (1900 entries)"
+        );
+
+        // 2. Micro-timing proof: Q16 empty-string fast-path split (88% "" with sorted runs of 5)
+        //    vs non-split general string table on 100K rows.
+        let n = 100_000_usize;
+        let dict_vals = VarBinViewArray::from_iter_str(
+            std::iter::once("").chain((1..256).map(|_| "search_phrase_token")),
+        )
+        .into_array();
+        let user_ids: Vec<i64> = (0..n)
+            .map(|i| {
+                i64::try_from(i / 5)
+                    .expect("i fits in i64")
+                    .wrapping_mul(1_000_003)
+            })
+            .collect();
+        let codes: Vec<u16> = (0..n)
+            .map(|i| {
+                if i % 100 < 88 {
+                    0
+                } else {
+                    u16::try_from(i % 255 + 1).expect("code fits in u16")
+                }
+            })
+            .collect();
+        let chunk = StructArray::try_new(
+            ["uid", "sp"].into(),
+            vec![
+                PrimitiveArray::from_iter(user_ids.clone()).into_array(),
+                DictArray::try_new(PrimitiveArray::from_iter(codes).into_array(), dict_vals)
+                    .expect("dict")
+                    .into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("q16 struct")
+        .into_array();
+        let q16_shape = KeyShape::Int64Utf8View {
+            i64_col: 0,
+            str_col: 1,
+            output_order: [KeySlot::Int64, KeySlot::Utf8],
+        };
+
+        let before_empty_hits = EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        let t_split = Instant::now();
+        let mut w_split = WorkerState::new(&q16_shape, &AggMode::CountOnly, 4, 4, &task_ctx, 0);
+        w_split
+            .ingest_batch(
+                VortexScanBatch::Vortex(chunk.clone()),
+                &q16_shape,
+                &AggMode::CountOnly,
+                &mut vctx,
+            )
+            .expect("split ingest");
+        w_split.finish(&AggMode::CountOnly).expect("split finish");
+        let split_elapsed = t_split.elapsed();
+        let empty_hits_delta =
+            EMPTY_STR_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) - before_empty_hits;
+        assert!(
+            empty_hits_delta >= 88_000,
+            "all 88% empty-string rows must bypass the string table via empty_str_shards (delta={empty_hits_delta})"
+        );
+        if let WorkerState::Str {
+            parts,
+            empty_str_shards,
+            ..
+        } = &w_split
+        {
+            let non_empty_entries: usize = parts.iter().map(|p| p.entries.len()).sum();
+            assert!(
+                non_empty_entries <= 12_000,
+                "string parts must only hold the 12% non-empty rows, got {non_empty_entries}"
+            );
+            assert_eq!(empty_str_shards.len(), 4);
+            let empty_total_rows: usize = empty_str_shards
+                .iter()
+                .map(|s| match s {
+                    FixedPhase1Shard::Table { table, .. } => {
+                        table.entries.iter().map(|e| e.count_or_acc_idx).sum()
+                    }
+                    FixedPhase1Shard::Scattered {
+                        pre_table,
+                        sub_rows,
+                        ..
+                    } => {
+                        let pre: usize = pre_table.entries.iter().map(|e| e.count_or_acc_idx).sum();
+                        let scat: usize = sub_rows
+                            .iter()
+                            .flat_map(|v| v.iter())
+                            .map(|r| usize::from(r.count))
+                            .sum();
+                        pre + scat
+                    }
+                    FixedPhase1Shard::ScatteredI64 { .. } => 0,
+                })
+                .sum();
+            assert_eq!(
+                empty_total_rows, 88_000,
+                "empty_str_shards must account for all 88,000 empty-string rows"
+            );
+        } else {
+            panic!("expected Str worker");
+        }
+
+        let general_count = AggMode::General(vec![AggOp::CountStar]);
+        let t_nosplit = Instant::now();
+        let mut w_nosplit = WorkerState::new(&q16_shape, &general_count, 4, 4, &task_ctx, 1);
+        w_nosplit
+            .ingest_batch(
+                VortexScanBatch::Vortex(chunk),
+                &q16_shape,
+                &general_count,
+                &mut vctx,
+            )
+            .expect("nosplit ingest");
+        w_nosplit.finish(&general_count).expect("nosplit finish");
+        let nosplit_elapsed = t_nosplit.elapsed();
+        eprintln!(
+            "Q16 100K micro-timing: empty-str split={split_elapsed:?}, unsplit={nosplit_elapsed:?}"
+        );
+
+        // 3. Consecutive-run dedup volume proof on Q08-shaped sorted (RegionID, UserID) runs:
+        //    100K rows with run length 5 -> <= 20K scattered pairs (5x reduction!).
+        let region_dict_vals = PrimitiveArray::from_iter(0_i32..64).into_array();
+        let region_codes: Vec<u16> = (0..n)
+            .map(|i| u16::try_from((i / 5) % 64).expect("code"))
+            .collect();
+        let q08_chunk = StructArray::try_new(
+            ["region", "uid"].into(),
+            vec![
+                DictArray::try_new(
+                    PrimitiveArray::from_iter(region_codes).into_array(),
+                    region_dict_vals,
+                )
+                .expect("region dict")
+                .into_array(),
+                PrimitiveArray::from_iter(user_ids).into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("q08 struct")
+        .into_array();
+        let q08_shape = KeyShape::SingleInt32 { col_idx: 0 };
+        let q08_mode = AggMode::General(vec![AggOp::CountDistinctI64 { col_idx: 1 }]);
+        let mut w_q08 = WorkerState::new(&q08_shape, &q08_mode, 4, 4, &task_ctx, 0);
+        w_q08
+            .ingest_batch(
+                VortexScanBatch::Vortex(q08_chunk),
+                &q08_shape,
+                &q08_mode,
+                &mut vctx,
+            )
+            .expect("q08 ingest");
+        if let WorkerState::Fixed {
+            distinct_i32_parts, ..
+        } = w_q08
+        {
+            let scattered: usize = distinct_i32_parts.iter().map(Vec::len).sum();
+            assert_eq!(
+                scattered,
+                n / 5,
+                "1-register consecutive-run dedup must collapse 100K sorted pairs to exactly 20K"
+            );
+        } else {
+            panic!("expected Fixed worker");
         }
     }
 }

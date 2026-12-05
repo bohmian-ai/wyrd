@@ -109,6 +109,15 @@ const ADAPTIVE_SCATTER_EARLY_ENTRIES: usize = 900;
 /// scatter switch.
 const ADAPTIVE_SCATTER_EARLY_ROWS: u64 = 1024;
 
+/// Hard L2-cache cap (distinct entries per `(worker, partition)` shard) above
+/// which a `FixedPhase1Shard::Table` with `< 4×` deduplication
+/// (`rows_seen < entries * 4`) transitions to 32-way L3-resident scatter
+/// (`~131K` distinct keys across 16 partitions), preventing L3-thrashing Phase
+/// 1 tables and `FlatTagTable::grow` stalls on medium-dedup high-cardinality
+/// queries (`Q16`, `Q18`) while keeping heavily deduplicated workloads in
+/// bounded `Table` mode.
+const ADAPTIVE_SCATTER_HARD_CAP: usize = 8192;
+
 /// Maximum entries held in a worker's single L2-resident string table before
 /// flushing into dense per-partition [`FlushedStrPart`] buffers (~512 KiB,
 /// 100% L2-resident).
@@ -183,6 +192,8 @@ static CONSECUTIVE_DISTINCT_DEDUP_HITS: AtomicU64 = AtomicU64::new(0);
 static HIGH_CARD_DICT_DIRECT_PART_HITS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 static CHUNKED_STR_UNWRAP_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static Q32_NON_NULL_FAST_PATH_HITS: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum inline byte length for compact string keys (`<= 12` bytes stored
 /// inline without touching the byte arena).
@@ -789,6 +800,8 @@ enum DecodedIntCol {
         codes: Arc<[Option<u32>]>,
         offset: usize,
         len: usize,
+        /// `true` when both `codes` and `values` have zero nulls across the full array.
+        all_valid: bool,
     },
     /// Zero-copy native Vortex `PrimitiveArray` (`Int16`, `Int32`, or `Int64`)
     /// with an optional sub-range `[offset..offset + len)` for zero-copy
@@ -855,6 +868,7 @@ impl DecodedIntCol {
                 codes,
                 offset,
                 len,
+                all_valid,
             } => {
                 assert!(
                     slice_offset.saturating_add(slice_len) <= *len,
@@ -866,6 +880,7 @@ impl DecodedIntCol {
                     codes: Arc::clone(codes),
                     offset: *offset + slice_offset,
                     len: slice_len,
+                    all_valid: *all_valid,
                 }
             }
             Self::Int16 { values, validity } => Self::Int16 {
@@ -895,10 +910,10 @@ impl DecodedIntCol {
         match self {
             Self::VortexPrim {
                 prim,
-                validity: Mask::AllTrue(_),
+                validity,
                 offset,
                 len,
-            } if prim.ptype() == PType::I64 => {
+            } if prim.ptype() == PType::I64 && validity.all_true() => {
                 Some(&prim.as_slice::<i64>()[*offset..*offset + *len])
             }
             Self::Int64 {
@@ -915,10 +930,10 @@ impl DecodedIntCol {
         match self {
             Self::VortexPrim {
                 prim,
-                validity: Mask::AllTrue(_),
+                validity,
                 offset,
                 len,
-            } if prim.ptype() == PType::I32 => {
+            } if prim.ptype() == PType::I32 && validity.all_true() => {
                 Some(&prim.as_slice::<i32>()[*offset..*offset + *len])
             }
             Self::Int32 {
@@ -935,16 +950,64 @@ impl DecodedIntCol {
         match self {
             Self::VortexPrim {
                 prim,
-                validity: Mask::AllTrue(_),
+                validity,
                 offset,
                 len,
-            } if prim.ptype() == PType::I16 => {
+            } if prim.ptype() == PType::I16 && validity.all_true() => {
                 Some(&prim.as_slice::<i16>()[*offset..*offset + *len])
             }
             Self::Int16 {
                 values,
                 validity: None,
             } => Some(values.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Returns a zero-copy non-null `i32`-widened view when this column holds
+    /// non-null `i16`/`i32`-range values (`Constant`, `VortexPrim`, `Int16`/`Int32`,
+    /// or non-null `Dict`) so `Q32` avoids per-row [`Self::get_i64`] dispatch.
+    fn as_fast_non_null_i32_col(&self) -> Option<FastNonNullI32Col<'_>> {
+        match self {
+            Self::Constant(Some(v)) => i32::try_from(*v).ok().map(FastNonNullI32Col::Const),
+            Self::VortexPrim {
+                prim,
+                validity,
+                offset,
+                len,
+            } if validity.all_true() => match prim.ptype() {
+                PType::I16 => Some(FastNonNullI32Col::I16(
+                    &prim.as_slice::<i16>()[*offset..*offset + *len],
+                )),
+                PType::I32 => Some(FastNonNullI32Col::I32(
+                    &prim.as_slice::<i32>()[*offset..*offset + *len],
+                )),
+                _ => None,
+            },
+            Self::Int16 {
+                values,
+                validity: None,
+            } => Some(FastNonNullI32Col::I16(values.as_slice())),
+            Self::Int32 {
+                values,
+                validity: None,
+            } => Some(FastNonNullI32Col::I32(values.as_slice())),
+            Self::Dict {
+                values,
+                codes,
+                offset,
+                all_valid: true,
+                ..
+            } if values
+                .iter()
+                .all(|v| v.is_some_and(|x| i32::try_from(x).is_ok())) =>
+            {
+                Some(FastNonNullI32Col::Dict {
+                    values,
+                    codes,
+                    offset: *offset,
+                })
+            }
             _ => None,
         }
     }
@@ -1010,6 +1073,51 @@ impl DecodedIntCol {
             Int32KeySource::TimestampSecondsMinuteFromInt32(_)
             | Int32KeySource::TimestampSecondsMinuteFromInt64(_) => {
                 i32::try_from(v.rem_euclid(3600) / 60).ok()
+            }
+        }
+    }
+}
+
+/// Zero-copy non-null `i32`-widened view over a [`DecodedIntCol`] used by the
+/// `Q32` `ingest_i64_i32` hot path to avoid per-row [`DecodedIntCol::get_i64`]
+/// dispatch across `Constant`, `VortexPrim`, Arrow primitive, and non-null
+/// `Dict` columns.
+enum FastNonNullI32Col<'a> {
+    /// Constant non-null `i32` value across all rows in the chunk.
+    Const(i32),
+    /// Contiguous non-null `i16` slice.
+    I16(&'a [i16]),
+    /// Contiguous non-null `i32` slice.
+    I32(&'a [i32]),
+    /// Non-null dictionary whose values were validated to fit in `i32`.
+    Dict {
+        values: &'a [Option<i64>],
+        codes: &'a [Option<u32>],
+        offset: usize,
+    },
+}
+
+impl FastNonNullI32Col<'_> {
+    /// Returns the non-null `i32` value at `row`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is out of bounds or if a `Dict` invariant validated by
+    /// [`DecodedIntCol::as_fast_non_null_i32_col`] is violated.
+    #[inline]
+    fn get(&self, row: usize) -> i32 {
+        match *self {
+            Self::Const(v) => v,
+            Self::I16(s) => i32::from(s[row]),
+            Self::I32(s) => s[row],
+            Self::Dict {
+                values,
+                codes,
+                offset,
+            } => {
+                let code = codes[offset + row].expect("all_valid Dict has non-null codes") as usize;
+                let val = values[code].expect("all_valid Dict has non-null values");
+                i32::try_from(val).expect("validated i32 range in as_fast_non_null_i32_col")
             }
         }
     }
@@ -1251,11 +1359,13 @@ fn decode_vortex_int_col(
             }
         }
         let len = codes.len();
+        let all_valid = codes_mask.all_true() && values_mask.all_true();
         return Ok(DecodedIntCol::Dict {
             values: Arc::from(values),
             codes: Arc::from(codes),
             offset: 0,
             len,
+            all_valid,
         });
     }
 
@@ -2150,6 +2260,359 @@ impl Int64Int32CountTable {
             });
         });
     }
+
+    /// Streams the Top-`limit` slots ordered by `count` (`descending` or
+    /// ascending) directly from this table into `out` using a bounded
+    /// `limit`-element heap and scalar `worst_count` register, avoiding full
+    /// [`Self::drain_to_entries`] allocation and `hash_i64_i32` recomputation
+    /// for rejected slots.
+    fn top_k_count_entries(&self, limit: usize, descending: bool, out: &mut Vec<FixedEntry>) {
+        if limit == 0 || self.table.is_empty() {
+            return;
+        }
+        let mut heap: Vec<Int64Int32CountSlot> = Vec::with_capacity(limit.min(self.table.len()));
+        let mut worst_count = if descending { 0_u64 } else { u64::MAX };
+        self.table.for_each(|&slot| {
+            if heap.len() < limit {
+                heap.push(slot);
+                let pos = heap.len() - 1;
+                top_k_slot_sift_up(&mut heap, pos, descending, |s| s.count);
+                if heap.len() == limit {
+                    worst_count = heap[0].count;
+                }
+            } else if (descending && slot.count > worst_count)
+                || (!descending && slot.count < worst_count)
+            {
+                heap[0] = slot;
+                top_k_slot_sift_down(&mut heap, 0, descending, |s| s.count);
+                worst_count = heap[0].count;
+            }
+        });
+        out.reserve(heap.len());
+        for slot in heap {
+            out.push(FixedEntry {
+                hash: hash_i64_i32(slot.k0, slot.k1, slot.null_bits),
+                key: slot.fixed_key(),
+                count_or_acc_idx: usize::try_from(slot.count).unwrap_or(usize::MAX),
+            });
+        }
+    }
+}
+
+/// 56-byte 1-hop inline slot for `KeyShape::Int64Int32` under the `Q32`
+/// aggregate shape (`COUNT(*), SUM(i32), AVG(i32)`), keeping key and all three
+/// accumulators on a single cache line.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Int64Int32CountSumAvgSlot {
+    /// Primary `Int64` group key (`0` when null).
+    k0: i64,
+    /// Secondary `Int32` group key (`0` when null).
+    k1: i32,
+    /// Key null bitmask (bit 0 = `k0` null, bit 1 = `k1` null).
+    null_bits: u8,
+    /// Explicit alignment padding to 8-byte boundary.
+    _pad: [u8; 3],
+    /// Running `COUNT(*)` total for this group.
+    count: u64,
+    /// Running `SUM` total for the first aggregate column.
+    sum0: i64,
+    /// Non-null input count for the `SUM` aggregate (`0` yields SQL `NULL`).
+    cnt0: u64,
+    /// Running `f64` sum for the `AVG` aggregate column.
+    sum1: f64,
+    /// Non-null input count for the `AVG` aggregate (`0` yields SQL `NULL`).
+    cnt1: u64,
+}
+
+impl Int64Int32CountSumAvgSlot {
+    /// Converts this inline slot into a `(FixedEntry, [AccSlot; 3])` pair with
+    /// `count_or_acc_idx` set to `acc_base`.
+    #[inline]
+    fn into_entry_and_accs(self, acc_base: usize) -> (FixedEntry, [AccSlot; 3]) {
+        let entry = FixedEntry {
+            hash: hash_i64_i32(self.k0, self.k1, self.null_bits),
+            key: FixedKey {
+                k0: self.k0,
+                k1: self.k1,
+                null_bits: self.null_bits,
+            },
+            count_or_acc_idx: acc_base,
+        };
+        let accs = [
+            AccSlot {
+                val: self.count,
+                count: 0,
+            },
+            AccSlot {
+                val: self.sum0.cast_unsigned(),
+                count: self.cnt0,
+            },
+            AccSlot {
+                val: self.sum1.to_bits(),
+                count: self.cnt1,
+            },
+        ];
+        (entry, accs)
+    }
+}
+
+/// Dedicated 1-hop 56-byte [`FlatTagTable<Int64Int32CountSumAvgSlot>`] for
+/// high-cardinality `Q32` (`(i64, i32)` + `COUNT(*), SUM(i32), AVG(i32)`) Phase
+/// 2 aggregation, eliminating 2-hop `FixedHashTable` indirection, per-insert
+/// `Vec::push`/`Vec::resize`, per-row `AggOp` dispatch, and full-table Top-K
+/// scans.
+struct Int64Int32CountSumAvgTable {
+    table: FlatTagTable<Int64Int32CountSumAvgSlot>,
+}
+
+impl Int64Int32CountSumAvgTable {
+    /// Creates an empty 1-hop `Q32` hash table.
+    fn new() -> Self {
+        Self {
+            table: FlatTagTable::new(),
+        }
+    }
+
+    /// Returns `true` when this table contains no occupied entries.
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    /// Resets control tags in place so the table can be reused across all 32
+    /// L3-resident sub-buckets without reallocating.
+    fn clear_for_reuse(&mut self) {
+        self.table.clear();
+    }
+
+    /// Issues a non-faulting software prefetch for the 1-hop slot cache line
+    /// corresponding to `hash`.
+    #[inline]
+    fn prefetch(&self, hash: u64) {
+        self.table.prefetch(table_hash(hash));
+    }
+
+    /// Returns total heap bytes currently reserved by this table.
+    fn allocated_bytes(&self) -> usize {
+        self.table.allocation_size()
+    }
+
+    /// Accumulates one `(key, v0, v1)` row into this 1-hop table.
+    #[inline]
+    fn insert_row(&mut self, hash: u64, key: FixedKey, v0: Option<i32>, v1: Option<i32>) {
+        let th = table_hash(hash);
+        let (slot, inserted) = self.table.get_or_insert_with(
+            th,
+            |s| s.k0 == key.k0 && s.k1 == key.k1 && s.null_bits == key.null_bits,
+            |s| table_hash(hash_i64_i32(s.k0, s.k1, s.null_bits)),
+            || {
+                let (sum0, cnt0) = match v0 {
+                    Some(v) => (i64::from(v), 1_u64),
+                    None => (0, 0),
+                };
+                let (sum1, cnt1) = match v1 {
+                    Some(v) => (f64::from(v), 1_u64),
+                    None => (0.0, 0),
+                };
+                Int64Int32CountSumAvgSlot {
+                    k0: key.k0,
+                    k1: key.k1,
+                    null_bits: key.null_bits,
+                    _pad: [0; 3],
+                    count: 1,
+                    sum0,
+                    cnt0,
+                    sum1,
+                    cnt1,
+                }
+            },
+        );
+        if !inserted {
+            slot.count = slot.count.wrapping_add(1);
+            if let Some(v) = v0 {
+                slot.sum0 = slot.sum0.wrapping_add(i64::from(v));
+                slot.cnt0 = slot.cnt0.wrapping_add(1);
+            }
+            if let Some(v) = v1 {
+                slot.sum1 += f64::from(v);
+                slot.cnt1 = slot.cnt1.wrapping_add(1);
+            }
+        }
+    }
+
+    /// Merges a pre-aggregated `[CountStar, Sum, Avg]` accumulator triplet from
+    /// a Phase 1 [`FixedHashTable`] into this 1-hop table.
+    #[inline]
+    fn merge_slots(
+        &mut self,
+        hash: u64,
+        key: FixedKey,
+        s_count: AccSlot,
+        s_sum: AccSlot,
+        s_avg: AccSlot,
+    ) {
+        let th = table_hash(hash);
+        let c = s_count.val;
+        let s0 = if s_sum.count > 0 {
+            s_sum.val.cast_signed()
+        } else {
+            0
+        };
+        let c0 = s_sum.count;
+        let s1 = if s_avg.count > 0 {
+            f64::from_bits(s_avg.val)
+        } else {
+            0.0
+        };
+        let c1 = s_avg.count;
+        let (slot, inserted) = self.table.get_or_insert_with(
+            th,
+            |s| s.k0 == key.k0 && s.k1 == key.k1 && s.null_bits == key.null_bits,
+            |s| table_hash(hash_i64_i32(s.k0, s.k1, s.null_bits)),
+            || Int64Int32CountSumAvgSlot {
+                k0: key.k0,
+                k1: key.k1,
+                null_bits: key.null_bits,
+                _pad: [0; 3],
+                count: c,
+                sum0: s0,
+                cnt0: c0,
+                sum1: s1,
+                cnt1: c1,
+            },
+        );
+        if !inserted {
+            slot.count = slot.count.wrapping_add(c);
+            if c0 > 0 {
+                slot.sum0 = slot.sum0.wrapping_add(s0);
+                slot.cnt0 = slot.cnt0.wrapping_add(c0);
+            }
+            if c1 > 0 {
+                slot.sum1 += s1;
+                slot.cnt1 = slot.cnt1.wrapping_add(c1);
+            }
+        }
+    }
+
+    /// Streams the Top-`limit` slots ordered by `COUNT(*)` (`descending` or
+    /// ascending) directly from this table into `(out_entries, out_accs)` using
+    /// a bounded `limit`-element heap and scalar `worst_count` register.
+    fn top_k_count_entries(
+        &self,
+        limit: usize,
+        descending: bool,
+        out_entries: &mut Vec<FixedEntry>,
+        out_accs: &mut Vec<AccSlot>,
+    ) {
+        if limit == 0 || self.table.is_empty() {
+            return;
+        }
+        let mut heap: Vec<Int64Int32CountSumAvgSlot> =
+            Vec::with_capacity(limit.min(self.table.len()));
+        let mut worst_count = if descending { 0_u64 } else { u64::MAX };
+        self.table.for_each(|&slot| {
+            if heap.len() < limit {
+                heap.push(slot);
+                let pos = heap.len() - 1;
+                top_k_slot_sift_up(&mut heap, pos, descending, |s| s.count);
+                if heap.len() == limit {
+                    worst_count = heap[0].count;
+                }
+            } else if (descending && slot.count > worst_count)
+                || (!descending && slot.count < worst_count)
+            {
+                heap[0] = slot;
+                top_k_slot_sift_down(&mut heap, 0, descending, |s| s.count);
+                worst_count = heap[0].count;
+            }
+        });
+        out_entries.reserve(heap.len());
+        out_accs.reserve(heap.len() * 3);
+        for slot in heap {
+            let base = out_accs.len();
+            let (entry, accs) = slot.into_entry_and_accs(base);
+            out_entries.push(entry);
+            out_accs.extend_from_slice(&accs);
+        }
+    }
+
+    /// Collects all occupied slots into `(out_entries, out_accs)` for general
+    /// Top-K or batch materialization.
+    fn drain_to_entries(&self, out_entries: &mut Vec<FixedEntry>, out_accs: &mut Vec<AccSlot>) {
+        out_entries.clear();
+        out_accs.clear();
+        out_entries.reserve(self.table.len());
+        out_accs.reserve(self.table.len() * 3);
+        self.table.for_each(|&slot| {
+            let base = out_accs.len();
+            let (entry, accs) = slot.into_entry_and_accs(base);
+            out_entries.push(entry);
+            out_accs.extend_from_slice(&accs);
+        });
+    }
+}
+
+/// Sifts `pos` up in a bounded count-ordered heap of inline slots where
+/// `heap[0]` is always the current K-th *worst* slot (smallest `count` when
+/// `descending`, largest `count` when ascending).
+#[inline]
+fn top_k_slot_sift_up<T, F>(heap: &mut [T], mut pos: usize, descending: bool, get_count: F)
+where
+    F: Fn(&T) -> u64,
+{
+    while pos > 0 {
+        let parent = (pos - 1) / 2;
+        let c_pos = get_count(&heap[pos]);
+        let c_parent = get_count(&heap[parent]);
+        let pos_is_worse = if descending {
+            c_pos < c_parent
+        } else {
+            c_pos > c_parent
+        };
+        if pos_is_worse {
+            heap.swap(pos, parent);
+            pos = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Sifts `pos` down in a bounded count-ordered heap of inline slots where
+/// `heap[0]` is always the current K-th *worst* slot.
+#[inline]
+fn top_k_slot_sift_down<T, F>(heap: &mut [T], mut pos: usize, descending: bool, get_count: F)
+where
+    F: Fn(&T) -> u64,
+{
+    let len = heap.len();
+    loop {
+        let left = 2 * pos + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let worst_child = if right < len {
+            let c_left = get_count(&heap[left]);
+            let c_right = get_count(&heap[right]);
+            if (descending && c_right < c_left) || (!descending && c_right > c_left) {
+                right
+            } else {
+                left
+            }
+        } else {
+            left
+        };
+        let c_child = get_count(&heap[worst_child]);
+        let c_pos = get_count(&heap[pos]);
+        if (descending && c_child < c_pos) || (!descending && c_child > c_pos) {
+            heap.swap(pos, worst_child);
+            pos = worst_child;
+        } else {
+            break;
+        }
+    }
 }
 
 /// Compact 16-byte `(RegionID, UserID)` pair used for lock-free partitioned
@@ -2499,9 +2962,10 @@ impl FixedPhase1Shard {
     }
 
     /// Checks whether a `Table` shard has crossed the early low-dedup threshold
-    /// (`>= 900` entries in `<= 1024` rows) or the standard high-cardinality
-    /// threshold (`>= 4096` entries with `> 50%` unique) and transitions it to
-    /// 32-way L3-resident flat scatter.
+    /// (`>= 900` entries in `<= 1024` calls), the standard high-cardinality
+    /// threshold (`>= 4096` entries with `> 50%` unique), or the L2-cache hard
+    /// cap (`>= 8192` entries with `< 4×` dedup) and transitions it to 32-way
+    /// L3-resident flat scatter.
     fn maybe_switch_to_scatter(&mut self, agg_mode: &AggMode, single_i64_compact: bool) {
         let should_switch = match self {
             Self::Table { table, rows_seen } => {
@@ -2509,6 +2973,8 @@ impl FixedPhase1Shard {
                     && *rows_seen <= ADAPTIVE_SCATTER_EARLY_ROWS)
                     || (table.len() >= ADAPTIVE_SCATTER_THRESHOLD
                         && (table.len() as u64) * 2 > *rows_seen)
+                    || (table.len() >= ADAPTIVE_SCATTER_HARD_CAP
+                        && *rows_seen < (table.len() as u64).saturating_mul(4))
             }
             Self::Scattered { .. } | Self::ScatteredI64 { .. } => false,
         };
@@ -2567,6 +3033,7 @@ impl FixedPhase1Shard {
                 }
                 if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
                     || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                    || table.len() == ADAPTIVE_SCATTER_HARD_CAP
                 {
                     self.maybe_switch_to_scatter(agg_mode, true);
                 }
@@ -2588,12 +3055,15 @@ impl FixedPhase1Shard {
 
     /// Accumulates or scatters a consecutive run of `count` identical fixed-width
     /// keys under `Empty` or `CountOnly` (used by the empty-string fast path on
-    /// `Q16` and `Q18`).
+    /// `Q16` and `Q18` and non-null `Int64Int32` `Empty`/`CountOnly` ingestion).
     #[inline]
     fn add_count_run(&mut self, hash: u64, key: FixedKey, count: usize, agg_mode: &AggMode) {
         match self {
             Self::Table { table, rows_seen } => {
-                *rows_seen = rows_seen.wrapping_add(count as u64);
+                // Count lookup/insert calls rather than raw RLE `count`, since
+                // consecutive-run collapsing already deduplicated `count` rows
+                // into 1 probe and will emit 1 `FixedScatterRow` once scattered.
+                *rows_seen = rows_seen.wrapping_add(1);
                 if matches!(agg_mode, AggMode::Empty) {
                     table.insert_empty(hash, key);
                 } else {
@@ -2601,6 +3071,7 @@ impl FixedPhase1Shard {
                 }
                 if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
                     || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                    || table.len() == ADAPTIVE_SCATTER_HARD_CAP
                 {
                     self.maybe_switch_to_scatter(agg_mode, false);
                 }
@@ -2661,6 +3132,7 @@ impl FixedPhase1Shard {
                 }
                 if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
                     || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                    || table.len() == ADAPTIVE_SCATTER_HARD_CAP
                 {
                     self.maybe_switch_to_scatter(agg_mode, false);
                 }
@@ -2753,14 +3225,14 @@ impl FixedPhase1Shard {
     }
 
     /// Fast non-null scatter/insert for `(k0: i64, k1: i32)` with two non-null
-    /// `i16` value columns (`Q32` hot path: `COUNT(*), SUM(i16), AVG(i16)`).
+    /// `i32`-widened value columns (`Q32` hot path: `COUNT(*), SUM(i16), AVG(i16)`).
     #[inline]
     fn add_row_q32_non_null(
         &mut self,
         hash: u64,
         k0: i64,
         k1: i32,
-        vals: (i16, i16),
+        vals: (i32, i32),
         ops: &[AggOp],
         agg_mode: &AggMode,
     ) {
@@ -2793,6 +3265,7 @@ impl FixedPhase1Shard {
                 }
                 if table.len() == ADAPTIVE_SCATTER_EARLY_ENTRIES
                     || table.len() == ADAPTIVE_SCATTER_THRESHOLD
+                    || table.len() == ADAPTIVE_SCATTER_HARD_CAP
                 {
                     self.maybe_switch_to_scatter(agg_mode, false);
                 }
@@ -2813,8 +3286,8 @@ impl FixedPhase1Shard {
                 } = sub_vals
                 {
                     let dst = &mut vals_vec[sb];
-                    dst.push(i32::from(v0));
-                    dst.push(i32::from(v1));
+                    dst.push(v0);
+                    dst.push(v1);
                 }
             }
             Self::ScatteredI64 { .. } => {}
@@ -4423,23 +4896,46 @@ impl WorkerState {
             return;
         };
         let p = shards.len();
-        // Tight non-null fast path for Q32 (`(i64, i32)` + `COUNT(*), SUM(i16), AVG(i16)`).
+        // Tight non-null fast path for Q32 (`(i64, i32)` + `COUNT(*), SUM(i16/i32), AVG(i16/i32)`),
+        // covering `Constant`, `VortexPrim`, Arrow primitive, and non-null `Dict` agg columns.
+        // Requires `Int16`/`Int32` op input types so `ScatterVals::new` matches `ScatterVals::I32`.
         if matches!(i32_src, Int32KeySource::Column(_))
             && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
             && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
             && let AggMode::General(ops) = agg_mode
+            && ops.iter().all(|op| {
+                matches!(
+                    op,
+                    AggOp::CountStar
+                        | AggOp::Sum {
+                            input_type: IntInputType::Int16 | IntInputType::Int32,
+                            ..
+                        }
+                        | AggOp::Avg {
+                            input_type: IntInputType::Int16 | IntInputType::Int32,
+                            ..
+                        }
+                )
+            })
         {
-            let non_count_cols: Vec<&[i16]> = agg_cols
+            let non_count_cols: Vec<FastNonNullI32Col<'_>> = agg_cols
                 .iter()
-                .filter_map(|opt| opt.as_ref().and_then(DecodedIntCol::as_non_null_i16_slice))
+                .filter_map(|opt| {
+                    opt.as_ref()
+                        .and_then(DecodedIntCol::as_fast_non_null_i32_col)
+                })
                 .collect();
             let total_non_count = ops
                 .iter()
                 .filter(|op| !matches!(op, AggOp::CountStar))
                 .count();
             if total_non_count == 2 && non_count_cols.len() == 2 {
-                let v0_vals = non_count_cols[0];
-                let v1_vals = non_count_cols[1];
+                #[cfg(test)]
+                {
+                    Q32_NON_NULL_FAST_PATH_HITS.fetch_add(num_rows as u64, AtomicOrdering::Relaxed);
+                }
+                let v0_col = &non_count_cols[0];
+                let v1_col = &non_count_cols[1];
                 for r in 0..num_rows {
                     let k0 = k0_vals[r];
                     let k1 = k1_vals[r];
@@ -4449,7 +4945,7 @@ impl WorkerState {
                         hash,
                         k0,
                         k1,
-                        (v0_vals[r], v1_vals[r]),
+                        (v0_col.get(r), v1_col.get(r)),
                         ops,
                         agg_mode,
                     );
@@ -4460,6 +4956,25 @@ impl WorkerState {
         // Tight non-null fast path for `(i64, i32)` + `Empty` / `CountOnly`.
         if matches!(i32_src, Int32KeySource::Column(_))
             && matches!(agg_mode, AggMode::Empty | AggMode::CountOnly)
+            && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
+            && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
+        {
+            for r in 0..num_rows {
+                let k0 = k0_vals[r];
+                let k1 = k1_vals[r];
+                let key = FixedKey {
+                    k0,
+                    k1,
+                    null_bits: 0,
+                };
+                let hash = hash_i64_i32(k0, k1, 0);
+                let part = hash_to_partition(hash, p);
+                shards[part].add_count_run(hash, key, 1, agg_mode);
+            }
+            return;
+        }
+        // Non-null key slice fast path for general aggregates when agg cols are nullable/i64/other.
+        if matches!(i32_src, Int32KeySource::Column(_))
             && let Some(k0_vals) = k0_col.as_non_null_i64_slice()
             && let Some(k1_vals) = k1_col.as_non_null_i32_slice()
         {
@@ -6303,7 +6818,8 @@ where
 }
 
 /// Register-threshold fast path for Top-K selection when sorting solely on a
-/// `COUNT(*)` (`AggMode::CountOnly`) column.
+/// non-null `u64` count column (`AggMode::CountOnly`, `AggOp::CountStar`, or
+/// `AggOp::CountDistinctI64`).
 ///
 /// Caches the current K-th worst count in a local register so 99.999% of
 /// entries are rejected in a single integer comparison with zero heap work.
@@ -6311,7 +6827,7 @@ fn select_top_k_count_only(
     len: usize,
     limit: usize,
     descending: bool,
-    get_count: impl Fn(usize) -> usize,
+    get_count: impl Fn(usize) -> u64,
 ) -> Vec<usize> {
     if limit == 0 || len == 0 {
         return Vec::new();
@@ -6360,7 +6876,8 @@ fn select_top_k_count_only(
 }
 
 /// Selects the Top-K indices from `entries` for fixed-width entries, using the
-/// register-threshold fast path when sorting on `CountOnly`.
+/// register-threshold fast path when sorting on `CountOnly`, `CountStar`, or
+/// `CountDistinctI64`.
 fn select_top_k_fixed(
     entries: &[FixedEntry],
     acc_slots: &[AccSlot],
@@ -6370,7 +6887,18 @@ fn select_top_k_fixed(
 ) -> Vec<usize> {
     if matches!(agg_mode, AggMode::CountOnly) && tk.sort_col_idx == key_shape.num_keys() {
         select_top_k_count_only(entries.len(), tk.limit, tk.descending, |i| {
-            entries[i].count_or_acc_idx
+            entries[i].count_or_acc_idx as u64
+        })
+    } else if let AggMode::General(ops) = agg_mode
+        && tk.sort_col_idx >= key_shape.num_keys()
+        && matches!(
+            ops[tk.sort_col_idx - key_shape.num_keys()],
+            AggOp::CountStar | AggOp::CountDistinctI64 { .. }
+        )
+    {
+        let agg_idx = tk.sort_col_idx - key_shape.num_keys();
+        select_top_k_count_only(entries.len(), tk.limit, tk.descending, |i| {
+            acc_slots[entries[i].count_or_acc_idx + agg_idx].val
         })
     } else {
         select_top_k_indices(entries.len(), tk.limit, |a, b| {
@@ -6380,7 +6908,8 @@ fn select_top_k_fixed(
 }
 
 /// Selects the Top-K indices from `entries` for string-keyed entries, using the
-/// register-threshold fast path when sorting on `CountOnly`.
+/// register-threshold fast path when sorting on `CountOnly`, `CountStar`, or
+/// `CountDistinctI64`.
 fn select_top_k_str(
     entries: &[StrEntry<MergedStrKey>],
     acc_slots: &[AccSlot],
@@ -6391,7 +6920,18 @@ fn select_top_k_str(
 ) -> Vec<usize> {
     if matches!(agg_mode, AggMode::CountOnly) && tk.sort_col_idx == key_shape.num_keys() {
         select_top_k_count_only(entries.len(), tk.limit, tk.descending, |i| {
-            entries[i].count_or_acc_idx
+            entries[i].count_or_acc_idx as u64
+        })
+    } else if let AggMode::General(ops) = agg_mode
+        && tk.sort_col_idx >= key_shape.num_keys()
+        && matches!(
+            ops[tk.sort_col_idx - key_shape.num_keys()],
+            AggOp::CountStar | AggOp::CountDistinctI64 { .. }
+        )
+    {
+        let agg_idx = tk.sort_col_idx - key_shape.num_keys();
+        select_top_k_count_only(entries.len(), tk.limit, tk.descending, |i| {
+            acc_slots[entries[i].count_or_acc_idx + agg_idx].val
         })
     } else {
         select_top_k_indices(entries.len(), tk.limit, |a, b| {
@@ -6663,19 +7203,41 @@ fn stream_phase2_fixed(
                     )?;
                 }
                 if !count_table.is_empty() {
-                    count_table.drain_to_entries(&mut sub_entries);
                     if let Some(tk) = top_k {
-                        let top_idx = select_top_k_fixed(
-                            &sub_entries,
-                            &[],
-                            &key_shape,
-                            &agg_mode,
-                            tk,
-                        );
-                        for idx in top_idx {
-                            top_k_entries.push(sub_entries[idx]);
+                        if matches!(agg_mode, AggMode::CountOnly)
+                            && tk.sort_col_idx == key_shape.num_keys()
+                            && tk.limit <= TOP_K_HEAP_LIMIT
+                        {
+                            count_table.top_k_count_entries(
+                                tk.limit,
+                                tk.descending,
+                                &mut top_k_entries,
+                            );
+                        } else {
+                            count_table.drain_to_entries(&mut sub_entries);
+                            let top_idx = select_top_k_fixed(
+                                &sub_entries,
+                                &[],
+                                &key_shape,
+                                &agg_mode,
+                                tk,
+                            );
+                            for idx in top_idx {
+                                top_k_entries.push(sub_entries[idx]);
+                            }
                         }
+                        reservation.try_resize(
+                            count_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + top_k_entries.capacity() * size_of::<FixedEntry>(),
+                        )?;
                     } else {
+                        count_table.drain_to_entries(&mut sub_entries);
+                        reservation.try_resize(
+                            count_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + top_k_entries.capacity() * size_of::<FixedEntry>(),
+                        )?;
                         for chunk in sub_entries.chunks(OUTPUT_BATCH_ROWS) {
                             let batch = materialize_fixed_batch(
                                 chunk,
@@ -6712,6 +7274,196 @@ fn stream_phase2_fixed(
                 let batch = materialize_fixed_batch(
                     &selected,
                     &[],
+                    &key_shape,
+                    &agg_mode,
+                    &schema,
+                )?;
+                baseline.record_output(batch.num_rows());
+                yield batch;
+            }
+            return;
+        }
+
+        // Dedicated 1-hop 56-byte `FlatTagTable<Int64Int32CountSumAvgSlot>`
+        // fast path for high-cardinality `Q32` (`(i64, i32)` +
+        // `COUNT(*), SUM(i32), AVG(i32)`).
+        let is_q32_count_sum_avg = matches!(key_shape, KeyShape::Int64Int32 { .. })
+            && matches!(
+                &agg_mode,
+                AggMode::General(ops)
+                    if matches!(
+                        ops.as_slice(),
+                        [AggOp::CountStar, AggOp::Sum { .. }, AggOp::Avg { .. }]
+                    )
+            )
+            && shards.iter().all(|s| {
+                matches!(
+                    s,
+                    FixedPhase1Shard::Table { .. }
+                        | FixedPhase1Shard::Scattered {
+                            sub_vals: ScatterVals::I32 { stride: 2, .. },
+                            ..
+                        }
+                )
+            });
+        if is_q32_count_sum_avg {
+            let mut q32_table = Int64Int32CountSumAvgTable::new();
+            let mut sub_entries: Vec<FixedEntry> = Vec::new();
+            let mut sub_accs: Vec<AccSlot> = Vec::new();
+            let mut top_k_entries: Vec<FixedEntry> = Vec::new();
+            let mut top_k_accs: Vec<AccSlot> = Vec::new();
+            let mut processed = 0_usize;
+
+            for sb in 0..FIXED_SUB_BUCKETS {
+                q32_table.clear_for_reuse();
+                for shard in &shards {
+                    match shard {
+                        FixedPhase1Shard::Table { table: src, .. } => {
+                            for e in &src.entries {
+                                if hash_to_sub_bucket(e.hash) == sb {
+                                    let base = e.count_or_acc_idx;
+                                    q32_table.merge_slots(
+                                        e.hash,
+                                        e.key,
+                                        src.acc_slots[base],
+                                        src.acc_slots[base + 1],
+                                        src.acc_slots[base + 2],
+                                    );
+                                }
+                            }
+                        }
+                        FixedPhase1Shard::Scattered {
+                            pre_table,
+                            sub_rows,
+                            sub_vals: ScatterVals::I32 { sub_vals: vals_vec, .. },
+                        } => {
+                            for e in &pre_table.entries {
+                                if hash_to_sub_bucket(e.hash) == sb {
+                                    let base = e.count_or_acc_idx;
+                                    q32_table.merge_slots(
+                                        e.hash,
+                                        e.key,
+                                        pre_table.acc_slots[base],
+                                        pre_table.acc_slots[base + 1],
+                                        pre_table.acc_slots[base + 2],
+                                    );
+                                }
+                            }
+                            let rows = &sub_rows[sb];
+                            let vals = &vals_vec[sb];
+                            for (i, r) in rows.iter().enumerate() {
+                                if i + PREFETCH_LOOKAHEAD < rows.len() {
+                                    q32_table.prefetch(rows[i + PREFETCH_LOOKAHEAD].hash);
+                                    prefetch_slice_element(vals, (i + PREFETCH_LOOKAHEAD) * 2);
+                                }
+                                let v_base = i * 2;
+                                let (v0, v1) = if r.null_bits & 0x0c == 0 {
+                                    (Some(vals[v_base]), Some(vals[v_base + 1]))
+                                } else {
+                                    (
+                                        (r.null_bits & 0x04 == 0).then_some(vals[v_base]),
+                                        (r.null_bits & 0x08 == 0).then_some(vals[v_base + 1]),
+                                    )
+                                };
+                                q32_table.insert_row(r.hash, r.fixed_key(), v0, v1);
+                                processed += 1;
+                                if processed.is_multiple_of(PHASE2_YIELD_STRIDE) {
+                                    tokio::task::consume_budget().await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    reservation.try_resize(
+                        q32_table.allocated_bytes()
+                            + sub_entries.capacity() * size_of::<FixedEntry>()
+                            + sub_accs.capacity() * size_of::<AccSlot>()
+                            + top_k_entries.capacity() * size_of::<FixedEntry>()
+                            + top_k_accs.capacity() * size_of::<AccSlot>(),
+                    )?;
+                }
+                if !q32_table.is_empty() {
+                    if let Some(tk) = top_k {
+                        if tk.sort_col_idx == key_shape.num_keys() && tk.limit <= TOP_K_HEAP_LIMIT {
+                            q32_table.top_k_count_entries(
+                                tk.limit,
+                                tk.descending,
+                                &mut top_k_entries,
+                                &mut top_k_accs,
+                            );
+                        } else {
+                            q32_table.drain_to_entries(&mut sub_entries, &mut sub_accs);
+                            let top_idx = select_top_k_fixed(
+                                &sub_entries,
+                                &sub_accs,
+                                &key_shape,
+                                &agg_mode,
+                                tk,
+                            );
+                            for idx in top_idx {
+                                let e = sub_entries[idx];
+                                let dst_base = top_k_accs.len();
+                                let src_base = e.count_or_acc_idx;
+                                top_k_accs.extend_from_slice(&sub_accs[src_base..src_base + 3]);
+                                top_k_entries.push(FixedEntry {
+                                    hash: e.hash,
+                                    key: e.key,
+                                    count_or_acc_idx: dst_base,
+                                });
+                            }
+                        }
+                        reservation.try_resize(
+                            q32_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + sub_accs.capacity() * size_of::<AccSlot>()
+                                + top_k_entries.capacity() * size_of::<FixedEntry>()
+                                + top_k_accs.capacity() * size_of::<AccSlot>(),
+                        )?;
+                    } else {
+                        q32_table.drain_to_entries(&mut sub_entries, &mut sub_accs);
+                        reservation.try_resize(
+                            q32_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + sub_accs.capacity() * size_of::<AccSlot>()
+                                + top_k_entries.capacity() * size_of::<FixedEntry>()
+                                + top_k_accs.capacity() * size_of::<AccSlot>(),
+                        )?;
+                        for chunk in sub_entries.chunks(OUTPUT_BATCH_ROWS) {
+                            let batch = materialize_fixed_batch(
+                                chunk,
+                                &sub_accs,
+                                &key_shape,
+                                &agg_mode,
+                                &schema,
+                            )?;
+                            baseline.record_output(batch.num_rows());
+                            yield batch;
+                            tokio::task::consume_budget().await;
+                        }
+                    }
+                }
+                tokio::task::consume_budget().await;
+            }
+
+            drop(shards);
+            drop(reservations);
+
+            if let Some(tk) = top_k {
+                if top_k_entries.is_empty() {
+                    return;
+                }
+                let top_idx = select_top_k_fixed(
+                    &top_k_entries,
+                    &top_k_accs,
+                    &key_shape,
+                    &agg_mode,
+                    tk,
+                );
+                let selected: Vec<FixedEntry> =
+                    top_idx.into_iter().map(|i| top_k_entries[i]).collect();
+                let batch = materialize_fixed_batch(
+                    &selected,
+                    &top_k_accs,
                     &key_shape,
                     &agg_mode,
                     &schema,
@@ -7178,39 +7930,64 @@ fn stream_phase2_str(
                         )?;
                     }
                     if !count_table.is_empty() {
-                        count_table.drain_to_entries(&mut sub_entries);
-                        str_buf.clear();
-                        str_buf.extend(
-                            sub_entries
-                                .iter()
-                                .copied()
-                                .map(fixed_entry_to_empty_str_entry),
-                        );
-                        reservation.try_resize(
-                            count_table.allocated_bytes()
-                                + sub_entries.capacity() * size_of::<FixedEntry>()
-                                + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>()
-                                + empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>(),
-                        )?;
-                        if let Some(tk) = top_k {
-                            let top_idx =
-                                select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
-                            for idx in top_idx {
-                                empty_top_k.push(str_buf[idx]);
-                            }
+                        if let Some(tk) = top_k
+                            && matches!(agg_mode, AggMode::CountOnly)
+                            && tk.sort_col_idx == key_shape.num_keys()
+                            && tk.limit <= TOP_K_HEAP_LIMIT
+                        {
+                            sub_entries.clear();
+                            count_table.top_k_count_entries(
+                                tk.limit,
+                                tk.descending,
+                                &mut sub_entries,
+                            );
+                            empty_top_k.extend(
+                                sub_entries
+                                    .iter()
+                                    .copied()
+                                    .map(fixed_entry_to_empty_str_entry),
+                            );
+                            reservation.try_resize(
+                                count_table.allocated_bytes()
+                                    + sub_entries.capacity() * size_of::<FixedEntry>()
+                                    + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>()
+                                    + empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                            )?;
                         } else {
-                            for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
-                                let batch = materialize_str_batch(
-                                    chunk,
-                                    &[],
-                                    &[],
-                                    &key_shape,
-                                    &agg_mode,
-                                    &schema,
-                                )?;
-                                baseline.record_output(batch.num_rows());
-                                yield batch;
-                                tokio::task::consume_budget().await;
+                            count_table.drain_to_entries(&mut sub_entries);
+                            str_buf.clear();
+                            str_buf.extend(
+                                sub_entries
+                                    .iter()
+                                    .copied()
+                                    .map(fixed_entry_to_empty_str_entry),
+                            );
+                            reservation.try_resize(
+                                count_table.allocated_bytes()
+                                    + sub_entries.capacity() * size_of::<FixedEntry>()
+                                    + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>()
+                                    + empty_top_k.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                            )?;
+                            if let Some(tk) = top_k {
+                                let top_idx =
+                                    select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
+                                for idx in top_idx {
+                                    empty_top_k.push(str_buf[idx]);
+                                }
+                            } else {
+                                for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
+                                    let batch = materialize_str_batch(
+                                        chunk,
+                                        &[],
+                                        &[],
+                                        &key_shape,
+                                        &agg_mode,
+                                        &schema,
+                                    )?;
+                                    baseline.record_output(batch.num_rows());
+                                    yield batch;
+                                    tokio::task::consume_budget().await;
+                                }
                             }
                         }
                     }
@@ -7243,38 +8020,57 @@ fn stream_phase2_str(
                     }
                 }
                 if !count_table.is_empty() {
-                    count_table.drain_to_entries(&mut sub_entries);
-                    str_buf.clear();
-                    str_buf.extend(
-                        sub_entries
-                            .iter()
-                            .copied()
-                            .map(fixed_entry_to_empty_str_entry),
-                    );
-                    reservation.try_resize(
-                        count_table.allocated_bytes()
-                            + sub_entries.capacity() * size_of::<FixedEntry>()
-                            + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>(),
-                    )?;
-                    if let Some(tk) = top_k {
-                        let top_idx =
-                            select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
-                        for idx in top_idx {
-                            empty_top_k.push(str_buf[idx]);
-                        }
+                    if let Some(tk) = top_k
+                        && matches!(agg_mode, AggMode::CountOnly)
+                        && tk.sort_col_idx == key_shape.num_keys()
+                        && tk.limit <= TOP_K_HEAP_LIMIT
+                    {
+                        sub_entries.clear();
+                        count_table.top_k_count_entries(
+                            tk.limit,
+                            tk.descending,
+                            &mut sub_entries,
+                        );
+                        empty_top_k.extend(
+                            sub_entries
+                                .iter()
+                                .copied()
+                                .map(fixed_entry_to_empty_str_entry),
+                        );
                     } else {
-                        for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
-                            let batch = materialize_str_batch(
-                                chunk,
-                                &[],
-                                &[],
-                                &key_shape,
-                                &agg_mode,
-                                &schema,
-                            )?;
-                            baseline.record_output(batch.num_rows());
-                            yield batch;
-                            tokio::task::consume_budget().await;
+                        count_table.drain_to_entries(&mut sub_entries);
+                        str_buf.clear();
+                        str_buf.extend(
+                            sub_entries
+                                .iter()
+                                .copied()
+                                .map(fixed_entry_to_empty_str_entry),
+                        );
+                        reservation.try_resize(
+                            count_table.allocated_bytes()
+                                + sub_entries.capacity() * size_of::<FixedEntry>()
+                                + str_buf.capacity() * size_of::<StrEntry<MergedStrKey>>(),
+                        )?;
+                        if let Some(tk) = top_k {
+                            let top_idx =
+                                select_top_k_str(&str_buf, &[], &[], &key_shape, &agg_mode, tk);
+                            for idx in top_idx {
+                                empty_top_k.push(str_buf[idx]);
+                            }
+                        } else {
+                            for chunk in str_buf.chunks(OUTPUT_BATCH_ROWS) {
+                                let batch = materialize_str_batch(
+                                    chunk,
+                                    &[],
+                                    &[],
+                                    &key_shape,
+                                    &agg_mode,
+                                    &schema,
+                                )?;
+                                baseline.record_output(batch.num_rows());
+                                yield batch;
+                                tokio::task::consume_budget().await;
+                            }
                         }
                     }
                 }
@@ -13784,6 +14580,612 @@ mod tests {
             canonical_sorted_rows(&v_out),
             canonical_sorted_rows(&a_out),
             "early scatter at 200/256 must match Arrow exactly"
+        );
+    }
+
+    /// Verifies streaming bounded-heap Top-K selection directly from
+    /// [`Int64Int32CountTable::top_k_count_entries`] and
+    /// [`Int64Int32CountSumAvgTable::top_k_count_entries`] as well as
+    /// `select_top_k_fixed` under `AggMode::General` sorting on `CountStar`
+    /// across descending, ascending, boundary ties, `< k` groups, and `k = 0`.
+    #[test]
+    fn vortex_agg_unit_streaming_topk_heap_parity() {
+        type TopKRow = (i64, i32, u64);
+        // Build a dataset with distinct counts, boundary ties, and outliers.
+        let cases: &[(&str, Vec<TopKRow>)] = &[
+            ("empty", vec![]),
+            ("fewer_than_k", vec![(1, 10, 5), (2, 20, 2), (3, 30, 8)]),
+            (
+                "all_ties",
+                (0_i32..200).map(|i| (i64::from(i), i, 1)).collect(),
+            ),
+            (
+                "boundary_ties_and_outliers",
+                (0_i32..500)
+                    .map(|i| {
+                        let count = if i % 100 == 0 {
+                            50
+                        } else if i % 17 == 0 {
+                            10
+                        } else if i % 5 == 0 {
+                            3
+                        } else {
+                            1
+                        };
+                        (i64::from(i).wrapping_mul(1_000_003), i % 97, count)
+                    })
+                    .collect(),
+            ),
+        ];
+
+        for (label, rows) in cases {
+            let mut count_tbl = Int64Int32CountTable::new();
+            let mut q32_tbl = Int64Int32CountSumAvgTable::new();
+            for &(k0, k1, cnt) in rows {
+                let key = FixedKey::from_i64_i32(Some(k0), Some(k1));
+                let h = hash_i64_i32(k0, k1, 0);
+                count_tbl.insert_count(h, key, cnt);
+                for r in 0..cnt {
+                    let v0 = Some(i32::try_from(r % 2).expect("fits"));
+                    let v1 = Some(1000 + k1);
+                    q32_tbl.insert_row(h, key, v0, v1);
+                }
+            }
+
+            let mut drained_counts = Vec::new();
+            count_tbl.drain_to_entries(&mut drained_counts);
+            let mut drained_q32_entries = Vec::new();
+            let mut drained_q32_accs = Vec::new();
+            q32_tbl.drain_to_entries(&mut drained_q32_entries, &mut drained_q32_accs);
+
+            let key_shape = KeyShape::Int64Int32 {
+                i64_col: 0,
+                i32_src: Int32KeySource::Column(1),
+                output_order: [KeySlot::Int64, KeySlot::Int32],
+            };
+            let q32_mode = AggMode::General(vec![
+                AggOp::CountStar,
+                AggOp::Sum {
+                    col_idx: 2,
+                    input_type: IntInputType::Int16,
+                },
+                AggOp::Avg {
+                    col_idx: 3,
+                    input_type: IntInputType::Int16,
+                },
+            ]);
+
+            for &limit in &[0_usize, 1, 5, 10, 25] {
+                for &descending in &[true, false] {
+                    // Expected multiset of counts from full drain + exact sort.
+                    let mut expected_counts: Vec<usize> =
+                        drained_counts.iter().map(|e| e.count_or_acc_idx).collect();
+                    if descending {
+                        expected_counts.sort_unstable_by(|a, b| b.cmp(a));
+                    } else {
+                        expected_counts.sort_unstable();
+                    }
+                    expected_counts.truncate(limit);
+
+                    // 1. Int64Int32CountTable::top_k_count_entries
+                    let mut got_count_entries = Vec::new();
+                    count_tbl.top_k_count_entries(limit, descending, &mut got_count_entries);
+                    let mut got_counts: Vec<usize> = got_count_entries
+                        .iter()
+                        .map(|e| e.count_or_acc_idx)
+                        .collect();
+                    if descending {
+                        got_counts.sort_unstable_by(|a, b| b.cmp(a));
+                    } else {
+                        got_counts.sort_unstable();
+                    }
+                    assert_eq!(
+                        got_counts, expected_counts,
+                        "Int64Int32CountTable::top_k_count_entries mismatch ({label}, limit={limit}, desc={descending})"
+                    );
+
+                    // 2. Int64Int32CountSumAvgTable::top_k_count_entries
+                    let mut got_q32_entries = Vec::new();
+                    let mut got_q32_accs = Vec::new();
+                    q32_tbl.top_k_count_entries(
+                        limit,
+                        descending,
+                        &mut got_q32_entries,
+                        &mut got_q32_accs,
+                    );
+                    let mut got_q32_counts: Vec<usize> = got_q32_entries
+                        .iter()
+                        .map(|e| {
+                            usize::try_from(got_q32_accs[e.count_or_acc_idx].val)
+                                .expect("count fits")
+                        })
+                        .collect();
+                    if descending {
+                        got_q32_counts.sort_unstable_by(|a, b| b.cmp(a));
+                    } else {
+                        got_q32_counts.sort_unstable();
+                    }
+                    assert_eq!(
+                        got_q32_counts, expected_counts,
+                        "Int64Int32CountSumAvgTable::top_k_count_entries mismatch ({label}, limit={limit}, desc={descending})"
+                    );
+
+                    // 3. select_top_k_fixed under AggMode::General sorting on CountStar
+                    let tk = TopKSpec {
+                        sort_col_idx: 2,
+                        descending,
+                        nulls_first: false,
+                        limit,
+                    };
+                    let sel_idx = select_top_k_fixed(
+                        &drained_q32_entries,
+                        &drained_q32_accs,
+                        &key_shape,
+                        &q32_mode,
+                        tk,
+                    );
+                    let mut sel_counts: Vec<usize> = sel_idx
+                        .iter()
+                        .map(|&i| {
+                            let base = drained_q32_entries[i].count_or_acc_idx;
+                            usize::try_from(drained_q32_accs[base].val).expect("count fits")
+                        })
+                        .collect();
+                    if descending {
+                        sel_counts.sort_unstable_by(|a, b| b.cmp(a));
+                    } else {
+                        sel_counts.sort_unstable();
+                    }
+                    assert_eq!(
+                        sel_counts, expected_counts,
+                        "select_top_k_fixed(General CountStar) mismatch ({label}, limit={limit}, desc={descending})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Verifies `Q16`/`Q18` scatter triggers: `add_count_run` with RLE runs of
+    /// `count = 5` switches at `ADAPTIVE_SCATTER_EARLY_ENTRIES` (`900`),
+    /// medium-dedup shards switch at `ADAPTIVE_SCATTER_HARD_CAP` (`8192`), and
+    /// low-cardinality shards stay in `Table` mode.
+    #[test]
+    fn vortex_agg_unit_scatter_triggers_rle_and_hard_cap() {
+        let mode = AggMode::CountOnly;
+
+        // 1. Q16/Q18 RLE runs (count = 5 per call): must switch at 900 distinct keys.
+        let mut rle_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..1000 {
+            let key = FixedKey::from_i64(Some(i));
+            rle_shard.add_count_run(hash_opt_i64(Some(i)), key, 5, &mode);
+        }
+        assert!(
+            matches!(rle_shard, FixedPhase1Shard::Scattered { .. }),
+            "add_count_run with count=5 must switch to Scattered at ADAPTIVE_SCATTER_EARLY_ENTRIES"
+        );
+
+        // 2. Medium-dedup shard (3x repeats per key = 33% unique): skips 900 and 4096,
+        //    must switch unconditionally at ADAPTIVE_SCATTER_HARD_CAP (8192).
+        let mut med_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..9000 {
+            let key = FixedKey::from_i64(Some(i));
+            let h = hash_opt_i64(Some(i));
+            for _ in 0..3 {
+                med_shard.add_row(h, key, &mode, &[], 0);
+            }
+        }
+        assert!(
+            matches!(med_shard, FixedPhase1Shard::Scattered { .. }),
+            "medium-dedup shard must switch to Scattered at ADAPTIVE_SCATTER_HARD_CAP"
+        );
+
+        // 3. Low-cardinality shard (2000 distinct keys x 10 repeats): stays in Table mode.
+        let mut low_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..2000 {
+            let key = FixedKey::from_i64(Some(i));
+            let h = hash_opt_i64(Some(i));
+            for rep in 0..10 {
+                low_shard.add_row(h, key, &mode, &[], rep);
+            }
+        }
+        assert!(
+            matches!(low_shard, FixedPhase1Shard::Table { .. }),
+            "low-cardinality shard (2000 distinct keys) must stay in Table mode"
+        );
+
+        // 4. Heavily deduplicated shard (8500 distinct keys x 5 repeats = 42,500 rows, >= 4x dedup):
+        //    must stay in bounded Table mode despite crossing ADAPTIVE_SCATTER_HARD_CAP.
+        let mut heavy_dedup_shard = FixedPhase1Shard::new(&mode);
+        for i in 0_i64..8500 {
+            let key = FixedKey::from_i64(Some(i));
+            let h = hash_opt_i64(Some(i));
+            for rep in 0..5 {
+                heavy_dedup_shard.add_row(h, key, &mode, &[], rep);
+            }
+        }
+        assert!(
+            matches!(heavy_dedup_shard, FixedPhase1Shard::Table { .. }),
+            "heavily deduplicated shard (>= 4x dedup) must stay in Table mode"
+        );
+    }
+
+    /// Verifies `Q32` (`(WatchID: i64, ClientIP: i32)` + `COUNT(*), SUM(i16), AVG(i16)`)
+    /// hits the non-null fast path (`Q32_NON_NULL_FAST_PATH_HITS`) when
+    /// `IsRefresh` is `Constant` and `ResolutionWidth` is `Dict`, matches Arrow
+    /// parity across the 1-hop `Int64Int32CountSumAvgTable` Phase 2 Top-K path,
+    /// enforces `MemoryReservation` OOM under a 1 KiB pool, and safely falls
+    /// back without panicking when `SUM`/`AVG` inputs are `Int64` `Constant`/`Dict`.
+    #[tokio::test]
+    async fn vortex_agg_q32_dict_const_non_null_fast_path_and_1hop_phase2_parity() {
+        use arrow::array::{Int16Array, Int32Array, Int64Array};
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::SessionConfig;
+        use vortex::array::arrays::{ConstantArray, DictArray};
+        use vortex::scalar::Scalar;
+
+        let session = VortexSession::default();
+        let mut vctx = session.create_execution_ctx();
+        let ctx = SessionContext::new();
+        let task_ctx = ctx.task_ctx();
+
+        let n = 12_000_usize;
+        // 5,500 distinct (WatchID, ClientIP) keys so Phase 1 crosses scatter threshold
+        // and exercises the 1-hop Int64Int32CountSumAvgTable Phase 2 path.
+        let watch_ids: Vec<i64> = (0..n)
+            .map(|i| {
+                let g = if i < 20 { 0 } else { i % 5_500 };
+                i64::try_from(g).expect("fits").wrapping_mul(1_000_003)
+            })
+            .collect();
+        let client_ips: Vec<i32> = (0..n)
+            .map(|i| {
+                let g = if i < 20 { 0 } else { i % 5_500 };
+                i32::try_from(g % 10_000).expect("fits")
+            })
+            .collect();
+        let is_refresh_vals: Vec<i16> = vec![1_i16; n];
+        let res_dict_vals: Vec<i16> = vec![1024, 1280, 1366, 1440, 1920, 2560];
+        let res_codes: Vec<u16> = (0..n)
+            .map(|i| u16::try_from(i % res_dict_vals.len()).expect("fits"))
+            .collect();
+        let res_expanded: Vec<i16> = res_codes
+            .iter()
+            .map(|&c| res_dict_vals[usize::from(c)])
+            .collect();
+
+        // Vortex chunk: IsRefresh = Constant(1i16), ResolutionWidth = Dict(i16)
+        let vortex_chunk = StructArray::try_new(
+            ["WatchID", "ClientIP", "IsRefresh", "ResolutionWidth"].into(),
+            vec![
+                PrimitiveArray::from_iter(watch_ids.clone()).into_array(),
+                PrimitiveArray::from_iter(client_ips.clone()).into_array(),
+                ConstantArray::new(Scalar::from(1_i16), n).into_array(),
+                DictArray::try_new(
+                    PrimitiveArray::from_iter(res_codes).into_array(),
+                    PrimitiveArray::from_iter(res_dict_vals).into_array(),
+                )
+                .expect("res dict")
+                .into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("q32 vortex struct")
+        .into_array();
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, false),
+            Field::new("ClientIP", DataType::Int32, false),
+            Field::new("IsRefresh", DataType::Int16, false),
+            Field::new("ResolutionWidth", DataType::Int16, false),
+        ]));
+        let arrow_batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![
+                Arc::new(Int64Array::from(watch_ids)),
+                Arc::new(Int32Array::from(client_ips)),
+                Arc::new(Int16Array::from(is_refresh_vals)),
+                Arc::new(Int16Array::from(res_expanded)),
+            ],
+        )
+        .expect("arrow batch");
+
+        let shape = KeyShape::Int64Int32 {
+            i64_col: 0,
+            i32_src: Int32KeySource::Column(1),
+            output_order: [KeySlot::Int64, KeySlot::Int32],
+        };
+        let mode = AggMode::General(vec![
+            AggOp::CountStar,
+            AggOp::Sum {
+                col_idx: 2,
+                input_type: IntInputType::Int16,
+            },
+            AggOp::Avg {
+                col_idx: 3,
+                input_type: IntInputType::Int16,
+            },
+        ]);
+        let out_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, true),
+            Field::new("ClientIP", DataType::Int32, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+        ]));
+
+        let before_hits = Q32_NON_NULL_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        let mut w_v = WorkerState::new(&shape, &mode, 2, 1, &task_ctx, 0);
+        w_v.ingest_batch(
+            VortexScanBatch::Vortex(vortex_chunk.clone()),
+            &shape,
+            &mode,
+            &mut vctx,
+        )
+        .expect("vortex ingest");
+        w_v.finish(&mode).expect("vortex finish");
+        let after_hits = Q32_NON_NULL_FAST_PATH_HITS.load(AtomicOrdering::Relaxed);
+        assert!(
+            after_hits >= before_hits + n as u64,
+            "Q32 Constant+Dict agg cols must hit Q32_NON_NULL_FAST_PATH_HITS (delta={})",
+            after_hits - before_hits
+        );
+
+        let mut w_a = WorkerState::new(&shape, &mode, 2, 1, &task_ctx, 1);
+        w_a.ingest_batch(
+            VortexScanBatch::Arrow(arrow_batch),
+            &shape,
+            &mode,
+            &mut vctx,
+        )
+        .expect("arrow ingest");
+        w_a.finish(&mode).expect("arrow finish");
+
+        let metrics = ExecutionPlanMetricsSet::new();
+        let top_k = Some(TopKSpec {
+            sort_col_idx: 2,
+            descending: true,
+            nulls_first: false,
+            limit: 10,
+        });
+
+        let mut v_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_v {
+            assert!(
+                shards
+                    .iter()
+                    .any(|s| matches!(s, FixedPhase1Shard::Scattered { .. })),
+                "Q32 12K-row test must enter Scattered mode to exercise 1-hop Phase 2"
+            );
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("vortex q32 p2");
+                v_out.extend(bs);
+            }
+        }
+        let mut a_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_a {
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape.clone(),
+                    mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("arrow q32 p2");
+                a_out.extend(bs);
+            }
+        }
+        assert_eq!(
+            canonical_sorted_rows(&v_out),
+            canonical_sorted_rows(&a_out),
+            "Q32 Vortex (Constant+Dict) 1-hop Phase 2 Top-K must match Arrow exactly"
+        );
+
+        // OOM MemoryReservation test on the 1-hop Int64Int32CountSumAvgTable Phase 2 path.
+        let mut w_oom = WorkerState::new(&shape, &mode, 1, 1, &task_ctx, 2);
+        w_oom
+            .ingest_batch(
+                VortexScanBatch::Vortex(vortex_chunk),
+                &shape,
+                &mode,
+                &mut vctx,
+            )
+            .expect("oom ingest");
+        w_oom.finish(&mode).expect("oom finish");
+        let tiny_rt = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(GreedyMemoryPool::new(1024)))
+            .build_arc()
+            .expect("tiny runtime");
+        let tiny_ctx = SessionContext::new_with_config_rt(SessionConfig::new(), tiny_rt).task_ctx();
+        if let WorkerState::Fixed { shards, .. } = w_oom {
+            let res: DataFusionResult<Vec<RecordBatch>> = stream_phase2_fixed(
+                shards,
+                Vec::new(),
+                shape,
+                mode,
+                top_k,
+                out_schema,
+                tiny_ctx,
+                0,
+                BaselineMetrics::new(&metrics, 0),
+            )
+            .try_collect()
+            .await;
+            assert!(
+                res.is_err(),
+                "expected ResourcesExhausted OOM on 1-hop Q32 Phase 2 table under 1 KiB pool"
+            );
+        }
+
+        // Regression test: Int64 Constant + Dict aggregate inputs (values fit in i32,
+        // so ScatterVals allocates I64) must NOT enter add_row_q32_non_null and must
+        // match Arrow parity after scattering without panicking.
+        let res_dict_i64: Vec<i64> = vec![1024, 1280, 1366, 1440, 1920, 2560];
+        let res_codes_i64: Vec<u16> = (0..n)
+            .map(|i| u16::try_from(i % res_dict_i64.len()).expect("fits"))
+            .collect();
+        let res_expanded_i64: Vec<i64> = res_codes_i64
+            .iter()
+            .map(|&c| res_dict_i64[usize::from(c)])
+            .collect();
+        let watch_ids_i64: Vec<i64> = (0..n)
+            .map(|i| {
+                i64::try_from(i % 5_500)
+                    .expect("fits")
+                    .wrapping_mul(1_000_003)
+            })
+            .collect();
+        let client_ips_i64: Vec<i32> = (0..n)
+            .map(|i| i32::try_from((i % 5_500) % 10_000).expect("fits"))
+            .collect();
+        let vortex_i64_chunk = StructArray::try_new(
+            ["WatchID", "ClientIP", "SumI64", "AvgI64"].into(),
+            vec![
+                PrimitiveArray::from_iter(watch_ids_i64.clone()).into_array(),
+                PrimitiveArray::from_iter(client_ips_i64.clone()).into_array(),
+                ConstantArray::new(Scalar::from(1_i64), n).into_array(),
+                DictArray::try_new(
+                    PrimitiveArray::from_iter(res_codes_i64).into_array(),
+                    PrimitiveArray::from_iter(res_dict_i64).into_array(),
+                )
+                .expect("i64 dict")
+                .into_array(),
+            ],
+            n,
+            Validity::NonNullable,
+        )
+        .expect("i64 agg struct")
+        .into_array();
+        let arrow_i64_schema = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, false),
+            Field::new("ClientIP", DataType::Int32, false),
+            Field::new("SumI64", DataType::Int64, false),
+            Field::new("AvgI64", DataType::Int64, false),
+        ]));
+        let arrow_i64_batch = RecordBatch::try_new(
+            arrow_i64_schema,
+            vec![
+                Arc::new(Int64Array::from(watch_ids_i64)),
+                Arc::new(Int32Array::from(client_ips_i64)),
+                Arc::new(Int64Array::from(vec![1_i64; n])),
+                Arc::new(Int64Array::from(res_expanded_i64)),
+            ],
+        )
+        .expect("arrow i64 batch");
+        let i64_mode = AggMode::General(vec![
+            AggOp::CountStar,
+            AggOp::Sum {
+                col_idx: 2,
+                input_type: IntInputType::Int64,
+            },
+            AggOp::Avg {
+                col_idx: 3,
+                input_type: IntInputType::Int64,
+            },
+        ]);
+        let shape_i64 = KeyShape::Int64Int32 {
+            i64_col: 0,
+            i32_src: Int32KeySource::Column(1),
+            output_order: [KeySlot::Int64, KeySlot::Int32],
+        };
+        let out_schema_i64 = Arc::new(Schema::new(vec![
+            Field::new("WatchID", DataType::Int64, true),
+            Field::new("ClientIP", DataType::Int32, true),
+            Field::new("c", DataType::Int64, false),
+            Field::new("s", DataType::Int64, true),
+            Field::new("a", DataType::Float64, true),
+        ]));
+        let mut w_v64 = WorkerState::new(&shape_i64, &i64_mode, 2, 1, &task_ctx, 3);
+        w_v64
+            .ingest_batch(
+                VortexScanBatch::Vortex(vortex_i64_chunk),
+                &shape_i64,
+                &i64_mode,
+                &mut vctx,
+            )
+            .expect("vortex i64 ingest");
+        w_v64.finish(&i64_mode).expect("vortex i64 finish");
+        let mut w_a64 = WorkerState::new(&shape_i64, &i64_mode, 2, 1, &task_ctx, 4);
+        w_a64
+            .ingest_batch(
+                VortexScanBatch::Arrow(arrow_i64_batch),
+                &shape_i64,
+                &i64_mode,
+                &mut vctx,
+            )
+            .expect("arrow i64 ingest");
+        w_a64.finish(&i64_mode).expect("arrow i64 finish");
+        let mut v64_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_v64 {
+            assert!(
+                shards
+                    .iter()
+                    .any(|s| matches!(s, FixedPhase1Shard::Scattered { .. })),
+                "Int64 Constant+Dict agg regression must exercise Scattered I64 path"
+            );
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape_i64.clone(),
+                    i64_mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema_i64),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("vortex i64 p2");
+                v64_out.extend(bs);
+            }
+        }
+        let mut a64_out = Vec::new();
+        if let WorkerState::Fixed { shards, .. } = w_a64 {
+            for (p, shard) in shards.into_iter().enumerate() {
+                let bs: Vec<RecordBatch> = stream_phase2_fixed(
+                    vec![shard],
+                    Vec::new(),
+                    shape_i64.clone(),
+                    i64_mode.clone(),
+                    top_k,
+                    Arc::clone(&out_schema_i64),
+                    Arc::clone(&task_ctx),
+                    p,
+                    BaselineMetrics::new(&metrics, p),
+                )
+                .try_collect()
+                .await
+                .expect("arrow i64 p2");
+                a64_out.extend(bs);
+            }
+        }
+        assert_eq!(
+            canonical_sorted_rows(&v64_out),
+            canonical_sorted_rows(&a64_out),
+            "Int64 Constant+Dict agg inputs must match Arrow parity after scattering"
         );
     }
 }

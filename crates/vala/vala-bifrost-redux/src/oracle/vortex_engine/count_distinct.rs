@@ -25,7 +25,10 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
-use super::german_str::{GermanStr, HashedGermanStr, StrStore, mix_u64, mix_u128, table_hash};
+use super::german_str::{
+    GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes, mix_u64,
+    mix_u128, table_hash,
+};
 use super::key_layout::is_str_or_bin_type;
 use super::phase1::{Phase1ReservationPool, TrackedReservation};
 use super::vector::{
@@ -61,6 +64,54 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
 
     /// Tags any Phase 1 local arena reference inside `self` with `worker_idx`.
     fn tag_arena_id(self, worker_idx: u16) -> Self;
+
+    /// Decodes any compressed `OnPair` [`GermanStr`] inside `self` to canonical
+    /// UTF-8 in `arena` (tagged with `arena_id`) and recomputes its 64-bit hash.
+    ///
+    /// Returns `(redecoded_key, new_hash, was_compressed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        _store: &StrStore<'a>,
+        _decoder: &mut StrOutputDecoder<'a>,
+        _arena: &mut StrArena,
+        _arena_id: u16,
+        _hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        Ok((self, 0, false))
+    }
+}
+
+/// Decodes a single [`HashedGermanStr`] to canonical UTF-8 in `arena` when it
+/// references a compressed `OnPair` dictionary entry.
+///
+/// Returns `(redecoded, was_compressed)`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+#[inline]
+pub(crate) fn redecode_hashed_german_str<'a>(
+    v: HashedGermanStr,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+) -> DataFusionResult<(HashedGermanStr, bool)> {
+    if !v.str.is_compressed_ref() {
+        return Ok((v, false));
+    }
+    let (new_gs, new_hash) = decoder.with_decoded_bytes(store, v.str, |opt| {
+        let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
+        let h = hash_opt_bytes(hasher, opt);
+        (gs, h)
+    })?;
+    Ok((HashedGermanStr::new(new_gs, new_hash), true))
 }
 
 impl GroupKey for () {
@@ -136,6 +187,19 @@ impl GroupKey for HashedGermanStr {
     fn tag_arena_id(self, worker_idx: u16) -> Self {
         self.with_arena_id(worker_idx)
     }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_v, changed) =
+            redecode_hashed_german_str(self, store, decoder, arena, arena_id, hasher)?;
+        Ok((new_v, new_v.hash, changed))
+    }
 }
 
 impl GroupKey for (u128, HashedGermanStr) {
@@ -152,6 +216,20 @@ impl GroupKey for (u128, HashedGermanStr) {
     #[inline]
     fn tag_arena_id(self, worker_idx: u16) -> Self {
         (self.0, self.1.with_arena_id(worker_idx))
+    }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_s, changed) =
+            redecode_hashed_german_str(self.1, store, decoder, arena, arena_id, hasher)?;
+        let h = mix_u128(self.0) ^ new_s.hash.rotate_left(17);
+        Ok(((self.0, new_s), h, changed))
     }
 }
 

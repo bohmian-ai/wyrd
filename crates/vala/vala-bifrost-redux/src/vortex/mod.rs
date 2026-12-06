@@ -25,9 +25,10 @@ mod test_session;
 pub mod variant;
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, RwLock};
 
 use arrow::array::{ArrayRef as ArrowArrayRef, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
@@ -119,8 +120,13 @@ const BUFFERED_BYTES: u64 = 2 << 20;
 const LONG_TEXT_MIN_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Minimum UTF-8 value length in bytes considered "long" by
-/// [`LongTextCompressor`].
-const LONG_TEXT_MIN_VALUE_BYTES: usize = 64;
+/// [`LongTextCompressor`] (`512 B`), keeping analytical strings such as URLs,
+/// titles, and referers on `OnPair` while reserving Zstd for long text blobs.
+const LONG_TEXT_MIN_VALUE_BYTES: usize = 512;
+
+/// Training byte budget per UTF-8 column for [`SharedOnPairParsers`]
+/// (`256 KiB`).
+pub const SHARED_ONPAIR_TRAINING_BYTES: usize = 256 * 1024;
 
 /// Minimum percentage of valid UTF-8 values at least
 /// [`LONG_TEXT_MIN_VALUE_BYTES`] bytes long that triggers Zstd even if the
@@ -141,7 +147,7 @@ pub enum VortexCompressionPreset {
     /// Lightweight BtrBlocks everywhere (including dictionary values and zone
     /// statistics, preserving `OnPair`/`FSST` compressed-domain evaluation),
     /// plus selective Zstd level 1 on non-dictionary long non-key UTF-8 chunks
-    /// (`>= 64 KiB` total and `>= 64 B` mean or `>= 80%` long values) with
+    /// (`>= 64 KiB` total and `>= 512 B` mean or `>= 80%` long values) with
     /// `1024`-value frames.
     #[default]
     Balanced,
@@ -213,6 +219,303 @@ pub struct VortexWriterOptions<'a> {
     /// Optional compression preset override; `None` reads
     /// [`VORTEX_COMPRESSION_ENV`].
     pub compression_preset: Option<VortexCompressionPreset>,
+    /// Optional per-job shared [`OnPair`](vortex_onpair::OnPair) parser cache
+    /// keyed by UTF-8 column path so every chunk and output file in a
+    /// compaction job embeds byte-identical OnPair dictionaries and token
+    /// codes. `None` falls back to normal per-chunk training.
+    pub shared_onpair_parsers: Option<Arc<SharedOnPairParsers>>,
+}
+
+/// Per-job cache of shared pre-trained [`vortex_onpair::Parser`] instances
+/// keyed by canonical UTF-8 column path (top-level column name, or dotted path
+/// for nested struct fields).
+///
+/// Forge compaction creates one `Arc<SharedOnPairParsers>` per compaction job
+/// and passes it to every [`BifrostVortexWriter`] opened during that job. The
+/// first non-empty UTF-8 chunk compressed for each column (or an explicit
+/// [`Self::train_from_batch`] call) trains one parser on up to
+/// [`SHARED_ONPAIR_TRAINING_BYTES`] (`256 KiB`) of non-empty string bytes;
+/// every subsequent chunk, partition writer, and rolled output file reuses
+/// that exact parser so `OnPair` dictionary bytes and token codes match across
+/// files.
+#[derive(Default)]
+pub struct SharedOnPairParsers {
+    parsers: RwLock<HashMap<String, Arc<vortex_onpair::Parser>>>,
+}
+
+impl fmt::Debug for SharedOnPairParsers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let guard = self.parsers.read().unwrap_or_else(PoisonError::into_inner);
+        let mut columns: Vec<&str> = guard.keys().map(String::as_str).collect();
+        columns.sort_unstable();
+        f.debug_struct("SharedOnPairParsers")
+            .field("trained_columns", &columns)
+            .finish()
+    }
+}
+
+impl SharedOnPairParsers {
+    /// Creates an empty shared parser cache for a compaction job.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the shared [`vortex_onpair::Parser`] already trained for
+    /// `column`, if any.
+    #[must_use]
+    pub fn get(&self, column: &str) -> Option<Arc<vortex_onpair::Parser>> {
+        self.parsers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(column)
+            .cloned()
+    }
+
+    /// Returns the number of UTF-8 columns with a trained shared parser.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.parsers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` when no column parsers have been trained yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Pre-trains any untrained top-level `Utf8`, `LargeUtf8`, or `Utf8View`
+    /// columns in `batch` using up to [`SHARED_ONPAIR_TRAINING_BYTES`] of
+    /// non-empty string bytes per column.
+    ///
+    /// Columns that are already trained or that contain only nulls/empty
+    /// strings in `batch` are left unchanged.
+    pub fn train_from_batch(&self, batch: &RecordBatch) {
+        use arrow::array::{Array, GenericStringArray, StringViewArray};
+
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            if !matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            ) {
+                continue;
+            }
+            if self.get(field.name()).is_some() {
+                continue;
+            }
+
+            let mut samples: Vec<&[u8]> = Vec::new();
+            let mut sampled_bytes: usize = 0;
+
+            match field.data_type() {
+                DataType::Utf8 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i32>>() {
+                        for row in 0..arr.len() {
+                            if !arr.is_null(row) {
+                                let value = arr.value(row).as_bytes();
+                                if !value.is_empty() {
+                                    samples.push(value);
+                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
+                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DataType::LargeUtf8 => {
+                    if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i64>>() {
+                        for row in 0..arr.len() {
+                            if !arr.is_null(row) {
+                                let value = arr.value(row).as_bytes();
+                                if !value.is_empty() {
+                                    samples.push(value);
+                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
+                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                DataType::Utf8View => {
+                    if let Some(arr) = column.as_any().downcast_ref::<StringViewArray>() {
+                        for row in 0..arr.len() {
+                            if !arr.is_null(row) {
+                                let value = arr.value(row).as_bytes();
+                                if !value.is_empty() {
+                                    samples.push(value);
+                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
+                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some(parser) =
+                vortex_onpair::train_onpair_parser(samples, vortex_onpair::Config::default())
+            {
+                let mut guard = self.parsers.write().unwrap_or_else(PoisonError::into_inner);
+                guard.entry(field.name().clone()).or_insert(parser);
+            }
+        }
+    }
+
+    /// Returns the shared parser for `column`, training it once on up to
+    /// [`SHARED_ONPAIR_TRAINING_BYTES`] of non-empty string bytes from `vbv`
+    /// when not yet present.
+    ///
+    /// Returns `Ok(None)` when `vbv` contains no non-empty valid strings and
+    /// no parser has been trained yet, leaving the column eligible to train on
+    /// a later non-empty chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns a Vortex error if `vbv`'s validity mask cannot be evaluated.
+    fn get_or_train_from_varbinview(
+        &self,
+        column: &str,
+        vbv: &VarBinViewArray,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Arc<vortex_onpair::Parser>>> {
+        if let Some(existing) = self.get(column) {
+            return Ok(Some(existing));
+        }
+
+        let mask = vbv.validity()?.execute_mask(vbv.len(), ctx)?;
+        if matches!(mask, Mask::AllFalse(_)) {
+            return Ok(None);
+        }
+
+        let views = vbv.views();
+        let buffers: Vec<_> = vbv
+            .data_buffers()
+            .iter()
+            .map(vortex::array::buffer::BufferHandle::as_host)
+            .collect();
+        let mut samples: Vec<&[u8]> = Vec::new();
+        let mut sampled_bytes: usize = 0;
+
+        let mut push_row = |idx: usize| -> bool {
+            let view = &views[idx];
+            if view.is_empty() {
+                return false;
+            }
+            let slice: &[u8] = if view.is_inlined() {
+                view.as_inlined().value()
+            } else {
+                let view_ref = view.as_view();
+                &buffers[view_ref.buffer_index as usize][view_ref.as_range()]
+            };
+            samples.push(slice);
+            sampled_bytes = sampled_bytes.saturating_add(slice.len());
+            sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES
+        };
+
+        match &mask {
+            Mask::AllFalse(_) => return Ok(None),
+            Mask::AllTrue(_) => {
+                for idx in 0..views.len() {
+                    if push_row(idx) {
+                        break;
+                    }
+                }
+            }
+            Mask::Values(values) => {
+                for &idx in values.indices() {
+                    if push_row(idx) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(parser) =
+            vortex_onpair::train_onpair_parser(samples, vortex_onpair::Config::default())
+        else {
+            return Ok(None);
+        };
+        let mut guard = self.parsers.write().unwrap_or_else(PoisonError::into_inner);
+        let winning = guard.entry(column.to_owned()).or_insert(parser);
+        Ok(Some(Arc::clone(winning)))
+    }
+}
+
+/// Per-UTF-8-column [`CompressorPlugin`] that binds a shared
+/// [`vortex_onpair::Parser`] from [`SharedOnPairParsers`] into a
+/// [`BtrBlocksCompressor`] while preserving cost-based scheme selection and
+/// optional [`LongTextCompressor`] selective Zstd fallback.
+struct SharedOnPairCompressor {
+    column: String,
+    shared: Arc<SharedOnPairParsers>,
+    base_builder: BtrBlocksCompressorBuilder,
+    selective_zstd: bool,
+    cached: OnceLock<BtrBlocksCompressor>,
+}
+
+impl SharedOnPairCompressor {
+    /// Creates a compressor for `column` backed by `shared` and `base_builder`.
+    const fn new(
+        column: String,
+        shared: Arc<SharedOnPairParsers>,
+        base_builder: BtrBlocksCompressorBuilder,
+        selective_zstd: bool,
+    ) -> Self {
+        Self {
+            column,
+            shared,
+            base_builder,
+            selective_zstd,
+            cached: OnceLock::new(),
+        }
+    }
+}
+
+impl CompressorPlugin for SharedOnPairCompressor {
+    fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
+        if matches!(chunk.dtype(), DType::Utf8(_)) {
+            let vbv = if let Some(existing) = chunk.as_opt::<VarBinView>() {
+                existing.into_owned()
+            } else {
+                chunk.clone().execute::<VarBinViewArray>(ctx)?
+            };
+            if self.selective_zstd && LongTextCompressor::is_long_utf8(&vbv, ctx)? {
+                return Ok(Zstd::from_var_bin_view(
+                    &vbv,
+                    LONG_TEXT_ZSTD_LEVEL,
+                    LONG_TEXT_VALUES_PER_PAGE,
+                    ctx,
+                )?
+                .into_array());
+            }
+            if let Some(compressor) = self.cached.get() {
+                return compressor.compress(chunk, ctx);
+            }
+            if let Some(parser) =
+                self.shared
+                    .get_or_train_from_varbinview(&self.column, &vbv, ctx)?
+            {
+                let compressor = self
+                    .cached
+                    .get_or_init(|| self.base_builder.clone().with_onpair_parser(parser).build());
+                return compressor.compress(chunk, ctx);
+            }
+        }
+        if let Some(compressor) = self.cached.get() {
+            return compressor.compress(chunk, ctx);
+        }
+        self.base_builder.clone().build().compress(chunk, ctx)
+    }
 }
 
 /// Selective long-text compressor for the [`VortexCompressionPreset::Balanced`]
@@ -220,10 +523,10 @@ pub struct VortexWriterOptions<'a> {
 ///
 /// Wraps a lightweight [`BtrBlocksCompressor`] and applies Zstd (level 1,
 /// `1024` values per frame) only to `DType::Utf8` chunks whose valid string
-/// payload is at least `64 KiB` and either averages at least `64` bytes per
-/// valid value or has at least `80%` valid values of `64` bytes or longer.
-/// Every other chunk (binary, short strings, integers, floats, booleans) uses
-/// the underlying lightweight BtrBlocks compressor.
+/// payload is at least `64 KiB` and either averages at least `512` bytes per
+/// valid value or has at least `80%` valid values of `512` bytes or longer.
+/// Every other chunk (binary, short/medium analytical strings, integers,
+/// floats, booleans) uses the underlying lightweight BtrBlocks compressor.
 struct LongTextCompressor {
     base: BtrBlocksCompressor,
 }
@@ -392,6 +695,22 @@ fn build_no_dict_leaf(
 /// capped at [`VORTEX_DICT_MAX_BYTES`]. Only non-dictionary fallback chunks
 /// pass through [`LongTextCompressor`] for selective Zstd compression.
 fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dyn LayoutStrategy> {
+    build_column_leaf(session, row_block_size, true, None)
+}
+
+/// Builds a column leaf strategy with dictionary probing/encoding, zoned
+/// statistics, optional selective Zstd fallback (`selective_zstd`), and an
+/// optional shared [`OnPair`](vortex_onpair::OnPair) parser cache for a
+/// specific UTF-8 column.
+///
+/// Zone statistics always use a plain lightweight BtrBlocks compressor so small
+/// min/max zone bounds never train a column's shared OnPair dictionary.
+fn build_column_leaf(
+    session: &VortexSession,
+    row_block_size: usize,
+    selective_zstd: bool,
+    shared_onpair: Option<(String, Arc<SharedOnPairParsers>)>,
+) -> Arc<dyn LayoutStrategy> {
     let row_block_size = row_block_size.max(1);
     let row_block_size_nz = NonZeroUsize::new(row_block_size).expect("row_block_size >= 1");
     let full_builder = BtrBlocksCompressorBuilder::from_session(session);
@@ -400,20 +719,45 @@ fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dy
         codes_builder = codes_builder.exclude_schemes([int_dict_id]);
     }
     let codes_compressor: Arc<dyn CompressorPlugin> = Arc::new(codes_builder.build());
-    let lightweight_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.clone().build());
-    let fallback_compressor: Arc<dyn CompressorPlugin> =
-        Arc::new(LongTextCompressor::new(full_builder.build()));
+    let stats_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.clone().build());
+    let (values_and_probe_compressor, fallback_compressor): (
+        Arc<dyn CompressorPlugin>,
+        Arc<dyn CompressorPlugin>,
+    ) = if let Some((column, shared)) = shared_onpair {
+        (
+            Arc::new(SharedOnPairCompressor::new(
+                column.clone(),
+                Arc::clone(&shared),
+                full_builder.clone(),
+                false,
+            )),
+            Arc::new(SharedOnPairCompressor::new(
+                column,
+                shared,
+                full_builder,
+                selective_zstd,
+            )),
+        )
+    } else {
+        let fallback: Arc<dyn CompressorPlugin> = if selective_zstd {
+            Arc::new(LongTextCompressor::new(full_builder.build()))
+        } else {
+            Arc::clone(&stats_compressor)
+        };
+        (Arc::clone(&stats_compressor), fallback)
+    };
 
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
     let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
     let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
     let codes = coalesce_then_compress(buffered.clone(), codes_compressor, row_block_size);
     let fallback = coalesce_then_compress(buffered, fallback_compressor, row_block_size);
-    let compress_then_flat =
-        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&lightweight_compressor));
+    let values_compress_then_flat =
+        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&values_and_probe_compressor));
+    let stats_compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), stats_compressor);
     let dict = DictStrategy::new(
         codes,
-        compress_then_flat.clone(),
+        values_compress_then_flat,
         fallback,
         DictLayoutOptions {
             constraints: DictLayoutConstraints {
@@ -422,11 +766,11 @@ fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dy
             },
             probe_len: row_block_size,
         },
-        lightweight_compressor,
+        values_and_probe_compressor,
     );
     let zoned = ZonedStrategy::new(
         dict,
-        compress_then_flat.clone(),
+        stats_compress_then_flat.clone(),
         ZonedLayoutOptions {
             block_size: row_block_size_nz,
             ..Default::default()
@@ -442,7 +786,7 @@ fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dy
         },
     );
     let constant = ConstantStrategy::new(repartition, flat).with_zoned_constant(
-        compress_then_flat,
+        stats_compress_then_flat,
         ZonedLayoutOptions {
             block_size: row_block_size_nz,
             ..Default::default()
@@ -545,6 +889,35 @@ fn varlen_file_statistics() -> Vec<AggregateFnRef> {
         NullCount.bind(EmptyOptions),
         UncompressedSizeInBytes.bind(EmptyOptions),
     ]
+}
+
+/// Collects the [`FieldPath`] and canonical dotted column key of every `Utf8`
+/// leaf in `dtype`, recursing through nested structs.
+fn utf8_field_paths(dtype: &DType) -> Vec<(FieldPath, String)> {
+    fn walk(dtype: &DType, path: FieldPath, prefix: &str, out: &mut Vec<(FieldPath, String)>) {
+        match dtype {
+            DType::Struct(fields, _) => {
+                for (name, field_dtype) in fields.names().iter().zip(fields.fields()) {
+                    let next_key = if prefix.is_empty() {
+                        name.as_ref().to_owned()
+                    } else {
+                        format!("{prefix}.{}", name.as_ref())
+                    };
+                    walk(
+                        &field_dtype,
+                        path.clone().push(name.clone()),
+                        &next_key,
+                        out,
+                    );
+                }
+            }
+            DType::Utf8(_) => out.push((path, prefix.to_owned())),
+            _ => {}
+        }
+    }
+    let mut paths = Vec::new();
+    walk(dtype, FieldPath::root(), "", &mut paths);
+    paths
 }
 
 /// Collects the [`FieldPath`] of every `Utf8` and `Binary` leaf in `dtype`,
@@ -819,6 +1192,15 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         let no_dict_leaf = build_no_dict_leaf(no_dict_compressor, effective_row_block_size);
         let balanced_leaf = (compression_preset == VortexCompressionPreset::Balanced)
             .then(|| build_balanced_leaf(&session, effective_row_block_size));
+        let shared_onpair_parsers = options.shared_onpair_parsers;
+        let utf8_paths = if shared_onpair_parsers.is_some()
+            && compression_preset != VortexCompressionPreset::Compact
+        {
+            utf8_field_paths(&dtype)
+        } else {
+            Vec::new()
+        };
+        let session_for_customizer = session.fork();
 
         let mut strategy =
             WriteStrategyBuilder::from_session(&session).with_dict_max_bytes(VORTEX_DICT_MAX_BYTES);
@@ -873,6 +1255,34 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                     FieldPath::from_name(time_col.as_str()),
                     Arc::clone(&no_dict_leaf),
                 );
+            }
+
+            if let Some(ref shared) = shared_onpair_parsers {
+                let bloom_by_path: HashMap<&FieldPath, &BloomColumn> =
+                    other_blooms.iter().map(|col| (&col.path, col)).collect();
+                let sort_key_set: HashSet<&str> = sort_keys.iter().map(String::as_str).collect();
+                for (path, key) in &utf8_paths {
+                    if time_column.as_deref() == Some(key.as_str()) {
+                        continue;
+                    }
+                    let bloom = bloom_by_path.get(path).copied();
+                    let is_sort_key = sort_key_set.contains(key.as_str());
+                    let selective_zstd = compression_preset == VortexCompressionPreset::Balanced
+                        && bloom.is_none()
+                        && !is_sort_key;
+                    let leaf = build_column_leaf(
+                        &session_for_customizer,
+                        effective_row_block_size,
+                        selective_zstd,
+                        Some((key.clone(), Arc::clone(shared))),
+                    );
+                    if let Some(bloom_col) = bloom {
+                        let writer = bloom::writer::WyrdBloomStrategy::from_column(bloom_col, leaf);
+                        table = table.with_field_writer(path.clone(), Arc::new(writer));
+                    } else {
+                        table = table.with_field_writer(path.clone(), leaf);
+                    }
+                }
             }
             table
         });
@@ -1898,8 +2308,10 @@ pub(crate) mod tests {
     }
 
     /// Builds a mixed telemetry batch with repeating timestamps, long sort-key
-    /// and Bloom-key strings, short strings, `FixedSizeBinary`, integers, and a
-    /// long UTF-8 payload (`>= 64 KiB`, `>= 64 B` average, `> 1024` rows).
+    /// and Bloom-key strings, short strings, medium analytical strings
+    /// (`~180 B`, below the `512 B` Zstd threshold), `FixedSizeBinary`,
+    /// integers, and a long UTF-8 payload (`>= 64 KiB`, `>= 512 B` average,
+    /// `> 1024` rows).
     fn mixed_telemetry_batch(rows: usize) -> RecordBatch {
         use arrow::array::{FixedSizeBinaryArray, TimestampNanosecondArray};
         use arrow::datatypes::TimeUnit;
@@ -1928,6 +2340,7 @@ pub(crate) mod tests {
             ),
             id(Field::new("status_code", DataType::Int64, false), "6"),
             id(Field::new("payload", DataType::Utf8, true), "7"),
+            id(Field::new("referer", DataType::Utf8, true), "8"),
         ]));
 
         // Repeating timestamps (only 4 distinct values) so a dict probe would
@@ -1974,12 +2387,27 @@ pub(crate) mod tests {
                 .map(|i| 200 + i64::try_from(i % 5).unwrap())
                 .collect::<Vec<_>>(),
         );
+        // >= 512 B unique JSON blobs so selective Zstd engages under Balanced.
         let payload = StringArray::from(
             (0..rows)
                 .map(|i| {
                     Some(format!(
-                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"message\":\"observed model output deviated from declared contract expectation on checkpoint shard {:04} with detailed structured diagnostic trace context\"}}",
-                        i % 64
+                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"shard\":{shard:04},\"message\":\"observed model output deviated from declared contract expectation on checkpoint shard {shard:04} with detailed structured diagnostic trace context\",\"diagnostics\":\"verifier=contract-v4 policy=strict-assurance tenant_scope=prod-us-east-1-cluster-alpha prompt_hash=sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 artifact_lineage=model-v3.2.1/eval-suite-2026-12/case-{i:08} remediation=inspect-evidence-thread-and-replay-with-pinned-seed\"}}",
+                        shard = i % 64,
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+        // ~180 B analytical strings (between 64 B and 512 B) that must stay on
+        // OnPair rather than Zstd even when non-key and non-dictionary.
+        let referer = StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    Some(format!(
+                        "https://analytics.wyrd.internal/dashboards/tenant-{:03}/runs/run-{:08}/comparison?filter=drift&window=24h&sort=severity&page={}",
+                        i % 127,
+                        i,
+                        i % 19
                     ))
                 })
                 .collect::<Vec<_>>(),
@@ -1995,6 +2423,7 @@ pub(crate) mod tests {
                 Arc::new(trace_id),
                 Arc::new(status_code),
                 Arc::new(payload),
+                Arc::new(referer),
             ],
         )
         .expect("mixed telemetry batch")
@@ -2078,6 +2507,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Balanced),
+                shared_onpair_parsers: None,
             },
             tenant,
         );
@@ -2090,7 +2520,7 @@ pub(crate) mod tests {
         let payload = inspect_column_encodings(&file, "payload");
         assert!(
             payload.has_zstd,
-            "long non-key UTF-8 payload must use vortex.zstd under balanced"
+            "long non-key UTF-8 payload (>= 512 B) must use vortex.zstd under balanced"
         );
         assert!(
             payload.max_zstd_frame_values > 0 && payload.max_zstd_frame_values <= 2_048,
@@ -2102,6 +2532,7 @@ pub(crate) mod tests {
             "url",
             "trace_label",
             "short_str",
+            "referer",
             "trace_id",
             "status_code",
             "event_time",
@@ -2112,6 +2543,11 @@ pub(crate) mod tests {
                 "column {exempt_col} must not use Zstd under balanced preset"
             );
         }
+        let referer = inspect_column_encodings(&file, "referer");
+        assert!(
+            referer.has_onpair,
+            "analytical ~180 B referer strings (< 512 B threshold) must stay on OnPair"
+        );
 
         let event_time = inspect_column_encodings(&file, "event_time");
         assert!(
@@ -2134,6 +2570,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Native),
+                shared_onpair_parsers: None,
             },
             tenant,
         );
@@ -2170,6 +2607,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Compact),
+                shared_onpair_parsers: None,
             },
             tenant,
         );
@@ -2228,6 +2666,7 @@ pub(crate) mod tests {
                 bloom_columns: &[],
                 row_block_size: Some(32),
                 compression_preset: None,
+                shared_onpair_parsers: None,
             },
             DataTenantId::new_v7(),
         );
@@ -2269,8 +2708,8 @@ pub(crate) mod tests {
             (0..rows)
                 .map(|i| {
                     Some(format!(
-                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"message\":\"unique diagnostic payload for non-dictionary fallback zstd coverage shard {:04}\"}}",
-                        i % 64
+                        "{{\"event_id\":{i},\"service\":\"wyrd-verifier\",\"stage\":\"evaluate\",\"shard\":{shard:04},\"message\":\"unique diagnostic payload for non-dictionary fallback zstd coverage shard {shard:04} with detailed structured diagnostic trace context\",\"diagnostics\":\"verifier=contract-v4 policy=strict-assurance tenant_scope=prod-us-east-1-cluster-alpha prompt_hash=sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 artifact_lineage=model-v3.2.1/eval-suite-2026-12/case-{i:08} remediation=inspect-evidence-thread-and-replay-with-pinned-seed-extra-context-padding\"}}",
+                        shard = i % 64,
                     ))
                 })
                 .collect::<Vec<_>>(),
@@ -2289,6 +2728,7 @@ pub(crate) mod tests {
                 bloom_columns: &[],
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Balanced),
+                shared_onpair_parsers: None,
             },
             tenant,
         );
@@ -2340,5 +2780,265 @@ pub(crate) mod tests {
             "balanced Zstd frames must stay <= 2048 values, got {}",
             payload_summary.max_zstd_frame_values
         );
+    }
+
+    /// Collects every [`vortex_onpair::OnPairArray`] stored under top-level
+    /// `column` in `file` (including inside `Dict` value segments and raw
+    /// fallback segments, excluding zone-map statistics segments).
+    fn collect_column_onpair_arrays(
+        file: &VortexFile,
+        column: &str,
+    ) -> Vec<vortex_onpair::OnPairArray> {
+        use vortex::array::serde::SerializedArray;
+        use vortex::layout::layouts::flat::Flat;
+        use vortex::layout::layouts::zoned::Zoned;
+        use vortex_onpair::OnPair;
+
+        fn walk_array(array: &vortex::array::ArrayRef, out: &mut Vec<vortex_onpair::OnPairArray>) {
+            if let Some(onpair) = array.as_opt::<OnPair>() {
+                out.push(onpair.into_owned());
+            }
+            for child in array.children() {
+                walk_array(&child, out);
+            }
+        }
+
+        fn walk_layout(
+            layout: &vortex::layout::LayoutRef,
+            file: &VortexFile,
+            runtime: &CurrentThreadRuntime,
+            out: &mut Vec<vortex_onpair::OnPairArray>,
+        ) {
+            // Skip Zoned's stats child (child 1) so we inspect only data/dict segments.
+            if layout.as_opt::<Zoned>().is_some() {
+                let data_child = layout.children().expect("zoned children").remove(0);
+                walk_layout(&data_child, file, runtime, out);
+                return;
+            }
+            if let Some(flat) = layout.as_opt::<Flat>() {
+                let segment = runtime
+                    .block_on(file.segment_source().request(flat.segment_id()))
+                    .expect("flat segment");
+                let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+                    SerializedArray::from_flatbuffer_and_segment(array_tree, segment)
+                        .expect("flat parts from tree")
+                } else {
+                    SerializedArray::try_from(segment).expect("flat parts from segment")
+                };
+                let array = parts
+                    .decode(
+                        flat.dtype(),
+                        usize::try_from(flat.row_count()).expect("row count"),
+                        flat.array_ctx(),
+                        file.session(),
+                    )
+                    .expect("decode flat array");
+                walk_array(&array, out);
+                return;
+            }
+            for child in layout.children().expect("layout children") {
+                walk_layout(&child, file, runtime, out);
+            }
+        }
+
+        let runtime = CurrentThreadRuntime::new();
+        let footer = file.footer();
+        let index = footer
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|fields| fields.find(column))
+            .expect("column present in footer");
+        let column_layout = footer
+            .layout()
+            .children()
+            .expect("root children")
+            .get(index)
+            .cloned()
+            .expect("column layout");
+
+        let mut out = Vec::new();
+        walk_layout(&column_layout, file, &runtime, &mut out);
+        out
+    }
+
+    #[test]
+    fn shared_onpair_parsers_produce_identical_dict_and_tokens_across_files() {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex_onpair::OnPairArrayExt as _;
+
+        let tenant = DataTenantId::new_v7();
+        let shared = Arc::new(SharedOnPairParsers::new());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, true),
+            Field::new("title", DataType::Utf8, true),
+        ]));
+
+        let shared_long_a = "https://analytics.wyrd.internal/v1/tenants/tenant-03/runs/run-0042/spans/span-alpha-overlap-001?region=us-east-1&env=prod&mode=verify";
+        let shared_long_b = "https://analytics.wyrd.internal/v1/tenants/tenant-07/runs/run-0099/spans/span-beta-overlap-002?region=eu-west-1&env=prod&mode=audit";
+        let shared_short = "svc-ok";
+        let shared_title_a = "Verification Report: Production Checkout Model Drift & Latency Analysis (Shard Alpha-01)";
+        let shared_title_b =
+            "Verification Report: Production Search Reranker Contract Assurance (Shard Beta-07)";
+
+        let rows = 4_096;
+        let build_batch = |file_tag: &str, seed_offset: usize| -> RecordBatch {
+            let mut urls: Vec<Option<String>> = Vec::with_capacity(rows);
+            let mut titles: Vec<Option<String>> = Vec::with_capacity(rows);
+
+            // Pin overlapping long strings, short string, empty string, and NULL
+            // at known indices (in different orders between file A and file B).
+            if file_tag == "file-a" {
+                urls.push(Some(shared_long_a.to_owned()));
+                urls.push(Some(shared_long_b.to_owned()));
+                urls.push(Some(shared_short.to_owned()));
+                urls.push(Some(String::new()));
+                urls.push(None);
+            } else {
+                urls.push(None);
+                urls.push(Some(String::new()));
+                urls.push(Some(shared_short.to_owned()));
+                urls.push(Some(shared_long_b.to_owned()));
+                urls.push(Some(shared_long_a.to_owned()));
+            }
+            for i in 5..rows {
+                let id = i + seed_offset;
+                urls.push(Some(format!(
+                    "https://analytics.wyrd.internal/v1/tenants/tenant-{:02}/runs/run-{:04}/spans/{file_tag}-span-{id:06}?region=us-east-1&env=prod",
+                    id % 16,
+                    id % 256,
+                )));
+            }
+
+            // Repeating titles (1,024 distinct ~120 B values -> ~120 KiB dict
+            // values, triggering Dict(OnPair)) with overlapping values, short
+            // string, empty string, and NULL.
+            for i in 0..rows {
+                let val = match i % 1_024 {
+                    0 => Some(shared_title_a.to_owned()),
+                    1 => Some(shared_title_b.to_owned()),
+                    2 => Some(shared_short.to_owned()),
+                    3 => Some(String::new()),
+                    4 => None,
+                    k => Some(format!(
+                        "Verification Report: Service Cluster {:02} ({file_tag}) Daily Assurance Digest Entry #{k:04} (region=us-east-1, tier=prod)",
+                        k % 12
+                    )),
+                };
+                titles.push(val);
+            }
+
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(urls)),
+                    Arc::new(StringArray::from(titles)),
+                ],
+            )
+            .expect("shared onpair test batch")
+        };
+
+        let batch_a = build_batch("file-a", 0);
+        let batch_b = build_batch("file-b", 100_000);
+
+        let options = || VortexWriterOptions {
+            time_column: None,
+            sort_keys: &[],
+            bloom_columns: &[],
+            row_block_size: None,
+            compression_preset: Some(VortexCompressionPreset::Balanced),
+            shared_onpair_parsers: Some(Arc::clone(&shared)),
+        };
+
+        let (file_a, _) = write_and_round_trip(&batch_a, options(), tenant);
+        let (file_b, _) = write_and_round_trip(&batch_b, options(), tenant);
+
+        // Both UTF-8 columns trained exactly one shared parser reused across files.
+        let url_parser = shared.get("url").expect("url parser trained");
+        let title_parser = shared.get("title").expect("title parser trained");
+
+        // 1. Raw OnPair column (`url`): byte-identical dict_bytes and token codes.
+        let url_onpairs_a = collect_column_onpair_arrays(&file_a, "url");
+        let url_onpairs_b = collect_column_onpair_arrays(&file_b, "url");
+        assert!(
+            !url_onpairs_a.is_empty() && !url_onpairs_b.is_empty(),
+            "both files must emit OnPair chunks for url"
+        );
+        for chunk in url_onpairs_a.iter().chain(url_onpairs_b.iter()) {
+            assert_eq!(
+                chunk.dict_bytes().as_slice(),
+                url_parser.dict.bytes(),
+                "every url OnPair chunk across both files must embed byte-identical dict_bytes"
+            );
+        }
+
+        let mut ctx_a = file_a.session().create_execution_ctx();
+        let mut ctx_b = file_b.session().create_execution_ctx();
+        let view_a = url_onpairs_a[0]
+            .compressed_rows_view(&mut ctx_a)
+            .expect("url compressed view A");
+        let view_b = url_onpairs_b[0]
+            .compressed_rows_view(&mut ctx_b)
+            .expect("url compressed view B");
+
+        // File A: [shared_long_a, shared_long_b, shared_short, "", NULL]
+        // File B: [NULL, "", shared_short, shared_long_b, shared_long_a]
+        assert_eq!(view_a.row_codes(0), view_b.row_codes(4));
+        assert_eq!(view_a.row_codes(1), view_b.row_codes(3));
+        assert_eq!(view_a.row_codes(2), view_b.row_codes(2));
+        assert!(view_a.row_codes(3).is_empty());
+        assert!(view_b.row_codes(1).is_empty());
+        assert!(!view_a.is_valid(4));
+        assert!(!view_b.is_valid(0));
+
+        // 2. Dict(OnPair) column (`title`): byte-identical dict_bytes and token
+        //    codes for overlapping dictionary values across both files.
+        let title_onpairs_a = collect_column_onpair_arrays(&file_a, "title");
+        let title_onpairs_b = collect_column_onpair_arrays(&file_b, "title");
+        assert!(
+            !title_onpairs_a.is_empty() && !title_onpairs_b.is_empty(),
+            "both files must emit OnPair chunks for title dictionary values"
+        );
+        for chunk in title_onpairs_a.iter().chain(title_onpairs_b.iter()) {
+            assert_eq!(
+                chunk.dict_bytes().as_slice(),
+                title_parser.dict.bytes(),
+                "every title Dict(OnPair) chunk across both files must embed byte-identical dict_bytes"
+            );
+        }
+
+        let title_view_a = title_onpairs_a[0]
+            .compressed_rows_view(&mut ctx_a)
+            .expect("title compressed view A");
+        let title_view_b = title_onpairs_b[0]
+            .compressed_rows_view(&mut ctx_b)
+            .expect("title compressed view B");
+        let decode_map =
+            |view: &vortex_onpair::OnPairCompressedView<'_>| -> HashMap<String, Vec<u16>> {
+                let mut map = HashMap::new();
+                let mut buf = Vec::new();
+                for row in 0..view.len() {
+                    if !view.is_valid(row) {
+                        continue;
+                    }
+                    buf.clear();
+                    view.decode_row_into(row, &mut buf).expect("decode row");
+                    let text = String::from_utf8(buf.clone()).expect("utf8");
+                    map.insert(text, view.row_codes(row).to_vec());
+                }
+                map
+            };
+        let codes_a = decode_map(&title_view_a);
+        let codes_b = decode_map(&title_view_b);
+        for shared_str in [shared_title_a, shared_title_b, shared_short, ""] {
+            assert_eq!(
+                codes_a.get(shared_str),
+                codes_b.get(shared_str),
+                "overlapping title {shared_str:?} must produce identical OnPair token codes across both files"
+            );
+            assert!(
+                codes_a.contains_key(shared_str),
+                "overlapping title {shared_str:?} must be present in title dictionary"
+            );
+        }
     }
 }

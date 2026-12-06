@@ -58,9 +58,13 @@ use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
-use self::count_distinct::{DistinctPartitionChunks, GroupKey};
+use self::count_distinct::{
+    DistinctChunkAny, DistinctPartitionChunks, GroupKey, redecode_hashed_german_str,
+};
 use self::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
-use self::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrStore};
+use self::german_str::{
+    BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
+};
 use self::key_layout::KeyLayout;
 use self::morsel::MorselScheduler;
 use self::phase1::{
@@ -180,7 +184,20 @@ impl VortexAggregateExec {
             .map_err(Phase1Error::from_df)?;
         let worker_count = context.session_config().target_partitions().max(1);
         let scheduler = Arc::new(MorselScheduler::new(&spec.file_scan_config, worker_count));
-        let shared_dicts = Arc::new(SharedBorrowedDictRegistry::new(pool));
+        let allow_compressed_onpair = spec.unordered_limit.is_none()
+            && !matches!(spec.layout, KeyLayout::RowBytes(_))
+            && !spec
+                .aggs
+                .iter()
+                .any(|a| matches!(a, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. }))
+            && !spec
+                .top_k
+                .as_ref()
+                .is_some_and(|tk| tk.sorts_on_str_key(&spec.layout));
+        let shared_dicts = Arc::new(SharedBorrowedDictRegistry::new(
+            pool,
+            allow_compressed_onpair,
+        ));
         let vx_session = spec.vortex_source.vortex_session().clone();
 
         // Optional Morsel-0 semi-join pilot for unordered LIMIT K.
@@ -405,11 +422,29 @@ impl VortexAggregateExec {
         let frozen_dicts = registry.freeze().map_err(Phase1Error::from_df)?;
         let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
 
-        let data = if let Some(locked) = locked_keys {
+        let mut data = if let Some(locked) = locked_keys {
             assemble_locked_data(locked, worker_states, &spec.aggs, &store)
         } else {
             assemble_phase1_data(worker_states, &spec.layout, &spec.aggs, &store)
         };
+
+        if frozen_dicts.has_mixed_compressed() {
+            let redecoded_arena_id = u16::try_from(arenas.len())
+                .map_err(|_| Phase1Error::Execution("redecoded arena index exceeds u16".into()))?;
+            let mut redecoded_arena = StrArena::new();
+            let mut res = TrackedReservation::new("VortexAggregateExec[redecode]".to_owned(), pool);
+            redecode_mixed_compressed_phase1(
+                &mut data,
+                spec.aggs.len(),
+                &store,
+                &mut redecoded_arena,
+                redecoded_arena_id,
+                &mut res,
+            )
+            .map_err(Phase1Error::from_df)?;
+            arenas.push(redecoded_arena.into_vec());
+            worker_reservations.push(res);
+        }
 
         Ok(Arc::new(Phase1Output {
             borrowed_dicts: frozen_dicts,
@@ -599,6 +634,488 @@ fn assemble_phase1_data(
             }
         }
     }
+}
+
+/// Reconciles mixed compressed `OnPair` dictionaries in [`Phase1Data`] by
+/// decoding any compressed [`GermanStr`] keys or distinct values into canonical
+/// UTF-8 inside `redecoded_arena` and re-routing moved rows to their true UTF-8
+/// radix partition `0..16`.
+///
+/// Only invoked when Phase 1 observed multiple distinct `OnPair` dictionaries
+/// (or a mix of `OnPair` and decoded/arena strings).
+fn redecode_mixed_compressed_phase1(
+    data: &mut Phase1Data,
+    num_aggs: usize,
+    store: &StrStore<'_>,
+    redecoded_arena: &mut StrArena,
+    arena_id: u16,
+    tracked: &mut TrackedReservation,
+) -> DataFusionResult<()> {
+    let mut decoder = StrOutputDecoder::new(store.num_dicts());
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    match data {
+        Phase1Data::Empty { distinct_parts, .. } => {
+            redecode_global_distinct(
+                distinct_parts,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::FixedU32(slots) => {
+            redecode_partition_slots(
+                slots,
+                num_aggs,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::FixedU64(slots) => {
+            redecode_partition_slots(
+                slots,
+                num_aggs,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::FixedU128(slots) => {
+            redecode_partition_slots(
+                slots,
+                num_aggs,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::GermanStr(slots) => {
+            redecode_partition_slots(
+                slots,
+                num_aggs,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::FixedPlusStr { main, .. } => {
+            redecode_partition_slots(
+                main,
+                num_aggs,
+                store,
+                &mut decoder,
+                redecoded_arena,
+                arena_id,
+                &hasher,
+                tracked,
+            )?;
+        }
+        Phase1Data::Locked { .. } => {}
+    }
+    Ok(())
+}
+
+/// Decodes and re-routes global `COUNT(DISTINCT str)` partitions when mixed
+/// compressed `OnPair` dictionaries were observed, charging growth incrementally
+/// against `tracked`.
+fn redecode_global_distinct<'a>(
+    slots: &mut [phase1::GlobalDistinctSlot; NUM_PARTITIONS],
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+    tracked: &mut TrackedReservation,
+) -> DataFusionResult<()> {
+    let mut moved: [Vec<(usize, DistinctChunkAny<()>)>; NUM_PARTITIONS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut moved_bytes = 0usize;
+    for (p, slot) in slots.iter_mut().enumerate() {
+        let guard = slot.get_mut().map_err(|_| {
+            DataFusionError::Execution("global distinct slot lock poisoned".to_owned())
+        })?;
+        let Some(entries) = guard.as_mut() else {
+            continue;
+        };
+        for (agg_idx, dchunks) in entries.iter_mut() {
+            if let DistinctPartitionChunks::Str(chunks) = dchunks {
+                let mut by_part: [Vec<((), german_str::HashedGermanStr)>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| Vec::new());
+                for chunk in chunks.iter_mut() {
+                    if !chunk.iter().any(|((), v)| v.str.is_compressed_ref()) {
+                        continue;
+                    }
+                    let mut kept = Vec::with_capacity(chunk.len());
+                    for &((), v) in chunk.iter() {
+                        let (new_v, changed) =
+                            redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
+                        if changed {
+                            let new_p = usize::try_from(new_v.hash & ((NUM_PARTITIONS - 1) as u64))
+                                .expect("partition index fits in usize");
+                            if new_p == p {
+                                kept.push(((), new_v));
+                            } else {
+                                by_part[new_p].push(((), new_v));
+                            }
+                        } else {
+                            kept.push(((), v));
+                        }
+                    }
+                    *chunk = kept;
+                    tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+                }
+                for (dst_p, vec) in by_part.into_iter().enumerate() {
+                    if !vec.is_empty() {
+                        moved_bytes = moved_bytes.saturating_add(
+                            vec.capacity() * size_of::<((), german_str::HashedGermanStr)>(),
+                        );
+                        moved[dst_p].push((*agg_idx, DistinctChunkAny::Str(vec)));
+                    }
+                }
+                tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+            }
+        }
+    }
+    for (dst_p, items) in moved.into_iter().enumerate() {
+        if items.is_empty() {
+            continue;
+        }
+        let guard = slots[dst_p].get_mut().map_err(|_| {
+            DataFusionError::Execution("global distinct slot lock poisoned".to_owned())
+        })?;
+        let entries = guard.get_or_insert_with(Vec::new);
+        for (agg_idx, chunk) in items {
+            if let Some((_, existing)) = entries.iter_mut().find(|(idx, _)| *idx == agg_idx) {
+                existing.push_chunk(chunk);
+            } else {
+                entries.push((agg_idx, DistinctPartitionChunks::from_chunk(chunk)));
+            }
+        }
+    }
+    tracked.sync_exact(arena.allocated_bytes().saturating_add(moved_bytes))
+}
+
+/// Decodes and re-routes grouped Phase 1 partitions (flushed, scattered, and
+/// distinct chunks) when mixed compressed `OnPair` dictionaries were observed,
+/// charging growth incrementally against `tracked`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal mixed-dict reconciliation helper over generic partition slots"
+)]
+fn redecode_partition_slots<'a, K: GroupKey>(
+    slots: &mut [PartitionSlot<K>; NUM_PARTITIONS],
+    num_aggs: usize,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+    tracked: &mut TrackedReservation,
+) -> DataFusionResult<()> {
+    let mut moved_flushed: [Vec<phase1::FlushedPart<K>>; NUM_PARTITIONS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut moved_scattered: [Vec<phase1::PartitionScatter<K>>; NUM_PARTITIONS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut moved_distinct: [Vec<(usize, DistinctChunkAny<K>)>; NUM_PARTITIONS] =
+        std::array::from_fn(|_| Vec::new());
+    let mut moved_bytes = 0usize;
+
+    for (p, slot) in slots.iter_mut().enumerate() {
+        let guard = slot
+            .get_mut()
+            .map_err(|_| DataFusionError::Execution("partition slot lock poisoned".to_owned()))?;
+        let Some(input) = guard.as_mut() else {
+            continue;
+        };
+
+        // 1. Flushed L2 chunks.
+        for chunk in &mut input.flushed {
+            let mut by_part: [phase1::FlushedPart<K>; NUM_PARTITIONS] =
+                std::array::from_fn(|_| phase1::FlushedPart {
+                    keys: Vec::new(),
+                    accs: Vec::new(),
+                });
+            let mut any_moved = false;
+            let mut kept_keys = Vec::new();
+            let mut kept_accs = Vec::new();
+            for i in 0..chunk.keys.len() {
+                let k = chunk.keys[i];
+                let (new_k, new_h, changed) =
+                    k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                let dst_p = if changed {
+                    usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                        .expect("partition index fits in usize")
+                } else {
+                    p
+                };
+                if dst_p != p {
+                    if !any_moved {
+                        kept_keys.extend_from_slice(&chunk.keys[..i]);
+                        if num_aggs > 0 {
+                            kept_accs.extend_from_slice(&chunk.accs[..i * num_aggs]);
+                        }
+                        any_moved = true;
+                    }
+                    by_part[dst_p].keys.push(new_k);
+                    if num_aggs > 0 {
+                        let base = i * num_aggs;
+                        by_part[dst_p]
+                            .accs
+                            .extend_from_slice(&chunk.accs[base..base + num_aggs]);
+                    }
+                } else if any_moved {
+                    kept_keys.push(new_k);
+                    if num_aggs > 0 {
+                        let base = i * num_aggs;
+                        kept_accs.extend_from_slice(&chunk.accs[base..base + num_aggs]);
+                    }
+                } else if changed {
+                    chunk.keys[i] = new_k;
+                }
+            }
+            if any_moved {
+                chunk.keys = kept_keys;
+                chunk.accs = kept_accs;
+                for (dst_p, fp) in by_part.into_iter().enumerate() {
+                    if !fp.keys.is_empty() {
+                        moved_bytes = moved_bytes.saturating_add(fp.allocated_bytes());
+                        moved_flushed[dst_p].push(fp);
+                    }
+                }
+            }
+            tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+        }
+
+        // 2. Scattered chunks.
+        for sp in &mut input.scattered {
+            let mut by_part: [phase1::PartitionScatter<K>; NUM_PARTITIONS] =
+                std::array::from_fn(|_| phase1::PartitionScatter {
+                    keys: Vec::new(),
+                    run_lens: Vec::new(),
+                    cols: sp
+                        .cols
+                        .iter()
+                        .map(agg_state::TypedScatterCol::new_empty_like)
+                        .collect(),
+                });
+            let mut any_moved = false;
+            let mut kept_keys = Vec::new();
+            let mut kept_run_lens = Vec::new();
+            let mut kept_cols: Vec<agg_state::TypedScatterCol> = Vec::new();
+            let has_rle = !sp.run_lens.is_empty();
+            for i in 0..sp.keys.len() {
+                let k = sp.keys[i];
+                let (new_k, new_h, changed) =
+                    k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                let dst_p = if changed {
+                    usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                        .expect("partition index fits in usize")
+                } else {
+                    p
+                };
+                if dst_p != p {
+                    if !any_moved {
+                        kept_keys.extend_from_slice(&sp.keys[..i]);
+                        if has_rle {
+                            kept_run_lens.extend_from_slice(&sp.run_lens[..i]);
+                        }
+                        kept_cols = sp
+                            .cols
+                            .iter()
+                            .map(agg_state::TypedScatterCol::new_empty_like)
+                            .collect();
+                        for r in 0..i {
+                            for (ci, col) in kept_cols.iter_mut().enumerate() {
+                                col.push_row_from(&sp.cols[ci], r);
+                            }
+                        }
+                        any_moved = true;
+                    }
+                    by_part[dst_p].keys.push(new_k);
+                    if has_rle {
+                        by_part[dst_p].run_lens.push(sp.run_lens[i]);
+                    }
+                    for (ci, col) in by_part[dst_p].cols.iter_mut().enumerate() {
+                        col.push_row_from(&sp.cols[ci], i);
+                    }
+                } else if any_moved {
+                    kept_keys.push(new_k);
+                    if has_rle {
+                        kept_run_lens.push(sp.run_lens[i]);
+                    }
+                    for (ci, col) in kept_cols.iter_mut().enumerate() {
+                        col.push_row_from(&sp.cols[ci], i);
+                    }
+                } else if changed {
+                    sp.keys[i] = new_k;
+                }
+            }
+            if any_moved {
+                sp.keys = kept_keys;
+                sp.run_lens = kept_run_lens;
+                sp.cols = kept_cols;
+                for (dst_p, msp) in by_part.into_iter().enumerate() {
+                    if !msp.keys.is_empty() {
+                        moved_bytes = moved_bytes.saturating_add(msp.allocated_bytes());
+                        moved_scattered[dst_p].push(msp);
+                    }
+                }
+            }
+            tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+        }
+
+        // 3. Grouped COUNT(DISTINCT) chunks.
+        for (agg_idx, dchunks) in &mut input.distinct {
+            match dchunks {
+                DistinctPartitionChunks::I32(chunks) => {
+                    let mut by_part: [Vec<(K, i32)>; NUM_PARTITIONS] =
+                        std::array::from_fn(|_| Vec::new());
+                    for chunk in chunks.iter_mut() {
+                        let mut kept = Vec::with_capacity(chunk.len());
+                        let mut any_moved = false;
+                        for &(k, v) in chunk.iter() {
+                            let (new_k, new_h, changed) =
+                                k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                            let dst_p = if changed {
+                                usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                                    .expect("partition index fits in usize")
+                            } else {
+                                p
+                            };
+                            if dst_p == p {
+                                kept.push((new_k, v));
+                            } else {
+                                any_moved = true;
+                                by_part[dst_p].push((new_k, v));
+                            }
+                        }
+                        if any_moved || kept.len() == chunk.len() {
+                            *chunk = kept;
+                        }
+                    }
+                    for (dst_p, vec) in by_part.into_iter().enumerate() {
+                        if !vec.is_empty() {
+                            moved_bytes =
+                                moved_bytes.saturating_add(vec.capacity() * size_of::<(K, i32)>());
+                            moved_distinct[dst_p].push((*agg_idx, DistinctChunkAny::I32(vec)));
+                        }
+                    }
+                    tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+                }
+                DistinctPartitionChunks::I64(chunks) => {
+                    let mut by_part: [Vec<(K, i64)>; NUM_PARTITIONS] =
+                        std::array::from_fn(|_| Vec::new());
+                    for chunk in chunks.iter_mut() {
+                        let mut kept = Vec::with_capacity(chunk.len());
+                        for &(k, v) in chunk.iter() {
+                            let (new_k, new_h, changed) =
+                                k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                            let dst_p = if changed {
+                                usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                                    .expect("partition index fits in usize")
+                            } else {
+                                p
+                            };
+                            if dst_p == p {
+                                kept.push((new_k, v));
+                            } else {
+                                by_part[dst_p].push((new_k, v));
+                            }
+                        }
+                        *chunk = kept;
+                    }
+                    for (dst_p, vec) in by_part.into_iter().enumerate() {
+                        if !vec.is_empty() {
+                            moved_bytes =
+                                moved_bytes.saturating_add(vec.capacity() * size_of::<(K, i64)>());
+                            moved_distinct[dst_p].push((*agg_idx, DistinctChunkAny::I64(vec)));
+                        }
+                    }
+                    tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+                }
+                DistinctPartitionChunks::Str(chunks) => {
+                    let mut by_part: [Vec<(K, german_str::HashedGermanStr)>; NUM_PARTITIONS] =
+                        std::array::from_fn(|_| Vec::new());
+                    for chunk in chunks.iter_mut() {
+                        let mut kept = Vec::with_capacity(chunk.len());
+                        for &(k, v) in chunk.iter() {
+                            let (new_k, new_h, k_changed) =
+                                k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                            let (new_v, _) = redecode_hashed_german_str(
+                                v, store, decoder, arena, arena_id, hasher,
+                            )?;
+                            let dst_p = if k_changed {
+                                usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                                    .expect("partition index fits in usize")
+                            } else {
+                                p
+                            };
+                            if dst_p == p {
+                                kept.push((new_k, new_v));
+                            } else {
+                                by_part[dst_p].push((new_k, new_v));
+                            }
+                        }
+                        *chunk = kept;
+                    }
+                    for (dst_p, vec) in by_part.into_iter().enumerate() {
+                        if !vec.is_empty() {
+                            moved_bytes = moved_bytes.saturating_add(
+                                vec.capacity() * size_of::<(K, german_str::HashedGermanStr)>(),
+                            );
+                            moved_distinct[dst_p].push((*agg_idx, DistinctChunkAny::Str(vec)));
+                        }
+                    }
+                    tracked.sync(arena.allocated_bytes().saturating_add(moved_bytes))?;
+                }
+            }
+        }
+    }
+
+    for dst_p in 0..NUM_PARTITIONS {
+        if moved_flushed[dst_p].is_empty()
+            && moved_scattered[dst_p].is_empty()
+            && moved_distinct[dst_p].is_empty()
+        {
+            continue;
+        }
+        let guard = slots[dst_p]
+            .get_mut()
+            .map_err(|_| DataFusionError::Execution("partition slot lock poisoned".to_owned()))?;
+        let input = guard.get_or_insert_with(PartitionInput::default);
+        input
+            .flushed
+            .extend(std::mem::take(&mut moved_flushed[dst_p]));
+        input
+            .scattered
+            .extend(std::mem::take(&mut moved_scattered[dst_p]));
+        for (agg_idx, chunk) in std::mem::take(&mut moved_distinct[dst_p]) {
+            if let Some((_, existing)) = input.distinct.iter_mut().find(|(idx, _)| *idx == agg_idx)
+            {
+                existing.push_chunk(chunk);
+            } else {
+                input
+                    .distinct
+                    .push((agg_idx, DistinctPartitionChunks::from_chunk(chunk)));
+            }
+        }
+    }
+    tracked.sync_exact(arena.allocated_bytes().saturating_add(moved_bytes))
 }
 
 impl Debug for VortexAggregateExec {

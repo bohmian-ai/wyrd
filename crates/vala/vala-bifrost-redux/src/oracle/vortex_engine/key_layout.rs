@@ -32,7 +32,7 @@ use vortex::array::IntoArray as _;
 use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
-use super::german_str::{GermanStr, StrArena, StrStore};
+use super::german_str::{GermanStr, StrArena, StrOutputDecoder, StrStore};
 use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, resolve_fixed_bits_segment};
 
 /// Describes one fixed-width key column packed into a `u32`, `u64`, or `u128`.
@@ -590,11 +590,12 @@ pub(crate) fn decode_german_str_array(
     keys: &[GermanStr],
     store: &StrStore<'_>,
 ) -> DataFusionResult<ArrayRef> {
+    let mut decoder = StrOutputDecoder::new(store.num_dicts());
     macro_rules! build_utf8 {
         ($builder:expr) => {{
             let mut b = $builder;
             for &k in keys {
-                store.with_bytes(k, |opt| {
+                decoder.with_decoded_bytes(store, k, |opt| {
                     if let Some(bytes) = opt {
                         let s = std::str::from_utf8(bytes).map_err(|e| {
                             DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
@@ -604,7 +605,7 @@ pub(crate) fn decode_german_str_array(
                         b.append_null();
                     }
                     Ok::<(), DataFusionError>(())
-                })?;
+                })??;
             }
             Ok(Arc::new(b.finish()))
         }};
@@ -621,21 +622,21 @@ pub(crate) fn decode_german_str_array(
         DataType::Binary => {
             let mut b = BinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
             for &k in keys {
-                store.with_bytes(k, |opt| b.append_option(opt));
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::LargeBinary => {
             let mut b = LargeBinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
             for &k in keys {
-                store.with_bytes(k, |opt| b.append_option(opt));
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
             }
             Ok(Arc::new(b.finish()))
         }
         DataType::BinaryView => {
             let mut b = BinaryViewBuilder::with_capacity(keys.len());
             for &k in keys {
-                store.with_bytes(k, |opt| b.append_option(opt));
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
             }
             Ok(Arc::new(b.finish()))
         }
@@ -659,6 +660,13 @@ pub(crate) fn vortex_col_to_arrow_slice(
 ) -> DataFusionResult<ArrayRef> {
     let raw: ArrayRef = match col {
         VortexColumn::ArrowFallback { array, offset, len } => array.slice(*offset, *len),
+        VortexColumn::OnPair { array, offset, len } => {
+            let arr = array
+                .clone()
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            arr.slice(*offset, *len)
+        }
         VortexColumn::Primitive {
             array, offset, len, ..
         } => {

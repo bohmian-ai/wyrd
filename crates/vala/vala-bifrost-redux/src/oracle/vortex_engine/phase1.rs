@@ -27,8 +27,8 @@ use super::count_distinct::{
     DistinctValKind, GroupKey,
 };
 use super::german_str::{
-    GermanStr, HashedGermanStr, SharedBorrowedDicts, StrArena, StrStore, hash_opt_bytes, mix_u64,
-    mix_u128, table_hash,
+    BorrowedDict, GermanStr, HashedGermanStr, SharedBorrowedDicts, StrArena, StrStore,
+    hash_opt_bytes, mix_u64, mix_u128, table_hash,
 };
 use super::key_layout::{FixedKeySchema, KeyLayout};
 use super::unordered_limit::LockedKeys;
@@ -528,7 +528,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         hash: u64,
         mut count: u64,
         aggs: &[AggKind],
-        dicts: &[Arc<vortex::array::arrays::VarBinViewArray>],
+        dicts: &[BorrowedDict],
         arena: &StrArena,
     ) {
         if count == 0 {
@@ -628,7 +628,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         key: K,
         hash: u64,
         aggs: &[AggKind],
-        dicts: &[Arc<vortex::array::arrays::VarBinViewArray>],
+        dicts: &[BorrowedDict],
         arena: &StrArena,
     ) -> usize {
         let store = StrStore::single(dicts, arena.as_slice());
@@ -918,7 +918,7 @@ impl WorkerState {
                         let off = *offset;
                         let hasher = scratch.hasher;
                         let dict_len = scratch.get_or_decode_str(values)?.len();
-                        let max_dict = if is_count_star_only { 65_536 } else { 32_768 };
+                        let max_dict = 262_144;
                         if dict_len <= max_dict {
                             if bufs.dict_counts.len() < dict_len {
                                 bufs.dict_counts.resize(dict_len, 0);

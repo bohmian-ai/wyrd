@@ -113,8 +113,6 @@ pub fn query_lifecycle_observer_for_test() -> std::sync::Arc<query_stream::Query
 pub(crate) mod session;
 mod tail_discovery;
 pub mod telemetry;
-#[cfg(test)]
-pub(crate) mod vortex_agg;
 pub(crate) mod vortex_engine;
 pub(crate) mod vortex_scan;
 

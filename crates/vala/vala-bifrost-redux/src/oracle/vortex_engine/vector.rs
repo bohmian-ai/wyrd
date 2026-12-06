@@ -38,8 +38,8 @@ use vortex::scalar::Scalar;
 use vortex_datafusion::VortexScanBatch;
 
 use super::german_str::{
-    GermanStr, SharedBorrowedDictRegistry, StrArena, hash_opt_bytes, varbinview_allocated_bytes,
-    varbinview_bytes_at,
+    BorrowedDict, CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, StrArena,
+    hash_opt_bytes, varbinview_allocated_bytes, varbinview_bytes_at,
 };
 
 /// Maximum number of decoded dictionaries retained in a worker's MRU cache.
@@ -79,6 +79,16 @@ pub(crate) enum VortexColumn {
         /// Segment row count.
         len: usize,
     },
+    /// Direct `OnPair`-encoded string column (with `vortex.shared` peeled) kept
+    /// compressed for zero-decompression token hashing and equality.
+    OnPair {
+        /// Unwrapped `OnPair` array covering at least `offset..offset + len`.
+        array: VortexArrayRef,
+        /// Start row offset inside `array`.
+        offset: usize,
+        /// Segment row count.
+        len: usize,
+    },
     /// Arrow fallback array (from `VortexScanBatch::Arrow` or non-primitive/non-dict Vortex).
     ArrowFallback {
         /// Arrow array covering at least `offset..offset + len`.
@@ -108,7 +118,7 @@ pub(crate) struct WorkerScratch<'a> {
     pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
     /// Worker-local cached snapshot of shared borrowed dictionaries (refreshed
     /// ONLY on `DictValuesCache` miss, never per segment or per row).
-    pub(crate) local_dicts: &'a mut Vec<Arc<VarBinViewArray>>,
+    pub(crate) local_dicts: &'a mut Vec<BorrowedDict>,
     /// Worker-local bump arena for non-dict strings `> 12 B`.
     pub(crate) arena: &'a mut StrArena,
     /// Fixed-seed AES-NI byte hasher.
@@ -355,7 +365,20 @@ fn build_vortex_column(
             });
         }
     }
-    let storage = unwrap_prim_extension(arr.clone());
+    let mut unwrapped_arr = unwrap_shared(arr.clone());
+    let mut unwrapped_off = offset;
+    while let Some(sliced) = unwrapped_arr.as_opt::<Slice>() {
+        unwrapped_off += sliced.slice_range().start;
+        unwrapped_arr = unwrap_shared(sliced.child().clone());
+    }
+    if unwrapped_arr.as_opt::<vortex_onpair::OnPair>().is_some() {
+        return Ok(VortexColumn::OnPair {
+            array: unwrapped_arr,
+            offset: unwrapped_off,
+            len,
+        });
+    }
+    let storage = unwrap_prim_extension(unwrapped_arr);
     if storage.dtype().is_primitive() {
         let prim = storage
             .execute::<PrimitiveArray>(ctx)
@@ -369,7 +392,7 @@ fn build_vortex_column(
         return Ok(VortexColumn::Primitive {
             array: prim,
             validity,
-            offset,
+            offset: unwrapped_off,
             len,
         });
     }
@@ -402,14 +425,15 @@ impl Default for ResolvedDictStr {
     }
 }
 
-/// Cached decoded string dictionary values and lazy per-code [`GermanStr`]
+/// Cached string dictionary values (either decoded [`VarBinViewArray`] or
+/// compressed [`CompressedOnPairDict`]) and lazy per-code [`GermanStr`]
 /// metadata for one unwrapped dictionary values array.
 pub(crate) struct CachedStrDict {
     /// Underlying unwrapped dictionary values array (keyed by `ptr_eq`).
     pub(crate) source_values: VortexArrayRef,
-    /// Decoded `VarBinViewArray` shared with [`SharedBorrowedDictRegistry`].
-    pub(crate) values: Arc<VarBinViewArray>,
-    /// Validity mask of `values`.
+    /// Shared borrowed dictionary (decoded `VarBinViewArray` or compressed `OnPair`).
+    pub(crate) dict: BorrowedDict,
+    /// Validity mask of `dict`.
     pub(crate) validity: Mask,
     /// Slot index inside [`SharedBorrowedDictRegistry`].
     pub(crate) dict_slot: u32,
@@ -429,10 +453,23 @@ impl CachedStrDict {
         let entry = &mut self.lazy[idx];
         if !entry.resolved {
             if self.validity.value(idx) {
-                let bytes = varbinview_bytes_at(&self.values, idx);
                 let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
-                entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
-                entry.hash = hash_opt_bytes(hasher, Some(bytes));
+                match &self.dict {
+                    BorrowedDict::Decoded(values) => {
+                        let bytes = varbinview_bytes_at(values, idx);
+                        entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
+                        entry.hash = hash_opt_bytes(hasher, Some(bytes));
+                    }
+                    BorrowedDict::Compressed(comp) => {
+                        let token_bytes = comp.token_bytes_at(idx);
+                        entry.gstr = GermanStr::from_compressed_dict_entry(
+                            token_bytes,
+                            self.dict_slot,
+                            idx_u32,
+                        );
+                        entry.hash = hash_opt_bytes(hasher, Some(token_bytes));
+                    }
+                }
             } else {
                 entry.gstr = GermanStr::NULL;
                 entry.hash = hash_opt_bytes(hasher, None);
@@ -457,7 +494,12 @@ impl CachedStrDict {
     /// Returns `true` when dictionary entry `idx` is a non-null empty string `""`.
     #[inline]
     pub(crate) fn is_empty_str_code(&self, idx: usize) -> bool {
-        self.validity.value(idx) && varbinview_bytes_at(&self.values, idx).is_empty()
+        match &self.dict {
+            BorrowedDict::Decoded(values) => {
+                self.validity.value(idx) && varbinview_bytes_at(values, idx).is_empty()
+            }
+            BorrowedDict::Compressed(comp) => comp.is_empty_str(idx),
+        }
     }
 }
 
@@ -573,6 +615,33 @@ impl DictValuesCache {
             return Ok((&mut self.str_entries[0], true));
         }
 
+        if shared_dicts.allow_compressed() {
+            let compressed_hit = if let Some(hit) = shared_dicts.get_compressed(values_arr)? {
+                Some(hit)
+            } else if let Some(comp) = CompressedOnPairDict::try_new(values_arr, ctx)? {
+                let comp = Arc::new(comp);
+                shared_dicts.try_register_compressed(values_arr, &comp)?
+            } else {
+                None
+            };
+            if let Some((dict_slot, comp)) = compressed_hit {
+                let validity = comp.validity().clone();
+                let len = comp.len();
+                let entry = CachedStrDict {
+                    source_values: values_arr.clone(),
+                    lazy: vec![ResolvedDictStr::default(); len],
+                    dict: BorrowedDict::Compressed(comp),
+                    validity,
+                    dict_slot,
+                };
+                if self.str_entries.len() >= DICT_CACHE_CAPACITY {
+                    self.str_entries.pop();
+                }
+                self.str_entries.insert(0, entry);
+                return Ok((&mut self.str_entries[0], false));
+            }
+        }
+
         let values = Arc::new(
             values_arr
                 .clone()
@@ -586,12 +655,12 @@ impl DictValuesCache {
             .execute_mask(values.len(), ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let decoded_bytes = varbinview_allocated_bytes(&values, &validity);
-        let dict_slot = shared_dicts.register(values_arr, &values, decoded_bytes)?;
+        let (dict_slot, values) = shared_dicts.register(values_arr, &values, decoded_bytes)?;
 
         let entry = CachedStrDict {
             source_values: values_arr.clone(),
             lazy: vec![ResolvedDictStr::default(); values.len()],
-            values,
+            dict: BorrowedDict::Decoded(values),
             validity,
             dict_slot,
         };
@@ -679,6 +748,10 @@ pub(crate) fn col_is_valid_row(
             validity, offset, ..
         } => Ok(validity.value(*offset + row)),
         VortexColumn::Constant { scalar, .. } => Ok(!scalar.is_null()),
+        VortexColumn::OnPair { array, offset, .. } => {
+            let cached = scratch.get_or_decode_str(array)?;
+            Ok(cached.is_valid(*offset + row))
+        }
         VortexColumn::ArrowFallback { array, offset, .. } => Ok(!array.is_null(*offset + row)),
         VortexColumn::Dict {
             codes,
@@ -731,17 +804,28 @@ pub(crate) fn read_str_col_row(
             let cached = scratch.get_or_decode_str(values)?;
             Ok(cached.resolve(code, hasher))
         }
+        VortexColumn::OnPair { array, offset, .. } => {
+            let hasher = scratch.hasher;
+            let cached = scratch.get_or_decode_str(array)?;
+            Ok(cached.resolve(*offset + row, hasher))
+        }
         VortexColumn::Constant { scalar, .. } => {
             if scalar.is_null() {
                 Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)))
             } else if let Some(s) = scalar.as_utf8_opt().and_then(|u| u.value()) {
                 let bytes = s.as_bytes();
+                if !bytes.is_empty() {
+                    scratch.shared_dicts.mark_non_compressed_seen();
+                }
                 Ok((
                     GermanStr::from_bytes_in_arena(bytes, scratch.arena),
                     hash_opt_bytes(scratch.hasher, Some(bytes)),
                 ))
             } else if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
                 let bytes = b.as_slice();
+                if !bytes.is_empty() {
+                    scratch.shared_dicts.mark_non_compressed_seen();
+                }
                 Ok((
                     GermanStr::from_bytes_in_arena(bytes, scratch.arena),
                     hash_opt_bytes(scratch.hasher, Some(bytes)),
@@ -752,6 +836,9 @@ pub(crate) fn read_str_col_row(
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let opt = read_arrow_bytes(array.as_ref(), *offset + row);
+            if opt.is_some_and(|b| !b.is_empty()) {
+                scratch.shared_dicts.mark_non_compressed_seen();
+            }
             Ok((
                 GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
                 hash_opt_bytes(scratch.hasher, opt),
@@ -825,18 +912,33 @@ pub(crate) fn resolve_str_segment(
                 }
             }
         }
+        VortexColumn::OnPair { array, offset, .. } => {
+            let hasher = scratch.hasher;
+            let cached = scratch.get_or_decode_str(array)?;
+            let off = *offset;
+            for r in 0..len {
+                out.push(cached.resolve(off + r, hasher));
+            }
+        }
         VortexColumn::Constant { .. } => {
             let pair = read_str_col_row(col, 0, scratch)?;
             out.resize(len, pair);
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let arr = array.as_ref();
+            let mut saw_non_empty = false;
             for r in 0..len {
                 let opt = read_arrow_bytes(arr, *offset + r);
+                if opt.is_some_and(|b| !b.is_empty()) {
+                    saw_non_empty = true;
+                }
                 out.push((
                     GermanStr::from_opt_bytes_in_arena(opt, scratch.arena),
                     hash_opt_bytes(scratch.hasher, opt),
                 ));
+            }
+            if saw_non_empty {
+                scratch.shared_dicts.mark_non_compressed_seen();
             }
         }
         VortexColumn::Primitive { .. } => {
@@ -873,6 +975,7 @@ pub(crate) fn read_i64_col_row(
                 .flatten())
         }
         VortexColumn::Constant { scalar, .. } => Ok(scalar_as_i64(scalar)),
+        VortexColumn::OnPair { .. } => Ok(None),
         VortexColumn::ArrowFallback { array, offset, .. } => {
             Ok(read_arrow_i64(array.as_ref(), *offset + row))
         }
@@ -919,6 +1022,7 @@ pub(crate) fn read_u64_col_row(
                 .flatten())
         }
         VortexColumn::Constant { scalar, .. } => Ok(scalar_as_u64(scalar)),
+        VortexColumn::OnPair { .. } => Ok(None),
         VortexColumn::ArrowFallback { array, offset, .. } => {
             Ok(read_arrow_u64(array.as_ref(), *offset + row))
         }
@@ -965,6 +1069,7 @@ pub(crate) fn read_f64_col_row(
                 .flatten())
         }
         VortexColumn::Constant { scalar, .. } => Ok(scalar_as_f64(scalar)),
+        VortexColumn::OnPair { .. } => Ok(None),
         VortexColumn::ArrowFallback { array, offset, .. } => {
             Ok(read_arrow_f64(array.as_ref(), *offset + row))
         }
@@ -1052,6 +1157,9 @@ pub(crate) fn resolve_fixed_bits_segment(
                     );
                 }
             }
+        }
+        VortexColumn::OnPair { .. } => {
+            out.resize(len, None);
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let arr = array.as_ref();
@@ -1191,6 +1299,11 @@ pub(crate) fn resolve_i64_segment(
                 Ok(len > 0)
             }
         }
+        VortexColumn::OnPair { .. } => {
+            out_vals.resize(len, 0);
+            out_valid.resize(len, 0);
+            Ok(len > 0)
+        }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let off = *offset;
             if array.null_count() == 0 {
@@ -1307,6 +1420,11 @@ pub(crate) fn resolve_u64_segment(
                 out_valid.resize(len, 0);
                 Ok(len > 0)
             }
+        }
+        VortexColumn::OnPair { .. } => {
+            out_vals.resize(len, 0);
+            out_valid.resize(len, 0);
+            Ok(len > 0)
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let off = *offset;
@@ -1425,6 +1543,11 @@ pub(crate) fn resolve_f64_segment(
                 Ok(len > 0)
             }
         }
+        VortexColumn::OnPair { .. } => {
+            out_vals.resize(len, 0.0);
+            out_valid.resize(len, 0);
+            Ok(len > 0)
+        }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let off = *offset;
             if array.null_count() == 0 {
@@ -1480,6 +1603,17 @@ pub(crate) fn resolve_valid_segment(
         }
         VortexColumn::Constant { scalar, .. } => {
             out_valid.resize(len, u8::from(!scalar.is_null()));
+        }
+        VortexColumn::OnPair { array, offset, .. } => {
+            let cached = scratch.get_or_decode_str(array)?;
+            let off = *offset;
+            if cached.validity.all_true() {
+                out_valid.resize(len, 1);
+            } else {
+                for r in 0..len {
+                    out_valid.push(u8::from(cached.is_valid(off + r)));
+                }
+            }
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let off = *offset;

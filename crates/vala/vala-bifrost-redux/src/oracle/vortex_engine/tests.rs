@@ -371,7 +371,7 @@ async fn zero_copy_german_str_over_shared_dict_onpair_and_chunked_slice() {
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut ctx = session.create_execution_ctx();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
 
     // Build a Dict(Shared(OnPair)) with strings > 12 bytes, "" and NULL.
     let dict_vals: Vec<Option<&str>> = vec![
@@ -1087,7 +1087,7 @@ async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() 
         crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
     let mut vx_ctx = session.create_execution_ctx();
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
     let dict_vals: Vec<Option<&str>> = vec![
         Some(""),
         Some("https://example.com/repeated/url/alpha/001"),
@@ -1424,4 +1424,470 @@ async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dic
     .expect("resolve cast");
     assert!(!has_nulls);
     assert_eq!(vals, vec![42, 100, 42, 100]);
+}
+
+#[tokio::test]
+async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity() {
+    use arrow::array::Array as _;
+    use vortex::layout::arrays::shared::SharedArrayExt as _;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+
+    // 1. Shared-dict test: two separate OnPair chunks sharing the EXACT same OnPair dictionary
+    //    must keep compressed tokens through Phase 1 AND Phase 2 with ZERO decompression!
+    let mut all_urls: Vec<Option<String>> = Vec::new();
+    for i in 0..200 {
+        let s = match i % 5 {
+            0 => Some(format!(
+                "https://news.ycombinator.com/item?id={}",
+                1000 + (i % 7)
+            )),
+            1 => Some(format!(
+                "https://docs.vortex.dev/encodings/onpair/section/{}",
+                i % 3
+            )),
+            2 => Some("short".to_owned()),
+            3 => Some(String::new()),
+            _ => None,
+        };
+        all_urls.push(s);
+    }
+    let full_vbv =
+        VarBinViewArray::from_iter_nullable_str(all_urls.iter().map(Option::as_deref)).into_array();
+    let full_onpair =
+        vortex_onpair::onpair_compress(&full_vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair compress")
+            .into_array();
+    let chunk1 = full_onpair.slice(0..100).expect("slice 0..100");
+    let chunk2 = full_onpair.slice(100..200).expect("slice 100..200");
+    let shared1 = Shared::new(chunk1);
+    let shared2 = Shared::new(chunk2);
+
+    let struct1 = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![shared1.clone().into_array()],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct1")
+    .into_array();
+    let struct2 = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![shared2.clone().into_array()],
+        100,
+        Validity::NonNullable,
+    )
+    .expect("struct2")
+    .into_array();
+
+    let segs1 = peel_scan_batch(VortexScanBatch::Vortex(struct1), &[0], &mut vx_ctx).expect("p1");
+    let segs2 = peel_scan_batch(VortexScanBatch::Vortex(struct2), &[0], &mut vx_ctx).expect("p2");
+
+    let layout = KeyLayout::GermanStr(super::key_layout::StrKeySchema {
+        proj_col: 0,
+        data_type: DataType::Utf8View,
+        nullable: true,
+    });
+    let aggs = vec![super::agg_state::AggKind::CountStar];
+    let scatter_spec = super::agg_state::ScatterSpec::build(&aggs);
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut state = super::phase1::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = shared_dicts.snapshot();
+    let mut arena = StrArena::new();
+    let mut bufs = super::phase1::SegmentScratchBufs::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    for seg in segs1.iter().chain(segs2.iter()) {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .ingest_segment(&layout, seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest shared onpair");
+    }
+    dict_cache.clear();
+    let frozen_dicts = shared_dicts.freeze().expect("freeze");
+    assert!(
+        frozen_dicts.has_any_compressed(),
+        "shared OnPair chunks must register as compressed"
+    );
+    assert!(
+        !frozen_dicts.has_mixed_compressed(),
+        "shared OnPair chunks with identical dictionary must NOT trigger mixed fallback"
+    );
+    assert!(
+        !shared1.is_cached() && !shared2.is_cached(),
+        "Phase 1 over shared OnPair chunks MUST NOT decompress OnPair!"
+    );
+
+    let arenas = vec![arena.into_vec()];
+    let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store);
+    let out_schema = Arc::new(Schema::new(vec![
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("c", DataType::Int64, false),
+    ]));
+    let phase1 = Arc::new(super::phase1::Phase1Output {
+        borrowed_dicts: Arc::clone(&frozen_dicts),
+        worker_arenas: arenas,
+        data,
+        total_rows: 200,
+        phase1_reservations: super::phase1::Phase1ReservationPool::new(Vec::new()),
+    });
+    let mut actual_counts: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    let batches = super::phase2::run_phase2_for_output_partition(super::phase2::Phase2RunRequest {
+        out_part: 0,
+        num_out_parts: 1,
+        phase1: &phase1,
+        layout: &layout,
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: super::agg_state::AggregateOutputMode::Final,
+        top_k: None,
+        output_schema: &out_schema,
+        memory_pool: &pool,
+    })
+    .expect("phase2");
+    for rb in batches {
+        let urls = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .expect("Utf8View");
+        let cnts = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        for r in 0..rb.num_rows() {
+            let k = if urls.is_null(r) {
+                None
+            } else {
+                Some(urls.value(r).to_owned())
+            };
+            *actual_counts.entry(k).or_insert(0) += cnts.value(r);
+        }
+    }
+    assert!(
+        !shared1.is_cached() && !shared2.is_cached(),
+        "Phase 2 + output decoding over shared OnPair chunks MUST NOT bulk-decompress Shared(OnPair)!"
+    );
+    let mut expected_counts: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    for u in &all_urls {
+        *expected_counts.entry(u.clone()).or_insert(0) += 1;
+    }
+    assert_eq!(
+        actual_counts, expected_counts,
+        "shared-dict compressed OnPair group counts mismatch"
+    );
+
+    // 2. Mixed-dict test: two OnPair chunks trained on DIFFERENT dictionaries with
+    //    overlapping strings must detect mixed dicts, reconcile via redecode_mixed_compressed_phase1,
+    //    and produce 100% exact group counts!
+    let mut chunk_a_strs: Vec<Option<String>> = Vec::new();
+    let mut chunk_b_strs: Vec<Option<String>> = Vec::new();
+    for i in 0..80 {
+        chunk_a_strs.push(Some(format!(
+            "https://alpha-only-corpus-aaaa.example.com/path/{}",
+            i % 4
+        )));
+        chunk_b_strs.push(Some(format!(
+            "https://zzzz-beta-corpus-9999.example.org/item/{}",
+            i % 4
+        )));
+    }
+    // Overlapping strings present in BOTH chunks under different OnPair dictionaries:
+    for _ in 0..20 {
+        chunk_a_strs.push(Some(
+            "https://shared-overlap.example.net/very/long/url/that/exceeds/twelve/bytes".to_owned(),
+        ));
+        chunk_b_strs.push(Some(
+            "https://shared-overlap.example.net/very/long/url/that/exceeds/twelve/bytes".to_owned(),
+        ));
+        chunk_a_strs.push(Some("tiny".to_owned()));
+        chunk_b_strs.push(Some("tiny".to_owned()));
+        chunk_a_strs.push(Some(String::new()));
+        chunk_b_strs.push(Some(String::new()));
+        chunk_a_strs.push(None);
+        chunk_b_strs.push(None);
+    }
+
+    let onpair_a = vortex_onpair::onpair_compress(
+        &VarBinViewArray::from_iter_nullable_str(chunk_a_strs.iter().map(Option::as_deref))
+            .into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair_a")
+    .into_array();
+    let onpair_b = vortex_onpair::onpair_compress(
+        &VarBinViewArray::from_iter_nullable_str(chunk_b_strs.iter().map(Option::as_deref))
+            .into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair_b")
+    .into_array();
+
+    let s_a = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![onpair_a],
+        chunk_a_strs.len(),
+        Validity::NonNullable,
+    )
+    .expect("s_a")
+    .into_array();
+    let s_b = StructArray::try_new(
+        FieldNames::from(["url"]),
+        vec![onpair_b],
+        chunk_b_strs.len(),
+        Validity::NonNullable,
+    )
+    .expect("s_b")
+    .into_array();
+
+    let segs_a = peel_scan_batch(VortexScanBatch::Vortex(s_a), &[0], &mut vx_ctx).expect("sa");
+    let segs_b = peel_scan_batch(VortexScanBatch::Vortex(s_b), &[0], &mut vx_ctx).expect("sb");
+
+    let shared_dicts_m = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut state_m = super::phase1::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut dict_cache_m = DictValuesCache::default();
+    let mut local_dicts_m = shared_dicts_m.snapshot();
+    let mut arena_m = StrArena::new();
+    let mut bufs_m = super::phase1::SegmentScratchBufs::default();
+
+    for seg in segs_a.iter().chain(segs_b.iter()) {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_m,
+            shared_dicts: &shared_dicts_m,
+            local_dicts: &mut local_dicts_m,
+            arena: &mut arena_m,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state_m
+            .ingest_segment(
+                &layout,
+                seg,
+                &aggs,
+                &scatter_spec,
+                &mut scratch,
+                &mut bufs_m,
+            )
+            .expect("ingest mixed onpair");
+    }
+    dict_cache_m.clear();
+    let frozen_m = shared_dicts_m.freeze().expect("freeze mixed");
+    assert!(
+        frozen_m.has_mixed_compressed(),
+        "two different OnPair dictionaries must be detected as mixed"
+    );
+
+    let mut arenas_m = vec![arena_m.into_vec()];
+    let data_m = {
+        let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
+        let mut d = super::assemble_phase1_data(vec![state_m], &layout, &aggs, &store_m);
+        let redecoded_id = u16::try_from(arenas_m.len()).expect("u16");
+        let mut redecoded_arena = StrArena::new();
+        let mut redecode_res =
+            super::phase1::TrackedReservation::new("test[redecode]".to_owned(), &pool);
+        super::redecode_mixed_compressed_phase1(
+            &mut d,
+            aggs.len(),
+            &store_m,
+            &mut redecoded_arena,
+            redecoded_id,
+            &mut redecode_res,
+        )
+        .expect("redecode mixed");
+        arenas_m.push(redecoded_arena.into_vec());
+        d
+    };
+    let phase1_m = Arc::new(super::phase1::Phase1Output {
+        borrowed_dicts: frozen_m,
+        worker_arenas: arenas_m,
+        data: data_m,
+        total_rows: (chunk_a_strs.len() + chunk_b_strs.len()) as u64,
+        phase1_reservations: super::phase1::Phase1ReservationPool::new(Vec::new()),
+    });
+    let mut actual_mixed: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    let batches = super::phase2::run_phase2_for_output_partition(super::phase2::Phase2RunRequest {
+        out_part: 0,
+        num_out_parts: 1,
+        phase1: &phase1_m,
+        layout: &layout,
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: super::agg_state::AggregateOutputMode::Final,
+        top_k: None,
+        output_schema: &out_schema,
+        memory_pool: &pool,
+    })
+    .expect("phase2 mixed");
+    for rb in batches {
+        let urls = rb
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::StringViewArray>()
+            .expect("Utf8View");
+        let cnts = rb
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64");
+        for r in 0..rb.num_rows() {
+            let k = if urls.is_null(r) {
+                None
+            } else {
+                Some(urls.value(r).to_owned())
+            };
+            *actual_mixed.entry(k).or_insert(0) += cnts.value(r);
+        }
+    }
+    let mut expected_mixed: std::collections::BTreeMap<Option<String>, i64> =
+        std::collections::BTreeMap::new();
+    for u in chunk_a_strs.iter().chain(chunk_b_strs.iter()) {
+        *expected_mixed.entry(u.clone()).or_insert(0) += 1;
+    }
+    assert_eq!(
+        actual_mixed, expected_mixed,
+        "mixed-dict OnPair reconciliation group counts mismatch"
+    );
+
+    // 3. Regression test (P1 #1): revisiting an evicted compressed OnPair dict after mixed
+    //    mode disables compression must allocate a SEPARATE decoded slot (never alias the
+    //    compressed slot index!).
+    let shared_dicts_evict = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut dict_cache_e = DictValuesCache::default();
+    let mut local_dicts_e = shared_dicts_evict.snapshot();
+    let mut arena_e = StrArena::new();
+    let (slot_a_comp, slot_a_dec, gstr_dec) = {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_e,
+            shared_dicts: &shared_dicts_evict,
+            local_dicts: &mut local_dicts_e,
+            arena: &mut arena_e,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        let a_ref = match &segs_a[0].columns[0] {
+            super::vector::VortexColumn::OnPair { array, .. } => array.clone(),
+            _ => panic!("expected OnPair column"),
+        };
+        let b_ref = match &segs_b[0].columns[0] {
+            super::vector::VortexColumn::OnPair { array, .. } => array.clone(),
+            _ => panic!("expected OnPair column"),
+        };
+        let slot_a_comp = scratch.get_or_decode_str(&a_ref).expect("a comp").dict_slot;
+        // Second dict with different OnPair dictionary flips registry to Mixed.
+        let _slot_b = scratch.get_or_decode_str(&b_ref).expect("b dec").dict_slot;
+        assert!(
+            !shared_dicts_evict.allow_compressed(),
+            "mixed dict must disable compressed mode"
+        );
+        // Evict worker MRU cache and revisit `a_ref` while compressed mode is disabled!
+        scratch.dict_cache.clear();
+        let cached_a_dec = scratch.get_or_decode_str(&a_ref).expect("a dec revisit");
+        let slot_a_dec = cached_a_dec.dict_slot;
+        let (gs, _) = cached_a_dec.resolve(0, &hasher);
+        (slot_a_comp, slot_a_dec, gs)
+    };
+    assert_ne!(
+        slot_a_comp, slot_a_dec,
+        "decoded revisit of evicted compressed dict must allocate a separate slot"
+    );
+    assert!(
+        !gstr_dec.is_compressed_ref(),
+        "decoded revisit must produce a non-compressed GermanStr"
+    );
+    let frozen_e = shared_dicts_evict.freeze().expect("freeze evict");
+    let store_e = StrStore::new(frozen_e.as_slice(), &[]);
+    store_e.with_bytes(gstr_dec, |opt| {
+        assert_eq!(
+            opt.map(|b| std::str::from_utf8(b).expect("valid utf8")),
+            chunk_a_strs[0].as_deref(),
+            "decoded revisit GermanStr must resolve to exact UTF-8 bytes"
+        );
+    });
+
+    // 4. Regression test (P1 #2): Shared(Slice(non-OnPair VarBinView)) must NOT double-add
+    //    slice_range.start to the ArrowFallback offset!
+    let raw_non_onpair = VarBinViewArray::from_iter_str([
+        "row_00_long_string",
+        "row_01_long_string",
+        "row_02_long_string",
+        "row_03_long_string",
+        "row_04_long_string",
+        "row_05_long_string",
+        "row_06_long_string",
+    ])
+    .into_array();
+    let sliced_vbv = raw_non_onpair.slice(3..7).expect("slice 3..7");
+    let shared_sliced_vbv = Shared::new(sliced_vbv);
+    let s_vbv = StructArray::try_new(
+        FieldNames::from(["s"]),
+        vec![shared_sliced_vbv.into_array()],
+        4,
+        Validity::NonNullable,
+    )
+    .expect("struct shared slice vbv")
+    .into_array();
+    let segs_vbv = peel_scan_batch(VortexScanBatch::Vortex(s_vbv), &[0], &mut vx_ctx)
+        .expect("peel shared slice vbv");
+    let shared_dicts_v = SharedBorrowedDictRegistry::new(&pool, true);
+    let mut dict_cache_v = DictValuesCache::default();
+    let mut local_dicts_v = shared_dicts_v.snapshot();
+    let mut arena_v = StrArena::new();
+    let mut resolved_v = Vec::new();
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache_v,
+            shared_dicts: &shared_dicts_v,
+            local_dicts: &mut local_dicts_v,
+            arena: &mut arena_v,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        super::vector::resolve_str_segment(
+            &segs_vbv[0].columns[0],
+            4,
+            &mut scratch,
+            &mut resolved_v,
+        )
+        .expect("resolve shared slice vbv");
+    }
+    let store_v = StrStore::single(&local_dicts_v, arena_v.as_slice());
+    let actual_v: Vec<String> = resolved_v
+        .iter()
+        .map(|&(gs, _)| {
+            store_v.with_bytes(gs, |opt| {
+                std::str::from_utf8(opt.expect("non-null"))
+                    .expect("utf8")
+                    .to_owned()
+            })
+        })
+        .collect();
+    assert_eq!(
+        actual_v,
+        vec![
+            "row_03_long_string",
+            "row_04_long_string",
+            "row_05_long_string",
+            "row_06_long_string",
+        ],
+        "Shared(Slice(non-OnPair)) must preserve exact slice window without double-offsetting"
+    );
 }

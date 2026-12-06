@@ -1198,6 +1198,7 @@ impl<'a> RollingArtifactWriter<'a> {
                 bloom_columns: self.plan.layout.bloom_columns(),
                 row_block_size: None,
                 compression_preset: None,
+                shared_onpair_parsers: None,
             },
         )
         .map_err(vortex_error)?;

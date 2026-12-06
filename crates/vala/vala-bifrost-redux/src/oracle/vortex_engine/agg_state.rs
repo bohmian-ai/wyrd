@@ -1394,6 +1394,35 @@ impl TypedScatterCol {
         }
     }
 
+    /// Creates an empty [`TypedScatterCol`] matching the variant of `self`.
+    #[must_use]
+    pub(crate) fn new_empty_like(&self) -> Self {
+        match self {
+            Self::Bool(_) => Self::Bool(Vec::new()),
+            Self::I16(_) => Self::I16(NullableVec::new()),
+            Self::I32(_) => Self::I32(NullableVec::new()),
+            Self::I64(_) => Self::I64(NullableVec::new()),
+            Self::U64(_) => Self::U64(NullableVec::new()),
+            Self::F64(_) => Self::F64(NullableVec::new()),
+            Self::Str(_) => Self::Str(Vec::new()),
+        }
+    }
+
+    /// Copies row `row` from `src` (of the same variant) into `self`.
+    #[inline]
+    pub(crate) fn push_row_from(&mut self, src: &Self, row: usize) {
+        match (self, src) {
+            (Self::Bool(dst), Self::Bool(s)) => dst.push(s[row]),
+            (Self::I16(dst), Self::I16(s)) => dst.push_from(s, row),
+            (Self::I32(dst), Self::I32(s)) => dst.push_from(s, row),
+            (Self::I64(dst), Self::I64(s)) => dst.push_from(s, row),
+            (Self::U64(dst), Self::U64(s)) => dst.push_from(s, row),
+            (Self::F64(dst), Self::F64(s)) => dst.push_from(s, row),
+            (Self::Str(dst), Self::Str(s)) => dst.push(s[row]),
+            _ => unreachable!("mismatched TypedScatterCol variants"),
+        }
+    }
+
     /// Reserves capacity for at least `additional` more rows.
     #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {

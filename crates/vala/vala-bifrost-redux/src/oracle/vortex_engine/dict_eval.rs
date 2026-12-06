@@ -162,23 +162,119 @@ struct DictEvalEntry {
     allocated_bytes: usize,
 }
 
+/// One cached decoded Arrow input array for a dictionary `values` array so
+/// multiple expressions over the same `Dict` column (e.g. `REGEXP_REPLACE(Referer)`
+/// and `length(Referer)`) decompress `Shared(OnPair)` at most once per dictionary.
+struct CachedDecodedInput {
+    source_values: VortexArrayRef,
+    data_type: DataType,
+    array: ArrayRef,
+    allocated_bytes: usize,
+}
+
 /// Per-worker MRU cache of dictionary-lifted [`ComputedColSpec`] evaluation
 /// results keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
 #[derive(Default)]
 pub(crate) struct DictEvalCache {
     entries: Vec<DictEvalEntry>,
+    /// Cumulative filtered rows observed per `(source_ptr, dict_len, expr_idx)`
+    /// without retaining any `VortexArrayRef` buffers, so filtered scans (e.g.
+    /// `WHERE Referer <> ''`) lift after a few segments while tiny point queries
+    /// skip full-dictionary evaluation.
+    seen_rows: Vec<(usize, usize, usize, usize)>,
+    /// Cached decoded Arrow input arrays keyed by `(source_values, DataType)`.
+    decoded_inputs: Vec<CachedDecodedInput>,
 }
 
 impl DictEvalCache {
-    /// Estimates heap bytes retained by all cached evaluated dictionary values.
+    /// Estimates heap bytes retained by all cached evaluated dictionary values
+    /// and decoded input arrays.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.allocated_bytes).sum()
+        let eval_bytes: usize = self.entries.iter().map(|e| e.allocated_bytes).sum();
+        let input_bytes: usize = self.decoded_inputs.iter().map(|i| i.allocated_bytes).sum();
+        eval_bytes.saturating_add(input_bytes)
     }
 
     /// Drops all cached dictionary evaluation results.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
+        self.seen_rows.clear();
+        self.decoded_inputs.clear();
+    }
+
+    /// Records `rows` seen for `(source_values, expr_idx)` by raw pointer
+    /// identity (retaining zero array references) and returns the updated
+    /// cumulative row count.
+    fn record_seen_rows(
+        &mut self,
+        source_values: &VortexArrayRef,
+        expr_idx: usize,
+        rows: usize,
+    ) -> usize {
+        let ptr_addr = std::ptr::from_ref(source_values.dtype()) as usize;
+        let dict_len = source_values.len();
+        if let Some(pos) = self
+            .seen_rows
+            .iter()
+            .position(|&(p, l, ei, _)| p == ptr_addr && l == dict_len && ei == expr_idx)
+        {
+            let total = self.seen_rows[pos].3.saturating_add(rows);
+            self.seen_rows[pos].3 = total;
+            return total;
+        }
+        if self.seen_rows.len() >= MAX_DICT_EVAL_CACHE_ENTRIES {
+            self.seen_rows.pop();
+        }
+        self.seen_rows
+            .insert(0, (ptr_addr, dict_len, expr_idx, rows));
+        rows
+    }
+
+    /// Looks up or decodes `source_values` to an Arrow `ArrayRef` matching
+    /// `expected_field`, caching the result across expressions sharing the same
+    /// dictionary values array.
+    fn get_or_decode_arrow_input(
+        &mut self,
+        source_values: &VortexArrayRef,
+        expected_field: &arrow::datatypes::Field,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<ArrayRef> {
+        let expected_dt = expected_field.data_type();
+        if let Some(pos) = self.decoded_inputs.iter().position(|e| {
+            e.data_type == *expected_dt && VortexArrayRef::ptr_eq(&e.source_values, source_values)
+        }) {
+            if pos != 0 {
+                let entry = self.decoded_inputs.remove(pos);
+                self.decoded_inputs.insert(0, entry);
+            }
+            return Ok(Arc::clone(&self.decoded_inputs[0].array));
+        }
+
+        let arrow_vals = source_values
+            .clone()
+            .execute_arrow(Some(expected_field), ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let arrow_vals = if arrow_vals.data_type() == expected_dt {
+            arrow_vals
+        } else {
+            arrow::compute::cast(&arrow_vals, expected_dt)
+                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+        };
+        let allocated_bytes = arrow_vals.get_array_memory_size();
+        if self.decoded_inputs.len() >= 16 {
+            self.decoded_inputs.pop();
+        }
+        self.decoded_inputs.insert(
+            0,
+            CachedDecodedInput {
+                source_values: source_values.clone(),
+                data_type: expected_dt.clone(),
+                array: Arc::clone(&arrow_vals),
+                allocated_bytes,
+            },
+        );
+        Ok(arrow_vals)
     }
 
     /// Looks up a cached evaluation for `(source_values, expr_idx)` and touches MRU.
@@ -272,12 +368,16 @@ fn eval_computed_col(
             if let Some(cached) = cache.get(values, expr_idx) {
                 return cached_result_to_col(cached, codes, codes_validity, *offset, *len);
             }
-            // Sparsity gate: skip full-dict evaluation on tiny sparse segments
-            // (native ByteLength on OnPair is cheap enough to always lift).
-            let allow_full_dict =
-                spec.native_kernel.is_some() || (*len).saturating_mul(4) >= values.len();
+            // Sparsity gate: skip full-dict evaluation on tiny point queries,
+            // but lift immediately on native kernels, small dicts, dense segments,
+            // or once cumulative filtered rows for this dict reach `dict_len / 8`.
+            let dict_len = values.len();
+            let cumulative_rows = cache.record_seen_rows(values, expr_idx, *len);
+            let allow_full_dict = spec.native_kernel.is_some()
+                || dict_len <= 256
+                || cumulative_rows.saturating_mul(8) >= dict_len;
             if allow_full_dict
-                && let Some(eval_res) = try_eval_on_dict_values(values, spec, session, ctx)?
+                && let Some(eval_res) = try_eval_on_dict_values(values, spec, cache, session, ctx)?
             {
                 cache.insert(values.clone(), expr_idx, eval_res);
                 if let Some(cached) = cache.get(values, expr_idx) {
@@ -325,6 +425,7 @@ fn cached_result_to_col(
 fn try_eval_on_dict_values(
     values: &VortexArrayRef,
     spec: &ComputedColSpec,
+    cache: &mut DictEvalCache,
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<CachedEvalResult>> {
@@ -336,19 +437,10 @@ fn try_eval_on_dict_values(
         return Ok(Some(CachedEvalResult::Values(res)));
     }
 
-    // 2. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`.
+    // 2. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
+    // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
-    let expected_in_dt = expected_field.data_type();
-    let arrow_vals = values
-        .clone()
-        .execute_arrow(Some(expected_field), ctx)
-        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-    let arrow_vals = if arrow_vals.data_type() == expected_in_dt {
-        arrow_vals
-    } else {
-        arrow::compute::cast(&arrow_vals, expected_in_dt)
-            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
-    };
+    let arrow_vals = cache.get_or_decode_arrow_input(values, expected_field, ctx)?;
     let dict_batch = RecordBatch::try_new(Arc::clone(&spec.input_schema), vec![arrow_vals])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 

@@ -43,6 +43,27 @@ pub(crate) struct TopKSpec {
     pub(crate) sort_cols: Vec<TopKSortCol>,
 }
 
+impl TopKSpec {
+    /// Returns `true` when any sort column references a variable-length string
+    /// or binary group key column in `layout`.
+    pub(crate) fn sorts_on_str_key(&self, layout: &KeyLayout) -> bool {
+        match layout {
+            KeyLayout::GermanStr(_) => self.sort_cols.iter().any(|c| c.output_col == 0),
+            KeyLayout::FixedPlusStr(schema) => self.sort_cols.iter().any(|c| {
+                matches!(
+                    schema.output_order.get(c.output_col),
+                    Some(super::key_layout::FixedPlusStrOutputSlot::Str)
+                )
+            }),
+            KeyLayout::RowBytes(_) => true,
+            KeyLayout::Empty
+            | KeyLayout::FixedU32(_)
+            | KeyLayout::FixedU64(_)
+            | KeyLayout::FixedU128(_) => false,
+        }
+    }
+}
+
 /// One comparable sort value extracted from a group's key or final aggregate slot.
 #[derive(Clone, Debug)]
 pub(crate) enum SortKeyVal {

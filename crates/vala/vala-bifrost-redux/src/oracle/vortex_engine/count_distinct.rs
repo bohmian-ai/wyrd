@@ -48,7 +48,7 @@ const DISTINCT_SUB_BUCKETS: usize = 64;
 
 /// Orthogonal group-key trait shared by [`super::phase1`], [`super::phase2`],
 /// and [`DistinctWorkerStream`].
-pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
+pub(crate) trait GroupKey: Copy + Default + Send + Sync + 'static {
     /// Whether `Phase2Table<Self>` should store a side `hashes: Vec<u64>` array.
     ///
     /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is

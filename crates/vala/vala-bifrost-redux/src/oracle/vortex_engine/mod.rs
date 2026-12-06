@@ -383,6 +383,7 @@ impl VortexAggregateExec {
 
                 dict_cache.clear();
                 eval_cache.clear();
+                state.drain_l2_caches();
                 let final_bytes = state
                     .allocated_bytes()
                     .saturating_add(arena.allocated_bytes());

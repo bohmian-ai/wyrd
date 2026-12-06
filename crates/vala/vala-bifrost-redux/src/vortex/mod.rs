@@ -120,9 +120,8 @@ const BUFFERED_BYTES: u64 = 2 << 20;
 const LONG_TEXT_MIN_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Minimum UTF-8 value length in bytes considered "long" by
-/// [`LongTextCompressor`] (`512 B`), keeping analytical strings such as URLs,
-/// titles, and referers on `OnPair` while reserving Zstd for long text blobs.
-const LONG_TEXT_MIN_VALUE_BYTES: usize = 512;
+/// [`LongTextCompressor`] (`64 B`).
+const LONG_TEXT_MIN_VALUE_BYTES: usize = 64;
 
 /// Training byte budget per UTF-8 column for [`SharedOnPairParsers`]
 /// (`256 KiB`).
@@ -460,7 +459,7 @@ struct SharedOnPairCompressor {
     shared: Arc<SharedOnPairParsers>,
     base_builder: BtrBlocksCompressorBuilder,
     selective_zstd: bool,
-    cached: OnceLock<BtrBlocksCompressor>,
+    cached: OnceLock<(Arc<vortex_onpair::Parser>, BtrBlocksCompressor)>,
 }
 
 impl SharedOnPairCompressor {
@@ -498,20 +497,66 @@ impl CompressorPlugin for SharedOnPairCompressor {
                 )?
                 .into_array());
             }
-            if let Some(compressor) = self.cached.get() {
-                return compressor.compress(chunk, ctx);
-            }
-            if let Some(parser) =
+            let cached_pair = if let Some(pair) = self.cached.get() {
+                Some(pair)
+            } else if let Some(parser) =
                 self.shared
                     .get_or_train_from_varbinview(&self.column, &vbv, ctx)?
             {
-                let compressor = self
-                    .cached
-                    .get_or_init(|| self.base_builder.clone().with_onpair_parser(parser).build());
-                return compressor.compress(chunk, ctx);
+                let pair = self.cached.get_or_init(|| {
+                    let comp = self
+                        .base_builder
+                        .clone()
+                        .with_onpair_parser(Arc::clone(&parser))
+                        .build();
+                    (parser, comp)
+                });
+                Some(pair)
+            } else {
+                None
+            };
+            if let Some((parser, compressor)) = cached_pair {
+                let compressed = compressor.compress(chunk, ctx)?;
+                // Keep small/tail or FSST-chosen UTF-8 chunks (both top-level and
+                // inside Dict.values) on the shared OnPair dictionary so analytical
+                // queries stay 100% zero-decompression with zero FSST mixing.
+                if let Some(dict) = compressed.as_opt::<vortex::array::arrays::Dict>() {
+                    use vortex::array::arrays::dict::DictArraySlotsExt as _;
+                    let vals = dict.values();
+                    if !vals.is_empty()
+                        && vals.as_opt::<vortex_onpair::OnPair>().is_none()
+                        && vals.as_opt::<vortex::array::arrays::Constant>().is_none()
+                    {
+                        let dict_vbv = if let Some(existing) = vals.as_opt::<VarBinView>() {
+                            existing.into_owned()
+                        } else {
+                            vals.clone().execute::<VarBinViewArray>(ctx)?
+                        };
+                        let onpair_vals =
+                            vortex_onpair::onpair_compress_with_parser(&dict_vbv, parser, ctx)?
+                                .into_array();
+                        let rebuilt = vortex::array::arrays::DictArray::try_new(
+                            dict.codes().clone(),
+                            onpair_vals,
+                        )?;
+                        return Ok(rebuilt.into_array());
+                    }
+                    return Ok(compressed);
+                }
+                if !vbv.is_empty()
+                    && compressed.as_opt::<vortex_onpair::OnPair>().is_none()
+                    && compressed
+                        .as_opt::<vortex::array::arrays::Constant>()
+                        .is_none()
+                {
+                    return Ok(
+                        vortex_onpair::onpair_compress_with_parser(&vbv, parser, ctx)?.into_array(),
+                    );
+                }
+                return Ok(compressed);
             }
         }
-        if let Some(compressor) = self.cached.get() {
+        if let Some((_, compressor)) = self.cached.get() {
             return compressor.compress(chunk, ctx);
         }
         self.base_builder.clone().build().compress(chunk, ctx)
@@ -523,8 +568,8 @@ impl CompressorPlugin for SharedOnPairCompressor {
 ///
 /// Wraps a lightweight [`BtrBlocksCompressor`] and applies Zstd (level 1,
 /// `1024` values per frame) only to `DType::Utf8` chunks whose valid string
-/// payload is at least `64 KiB` and either averages at least `512` bytes per
-/// valid value or has at least `80%` valid values of `512` bytes or longer.
+/// payload is at least `64 KiB` and either averages at least `64` bytes per
+/// valid value or has at least `80%` valid values of `64` bytes or longer.
 /// Every other chunk (binary, short/medium analytical strings, integers,
 /// floats, booleans) uses the underlying lightweight BtrBlocks compressor.
 struct LongTextCompressor {
@@ -2873,8 +2918,8 @@ pub(crate) mod tests {
             Field::new("title", DataType::Utf8, true),
         ]));
 
-        let shared_long_a = "https://analytics.wyrd.internal/v1/tenants/tenant-03/runs/run-0042/spans/span-alpha-overlap-001?region=us-east-1&env=prod&mode=verify";
-        let shared_long_b = "https://analytics.wyrd.internal/v1/tenants/tenant-07/runs/run-0099/spans/span-beta-overlap-002?region=eu-west-1&env=prod&mode=audit";
+        let shared_long_a = "https://wyrd.io/v1/t03/r0042/alpha-001?env=prod";
+        let shared_long_b = "https://wyrd.io/v1/t07/r0099/beta-002?env=audit";
         let shared_short = "svc-ok";
         let shared_title_a = "Verification Report: Production Checkout Model Drift & Latency Analysis (Shard Alpha-01)";
         let shared_title_b =
@@ -2903,7 +2948,7 @@ pub(crate) mod tests {
             for i in 5..rows {
                 let id = i + seed_offset;
                 urls.push(Some(format!(
-                    "https://analytics.wyrd.internal/v1/tenants/tenant-{:02}/runs/run-{:04}/spans/{file_tag}-span-{id:06}?region=us-east-1&env=prod",
+                    "https://wyrd.io/v1/t{:02}/r{:04}/{file_tag}-{id:06}",
                     id % 16,
                     id % 256,
                 )));
@@ -3038,6 +3083,26 @@ pub(crate) mod tests {
             assert!(
                 codes_a.contains_key(shared_str),
                 "overlapping title {shared_str:?} must be present in title dictionary"
+            );
+        }
+
+        // 3. Assert ZERO FSST encodings appear anywhere in `url` or `title`
+        //    (neither top-level nor inside `Dict.values`).
+        for (label, file) in [("file-a", &file_a), ("file-b", &file_b)] {
+            let footer = file.footer();
+            let mut stack = vec![footer.layout().clone()];
+            let mut found_fsst = false;
+            while let Some(layout) = stack.pop() {
+                if layout.encoding_id().as_ref().contains("fsst") {
+                    found_fsst = true;
+                }
+                if let Ok(children) = layout.children() {
+                    stack.extend(children);
+                }
+            }
+            assert!(
+                !found_fsst,
+                "{label} must not contain FSST when SharedOnPairParsers is active"
             );
         }
     }

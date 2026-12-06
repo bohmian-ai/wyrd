@@ -1891,3 +1891,53 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         "Shared(Slice(non-OnPair)) must preserve exact slice window without double-offsetting"
     );
 }
+
+#[tokio::test]
+async fn wave_c2b_l2_heavy_hitter_cache_power_law_and_unique_scatter_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("skew_k", DataType::Int32, false),
+        Field::new("uniq_k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // 45,000 rows:
+    // - `skew_k`: 50% hot keys (0..16), 50% unique keys (100..22_600) -> >20K distinct keys AND
+    //   high hit rate during the initial 16K fill -> triggers DirectMappedL2Cache (HeavyHitter)!
+    // - `uniq_k`: 100% unique keys (0..45_000) -> 0% hit rate -> triggers Scattered mode!
+    let n = 45_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut skew_k = Vec::with_capacity(cap);
+    let mut uniq_k = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        if i % 2 == 0 {
+            skew_k.push(i % 16);
+        } else {
+            skew_k.push(100 + (i / 2));
+        }
+        uniq_k.push(i);
+        v.push(i64::from(i % 97));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(skew_k)),
+            Arc::new(Int32Array::from(uniq_k)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT skew_k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY skew_k ORDER BY c DESC, skew_k ASC LIMIT 25",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT uniq_k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY uniq_k ORDER BY s DESC, uniq_k ASC LIMIT 25",
+        "layout=FixedU32",
+    )
+    .await;
+}

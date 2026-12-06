@@ -114,8 +114,105 @@ enum Span {
     Segment(u32),
 }
 
-/// One cached entry: its bytes, the alignment their start meets, and the
-/// exact retained backing allocation size charged to the memory ledger.
+/// Immutable warehouse storage provenance for a host [`ByteBuffer`] backing
+/// allocation.
+///
+/// Captures the BLAKE3 hash of the warehouse object path, the byte offset of
+/// the backing allocation's start within that object, and the backing
+/// allocation's base address and byte length so zero-copy sub-slices can derive
+/// their exact `(path_hash, file_offset)` in O(1) via [`buffer_storage_origin`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageOrigin {
+    /// BLAKE3 digest of the immutable warehouse object path.
+    pub(crate) path_hash: [u8; 32],
+    /// Byte offset of `base_ptr` within the warehouse object.
+    pub(crate) file_offset: u64,
+    /// Starting memory address of the underlying backing slice.
+    pub(crate) base_ptr: usize,
+    /// Byte length of the underlying backing slice.
+    pub(crate) base_len: usize,
+}
+
+/// Underlying byte storage held by a [`SegmentExternalOwner`].
+enum SegmentExternalBacking {
+    /// Shared bytes served from [`RangeCache`].
+    Bytes(Bytes),
+    /// Host buffer returned by an uncached, coalesced, or bulk Vortex read.
+    ByteBuffer(ByteBuffer),
+}
+
+/// External [`ByteBuffer`] owner pairing immutable segment bytes with their
+/// warehouse [`StorageOrigin`].
+///
+/// Attached via [`ByteBuffer::from_external_owner`] so zero-copy clones,
+/// slices, and typed Vortex buffer conversions preserve exact storage
+/// provenance without copying or pinning extra metadata tables.
+pub(crate) struct SegmentExternalOwner {
+    /// Backing byte storage kept alive for the lifetime of the [`ByteBuffer`].
+    backing: SegmentExternalBacking,
+    /// Immutable warehouse provenance of `backing`.
+    origin: StorageOrigin,
+}
+
+impl SegmentExternalOwner {
+    /// Wraps a cached [`Bytes`] segment with its warehouse [`StorageOrigin`].
+    #[must_use]
+    pub(crate) const fn from_bytes(bytes: Bytes, origin: StorageOrigin) -> Self {
+        Self {
+            backing: SegmentExternalBacking::Bytes(bytes),
+            origin,
+        }
+    }
+
+    /// Wraps a host [`ByteBuffer`] read with its warehouse [`StorageOrigin`].
+    #[must_use]
+    pub(crate) const fn from_byte_buffer(buffer: ByteBuffer, origin: StorageOrigin) -> Self {
+        Self {
+            backing: SegmentExternalBacking::ByteBuffer(buffer),
+            origin,
+        }
+    }
+}
+
+impl AsRef<[u8]> for SegmentExternalOwner {
+    /// Borrows the immutable backing segment bytes without copying while
+    /// preserving the owner allocation and storage provenance.
+    fn as_ref(&self) -> &[u8] {
+        match &self.backing {
+            SegmentExternalBacking::Bytes(bytes) => bytes.as_ref(),
+            SegmentExternalBacking::ByteBuffer(buffer) => buffer.as_slice(),
+        }
+    }
+}
+
+/// Resolved warehouse provenance `(path_hash, file_offset)` for one host
+/// buffer slice.
+pub(crate) type SegmentOrigin = ([u8; 32], u64);
+
+/// Derives the exact `(path_hash, file_offset)` of `buf` in O(1) when `buf` is
+/// backed by a [`SegmentExternalOwner`].
+///
+/// Returns `None` when `buf` has no [`SegmentExternalOwner`] backing (for
+/// example synthetic buffers or buffers copied for realignment) or when `buf`'s
+/// address range falls outside the owner's recorded `[base_ptr, base_ptr + base_len]`
+/// span.
+#[must_use]
+pub(crate) fn buffer_storage_origin(buf: &ByteBuffer) -> Option<SegmentOrigin> {
+    let owner = buf.external_owner::<SegmentExternalOwner>()?;
+    let rel = buf.as_ptr().addr().checked_sub(owner.origin.base_ptr)?;
+    if rel.checked_add(buf.len())? > owner.origin.base_len {
+        return None;
+    }
+    let file_offset = owner
+        .origin
+        .file_offset
+        .checked_add(u64::try_from(rel).ok()?)?;
+    Some((owner.origin.path_hash, file_offset))
+}
+
+/// One cached entry: its bytes, the alignment their start meets, the
+/// exact retained backing allocation size charged to the memory ledger,
+/// and optional warehouse storage provenance for O(1) downstream keying.
 #[derive(Clone)]
 struct Entry {
     /// The cached bytes, backed by a charged owner.
@@ -124,6 +221,9 @@ struct Entry {
     alignment: usize,
     /// Actual retained backing allocation bytes charged to the memory ledger.
     charged_bytes: usize,
+    /// Optional `(path_hash, file_offset)` provenance preserved from the
+    /// original warehouse read.
+    origin: Option<SegmentOrigin>,
 }
 
 /// One cached range backed by a uniquely owned [`BytesMut`] and its charge.
@@ -396,17 +496,23 @@ impl RangeCache {
     pub(crate) fn get_segment(&self, path: &Path, segment: u32) -> Option<(Bytes, usize)> {
         let key: Arc<str> = Arc::from(path.as_ref());
         self.get_segment_arc(&key, segment)
+            .map(|(bytes, alignment, _)| (bytes, alignment))
     }
 
-    /// Returns the cached bytes of Vortex segment `segment` in `path` and the
-    /// byte alignment they were stored at, counted as a hit or miss in
+    /// Returns the cached bytes of Vortex segment `segment` in `path`, the
+    /// byte alignment they were stored at, and any preserved warehouse
+    /// `(path_hash, file_offset)` provenance, counted as a hit or miss in
     /// `bifrost_range_cache_hits_total` / `bifrost_range_cache_misses_total`.
     ///
     /// Accepts a pre-shared `Arc<str>` path so per-segment lookups avoid
     /// allocating a `String` on every hit.
-    pub(crate) fn get_segment_arc(&self, path: &Arc<str>, segment: u32) -> Option<(Bytes, usize)> {
+    pub(crate) fn get_segment_arc(
+        &self,
+        path: &Arc<str>,
+        segment: u32,
+    ) -> Option<(Bytes, usize, Option<SegmentOrigin>)> {
         self.lookup(path, Span::Segment(segment))
-            .map(|entry| (entry.bytes, entry.alignment))
+            .map(|entry| (entry.bytes, entry.alignment, entry.origin))
     }
 
     /// Test convenience wrapper around [`Self::peek_segment_arc`] accepting a
@@ -527,6 +633,7 @@ impl RangeCache {
         if len > max_entry {
             return;
         }
+        let seg_origin = buffer_storage_origin(&buffer);
         let alignment = usize::from(buffer.alignment()).max(1);
         let key = (buffer.as_ptr().addr(), len);
         if let Some(owner) = self.take_staged_segment(key)
@@ -543,6 +650,7 @@ impl RangeCache {
                     bytes: cached,
                     alignment,
                     charged_bytes,
+                    origin: seg_origin,
                 },
             );
             return;
@@ -572,6 +680,7 @@ impl RangeCache {
                         bytes: cached,
                         alignment,
                         charged_bytes: charge,
+                        origin: seg_origin,
                     },
                 );
             }
@@ -581,6 +690,7 @@ impl RangeCache {
                     Span::Segment(segment),
                     mut_buf.as_slice(),
                     alignment,
+                    seg_origin,
                 );
             }
             Err(shared_buf) => {
@@ -607,6 +717,7 @@ impl RangeCache {
                                 bytes: cached,
                                 alignment,
                                 charged_bytes: charge,
+                                origin: seg_origin,
                             },
                         );
                     }
@@ -616,6 +727,7 @@ impl RangeCache {
                             Span::Segment(segment),
                             mut_bytes.as_ref(),
                             alignment,
+                            seg_origin,
                         );
                     }
                     Err(shared_bytes) => {
@@ -624,6 +736,7 @@ impl RangeCache {
                             Span::Segment(segment),
                             shared_bytes.as_ref(),
                             alignment,
+                            seg_origin,
                         );
                     }
                 }
@@ -637,7 +750,7 @@ impl RangeCache {
     #[cfg(test)]
     pub(crate) fn put_segment(&self, path: &Path, segment: u32, bytes: &[u8], alignment: usize) {
         let key: Arc<str> = Arc::from(path.as_ref());
-        self.insert_aligned_copy(&key, Span::Segment(segment), bytes, alignment);
+        self.insert_aligned_copy(&key, Span::Segment(segment), bytes, alignment, None);
     }
 
     /// Looks up one entry, counting the hit or miss.
@@ -701,6 +814,7 @@ impl RangeCache {
                 bytes: cached.clone(),
                 alignment: 1,
                 charged_bytes,
+                origin: None,
             },
         );
         cached
@@ -708,7 +822,14 @@ impl RangeCache {
 
     /// Caches a charged copy of `bytes` starting at an `alignment`-byte
     /// boundary; the padding that alignment needs is charged with it.
-    fn insert_aligned_copy(&self, path: &Arc<str>, span: Span, bytes: &[u8], alignment: usize) {
+    fn insert_aligned_copy(
+        &self,
+        path: &Arc<str>,
+        span: Span,
+        bytes: &[u8],
+        alignment: usize,
+        origin: Option<SegmentOrigin>,
+    ) {
         let max_entry = self.max_entry_bytes();
         if bytes.len() > max_entry {
             return;
@@ -739,6 +860,7 @@ impl RangeCache {
                 bytes,
                 alignment,
                 charged_bytes,
+                origin,
             },
         );
     }
@@ -1128,18 +1250,32 @@ impl std::fmt::Display for NodeMetaDisplay<'_> {
     }
 }
 
-/// Hashes one raw host buffer slice with length framing and updates `buf_count`.
+/// Hashes one host [`ByteBuffer`] into `hasher` and increments `buf_count`.
+///
+/// When `buf` is non-empty and carries warehouse [`StorageOrigin`] provenance,
+/// hashes only its 48-byte `(path_hash, file_offset, len)` identity in O(1)
+/// without scanning raw buffer bytes. Otherwise falls back to length-framed
+/// BLAKE3 content hashing over `buf.as_slice()`.
 ///
 /// Returns `false` if `buf_count` has reached [`MAX_ONPAIR_KEY_BUFFERS`].
 #[inline]
-fn hash_host_buffer(bytes: &[u8], hasher: &mut blake3::Hasher, buf_count: &mut usize) -> bool {
+fn hash_host_buffer(buf: &ByteBuffer, hasher: &mut blake3::Hasher, buf_count: &mut usize) -> bool {
     if *buf_count >= MAX_ONPAIR_KEY_BUFFERS {
         return false;
     }
     *buf_count += 1;
-    hasher.update(b"\x1dbuf:");
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
+    if !buf.is_empty()
+        && let Some((path_hash, file_offset)) = buffer_storage_origin(buf)
+    {
+        hasher.update(b"\x1dori:");
+        hasher.update(&path_hash);
+        hasher.update(&file_offset.to_le_bytes());
+        hasher.update(&(buf.len() as u64).to_le_bytes());
+    } else {
+        hasher.update(b"\x1dbuf:");
+        hasher.update(&(buf.len() as u64).to_le_bytes());
+        hasher.update(buf.as_slice());
+    }
     true
 }
 
@@ -1154,7 +1290,7 @@ fn hash_buffer_handle(
     let Some(host) = handle.as_host_opt() else {
         return false;
     };
-    hash_host_buffer(host.as_slice(), hasher, buf_count)
+    hash_host_buffer(host, hasher, buf_count)
 }
 
 /// Hashes explicit semantic metadata and host buffer bytes (zero-allocation)
@@ -1170,7 +1306,7 @@ fn hash_audited_node_metadata_and_buffers(
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fonpair:{}", NodeMetaDisplay(node));
         w.finish_frame(b"\x1cmeta");
-        hash_host_buffer(onpair.dict_bytes().as_slice(), hasher, buf_count)
+        hash_host_buffer(onpair.dict_bytes(), hasher, buf_count)
     } else if let Some(prim) = node.as_opt::<Primitive>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fprim:{:?}", prim.ptype());
@@ -1316,7 +1452,7 @@ fn hash_audited_node_metadata_and_buffers(
             NodeMetaDisplay(node),
         );
         w.finish_frame(b"\x1cmeta");
-        hash_host_buffer(host.as_slice(), hasher, buf_count)
+        hash_host_buffer(host, hasher, buf_count)
     } else if let Some(bytebool) = node.as_opt::<ByteBool>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fbytebool:meta={}", NodeMetaDisplay(node));
@@ -1433,12 +1569,12 @@ fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
     hasher.update(&(onpair.len() as u64).to_le_bytes());
     hasher.update(&[validity_tag]);
 
-    let dict_bytes = onpair.dict_bytes();
-    hasher.update(&(dict_bytes.len() as u64).to_le_bytes());
-    hasher.update(dict_bytes.as_slice());
-
     let mut node_count = 1usize;
-    let mut buf_count = 1usize;
+    let mut buf_count = 0usize;
+
+    if !hash_host_buffer(onpair.dict_bytes(), &mut hasher, &mut buf_count) {
+        return None;
+    }
 
     hasher.update(b"\x1ddict_offsets\0");
     if !hash_audited_subtree(
@@ -2770,5 +2906,258 @@ mod tests {
             codes_u16, codes_u32,
             "FastLanes U16 vs U32 unpacking of identical packed bytes must differ"
         );
+    }
+
+    /// Proves [`buffer_storage_origin`] tracks exact `(path_hash, file_offset)`
+    /// across zero-copy `slice()` calls and survives [`RangeCache`] admission
+    /// through both the staged zero-copy path and the coalesced sub-slice
+    /// `insert_aligned_copy` path.
+    ///
+    /// # Panics
+    ///
+    /// Panics if provenance is lost, offset math drifts, or zero-copy staging
+    /// breaks when wrapped in [`SegmentExternalOwner`].
+    #[test]
+    fn range_cache_preserves_storage_origin_across_slices_staging_and_coalesced_copies() {
+        use vortex::buffer::{Alignment, BufferMut};
+
+        let cache = RangeCache::new(
+            8 * 1024 * 1024,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let path: Arc<str> = Arc::from("tenant/spans/origin.vortex");
+        let path_hash = *blake3::hash(path.as_bytes()).as_bytes();
+
+        // 1. Staged zero-copy path: prepare_segment_read followed by
+        //    ByteBuffer::from_external_owner must preserve exact pointer for
+        //    zero-copy adoption AND preserve (path_hash, file_offset).
+        let mut raw = BufferMut::<u8>::with_capacity_aligned(256, Alignment::new(64));
+        raw.extend_from_slice(&[0x5Au8; 256]);
+        let staged = cache.prepare_segment_read(raw.freeze());
+        let staged_ptr = staged.as_ptr();
+        let staged_tagged = ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer(
+                staged,
+                StorageOrigin {
+                    path_hash,
+                    file_offset: 4096,
+                    base_ptr: staged_ptr.addr(),
+                    base_len: 256,
+                },
+            ),
+            Alignment::new(64),
+        );
+        assert_eq!(staged_tagged.as_ptr(), staged_ptr);
+        assert_eq!(
+            buffer_storage_origin(&staged_tagged),
+            Some((path_hash, 4096))
+        );
+
+        // Zero-copy slice shifts file_offset by the exact relative byte offset.
+        let sub_slice = staged_tagged.slice_unaligned(32..96);
+        assert_eq!(
+            buffer_storage_origin(&sub_slice),
+            Some((path_hash, 4096 + 32))
+        );
+        drop(sub_slice);
+
+        cache.put_segment_buffer_arc(&path, 1, staged_tagged);
+        let (hit_bytes, hit_align, hit_origin) = cache
+            .get_segment_arc(&path, 1)
+            .expect("staged segment must be cached");
+        assert_eq!(
+            hit_bytes.as_ptr(),
+            staged_ptr,
+            "staged segment wrapped in SegmentExternalOwner must adopt zero-copy"
+        );
+        assert_eq!(hit_align, 64);
+        assert_eq!(hit_origin, Some((path_hash, 4096)));
+
+        // 2. Coalesced sub-slice path: slicing a larger tagged read buffer
+        //    falls through to insert_aligned_copy and must preserve the
+        //    sub-slice's exact shifted (path_hash, file_offset).
+        let mut coalesced_raw = BufferMut::<u8>::with_capacity_aligned(1024, Alignment::new(64));
+        coalesced_raw.extend_from_slice(
+            &(0usize..1024)
+                .map(|i| u8::try_from(i % 251).expect("mod 251 fits in u8"))
+                .collect::<Vec<_>>(),
+        );
+        let coalesced_buf = coalesced_raw.freeze();
+        let coalesced_ptr = coalesced_buf.as_ptr();
+        let coalesced_tagged = ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer(
+                coalesced_buf,
+                StorageOrigin {
+                    path_hash,
+                    file_offset: 8192,
+                    base_ptr: coalesced_ptr.addr(),
+                    base_len: 1024,
+                },
+            ),
+            Alignment::new(64),
+        );
+        let seg_slice = coalesced_tagged.slice_unaligned(128..384);
+        let seg_slice_ptr = seg_slice.as_ptr();
+        assert_eq!(
+            buffer_storage_origin(&seg_slice),
+            Some((path_hash, 8192 + 128))
+        );
+        cache.put_segment_buffer_arc(&path, 2, seg_slice);
+        let (copied_bytes, copied_align, copied_origin) = cache
+            .get_segment_arc(&path, 2)
+            .expect("coalesced sub-slice must be cached");
+        assert_ne!(
+            copied_bytes.as_ptr(),
+            seg_slice_ptr,
+            "shared coalesced sub-slice must copy into an isolated aligned buffer"
+        );
+        assert_eq!(copied_align, 1);
+        assert_eq!(copied_origin, Some((path_hash, 8192 + 128)));
+        assert_eq!(
+            copied_bytes.as_ref(),
+            &coalesced_tagged.as_slice()[128..384]
+        );
+
+        // 3. Synthetic untagged buffer returns None from buffer_storage_origin.
+        let untagged = ByteBuffer::copy_from([1u8, 2, 3, 4]);
+        assert_eq!(buffer_storage_origin(&untagged), None);
+    }
+
+    /// Proves [`DecodedOnPairCache`] keys tagged buffers in O(1) via
+    /// [`StorageOrigin`]: two distinct buffer allocations carrying matching
+    /// `(path_hash, file_offset, len)` hit the same cached entry, distinct
+    /// `file_offset` or `path_hash` produce distinct keys even for identical
+    /// bytes, and untagged synthetic buffers continue to hit via the BLAKE3
+    /// content-hash fallback.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `StorageOrigin` keying misses across distinct allocations,
+    /// aliases distinct origins, or breaks synthetic BLAKE3 fallback hits.
+    #[test]
+    fn decoded_onpair_cache_storage_origin_keying_and_content_fallback() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::buffer::BufferHandle;
+        use vortex::dtype::{DType, Nullability};
+
+        let session = vortex::session::VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let base = make_test_onpair(77, 128, false, &mut ctx);
+        let base_view = base.as_opt::<OnPair>().expect("onpair");
+        let raw_dict = base_view.dict_bytes().as_slice().to_vec();
+
+        let build_with_dict = |dict_buf: ByteBuffer| -> VortexArrayRef {
+            OnPair::try_new(
+                DType::Utf8(Nullability::NonNullable),
+                BufferHandle::new_host(dict_buf),
+                base_view.dict_offsets().clone(),
+                base_view.codes().clone(),
+                base_view.codes_offsets().clone(),
+                base_view.uncompressed_lengths().clone(),
+                Validity::NonNullable,
+            )
+            .expect("onpair")
+            .into_array()
+        };
+
+        let tag_buf = |bytes: &[u8], path_hash: [u8; 32], file_offset: u64| -> ByteBuffer {
+            let owned = ByteBuffer::copy_from(bytes);
+            let alignment = owned.alignment();
+            let base_ptr = owned.as_ptr().addr();
+            let base_len = owned.len();
+            ByteBuffer::from_external_owner(
+                SegmentExternalOwner::from_byte_buffer(
+                    owned,
+                    StorageOrigin {
+                        path_hash,
+                        file_offset,
+                        base_ptr,
+                        base_len,
+                    },
+                ),
+                alignment,
+            )
+        };
+
+        let path_a = *blake3::hash(b"tenant/a.vortex").as_bytes();
+        let path_b = *blake3::hash(b"tenant/b.vortex").as_bytes();
+
+        // Two distinct allocations with identical (path_hash, file_offset, len)
+        // simulate Cold read -> Hot 1 RangeCache hit.
+        let dict_cold = tag_buf(&raw_dict, path_a, 16_384);
+        let dict_hot1 = tag_buf(&raw_dict, path_a, 16_384);
+        assert_ne!(
+            dict_cold.as_ptr(),
+            dict_hot1.as_ptr(),
+            "Cold and Hot 1 buffers must be distinct allocations"
+        );
+        let arr_cold = build_with_dict(dict_cold);
+        let arr_hot1 = build_with_dict(dict_hot1);
+
+        // Distinct file_offset and distinct path_hash with identical bytes must
+        // produce distinct keys, proving StorageOrigin (not raw bytes) is hashed.
+        let arr_other_offset = build_with_dict(tag_buf(&raw_dict, path_a, 32_768));
+        let arr_other_path = build_with_dict(tag_buf(&raw_dict, path_b, 16_384));
+
+        // Synthetic untagged buffers with identical bytes hit via BLAKE3 fallback.
+        let arr_synth_1 = build_with_dict(ByteBuffer::copy_from(raw_dict.as_slice()));
+        let arr_synth_2 = build_with_dict(ByteBuffer::copy_from(raw_dict.as_slice()));
+
+        let key_cold = extract_onpair_key(&arr_cold).expect("key cold");
+        let key_hot1 = extract_onpair_key(&arr_hot1).expect("key hot1");
+        let key_other_offset = extract_onpair_key(&arr_other_offset).expect("key other offset");
+        let key_other_path = extract_onpair_key(&arr_other_path).expect("key other path");
+        let key_synth_1 = extract_onpair_key(&arr_synth_1).expect("key synth 1");
+        let key_synth_2 = extract_onpair_key(&arr_synth_2).expect("key synth 2");
+
+        assert_eq!(key_cold, key_hot1);
+        assert_ne!(key_cold, key_other_offset);
+        assert_ne!(key_cold, key_other_path);
+        assert_ne!(key_other_offset, key_other_path);
+        assert_eq!(key_synth_1, key_synth_2);
+        assert_ne!(key_cold, key_synth_1);
+
+        let cache = DecodedOnPairCache::new(16 * 1024 * 1024, None);
+        let d_cold = cache
+            .get_or_try_build(&arr_cold, &mut ctx)
+            .expect("cold")
+            .expect("onpair");
+        let d_hot1 = cache
+            .get_or_try_build(&arr_hot1, &mut ctx)
+            .expect("hot1")
+            .expect("onpair");
+        assert!(
+            Arc::ptr_eq(&d_cold, &d_hot1),
+            "Cold -> Hot 1 must hit via StorageOrigin across distinct allocations"
+        );
+
+        let d_other_offset = cache
+            .get_or_try_build(&arr_other_offset, &mut ctx)
+            .expect("other offset")
+            .expect("onpair");
+        assert!(!Arc::ptr_eq(&d_cold, &d_other_offset));
+
+        let d_other_path = cache
+            .get_or_try_build(&arr_other_path, &mut ctx)
+            .expect("other path")
+            .expect("onpair");
+        assert!(!Arc::ptr_eq(&d_cold, &d_other_path));
+
+        let d_synth_1 = cache
+            .get_or_try_build(&arr_synth_1, &mut ctx)
+            .expect("synth 1")
+            .expect("onpair");
+        let d_synth_2 = cache
+            .get_or_try_build(&arr_synth_2, &mut ctx)
+            .expect("synth 2")
+            .expect("onpair");
+        assert!(
+            Arc::ptr_eq(&d_synth_1, &d_synth_2),
+            "untagged synthetic buffers must still hit via BLAKE3 content fallback"
+        );
+        assert_eq!(cache.entry_count(), 4);
     }
 }

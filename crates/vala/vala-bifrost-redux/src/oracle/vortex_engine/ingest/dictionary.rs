@@ -371,7 +371,6 @@ impl PendingDictPreAgg {
                     }
                 }
                 BorrowedDict::Compressed(comp) => {
-                    let cached_hashes = comp.entry_hashes();
                     for c in 0..dict_len {
                         let cnt = self.dict_counts[c];
                         if cnt == 0 {
@@ -383,11 +382,9 @@ impl PendingDictPreAgg {
                         self.active_codes.push(c32);
                         let (gs, h) = if all_valid || validity.value(c) {
                             let tok = comp.token_bytes_at(c);
-                            let h = cached_hashes
-                                .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                             (
                                 GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
-                                h,
+                                hash_opt_bytes(hasher, Some(tok)),
                             )
                         } else {
                             (GermanStr::NULL, null_hash)
@@ -418,18 +415,15 @@ impl PendingDictPreAgg {
                     }
                 }
                 BorrowedDict::Compressed(comp) => {
-                    let cached_hashes = comp.cached_hashes_if_ready();
                     for (aidx, &c32) in self.active_codes.iter().enumerate() {
                         let c = c32 as usize;
                         let cnt = self.dict_counts[c];
                         self.dict_counts[c] = 0;
                         let (gs, h) = if all_valid || validity.value(c) {
                             let tok = comp.token_bytes_at(c);
-                            let h = cached_hashes
-                                .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                             (
                                 GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
-                                h,
+                                hash_opt_bytes(hasher, Some(tok)),
                             )
                         } else {
                             (GermanStr::NULL, null_hash)
@@ -706,20 +700,13 @@ impl PendingDictPreAgg {
                 }
             }
             BorrowedDict::Compressed(comp) => {
-                let cached_hashes = if self.active_cids.len().saturating_mul(4) >= comp.len() {
-                    comp.entry_hashes()
-                } else {
-                    comp.cached_hashes_if_ready()
-                };
                 for (slot, &cid) in self.active_cids.iter().enumerate() {
                     let c = cid as usize;
                     let (gs, h) = if all_valid || validity.value(c) {
                         let tok = comp.token_bytes_at(c);
-                        let h = cached_hashes
-                            .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                         (
                             GermanStr::from_compressed_dict_entry(tok, dict_slot, cid),
-                            h,
+                            hash_opt_bytes(hasher, Some(tok)),
                         )
                     } else {
                         (GermanStr::NULL, null_hash)

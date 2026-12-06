@@ -37,7 +37,7 @@ pub const ORACLE_DATAFUSION_REVISION: &str = "2d7d592bfdbfabbaabe91feb5ffe2123d2
 /// encoding, whose meaning changes with that build as `DataFusion`'s does
 /// with its own. It must equal the `vortex-datafusion` revision in the
 /// workspace manifest.
-pub const ORACLE_VORTEX_REVISION: &str = "abd79986d482c898c92631575abccc0f9a19ace6";
+pub const ORACLE_VORTEX_REVISION: &str = "e89ccbbbb9eb136ba4a05107cdeaa318c37981fa";
 
 /// Commits `revision` and [`ORACLE_VORTEX_REVISION`], each length-prefixed,
 /// to a peer digest.

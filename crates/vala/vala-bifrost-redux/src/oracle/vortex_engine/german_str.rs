@@ -55,10 +55,6 @@ const MAX_ARENA_ID: usize = (1usize << 15) - 1;
 /// Maximum dictionary slot index encodable in the 31-bit dict-slot field.
 const MAX_DICT_SLOT: usize = (1usize << 31) - 1;
 
-/// Maximum `OnPair` dictionary row count eligible for lazy per-entry hash
-/// caching on [`CompressedOnPairDict`] (at most 2 MiB per cached dictionary).
-const MAX_CACHED_HASH_DICT_LEN: usize = 262_144;
-
 /// Compact 2-byte per-token delimiter classification for [`CompressedOnPairDict`].
 ///
 /// Bit 15 records whether the token contains `b'\n'`; bits `0..15` store either
@@ -594,11 +590,6 @@ pub(crate) struct CompressedOnPairDict {
     /// presence), computed once on first prefix-delimiter extraction and reused
     /// across workers and hot queries.
     token_delim_meta: OnceLock<Box<[TokenDelimMeta]>>,
-    /// Lazily computed per-row 64-bit hashes of compressed token bytes using
-    /// [`BYTE_HASHER_SEED`] (and [`STR_NULL_HASH`] for nulls), populated only
-    /// when `self.len() <= MAX_CACHED_HASH_DICT_LEN` and reused across workers
-    /// and hot queries.
-    cached_hashes: OnceLock<Box<[u64]>>,
     /// Zero-copy unpacked `u16` token codes covering all rows.
     codes: Buffer<u16>,
     /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
@@ -727,7 +718,6 @@ impl CompressedOnPairDict {
             dict_offsets,
             dict_fingerprint: OnceLock::new(),
             token_delim_meta: OnceLock::new(),
-            cached_hashes: OnceLock::new(),
             codes,
             token_bytes,
             codes_offsets,
@@ -879,47 +869,6 @@ impl CompressedOnPairDict {
         })
     }
 
-    /// Returns the lazily computed per-row 64-bit hashes of compressed `OnPair`
-    /// token bytes (using [`BYTE_HASHER_SEED`] and [`STR_NULL_HASH`] for nulls),
-    /// or `None` when `self.len() > MAX_CACHED_HASH_DICT_LEN`.
-    ///
-    /// Computed once per immutable [`CompressedOnPairDict`] and reused across
-    /// workers and hot queries in [`DecodedOnPairCache`]. Its byte budget is
-    /// pre-charged in [`Self::allocated_bytes`].
-    #[inline]
-    pub(crate) fn entry_hashes(&self) -> Option<&[u64]> {
-        if self.len() > MAX_CACHED_HASH_DICT_LEN {
-            return None;
-        }
-        Some(self.cached_hashes.get_or_init(|| {
-            let n = self.len();
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            let all_valid = self.all_valid();
-            let mut hashes = Vec::with_capacity(n);
-            if all_valid {
-                for i in 0..n {
-                    hashes.push(hasher.hash_bytes(self.token_bytes_at(i)));
-                }
-            } else {
-                for i in 0..n {
-                    if self.is_valid(i) {
-                        hashes.push(hasher.hash_bytes(self.token_bytes_at(i)));
-                    } else {
-                        hashes.push(STR_NULL_HASH);
-                    }
-                }
-            }
-            hashes.into_boxed_slice()
-        }))
-    }
-
-    /// Returns the cached per-row compressed token hashes if already populated,
-    /// without triggering full-dictionary hashing on sparse probes.
-    #[inline]
-    pub(crate) fn cached_hashes_if_ready(&self) -> Option<&[u64]> {
-        self.cached_hashes.get().map(Box::as_ref)
-    }
-
     /// Returns the decoded byte length of `row` without copying token bytes.
     ///
     /// # Panics
@@ -1053,7 +1002,7 @@ impl CompressedOnPairDict {
 
     /// Estimates heap bytes retained by this unpacked dictionary view, including
     /// any materialized validity bit-buffer and the bounded budget for lazily
-    /// initialized per-token delimiter metadata and per-row compressed hashes.
+    /// initialized per-token delimiter metadata.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let mask_bytes = match &self.validity {
@@ -1072,18 +1021,12 @@ impl CompressedOnPairDict {
         let token_delim_bytes = self
             .num_tokens()
             .saturating_mul(size_of::<TokenDelimMeta>());
-        let cached_hash_bytes = if self.len() <= MAX_CACHED_HASH_DICT_LEN {
-            self.len().saturating_mul(size_of::<u64>())
-        } else {
-            0
-        };
         codes_bytes
             .saturating_add(self.codes_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dict_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dict_bytes.len())
             .saturating_add(mask_bytes)
             .saturating_add(token_delim_bytes)
-            .saturating_add(cached_hash_bytes)
     }
 }
 
@@ -2115,88 +2058,5 @@ mod tests {
                 );
             });
         }
-    }
-
-    /// Verifies [`CompressedOnPairDict::entry_hashes`] computes exact
-    /// [`BYTE_HASHER_SEED`] hashes lazily once (including [`STR_NULL_HASH`] for
-    /// nulls), reuses the cached slice on repeated calls, and releases its
-    /// governed [`MetadataReservation`] when dropped.
-    ///
-    /// # Panics
-    ///
-    /// Panics if hash parity, pointer stability, or memory-root release fails.
-    #[test]
-    fn cached_hashes_lazy_parity_and_governed_reservation_release_on_drop() {
-        let mut owned: Vec<Option<String>> = Vec::with_capacity(128);
-        for i in 0..128 {
-            if i % 9 == 0 {
-                owned.push(None);
-            } else {
-                owned.push(Some(format!(
-                    "https://www.host-{:02}.example.net/path/{i:04}?k=v",
-                    i % 13
-                )));
-            }
-        }
-        let refs: Vec<Option<&str>> = owned.iter().map(|o| o.as_deref()).collect();
-        let mut dict = make_onpair_dict(&refs);
-
-        let oracle = crate::resources::OracleResources::for_test();
-        let idle_bytes = oracle
-            .snapshot()
-            .expect("snapshot")
-            .oracle_memory_used_bytes;
-        let charged = dict.allocated_bytes();
-        assert!(
-            charged
-                >= dict.len() * size_of::<u64>() + dict.num_tokens() * size_of::<TokenDelimMeta>(),
-            "allocated_bytes must pre-charge cached_hashes and token_delim_meta"
-        );
-        let reservation = oracle
-            .metadata()
-            .try_reserve_metadata(charged)
-            .expect("reserve metadata");
-        dict.attach_cache_reservation(reservation);
-
-        assert!(
-            dict.cached_hashes_if_ready().is_none(),
-            "cached_hashes must remain unpopulated before first entry_hashes call"
-        );
-        let hashes_first = dict.entry_hashes().expect("within cached hash limit");
-        let hashes_second = dict.entry_hashes().expect("within cached hash limit");
-        assert!(
-            std::ptr::eq(hashes_first.as_ptr(), hashes_second.as_ptr()),
-            "repeated entry_hashes calls must reuse the same cached slice"
-        );
-        assert!(dict.cached_hashes_if_ready().is_some());
-
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        for (i, expected_opt) in refs.iter().enumerate() {
-            let expected_hash = if expected_opt.is_some() {
-                hash_opt_bytes(&hasher, Some(dict.token_bytes_at(i)))
-            } else {
-                STR_NULL_HASH
-            };
-            assert_eq!(hashes_first[i], expected_hash, "hash mismatch at row {i}");
-        }
-
-        let peak_bytes = oracle
-            .snapshot()
-            .expect("snapshot")
-            .oracle_memory_used_bytes;
-        assert!(
-            peak_bytes >= idle_bytes.saturating_add(charged),
-            "governed metadata reservation must remain active while dict is alive"
-        );
-
-        drop(dict);
-        let after_drop = oracle
-            .snapshot()
-            .expect("snapshot")
-            .oracle_memory_used_bytes;
-        assert_eq!(
-            after_drop, idle_bytes,
-            "dropping CompressedOnPairDict must release its governed MetadataReservation"
-        );
     }
 }

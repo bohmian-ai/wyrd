@@ -6744,14 +6744,15 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
     );
 }
 
-/// Verifies that both [`IngestSwwcStage`] and [`IngestRleSwwcStage`] flush
-/// every row — including partial-burst remainders of size 1, 2, and 3 across
-/// all 32 partitions — with zero lost rows before handoff.
+/// Verifies that [`IngestSwwcStage`], [`IngestRleSwwcStage`], and
+/// [`IngestSwwcRunStage`] flush every row — including partial-burst remainders
+/// of size 1, 2, and 3 across all 32 partitions — with zero lost rows before
+/// handoff.
 #[test]
 fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
     use super::agg_state::{AggKind, ScatterSpec};
     use super::german_str::{StrStore, mix_u128};
-    use super::ingest::{IngestRleSwwcStage, IngestSwwcStage, WorkerKeyState};
+    use super::ingest::{IngestRleSwwcStage, IngestSwwcRunStage, IngestSwwcStage, WorkerKeyState};
 
     let aggs = vec![AggKind::CountStar];
     let spec = ScatterSpec::build(&aggs);
@@ -6818,6 +6819,48 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
     assert_eq!(
         actual_counts, expected_counts,
         "IngestRleSwwcStage counts must match exactly including partial bursts"
+    );
+
+    // 3. Pre-collapsed IngestSwwcRunStage with 1-register RLE + partial bursts.
+    let mut run_state = WorkerKeyState::<u128>::new(&aggs, &spec, false);
+    let mut run_stage = IngestSwwcRunStage::<u128>::new();
+    let mut prev_k: Option<(u128, u64)> = None;
+    let mut run_len = 0u16;
+    for i in 0u128..193 {
+        let run = (i % 5) + 1;
+        let k = (i % 73) + 1000;
+        for _ in 0..run {
+            if let Some((pk, _)) = prev_k
+                && pk == k
+                && run_len < u16::MAX
+            {
+                run_len += 1;
+            } else {
+                if let Some((pk, ph)) = prev_k {
+                    run_stage.push_run(pk, ph, run_len, &mut run_state);
+                }
+                prev_k = Some((k, mix_u128(k)));
+                run_len = 1;
+            }
+        }
+    }
+    if let Some((pk, ph)) = prev_k {
+        run_stage.push_run(pk, ph, run_len, &mut run_state);
+    }
+    run_stage.flush(&mut run_state);
+    let run_finished = run_state.finish(0, &aggs);
+    let mut run_actual: std::collections::HashMap<u128, u64> = std::collections::HashMap::new();
+    for blocks in &run_finished.scattered {
+        for sp in blocks {
+            assert_eq!(sp.keys.len(), sp.run_lens.len());
+            for (&k, &rl) in sp.keys.iter().zip(sp.run_lens.iter()) {
+                *run_actual.entry(k).or_insert(0) += u64::from(rl);
+            }
+        }
+    }
+    assert_eq!(
+        run_actual, expected_counts,
+        "IngestSwwcRunStage counts must match exactly including final run and partial bursts"
     );
 }
 
@@ -7646,11 +7689,10 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
     );
 }
 
-/// Verifies `DistinctWorkerStream` 4K direct-mapped `(K, V)` dedup filter,
-/// stack-resident `DistinctSwwcStage` partial-burst flush completeness, and
-/// `clear_dedup_cache()` memory release.
+/// Verifies `DistinctWorkerStream` 1-register consecutive-run dedup and
+/// stack-resident `DistinctSwwcStage` partial-burst flush completeness.
 #[test]
-fn distinct_worker_stream_dedup_filter_and_swwc_flush_completeness() {
+fn distinct_worker_stream_consecutive_dedup_and_swwc_flush_completeness() {
     use std::collections::HashSet;
 
     use super::count_distinct::{DistinctSwwcStage, DistinctWorkerStream};
@@ -7661,39 +7703,29 @@ fn distinct_worker_stream_dedup_filter_and_swwc_flush_completeness() {
     assert_eq!(stream.allocated_bytes(), 0);
 
     // Push 1..=5 distinct pairs per group across 64 groups, repeating each
-    // non-consecutively 6 times so both partial SWWC bursts (1, 2, 3, 4, 5)
-    // and the 4K direct-mapped dedup filter are exercised.
+    // pair consecutively 4 times so both partial SWWC bursts (1, 2, 3, 4, 5)
+    // and 1-register consecutive-run deduplication are exercised.
     let mut expected: HashSet<(u32, i64)> = HashSet::new();
     let mut total_pushes = 0usize;
     {
         let mut stage = DistinctSwwcStage::<u32, i64>::new();
-        for round in 0..6 {
-            for g in 0u32..64 {
-                let gh = mix_u64(u64::from(g));
-                let vals_for_g = (g % 5) + 1; // 1, 2, 3, 4, 5 distinct values
-                for v_off in 0..vals_for_g {
-                    let val = i64::from(g) * 100 + i64::from(v_off);
-                    // Non-consecutive order across rounds guarantees 1-register
-                    // `last` misses while the 4K direct-mapped filter hits!
+        for g in 0u32..64 {
+            let gh = mix_u64(u64::from(g));
+            let vals_for_g = (g % 5) + 1; // 1, 2, 3, 4, 5 distinct values
+            for v_off in 0..vals_for_g {
+                let val = i64::from(g) * 100 + i64::from(v_off);
+                for _ in 0..4 {
                     stage.push(g, gh, val, 0, &empty_store, &mut stream);
-                    if round == 0 {
-                        expected.insert((g, val));
-                    }
                     total_pushes += 1;
                 }
+                expected.insert((g, val));
             }
         }
         stage.flush(&mut stream);
     }
 
-    let bytes_with_filter = stream.allocated_bytes();
-    assert!(bytes_with_filter > 0);
+    assert!(stream.allocated_bytes() > 0);
     stream.clear_dedup_cache();
-    let bytes_without_filter = stream.allocated_bytes();
-    assert!(
-        bytes_without_filter < bytes_with_filter,
-        "clear_dedup_cache must release the 4K dedup filter"
-    );
 
     let finished = stream.finish(0);
     let mut actual_pairs = Vec::new();
@@ -7702,23 +7734,24 @@ fn distinct_worker_stream_dedup_filter_and_swwc_flush_completeness() {
             actual_pairs.extend(block);
         }
     }
-    assert!(
-        actual_pairs.len() < total_pushes / 2,
-        "4K dedup filter must drop repeat pairs: emitted={} vs pushes={}",
+    assert_eq!(
+        actual_pairs.len(),
+        expected.len(),
+        "1-register consecutive dedup must collapse consecutive duplicates: emitted={} vs pushes={}",
         actual_pairs.len(),
         total_pushes
     );
     let actual_set: HashSet<(u32, i64)> = actual_pairs.into_iter().collect();
     assert_eq!(
         actual_set, expected,
-        "SWWC flush + dedup filter must preserve every unique (K, V) pair"
+        "SWWC flush + consecutive dedup must preserve every unique (K, V) pair"
     );
 }
 
 /// Verifies end-to-end `COUNT(DISTINCT)` `Final` parity on `i32`, `i64`, and
 /// `Utf8` (`GermanStr`, including compressed `OnPair` dictionaries exercising
-/// `redecode_compressed` invalidation of the 4K dedup filter) for both global
-/// and grouped queries, leaving `pool.reserved() == 0`.
+/// `redecode_compressed`) for both global and grouped queries, leaving
+/// `pool.reserved() == 0`.
 #[tokio::test]
 async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
     let schema = Arc::new(Schema::new(vec![

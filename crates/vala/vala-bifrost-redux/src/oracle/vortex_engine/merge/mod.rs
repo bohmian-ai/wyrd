@@ -869,11 +869,13 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
-    let use_two_level = total_rows > thresholds.two_level
-        || (scatter_spec.cols.is_empty() && total_rows > thresholds.leaf_128);
-    if use_two_level && scatter_spec.cols.is_empty() {
-        // 2-level zero-column flat-slab radix split (`16 -> 8` = 128 leaves above
-        // `thresholds.leaf_128`, or `16 -> 16` = 256 leaves above `thresholds.two_level`):
+    let has_rle = inp.scattered.iter().any(|s| !s.run_lens.is_empty());
+    let use_flat_slab = scatter_spec.cols.is_empty() && !has_rle && size_of::<K>() <= 16;
+    let use_two_level =
+        total_rows > thresholds.two_level || (use_flat_slab && total_rows > thresholds.leaf_128);
+    if use_two_level && use_flat_slab {
+        // 2-level non-RLE narrow fixed-key flat-slab radix split (`16 -> 8` = 128 leaves
+        // above `thresholds.leaf_128`, or `16 -> 16` = 256 leaves above `thresholds.two_level`):
         // each pass touches <= 16 streams (100% L1 DTLB resident) with 1 contiguous slab.
         let pass2_fanout = if total_rows > thresholds.two_level {
             MERGE_TWO_LEVEL_FANOUT
@@ -1046,8 +1048,9 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 outer_bytes = outer_bytes.saturating_sub(leaf_bytes_this);
             }
         }
-    } else if scatter_spec.cols.is_empty() {
-        // 1-pass L2-resident 64-way contiguous flat-slab scatter (1 allocation, zero reallocs).
+    } else if use_flat_slab {
+        // 1-pass L2-resident 64-way contiguous flat-slab scatter for non-RLE
+        // narrow fixed-width keys (1 allocation, zero reallocs).
         let topk_init = executor.topk_bytes();
         let mut flat = scatter_into_flat_slab(
             RadixScatterInput {

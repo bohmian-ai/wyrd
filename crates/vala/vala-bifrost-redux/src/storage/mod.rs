@@ -18,7 +18,8 @@ use wyrd_storage::CloudStore;
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 use crate::storage::footer_cache::FooterCache;
 pub(crate) use crate::storage::range_cache::{
-    DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
+    DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache, SegmentExternalOwner,
+    StorageOrigin,
 };
 
 pub use crate::storage::error::BifrostStorageError;

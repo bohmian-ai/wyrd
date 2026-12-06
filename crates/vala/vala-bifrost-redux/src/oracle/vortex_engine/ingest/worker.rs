@@ -18,7 +18,7 @@ use super::{INGEST_L2_MAX_ENTRIES, SegmentWorkBufs};
 
 /// Fixed-width integer [`GroupKey`] supporting static extraction from packed
 /// `u128` words and register-only hashing.
-pub(crate) trait FixedIntKey: GroupKey {
+pub(crate) trait FixedIntKey: GroupKey + Eq {
     /// Extracts `Self` from a packed `u128` key word.
     fn from_u128_word(word: u128) -> Self;
 
@@ -109,6 +109,65 @@ impl<K: GroupKey> IngestSwwcStage<K> {
             let n = usize::from(cnt);
             if n > 0 {
                 state.push_scatter_keys_burst(p, &self.buf[p][..n]);
+            }
+        }
+    }
+}
+
+/// Stack-resident 32-way SWWC staging buffer for pre-collapsed `(key, run_len)`
+/// RLE runs, flushing [`INGEST_SWWC_BURST`]-entry bursts directly into
+/// [`WorkerKeyState::push_scatter_rle_burst`] with zero per-bucket equality
+/// checks.
+pub(crate) struct IngestSwwcRunStage<K: GroupKey> {
+    /// Per-partition staged keys (`32 × 4`).
+    buf: [[K; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+    /// Per-partition staged RLE run lengths (`32 × 4`).
+    rle_lens: [[u16; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+    /// Number of staged entries in each partition (`0..INGEST_SWWC_BURST`).
+    lens: [u8; NUM_PARTITIONS],
+}
+
+impl<K: GroupKey> IngestSwwcRunStage<K> {
+    /// Creates an empty stack-resident [`IngestSwwcRunStage`].
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [[K::ZERO; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+            rle_lens: [[0; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+            lens: [0; NUM_PARTITIONS],
+        }
+    }
+
+    /// Stages one pre-collapsed `(key, run_len)` run routed by `hash`, flushing
+    /// a full [`INGEST_SWWC_BURST`]-entry burst to `state` when the slot fills.
+    #[inline]
+    pub(crate) fn push_run(
+        &mut self,
+        key: K,
+        hash: u64,
+        run_len: u16,
+        state: &mut WorkerKeyState<K>,
+    ) {
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let cur = usize::from(self.lens[p]);
+        self.buf[p][cur] = key;
+        self.rle_lens[p][cur] = run_len;
+        if cur + 1 == INGEST_SWWC_BURST {
+            state.push_scatter_rle_burst(p, &self.buf[p], &self.rle_lens[p]);
+            self.lens[p] = 0;
+        } else {
+            self.lens[p] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+
+    /// Flushes all partial-burst remainders into `state`.
+    #[inline]
+    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
+        for (p, &cnt) in self.lens.iter().enumerate() {
+            let n = usize::from(cnt);
+            if n > 0 {
+                state.push_scatter_rle_burst(p, &self.buf[p][..n], &self.rle_lens[p][..n]);
             }
         }
     }

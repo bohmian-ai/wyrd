@@ -48,10 +48,6 @@ pub(crate) const DISTINCT_PARTITIONS: usize = 32;
 /// Fixed block capacity for zero-realloc Phase 1 chunked distinct streams.
 const DISTINCT_BLOCK_CAP: usize = 8_192;
 
-/// Number of entries in each worker's L1/L2-resident direct-mapped `(K, V)`
-/// deduplication filter (power of two).
-const DISTINCT_FILTER_SIZE: usize = 4_096;
-
 /// Stack-resident SWWC burst width per distinct radix partition (`32 × 4`).
 const DISTINCT_SWWC_BURST: usize = 4;
 
@@ -78,16 +74,12 @@ pub(crate) trait DistinctValue: Copy + Send + Sync + 'static {
     /// `mix_u64`; `true` for variable-length [`HashedGermanStr`].
     const STORES_HASH: bool = false;
 
-    /// Zero/placeholder value used to initialize stack SWWC staging and
-    /// direct-mapped dedup filter slots without `unsafe`.
+    /// Zero/placeholder value used to initialize stack SWWC staging slots
+    /// without `unsafe`.
     const ZERO: Self;
 
     /// Computes the 64-bit hash of `self` consistently with `hasher`.
     fn hash_val(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
-
-    /// Computes a fast 64-bit hash of `self` for indexing the worker-local
-    /// direct-mapped dedup filter without touching string storage.
-    fn filter_hash(self, precomputed_hash: u64) -> u64;
 
     /// Returns `true` when `self` and `other` represent the same distinct value.
     fn eq_val(self, other: Self, store: &StrStore<'_>) -> bool;
@@ -101,10 +93,6 @@ impl DistinctValue for i32 {
 
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
-        mix_u64(u64::from(self.cast_unsigned()))
-    }
-    #[inline]
-    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         mix_u64(u64::from(self.cast_unsigned()))
     }
     #[inline]
@@ -122,10 +110,6 @@ impl DistinctValue for i64 {
 
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
-        mix_u64(self.cast_unsigned())
-    }
-    #[inline]
-    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         mix_u64(self.cast_unsigned())
     }
     #[inline]
@@ -147,10 +131,6 @@ impl DistinctValue for HashedGermanStr {
 
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
-        self.hash
-    }
-    #[inline]
-    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         self.hash
     }
     #[inline]
@@ -197,21 +177,6 @@ impl DistinctValKind {
     }
 }
 
-/// One entry in a worker's 4,096-slot direct-mapped `(K, V)` dedup filter.
-///
-/// Overwriting a slot never requires eviction: the displaced pair was already
-/// scattered on its first insertion, so this cache only filters repeat pairs
-/// in L1/L2 before touching radix scatter buffers.
-#[derive(Clone, Copy)]
-struct DedupFilterSlot<K, V> {
-    /// `true` once this slot holds a previously scattered `(key, val)` pair.
-    occupied: bool,
-    /// Cached group key.
-    key: K,
-    /// Cached distinct value.
-    val: V,
-}
-
 /// Stack-resident 32-way software write-combining (SWWC) staging buffer for
 /// [`DistinctWorkerStream`], flushing [`DISTINCT_SWWC_BURST`]-entry bursts per
 /// radix partition to reduce write-stream TLB/cacheline thrashing.
@@ -232,10 +197,9 @@ impl<K: GroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
         }
     }
 
-    /// Deduplicates `(group_key, val)` against `stream`'s 1-register RLE cache
-    /// and 4,096-entry direct-mapped filter, staging surviving pairs into the
-    /// partition's SWWC slot and flushing full [`DISTINCT_SWWC_BURST`] bursts
-    /// into `stream`.
+    /// Deduplicates `(group_key, val)` against `stream`'s 1-register consecutive-run
+    /// cache, staging surviving pairs into the partition's SWWC slot and flushing
+    /// full [`DISTINCT_SWWC_BURST`] bursts into `stream`.
     #[inline]
     pub(crate) fn push(
         &mut self,
@@ -253,24 +217,6 @@ impl<K: GroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
             return;
         }
         stream.last = Some((group_key, val));
-        let vh = val.filter_hash(val_hash);
-        let pair_hash = if stream.is_global {
-            vh
-        } else {
-            group_hash ^ vh.rotate_left(17)
-        };
-        let filter = stream.ensure_filter();
-        let fidx = usize::try_from(pair_hash & ((DISTINCT_FILTER_SIZE - 1) as u64))
-            .expect("filter index fits in usize");
-        let slot = &mut filter[fidx];
-        if slot.occupied && slot.key.eq_key(group_key, store) && slot.val.eq_val(val, store) {
-            return;
-        }
-        *slot = DedupFilterSlot {
-            occupied: true,
-            key: group_key,
-            val,
-        };
 
         let part_hash = if stream.is_global {
             val_hash
@@ -302,16 +248,14 @@ impl<K: GroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
 }
 
 /// One Phase 1 worker's isolated `COUNT(DISTINCT)` stream for a single aggregate
-/// and concrete compact value type `V`, using a 4,096-entry direct-mapped
-/// `(K, V)` dedup filter, stack-resident SWWC staging, and fixed-capacity
-/// 8,192-entry blocks for zero doubling reallocations.
+/// and concrete compact value type `V`, using 1-register consecutive-run dedup,
+/// stack-resident SWWC staging, and fixed-capacity 8,192-entry blocks for zero
+/// doubling reallocations.
 pub(crate) struct DistinctWorkerStream<K: GroupKey, V: DistinctValue> {
     /// Whether this stream is for a global (`Empty` key) `COUNT(DISTINCT)`.
     is_global: bool,
     /// 1-register consecutive-run deduplication register.
     last: Option<(K, V)>,
-    /// Lazily allocated 4,096-entry direct-mapped `(K, V)` dedup filter.
-    dedup_filter: Vec<DedupFilterSlot<K, V>>,
     /// Completed fixed-capacity blocks per distinct partition.
     completed_parts: [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS],
     /// Active fixed-capacity block per distinct partition (lazily allocated on first push).
@@ -325,26 +269,9 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         Self {
             is_global,
             last: None,
-            dedup_filter: Vec::new(),
             completed_parts: std::array::from_fn(|_| Vec::new()),
             active_parts: std::array::from_fn(|_| Vec::new()),
         }
-    }
-
-    /// Lazily allocates and returns the 4,096-entry direct-mapped dedup filter.
-    #[inline]
-    fn ensure_filter(&mut self) -> &mut [DedupFilterSlot<K, V>] {
-        if self.dedup_filter.is_empty() {
-            self.dedup_filter.resize(
-                DISTINCT_FILTER_SIZE,
-                DedupFilterSlot {
-                    occupied: false,
-                    key: K::ZERO,
-                    val: V::ZERO,
-                },
-            );
-        }
-        &mut self.dedup_filter
     }
 
     /// Appends a burst of `(K, V)` pairs to partition `part_idx`, rolling a new
@@ -362,15 +289,14 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         active.extend_from_slice(pairs);
     }
 
-    /// Releases the worker-local dedup filter and 1-register RLE cache (called
-    /// before compressed-string redecoding and at end of worker ingest).
+    /// Clears the 1-register consecutive-run dedup cache (called before
+    /// compressed-string redecoding and at end of worker ingest).
     pub(crate) fn clear_dedup_cache(&mut self) {
         self.last = None;
-        self.dedup_filter = Vec::new();
     }
 
     /// Returns total heap bytes reserved across all `DISTINCT_PARTITIONS`
-    /// partition block lists and the worker-local dedup filter.
+    /// partition block lists.
     pub(crate) fn allocated_bytes(&self) -> usize {
         let completed: usize = self
             .completed_parts
@@ -383,8 +309,7 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             .iter()
             .map(|b| b.capacity() * size_of::<(K, V)>())
             .sum();
-        let filter = self.dedup_filter.capacity() * size_of::<DedupFilterSlot<K, V>>();
-        completed.saturating_add(active).saturating_add(filter)
+        completed.saturating_add(active)
     }
 
     /// Tags all arena-backed [`GermanStr`]s in all `DISTINCT_PARTITIONS`
@@ -699,7 +624,7 @@ impl<K: GroupKey> DistinctStreamAny<K> {
         Ok(())
     }
 
-    /// Releases the worker-local dedup filter and consecutive-run cache.
+    /// Clears the worker-local 1-register consecutive-run dedup cache.
     pub(crate) fn clear_dedup_cache(&mut self) {
         match self {
             Self::I32 { stream, .. } => stream.clear_dedup_cache(),

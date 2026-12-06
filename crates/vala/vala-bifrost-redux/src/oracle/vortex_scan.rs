@@ -52,7 +52,7 @@ use super::exec::{HotObjects, mark_vortex_stale};
 use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
-use crate::storage::RangeCache;
+use crate::storage::{RangeCache, SegmentExternalOwner, StorageOrigin};
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
 /// One object's Vortex reads, failing as stale when the object is gone and
@@ -71,23 +71,47 @@ struct StaleMarkingReads {
     ranges: Option<Arc<RangeCache>>,
     /// Whether newly read segments should be staged for cache admission.
     cache_writes: bool,
+    /// Precomputed BLAKE3 digest of the warehouse object path for O(1)
+    /// [`StorageOrigin`] provenance tagging on every host read.
+    path_hash: [u8; 32],
 }
 
 impl StaleMarkingReads {
     /// Stages a freshly read host buffer for zero-copy cache admission when
-    /// `ranges` is attached and `cache_writes` is enabled.
+    /// `ranges` is attached and `cache_writes` is enabled, and tags every
+    /// non-empty host buffer with its warehouse [`StorageOrigin`].
     fn wrap_read_handle(
         ranges: Option<&RangeCache>,
         cache_writes: bool,
+        path_hash: [u8; 32],
+        file_offset: u64,
         handle: BufferHandle,
     ) -> BufferHandle {
-        if !cache_writes || !handle.is_on_host() {
+        if !handle.is_on_host() {
             return handle;
         }
-        let Some(ranges) = ranges else {
-            return handle;
-        };
-        BufferHandle::new_host(ranges.prepare_segment_read(handle.unwrap_host()))
+        let mut buf = handle.unwrap_host();
+        if cache_writes && let Some(ranges) = ranges {
+            buf = ranges.prepare_segment_read(buf);
+        }
+        if !buf.is_empty() {
+            let alignment = buf.alignment();
+            let base_ptr = buf.as_ptr().addr();
+            let base_len = buf.len();
+            buf = ByteBuffer::from_external_owner(
+                SegmentExternalOwner::from_byte_buffer(
+                    buf,
+                    StorageOrigin {
+                        path_hash,
+                        file_offset,
+                        base_ptr,
+                        base_len,
+                    },
+                ),
+                alignment,
+            );
+        }
+        BufferHandle::new_host(buf)
     }
 }
 
@@ -131,11 +155,20 @@ impl VortexReadAt for StaleMarkingReads {
     ) -> BoxFuture<'static, VortexResult<BufferHandle>> {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
+        let path_hash = self.path_hash;
         self.inner
             .read_at(offset, length, alignment)
             .map(move |read| {
-                read.map(|handle| Self::wrap_read_handle(ranges.as_deref(), cache_writes, handle))
-                    .map_err(mark_vortex_stale)
+                read.map(|handle| {
+                    Self::wrap_read_handle(
+                        ranges.as_deref(),
+                        cache_writes,
+                        path_hash,
+                        offset,
+                        handle,
+                    )
+                })
+                .map_err(mark_vortex_stale)
             })
             .boxed()
     }
@@ -149,11 +182,21 @@ impl VortexReadAt for StaleMarkingReads {
     fn read_ranges(&self, requests: Arc<[ReadAtRequest]>) -> ReadAtStream {
         let ranges = self.ranges.clone();
         let cache_writes = self.cache_writes;
+        let path_hash = self.path_hash;
         self.inner
             .read_ranges(requests)
             .map(move |(request, read)| {
+                let offset = request.offset;
                 let mapped = read
-                    .map(|handle| Self::wrap_read_handle(ranges.as_deref(), cache_writes, handle))
+                    .map(|handle| {
+                        Self::wrap_read_handle(
+                            ranges.as_deref(),
+                            cache_writes,
+                            path_hash,
+                            offset,
+                            handle,
+                        )
+                    })
                     .map_err(mark_vortex_stale);
                 (request, mapped)
             })
@@ -193,7 +236,30 @@ impl SegmentCache for CachedSegments {
         Ok(self
             .cache
             .get_segment_arc(&self.path, *id)
-            .map(|(bytes, alignment)| ByteBuffer::from(bytes).aligned(Alignment::new(alignment))))
+            .map(|(bytes, alignment, origin)| {
+                let align = Alignment::new(alignment);
+                if !bytes.is_empty()
+                    && let Some((path_hash, file_offset)) = origin
+                    && align.is_ptr_aligned(bytes.as_ptr())
+                {
+                    let base_ptr = bytes.as_ptr().addr();
+                    let base_len = bytes.len();
+                    ByteBuffer::from_external_owner(
+                        SegmentExternalOwner::from_bytes(
+                            bytes,
+                            StorageOrigin {
+                                path_hash,
+                                file_offset,
+                                base_ptr,
+                                base_len,
+                            },
+                        ),
+                        align,
+                    )
+                } else {
+                    ByteBuffer::from(bytes).aligned(align)
+                }
+            }))
     }
 
     /// Caches segment `id` at its alignment when `cache_writes` is enabled,
@@ -680,10 +746,12 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             session.handle(),
             session.allocator(),
         ));
+        let path_hash = *blake3::hash(file.path().as_ref().as_bytes()).as_bytes();
         Ok(Arc::new(StaleMarkingReads {
             inner,
             ranges: self.ranges.clone(),
             cache_writes: self.cache_writes,
+            path_hash,
         }))
     }
 
@@ -1149,6 +1217,7 @@ pub(super) async fn cache_footer(
                 .map(|cached| (cached.footer().clone(), cached.metadata().cloned()))
         });
     let session = oracle_vortex_session();
+    let path_hash = *blake3::hash(meta.location.as_ref().as_bytes()).as_bytes();
     let reads = Arc::new(StaleMarkingReads {
         inner: Arc::new(ObjectStoreReadAt::new(
             Arc::clone(store),
@@ -1157,6 +1226,7 @@ pub(super) async fn cache_footer(
         )),
         ranges: ranges.cloned(),
         cache_writes: true,
+        path_hash,
     });
     let mut options = session.open_options().with_file_size(size);
     if let Some(ranges) = ranges {
@@ -2748,6 +2818,7 @@ pub(crate) mod tests {
             )),
             ranges: Some(Arc::clone(&cache)),
             cache_writes: true,
+            path_hash: *blake3::hash(path.as_ref().as_bytes()).as_bytes(),
         });
 
         let adapter = SegmentCacheSourceAdapter::new(

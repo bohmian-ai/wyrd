@@ -886,7 +886,7 @@ fn redecode_dirty_workers(
     }
     let dict_only_store = StrStore::new(frozen_dicts.as_slice(), &[]);
     if dirty_count == 1 {
-        let mut decoder = StrOutputDecoder::new(dict_only_store.num_dicts());
+        let mut decoder = StrOutputDecoder::new();
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         for (w_idx, (((st, arena), res), &dirty)) in worker_states
             .iter_mut()
@@ -917,7 +917,7 @@ fn redecode_dirty_workers(
             }
             let store_ref = &dict_only_store;
             handles.push(s.spawn(move || -> DataFusionResult<()> {
-                let mut decoder = StrOutputDecoder::new(store_ref.num_dicts());
+                let mut decoder = StrOutputDecoder::new();
                 let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
                 let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
                 st.redecode_compressed(store_ref, &mut decoder, arena, w16, &hasher, res)

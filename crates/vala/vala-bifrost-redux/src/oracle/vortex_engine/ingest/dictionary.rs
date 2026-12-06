@@ -979,7 +979,7 @@ pub(crate) struct RedecodeCtx<'a, 'b> {
     /// Frozen shared dictionary store and arenas.
     pub(crate) store: &'b StrStore<'a>,
     /// Reusable `OnPair` single-entry output decoder.
-    pub(crate) decoder: &'b mut StrOutputDecoder<'a>,
+    pub(crate) decoder: &'b mut StrOutputDecoder,
     /// Destination worker string arena receiving decoded UTF-8 bytes.
     pub(crate) arena: &'b mut StrArena,
     /// Arena identifier tagged onto decoded [`GermanStr`] values.

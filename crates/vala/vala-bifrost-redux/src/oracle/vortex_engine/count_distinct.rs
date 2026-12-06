@@ -260,10 +260,10 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if `OnPair` decompression fails.
-fn redecode_grouped_stream<'a, K: GroupKey, V: DistinctValue>(
+fn redecode_grouped_stream<K: GroupKey, V: DistinctValue>(
     stream: &mut DistinctWorkerStream<K, V>,
-    store: &StrStore<'a>,
-    decoder: &mut StrOutputDecoder<'a>,
+    store: &StrStore<'_>,
+    decoder: &mut StrOutputDecoder,
     arena: &mut StrArena,
     arena_id: u16,
     hasher: &LocalByteHasher,
@@ -494,10 +494,10 @@ impl<K: GroupKey> DistinctStreamAny<K> {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if `OnPair` decompression fails.
-    pub(crate) fn redecode_compressed<'a>(
+    pub(crate) fn redecode_compressed(
         &mut self,
-        store: &StrStore<'a>,
-        decoder: &mut StrOutputDecoder<'a>,
+        store: &StrStore<'_>,
+        decoder: &mut StrOutputDecoder,
         arena: &mut StrArena,
         arena_id: u16,
         hasher: &LocalByteHasher,
@@ -822,10 +822,10 @@ impl DistinctStreamAny<()> {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if `OnPair` decompression fails.
-    pub(crate) fn redecode_compressed_global<'a>(
+    pub(crate) fn redecode_compressed_global(
         &mut self,
-        store: &StrStore<'a>,
-        decoder: &mut StrOutputDecoder<'a>,
+        store: &StrStore<'_>,
+        decoder: &mut StrOutputDecoder,
         arena: &mut StrArena,
         arena_id: u16,
         hasher: &LocalByteHasher,

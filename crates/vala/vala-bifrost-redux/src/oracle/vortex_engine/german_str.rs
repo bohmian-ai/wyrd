@@ -9,7 +9,7 @@
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -18,6 +18,7 @@ use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::PType;
+use vortex::encodings::fastlanes::{BitPacked, BitPackedArrayExt as _, BitWidthsView};
 use vortex::mask::Mask;
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
@@ -507,8 +508,10 @@ pub(crate) struct CompressedOnPairDict {
     dict_bytes: ByteBuffer,
     /// Zero-copy `u32` dictionary token byte boundaries (`num_tokens + 1` entries).
     dict_offsets: Buffer<u32>,
-    /// 64-bit fingerprint over `(dict_bytes, dict_offsets)`.
-    dict_fingerprint: u64,
+    /// Lazily computed 64-bit fingerprint over `(dict_bytes, dict_offsets)` so
+    /// consumers that never compare dictionaries (e.g. expression evaluation)
+    /// pay zero hashing overhead on unpack.
+    dict_fingerprint: OnceLock<u64>,
     /// Zero-copy unpacked `u16` token codes covering all rows.
     codes: Buffer<u16>,
     /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
@@ -549,20 +552,6 @@ impl CompressedOnPairDict {
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
         let dict_offsets = validate_and_flatten_offsets(dict_offsets_prim, dict_bytes.len())?;
-
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let bytes_hash = hasher.hash_bytes(dict_bytes.as_slice());
-        let offsets_hash = if is_little_endian {
-            let off_buf = dict_offsets.clone().into_byte_buffer();
-            hasher.hash_bytes(off_buf.as_slice())
-        } else {
-            let mut off_bytes = Vec::with_capacity(dict_offsets.len().saturating_mul(4));
-            for &o in dict_offsets.as_slice() {
-                off_bytes.extend_from_slice(&o.to_le_bytes());
-            }
-            hasher.hash_bytes(&off_bytes)
-        };
-        let dict_fingerprint = mix_u64(bytes_hash ^ offsets_hash.rotate_left(23));
 
         let codes_prim = onpair_view
             .codes()
@@ -620,10 +609,20 @@ impl CompressedOnPairDict {
         let num_codes = codes.len();
         let codes_offsets = validate_and_flatten_offsets(codes_offsets_prim, num_codes)?;
         let num_tokens = dict_offsets.len().saturating_sub(1);
-        if let Some(&bad_code) = codes
-            .as_slice()
-            .iter()
-            .find(|&&c| usize::from(c) >= num_tokens)
+        let codes_in_bounds_by_construction = num_tokens > usize::from(u16::MAX)
+            || onpair_view.codes().as_opt::<BitPacked>().is_some_and(|bp| {
+                bp.patches().is_none()
+                    && bp.dtype().as_ptype().is_unsigned_int()
+                    && matches!(
+                        bp.bit_widths(),
+                        BitWidthsView::Global(bw) if bw <= 16 && (1usize << bw) <= num_tokens
+                    )
+            });
+        if !codes_in_bounds_by_construction
+            && let Some(&bad_code) = codes
+                .as_slice()
+                .iter()
+                .find(|&&c| usize::from(c) >= num_tokens)
         {
             return Err(DataFusionError::Execution(format!(
                 "OnPair token code {bad_code} >= dict entries {num_tokens}"
@@ -639,7 +638,7 @@ impl CompressedOnPairDict {
         Ok(Some(Self {
             dict_bytes,
             dict_offsets,
-            dict_fingerprint,
+            dict_fingerprint: OnceLock::new(),
             codes,
             token_bytes,
             codes_offsets,
@@ -741,11 +740,33 @@ impl CompressedOnPairDict {
         self.validity.value(idx) && offs[idx] == offs[idx + 1]
     }
 
+    /// Computes and caches the 64-bit fingerprint over `(dict_bytes, dict_offsets)`
+    /// on first dictionary-sharing check.
+    #[inline]
+    fn dict_fingerprint(&self) -> u64 {
+        *self.dict_fingerprint.get_or_init(|| {
+            let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
+            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+            let bytes_hash = hasher.hash_bytes(self.dict_bytes.as_slice());
+            let offsets_hash = if is_little_endian {
+                let off_buf = self.dict_offsets.clone().into_byte_buffer();
+                hasher.hash_bytes(off_buf.as_slice())
+            } else {
+                let mut off_bytes = Vec::with_capacity(self.dict_offsets.len().saturating_mul(4));
+                for &o in self.dict_offsets.as_slice() {
+                    off_bytes.extend_from_slice(&o.to_le_bytes());
+                }
+                hasher.hash_bytes(&off_bytes)
+            };
+            mix_u64(bytes_hash ^ offsets_hash.rotate_left(23))
+        })
+    }
+
     /// Returns `true` when `self` and `other` share the exact same `OnPair`
     /// dictionary `(dict_bytes, dict_offsets)`.
     #[inline]
     pub(crate) fn shares_dictionary_with(&self, other: &Self) -> bool {
-        self.dict_fingerprint == other.dict_fingerprint
+        self.dict_fingerprint() == other.dict_fingerprint()
             && self.dict_bytes.as_slice() == other.dict_bytes.as_slice()
             && self.dict_offsets.as_slice() == other.dict_offsets.as_slice()
     }
@@ -1533,20 +1554,17 @@ impl SharedBorrowedDicts {
 /// Decodes surviving output rows directly from [`CompressedOnPairDict`]'s
 /// already-unpacked `(codes, codes_offsets, dict_bytes, dict_offsets)` using a
 /// single reusable `Vec<u8>` scratch buffer, with zero `OnPair` re-unpacking.
-pub(crate) struct StrOutputDecoder<'a> {
-    /// Phantom lifetime matching [`StrStore`] call sites.
-    _marker: std::marker::PhantomData<&'a ()>,
+pub(crate) struct StrOutputDecoder {
     /// First compressed dictionary slot encountered (fast-path lookup hint).
     first_compressed_slot: Option<usize>,
     /// Reusable output scratch buffer for single-entry decompression.
     scratch: Vec<u8>,
 }
 
-impl<'a> StrOutputDecoder<'a> {
-    /// Creates a new lazy decoder for `num_dicts` dictionary slots.
-    pub(crate) fn new(_num_dicts: usize) -> Self {
+impl StrOutputDecoder {
+    /// Creates a new lazy single-row decoder.
+    pub(crate) fn new() -> Self {
         Self {
-            _marker: std::marker::PhantomData,
             first_compressed_slot: None,
             scratch: Vec::new(),
         }
@@ -1566,7 +1584,7 @@ impl<'a> StrOutputDecoder<'a> {
     #[inline]
     pub(crate) fn with_decoded_bytes<R>(
         &mut self,
-        store: &StrStore<'a>,
+        store: &StrStore<'_>,
         s: GermanStr,
         f: impl FnOnce(Option<&[u8]>) -> R,
     ) -> DataFusionResult<R> {
@@ -1646,12 +1664,6 @@ impl<'a> StrStore<'a> {
             dicts,
             arenas: StrArenas::Single(arena),
         }
-    }
-
-    /// Returns the number of registered shared dictionaries in this store.
-    #[inline]
-    pub(crate) const fn num_dicts(&self) -> usize {
-        self.dicts.len()
     }
 
     /// Resolves an out-of-line [`GermanStr`] (`len > 12` or compressed token ref)

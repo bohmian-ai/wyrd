@@ -76,47 +76,12 @@ pub(crate) struct FinishedWorkerParts<K: GroupKey> {
     pub(crate) null_distinct: Vec<(usize, [DistinctChunkAny<()>; NUM_PARTITIONS])>,
 }
 
-/// Number of direct-mapped slots in the L2-resident heavy-hitter filter for
-/// count-only `HashedGermanStr` scatter (`4,096 × 32 B = 128 KiB`).
-const HEAVY_HITTER_SLOTS: usize = 4_096;
-
-/// Test-only counter of heavy-hitter filter activations across worker threads.
-#[cfg(test)]
-static HEAVY_HITTER_ACTIVATIONS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
-
-/// Returns the cumulative number of heavy-hitter filter activations observed in tests.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn heavy_hitter_activations_for_test() -> usize {
-    HEAVY_HITTER_ACTIVATIONS.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// One slot in the 4,096-entry direct-mapped L2 heavy-hitter filter.
-///
-/// `count == 0` marks an empty slot. For [`super::super::german_str::HashedGermanStr`]
-/// (24 bytes), each slot is exactly 32 bytes (`4,096 × 32 B = 128 KiB`),
-/// fitting comfortably inside L2 cache with zero growth and 1 direct-indexed probe.
-#[derive(Clone, Copy)]
-struct HeavyHitterSlot<K: GroupKey> {
-    /// Stored group key (valid iff `count > 0`).
-    key: K,
-    /// Accumulated row count (`0` = empty slot).
-    count: u64,
-}
-
-const _: () = assert!(
-    size_of::<HeavyHitterSlot<super::super::german_str::HashedGermanStr>>() == 32,
-    "HeavyHitterSlot<HashedGermanStr> must remain 32 bytes (128 KiB for 4,096 slots)",
-);
-
 /// Worker-local ingest state for a generic [`GroupKey`] `K`.
 ///
 /// Begins in L2 pre-aggregation mode (`<= INGEST_L2_MAX_ENTRIES` distinct keys)
 /// with a 1-register consecutive-key RLE cache. On overflow, transitions once
 /// through [`Self::enter_scatter_mode`] into `NUM_PARTITIONS`-way L1/TLB-resident
-/// chunked scatter streams (with an opportunistic 4,096-slot direct-mapped L2
-/// heavy-hitter filter for count-only `HashedGermanStr` keys).
+/// chunked scatter streams.
 pub(crate) struct WorkerKeyState<K: GroupKey> {
     /// Open-addressed L2 pre-aggregation table mapping `table_hash(h)` to slot index.
     l2_table: FlatTagTable<u32>,
@@ -130,11 +95,6 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     rle_last: Option<(K, usize)>,
     /// `true` once the L2 table overflowed and this worker switched to scatter mode.
     scattered_mode: bool,
-    /// `true` when this worker has no non-count scatter columns and no `COUNT(DISTINCT)` streams.
-    is_count_only: bool,
-    /// Opportunistic 4,096-slot direct-mapped L2 heavy-hitter filter, allocated
-    /// only upon entering count-only scatter mode for [`GroupKey::ENABLE_HEAVY_HITTER_FILTER`].
-    heavy_hitter: Option<Box<[HeavyHitterSlot<K>]>>,
     /// Pre-aggregated chunks flushed from L2 per radix partition.
     flushed_parts: [Vec<FlushedPart<K>>; NUM_PARTITIONS],
     /// Completed fixed-capacity scatter blocks per radix partition.
@@ -167,7 +127,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 ));
             }
         }
-        let is_count_only = scatter_spec.cols.is_empty() && distinct_streams.is_empty();
         Self {
             l2_table: FlatTagTable::new(),
             l2_keys: Vec::new(),
@@ -175,8 +134,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             l2_accs: Vec::new(),
             rle_last: None,
             scattered_mode: false,
-            is_count_only,
-            heavy_hitter: None,
             flushed_parts: std::array::from_fn(|_| Vec::new()),
             completed_scatter_parts: std::array::from_fn(|_| Vec::new()),
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
@@ -209,142 +166,32 @@ impl<K: GroupKey> WorkerKeyState<K> {
     fn enter_scatter_mode(&mut self) {
         self.flush_l2_to_parts(false);
         self.scattered_mode = true;
-        if K::ENABLE_HEAVY_HITTER_FILTER && self.is_count_only && self.heavy_hitter.is_none() {
-            #[cfg(test)]
-            HEAVY_HITTER_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.heavy_hitter = Some(
-                vec![
-                    HeavyHitterSlot {
-                        key: K::empty_sentinel(),
-                        count: 0,
-                    };
-                    HEAVY_HITTER_SLOTS
-                ]
-                .into_boxed_slice(),
-            );
-        }
-    }
-
-    /// Appends `(key, count)` directly to partition `hash & (NUM_PARTITIONS - 1)`'s
-    /// RLE scatter buffer, coalescing with the trailing entry when possible and
-    /// splitting runs exceeding `u16::MAX` across consecutive entries.
-    #[inline]
-    fn push_scatter_count_run(
-        &mut self,
-        key: K,
-        hash: u64,
-        mut count: u64,
-        store: Option<&StrStore<'_>>,
-    ) {
-        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
-            .expect("partition index fits in usize");
-        if let Some(st) = store
-            && let Some(&last_k) = self.scatter_parts[p].keys.last()
-            && !self.scatter_parts[p].run_lens.is_empty()
-            && last_k.eq_key(key, st)
-        {
-            let last_rl = self.scatter_parts[p]
-                .run_lens
-                .last_mut()
-                .expect("non-empty run_lens");
-            let room = u64::from(u16::MAX - *last_rl);
-            if room > 0 {
-                let take = count.min(room);
-                *last_rl += u16::try_from(take).expect("clamped to u16 room");
-                count -= take;
-                if count == 0 {
-                    return;
-                }
-            }
-        }
-        while count > 0 {
-            let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
-            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
-                self.roll_scatter_block(p, 1);
-            }
-            let part = &mut self.scatter_parts[p];
-            part.keys.push(key);
-            part.run_lens.push(chunk);
-            count -= u64::from(chunk);
-        }
-    }
-
-    /// Absorbs `(key, count)` through the 4,096-slot direct-mapped L2 heavy-hitter
-    /// filter when active, flushing any evicted slot into `scatter_parts`, or
-    /// pushes directly into `scatter_parts` when the filter is inactive.
-    #[inline]
-    pub(crate) fn scatter_count_only_run(
-        &mut self,
-        key: K,
-        hash: u64,
-        count: u64,
-        store: &StrStore<'_>,
-    ) {
-        if K::ENABLE_HEAVY_HITTER_FILTER
-            && let Some(hh) = self.heavy_hitter.as_deref_mut()
-        {
-            let idx = usize::try_from(hash & ((HEAVY_HITTER_SLOTS - 1) as u64))
-                .expect("heavy-hitter mask fits in usize");
-            let slot = &mut hh[idx];
-            if slot.count == 0 {
-                slot.key = key;
-                slot.count = count;
-                return;
-            }
-            if slot.key.cached_hash() == hash && slot.key.eq_key(key, store) {
-                slot.count = slot.count.saturating_add(count);
-                return;
-            }
-            let evicted_key = slot.key;
-            let evicted_count = slot.count;
-            slot.key = key;
-            slot.count = count;
-            self.push_scatter_count_run(
-                evicted_key,
-                evicted_key.cached_hash(),
-                evicted_count,
-                Some(store),
-            );
-            return;
-        }
-        self.push_scatter_count_run(key, hash, count, Some(store));
-    }
-
-    /// Flushes all remaining L2 entries and any buffered heavy-hitter entries
-    /// into partitioned chunks, releasing both buffers before the final
-    /// `TrackedReservation::sync_exact` handoff.
-    pub(crate) fn flush_buffered_for_handoff(&mut self) {
-        self.flush_l2_to_parts(false);
-        self.flush_heavy_hitter();
-        self.heavy_hitter = None;
-    }
-
-    /// Flushes all non-empty entries from [`Self::heavy_hitter`] into
-    /// [`Self::scatter_parts`], leaving every slot empty (`count == 0`).
-    pub(crate) fn flush_heavy_hitter(&mut self) {
-        if !K::ENABLE_HEAVY_HITTER_FILTER {
-            return;
-        }
-        let Some(mut hh) = self.heavy_hitter.take() else {
-            return;
-        };
-        for slot in &mut hh {
-            if slot.count > 0 {
-                let key = slot.key;
-                let count = slot.count;
-                slot.count = 0;
-                self.push_scatter_count_run(key, key.cached_hash(), count, None);
-            }
-        }
-        self.heavy_hitter = Some(hh);
     }
 
     /// Scatters one count-only row (`scattered_mode == true`, `cols.is_empty()`)
-    /// through the heavy-hitter L2 filter (when active) or directly into the
-    /// `NUM_PARTITIONS`-way RLE scatter buffers.
+    /// directly into the `NUM_PARTITIONS`-way RLE scatter buffers, rolling blocks
+    /// only when `keys.len() == keys.capacity()`.
     #[inline]
     pub(crate) fn scatter_count_only_row(&mut self, key: K, hash: u64, store: &StrStore<'_>) {
-        self.scatter_count_only_run(key, hash, 1, store);
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let part = &mut self.scatter_parts[p];
+        if let Some(&last_k) = part.keys.last()
+            && !part.run_lens.is_empty()
+            && last_k.eq_key(key, store)
+        {
+            let last_rl = part.run_lens.last_mut().expect("non-empty run_lens");
+            if *last_rl < u16::MAX {
+                *last_rl += 1;
+                return;
+            }
+        }
+        if part.keys.len() == part.keys.capacity() {
+            self.roll_scatter_block(p, 1);
+        }
+        let part = &mut self.scatter_parts[p];
+        part.keys.push(key);
+        part.run_lens.push(1);
     }
 
     /// Ingests one count-only row (`scatter_spec.cols.is_empty()`, no `COUNT(DISTINCT)`)
@@ -429,11 +276,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     .map(DistinctStreamAny::allocated_bytes)
                     .sum::<usize>(),
             );
-        let heavy_hitter = self.heavy_hitter.as_deref().map_or(0, |hh| {
-            hh.len().saturating_mul(size_of::<HeavyHitterSlot<K>>())
-        });
-        l2.saturating_add(heavy_hitter)
-            .saturating_add(flushed)
+        l2.saturating_add(flushed)
             .saturating_add(completed_scatter)
             .saturating_add(active_scatter)
             .saturating_add(distinct)
@@ -735,7 +578,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         &mut self,
         key: K,
         hash: u64,
-        count: u64,
+        mut count: u64,
         aggs: &[AggKind],
         dicts: &[BorrowedDict],
         arena: &StrArena,
@@ -756,8 +599,18 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
             return;
         }
-        let store = StrStore::single(dicts, arena.as_slice());
-        self.scatter_count_only_run(key, hash, count, &store);
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        while count > 0 {
+            let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
+            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
+                self.roll_scatter_block(p, 1);
+            }
+            let part = &mut self.scatter_parts[p];
+            part.keys.push(key);
+            part.run_lens.push(chunk);
+            count -= u64::from(chunk);
+        }
     }
 
     /// Probes or inserts `(key, hash)` in the worker's L2 pre-aggregation table,
@@ -860,10 +713,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
         tracked: &mut TrackedReservation,
         extra_base_bytes: usize,
     ) -> DataFusionResult<()> {
-        // Flush any buffered heavy-hitter keys into `scatter_parts` so Step 2
-        // redecodes and re-partitions them uniformly.
-        self.flush_heavy_hitter();
-        self.heavy_hitter = None;
         let num_aggs = self.num_aggs;
         let mut moved_flushed: [Vec<FlushedPart<K>>; NUM_PARTITIONS] =
             std::array::from_fn(|_| Vec::new());
@@ -1026,8 +875,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// the `NUM_PARTITIONS` chunks for merge handoff.
     pub(crate) fn finish(mut self, worker_idx: u16, aggs: &[AggKind]) -> FinishedWorkerParts<K> {
         self.flush_l2_to_parts(false);
-        self.flush_heavy_hitter();
-        self.heavy_hitter = None;
         for part_chunks in &mut self.flushed_parts {
             for chunk in part_chunks.iter_mut() {
                 for k in &mut chunk.keys {

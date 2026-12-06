@@ -3772,7 +3772,7 @@ fn inline_compressed_onpair_single_and_mixed_parity() {
 
     let arenas: Vec<Vec<u8>> = Vec::new();
     let store = StrStore::new(frozen.as_slice(), &arenas);
-    let mut decoder = StrOutputDecoder::new(store.num_dicts());
+    let mut decoder = StrOutputDecoder::new();
     let mut redecode_arena = StrArena::new();
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
 
@@ -5887,15 +5887,14 @@ async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
 
 /// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
 /// `WorkerKeyState<HashedGermanStr>`:
-/// 1. Absorbs Zipfian repeat URLs across multiple `CompressedOnPairDict`s after
-///    L2 overflow into `scattered_mode`, reducing scattered entries drastically,
-///    accounts the 128 KiB buffer in `allocated_bytes()`, and preserves exact
-///    counts across `redecode_compressed`.
+/// Verifies high-cardinality `HashedGermanStr` count-only scatter:
+/// 1. Transitions cleanly from L2 pre-aggregation into direct partitioned scatter
+///    after L2 overflow and preserves exact counts across `redecode_compressed`.
 /// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
 ///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
 ///    overflow L2 and mix multiple `OnPair` dictionaries.
 #[tokio::test]
-async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity() {
+async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     use std::collections::HashMap;
 
     use datafusion::common::hash_utils::LocalByteHasher;
@@ -5987,13 +5986,8 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
         state.is_scattered(),
         "17,032 distinct keys must overflow L2 into scattered_mode"
     );
-    assert!(
-        state.allocated_bytes() >= 4_096 * 32,
-        "allocated_bytes() must account for the 128 KiB heavy-hitter buffer"
-    );
 
-    // 1b. Repeat the 32 hot compressed URLs 50 times each in scattered_mode ->
-    //     absorbed in L2 heavy-hitter table without scattering 1,600 entries.
+    // 1b. Repeat the 32 hot compressed URLs 50 times each in scattered_mode.
     for _round in 0..50usize {
         for (i, s) in hot_urls.iter().enumerate() {
             let tok = comp1.token_bytes_at(i);
@@ -6029,12 +6023,11 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
         }
     }
 
-    // 1c. Redecode compressed keys (including those buffered inside heavy_hitter),
-    //     finish worker, and verify exact total counts for every single URL.
+    // 1c. Redecode compressed keys, finish worker, and verify exact total counts.
     let frozen_dicts = reg.freeze().expect("freeze");
     assert!(frozen_dicts.has_mixed_compressed());
     let dict_only_store = StrStore::new(frozen_dicts.as_slice(), &[]);
-    let mut decoder = StrOutputDecoder::new(frozen_dicts.as_slice().len());
+    let mut decoder = StrOutputDecoder::new();
     let mut tracked = TrackedReservation::new("test_hh_redecode", &pool);
     let mut rctx = RedecodeCtx {
         store: &dict_only_store,
@@ -6051,7 +6044,6 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
     let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
 
     let mut actual_counts: HashMap<String, u64> = HashMap::new();
-    let mut scattered_entries = 0usize;
     for part in &finished.flushed {
         for fp in part {
             for (i, k) in fp.keys.iter().enumerate() {
@@ -6067,11 +6059,10 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
     }
     for part in &finished.scattered {
         for sp in part {
-            scattered_entries += sp.keys.len();
             for (i, k) in sp.keys.iter().enumerate() {
                 assert!(
                     !k.str.is_compressed_ref(),
-                    "scattered key (including heavy-hitter flushed) must be redecoded"
+                    "scattered key must be redecoded"
                 );
                 let s = final_store.with_bytes(k.str, |opt| {
                     std::str::from_utf8(opt.expect("non-null"))
@@ -6083,12 +6074,6 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
         }
     }
     assert_eq!(actual_counts, expected_counts);
-    // 50 * 32 + 20 * 32 = 2,240 hot repeats + ~648 overflow tail rows = ~2,888 runs;
-    // heavy-hitter absorption collapses the 2,240 hot repeats into <= 64 entries.
-    assert!(
-        scattered_entries < 1_000,
-        "heavy-hitter filter should absorb repeated hot URLs (got {scattered_entries} scattered entries)"
-    );
 
     // --- Part 2: End-to-end Final + Partial SQL parity across 3 Vortex files ---
     let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
@@ -6121,17 +6106,12 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
     }
 
     // Use target_partitions = 1 so the single worker deterministically ingests
-    // all 18,000+ distinct URLs (> INGEST_L2_MAX_ENTRIES = 16,384) and activates
-    // the 4K heavy-hitter filter in both Final and Partial modes.
+    // all 18,000+ distinct URLs (> INGEST_L2_MAX_ENTRIES = 16,384) and exercises
+    // scattered mode in both Final and Partial modes.
     let ctx = setup_vortex_table(&file_batches, 1, None).await;
     let sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 50";
-    // Final mode parity + explicit heavy-hitter activation assertion
-    let before_final = super::ingest::heavy_hitter_activations_for_test();
+    // Final mode parity
     assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
-    assert!(
-        super::ingest::heavy_hitter_activations_for_test() > before_final,
-        "Final mode SQL parity test must deterministically activate the 4K heavy-hitter filter"
-    );
 
     // Partial mode parity (simulating follower VortexAggregateExec(Partial) -> Final)
     let df_base = ctx.sql(sql).await.expect("sql base");
@@ -6159,17 +6139,12 @@ async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity()
         .expect("transform")
         .data;
     assert!(saw_partial, "expected Partial VortexAggregateExec fusion");
-    let before_partial = super::ingest::heavy_hitter_activations_for_test();
     let part_batches = collect(rewritten, ctx.task_ctx())
         .await
         .expect("collect part");
-    assert!(
-        super::ingest::heavy_hitter_activations_for_test() > before_partial,
-        "Partial mode SQL parity test must deterministically activate the 4K heavy-hitter filter"
-    );
     assert_eq!(
         batches_to_sorted_lines(&base_batches),
         batches_to_sorted_lines(&part_batches),
-        "Partial mode with heavy-hitter filter must match DataFusion baseline exactly"
+        "Partial mode scattered execution must match DataFusion baseline exactly"
     );
 }

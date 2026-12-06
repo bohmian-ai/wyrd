@@ -195,18 +195,17 @@ impl Write for IpcByteCounter {
 
 /// Codec every WAL slice payload is compressed with.
 ///
-/// WAL fsync time tracks the bytes made durable on every platform, and ZSTD
-/// stores the query-capacity rows in 29.5 bytes instead of 84.1. Arrow's
-/// standard `StreamReader` decodes it, so segments written before the codec
-/// was adopted replay unchanged.
-pub(crate) const WAL_IPC_COMPRESSION: CompressionType = CompressionType::ZSTD;
+/// The WAL is transient, so LZ4 frame compression minimizes ingress CPU while
+/// shrinking durable WAL bytes significantly. Arrow's standard `StreamReader`
+/// decodes both LZ4 and previously written ZSTD or uncompressed segments
+/// transparently on replay.
+pub(crate) const WAL_IPC_COMPRESSION: CompressionType = CompressionType::LZ4_FRAME;
 
-/// ZSTD level for WAL payloads.
+/// Optional compression level for WAL payloads.
 ///
-/// Level 1 stores the query-capacity rows in 29.5 bytes against level 3's
-/// 29.0 and encodes 1.64x faster (906 vs 553 MB/s on one core). The WAL is
-/// transient, so ratio beyond that is not worth ingress CPU.
-pub(crate) const WAL_IPC_COMPRESSION_LEVEL: i32 = 1;
+/// LZ4 frame compression does not accept a configurable compression level in
+/// `arrow-ipc`, so this is `None`.
+pub(crate) const WAL_IPC_COMPRESSION_LEVEL: Option<i32> = None;
 
 /// Most bytes one compressed IPC body buffer adds over its uncompressed form.
 ///

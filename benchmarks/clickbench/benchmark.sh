@@ -193,7 +193,9 @@ fetch_release_binaries() {
   cache_dir="${HOME}/.cache/wyrd/releases/${version}/${target}"
   if [[ -x "${cache_dir}/capacity" && -x "${cache_dir}/wyrd-server" ]]; then
     CAPACITY_BIN="${cache_dir}/capacity"
-    SERVER_BIN="${cache_dir}/wyrd-server"
+    if [[ -z "$SERVER_BIN" ]]; then
+      SERVER_BIN="${cache_dir}/wyrd-server"
+    fi
     return 0
   fi
 
@@ -226,7 +228,9 @@ fetch_release_binaries() {
   fi
 
   CAPACITY_BIN="${cache_dir}/capacity"
-  SERVER_BIN="${cache_dir}/wyrd-server"
+  if [[ -z "$SERVER_BIN" ]]; then
+    SERVER_BIN="${cache_dir}/wyrd-server"
+  fi
 }
 
 resolve_binaries() {

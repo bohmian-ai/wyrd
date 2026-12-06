@@ -390,3 +390,20 @@
     2. `Q28` (`635 → 770 ms`, `+136 ms`; `656 ms` isolated) & `Q33+Q34` (`947 → 1,023 ms`, `+76 ms`): pre-charging `cached_hashes` + `token_delim_meta` (~`+900 MiB`) in `CompressedOnPairDict::allocated_bytes()` shrank `DecodedOnPairCache` capacity and caused mid-query eviction in the 43-query run, plus 2-pass `FlatScatterSlab` hashed/read `HashedGermanStr` keys twice.
     3. `Q04/Q05/Q08` (`+40 ms`): 4K direct-mapped distinct filter added L1/L2 probes on already-unique pairs after 1-register consecutive dedup.
 - **Next:** Close out `#4` (`vortex-buffer` `from_external_owner`/`external_owner` + `StorageOrigin` O(1) `DecodedOnPairCache` keying) + fix all 3 Rule #8 regressions (`Q16/Q18` 1-register pre-SWWC RLE, remove `cached_hashes` pre-charge bloat / revert 2-pass slab on `HashedGermanStr`, remove 4K distinct filter while keeping `DistinctSwwcStage` + `DenseU32Table`).
+
+
+## `E0` — Control, Official ClickBench Scripts & Live-vs-Total Storage Metrics (`f45557bb6`)
+
+- **Date:** 2026-12-06
+- **Commits:** `wyrd-vortex@f45557bb6` (includes pre-`E0` `R4.6 + StorageOrigin` at `f45e3f7f5`, `vortex@e89ccbbbb`, `datafusion@2d7d592bf`)
+- **Scope:** Created `agent_docs/experimental-design-implementation.md`, `changes/active/bifrost-vortex-nextgen-olap/` (authoritative plan + seeded `results/ledger.jsonl`), official self-contained `benchmarks/clickbench/{benchmark.sh,create.sql,queries.sql,README.md}` wired into `mise.toml`, `--load-only` + post-load `drop_caches` 3-step sequence, `WYRD_USE_NATIVE_RESOURCES` support in `release_server.rs`, and live-snapshot Iceberg manifest measurement in `clickbench.rs` (`live_vortex_bytes = 12.64 GiB / 6 files` vs `total_disk_bytes = 23.74 GiB / 237 files`).
+- **Verification:** Codex PASS (`10/10` `wyrd-capacity` tests, `shellcheck` 0 warnings, `check:deps` & `hakari` clean).
+
+---
+
+## `E1` — Pre-Registration: Fast Ingest & Column-Parallel Compaction
+
+- **Hypothesis:** Eliminating single-threaded BtrBlocks trial sampling + `OnPair` retraining (`45–55%`), ZSTD-1 WAL re-encode on 4 threads (`15–20%`), 60K micro-RPCs (`10–15%`), unsorted `lexsort`/`interleave` + SHA-256 (`8–12%`), and single-shard Scribe contention (`5–8%`) will cut 100M-row ClickBench load+compact time from **`563.9 s` → `<= 120 s`** (target `~60–90 s`), cut live size by `~1.5 GiB` (deleting `SharedOnPairParsers` bloat), and improve 50-tenant write throughput (`benchmark:l1:bifrost-writes`).
+- **Base Commit:** `wyrd-vortex@f45557bb6` (`vortex@e89ccbbbb`, `datafusion@2d7d592bf`)
+- **Falsification Criterion:** Load+compact `> 150 s` OR any regression on `benchmark:l1:bifrost-writes` (50-tenant writes) triggers Rule #8 `samply` profile diagnosis.
+- **Status:** IN PROGRESS (Track A: Scribe/WAL/client pipeline; Track B: column-parallel Vortex writer, cached BtrBlocks scheme, delete `SharedOnPairParsers`).

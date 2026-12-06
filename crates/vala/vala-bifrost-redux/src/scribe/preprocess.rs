@@ -539,11 +539,12 @@ pub(crate) fn logical_data_identity(
         }
         digest.update(field.name().as_bytes());
         let before = bytes;
-        digest_array_data(&column.to_data(), &mut digest, &mut bytes)?;
+        let data = column.to_data();
+        digest_array_data(&data, &mut digest, &mut bytes)?;
         if tracing::enabled!(tracing::Level::DEBUG) {
             let mut column_digest = ContentHasher::new();
             let mut column_bytes = 0_usize;
-            digest_array_data(&column.to_data(), &mut column_digest, &mut column_bytes)?;
+            digest_array_data(&data, &mut column_digest, &mut column_bytes)?;
             tracing::debug!(
                 column = field.name().as_str(),
                 digest = %hex_digest(&column_digest.finish()),
@@ -943,9 +944,9 @@ impl EncoderContexts {
         let options = arrow::ipc::writer::IpcWriteOptions::default()
             .try_with_compression(Some(crate::scribe::material_plan::WAL_IPC_COMPRESSION))
             .and_then(|options| {
-                options.try_with_compression_level(Some(
+                options.try_with_compression_level(
                     crate::scribe::material_plan::WAL_IPC_COMPRESSION_LEVEL,
-                ))
+                )
             })
             .map_err(|error| ScribeError::Internal {
                 detail: format!("Arrow IPC compression unavailable: {error}"),
@@ -1464,6 +1465,10 @@ mod tests {
 
         let payload = joined(EncoderContexts::default().encode(&batch).expect("encodes"));
 
+        assert_eq!(
+            crate::scribe::material_plan::WAL_IPC_COMPRESSION,
+            arrow::ipc::CompressionType::LZ4_FRAME
+        );
         assert!(
             payload.len()
                 <= crate::scribe::material_plan::wal_payload_bound(&batch).expect("bounds")
@@ -1486,9 +1491,9 @@ mod tests {
         let options = arrow::ipc::writer::IpcWriteOptions::default()
             .try_with_compression(Some(crate::scribe::material_plan::WAL_IPC_COMPRESSION))
             .and_then(|options| {
-                options.try_with_compression_level(Some(
+                options.try_with_compression_level(
                     crate::scribe::material_plan::WAL_IPC_COMPRESSION_LEVEL,
-                ))
+                )
             })
             .expect("WAL compression");
         let mut bytes = Vec::new();

@@ -1351,15 +1351,14 @@ impl<A: GateAudit + 'static> Gate<A> {
             validate_batch(&frame, &self.limits)
                 .inspect_err(record_write_rejection)
                 .map_err(Status::from)?;
-            self.dispatch_native_frame(&self.limits, &auth, frame.clone())
+            let wyrd_batch_id = frame.wyrd_batch_id.clone();
+            self.dispatch_native_frame(&self.limits, &auth, frame)
                 .await
                 .inspect_err(|error| {
                     record_write_rejection(error);
                 })
                 .map_err(Status::from)?;
-            let mut response = Response::new(InsertBatchResponse {
-                wyrd_batch_id: frame.wyrd_batch_id,
-            });
+            let mut response = Response::new(InsertBatchResponse { wyrd_batch_id });
             if let Ok(value) = auth.request_id.as_str().parse() {
                 response
                     .metadata_mut()

@@ -64,17 +64,24 @@ const QUERY_DEADLINE_MS: i64 = 300_000;
 const HITS_TABLE: &str = "bifrost.datasets.hits";
 
 /// Rows per Arrow batch streamed from Parquet into `Bifrost::write_batch`.
-const INGEST_BATCH_ROWS: usize = 2_048;
+const INGEST_BATCH_ROWS: usize = 32_768;
 
 /// Target maximum Arrow in-memory bytes per `write_batch` RPC so wide 105-column
-/// ClickBench batches stay well below gRPC `max_message_bytes`.
-const MAX_INGEST_BATCH_BYTES: usize = 2 * 1024 * 1024;
+/// ClickBench batches stay well below gRPC `max_message_bytes` after LZ4 wire
+/// compression.
+const MAX_INGEST_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum concurrent Parquet file downloads.
 const DOWNLOAD_CONCURRENCY: usize = 8;
 
 /// Maximum concurrent `write_batch` RPCs in flight during load.
 const INGEST_CONCURRENCY: usize = 8;
+
+/// Maximum Parquet partition files decoded concurrently into the ingest queue.
+const FILE_READ_CONCURRENCY: usize = 6;
+
+/// Bounded queue capacity between concurrent Parquet readers and RPC senders.
+const INGEST_QUEUE_CAPACITY: usize = 16;
 
 /// All 43 official DataFusion ClickBench queries, one per line.
 const QUERIES_SQL: &str =
@@ -831,98 +838,75 @@ impl ClickBenchRunner {
             .map_err(|error| format!("register {HITS_TABLE}: {error}"))?;
 
         let load_started = Instant::now();
-        let sem = Arc::new(Semaphore::new(INGEST_CONCURRENCY));
+        let send_concurrency = if self.config.tuned {
+            4
+        } else {
+            INGEST_CONCURRENCY
+        };
+        let total_files = files.len();
+        let tuned = self.config.tuned;
+        let (batch_tx, mut batch_rx) =
+            tokio::sync::mpsc::channel::<RecordBatch>(INGEST_QUEUE_CAPACITY);
+        let read_sem = Arc::new(Semaphore::new(FILE_READ_CONCURRENCY));
+        let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut reader_tasks = tokio::task::JoinSet::new();
+
+        for path in files {
+            let path = path.clone();
+            let permit_sem = Arc::clone(&read_sem);
+            let target_schema = Arc::clone(&target_schema);
+            let batch_tx = batch_tx.clone();
+            let completed_files = Arc::clone(&completed_files);
+            let ingested_rows = Arc::clone(&ingested_rows);
+            reader_tasks.spawn(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| "file reader semaphore closed".to_owned())?;
+                let file_rows = tokio::task::spawn_blocking(move || {
+                    read_and_enqueue_partition(&path, &target_schema, tuned, &batch_tx)
+                })
+                .await
+                .map_err(|error| format!("Parquet reader task panicked: {error}"))??;
+                let rows_so_far = ingested_rows
+                    .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
+                    + file_rows;
+                let done = completed_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if done.is_multiple_of(10) || done == total_files {
+                    eprintln!(
+                        "[clickbench] ingested {done}/{total_files} files ({rows_so_far} rows, {:.1}s elapsed)",
+                        load_started.elapsed().as_secs_f64()
+                    );
+                }
+                Ok::<u64, String>(file_rows)
+            });
+        }
+        drop(batch_tx);
+
+        let sem = Arc::new(Semaphore::new(send_concurrency));
+        let mut send_tasks = tokio::task::JoinSet::new();
+        while let Some(slice) = batch_rx.recv().await {
+            while let Some(joined) = send_tasks.try_join_next() {
+                joined.map_err(|error| format!("ingest task panicked: {error}"))??;
+            }
+            let writer = Arc::clone(&writer);
+            let permit = sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| "ingest semaphore closed".to_owned())?;
+            send_tasks.spawn(async move {
+                let _permit = permit;
+                write_batch_adaptive(&writer, slice).await
+            });
+        }
+        while let Some(joined) = send_tasks.join_next().await {
+            joined.map_err(|error| format!("ingest task panicked: {error}"))??;
+        }
         let mut total_rows: u64 = 0;
-
-        for (file_idx, path) in files.iter().enumerate() {
-            let file =
-                File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-                .map_err(|error| format!("read Parquet {}: {error}", path.display()))?
-                .with_batch_size(INGEST_BATCH_ROWS)
-                .build()
-                .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
-
-            let mut file_rows: u64 = 0;
-
-            if self.config.tuned {
-                let mut partition_batches = Vec::new();
-                for batch_result in reader {
-                    let raw_batch = batch_result.map_err(|error| {
-                        format!("decode batch from {}: {error}", path.display())
-                    })?;
-                    if raw_batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let batch = normalize_hits_batch(&raw_batch, &target_schema)?;
-                    file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
-                    partition_batches.push(batch);
-                }
-                if !partition_batches.is_empty() {
-                    let sorted = sort_hits_partition(&target_schema, &partition_batches)?;
-                    let tuned_sem = Arc::new(Semaphore::new(4));
-                    let mut file_tasks = tokio::task::JoinSet::new();
-                    for slice in split_batch_by_bytes(sorted, MAX_INGEST_BATCH_BYTES) {
-                        let writer = Arc::clone(&writer);
-                        let permit = tuned_sem
-                            .clone()
-                            .acquire_owned()
-                            .await
-                            .map_err(|_| "tuned ingest semaphore closed".to_owned())?;
-                        file_tasks.spawn(async move {
-                            let _permit = permit;
-                            write_batch_adaptive(&writer, slice).await
-                        });
-                    }
-                    while let Some(joined) = file_tasks.join_next().await {
-                        joined
-                            .map_err(|error| format!("tuned ingest task panicked: {error}"))??;
-                    }
-                }
-            } else {
-                let mut file_tasks = tokio::task::JoinSet::new();
-
-                for batch_result in reader {
-                    let raw_batch = batch_result.map_err(|error| {
-                        format!("decode batch from {}: {error}", path.display())
-                    })?;
-                    if raw_batch.num_rows() == 0 {
-                        continue;
-                    }
-                    let batch = normalize_hits_batch(&raw_batch, &target_schema)?;
-                    file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
-
-                    for slice in split_batch_by_bytes(batch, MAX_INGEST_BATCH_BYTES) {
-                        let writer = Arc::clone(&writer);
-                        let sem = Arc::clone(&sem);
-                        file_tasks.spawn(async move {
-                            let _permit = sem
-                                .acquire_owned()
-                                .await
-                                .map_err(|_| "ingest semaphore closed".to_owned())?;
-                            writer
-                                .write_batch(HITS_TABLE, &slice)
-                                .await
-                                .map_err(|error| format!("write_batch({HITS_TABLE}): {error}"))?;
-                            Ok::<(), String>(())
-                        });
-                    }
-                }
-
-                while let Some(joined) = file_tasks.join_next().await {
-                    joined.map_err(|error| format!("ingest task panicked: {error}"))??;
-                }
-            }
-
-            total_rows += file_rows;
-            if (file_idx + 1) % 10 == 0 || file_idx + 1 == files.len() {
-                eprintln!(
-                    "[clickbench] ingested {}/{} files ({total_rows} rows, {:.1}s elapsed)",
-                    file_idx + 1,
-                    files.len(),
-                    load_started.elapsed().as_secs_f64()
-                );
-            }
+        while let Some(joined) = reader_tasks.join_next().await {
+            total_rows += joined.map_err(|error| format!("reader task panicked: {error}"))??;
         }
 
         writer
@@ -1431,6 +1415,67 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
         .collect::<Result<Vec<_>, String>>()?;
     RecordBatch::try_new(Arc::clone(schema), sorted_columns)
         .map_err(|error| format!("build sorted partition RecordBatch: {error}"))
+}
+
+/// Decodes one ClickBench Parquet partition file, normalizes its schema, splits
+/// oversized batches, and enqueues each slice into `batch_tx`.
+///
+/// # Errors
+///
+/// Returns an error string when the Parquet file cannot be opened or decoded,
+/// schema normalization or tuned partition sorting fails, or the ingest channel
+/// closes early because a sender task failed.
+fn read_and_enqueue_partition(
+    path: &Path,
+    target_schema: &SchemaRef,
+    tuned: bool,
+    batch_tx: &tokio::sync::mpsc::Sender<RecordBatch>,
+) -> Result<u64, String> {
+    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|error| format!("read Parquet {}: {error}", path.display()))?
+        .with_batch_size(INGEST_BATCH_ROWS)
+        .build()
+        .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
+
+    let mut file_rows: u64 = 0;
+    if tuned {
+        let mut partition_batches = Vec::new();
+        for batch_result in reader {
+            let raw_batch = batch_result
+                .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
+            if raw_batch.num_rows() == 0 {
+                continue;
+            }
+            let batch = normalize_hits_batch(&raw_batch, target_schema)?;
+            file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+            partition_batches.push(batch);
+        }
+        if !partition_batches.is_empty() {
+            let sorted = sort_hits_partition(target_schema, &partition_batches)?;
+            for slice in split_batch_by_bytes(sorted, MAX_INGEST_BATCH_BYTES) {
+                batch_tx
+                    .blocking_send(slice)
+                    .map_err(|_| "ingest batch channel closed".to_owned())?;
+            }
+        }
+    } else {
+        for batch_result in reader {
+            let raw_batch = batch_result
+                .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
+            if raw_batch.num_rows() == 0 {
+                continue;
+            }
+            let batch = normalize_hits_batch(&raw_batch, target_schema)?;
+            file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+            for slice in split_batch_by_bytes(batch, MAX_INGEST_BATCH_BYTES) {
+                batch_tx
+                    .blocking_send(slice)
+                    .map_err(|_| "ingest batch channel closed".to_owned())?;
+            }
+        }
+    }
+    Ok(file_rows)
 }
 
 /// Writes `batch` to `HITS_TABLE`, recursively halving it if skewed wide

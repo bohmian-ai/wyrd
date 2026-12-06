@@ -47,27 +47,32 @@ use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str
 /// Maximum rows scanned by the Morsel-0 pilot before falling back to full aggregation.
 const PILOT_MAX_ROWS: usize = 65_536;
 
-/// Generic L1-resident lookup table for fixed-width locked keys (`u32`, `u64`, `u128`).
+/// Generic L1-resident lookup table for fixed-width locked keys (`u32`, `u64`, `u128`),
+/// supporting single-column `NULL` side-accumulator keys via `null_slot`.
 pub(crate) struct LockedFixedTable<K: GroupKey> {
     /// Probe table mapping key hash -> slot index `0..keys.len()`.
     pub(crate) table: FlatTagTable<u32>,
-    /// Locked keys in slot order.
-    pub(crate) keys: Vec<K>,
+    /// Locked keys in slot order (`None` represents the single-column `NULL` key).
+    pub(crate) keys: Vec<Option<K>>,
+    /// Dedicated slot index for the single-column `NULL` key when present.
+    pub(crate) null_slot: Option<usize>,
 }
 
 impl<K: GroupKey> LockedFixedTable<K> {
-    /// Looks up `key`, returning its slot index `0..K` if locked.
+    /// Looks up a non-null `key`, returning its slot index `0..K` if locked.
     #[inline]
     pub(crate) fn lookup(&self, key: K) -> Option<usize> {
         let empty_store = StrStore::new(&[], &[]);
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let th = table_hash(key.hash_key(&empty_store, &hasher));
         self.table
-            .find(th, |&idx| self.keys[idx as usize].eq_key(key, &empty_store))
+            .find(th, |&idx| {
+                self.keys[idx as usize].is_some_and(|k| k.eq_key(key, &empty_store))
+            })
             .map(|&idx| idx as usize)
     }
 
-    /// Inserts `key` if not already present, returning `true` when `keys.len() >= limit`.
+    /// Inserts a non-null `key` if not already present, returning `true` when `keys.len() >= limit`.
     #[inline]
     fn insert_up_to(&mut self, key: K, limit: usize) -> bool {
         let empty_store = StrStore::new(&[], &[]);
@@ -77,15 +82,30 @@ impl<K: GroupKey> LockedFixedTable<K> {
         let keys_ref = &self.keys;
         let (_, ins) = self.table.get_or_insert_with(
             th,
-            |&i| keys_ref[i as usize].eq_key(key, &empty_store),
-            |&i| table_hash(keys_ref[i as usize].hash_key(&empty_store, &hasher)),
+            |&i| keys_ref[i as usize].is_some_and(|k| k.eq_key(key, &empty_store)),
+            |&i| {
+                let k = keys_ref[i as usize].expect("non-null key in table");
+                table_hash(k.hash_key(&empty_store, &hasher))
+            },
             || next_idx,
         );
         if ins {
-            self.keys.push(key);
+            self.keys.push(Some(key));
             return self.keys.len() >= limit;
         }
         false
+    }
+
+    /// Inserts the single-column `NULL` key if not already present, returning `true` when `keys.len() >= limit`.
+    #[inline]
+    fn insert_null_up_to(&mut self, limit: usize) -> bool {
+        if self.null_slot.is_some() {
+            return false;
+        }
+        let slot = self.keys.len();
+        self.keys.push(None);
+        self.null_slot = Some(slot);
+        self.keys.len() >= limit
     }
 }
 
@@ -110,7 +130,8 @@ pub(crate) enum LockedKeys {
         /// Owned pilot byte arena for locked strings `> 12 B`.
         arena: Vec<u8>,
     },
-    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena.
+    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena, with a
+    /// compact fixed-key pre-filter so non-matching rows skip string resolution.
     FixedPlusStr {
         /// Probe table mapping combined hash -> slot index `0..keys.len()`.
         table: FlatTagTable<u32>,
@@ -120,6 +141,10 @@ pub(crate) enum LockedKeys {
         hashes: Vec<u64>,
         /// Owned pilot byte arena for locked strings `> 12 B`.
         arena: Vec<u8>,
+        /// Distinct locked fixed-width key words for O(1) fixed-first short-circuit.
+        fixed_filter: Vec<u128>,
+        /// Hash table over `fixed_filter` used when `fixed_filter.len() > 64`.
+        fixed_table: Option<FlatTagTable<u32>>,
     },
 }
 
@@ -142,6 +167,39 @@ impl LockedKeys {
     pub(crate) fn lookup_u32(&self, key: u32) -> Option<usize> {
         let Self::U32(t) = self else { return None };
         t.lookup(key)
+    }
+
+    /// Looks up the single-column `NULL` key for `U32`/`U64` locked tables.
+    #[inline]
+    pub(crate) fn lookup_null_fixed(&self) -> Option<usize> {
+        match self {
+            Self::U32(t) => t.null_slot,
+            Self::U64(t) => t.null_slot,
+            Self::U128(t) => t.null_slot,
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `fixed` matches at least one locked key's fixed-width
+    /// component in [`Self::FixedPlusStr`], allowing workers to skip string
+    /// resolution on >99.9% of non-matching rows.
+    #[inline]
+    pub(crate) fn contains_fixed(&self, fixed: u128) -> bool {
+        let Self::FixedPlusStr {
+            fixed_filter,
+            fixed_table,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        if let Some(tbl) = fixed_table {
+            let th = table_hash(mix_u128(fixed));
+            tbl.find(th, |&idx| fixed_filter[idx as usize] == fixed)
+                .is_some()
+        } else {
+            fixed_filter.contains(&fixed)
+        }
     }
 
     /// Looks up a `u64` key, returning its slot index `0..K` if locked.
@@ -201,6 +259,7 @@ impl LockedKeys {
             keys,
             hashes,
             arena,
+            ..
         } = self
         else {
             return None;
@@ -313,20 +372,24 @@ pub(crate) async fn run_unordered_limit_pilot(
     let mut u32_tbl = LockedFixedTable::<u32> {
         table: FlatTagTable::with_capacity(init_cap),
         keys: Vec::new(),
+        null_slot: None,
     };
     let mut u64_tbl = LockedFixedTable::<u64> {
         table: FlatTagTable::with_capacity(init_cap),
         keys: Vec::new(),
+        null_slot: None,
     };
     let mut u128_tbl = LockedFixedTable::<u128> {
         table: FlatTagTable::with_capacity(init_cap),
         keys: Vec::new(),
+        null_slot: None,
     };
     let mut str_table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
     let mut str_keys: Vec<GermanStr> = Vec::new();
     let mut fps_keys: Vec<(u128, GermanStr)> = Vec::new();
     let mut str_hashes: Vec<u64> = Vec::new();
     let mut fixed_buf: Vec<u128> = Vec::new();
+    let mut valid_buf: Vec<u8> = Vec::new();
     let mut str_buf: Vec<(GermanStr, u64)> = Vec::new();
 
     let mut found_k = false;
@@ -353,7 +416,14 @@ pub(crate) async fn run_unordered_limit_pilot(
 
             let mut segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
             for seg in &mut segments {
-                materialize_computed_cols(seg, computed_cols, &mut eval_cache, session, &mut ctx)?;
+                materialize_computed_cols(
+                    seg,
+                    computed_cols,
+                    &mut eval_cache,
+                    Some(shared_dicts),
+                    session,
+                    &mut ctx,
+                )?;
                 pilot_scratch_res.sync(
                     eval_cache
                         .allocated_bytes()
@@ -363,22 +433,64 @@ pub(crate) async fn run_unordered_limit_pilot(
                 rows_seen += seg.len;
                 match layout {
                     KeyLayout::FixedU32(schema) => {
-                        schema.pack_segment_u128(seg, &mut dict_cache, &mut ctx, &mut fixed_buf)?;
-                        for &w in &fixed_buf {
-                            let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                            if u32_tbl.insert_up_to(k, limit) {
-                                found_k = true;
-                                break;
+                        let has_nulls = schema.pack_segment_u128_with_nulls(
+                            seg,
+                            &mut dict_cache,
+                            &mut ctx,
+                            &mut fixed_buf,
+                            &mut valid_buf,
+                        )?;
+                        if has_nulls {
+                            for (r, &w) in fixed_buf.iter().enumerate() {
+                                let hit = if valid_buf[r] != 0 {
+                                    let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                                    u32_tbl.insert_up_to(k, limit)
+                                } else {
+                                    u32_tbl.insert_null_up_to(limit)
+                                };
+                                if hit {
+                                    found_k = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for &w in &fixed_buf {
+                                let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                                if u32_tbl.insert_up_to(k, limit) {
+                                    found_k = true;
+                                    break;
+                                }
                             }
                         }
                     }
                     KeyLayout::FixedU64(schema) => {
-                        schema.pack_segment_u128(seg, &mut dict_cache, &mut ctx, &mut fixed_buf)?;
-                        for &w in &fixed_buf {
-                            let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                            if u64_tbl.insert_up_to(k, limit) {
-                                found_k = true;
-                                break;
+                        let has_nulls = schema.pack_segment_u128_with_nulls(
+                            seg,
+                            &mut dict_cache,
+                            &mut ctx,
+                            &mut fixed_buf,
+                            &mut valid_buf,
+                        )?;
+                        if has_nulls {
+                            for (r, &w) in fixed_buf.iter().enumerate() {
+                                let hit = if valid_buf[r] != 0 {
+                                    let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                                    u64_tbl.insert_up_to(k, limit)
+                                } else {
+                                    u64_tbl.insert_null_up_to(limit)
+                                };
+                                if hit {
+                                    found_k = true;
+                                    break;
+                                }
+                            }
+                        } else {
+                            for &w in &fixed_buf {
+                                let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                                if u64_tbl.insert_up_to(k, limit) {
+                                    found_k = true;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -520,12 +632,38 @@ pub(crate) async fn run_unordered_limit_pilot(
                 hashes: str_hashes,
                 arena: locked_arena.into_vec(),
             },
-            KeyLayout::FixedPlusStr(_) => LockedKeys::FixedPlusStr {
-                table: str_table,
-                keys: fps_keys,
-                hashes: str_hashes,
-                arena: locked_arena.into_vec(),
-            },
+            KeyLayout::FixedPlusStr(_) => {
+                let mut fixed_filter: Vec<u128> = Vec::with_capacity(fps_keys.len());
+                for &(f, _) in &fps_keys {
+                    if !fixed_filter.contains(&f) {
+                        fixed_filter.push(f);
+                    }
+                }
+                let fixed_table = if fixed_filter.len() > 64 {
+                    let mut ft = FlatTagTable::with_capacity(fixed_filter.len());
+                    for (idx, &f) in fixed_filter.iter().enumerate() {
+                        let th = table_hash(mix_u128(f));
+                        let idx_u32 = u32::try_from(idx).expect("fixed filter fits in u32");
+                        ft.get_or_insert_with(
+                            th,
+                            |&i| fixed_filter[i as usize] == f,
+                            |&i| table_hash(mix_u128(fixed_filter[i as usize])),
+                            || idx_u32,
+                        );
+                    }
+                    Some(ft)
+                } else {
+                    None
+                };
+                LockedKeys::FixedPlusStr {
+                    table: str_table,
+                    keys: fps_keys,
+                    hashes: str_hashes,
+                    arena: locked_arena.into_vec(),
+                    fixed_filter,
+                    fixed_table,
+                }
+            }
             KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
         }))
     } else {
@@ -587,16 +725,16 @@ pub(crate) fn emit_locked_results(
     }
     let key_arrays = match (locked, layout) {
         (LockedKeys::U32(t), KeyLayout::FixedU32(s)) => {
-            let k: Vec<u32> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u32_keys(&k)
+            let k: Vec<Option<u32>> = active_indices.iter().map(|&i| t.keys[i]).collect();
+            s.decode_u32_keys_opt(&k)
         }
         (LockedKeys::U64(t), KeyLayout::FixedU64(s)) => {
-            let k: Vec<u64> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u64_keys(&k)
+            let k: Vec<Option<u64>> = active_indices.iter().map(|&i| t.keys[i]).collect();
+            s.decode_u64_keys_opt(&k)
         }
         (LockedKeys::U128(t), KeyLayout::FixedU128(s)) => {
-            let k: Vec<u128> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u128_keys(&k)
+            let k: Vec<Option<u128>> = active_indices.iter().map(|&i| t.keys[i]).collect();
+            s.decode_u128_keys_opt(&k)
         }
         (LockedKeys::Str { keys, arena, .. }, KeyLayout::GermanStr(s)) => {
             let k: Vec<GermanStr> = active_indices.iter().map(|&i| keys[i]).collect();

@@ -59,12 +59,42 @@ pub(crate) struct FixedKeySchema {
     pub(crate) cols: Vec<FixedKeyCol>,
     /// Total bits consumed (including nullability flags).
     pub(crate) total_bits: u16,
+    /// When `true`, `cols.len() == 1` is a nullable 32-bit or 64-bit column
+    /// packed with 0 null bits into `u32`/`u64`, routing `NULL` key rows into
+    /// a dedicated 1-slot side accumulator instead of widening to `u64`/`u128`.
+    pub(crate) single_col_null_side: bool,
 }
 
 impl FixedKeySchema {
     /// Packs `specs` sequentially into a [`FixedKeySchema`] if all types are fixed-width
     /// and total bit width is `<= max_bits`.
-    pub(crate) fn try_new(specs: &[(usize, DataType, bool)], max_bits: u16) -> Option<Self> {
+    ///
+    /// When `allow_null_side` is `true` and `specs` is a single nullable column
+    /// whose value width equals `max_bits` (e.g. nullable `Int32` in `u32` or
+    /// nullable `Int64` in `u64`), packs the value with 0 null bits and sets
+    /// `single_col_null_side = true`.
+    pub(crate) fn try_new(
+        specs: &[(usize, DataType, bool)],
+        max_bits: u16,
+        allow_null_side: bool,
+    ) -> Option<Self> {
+        if allow_null_side && specs.len() == 1 && specs[0].2 {
+            let width = fixed_bit_width(&specs[0].1)?;
+            if u16::from(width) <= max_bits && u16::from(width) + 1 > max_bits {
+                return Some(Self {
+                    cols: vec![FixedKeyCol {
+                        proj_col: specs[0].0,
+                        data_type: specs[0].1.clone(),
+                        nullable: true,
+                        bit_offset: 0,
+                        bit_width: width,
+                        null_bit: None,
+                    }],
+                    total_bits: u16::from(width),
+                    single_col_null_side: true,
+                });
+            }
+        }
         let mut cols = Vec::with_capacity(specs.len());
         let mut bit_cursor: u16 = 0;
         for (proj_col, dt, nullable) in specs {
@@ -93,6 +123,7 @@ impl FixedKeySchema {
         Some(Self {
             cols,
             total_bits: bit_cursor,
+            single_col_null_side: false,
         })
     }
 
@@ -132,9 +163,50 @@ impl FixedKeySchema {
                 dict_cache,
                 ctx,
                 out,
+                None,
             )?;
         }
         Ok(())
+    }
+
+    /// Packs all rows of `seg` into `out`, returning `Ok(true)` and populating
+    /// `out_valid` (`1` = non-null, `0` = null) ONLY when `single_col_null_side`
+    /// is enabled and at least one `NULL` key is present in `seg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
+    pub(crate) fn pack_segment_u128_with_nulls(
+        &self,
+        seg: &DecodedSegment,
+        dict_cache: &mut DictValuesCache,
+        ctx: &mut vortex::array::ExecutionCtx,
+        out: &mut Vec<u128>,
+        out_valid: &mut Vec<u8>,
+    ) -> DataFusionResult<bool> {
+        if !self.single_col_null_side {
+            self.pack_segment_u128(seg, dict_cache, ctx, out)?;
+            return Ok(false);
+        }
+        let col = &self.cols[0];
+        let mask = if col.bit_width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << col.bit_width) - 1
+        };
+        pack_fixed_col_into_u128(
+            &seg.columns[col.proj_col],
+            &col.data_type,
+            seg.len,
+            mask,
+            0,
+            0,
+            true,
+            dict_cache,
+            ctx,
+            out,
+            Some(out_valid),
+        )
     }
 
     /// Decodes packed `u128` keys into Arrow output arrays matching each column's type.
@@ -145,16 +217,26 @@ impl FixedKeySchema {
             .collect()
     }
 
-    /// Decodes packed `u64` keys into Arrow output arrays.
-    pub(crate) fn decode_u64_keys(&self, keys: &[u64]) -> Vec<ArrayRef> {
-        let widened: Vec<u128> = keys.iter().map(|&k| u128::from(k)).collect();
-        self.decode_u128_keys(&widened)
+    /// Decodes `Option<u128>` keys (`None` = single-column `NULL` side group)
+    /// into Arrow output arrays matching each column's type.
+    pub(crate) fn decode_u128_keys_opt(&self, keys: &[Option<u128>]) -> Vec<ArrayRef> {
+        if !self.single_col_null_side || keys.iter().all(Option::is_some) {
+            let dense: Vec<u128> = keys.iter().map(|k| k.unwrap_or(0)).collect();
+            return self.decode_u128_keys(&dense);
+        }
+        vec![decode_fixed_col_opt(&self.cols[0], keys)]
     }
 
-    /// Decodes packed `u32` keys into Arrow output arrays.
-    pub(crate) fn decode_u32_keys(&self, keys: &[u32]) -> Vec<ArrayRef> {
-        let widened: Vec<u128> = keys.iter().map(|&k| u128::from(k)).collect();
-        self.decode_u128_keys(&widened)
+    /// Decodes `Option<u64>` keys (`None` = single-column `NULL` side group).
+    pub(crate) fn decode_u64_keys_opt(&self, keys: &[Option<u64>]) -> Vec<ArrayRef> {
+        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
+        self.decode_u128_keys_opt(&widened)
+    }
+
+    /// Decodes `Option<u32>` keys (`None` = single-column `NULL` side group).
+    pub(crate) fn decode_u32_keys_opt(&self, keys: &[Option<u32>]) -> Vec<ArrayRef> {
+        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
+        self.decode_u128_keys_opt(&widened)
     }
 }
 
@@ -352,13 +434,13 @@ impl KeyLayout {
             .iter()
             .map(|(col, f)| (*col, f.data_type().clone(), f.is_nullable()))
             .collect();
-        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 32) {
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 32, true) {
             return Self::FixedU32(schema);
         }
-        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 64) {
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 64, true) {
             return Self::FixedU64(schema);
         }
-        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 128) {
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 128, false) {
             return Self::FixedU128(schema);
         }
 
@@ -380,7 +462,7 @@ impl KeyLayout {
                     fixed_only.push((*proj_col, f.data_type().clone(), f.is_nullable()));
                 }
             }
-            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 128) {
+            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 128, false) {
                 let (str_proj_col, str_field) = &key_cols[str_pos];
                 return Self::FixedPlusStr(FixedPlusStrSchema {
                     fixed_schema,
@@ -500,7 +582,7 @@ fn decode_fixed_col(col: &FixedKeyCol, keys: &[u128]) -> ArrayRef {
     } else {
         (1u128 << col.bit_width) - 1
     };
-    let extract = |i: usize| -> Option<u64> {
+    decode_fixed_col_with(col, keys.len(), |i| {
         let word = keys[i];
         if let Some(nb) = col.null_bit
             && ((word >> nb) & 1) == 0
@@ -508,8 +590,28 @@ fn decode_fixed_col(col: &FixedKeyCol, keys: &[u128]) -> ArrayRef {
             return None;
         }
         Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
+    })
+}
+
+/// Decodes one single-column [`FixedKeyCol`] from `Option<u128>` words (`None` = SQL `NULL`).
+fn decode_fixed_col_opt(col: &FixedKeyCol, keys: &[Option<u128>]) -> ArrayRef {
+    let val_mask: u128 = if col.bit_width == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << col.bit_width) - 1
     };
-    let len = keys.len();
+    decode_fixed_col_with(col, keys.len(), |i| {
+        let word = keys[i]?;
+        Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
+    })
+}
+
+/// Shared decoder turning per-row `Option<u64>` extracted bits into a typed Arrow array.
+fn decode_fixed_col_with(
+    col: &FixedKeyCol,
+    len: usize,
+    extract: impl Fn(usize) -> Option<u64>,
+) -> ArrayRef {
     let u16_of = |v: u64| {
         let bs = v.to_le_bytes();
         u16::from_le_bytes([bs[0], bs[1]])

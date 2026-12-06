@@ -30,14 +30,14 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, new_null_array};
-use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::logical_expr::ColumnarValue;
-use datafusion::physical_expr::expressions::Column;
+use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
-use vortex::array::arrays::PrimitiveArray;
+use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
 use vortex::dtype::PType;
@@ -45,20 +45,49 @@ use vortex::expr::{ArrayExprExt as _, byte_length, root};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
 
-use super::key_layout::vortex_col_to_arrow_slice;
+use super::german_str::{SharedBorrowedDictRegistry, varbinview_allocated_bytes};
+use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, VortexColumn};
 
 /// Maximum cached `(dict_values, expr_idx)` entries per worker in [`DictEvalCache`].
 const MAX_DICT_EVAL_CACHE_ENTRIES: usize = 64;
 
-/// Native Vortex `ScalarFn` kernel that executes directly on compressed
-/// `VortexArray`s (such as `Dict(Shared(OnPair))`) without decompressing strings.
+/// UTC time-of-day component extracted natively from Unix epoch seconds via
+/// exact Euclidean arithmetic (valid for both positive and negative timestamps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TimePart {
+    /// Seconds within minute (`0..60`).
+    Second,
+    /// Minutes within hour (`0..60`).
+    Minute,
+    /// Hours within day (`0..24`).
+    Hour,
+}
+
+impl TimePart {
+    /// Extracts this UTC time component from Unix epoch seconds `ts`.
+    #[inline]
+    fn extract_seconds(self, ts: i64) -> i32 {
+        let v = match self {
+            Self::Second => ts.rem_euclid(60),
+            Self::Minute => ts.div_euclid(60).rem_euclid(60),
+            Self::Hour => ts.div_euclid(3600).rem_euclid(24),
+        };
+        i32::try_from(v).expect("time-of-day component fits in i32")
+    }
+}
+
+/// Native kernel that executes directly on Vortex columns without an Arrow
+/// `RecordBatch` round-trip (or without decompressing `OnPair` strings).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NativeKernel {
     /// `octet_length(x)` or `byte_length(x)` via native Vortex `ByteLength`.
     ByteLength,
     /// `bit_length(x)` via native Vortex `ByteLength * 8`.
     BitLength,
+    /// `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
+    /// evaluated directly over primitive Unix epoch seconds.
+    TimestampSecondsPart(TimePart),
 }
 
 /// Immutable specification for one computed column derived from raw scan columns.
@@ -94,7 +123,7 @@ impl ComputedColSpec {
         output_field: FieldRef,
     ) -> Self {
         let native_kernel = if input_proj_cols.len() == 1 {
-            detect_native_kernel(&expr)
+            detect_native_kernel(&expr, &input_schema)
         } else {
             None
         };
@@ -114,22 +143,109 @@ impl ComputedColSpec {
     }
 }
 
-/// Detects whether a single-column `expr` is `octet_length(col0)`,
-/// `byte_length(col0)`, or `bit_length(col0)`.
-fn detect_native_kernel(expr: &Arc<dyn PhysicalExpr>) -> Option<NativeKernel> {
+/// Detects native kernels for a single-column `expr`:
+/// - `octet_length(col0)` / `byte_length(col0)` / `bit_length(col0)`
+/// - `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
+///   (or `CAST(col0 AS Timestamp(Second, None))` / direct `Timestamp(Second, None)`).
+fn detect_native_kernel(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &SchemaRef,
+) -> Option<NativeKernel> {
+    let input_dt = input_schema.field(0).data_type();
     let sfn = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()?;
-    if sfn.args().len() != 1 {
-        return None;
+    if sfn.args().len() == 1 {
+        let col = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        if col.index() != 0 {
+            return None;
+        }
+        return match sfn.name() {
+            "octet_length" | "byte_length" => Some(NativeKernel::ByteLength),
+            "bit_length" => Some(NativeKernel::BitLength),
+            _ => None,
+        };
     }
-    let col = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Column>()?;
-    if col.index() != 0 {
-        return None;
+    if sfn.args().len() == 2 && matches!(sfn.name(), "date_part" | "extract") {
+        let lit = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+        let part_str = match lit.value() {
+            ScalarValue::Utf8(Some(s))
+            | ScalarValue::Utf8View(Some(s))
+            | ScalarValue::LargeUtf8(Some(s)) => s.as_str(),
+            _ => return None,
+        };
+        let part = match part_str.to_ascii_lowercase().as_str() {
+            "second" => TimePart::Second,
+            "minute" => TimePart::Minute,
+            "hour" => TimePart::Hour,
+            _ => return None,
+        };
+        if is_timestamp_seconds_of_col0(&sfn.args()[1], input_schema, input_dt) {
+            return Some(NativeKernel::TimestampSecondsPart(part));
+        }
     }
-    match sfn.name() {
-        "octet_length" | "byte_length" => Some(NativeKernel::ByteLength),
-        "bit_length" => Some(NativeKernel::BitLength),
-        _ => None,
+    None
+}
+
+/// Returns `true` when `expr` yields timezone-free UTC Unix epoch seconds
+/// (`DataType::Timestamp(TimeUnit::Second, None)`) from `Column(0)`.
+fn is_timestamp_seconds_of_col0(
+    expr: &Arc<dyn PhysicalExpr>,
+    input_schema: &SchemaRef,
+    input_dt: &DataType,
+) -> bool {
+    if !matches!(
+        expr.data_type(input_schema),
+        Ok(DataType::Timestamp(TimeUnit::Second, None))
+    ) {
+        return false;
     }
+    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+        return col.index() == 0 && matches!(input_dt, DataType::Timestamp(TimeUnit::Second, None));
+    }
+    if let Some(sfn) = (expr.as_ref() as &dyn Any).downcast_ref::<ScalarFunctionExpr>()
+        && sfn.name() == "to_timestamp_seconds"
+        && sfn.args().len() == 1
+    {
+        return is_lossless_int_col0(&sfn.args()[0], input_dt);
+    }
+    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
+        && matches!(
+            cast.cast_type(),
+            DataType::Timestamp(TimeUnit::Second, None)
+        )
+    {
+        return is_lossless_int_col0(cast.expr(), input_dt);
+    }
+    false
+}
+
+/// Returns `true` when `expr` is `Column(0)` (or a lossless widening/identity
+/// integer cast of `Column(0)`) backed by a signed 32-bit or 64-bit integer
+/// input column (never unwrapping narrowing casts like `Int64 -> Int32`).
+fn is_lossless_int_col0(expr: &Arc<dyn PhysicalExpr>, input_dt: &DataType) -> bool {
+    if !matches!(
+        input_dt,
+        DataType::Int32 | DataType::Int64 | DataType::Timestamp(TimeUnit::Second, None)
+    ) {
+        return false;
+    }
+    if let Some(col) = (expr.as_ref() as &dyn Any).downcast_ref::<Column>() {
+        return col.index() == 0;
+    }
+    if let Some(cast) = (expr.as_ref() as &dyn Any).downcast_ref::<CastExpr>()
+        && let Some(col) = (cast.expr().as_ref() as &dyn Any).downcast_ref::<Column>()
+        && col.index() == 0
+    {
+        let dst = cast.cast_type();
+        return dst == input_dt
+            || matches!(
+                (input_dt, dst),
+                (
+                    DataType::Int32 | DataType::Timestamp(TimeUnit::Second, None),
+                    DataType::Int64,
+                )
+            );
+    }
+    false
 }
 
 /// Evaluates `expr` on a 1-row `NULL` batch to check whether `NULL` produces a
@@ -232,12 +348,13 @@ impl DictEvalCache {
     }
 
     /// Looks up or decodes `source_values` to an Arrow `ArrayRef` matching
-    /// `expected_field`, caching the result across expressions sharing the same
-    /// dictionary values array.
+    /// `expected_field`, sharing decoded `VarBinViewArray`s through `shared_dicts`
+    /// so `OnPair` string dictionaries are never decompressed twice.
     fn get_or_decode_arrow_input(
         &mut self,
         source_values: &VortexArrayRef,
         expected_field: &arrow::datatypes::Field,
+        shared_dicts: Option<&SharedBorrowedDictRegistry>,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<ArrayRef> {
         let expected_dt = expected_field.data_type();
@@ -251,17 +368,58 @@ impl DictEvalCache {
             return Ok(Arc::clone(&self.decoded_inputs[0].array));
         }
 
-        let arrow_vals = source_values
-            .clone()
-            .execute_arrow(Some(expected_field), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let arrow_vals = if arrow_vals.data_type() == expected_dt {
-            arrow_vals
+        let (arrow_vals, backed_by_shared_dict) = if is_str_or_bin_type(expected_dt)
+            && let Some(registry) = shared_dicts
+        {
+            let vbv = if let Some(existing) = registry.get_decoded(source_values)? {
+                existing
+            } else {
+                let decoded = Arc::new(
+                    source_values
+                        .clone()
+                        .execute::<VarBinViewArray>(ctx)
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
+                );
+                let validity = decoded
+                    .as_ref()
+                    .validity()
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .execute_mask(decoded.len(), ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
+                let (_, registered) = registry.register(source_values, &decoded, decoded_bytes)?;
+                registered
+            };
+            let arr = vbv
+                .as_ref()
+                .clone()
+                .into_array()
+                .execute_arrow(Some(expected_field), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            (arr, true)
         } else {
-            arrow::compute::cast(&arrow_vals, expected_dt)
-                .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?
+            let arr = source_values
+                .clone()
+                .execute_arrow(Some(expected_field), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            (arr, false)
         };
-        let allocated_bytes = arrow_vals.get_array_memory_size();
+        let (arrow_vals, did_cast) = if arrow_vals.data_type() == expected_dt {
+            (arrow_vals, false)
+        } else {
+            (
+                arrow::compute::cast(&arrow_vals, expected_dt)
+                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
+                true,
+            )
+        };
+        // Avoid double-charging zero-copy Arrow views backed by buffers already
+        // accounted in `SharedBorrowedDictRegistry`.
+        let allocated_bytes = if backed_by_shared_dict && !did_cast {
+            0
+        } else {
+            arrow_vals.get_array_memory_size()
+        };
         if self.decoded_inputs.len() >= 16 {
             self.decoded_inputs.pop();
         }
@@ -325,6 +483,7 @@ pub(crate) fn materialize_computed_cols(
     seg: &mut DecodedSegment,
     computed_cols: &[ComputedColSpec],
     cache: &mut DictEvalCache,
+    shared_dicts: Option<&SharedBorrowedDictRegistry>,
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<()> {
@@ -333,7 +492,7 @@ pub(crate) fn materialize_computed_cols(
     }
     let mut new_cols = Vec::with_capacity(computed_cols.len());
     for (expr_idx, spec) in computed_cols.iter().enumerate() {
-        let col = eval_computed_col(seg, expr_idx, spec, cache, session, ctx)?;
+        let col = eval_computed_col(seg, expr_idx, spec, cache, shared_dicts, session, ctx)?;
         new_cols.push(col);
     }
     seg.columns.extend(new_cols);
@@ -341,15 +500,36 @@ pub(crate) fn materialize_computed_cols(
 }
 
 /// Evaluates one [`ComputedColSpec`] against `seg`, lifting over
-/// [`VortexColumn::Dict`] when eligible and falling back cleanly otherwise.
+/// [`VortexColumn::Dict`] or executing native primitive kernels when eligible
+/// and falling back cleanly otherwise.
 fn eval_computed_col(
     seg: &DecodedSegment,
     expr_idx: usize,
     spec: &ComputedColSpec,
     cache: &mut DictEvalCache,
+    shared_dicts: Option<&SharedBorrowedDictRegistry>,
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<VortexColumn> {
+    if let Some(NativeKernel::TimestampSecondsPart(part)) = spec.native_kernel
+        && spec.input_proj_cols.len() == 1
+        && let VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            len,
+        } = &seg.columns[spec.input_proj_cols[0]]
+        && let Some(col) = try_eval_native_timestamp_part(
+            array,
+            validity,
+            *offset,
+            *len,
+            part,
+            spec.output_field.data_type(),
+        )
+    {
+        return Ok(col);
+    }
     if spec.input_proj_cols.len() == 1
         && !matches!(spec.output_field.data_type(), DataType::Boolean)
         && let VortexColumn::Dict {
@@ -377,7 +557,8 @@ fn eval_computed_col(
                 || dict_len <= 256
                 || cumulative_rows.saturating_mul(8) >= dict_len;
             if allow_full_dict
-                && let Some(eval_res) = try_eval_on_dict_values(values, spec, cache, session, ctx)?
+                && let Some(eval_res) =
+                    try_eval_on_dict_values(values, spec, cache, shared_dicts, session, ctx)?
             {
                 cache.insert(values.clone(), expr_idx, eval_res);
                 if let Some(cached) = cache.get(values, expr_idx) {
@@ -387,6 +568,64 @@ fn eval_computed_col(
         }
     }
     eval_segment_rowwise(seg, spec, ctx)
+}
+
+/// Evaluates `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col))`
+/// directly over a primitive `i32`/`i64` epoch-seconds slice into a
+/// [`VortexColumn::Primitive`] with zero Arrow `RecordBatch` round-trip.
+fn try_eval_native_timestamp_part(
+    array: &PrimitiveArray,
+    validity: &Mask,
+    offset: usize,
+    len: usize,
+    part: TimePart,
+    output_dt: &DataType,
+) -> Option<VortexColumn> {
+    let sliced_validity = validity.slice(offset..(offset + len));
+    let vx_validity = vortex::array::validity::Validity::from_mask(
+        sliced_validity.clone(),
+        vortex::dtype::Nullability::Nullable,
+    );
+    macro_rules! build_prim {
+        ($src:expr, $to_i64:expr) => {{
+            let slice = &$src[offset..offset + len];
+            let prim = match output_dt {
+                DataType::Int32 => {
+                    let mut out = Vec::with_capacity(len);
+                    for &v in slice {
+                        out.push(part.extract_seconds(($to_i64)(v)));
+                    }
+                    PrimitiveArray::new(vortex::buffer::Buffer::from(out), vx_validity)
+                }
+                DataType::Int64 => {
+                    let mut out = Vec::with_capacity(len);
+                    for &v in slice {
+                        out.push(i64::from(part.extract_seconds(($to_i64)(v))));
+                    }
+                    PrimitiveArray::new(vortex::buffer::Buffer::from(out), vx_validity)
+                }
+                DataType::Float64 => {
+                    let mut out = Vec::with_capacity(len);
+                    for &v in slice {
+                        out.push(f64::from(part.extract_seconds(($to_i64)(v))));
+                    }
+                    PrimitiveArray::new(vortex::buffer::Buffer::from(out), vx_validity)
+                }
+                _ => return None,
+            };
+            Some(VortexColumn::Primitive {
+                array: prim,
+                validity: sliced_validity,
+                offset: 0,
+                len,
+            })
+        }};
+    }
+    match array.ptype() {
+        PType::I32 => build_prim!(array.as_slice::<i32>(), i64::from),
+        PType::I64 => build_prim!(array.as_slice::<i64>(), |v: i64| v),
+        _ => None,
+    }
 }
 
 /// Converts a [`CachedEvalResult`] into a [`VortexColumn`] sharing the
@@ -426,11 +665,12 @@ fn try_eval_on_dict_values(
     values: &VortexArrayRef,
     spec: &ComputedColSpec,
     cache: &mut DictEvalCache,
+    shared_dicts: Option<&SharedBorrowedDictRegistry>,
     session: &VortexSession,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<CachedEvalResult>> {
     // 1. Native Vortex ByteLength / BitLength kernel fast path (zero OnPair decompression!).
-    if let Some(kernel) = spec.native_kernel
+    if let Some(kernel @ (NativeKernel::ByteLength | NativeKernel::BitLength)) = spec.native_kernel
         && let Some(res) =
             try_eval_native_byte_length(values, kernel, spec.output_field.data_type(), ctx)?
     {
@@ -440,7 +680,7 @@ fn try_eval_on_dict_values(
     // 2. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
     // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
-    let arrow_vals = cache.get_or_decode_arrow_input(values, expected_field, ctx)?;
+    let arrow_vals = cache.get_or_decode_arrow_input(values, expected_field, shared_dicts, ctx)?;
     let dict_batch = RecordBatch::try_new(Arc::clone(&spec.input_schema), vec![arrow_vals])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 
@@ -484,6 +724,7 @@ fn try_eval_native_byte_length(
     let mul: u64 = match kernel {
         NativeKernel::ByteLength => 1,
         NativeKernel::BitLength => 8,
+        NativeKernel::TimestampSecondsPart(_) => return Ok(None),
     };
     let len = prim.len();
     let validity = prim

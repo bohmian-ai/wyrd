@@ -36,7 +36,8 @@ use super::german_str::{
 use super::key_layout::KeyLayout;
 use super::unordered_limit::LockedKeys;
 use super::vector::{
-    DecodedSegment, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
+    DecodedSegment, VortexColumn, WorkerScratch, read_str_col_row, resolve_str_segment,
+    visit_dict_codes,
 };
 
 /// Number of Phase 1 L1/TLB-resident radix partitions.
@@ -101,6 +102,12 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) fixed_str_khs: Vec<((u128, HashedGermanStr), u64)>,
     /// Reusable partition index buffer (`0..16`) for monomorphized Phase 1 column scatter.
     pub(crate) part_indices: Vec<u8>,
+    /// Reusable validity buffer for single-column `NULL` side-accumulator key packing.
+    pub(crate) key_valid_buf: Vec<u8>,
+    /// Reusable selected row indices buffer A (non-null keys or `FixedPlusStr` main rows).
+    pub(crate) row_indices_a: Vec<u32>,
+    /// Reusable selected row indices buffer B (`NULL` keys or `FixedPlusStr` empty-string rows).
+    pub(crate) row_indices_b: Vec<u32>,
     /// Pre-resolved segment scatter columns (initialized once from `ScatterSpec`).
     pub(crate) resolved_scatter: Vec<ResolvedScatterCol>,
     /// Lazily initialized Arrow `RowConverter` for `RowBytes` key layouts.
@@ -148,6 +155,9 @@ impl SegmentScratchBufs {
                 self.fixed_str_khs.capacity() * size_of::<((u128, HashedGermanStr), u64)>(),
             )
             .saturating_add(self.part_indices.capacity())
+            .saturating_add(self.key_valid_buf.capacity())
+            .saturating_add(self.row_indices_a.capacity() * size_of::<u32>())
+            .saturating_add(self.row_indices_b.capacity() * size_of::<u32>())
             .saturating_add(pre_resolved_bytes)
             .saturating_add(scatter_bytes)
     }
@@ -237,11 +247,6 @@ impl TrackedReservation {
         }
         delta
     }
-
-    /// Returns a mutable reference to the underlying [`MemoryReservation`].
-    pub(crate) fn inner_mut(&mut self) -> &mut MemoryReservation {
-        &mut self.reservation
-    }
 }
 
 /// Thread-safe holder for Phase 1 worker [`TrackedReservation`]s that shrinks
@@ -256,6 +261,14 @@ impl Phase1ReservationPool {
     pub(crate) fn new(reservations: Vec<TrackedReservation>) -> Self {
         Self {
             reservations: Mutex::new(reservations),
+        }
+    }
+
+    /// Adds an additional [`TrackedReservation`] (e.g. pre-deduplicated grouped
+    /// distinct count buffers) to this pool so Phase 2 releases it as chunks drain.
+    pub(crate) fn push(&self, res: TrackedReservation) {
+        if let Ok(mut guard) = self.reservations.lock() {
+            guard.push(res);
         }
     }
 
@@ -356,8 +369,15 @@ pub(crate) struct PartitionInput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Raw scattered chunks from workers that overflowed L2.
     pub(crate) scattered: Vec<PartitionScatter<K>>,
-    /// Isolated `COUNT(DISTINCT)` pair chunks per distinct aggregate index.
-    pub(crate) distinct: Vec<(usize, DistinctPartitionChunks<K>)>,
+    /// Pre-deduplicated skew-free grouped `COUNT(DISTINCT)` partial `(key, delta)`
+    /// counts routed to this partition by `group_hash & 15`.
+    pub(crate) distinct_counts: Vec<(usize, Vec<(K, u64)>)>,
+    /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed
+    /// keys (`FixedU32`/`FixedU64`), populated only on partition `0`.
+    pub(crate) null_acc: Option<Vec<AccSlot>>,
+    /// Optional `COUNT(DISTINCT)` chunks for the single-column `NULL` side group,
+    /// populated only on partition `0`.
+    pub(crate) null_distinct: Vec<(usize, DistinctPartitionChunks<()>)>,
 }
 
 impl<K: GroupKey> Default for PartitionInput<K> {
@@ -365,7 +385,9 @@ impl<K: GroupKey> Default for PartitionInput<K> {
         Self {
             flushed: Vec::new(),
             scattered: Vec::new(),
-            distinct: Vec::new(),
+            distinct_counts: Vec::new(),
+            null_acc: None,
+            null_distinct: Vec::new(),
         }
     }
 }
@@ -389,16 +411,27 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     scatter_parts: [PartitionScatter<K>; NUM_PARTITIONS],
     /// Isolated `COUNT(DISTINCT)` streams (one per `AggKind::CountDistinct`).
     distinct_streams: Vec<DistinctStreamAny<K>>,
+    /// Lazily allocated 1-slot side accumulator for single-column `NULL` fixed keys.
+    null_acc: Option<Vec<AccSlot>>,
+    /// Lazily allocated `COUNT(DISTINCT)` streams for the single-column `NULL` key.
+    null_distinct: Vec<DistinctStreamAny<()>>,
     /// Number of aggregates.
     num_aggs: usize,
 }
 
 /// Finished Phase 1 partition chunks for one worker and key type `K`.
-pub(crate) type FinishedWorkerParts<K> = (
-    [Vec<FlushedPart<K>>; NUM_PARTITIONS],
-    [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
-    Vec<(usize, [DistinctChunkAny<K>; NUM_PARTITIONS])>,
-);
+pub(crate) struct FinishedWorkerParts<K: GroupKey> {
+    /// Pre-aggregated flushed chunks per partition.
+    pub(crate) flushed: [Vec<FlushedPart<K>>; NUM_PARTITIONS],
+    /// Raw scattered block lists per partition.
+    pub(crate) scattered: [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
+    /// Skew-free `pair_hash`-partitioned grouped `COUNT(DISTINCT)` chunks.
+    pub(crate) distinct: Vec<(usize, [DistinctChunkAny<K>; NUM_PARTITIONS])>,
+    /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed keys.
+    pub(crate) null_acc: Option<Vec<AccSlot>>,
+    /// Optional `COUNT(DISTINCT)` chunks for the single-column `NULL` side group.
+    pub(crate) null_distinct: Vec<(usize, [DistinctChunkAny<()>; NUM_PARTITIONS])>,
+}
 
 impl<K: GroupKey> WorkerKeyState<K> {
     /// Creates a new Phase 1 worker state for `aggs` and `scatter_spec`.
@@ -427,6 +460,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             completed_scatter_parts: std::array::from_fn(|_| Vec::new()),
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
             distinct_streams,
+            null_acc: None,
+            null_distinct: Vec::new(),
             num_aggs: aggs.len(),
         }
     }
@@ -475,10 +510,21 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .iter()
             .map(DistinctStreamAny::allocated_bytes)
             .sum();
+        let null_side: usize = self
+            .null_acc
+            .as_ref()
+            .map_or(0, |v| v.capacity() * size_of::<AccSlot>())
+            .saturating_add(
+                self.null_distinct
+                    .iter()
+                    .map(DistinctStreamAny::allocated_bytes)
+                    .sum::<usize>(),
+            );
         l2.saturating_add(flushed)
             .saturating_add(completed_scatter)
             .saturating_add(active_scatter)
             .saturating_add(distinct)
+            .saturating_add(null_side)
     }
 
     /// Ingests an entire segment of `(key, hash)` pairs, hoisting `COUNT(DISTINCT)`
@@ -508,16 +554,24 @@ impl<K: GroupKey> WorkerKeyState<K> {
             )?;
         }
 
-        // 2. Process rows in L2 mode until segment ends or L2 overflows.
+        // 2. Process rows in L2 mode until segment ends or L2 overflows,
+        //    resolving scatter columns ONCE per segment for zero per-row dispatch.
         let mut start_row = 0usize;
+        let mut resolved_ready = false;
         if !self.scattered_mode {
+            if self.num_aggs > 0 && !scatter_spec.cols.is_empty() {
+                bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+                resolved_ready = true;
+            }
             for (r, &(key, hash)) in keys_and_hashes.iter().enumerate() {
                 let slot_idx =
                     self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
                 if self.num_aggs > 0 {
                     let base = slot_idx * self.num_aggs;
+                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                     for (ai, kind) in aggs.iter().enumerate() {
-                        self.l2_accs[base + ai].update_from_segment(kind, seg, r, scratch)?;
+                        let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
+                        self.l2_accs[base + ai].update_from_resolved(kind, col, r, &store);
                     }
                 }
                 start_row = r + 1;
@@ -532,8 +586,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
         }
 
-        // 3. Scattered mode: resolve all scatter columns ONCE per segment and
-        //    scatter each column with a single hoisted variant + nullability loop!
+        // 3. Scattered mode: reuse segment-resolved scatter columns (or resolve once)
+        //    and scatter each column with a single hoisted variant + nullability loop!
         if scatter_spec.cols.is_empty() {
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
             for &(key, hash) in &keys_and_hashes[start_row..] {
@@ -558,7 +612,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 part.run_lens.push(1);
             }
         } else {
-            bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+            if !resolved_ready {
+                bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+            }
             let tail = &keys_and_hashes[start_row..];
             bufs.part_indices.clear();
             bufs.part_indices.reserve(tail.len());
@@ -585,6 +641,194 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     ci,
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Ingests a selected subset of segment rows (`row_indices` aligned with
+    /// `keys_and_hashes`) using vectorized segment-resolved L2 updates and
+    /// zero-realloc chunked monomorphized scatter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reading aggregate inputs or dictionary decoding fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "batched subset ingestion reusing worker scratch and resolved scatter columns"
+    )]
+    pub(crate) fn ingest_segment_subset(
+        &mut self,
+        row_indices: &[u32],
+        keys_and_hashes: &[(K, u64)],
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+        mut resolved_ready: bool,
+    ) -> DataFusionResult<()> {
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        for ds in &mut self.distinct_streams {
+            ds.ingest_segment_grouped_subset(
+                row_indices,
+                keys_and_hashes,
+                seg,
+                scratch,
+                &mut bufs.i64_buf,
+                &mut bufs.valid_buf,
+                &mut bufs.aux_str_buf,
+            )?;
+        }
+
+        let mut start_idx = 0usize;
+        if !self.scattered_mode {
+            if !resolved_ready && self.num_aggs > 0 && !scatter_spec.cols.is_empty() {
+                bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+                resolved_ready = true;
+            }
+            for (idx, (&r, &(key, hash))) in
+                row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
+            {
+                let slot_idx =
+                    self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+                if self.num_aggs > 0 {
+                    let base = slot_idx * self.num_aggs;
+                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                    for (ai, kind) in aggs.iter().enumerate() {
+                        let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
+                        self.l2_accs[base + ai].update_from_resolved(kind, col, r as usize, &store);
+                    }
+                }
+                start_idx = idx + 1;
+                if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                    self.flush_l2_to_parts(false);
+                    self.scattered_mode = true;
+                    break;
+                }
+            }
+            if !self.scattered_mode || start_idx >= row_indices.len() {
+                return Ok(());
+            }
+        }
+
+        let tail_rows = &row_indices[start_idx..];
+        let tail_khs = &keys_and_hashes[start_idx..];
+        if scatter_spec.cols.is_empty() {
+            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            for &(key, hash) in tail_khs {
+                let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+                    .expect("partition index fits in usize");
+                let part = &mut self.scatter_parts[p];
+                if let Some(&last_k) = part.keys.last()
+                    && !part.run_lens.is_empty()
+                    && last_k.eq_key(key, &store)
+                {
+                    let last_rl = part.run_lens.last_mut().expect("non-empty run_lens");
+                    if *last_rl < u16::MAX {
+                        *last_rl += 1;
+                        continue;
+                    }
+                }
+                if part.keys.len() == part.keys.capacity() {
+                    self.roll_scatter_block(p, 1);
+                }
+                let part = &mut self.scatter_parts[p];
+                part.keys.push(key);
+                part.run_lens.push(1);
+            }
+        } else {
+            if !resolved_ready {
+                bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+            }
+            bufs.part_indices.clear();
+            bufs.part_indices.reserve(tail_khs.len());
+            let mut part_counts = [0usize; NUM_PARTITIONS];
+            for &(_, hash) in tail_khs {
+                let p = u8::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+                    .expect("partition index fits in u8");
+                bufs.part_indices.push(p);
+                part_counts[usize::from(p)] += 1;
+            }
+            for (p, &cnt) in part_counts.iter().enumerate() {
+                if cnt > 0 {
+                    self.roll_scatter_block(p, cnt);
+                }
+            }
+            for (&(key, _), &p) in tail_khs.iter().zip(bufs.part_indices.iter()) {
+                self.scatter_parts[usize::from(p)].keys.push(key);
+            }
+            for (ci, resolved) in bufs.resolved_scatter.iter().enumerate() {
+                resolved.scatter_by_row_indices(
+                    tail_rows,
+                    &bufs.part_indices,
+                    &mut self.scatter_parts,
+                    ci,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Accumulates `NULL`-key rows for single-column nullable fixed keys into the
+    /// dedicated 1-slot `null_acc` (and optional `null_distinct` streams).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reading aggregate inputs or dictionary decoding fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single-column NULL side-accumulator ingestion reusing resolved scatter columns"
+    )]
+    pub(crate) fn ingest_null_rows(
+        &mut self,
+        null_rows: &[u32],
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+        resolved_ready: bool,
+    ) -> DataFusionResult<()> {
+        if null_rows.is_empty() {
+            return Ok(());
+        }
+        if self.null_acc.is_none() {
+            self.null_acc = Some(aggs.iter().map(AccSlot::init).collect());
+            for (agg_idx, agg) in aggs.iter().enumerate() {
+                if let AggKind::CountDistinct {
+                    proj_col,
+                    input_type,
+                } = agg
+                    && let Some(val_kind) = DistinctValKind::from_data_type(input_type)
+                {
+                    self.null_distinct
+                        .push(DistinctStreamAny::new(agg_idx, *proj_col, val_kind, true));
+                }
+            }
+        }
+        if !resolved_ready && self.num_aggs > 0 && !scatter_spec.cols.is_empty() {
+            bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+        }
+        let accs = self.null_acc.as_mut().expect("null_acc initialized");
+        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+        for &r in null_rows {
+            let r = r as usize;
+            for (ai, kind) in aggs.iter().enumerate() {
+                let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
+                accs[ai].update_from_resolved(kind, col, r, &store);
+            }
+        }
+        for ds in &mut self.null_distinct {
+            ds.ingest_segment_global_subset(
+                null_rows,
+                seg,
+                scratch,
+                &mut bufs.i64_buf,
+                &mut bufs.valid_buf,
+                &mut bufs.aux_str_buf,
+            )?;
         }
         Ok(())
     }
@@ -673,75 +917,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             part.run_lens.push(chunk);
             count -= u64::from(chunk);
         }
-    }
-
-    /// Ingests one row `(key, hash)` from `seg` at `row` (used for sparse subsets
-    /// such as the `FixedPlusStr` empty-string split when mixed with non-empty rows).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if reading aggregate inputs or dictionary decoding fails.
-    #[inline]
-    pub(crate) fn ingest_row(
-        &mut self,
-        key_hash: (K, u64),
-        seg_row: (&DecodedSegment, usize),
-        aggs_spec: (&[AggKind], &ScatterSpec),
-        scratch: &mut WorkerScratch<'_>,
-    ) -> DataFusionResult<()> {
-        let (key, hash) = key_hash;
-        let (seg, row) = seg_row;
-        let (aggs, scatter_spec) = aggs_spec;
-
-        if !self.scattered_mode {
-            let slot_idx =
-                self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
-            if self.num_aggs > 0 {
-                let base = slot_idx * self.num_aggs;
-                for (ai, kind) in aggs.iter().enumerate() {
-                    self.l2_accs[base + ai].update_from_segment(kind, seg, row, scratch)?;
-                }
-            }
-            if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
-                self.flush_l2_to_parts(false);
-                self.scattered_mode = true;
-            }
-            return Ok(());
-        }
-
-        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
-            .expect("partition index fits in usize");
-        if scatter_spec.cols.is_empty() {
-            let part = &mut self.scatter_parts[p];
-            if let Some(&last_k) = part.keys.last()
-                && !part.run_lens.is_empty()
-            {
-                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                if last_k.eq_key(key, &store) {
-                    let last_rl = part.run_lens.last_mut().expect("non-empty run_lens");
-                    if *last_rl < u16::MAX {
-                        *last_rl += 1;
-                        return Ok(());
-                    }
-                }
-            }
-            if part.keys.len() == part.keys.capacity() {
-                self.roll_scatter_block(p, 1);
-            }
-            let part = &mut self.scatter_parts[p];
-            part.keys.push(key);
-            part.run_lens.push(1);
-        } else {
-            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
-                self.roll_scatter_block(p, 1);
-            }
-            let part = &mut self.scatter_parts[p];
-            part.keys.push(key);
-            for (ci, &(proj_col, _)) in scatter_spec.cols.iter().enumerate() {
-                part.cols[ci].push_from_segment(seg, proj_col, row, scratch)?;
-            }
-        }
-        Ok(())
     }
 
     /// Probes or inserts `(key, hash)` in the worker's L2 pre-aggregation table,
@@ -985,6 +1160,16 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     .saturating_add(extra_base_bytes),
             )?;
         }
+        let nd_count = self.null_distinct.len();
+        for di in 0..nd_count {
+            self.null_distinct[di]
+                .redecode_compressed_global(store, decoder, arena, arena_id, hasher)?;
+            tracked.sync(
+                self.allocated_bytes()
+                    .saturating_add(arena.allocated_bytes())
+                    .saturating_add(extra_base_bytes),
+            )?;
+        }
         tracked.sync_exact(
             self.allocated_bytes()
                 .saturating_add(arena.allocated_bytes())
@@ -1025,11 +1210,23 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .into_iter()
             .map(|ds| ds.finish(worker_idx))
             .collect();
-        (
-            self.flushed_parts,
-            self.completed_scatter_parts,
-            distinct_out,
-        )
+        if let Some(accs) = self.null_acc.as_mut() {
+            for (ai, kind) in aggs.iter().enumerate() {
+                accs[ai].tag_arena_id(kind, worker_idx);
+            }
+        }
+        let null_distinct_out = self
+            .null_distinct
+            .into_iter()
+            .map(|ds| ds.finish(worker_idx))
+            .collect();
+        FinishedWorkerParts {
+            flushed: self.flushed_parts,
+            scattered: self.completed_scatter_parts,
+            distinct: distinct_out,
+            null_acc: self.null_acc,
+            null_distinct: null_distinct_out,
+        }
     }
 }
 
@@ -1377,40 +1574,148 @@ impl WorkerState {
                 }
             }
             (Self::FixedU32(state), KeyLayout::FixedU32(schema)) => {
-                schema.pack_segment_u128(
+                let has_nulls = schema.pack_segment_u128_with_nulls(
                     seg,
                     scratch.dict_cache,
                     scratch.ctx,
                     &mut bufs.fixed_keys,
+                    &mut bufs.key_valid_buf,
                 )?;
                 let mut khs = std::mem::take(&mut bufs.u32_khs);
                 khs.clear();
-                khs.reserve(bufs.fixed_keys.len());
-                for &w in &bufs.fixed_keys {
-                    let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                    khs.push((k, mix_u64(u64::from(k))));
+                if has_nulls {
+                    let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
+                    let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
+                    non_null_rows.clear();
+                    null_rows.clear();
+                    khs.reserve(bufs.fixed_keys.len());
+                    non_null_rows.reserve(bufs.fixed_keys.len());
+                    for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                        let r32 = u32::try_from(r).expect("segment row fits in u32");
+                        if bufs.key_valid_buf[r] != 0 {
+                            let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                            khs.push((k, mix_u64(u64::from(k))));
+                            non_null_rows.push(r32);
+                        } else {
+                            null_rows.push(r32);
+                        }
+                    }
+                    let mut resolved_ready = false;
+                    if !scatter_spec.cols.is_empty() && !aggs.is_empty() {
+                        bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+                        resolved_ready = true;
+                    }
+                    let res_nn = state.ingest_segment_subset(
+                        &non_null_rows,
+                        &khs,
+                        seg,
+                        aggs,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                        resolved_ready,
+                    );
+                    let res_null = if res_nn.is_ok() {
+                        state.ingest_null_rows(
+                            &null_rows,
+                            seg,
+                            aggs,
+                            scatter_spec,
+                            scratch,
+                            bufs,
+                            resolved_ready,
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    bufs.u32_khs = khs;
+                    bufs.row_indices_a = non_null_rows;
+                    bufs.row_indices_b = null_rows;
+                    res_nn?;
+                    res_null?;
+                } else {
+                    khs.reserve(bufs.fixed_keys.len());
+                    for &w in &bufs.fixed_keys {
+                        let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                        khs.push((k, mix_u64(u64::from(k))));
+                    }
+                    let res =
+                        state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                    bufs.u32_khs = khs;
+                    res?;
                 }
-                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
-                bufs.u32_khs = khs;
-                res?;
             }
             (Self::FixedU64(state), KeyLayout::FixedU64(schema)) => {
-                schema.pack_segment_u128(
+                let has_nulls = schema.pack_segment_u128_with_nulls(
                     seg,
                     scratch.dict_cache,
                     scratch.ctx,
                     &mut bufs.fixed_keys,
+                    &mut bufs.key_valid_buf,
                 )?;
                 let mut khs = std::mem::take(&mut bufs.u64_khs);
                 khs.clear();
-                khs.reserve(bufs.fixed_keys.len());
-                for &w in &bufs.fixed_keys {
-                    let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                    khs.push((k, mix_u64(k)));
+                if has_nulls {
+                    let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
+                    let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
+                    non_null_rows.clear();
+                    null_rows.clear();
+                    khs.reserve(bufs.fixed_keys.len());
+                    non_null_rows.reserve(bufs.fixed_keys.len());
+                    for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                        let r32 = u32::try_from(r).expect("segment row fits in u32");
+                        if bufs.key_valid_buf[r] != 0 {
+                            let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                            khs.push((k, mix_u64(k)));
+                            non_null_rows.push(r32);
+                        } else {
+                            null_rows.push(r32);
+                        }
+                    }
+                    let mut resolved_ready = false;
+                    if !scatter_spec.cols.is_empty() && !aggs.is_empty() {
+                        bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+                        resolved_ready = true;
+                    }
+                    let res_nn = state.ingest_segment_subset(
+                        &non_null_rows,
+                        &khs,
+                        seg,
+                        aggs,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                        resolved_ready,
+                    );
+                    let res_null = if res_nn.is_ok() {
+                        state.ingest_null_rows(
+                            &null_rows,
+                            seg,
+                            aggs,
+                            scatter_spec,
+                            scratch,
+                            bufs,
+                            resolved_ready,
+                        )
+                    } else {
+                        Ok(())
+                    };
+                    bufs.u64_khs = khs;
+                    bufs.row_indices_a = non_null_rows;
+                    bufs.row_indices_b = null_rows;
+                    res_nn?;
+                    res_null?;
+                } else {
+                    khs.reserve(bufs.fixed_keys.len());
+                    for &w in &bufs.fixed_keys {
+                        let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                        khs.push((k, mix_u64(k)));
+                    }
+                    let res =
+                        state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                    bufs.u64_khs = khs;
+                    res?;
                 }
-                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
-                bufs.u64_khs = khs;
-                res?;
             }
             (Self::FixedU128(state), KeyLayout::FixedU128(schema)) => {
                 schema.pack_segment_u128(
@@ -1624,29 +1929,15 @@ impl WorkerState {
                             });
                         }
                     }
-                    for r in 0..seg.len {
-                        let fixed = bufs.fixed_keys[r];
-                        let (gs, sh) = bufs.str_keys[r];
-                        if gs.is_empty_non_null() {
-                            let es = empty_str.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
-                            });
-                            es.ingest_row(
-                                (fixed, mix_u128(fixed)),
-                                (seg, r),
-                                (aggs, scatter_spec),
-                                scratch,
-                            )?;
-                        } else {
-                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                            main.ingest_row(
-                                ((fixed, HashedGermanStr::new(gs, sh)), h),
-                                (seg, r),
-                                (aggs, scatter_spec),
-                                scratch,
-                            )?;
-                        }
-                    }
+                    ingest_fixed_plus_str_batched(
+                        main,
+                        empty_str,
+                        seg,
+                        aggs,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                    )?;
                     return Ok(());
                 }
                 resolve_str_segment(
@@ -1656,29 +1947,15 @@ impl WorkerState {
                     &mut bufs.str_keys,
                 )?;
                 if main.distinct_streams.is_empty() {
-                    for r in 0..seg.len {
-                        let fixed = bufs.fixed_keys[r];
-                        let (gs, sh) = bufs.str_keys[r];
-                        if gs.is_empty_non_null() {
-                            let es = empty_str.get_or_insert_with(|| {
-                                Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
-                            });
-                            es.ingest_row(
-                                (fixed, mix_u128(fixed)),
-                                (seg, r),
-                                (aggs, scatter_spec),
-                                scratch,
-                            )?;
-                        } else {
-                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                            main.ingest_row(
-                                ((fixed, HashedGermanStr::new(gs, sh)), h),
-                                (seg, r),
-                                (aggs, scatter_spec),
-                                scratch,
-                            )?;
-                        }
-                    }
+                    ingest_fixed_plus_str_batched(
+                        main,
+                        empty_str,
+                        seg,
+                        aggs,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                    )?;
                 } else {
                     let mut khs = std::mem::take(&mut bufs.fixed_str_khs);
                     khs.clear();
@@ -1702,6 +1979,93 @@ impl WorkerState {
         }
         Ok(())
     }
+}
+
+/// Batched `FixedPlusStr` ingestion splitting `""` rows vs non-empty/`NULL` rows
+/// into reusable scratch buffers and driving vectorized `ingest_segment_subset`
+/// (eliminating per-row `ingest_row` overhead on `Q14`/`Q16`/`Q18`).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if scatter column resolution or dictionary decoding fails.
+fn ingest_fixed_plus_str_batched(
+    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
+    empty_str: &mut Option<Box<WorkerKeyState<u128>>>,
+    seg: &DecodedSegment,
+    aggs: &[AggKind],
+    scatter_spec: &ScatterSpec,
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    let mut main_khs = std::mem::take(&mut bufs.fixed_str_khs);
+    let mut empty_khs = std::mem::take(&mut bufs.u128_khs);
+    let mut main_rows = std::mem::take(&mut bufs.row_indices_a);
+    let mut empty_rows = std::mem::take(&mut bufs.row_indices_b);
+    main_khs.clear();
+    empty_khs.clear();
+    main_rows.clear();
+    empty_rows.clear();
+    for r in 0..seg.len {
+        let fixed = bufs.fixed_keys[r];
+        let (gs, sh) = bufs.str_keys[r];
+        let r32 = u32::try_from(r).expect("segment row fits in u32");
+        if gs.is_empty_non_null() {
+            empty_khs.push((fixed, mix_u128(fixed)));
+            empty_rows.push(r32);
+        } else {
+            let h = mix_u128(fixed) ^ sh.rotate_left(17);
+            main_khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
+            main_rows.push(r32);
+        }
+    }
+
+    let mut resolved_ready = false;
+    if !scatter_spec.cols.is_empty() && !aggs.is_empty() {
+        bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+        resolved_ready = true;
+    }
+
+    let res_main = if main_rows.len() == seg.len {
+        main.ingest_segment_rows(&main_khs, seg, aggs, scatter_spec, scratch, bufs)
+    } else {
+        main.ingest_segment_subset(
+            &main_rows,
+            &main_khs,
+            seg,
+            aggs,
+            scatter_spec,
+            scratch,
+            bufs,
+            resolved_ready,
+        )
+    };
+    let res_empty = if res_main.is_ok() && !empty_rows.is_empty() {
+        let es = empty_str
+            .get_or_insert_with(|| Box::new(WorkerKeyState::new(aggs, scatter_spec, false)));
+        if empty_rows.len() == seg.len {
+            es.ingest_segment_rows(&empty_khs, seg, aggs, scatter_spec, scratch, bufs)
+        } else {
+            es.ingest_segment_subset(
+                &empty_rows,
+                &empty_khs,
+                seg,
+                aggs,
+                scatter_spec,
+                scratch,
+                bufs,
+                resolved_ready,
+            )
+        }
+    } else {
+        Ok(())
+    };
+
+    bufs.fixed_str_khs = main_khs;
+    bufs.u128_khs = empty_khs;
+    bufs.row_indices_a = main_rows;
+    bufs.row_indices_b = empty_rows;
+    res_main?;
+    res_empty
 }
 
 /// Returns `true` when every non-`CountStar` aggregate in `aggs` reads from a
@@ -1786,20 +2150,60 @@ fn ingest_locked_segment(
     let num_aggs = aggs.len();
     match layout {
         KeyLayout::FixedU32(schema) => {
-            schema.pack_segment_u128(seg, scratch.dict_cache, scratch.ctx, &mut bufs.fixed_keys)?;
-            for (r, &w) in bufs.fixed_keys.iter().enumerate() {
-                let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                if let Some(slot) = locked.lookup_u32(k) {
-                    update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+            let has_nulls = schema.pack_segment_u128_with_nulls(
+                seg,
+                scratch.dict_cache,
+                scratch.ctx,
+                &mut bufs.fixed_keys,
+                &mut bufs.key_valid_buf,
+            )?;
+            if has_nulls {
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let found = if bufs.key_valid_buf[r] != 0 {
+                        let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                        locked.lookup_u32(k)
+                    } else {
+                        locked.lookup_null_fixed()
+                    };
+                    if let Some(slot) = found {
+                        update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+                    }
+                }
+            } else {
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let k = u32::try_from(w).expect("FixedU32 fits in u32");
+                    if let Some(slot) = locked.lookup_u32(k) {
+                        update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+                    }
                 }
             }
         }
         KeyLayout::FixedU64(schema) => {
-            schema.pack_segment_u128(seg, scratch.dict_cache, scratch.ctx, &mut bufs.fixed_keys)?;
-            for (r, &w) in bufs.fixed_keys.iter().enumerate() {
-                let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                if let Some(slot) = locked.lookup_u64(k) {
-                    update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+            let has_nulls = schema.pack_segment_u128_with_nulls(
+                seg,
+                scratch.dict_cache,
+                scratch.ctx,
+                &mut bufs.fixed_keys,
+                &mut bufs.key_valid_buf,
+            )?;
+            if has_nulls {
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let found = if bufs.key_valid_buf[r] != 0 {
+                        let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                        locked.lookup_u64(k)
+                    } else {
+                        locked.lookup_null_fixed()
+                    };
+                    if let Some(slot) = found {
+                        update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+                    }
+                }
+            } else {
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let k = u64::try_from(w).expect("FixedU64 fits in u64");
+                    if let Some(slot) = locked.lookup_u64(k) {
+                        update_locked_slot(accs, seen, slot, num_aggs, aggs, seg, r, scratch)?;
+                    }
                 }
             }
         }
@@ -1835,15 +2239,12 @@ fn ingest_locked_segment(
                 scratch.ctx,
                 &mut bufs.fixed_keys,
             )?;
-            resolve_str_segment(
-                &seg.columns[schema.str_col.proj_col],
-                seg.len,
-                scratch,
-                &mut bufs.str_keys,
-            )?;
-            for r in 0..seg.len {
-                let fixed = bufs.fixed_keys[r];
-                let (gs, sh) = bufs.str_keys[r];
+            let str_col = &seg.columns[schema.str_col.proj_col];
+            for (r, &fixed) in bufs.fixed_keys.iter().enumerate() {
+                if !locked.contains_fixed(fixed) {
+                    continue;
+                }
+                let (gs, sh) = read_str_col_row(str_col, r, scratch)?;
                 let h = mix_u128(fixed) ^ sh.rotate_left(17);
                 let found = {
                     let wstore = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());

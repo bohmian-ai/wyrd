@@ -945,6 +945,89 @@ impl AccSlot {
         }
     }
 
+    /// Updates this slot from a segment-resolved [`ResolvedScatterCol`] at `row`
+    /// (zero per-row `VortexColumn`, `PType`, or `DictValuesCache` dispatch).
+    #[inline]
+    pub(crate) fn update_from_resolved(
+        &mut self,
+        kind: &AggKind,
+        resolved_col: Option<&ResolvedScatterCol>,
+        row: usize,
+        store: &StrStore<'_>,
+    ) {
+        match kind {
+            AggKind::CountStar => {
+                self.lo = self.lo.wrapping_add(1);
+            }
+            AggKind::Count { .. } => {
+                if let Some(col) = resolved_col
+                    && col.is_valid(row)
+                {
+                    self.lo = self.lo.wrapping_add(1);
+                }
+            }
+            AggKind::Sum { output_type, .. } => {
+                if let Some(col) = resolved_col {
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = col.get_f64(row) {
+                                self.update_sum_f64(v);
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = col.get_u64(row) {
+                                self.update_sum_u64(v);
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = col.get_i64(row) {
+                                self.update_sum_i64(v);
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::Avg { .. } => {
+                if let Some(col) = resolved_col
+                    && let Some(v) = col.get_f64(row)
+                {
+                    self.update_avg_f64(v);
+                }
+            }
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                if let Some(col) = resolved_col {
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            if let Some(v) = col.get_f64(row) {
+                                self.update_minmax_f64(v, is_min);
+                            }
+                        }
+                        DataType::UInt64 => {
+                            if let Some(v) = col.get_u64(row) {
+                                self.update_minmax_u64(v, is_min);
+                            }
+                        }
+                        _ => {
+                            if let Some(v) = col.get_i64(row) {
+                                self.update_minmax_i64(v, is_min);
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                if let Some(col) = resolved_col
+                    && let Some(gs) = col.get_str(row)
+                {
+                    self.update_minmax_bytes(gs, store, is_min);
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+        }
+    }
+
     /// Merges another partial [`AccSlot`] of the same `kind` into `self`.
     #[inline]
     pub(crate) fn merge(&mut self, kind: &AggKind, other: Self, store: &StrStore<'_>) {
@@ -1669,60 +1752,6 @@ impl TypedScatterCol {
         }
     }
 
-    /// Appends one row from `seg.columns[proj_col]` at `row`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
-    #[inline]
-    pub(crate) fn push_from_segment(
-        &mut self,
-        seg: &DecodedSegment,
-        proj_col: usize,
-        row: usize,
-        scratch: &mut WorkerScratch<'_>,
-    ) -> DataFusionResult<()> {
-        match self {
-            Self::Bool(v) => {
-                v.push(u8::from(col_is_valid_row(
-                    &seg.columns[proj_col],
-                    row,
-                    scratch,
-                )?));
-            }
-            Self::I16(v) => {
-                let opt =
-                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
-                v.push_opt(opt.map(|x| i16::try_from(x).unwrap_or(0)));
-            }
-            Self::I32(v) => {
-                let opt =
-                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
-                v.push_opt(opt.map(|x| i32::try_from(x).unwrap_or(0)));
-            }
-            Self::I64(v) => {
-                let opt =
-                    read_i64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
-                v.push_opt(opt);
-            }
-            Self::U64(v) => {
-                let opt =
-                    read_u64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
-                v.push_opt(opt);
-            }
-            Self::F64(v) => {
-                let opt =
-                    read_f64_col_row(&seg.columns[proj_col], row, scratch.dict_cache, scratch.ctx)?;
-                v.push_opt(opt);
-            }
-            Self::Str(v) => {
-                let (gs, _) = read_str_col_row(&seg.columns[proj_col], row, scratch)?;
-                v.push(gs);
-            }
-        }
-        Ok(())
-    }
-
     /// Tags any arena-backed [`GermanStr`] values in this column with `worker_idx`.
     pub(crate) fn tag_arena_id(&mut self, worker_idx: u16) {
         if let Self::Str(values) = self {
@@ -1866,6 +1895,285 @@ impl ResolvedScatterCol {
             Self::U64 { vals, valid, .. } => vals.capacity() * size_of::<u64>() + valid.capacity(),
             Self::F64 { vals, valid, .. } => vals.capacity() * size_of::<f64>() + valid.capacity(),
             Self::Str(v) => v.capacity() * size_of::<(GermanStr, u64)>(),
+        }
+    }
+
+    /// Returns `true` when `row` is non-null.
+    #[inline]
+    pub(crate) fn is_valid(&self, row: usize) -> bool {
+        match self {
+            Self::Bool(v) => v[row] != 0,
+            Self::I64 {
+                valid, has_nulls, ..
+            }
+            | Self::U64 {
+                valid, has_nulls, ..
+            }
+            | Self::F64 {
+                valid, has_nulls, ..
+            } => !*has_nulls || valid[row] != 0,
+            Self::Str(v) => !v[row].0.is_null(),
+        }
+    }
+
+    /// Reads `row` as `Option<i64>`.
+    #[inline]
+    pub(crate) fn get_i64(&self, row: usize) -> Option<i64> {
+        match self {
+            Self::I64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row]),
+            Self::U64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row].cast_signed()),
+            Self::Bool(_) | Self::F64 { .. } | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<u64>`.
+    #[inline]
+    pub(crate) fn get_u64(&self, row: usize) -> Option<u64> {
+        match self {
+            Self::U64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row]),
+            Self::I64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row].cast_unsigned()),
+            Self::Bool(_) | Self::F64 { .. } | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<f64>`.
+    #[inline]
+    pub(crate) fn get_f64(&self, row: usize) -> Option<f64> {
+        match self {
+            Self::F64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row]),
+            Self::I64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row] as f64),
+            Self::U64 {
+                vals,
+                valid,
+                has_nulls,
+            } => (!*has_nulls || valid[row] != 0).then(|| vals[row] as f64),
+            Self::Bool(_) | Self::Str(_) => None,
+        }
+    }
+
+    /// Reads `row` as `Option<GermanStr>` (non-null).
+    #[inline]
+    pub(crate) fn get_str(&self, row: usize) -> Option<GermanStr> {
+        match self {
+            Self::Str(v) => {
+                let gs = v[row].0;
+                (!gs.is_null()).then_some(gs)
+            }
+            _ => None,
+        }
+    }
+
+    /// Scatters the selected segment `row_indices` into
+    /// `dsts[part_indices[i]].cols[col_idx]` using a single hoisted variant +
+    /// nullability dispatch outside the row loop (used by batched `FixedPlusStr`
+    /// and single-column `NULL` side-accumulator subsets).
+    pub(crate) fn scatter_by_row_indices<K: super::count_distinct::GroupKey>(
+        &self,
+        row_indices: &[u32],
+        part_indices: &[u8],
+        dsts: &mut [super::phase1::PartitionScatter<K>],
+        col_idx: usize,
+    ) {
+        if row_indices.is_empty() {
+            return;
+        }
+        match (self, &dsts[0].cols[col_idx]) {
+            (Self::Bool(src), TypedScatterCol::Bool(_)) => {
+                for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                    let TypedScatterCol::Bool(dst) = &mut dsts[usize::from(p)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[r as usize]);
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I16(_),
+            ) => {
+                if *has_nulls {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let r = r as usize;
+                        let TypedScatterCol::I16(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        if valid[r] != 0 {
+                            dst.push_non_null(i16::try_from(vals[r]).unwrap_or(0));
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let TypedScatterCol::I16(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(i16::try_from(vals[r as usize]).unwrap_or(0));
+                    }
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I32(_),
+            ) => {
+                if *has_nulls {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let r = r as usize;
+                        let TypedScatterCol::I32(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        if valid[r] != 0 {
+                            dst.push_non_null(i32::try_from(vals[r]).unwrap_or(0));
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let TypedScatterCol::I32(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(i32::try_from(vals[r as usize]).unwrap_or(0));
+                    }
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I64(_),
+            ) => {
+                if *has_nulls {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let r = r as usize;
+                        let TypedScatterCol::I64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        if valid[r] != 0 {
+                            dst.push_non_null(vals[r]);
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let TypedScatterCol::I64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r as usize]);
+                    }
+                }
+            }
+            (
+                Self::U64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::U64(_),
+            ) => {
+                if *has_nulls {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let r = r as usize;
+                        let TypedScatterCol::U64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        if valid[r] != 0 {
+                            dst.push_non_null(vals[r]);
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let TypedScatterCol::U64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r as usize]);
+                    }
+                }
+            }
+            (
+                Self::F64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::F64(_),
+            ) => {
+                if *has_nulls {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let r = r as usize;
+                        let TypedScatterCol::F64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        if valid[r] != 0 {
+                            dst.push_non_null(vals[r]);
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                        let TypedScatterCol::F64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r as usize]);
+                    }
+                }
+            }
+            (Self::Str(src), TypedScatterCol::Str(_)) => {
+                for (&r, &p) in row_indices.iter().zip(part_indices.iter()) {
+                    let TypedScatterCol::Str(dst) = &mut dsts[usize::from(p)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[r as usize].0);
+                }
+            }
+            _ => unreachable!("mismatched ResolvedScatterCol and TypedScatterCol"),
         }
     }
 

@@ -26,6 +26,7 @@ use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_s
 use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use super::count_distinct::{DistinctPartitionChunks, GroupKey};
 use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore, table_hash};
+use super::having::{HavingPredicate, matches_all_having};
 use super::key_layout::{FixedPlusStrOutputSlot, KeyLayout};
 use super::phase1::{
     FlushedPart, NUM_PARTITIONS, PartitionInput, PartitionScatter, PartitionSlot, Phase1Data,
@@ -57,6 +58,8 @@ pub(crate) struct Phase2Context<'a> {
     pub(crate) scatter_spec: &'a ScatterSpec,
     /// `Final` or `Partial` output schema mode.
     pub(crate) mode: AggregateOutputMode,
+    /// Pushed-down `HAVING` predicates evaluated before Top-K and key decoding.
+    pub(crate) having: &'a [HavingPredicate],
     /// Optional local Top-K specification.
     pub(crate) top_k: Option<&'a TopKSpec>,
     /// Number of GROUP BY output key columns.
@@ -89,6 +92,8 @@ pub(crate) struct Phase2RunRequest<'a> {
     pub(crate) scatter_spec: &'a ScatterSpec,
     /// `Final` or `Partial` output schema mode.
     pub(crate) mode: AggregateOutputMode,
+    /// Pushed-down `HAVING` predicates evaluated before Top-K and key decoding.
+    pub(crate) having: &'a [HavingPredicate],
     /// Optional local Top-K specification.
     pub(crate) top_k: Option<&'a TopKSpec>,
     /// Output `RecordBatch` schema.
@@ -212,6 +217,7 @@ pub(crate) fn run_phase2_for_output_partition(
         aggs,
         scatter_spec,
         mode,
+        having,
         top_k,
         output_schema,
         memory_pool,
@@ -226,6 +232,7 @@ pub(crate) fn run_phase2_for_output_partition(
         aggs,
         scatter_spec,
         mode,
+        having,
         top_k,
         num_key_cols: layout.num_key_cols(),
         store: &store,
@@ -342,6 +349,9 @@ pub(crate) fn run_phase2_for_output_partition(
                     }
                 }
             }
+            if !matches_all_having(having, &final_accs, aggs) {
+                return Ok(Vec::new());
+            }
             build_output_batches(
                 output_schema,
                 Vec::new(),
@@ -367,8 +377,11 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, ci| fixed_key_borrowed_sort_val(layout, u128::from(k), ci),
-                |ks| Ok(schema.decode_u32_keys(ks)),
+                |k_opt, ci| match k_opt {
+                    Some(k) => fixed_key_borrowed_sort_val(layout, u128::from(k), ci),
+                    None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
+                },
+                |ks| Ok(schema.decode_u32_keys_opt(ks)),
             )
         }
         Phase1Data::FixedU64(parts) => {
@@ -380,8 +393,11 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, ci| fixed_key_borrowed_sort_val(layout, u128::from(k), ci),
-                |ks| Ok(schema.decode_u64_keys(ks)),
+                |k_opt, ci| match k_opt {
+                    Some(k) => fixed_key_borrowed_sort_val(layout, u128::from(k), ci),
+                    None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
+                },
+                |ks| Ok(schema.decode_u64_keys_opt(ks)),
             )
         }
         Phase1Data::FixedU128(parts) => {
@@ -393,8 +409,11 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, ci| fixed_key_borrowed_sort_val(layout, k, ci),
-                |ks| Ok(schema.decode_u128_keys(ks)),
+                |k_opt, ci| match k_opt {
+                    Some(k) => fixed_key_borrowed_sort_val(layout, k, ci),
+                    None => null_fixed_borrowed_sort_val(&schema.cols[ci].data_type),
+                },
+                |ks| Ok(schema.decode_u128_keys_opt(ks)),
             )
         }
         Phase1Data::GermanStr(parts) => match layout {
@@ -403,9 +422,12 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, _| BorrowedSortVal::German(k.str),
+                |k_opt, _| BorrowedSortVal::German(k_opt.map_or(GermanStr::NULL, |k| k.str)),
                 |ks| {
-                    let raw: Vec<GermanStr> = ks.iter().map(|h| h.str).collect();
+                    let raw: Vec<GermanStr> = ks
+                        .iter()
+                        .map(|h| h.map_or(GermanStr::NULL, |v| v.str))
+                        .collect();
                     Ok(vec![schema.decode_keys(&raw, &store)?])
                 },
             ),
@@ -414,9 +436,12 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |k, _| BorrowedSortVal::German(k.str),
+                |k_opt, _| BorrowedSortVal::German(k_opt.map_or(GermanStr::NULL, |k| k.str)),
                 |ks| {
-                    let raw: Vec<GermanStr> = ks.iter().map(|h| h.str).collect();
+                    let raw: Vec<GermanStr> = ks
+                        .iter()
+                        .map(|h| h.map_or(GermanStr::NULL, |v| v.str))
+                        .collect();
                     schema.decode_keys(&raw, &store)
                 },
             ),
@@ -432,15 +457,19 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |(fixed, hgs), ci| match schema.output_order[ci] {
-                    FixedPlusStrOutputSlot::Fixed(fi) => {
-                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                |k_opt, ci| {
+                    let (fixed, hgs) = k_opt.expect("FixedPlusStr main never uses null side");
+                    match schema.output_order[ci] {
+                        FixedPlusStrOutputSlot::Fixed(fi) => {
+                            fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                        }
+                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(hgs.str),
                     }
-                    FixedPlusStrOutputSlot::Str => BorrowedSortVal::German(hgs.str),
                 },
                 |ks| {
-                    let fk: Vec<u128> = ks.iter().map(|&(f, _)| f).collect();
-                    let sk: Vec<GermanStr> = ks.iter().map(|&(_, s)| s.str).collect();
+                    let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null").0).collect();
+                    let sk: Vec<GermanStr> =
+                        ks.iter().map(|k| k.expect("non-null").1.str).collect();
                     schema.decode_keys(&fk, &sk, &store)
                 },
             )?;
@@ -449,15 +478,19 @@ pub(crate) fn run_phase2_for_output_partition(
                 &part_indices,
                 &p2,
                 &mut tracked,
-                |fixed, ci| match schema.output_order[ci] {
-                    FixedPlusStrOutputSlot::Fixed(fi) => {
-                        fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                |k_opt, ci| {
+                    let fixed = k_opt.expect("FixedPlusStr empty_str never uses null side");
+                    match schema.output_order[ci] {
+                        FixedPlusStrOutputSlot::Fixed(fi) => {
+                            fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                        }
+                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
                     }
-                    FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
                 },
                 |ks| {
-                    let sk = vec![GermanStr::EMPTY; ks.len()];
-                    schema.decode_keys(ks, &sk, &store)
+                    let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null")).collect();
+                    let sk = vec![GermanStr::EMPTY; fk.len()];
+                    schema.decode_keys(&fk, &sk, &store)
                 },
             )?;
             all_batches.append(&mut empty_batches);
@@ -474,14 +507,26 @@ fn take_slot<T>(slot: &std::sync::Mutex<Option<T>>) -> DataFusionResult<Option<T
         .take())
 }
 
+/// Returns a typed SQL `NULL` [`BorrowedSortVal`] for a fixed-width key column.
+#[inline]
+fn null_fixed_borrowed_sort_val(dt: &arrow::datatypes::DataType) -> BorrowedSortVal<'static> {
+    match dt {
+        arrow::datatypes::DataType::UInt64 => BorrowedSortVal::U64(None),
+        arrow::datatypes::DataType::Float32 | arrow::datatypes::DataType::Float64 => {
+            BorrowedSortVal::F64(None)
+        }
+        _ => BorrowedSortVal::I64(None),
+    }
+}
+
 /// Shared Phase 2 partition loop across all concrete key layouts.
 fn run_phase2_parts<K: GroupKey>(
     parts: &[PartitionSlot<K>; NUM_PARTITIONS],
     part_indices: &[usize],
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
-    key_sort_val: impl Fn(K, usize) -> BorrowedSortVal<'static>,
-    decode_keys: impl Fn(&[K]) -> DataFusionResult<Vec<ArrayRef>>,
+    key_sort_val: impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let mut all_batches = Vec::new();
     for &p in part_indices {
@@ -493,18 +538,22 @@ fn run_phase2_parts<K: GroupKey>(
     Ok(all_batches)
 }
 
+/// Per-sub-bucket pre-deduplicated `COUNT(DISTINCT)` partial counts.
+type SbDistinctCounts<K> = Vec<(usize, Vec<(K, u64)>)>;
+
 /// Executes Phase 2 over one partition `p ∈ 0..16` for key type `K`.
 fn execute_phase2_partition<K: GroupKey>(
     mut inp: PartitionInput<K>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
-    key_sort_val: &impl Fn(K, usize) -> BorrowedSortVal<'static>,
-    decode_keys: &impl Fn(&[K]) -> DataFusionResult<Vec<ArrayRef>>,
+    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let Phase2Context {
         aggs,
         scatter_spec,
         mode,
+        having,
         top_k,
         num_key_cols,
         store,
@@ -515,11 +564,26 @@ fn execute_phase2_partition<K: GroupKey>(
     } = *p2;
     let total_rows: usize = inp.flushed.iter().map(|f| f.keys.len()).sum::<usize>()
         + inp.scattered.iter().map(|s| s.keys.len()).sum::<usize>();
-    if total_rows == 0 && inp.distinct.is_empty() {
+    if total_rows == 0 && inp.distinct_counts.is_empty() && inp.null_acc.is_none() {
         return Ok(Vec::new());
     }
 
     let num_aggs = aggs.len();
+
+    // Finalize optional single-column `NULL` side accumulator (partition 0 only).
+    let null_group: Option<Vec<AccSlot>> = if let Some(mut null_accs) = inp.null_acc.take() {
+        for (agg_idx, dchunks) in inp.null_distinct.drain(..) {
+            let mut uniq = 0u64;
+            dchunks.dedup(store, hasher, memory_pool, Some(phase1_res), |(), delta| {
+                uniq += delta;
+                Ok(())
+            })?;
+            null_accs[agg_idx].add_count(uniq);
+        }
+        matches_all_having(having, &null_accs, aggs).then_some(null_accs)
+    } else {
+        None
+    };
 
     // Direct path for small partitions (<= 32,768 rows): single L2-resident table.
     if total_rows <= PHASE2_DIRECT_THRESHOLD {
@@ -534,11 +598,12 @@ fn execute_phase2_partition<K: GroupKey>(
             0,
             true,
         )?;
-        apply_distinct_into_table(&mut p2_table, inp.distinct, p2, tracked, 0, true)?;
+        apply_distinct_counts_into_table(&mut p2_table, inp.distinct_counts, p2, tracked, 0, true)?;
         let base_bytes = p2_table.allocated_bytes();
         let res = emit_partition_results(
             p2_table.keys,
             p2_table.accs,
+            null_group,
             p2,
             tracked,
             base_bytes,
@@ -654,31 +719,60 @@ fn execute_phase2_partition<K: GroupKey>(
     drop(sb_indices);
     tracked.sync(sb_bytes)?;
 
-    // Scatter any co-occurring COUNT(DISTINCT) streams by the SAME group_hash sub-bucket!
-    let mut sb_distinct: Vec<Vec<(usize, DistinctPartitionChunks<K>)>> =
-        (0..num_sb).map(|_| Vec::new()).collect();
-    let mut distinct_scatter_bytes = 0usize;
-    for (agg_idx, chunks) in inp.distinct.drain(..) {
-        let (per_sb, bytes) = chunks.scatter_by_group_sub_bucket(
-            num_sb,
-            store,
-            hasher,
-            tracked.inner_mut(),
-            phase1_res,
-        )?;
-        distinct_scatter_bytes = distinct_scatter_bytes.saturating_add(bytes);
-        for (sb, sb_chunks) in per_sb.into_iter().enumerate() {
-            sb_distinct[sb].push((agg_idx, sb_chunks));
+    // Scatter pre-deduplicated COUNT(DISTINCT) partial counts by group_hash sub-bucket.
+    let mut sb_distinct: Vec<SbDistinctCounts<K>> = (0..num_sb).map(|_| Vec::new()).collect();
+    for (agg_idx, counts) in inp.distinct_counts.drain(..) {
+        let freed = counts.capacity() * size_of::<(K, u64)>();
+        let mut per_sb: Vec<Vec<(K, u64)>> = (0..num_sb).map(|_| Vec::new()).collect();
+        for (k, delta) in counts {
+            let h = k.hash_key(store, hasher);
+            let sb = usize::try_from((h >> 4) & sb_mask).expect("sub-bucket index fits in usize");
+            per_sb[sb].push((k, delta));
         }
+        phase1_res.release(freed);
+        for (sb, vec) in per_sb.into_iter().enumerate() {
+            if !vec.is_empty() {
+                sb_bytes = sb_bytes.saturating_add(vec.capacity() * size_of::<(K, u64)>());
+                sb_distinct[sb].push((agg_idx, vec));
+            }
+        }
+        tracked.sync(sb_bytes)?;
     }
 
     // Reuse a single L2-resident Phase2Table across all 64/32 sub-buckets.
     let mut p2_table = Phase2Table::new();
-    let mut topk_heap = top_k.map(StreamingTopK::new);
+    let mut topk_heap = top_k.map(|spec| StreamingTopK::<Option<K>>::new(spec, num_key_cols, aggs));
     let mut out_batches = Vec::new();
 
+    if let Some(null_accs) = null_group {
+        if let Some(heap) = topk_heap.as_mut() {
+            heap.push_candidate(
+                None,
+                &null_accs,
+                num_key_cols,
+                aggs,
+                |ci| key_sort_val(None, ci),
+                store,
+                tracked,
+                sb_bytes,
+            )?;
+        } else {
+            let key_arrays = decode_keys(&[None])?;
+            let mut batches =
+                build_output_batches(output_schema, key_arrays, aggs, mode, &null_accs, 1, store)?;
+            out_batches.append(&mut batches);
+        }
+    }
+
     for ((fl, sc), dist_list) in sb_flushed.into_iter().zip(sb_scattered).zip(sb_distinct) {
-        let sb_chunk_bytes = fl.allocated_bytes().saturating_add(sc.allocated_bytes());
+        let dist_chunk_bytes: usize = dist_list
+            .iter()
+            .map(|(_, v)| v.capacity() * size_of::<(K, u64)>())
+            .sum();
+        let sb_chunk_bytes = fl
+            .allocated_bytes()
+            .saturating_add(sc.allocated_bytes())
+            .saturating_add(dist_chunk_bytes);
         if fl.keys.is_empty() && sc.keys.is_empty() && dist_list.is_empty() {
             sb_bytes = sb_bytes.saturating_sub(sb_chunk_bytes);
             continue;
@@ -706,7 +800,14 @@ fn execute_phase2_partition<K: GroupKey>(
             false,
         )?;
         if !dist_list.is_empty() {
-            apply_distinct_into_table(&mut p2_table, dist_list, p2, tracked, merge_base, false)?;
+            apply_distinct_counts_into_table(
+                &mut p2_table,
+                dist_list,
+                p2,
+                tracked,
+                merge_base,
+                false,
+            )?;
         }
         sb_bytes = sb_bytes.saturating_sub(sb_chunk_bytes);
         let p2_base = sb_bytes.saturating_add(p2_table.allocated_bytes());
@@ -716,20 +817,24 @@ fn execute_phase2_partition<K: GroupKey>(
             for (gi, &k) in p2_table.keys.iter().enumerate() {
                 let base = gi * num_aggs;
                 let row_slots = &p2_table.accs[base..base + num_aggs];
+                if !having.is_empty() && !matches_all_having(having, row_slots, aggs) {
+                    continue;
+                }
                 heap.push_candidate(
-                    k,
+                    Some(k),
                     row_slots,
                     num_key_cols,
                     aggs,
-                    |ci| key_sort_val(k, ci),
+                    |ci| key_sort_val(Some(k), ci),
                     store,
                     tracked,
                     p2_base,
                 )?;
             }
-        } else {
-            let num_groups = p2_table.keys.len();
-            let key_arrays = decode_keys(&p2_table.keys)?;
+        } else if having.is_empty() {
+            let opt_keys: Vec<Option<K>> = p2_table.keys.iter().copied().map(Some).collect();
+            let num_groups = opt_keys.len();
+            let key_arrays = decode_keys(&opt_keys)?;
             let mut batches = build_output_batches(
                 output_schema,
                 key_arrays,
@@ -740,13 +845,41 @@ fn execute_phase2_partition<K: GroupKey>(
                 store,
             )?;
             out_batches.append(&mut batches);
+        } else {
+            let mut kept_keys: Vec<Option<K>> = Vec::new();
+            let mut kept_accs: Vec<AccSlot> = Vec::new();
+            for (gi, &k) in p2_table.keys.iter().enumerate() {
+                let base = gi * num_aggs;
+                let row_slots = &p2_table.accs[base..base + num_aggs];
+                if matches_all_having(having, row_slots, aggs) {
+                    kept_keys.push(Some(k));
+                    kept_accs.extend_from_slice(row_slots);
+                }
+            }
+            let kept_bytes = kept_keys.capacity() * size_of::<Option<K>>()
+                + kept_accs.capacity() * size_of::<AccSlot>();
+            tracked.sync(p2_base.saturating_add(kept_bytes))?;
+            if !kept_keys.is_empty() {
+                let num_groups = kept_keys.len();
+                let key_arrays = decode_keys(&kept_keys)?;
+                let mut batches = build_output_batches(
+                    output_schema,
+                    key_arrays,
+                    aggs,
+                    mode,
+                    &kept_accs,
+                    num_groups,
+                    store,
+                )?;
+                out_batches.append(&mut batches);
+            }
+            drop(kept_keys);
+            drop(kept_accs);
+            tracked.sync(p2_base)?;
         }
     }
 
     let _ = memory_pool;
-    if distinct_scatter_bytes > 0 {
-        tracked.inner_mut().shrink(distinct_scatter_bytes);
-    }
 
     if let Some(heap) = topk_heap {
         // Keep retained Top-K heap memory accounted until `heap.finish` and output
@@ -784,26 +917,27 @@ fn estimate_sb_bytes<K: GroupKey>(
     fl.saturating_add(sc)
 }
 
-/// Applies deduplicated `COUNT(DISTINCT)` counts into `p2_table`, incrementally
-/// charging `p2_table` growth against `tracked`.
+/// Applies pre-deduplicated `COUNT(DISTINCT)` partial `(key, delta)` counts into
+/// `p2_table`, incrementally charging `p2_table` growth against `tracked` and
+/// releasing drained count vectors from `phase1_res` when `release_phase1` is `true`.
 ///
 /// # Errors
 ///
 /// Returns a [`datafusion::common::DataFusionError`] if memory reservation hits
-/// the pool limit or distinct pair deduplication fails.
-fn apply_distinct_into_table<K: GroupKey>(
+/// the pool limit.
+fn apply_distinct_counts_into_table<K: GroupKey>(
     p2_table: &mut Phase2Table<K>,
-    distinct: Vec<(usize, DistinctPartitionChunks<K>)>,
+    distinct_counts: Vec<(usize, Vec<(K, u64)>)>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
     base_bytes: usize,
     release_phase1: bool,
 ) -> DataFusionResult<()> {
     let num_aggs = p2.aggs.len();
-    let p1_opt = release_phase1.then_some(p2.phase1_res);
-    for (agg_idx, chunks) in distinct {
+    for (agg_idx, counts) in distinct_counts {
+        let freed = counts.capacity() * size_of::<(K, u64)>();
         let mut prev_alloc = p2_table.allocated_bytes();
-        chunks.dedup(p2.store, p2.hasher, p2.memory_pool, p1_opt, |k, delta| {
+        for (k, delta) in counts {
             let h = k.hash_key(p2.store, p2.hasher);
             let (slot, inserted) = p2_table.probe_or_insert(k, h, p2.aggs, p2.store, p2.hasher);
             p2_table.accs[slot * num_aggs + agg_idx].add_count(delta);
@@ -814,8 +948,10 @@ fn apply_distinct_into_table<K: GroupKey>(
                     tracked.sync(base_bytes.saturating_add(cur_alloc))?;
                 }
             }
-            Ok(())
-        })?;
+        }
+        if release_phase1 {
+            p2.phase1_res.release(freed);
+        }
     }
     Ok(())
 }
@@ -943,19 +1079,26 @@ fn merge_into_table<K: GroupKey>(
     Ok(())
 }
 
-/// Emits finalized groups for a direct-path partition (with optional zero-alloc Top-K).
+/// Emits finalized groups for a direct-path partition (with optional `HAVING`
+/// filtering, `NULL` side group, and zero-alloc Top-K).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Phase 2 direct-path emission with optional HAVING and NULL side group"
+)]
 fn emit_partition_results<K: GroupKey>(
     keys: Vec<K>,
     accs: Vec<AccSlot>,
+    null_group: Option<Vec<AccSlot>>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
     base_bytes: usize,
-    key_sort_val: &impl Fn(K, usize) -> BorrowedSortVal<'static>,
-    decode_keys: &impl Fn(&[K]) -> DataFusionResult<Vec<ArrayRef>>,
+    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let Phase2Context {
         aggs,
         mode,
+        having,
         top_k,
         num_key_cols,
         store,
@@ -964,22 +1107,40 @@ fn emit_partition_results<K: GroupKey>(
     } = *p2;
     let num_aggs = aggs.len();
     if let Some(spec) = top_k {
-        let mut heap: StreamingTopK<K> = StreamingTopK::new(spec);
+        let mut heap: StreamingTopK<Option<K>> = StreamingTopK::new(spec, num_key_cols, aggs);
+        if let Some(null_accs) = null_group {
+            heap.push_candidate(
+                None,
+                &null_accs,
+                num_key_cols,
+                aggs,
+                |ci| key_sort_val(None, ci),
+                store,
+                tracked,
+                base_bytes,
+            )?;
+        }
         for (gi, &k) in keys.iter().enumerate() {
             let base = gi * num_aggs;
             let row_slots = &accs[base..base + num_aggs];
+            if !having.is_empty() && !matches_all_having(having, row_slots, aggs) {
+                continue;
+            }
             heap.push_candidate(
-                k,
+                Some(k),
                 row_slots,
                 num_key_cols,
                 aggs,
-                |ci| key_sort_val(k, ci),
+                |ci| key_sort_val(Some(k), ci),
                 store,
                 tracked,
                 base_bytes,
             )?;
         }
         let (top_keys, top_accs) = heap.finish(num_aggs);
+        if top_keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let num_groups = top_keys.len();
         let key_arrays = decode_keys(&top_keys)?;
         return build_output_batches(
@@ -992,14 +1153,41 @@ fn emit_partition_results<K: GroupKey>(
             store,
         );
     }
-    let num_groups = keys.len();
-    let key_arrays = decode_keys(&keys)?;
+    let mut out_keys: Vec<Option<K>> =
+        Vec::with_capacity(keys.len() + usize::from(null_group.is_some()));
+    let mut out_accs: Vec<AccSlot> =
+        Vec::with_capacity((keys.len() + usize::from(null_group.is_some())) * num_aggs);
+    let out_buf_bytes =
+        out_keys.capacity() * size_of::<Option<K>>() + out_accs.capacity() * size_of::<AccSlot>();
+    tracked.sync(base_bytes.saturating_add(out_buf_bytes))?;
+    if let Some(null_accs) = null_group {
+        out_keys.push(None);
+        out_accs.extend_from_slice(&null_accs);
+    }
+    if having.is_empty() {
+        out_keys.extend(keys.into_iter().map(Some));
+        out_accs.extend_from_slice(&accs);
+    } else {
+        for (gi, &k) in keys.iter().enumerate() {
+            let base = gi * num_aggs;
+            let row_slots = &accs[base..base + num_aggs];
+            if matches_all_having(having, row_slots, aggs) {
+                out_keys.push(Some(k));
+                out_accs.extend_from_slice(row_slots);
+            }
+        }
+    }
+    if out_keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let num_groups = out_keys.len();
+    let key_arrays = decode_keys(&out_keys)?;
     build_output_batches(
         output_schema,
         key_arrays,
         aggs,
         mode,
-        &accs,
+        &out_accs,
         num_groups,
         store,
     )

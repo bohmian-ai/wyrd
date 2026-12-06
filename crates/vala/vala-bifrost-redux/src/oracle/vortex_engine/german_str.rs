@@ -754,6 +754,28 @@ impl SharedBorrowedDictRegistry {
         }
     }
 
+    /// Looks up an already-registered decoded [`VarBinViewArray`] by
+    /// [`VortexArrayRef::ptr_eq`] so `DictEvalCache` and workers never
+    /// decompress the same `OnPair` dictionary twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned.
+    pub(crate) fn get_decoded(
+        &self,
+        source_values: &VortexArrayRef,
+    ) -> DataFusionResult<Option<Arc<VarBinViewArray>>> {
+        let guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        if let Some((_, BorrowedDict::Decoded(existing))) = guard.dicts.iter().find(|(src, d)| {
+            matches!(d, BorrowedDict::Decoded(_)) && VortexArrayRef::ptr_eq(src, source_values)
+        }) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        Ok(None)
+    }
+
     /// Looks up an already-registered compressed `OnPair` dictionary by
     /// [`VortexArrayRef::ptr_eq`] without constructing a new [`CompressedOnPairDict`].
     pub(crate) fn get_compressed(

@@ -32,6 +32,7 @@ use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -42,6 +43,7 @@ use vortex_datafusion::VortexSource;
 use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
 use super::count_distinct::DistinctValKind;
 use super::dict_eval::ComputedColSpec;
+use super::having::extract_having_predicates;
 use super::key_layout::{KeyLayout, is_str_or_bin_type};
 use super::top_k::{TopKSortCol, TopKSpec};
 use super::{VortexAggregateExec, VortexAggregateSpec};
@@ -106,24 +108,51 @@ fn try_fuse_node(
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     // 1. SortExec(fetch = Some(K)) over optional CoalescePartitionsExec / ProjectionExec
-    //    directly above AggregateExec (strictly never crossing FilterExec / HAVING).
+    //    and optional pushable HAVING FilterExec directly above AggregateExec.
     if let Some(sort) = node.downcast_ref::<SortExec>()
         && let Some(limit) = sort.fetch()
     {
-        let (agg_node, wrappers) = peel_pass_through_wrappers(sort.input());
+        let (peeled, wrappers) = peel_pass_through_wrappers(sort.input());
         let had_coalesce = wrappers
             .iter()
             .any(|w| matches!(w, PassThroughWrapper::Coalesce));
         let agg_needs_hash = parent_requires_hash && !had_coalesce && sort.preserve_partitioning();
-        if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
+        if let Some(agg) = peeled.downcast_ref::<AggregateExec>()
             && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
-            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, agg_needs_hash)
+            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, None, agg_needs_hash)
         {
             let child = rewrap_pass_through(fused, &wrappers)?;
             let new_sort = SortExec::new(sort.expr().clone(), child)
                 .with_fetch(Some(limit))
                 .with_preserve_partitioning(sort.preserve_partitioning());
             return Some(Arc::new(new_sort));
+        }
+        // SortExec(fetch = K) over pushable HAVING FilterExec directly above AggregateExec.
+        if let Some(filter) = peeled.downcast_ref::<FilterExec>()
+            && filter.projection().is_none()
+        {
+            let (inner_node, inner_had_coalesce) = peel_optional_coalesce(filter.input());
+            let inner_needs_hash = agg_needs_hash && !inner_had_coalesce;
+            if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
+                && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
+                && let Some(fused) = try_fuse_aggregate(
+                    agg,
+                    Some(spec),
+                    None,
+                    Some(filter.predicate()),
+                    inner_needs_hash,
+                )
+            {
+                let mut child = fused;
+                if inner_had_coalesce {
+                    child = Arc::new(CoalescePartitionsExec::new(child));
+                }
+                let child = rewrap_pass_through(child, &wrappers)?;
+                let new_sort = SortExec::new(sort.expr().clone(), child)
+                    .with_fetch(Some(limit))
+                    .with_preserve_partitioning(sort.preserve_partitioning());
+                return Some(Arc::new(new_sort));
+            }
         }
     }
 
@@ -135,7 +164,7 @@ fn try_fuse_node(
     {
         let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(glim.input(), limit);
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), false)
+            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), None, false)
         {
             let child = rewrap_limit_wrappers(fused, &wrappers)?;
             return Some(Arc::new(GlobalLimitExec::new(child, 0, Some(limit))));
@@ -151,7 +180,8 @@ fn try_fuse_node(
             .any(|w| matches!(w, LimitWrapper::Coalesce(_)));
         let agg_needs_hash = parent_requires_hash && !had_coalesce;
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), agg_needs_hash)
+            && let Some(fused) =
+                try_fuse_aggregate(agg, None, Some(eff_limit), None, agg_needs_hash)
         {
             let child = rewrap_limit_wrappers(fused, &wrappers)?;
             return Some(Arc::new(LocalLimitExec::new(child, limit)));
@@ -165,7 +195,7 @@ fn try_fuse_node(
     {
         let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(coalesce.input(), limit);
         if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), false)
+            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), None, false)
         {
             let child = rewrap_limit_wrappers(fused, &wrappers)?;
             return Some(Arc::new(
@@ -174,11 +204,29 @@ fn try_fuse_node(
         }
     }
 
+    // 3c. Standalone pushable HAVING FilterExec directly above AggregateExec.
+    if let Some(filter) = node.downcast_ref::<FilterExec>()
+        && filter.projection().is_none()
+    {
+        let (inner_node, inner_had_coalesce) = peel_optional_coalesce(filter.input());
+        let inner_needs_hash = parent_requires_hash && !inner_had_coalesce;
+        if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
+            && let Some(fused) =
+                try_fuse_aggregate(agg, None, None, Some(filter.predicate()), inner_needs_hash)
+        {
+            return if inner_had_coalesce {
+                Some(Arc::new(CoalescePartitionsExec::new(fused)))
+            } else {
+                Some(fused)
+            };
+        }
+    }
+
     // 4. Standalone AggregateExec (Final, Single, 2-level SingleDistinctToGroupBy, or follower Partial).
     //    If DataFusion's LimitPushdown pushed `fetch = Some(K)` directly onto `AggregateExec`,
     //    honor it as an unordered `LIMIT K` semi-join + `LocalLimitExec(K)` cap.
     if let Some(agg) = node.downcast_ref::<AggregateExec>() {
-        return try_fuse_aggregate(agg, None, agg.fetch(), parent_requires_hash);
+        return try_fuse_aggregate(agg, None, agg.fetch(), None, parent_requires_hash);
     }
 
     None
@@ -189,6 +237,17 @@ fn try_fuse_node(
 enum PassThroughWrapper<'a> {
     Coalesce,
     Projection(&'a ProjectionExec),
+}
+
+/// Peels an optional fetch-free `CoalescePartitionsExec` directly below a `FilterExec`.
+fn peel_optional_coalesce(plan: &Arc<dyn ExecutionPlan>) -> (&Arc<dyn ExecutionPlan>, bool) {
+    if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
+        && c.fetch().is_none()
+    {
+        (c.input(), true)
+    } else {
+        (plan, false)
+    }
 }
 
 /// Peels fetch-free `CoalescePartitionsExec` and pass-through `ProjectionExec`
@@ -593,9 +652,10 @@ fn try_fuse_aggregate(
     outer: &AggregateExec,
     top_k: Option<TopKSpec>,
     unordered_limit: Option<usize>,
+    having_expr: Option<&Arc<dyn PhysicalExpr>>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    let allow_outer_fetch = top_k.is_none();
+    let allow_outer_fetch = top_k.is_none() && having_expr.is_none();
     if has_unsupported_agg_clauses(outer, allow_outer_fetch) {
         return None;
     }
@@ -622,7 +682,7 @@ fn try_fuse_aggregate(
                 | AggregateMode::SinglePartitioned
         )
         && let Some(fused) =
-            try_fuse_single_distinct_to_group_by(outer, top_k.clone(), merged_limit)
+            try_fuse_single_distinct_to_group_by(outer, top_k.clone(), merged_limit, having_expr)
     {
         return Some(fused);
     }
@@ -643,8 +703,8 @@ fn try_fuse_aggregate(
             (AggregateOutputMode::Final, outer)
         }
         AggregateMode::Partial => {
-            // Distributed follower Partial mode: no TopK or unordered_limit pushdown.
-            if top_k.is_some() || merged_limit.is_some() {
+            // Distributed follower Partial mode: no TopK, HAVING, or unordered_limit pushdown.
+            if top_k.is_some() || merged_limit.is_some() || having_expr.is_some() {
                 return None;
             }
             (AggregateOutputMode::Partial, outer)
@@ -709,12 +769,18 @@ fn try_fuse_aggregate(
         }
     }
 
+    let having = match having_expr {
+        Some(pred) => extract_having_predicates(pred, key_cols.len(), &aggs)?,
+        None => Vec::new(),
+    };
     let layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
     let has_distinct = aggs.iter().any(AggKind::is_count_distinct);
     let effective_limit = match merged_limit {
         Some(k)
-            if !matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_)) && !has_distinct =>
+            if !matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
+                && !has_distinct
+                && having.is_empty() =>
         {
             Some(k)
         }
@@ -742,6 +808,7 @@ fn try_fuse_aggregate(
             aggs,
             scatter_spec,
             output_mode,
+            having,
             top_k: effective_top_k,
             unordered_limit: effective_limit,
             output_partitions,
@@ -761,6 +828,7 @@ fn try_fuse_single_distinct_to_group_by(
     outer: &AggregateExec,
     top_k: Option<TopKSpec>,
     unordered_limit: Option<usize>,
+    having_expr: Option<&Arc<dyn PhysicalExpr>>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
     // Locate the bottom of the outer aggregate stage.
     let outer_bottom = match outer.mode() {
@@ -885,6 +953,10 @@ fn try_fuse_single_distinct_to_group_by(
         resolve_agg_col_ref(&mut kind, col_ref, &builder);
         aggs.push(kind);
     }
+    let having = match having_expr {
+        Some(pred) => extract_having_predicates(pred, key_cols.len(), &aggs)?,
+        None => Vec::new(),
+    };
     let layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
     let _ = unordered_limit;
@@ -905,6 +977,7 @@ fn try_fuse_single_distinct_to_group_by(
             aggs,
             scatter_spec,
             output_mode: AggregateOutputMode::Final,
+            having,
             top_k: effective_top_k,
             unordered_limit: None,
             output_partitions,

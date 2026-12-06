@@ -306,11 +306,11 @@ async fn all_seven_key_layouts_and_null_vs_empty_parity() {
     )
     .await;
 
-    // 3. FixedU64 (nullable i32 -> 33 bits; non-null i64 -> 64 bits)
+    // 3. FixedU32 (nullable i32 via single-col NULL side accumulator) & FixedU64 (i64 / nullable i64)
     assert_sql_parity(
         &ctx,
         "SELECT k_i32_null, COUNT(*), SUM(v_i32), MIN(v_i16), MAX(v_i64) FROM t GROUP BY k_i32_null",
-        "layout=FixedU64",
+        "layout=FixedU32",
     )
     .await;
     assert_sql_parity(
@@ -320,11 +320,11 @@ async fn all_seven_key_layouts_and_null_vs_empty_parity() {
     )
     .await;
 
-    // 4. FixedU128 (nullable i64 -> 65 bits; (i64, i32) -> 96+ bits)
+    // 4. FixedU64 (nullable i64 via single-col NULL side accumulator) & FixedU128 ((i64, nullable i32) -> 97 bits)
     assert_sql_parity(
         &ctx,
         "SELECT k_i64_null, COUNT(*), SUM(v_i32) FROM t GROUP BY k_i64_null",
-        "layout=FixedU128",
+        "layout=FixedU64",
     )
     .await;
     assert_sql_parity(
@@ -618,20 +618,35 @@ async fn top_k_having_guard_unordered_limit_and_oom_pool_zero() {
     )
     .await;
 
-    // HAVING (FilterExec) MUST NOT be crossed by SortExec(fetch=K) pushdown!
+    // Pushable HAVING COUNT(*) > 50 pushes BOTH having=1 and top_k=2!
     let having_sql = "SELECT k_i32_nn, COUNT(*) AS c FROM t GROUP BY k_i32_nn HAVING COUNT(*) > 50 ORDER BY c DESC, k_i32_nn ASC LIMIT 2";
     let df = ctx.sql(having_sql).await.expect("having sql");
     let baseline_plan = df.create_physical_plan().await.expect("plan");
     let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
     let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
     assert!(
-        !explain.contains("top_k="),
-        "TopK MUST NOT cross FilterExec/HAVING:\n{explain}"
+        explain.contains("having=1") && explain.contains("top_k=2"),
+        "Pushable HAVING + SortExec(fetch=2) should push both having=1 and top_k=2:\n{explain}"
     );
     let base_having =
         batches_to_sorted_lines(&collect(baseline_plan, ctx.task_ctx()).await.unwrap());
     let fused_having = batches_to_sorted_lines(&collect(fused_plan, ctx.task_ctx()).await.unwrap());
     assert_eq!(base_having, fused_having, "HAVING explain:\n{explain}");
+
+    // Unpushable HAVING (arithmetic expression) MUST NOT be crossed by SortExec(fetch=K) pushdown!
+    let unpushable_having_sql = "SELECT k_i32_nn, COUNT(*) AS c FROM t GROUP BY k_i32_nn HAVING COUNT(*) + 1 > 50 ORDER BY c DESC, k_i32_nn ASC LIMIT 2";
+    let df_u = ctx.sql(unpushable_having_sql).await.expect("having sql");
+    let baseline_u = df_u.create_physical_plan().await.expect("plan");
+    let fused_u = fuse_vortex_plans(Arc::clone(&baseline_u));
+    let explain_u = displayable(fused_u.as_ref()).indent(true).to_string();
+    assert!(
+        !explain_u.contains("top_k="),
+        "TopK MUST NOT cross an unpushable FilterExec/HAVING:\n{explain_u}"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(baseline_u, ctx.task_ctx()).await.unwrap()),
+        batches_to_sorted_lines(&collect(fused_u, ctx.task_ctx()).await.unwrap()),
+    );
 
     // Unordered LIMIT K (locked semi-join path: K = 3 <= 7 distinct keys)
     let lim_sql = "SELECT k_i32_nn, COUNT(*), SUM(v_i32) FROM t GROUP BY k_i32_nn LIMIT 3";
@@ -756,7 +771,7 @@ async fn q40_date32_extension_primitive_dict_and_constant_parity() {
     assert_sql_parity(
         &ctx,
         "SELECT const_date, COUNT(*) FROM t GROUP BY const_date",
-        "layout=FixedU64",
+        "layout=FixedU32",
     )
     .await;
 
@@ -1243,8 +1258,10 @@ async fn wave_b_q28_q18_q27_dict_lifted_expressions_and_having_guard_parity() {
     );
     let explain = displayable(fused.as_ref()).indent(true).to_string();
     assert!(
-        explain.contains("VortexAggregateExec") && !explain.contains("top_k="),
-        "Q28 must fuse without pushing top_k across HAVING:\n{explain}"
+        explain.contains("VortexAggregateExec")
+            && explain.contains("having=1")
+            && explain.contains("top_k=25"),
+        "Q28 must fuse with pushed-down having=1 and top_k=25:\n{explain}"
     );
     assert_eq!(
         batches_to_sorted_lines(&collect(baseline, ctx.task_ctx()).await.unwrap()),
@@ -1359,6 +1376,7 @@ async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dic
         &mut segs[0],
         &[spec],
         &mut eval_cache,
+        None,
         &session,
         &mut vx_ctx,
     )
@@ -1406,6 +1424,7 @@ async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dic
         &mut segs[0],
         &[cast_spec],
         &mut eval_cache2,
+        None,
         &session,
         &mut vx_ctx,
     )
@@ -1532,7 +1551,9 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
 
     let arenas = vec![arena.into_vec()];
     let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store);
+    let p1_res = super::phase1::Phase1ReservationPool::new(Vec::new());
+    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store, &pool, &p1_res)
+        .expect("assemble");
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8View, true),
         Field::new("c", DataType::Int64, false),
@@ -1542,7 +1563,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         worker_arenas: arenas,
         data,
         total_rows: 200,
-        phase1_reservations: super::phase1::Phase1ReservationPool::new(Vec::new()),
+        phase1_reservations: p1_res,
     });
     let mut actual_counts: std::collections::BTreeMap<Option<String>, i64> =
         std::collections::BTreeMap::new();
@@ -1554,6 +1575,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         aggs: &aggs,
         scatter_spec: &scatter_spec,
         mode: super::agg_state::AggregateOutputMode::Final,
+        having: &[],
         top_k: None,
         output_schema: &out_schema,
         memory_pool: &pool,
@@ -1719,16 +1741,18 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         .into_iter()
         .map(StrArena::into_vec)
         .collect();
+    let p1_res_m = super::phase1::Phase1ReservationPool::new(Vec::new());
     let data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
-        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m)
+        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m, &pool, &p1_res_m)
+            .expect("assemble mixed")
     };
     let phase1_m = Arc::new(super::phase1::Phase1Output {
         borrowed_dicts: frozen_m,
         worker_arenas: arenas_m,
         data: data_m,
         total_rows: (chunk_a_strs.len() + chunk_b_strs.len()) as u64,
-        phase1_reservations: super::phase1::Phase1ReservationPool::new(Vec::new()),
+        phase1_reservations: p1_res_m,
     });
     let mut actual_mixed: std::collections::BTreeMap<Option<String>, i64> =
         std::collections::BTreeMap::new();
@@ -1740,6 +1764,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         aggs: &aggs,
         scatter_spec: &scatter_spec,
         mode: super::agg_state::AggregateOutputMode::Final,
+        having: &[],
         top_k: None,
         output_schema: &out_schema,
         memory_pool: &pool,
@@ -2384,7 +2409,302 @@ async fn wave_e_worker_scoped_redecode_mixed_compressed_parity() {
     assert_sql_parity(
         &ctx,
         "SELECT uid, COUNT(DISTINCT url), COUNT(*) FROM t GROUP BY uid ORDER BY uid ASC",
-        "layout=FixedU128",
+        "layout=FixedU64",
+    )
+    .await;
+}
+
+/// Verifies single-column nullable fixed-key 1-slot `NULL` side accumulators
+/// (`Int32` -> `FixedU32`, `Int64` -> `FixedU64`) with real `NULL` rows,
+/// `COUNT(DISTINCT)`, `ORDER BY ... NULLS FIRST/LAST LIMIT K`, and unordered `LIMIT K`.
+#[tokio::test]
+async fn wave_f_single_col_null_side_accumulator_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k32", DataType::Int32, true),
+        Field::new("k64", DataType::Int64, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 10_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k32 = Vec::with_capacity(cap);
+    let mut k64 = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        k32.push((i % 10 != 0).then_some(i % 25));
+        k64.push((i % 8 != 0).then_some(i64::from(i % 30) * 100_000_000_000));
+        uid.push((i % 13 != 0).then_some(i64::from(i % 500)));
+        v.push((i % 7 != 0).then_some(i64::from(i % 100)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k32)),
+            Arc::new(Int64Array::from(k64)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Nullable Int32 stays FixedU32 (4 B) with NULL side accumulator + COUNT(DISTINCT).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k32, COUNT(*) AS c, SUM(v), AVG(v), COUNT(DISTINCT uid) \
+         FROM t GROUP BY k32 ORDER BY k32 ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    // Nullable Int64 stays FixedU64 (8 B) with NULL side accumulator + TopK NULLS LAST.
+    assert_sql_parity(
+        &ctx,
+        "SELECT k64, COUNT(*) AS c, SUM(v), COUNT(DISTINCT uid) \
+         FROM t GROUP BY k64 ORDER BY k64 DESC NULLS LAST LIMIT 15",
+        "layout=FixedU64",
+    )
+    .await;
+    // Unordered LIMIT K with nullable Int32 (FixedU32) including NULL key.
+    let df_vortex = ctx
+        .sql("SELECT k32, COUNT(*) AS c FROM t GROUP BY k32 LIMIT 5")
+        .await
+        .expect("sql");
+    let rows: usize = df_vortex
+        .collect()
+        .await
+        .expect("collect")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 5);
+}
+
+/// Verifies generic `HAVING` predicate pushdown (standalone and fused with
+/// `SortExec(fetch = K)`) plus fast numeric single-column `StreamingTopK`.
+#[tokio::test]
+async fn wave_f_having_pushdown_and_fast_numeric_topk_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, false),
+        Field::new("host", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 12_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut g = Vec::with_capacity(cap);
+    let mut host = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        let grp = if i % 3 == 0 { i % 10 } else { 10 + (i % 400) };
+        g.push(grp);
+        host.push(Some(format!("host-{grp:04}.example.com")));
+        v.push((i % 17 != 0).then_some(i64::from(grp) * 10 + i64::from(i % 5)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(g)),
+            Arc::new(arrow::array::StringViewArray::from(host)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Q28-shaped HAVING COUNT(*) > N ORDER BY COUNT(*) DESC LIMIT 10 -> pushes BOTH having & top_k!
+    assert_sql_parity(
+        &ctx,
+        "SELECT host, COUNT(*) AS c, AVG(v) AS a \
+         FROM t GROUP BY host HAVING COUNT(*) > 100 ORDER BY c DESC, host ASC LIMIT 10",
+        "having=1, top_k=10",
+    )
+    .await;
+    // Conjunctive HAVING with SUM and AVG.
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(*) AS c, SUM(v) AS s, AVG(v) AS a \
+         FROM t GROUP BY g HAVING SUM(v) >= 500 AND AVG(v) > 20.0 ORDER BY s DESC LIMIT 12",
+        "having=2, top_k=12",
+    )
+    .await;
+    // Standalone HAVING on global Empty aggregate (filtered out -> 0 rows).
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(*) AS c FROM t HAVING COUNT(*) > 1000000",
+        "having=1",
+    )
+    .await;
+    // Unsupported HAVING expression stays in outer FilterExec with exact parity.
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(*) AS c, SUM(v) AS s \
+         FROM t GROUP BY g HAVING SUM(v) + COUNT(*) > 1000 ORDER BY g ASC LIMIT 15",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies `Q17` fixed-first short-circuit on `LockedKeys::FixedPlusStr` and
+/// vectorized `FixedPlusStr` batched split across L2 and scattered modes.
+#[tokio::test]
+async fn wave_f_q17_fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, true),
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 28_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut uid = Vec::with_capacity(cap);
+    let mut phrase = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        uid.push(Some(i64::from(i % 20_000)));
+        phrase.push(match i % 7 {
+            0 => Some(String::new()),
+            1 => None,
+            _ => Some(format!("search-phrase-{}", i % 200)),
+        });
+        v.push((i % 9 != 0).then_some(i64::from(i % 50)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(phrase)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Batched FixedPlusStr split crossing L2 -> Scattered mode with empty, NULL, and non-empty strings.
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, phrase, COUNT(*) AS c, SUM(v) \
+         FROM t GROUP BY uid, phrase ORDER BY c DESC, uid ASC, phrase ASC LIMIT 20",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Unordered LIMIT 10 (Q17-shaped) hitting FixedPlusStr fixed-first short-circuit.
+    let df = ctx
+        .sql("SELECT uid, phrase, COUNT(*) AS c FROM t GROUP BY uid, phrase LIMIT 10")
+        .await
+        .expect("sql");
+    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    let display = datafusion::physical_plan::displayable(plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        display.contains("unordered_limit=10"),
+        "expected unordered_limit=10 in plan:\n{display}"
+    );
+    let rows: usize = collect(plan, ctx.task_ctx())
+        .await
+        .expect("collect")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+    assert_eq!(rows, 10);
+}
+
+/// Verifies skew-free `pair_hash` 2-stage grouped `COUNT(DISTINCT)` and chunked
+/// 8,192-entry `DistinctWorkerStream` blocks under heavy Moscow-style key skew.
+#[tokio::test]
+async fn wave_f_skewed_pair_hash_grouped_count_distinct_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8View, true),
+    ]));
+    let n = 36_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut region = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut tag = Vec::with_capacity(cap);
+    for i in 0..n {
+        // 50% of rows hit region 229 (heavy skew), crossing multiple 8,192-entry blocks.
+        let r = if i % 2 == 0 {
+            Some(229)
+        } else if i % 31 == 0 {
+            None
+        } else {
+            Some(i % 20)
+        };
+        region.push(r);
+        uid.push((i % 19 != 0).then_some(i64::from((i * 13) % 15_000)));
+        tag.push((i % 17 != 0).then(|| format!("t_{}", (i * 7) % 4_000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(region)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(tag)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT region, COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) \
+         FROM t GROUP BY region ORDER BY region ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies native `TimestampSecondsPart` kernel (`second`, `minute`, `hour`)
+/// against DataFusion `date_part(to_timestamp_seconds(...))` across positive,
+/// zero, negative, and `NULL` epoch timestamps.
+#[tokio::test]
+async fn wave_f_native_timestamp_seconds_part_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts32", DataType::Int32, true),
+        Field::new("ts64", DataType::Int64, true),
+    ]));
+    let ts32_vals: Vec<Option<i32>> = vec![
+        None,
+        Some(0),
+        Some(1),
+        Some(59),
+        Some(60),
+        Some(3599),
+        Some(3600),
+        Some(86_399),
+        Some(1_374_739_200),
+        Some(-1),
+        Some(-60),
+        Some(-61),
+        Some(-3600),
+        Some(-3601),
+        Some(-86_401),
+    ];
+    let ts64_vals: Vec<Option<i64>> = ts32_vals.iter().map(|v| v.map(i64::from)).collect();
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(ts32_vals)),
+            Arc::new(Int64Array::from(ts64_vals)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT date_part('minute', to_timestamp_seconds(ts32)) AS m, COUNT(*) \
+         FROM t GROUP BY m ORDER BY m ASC NULLS FIRST",
+        "VortexAggregateExec",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT date_part('hour', to_timestamp_seconds(ts64)) AS h, \
+                date_part('second', to_timestamp_seconds(ts32)) AS s, COUNT(*) \
+         FROM t GROUP BY h, s ORDER BY h ASC NULLS FIRST, s ASC NULLS FIRST",
+        "VortexAggregateExec",
     )
     .await;
 }

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
 use super::german_str::{
@@ -39,6 +39,9 @@ use super::vector::{
 
 /// Number of Phase 1 radix partitions (matching `phase1::NUM_PARTITIONS`).
 pub(crate) const DISTINCT_PARTITIONS: usize = 16;
+
+/// Fixed block capacity for zero-realloc Phase 1 chunked distinct streams.
+const DISTINCT_BLOCK_CAP: usize = 8_192;
 
 /// Direct probe threshold before splitting a partition's distinct pairs into 64
 /// L2-resident sub-buckets.
@@ -181,7 +184,7 @@ impl GroupKey for u128 {
 }
 
 impl GroupKey for HashedGermanStr {
-    const STORES_HASH: bool = true;
+    const STORES_HASH: bool = false;
 
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -211,7 +214,7 @@ impl GroupKey for HashedGermanStr {
 }
 
 impl GroupKey for (u128, HashedGermanStr) {
-    const STORES_HASH: bool = true;
+    const STORES_HASH: bool = false;
 
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -291,7 +294,7 @@ impl DistinctValue for i64 {
 }
 
 impl DistinctValue for HashedGermanStr {
-    const STORES_HASH: bool = true;
+    const STORES_HASH: bool = false;
 
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -342,14 +345,17 @@ impl DistinctValKind {
 }
 
 /// One Phase 1 worker's isolated `COUNT(DISTINCT)` stream for a single aggregate
-/// and concrete compact value type `V`.
+/// and concrete compact value type `V`, using fixed-capacity 8,192-entry blocks
+/// for zero doubling reallocations and skew-free `pair_hash` partitioning.
 pub(crate) struct DistinctWorkerStream<K: GroupKey, V: DistinctValue> {
     /// Whether this stream is for a global (`Empty` key) `COUNT(DISTINCT)`.
     is_global: bool,
     /// 1-register consecutive-run deduplication register.
     last: Option<(K, V)>,
-    /// 16 partition buffers holding deduplicated `(group_key, val)` pairs.
-    parts: [Vec<(K, V)>; DISTINCT_PARTITIONS],
+    /// Completed fixed-capacity blocks per distinct partition.
+    completed_parts: [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS],
+    /// Active fixed-capacity block per distinct partition (lazily allocated on first push).
+    active_parts: [Vec<(K, V)>; DISTINCT_PARTITIONS],
 }
 
 impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
@@ -359,12 +365,14 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
         Self {
             is_global,
             last: None,
-            parts: std::array::from_fn(|_| Vec::new()),
+            completed_parts: std::array::from_fn(|_| Vec::new()),
+            active_parts: std::array::from_fn(|_| Vec::new()),
         }
     }
 
     /// Pushes one non-null `(group_key, val)` pair with 1-register consecutive-run
-    /// deduplication.
+    /// deduplication into a fixed-capacity block partitioned by `val_hash & 15`
+    /// (global) or skew-free `pair_hash(group_hash, val_hash) & 15` (grouped).
     #[inline]
     fn push(&mut self, group_key: K, group_hash: u64, val: V, val_hash: u64, store: &StrStore<'_>) {
         if let Some((lk, lv)) = self.last
@@ -374,40 +382,65 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             return;
         }
         self.last = Some((group_key, val));
-        let part_idx = if self.is_global {
-            usize::try_from(val_hash & ((DISTINCT_PARTITIONS - 1) as u64))
-                .expect("partition index fits in usize")
+        let part_hash = if self.is_global {
+            val_hash
         } else {
-            usize::try_from(group_hash & ((DISTINCT_PARTITIONS - 1) as u64))
-                .expect("partition index fits in usize")
+            group_hash ^ val_hash.rotate_left(19)
         };
-        self.parts[part_idx].push((group_key, val));
+        let part_idx = usize::try_from(part_hash & ((DISTINCT_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let active = &mut self.active_parts[part_idx];
+        if active.len() == active.capacity() {
+            let fresh = Vec::with_capacity(DISTINCT_BLOCK_CAP);
+            let prev = std::mem::replace(active, fresh);
+            if !prev.is_empty() {
+                self.completed_parts[part_idx].push(prev);
+            }
+        }
+        active.push((group_key, val));
     }
 
-    /// Returns total heap bytes reserved across all 16 partition buffers.
+    /// Returns total heap bytes reserved across all 16 partition block lists.
     fn allocated_bytes(&self) -> usize {
-        self.parts
+        let completed: usize = self
+            .completed_parts
             .iter()
-            .map(|p| p.capacity() * size_of::<(K, V)>())
-            .sum()
+            .flat_map(|blocks| blocks.iter())
+            .map(|b| b.capacity() * size_of::<(K, V)>())
+            .sum();
+        let active: usize = self
+            .active_parts
+            .iter()
+            .map(|b| b.capacity() * size_of::<(K, V)>())
+            .sum();
+        completed.saturating_add(active)
     }
 
     /// Tags all arena-backed [`GermanStr`]s in all 16 partitions with `worker_idx`
-    /// and returns the 16 partition chunks for Phase 2 handoff.
-    fn finish(mut self, worker_idx: u16) -> [Vec<(K, V)>; DISTINCT_PARTITIONS] {
-        for part in &mut self.parts {
-            for (k, v) in part.iter_mut() {
-                *k = k.tag_arena_id(worker_idx);
-                *v = v.tag_arena_id(worker_idx);
+    /// and returns the 16 partition block lists for Phase 2 handoff.
+    fn finish(mut self, worker_idx: u16) -> [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS] {
+        for (p, mut active) in self.active_parts.into_iter().enumerate() {
+            for block in &mut self.completed_parts[p] {
+                for (k, v) in block.iter_mut() {
+                    *k = k.tag_arena_id(worker_idx);
+                    *v = v.tag_arena_id(worker_idx);
+                }
+            }
+            if !active.is_empty() {
+                for (k, v) in &mut active {
+                    *k = k.tag_arena_id(worker_idx);
+                    *v = v.tag_arena_id(worker_idx);
+                }
+                self.completed_parts[p].push(active);
             }
         }
-        self.parts
+        self.completed_parts
     }
 }
 
 /// Re-decodes compressed `OnPair` [`GermanStr`] group keys inside a numeric
-/// [`DistinctWorkerStream`], lazily allocating `kept` only when a key changes
-/// radix partition.
+/// [`DistinctWorkerStream`], lazily allocating `kept` only when a pair changes
+/// its skew-free `pair_hash` partition.
 ///
 /// # Errors
 ///
@@ -421,41 +454,53 @@ fn redecode_grouped_stream<'a, K: GroupKey, V: DistinctValue>(
     hasher: &LocalByteHasher,
 ) -> DataFusionResult<()> {
     let mut moved: [Vec<(K, V)>; DISTINCT_PARTITIONS] = std::array::from_fn(|_| Vec::new());
-    for (p, part) in stream.parts.iter_mut().enumerate() {
-        if part.is_empty() {
-            continue;
+    let mut redecode_block = |p: usize, block: &mut Vec<(K, V)>| -> DataFusionResult<()> {
+        if block.is_empty() {
+            return Ok(());
         }
         let mut any_moved = false;
         let mut kept: Vec<(K, V)> = Vec::new();
-        for i in 0..part.len() {
-            let (k, v) = part[i];
+        for i in 0..block.len() {
+            let (k, v) = block[i];
             let (new_k, new_h, changed) =
                 k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
             let dst_p = if changed {
-                usize::try_from(new_h & ((DISTINCT_PARTITIONS - 1) as u64))
+                let vh = v.hash_val(store, hasher);
+                usize::try_from((new_h ^ vh.rotate_left(19)) & ((DISTINCT_PARTITIONS - 1) as u64))
                     .expect("partition index fits in usize")
             } else {
                 p
             };
             if dst_p != p {
                 if !any_moved {
-                    kept.reserve(part.len());
-                    kept.extend_from_slice(&part[..i]);
+                    kept.reserve(block.len());
+                    kept.extend_from_slice(&block[..i]);
                     any_moved = true;
                 }
                 moved[dst_p].push((new_k, v));
             } else if any_moved {
                 kept.push((new_k, v));
             } else if changed {
-                part[i] = (new_k, v);
+                block[i] = (new_k, v);
             }
         }
         if any_moved {
-            *part = kept;
+            *block = kept;
+        }
+        Ok(())
+    };
+    for (p, blocks) in stream.completed_parts.iter_mut().enumerate() {
+        for block in blocks.iter_mut() {
+            redecode_block(p, block)?;
         }
     }
+    for (p, active) in stream.active_parts.iter_mut().enumerate() {
+        redecode_block(p, active)?;
+    }
     for (dst_p, vec) in moved.into_iter().enumerate() {
-        stream.parts[dst_p].extend(vec);
+        if !vec.is_empty() {
+            stream.completed_parts[dst_p].push(vec);
+        }
     }
     Ok(())
 }
@@ -553,13 +598,13 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                     for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         if valid_buf[r] != 0 {
                             let i = i32::try_from(i64_buf[r]).unwrap_or(0);
-                            stream.push(gk, gh, i, 0, &store);
+                            stream.push(gk, gh, i, mix_u64(u64::from(i.cast_unsigned())), &store);
                         }
                     }
                 } else {
                     for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
                         let i = i32::try_from(v).unwrap_or(0);
-                        stream.push(gk, gh, i, 0, &store);
+                        stream.push(gk, gh, i, mix_u64(u64::from(i.cast_unsigned())), &store);
                     }
                 }
             }
@@ -578,12 +623,13 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 if has_nulls {
                     for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         if valid_buf[r] != 0 {
-                            stream.push(gk, gh, i64_buf[r], 0, &store);
+                            let v = i64_buf[r];
+                            stream.push(gk, gh, v, mix_u64(v.cast_unsigned()), &store);
                         }
                     }
                 } else {
                     for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
-                        stream.push(gk, gh, v, 0, &store);
+                        stream.push(gk, gh, v, mix_u64(v.cast_unsigned()), &store);
                     }
                 }
             }
@@ -593,6 +639,101 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                 for (&(gk, gh), &(gs, vh)) in keys_and_hashes.iter().zip(str_buf.iter()) {
+                    if !gs.is_null() {
+                        stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ingests a selected subset of segment rows `row_indices` with aligned
+    /// `keys_and_hashes` for grouped `COUNT(DISTINCT)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "segment-level grouped distinct subset ingestion reusing worker scratch buffers"
+    )]
+    pub(crate) fn ingest_segment_grouped_subset(
+        &mut self,
+        row_indices: &[u32],
+        keys_and_hashes: &[(K, u64)],
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        i64_buf: &mut Vec<i64>,
+        valid_buf: &mut Vec<u8>,
+        str_buf: &mut Vec<(GermanStr, u64)>,
+    ) -> DataFusionResult<()> {
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        let len = seg.len;
+        match self {
+            Self::I32 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                if has_nulls {
+                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                        let r = r as usize;
+                        if valid_buf[r] != 0 {
+                            let i = i32::try_from(i64_buf[r]).unwrap_or(0);
+                            stream.push(gk, gh, i, mix_u64(u64::from(i.cast_unsigned())), &store);
+                        }
+                    }
+                } else {
+                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                        let i = i32::try_from(i64_buf[r as usize]).unwrap_or(0);
+                        stream.push(gk, gh, i, mix_u64(u64::from(i.cast_unsigned())), &store);
+                    }
+                }
+            }
+            Self::I64 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                if has_nulls {
+                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                        let r = r as usize;
+                        if valid_buf[r] != 0 {
+                            let v = i64_buf[r];
+                            stream.push(gk, gh, v, mix_u64(v.cast_unsigned()), &store);
+                        }
+                    }
+                } else {
+                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                        let v = i64_buf[r as usize];
+                        stream.push(gk, gh, v, mix_u64(v.cast_unsigned()), &store);
+                    }
+                }
+            }
+            Self::Str {
+                proj_col, stream, ..
+            } => {
+                resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                    let (gs, vh) = str_buf[r as usize];
                     if !gs.is_null() {
                         stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
                     }
@@ -636,43 +777,64 @@ impl<K: GroupKey> DistinctStreamAny<K> {
             Self::Str { stream, .. } => {
                 let mut moved: [Vec<(K, HashedGermanStr)>; DISTINCT_PARTITIONS] =
                     std::array::from_fn(|_| Vec::new());
-                for (p, part) in stream.parts.iter_mut().enumerate() {
-                    if part.is_empty() {
-                        continue;
+                let mut redecode_block = |p: usize,
+                                          block: &mut Vec<(K, HashedGermanStr)>|
+                 -> DataFusionResult<()> {
+                    if block.is_empty() {
+                        return Ok(());
                     }
                     let mut any_moved = false;
                     let mut kept: Vec<(K, HashedGermanStr)> = Vec::new();
-                    for i in 0..part.len() {
-                        let (k, v) = part[i];
+                    for i in 0..block.len() {
+                        let (k, v) = block[i];
                         let (new_k, new_h, k_changed) =
                             k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
                         let (new_v, v_changed) =
                             redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
-                        let dst_p = if k_changed {
-                            usize::try_from(new_h & ((DISTINCT_PARTITIONS - 1) as u64))
-                                .expect("partition index fits in usize")
+                        let dst_p = if k_changed || v_changed {
+                            let kh = if k_changed {
+                                new_h
+                            } else {
+                                new_k.hash_key(store, hasher)
+                            };
+                            usize::try_from(
+                                (kh ^ new_v.hash.rotate_left(19))
+                                    & ((DISTINCT_PARTITIONS - 1) as u64),
+                            )
+                            .expect("partition index fits in usize")
                         } else {
                             p
                         };
                         if dst_p != p {
                             if !any_moved {
-                                kept.reserve(part.len());
-                                kept.extend_from_slice(&part[..i]);
+                                kept.reserve(block.len());
+                                kept.extend_from_slice(&block[..i]);
                                 any_moved = true;
                             }
                             moved[dst_p].push((new_k, new_v));
                         } else if any_moved {
                             kept.push((new_k, new_v));
                         } else if k_changed || v_changed {
-                            part[i] = (new_k, new_v);
+                            block[i] = (new_k, new_v);
                         }
                     }
                     if any_moved {
-                        *part = kept;
+                        *block = kept;
+                    }
+                    Ok(())
+                };
+                for (p, blocks) in stream.completed_parts.iter_mut().enumerate() {
+                    for block in blocks.iter_mut() {
+                        redecode_block(p, block)?;
                     }
                 }
+                for (p, active) in stream.active_parts.iter_mut().enumerate() {
+                    redecode_block(p, active)?;
+                }
                 for (dst_p, vec) in moved.into_iter().enumerate() {
-                    stream.parts[dst_p].extend(vec);
+                    if !vec.is_empty() {
+                        stream.completed_parts[dst_p].push(vec);
+                    }
                 }
                 Ok(())
             }
@@ -854,6 +1016,88 @@ impl DistinctStreamAny<()> {
         Ok(())
     }
 
+    /// Ingests a selected subset of segment rows `row_indices` for a single-slot
+    /// global / `NULL`-key `COUNT(DISTINCT)` stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn ingest_segment_global_subset(
+        &mut self,
+        row_indices: &[u32],
+        seg: &DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        i64_buf: &mut Vec<i64>,
+        valid_buf: &mut Vec<u8>,
+        str_buf: &mut Vec<(GermanStr, u64)>,
+    ) -> DataFusionResult<()> {
+        if row_indices.is_empty() {
+            return Ok(());
+        }
+        let len = seg.len;
+        match self {
+            Self::I32 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let empty_store = StrStore::new(&[], &[]);
+                for &r in row_indices {
+                    let r = r as usize;
+                    if !has_nulls || valid_buf[r] != 0 {
+                        let i = i32::try_from(i64_buf[r]).unwrap_or(0);
+                        stream.push(
+                            (),
+                            0,
+                            i,
+                            mix_u64(u64::from(i.cast_unsigned())),
+                            &empty_store,
+                        );
+                    }
+                }
+            }
+            Self::I64 {
+                proj_col, stream, ..
+            } => {
+                let has_nulls = resolve_i64_segment(
+                    &seg.columns[*proj_col],
+                    len,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    i64_buf,
+                    valid_buf,
+                )?;
+                let empty_store = StrStore::new(&[], &[]);
+                for &r in row_indices {
+                    let r = r as usize;
+                    if !has_nulls || valid_buf[r] != 0 {
+                        let v = i64_buf[r];
+                        stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                    }
+                }
+            }
+            Self::Str {
+                proj_col, stream, ..
+            } => {
+                resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for &r in row_indices {
+                    let (gs, vh) = str_buf[r as usize];
+                    if !gs.is_null() {
+                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes any compressed `OnPair` [`GermanStr`] values inside this global
     /// `COUNT(DISTINCT)` stream into `arena` (tagged with `arena_id`) and
     /// re-routes moved entries to their true UTF-8 value-hash partition `0..16`.
@@ -872,31 +1116,43 @@ impl DistinctStreamAny<()> {
         if let Self::Str { stream, .. } = self {
             let mut moved: [Vec<((), HashedGermanStr)>; DISTINCT_PARTITIONS] =
                 std::array::from_fn(|_| Vec::new());
-            for (p, part) in stream.parts.iter_mut().enumerate() {
-                if !part.iter().any(|((), v)| v.str.is_compressed_ref()) {
-                    continue;
-                }
-                let mut kept = Vec::with_capacity(part.len());
-                for &((), v) in part.iter() {
-                    let (new_v, changed) =
-                        redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
-                    if changed {
-                        let dst_p =
-                            usize::try_from(new_v.hash & ((DISTINCT_PARTITIONS - 1) as u64))
-                                .expect("partition index fits in usize");
-                        if dst_p == p {
-                            kept.push(((), new_v));
-                        } else {
-                            moved[dst_p].push(((), new_v));
-                        }
-                    } else {
-                        kept.push(((), v));
+            let mut redecode_block =
+                |p: usize, block: &mut Vec<((), HashedGermanStr)>| -> DataFusionResult<()> {
+                    if !block.iter().any(|((), v)| v.str.is_compressed_ref()) {
+                        return Ok(());
                     }
+                    let mut kept = Vec::with_capacity(block.len());
+                    for &((), v) in block.iter() {
+                        let (new_v, changed) =
+                            redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
+                        if changed {
+                            let dst_p =
+                                usize::try_from(new_v.hash & ((DISTINCT_PARTITIONS - 1) as u64))
+                                    .expect("partition index fits in usize");
+                            if dst_p == p {
+                                kept.push(((), new_v));
+                            } else {
+                                moved[dst_p].push(((), new_v));
+                            }
+                        } else {
+                            kept.push(((), v));
+                        }
+                    }
+                    *block = kept;
+                    Ok(())
+                };
+            for (p, blocks) in stream.completed_parts.iter_mut().enumerate() {
+                for block in blocks.iter_mut() {
+                    redecode_block(p, block)?;
                 }
-                *part = kept;
+            }
+            for (p, active) in stream.active_parts.iter_mut().enumerate() {
+                redecode_block(p, active)?;
             }
             for (dst_p, vec) in moved.into_iter().enumerate() {
-                stream.parts[dst_p].extend(vec);
+                if !vec.is_empty() {
+                    stream.completed_parts[dst_p].push(vec);
+                }
             }
         }
         Ok(())
@@ -918,18 +1174,18 @@ fn next_seen_gen(seen_gen: &mut Vec<u32>, gen_counter: &mut u32, dict_len: usize
     *gen_counter
 }
 
-/// One worker's finished distinct chunk for one partition `p`.
+/// One worker's finished distinct block list for one partition `p`.
 pub(crate) enum DistinctChunkAny<K: GroupKey> {
-    /// 32-bit integer pairs.
-    I32(Vec<(K, i32)>),
-    /// 64-bit integer pairs.
-    I64(Vec<(K, i64)>),
-    /// [`HashedGermanStr`] pairs.
-    Str(Vec<(K, HashedGermanStr)>),
+    /// 32-bit integer pair blocks.
+    I32(Vec<Vec<(K, i32)>>),
+    /// 64-bit integer pair blocks.
+    I64(Vec<Vec<(K, i64)>>),
+    /// [`HashedGermanStr`] pair blocks.
+    Str(Vec<Vec<(K, HashedGermanStr)>>),
 }
 
 impl<K: GroupKey> DistinctChunkAny<K> {
-    /// Returns `true` if this chunk has no pairs.
+    /// Returns `true` if this block list has no pairs.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         match self {
@@ -955,18 +1211,18 @@ impl<K: GroupKey> DistinctPartitionChunks<K> {
     /// Creates a new [`DistinctPartitionChunks`] seeded with one [`DistinctChunkAny`].
     pub(crate) fn from_chunk(chunk: DistinctChunkAny<K>) -> Self {
         match chunk {
-            DistinctChunkAny::I32(v) => Self::I32(vec![v]),
-            DistinctChunkAny::I64(v) => Self::I64(vec![v]),
-            DistinctChunkAny::Str(v) => Self::Str(vec![v]),
+            DistinctChunkAny::I32(v) => Self::I32(v),
+            DistinctChunkAny::I64(v) => Self::I64(v),
+            DistinctChunkAny::Str(v) => Self::Str(v),
         }
     }
 
-    /// Appends another worker's chunk of the same distinct value kind.
+    /// Appends another worker's block list of the same distinct value kind.
     pub(crate) fn push_chunk(&mut self, chunk: DistinctChunkAny<K>) {
         match (self, chunk) {
-            (Self::I32(chunks), DistinctChunkAny::I32(v)) => chunks.push(v),
-            (Self::I64(chunks), DistinctChunkAny::I64(v)) => chunks.push(v),
-            (Self::Str(chunks), DistinctChunkAny::Str(v)) => chunks.push(v),
+            (Self::I32(chunks), DistinctChunkAny::I32(v)) => chunks.extend(v),
+            (Self::I64(chunks), DistinctChunkAny::I64(v)) => chunks.extend(v),
+            (Self::Str(chunks), DistinctChunkAny::Str(v)) => chunks.extend(v),
             _ => unreachable!("mismatched DistinctChunkAny variant for same aggregate"),
         }
     }
@@ -1044,94 +1300,6 @@ impl<K: GroupKey> DistinctPartitionChunks<K> {
             ),
         }
     }
-
-    /// Scatters all `(group_key, val)` pairs into `num_sub_buckets` L2-resident
-    /// sub-buckets keyed by `(group_hash >> 4) & (num_sub_buckets - 1)` while
-    /// stream-freeing each Phase 1 worker chunk and releasing its Phase 1 reservation.
-    ///
-    /// Returns `(sub_buckets, reserved_bytes)` so the caller shrinks `reservation`
-    /// once the sub-buckets have been consumed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`datafusion::common::DataFusionError::ResourcesExhausted`] if `reservation` hits the pool limit.
-    pub(crate) fn scatter_by_group_sub_bucket(
-        self,
-        num_sub_buckets: usize,
-        store: &StrStore<'_>,
-        hasher: &LocalByteHasher,
-        reservation: &mut MemoryReservation,
-        phase1_res: &Phase1ReservationPool,
-    ) -> DataFusionResult<(Vec<Self>, usize)> {
-        match self {
-            Self::I32(chunks) => {
-                let (sbs, bytes) = scatter_pairs_by_group_sb(
-                    chunks,
-                    num_sub_buckets,
-                    store,
-                    hasher,
-                    reservation,
-                    phase1_res,
-                )?;
-                Ok((sbs.into_iter().map(|v| Self::I32(vec![v])).collect(), bytes))
-            }
-            Self::I64(chunks) => {
-                let (sbs, bytes) = scatter_pairs_by_group_sb(
-                    chunks,
-                    num_sub_buckets,
-                    store,
-                    hasher,
-                    reservation,
-                    phase1_res,
-                )?;
-                Ok((sbs.into_iter().map(|v| Self::I64(vec![v])).collect(), bytes))
-            }
-            Self::Str(chunks) => {
-                let (sbs, bytes) = scatter_pairs_by_group_sb(
-                    chunks,
-                    num_sub_buckets,
-                    store,
-                    hasher,
-                    reservation,
-                    phase1_res,
-                )?;
-                Ok((sbs.into_iter().map(|v| Self::Str(vec![v])).collect(), bytes))
-            }
-        }
-    }
-}
-
-/// Scattered per-sub-bucket `(K, V)` pairs returned by [`scatter_pairs_by_group_sb`].
-type SubBucketPairs<K, V> = Vec<Vec<(K, V)>>;
-
-/// Scatters `(K, V)` chunks by `(group_hash >> 4) & (num_sub_buckets - 1)` while
-/// stream-freeing each Phase 1 chunk and charging actual sub-bucket `capacity()`.
-fn scatter_pairs_by_group_sb<K: GroupKey, V: DistinctValue>(
-    mut chunks: Vec<Vec<(K, V)>>,
-    num_sub_buckets: usize,
-    store: &StrStore<'_>,
-    hasher: &LocalByteHasher,
-    reservation: &mut MemoryReservation,
-    phase1_res: &Phase1ReservationPool,
-) -> DataFusionResult<(SubBucketPairs<K, V>, usize)> {
-    let sb_mask = (num_sub_buckets - 1) as u64;
-    let mut sbs: Vec<Vec<(K, V)>> = (0..num_sub_buckets).map(|_| Vec::new()).collect();
-    let mut accounted = 0usize;
-    for chunk in chunks.drain(..) {
-        let freed = chunk.capacity() * size_of::<(K, V)>();
-        for (k, v) in chunk {
-            let gh = k.hash_key(store, hasher);
-            let sb = usize::try_from((gh >> 4) & sb_mask).expect("sub-bucket index fits in usize");
-            sbs[sb].push((k, v));
-        }
-        phase1_res.release(freed);
-        let cur: usize = sbs.iter().map(|b| b.capacity() * size_of::<(K, V)>()).sum();
-        if cur > accounted {
-            reservation.try_grow(cur - accounted)?;
-            accounted = cur;
-        }
-    }
-    Ok((sbs, accounted))
 }
 
 /// Compact thread-local accumulator for batching per-group unique counts before
@@ -1579,4 +1747,174 @@ fn pair_hash<K: GroupKey, V: DistinctValue>(
     let kh = k.hash_key(store, hasher);
     let vh = v.hash_val(store, hasher);
     mix_u64(kh ^ vh.rotate_left(23).wrapping_add(0x9e37_79b9_7f4a_7c15))
+}
+
+/// Deduplicated per-group partial `(group_key, unique_count)` chunks routed to
+/// each Phase 2 group-hash partition `0..16`.
+pub(crate) type GroupedDistinctCounts<K> = [Vec<(usize, Vec<(K, u64)>)>; DISTINCT_PARTITIONS];
+
+/// Deduplicates all skew-free `pair_hash`-partitioned grouped `COUNT(DISTINCT)`
+/// chunks in parallel across up to 16 threads, stream-freeing Phase 1 distinct
+/// chunks via `phase1_res` and scattering the tiny per-group `(K, delta)` counts
+/// by `group_hash & 15` into Phase 2's 16 group partitions.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if memory reservation hits `memory_pool` or a
+/// worker thread fails.
+pub(crate) fn dedup_grouped_distinct_parallel<K: GroupKey>(
+    raw_distinct: [Vec<(usize, DistinctPartitionChunks<K>)>; DISTINCT_PARTITIONS],
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+    memory_pool: &Arc<dyn MemoryPool>,
+    phase1_res: &Phase1ReservationPool,
+) -> DataFusionResult<(GroupedDistinctCounts<K>, Vec<TrackedReservation>)> {
+    type DistinctWorkItem<G> = (usize, DistinctPartitionChunks<G>);
+    type WorkerCountsResult<G> = DataFusionResult<(GroupedDistinctCounts<G>, TrackedReservation)>;
+    let mut work_items: Vec<DistinctWorkItem<K>> = Vec::new();
+    for part_items in raw_distinct {
+        work_items.extend(part_items);
+    }
+    let mut out: GroupedDistinctCounts<K> = std::array::from_fn(|_| Vec::new());
+    if work_items.is_empty() {
+        return Ok((out, Vec::new()));
+    }
+
+    let avail = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let num_threads = work_items.len().min(avail).clamp(1, DISTINCT_PARTITIONS);
+
+    let worker_outputs: Vec<WorkerCountsResult<K>> = if num_threads == 1 {
+        let mut local: GroupedDistinctCounts<K> = std::array::from_fn(|_| Vec::new());
+        let mut local_bytes = 0usize;
+        let mut w_tracked = TrackedReservation::new(
+            "VortexAggregateExec::grouped_distinct_counts[0]".to_owned(),
+            memory_pool,
+        );
+        for (agg_idx, dchunks) in work_items {
+            let mut by_part: [Vec<(K, u64)>; DISTINCT_PARTITIONS] =
+                std::array::from_fn(|_| Vec::new());
+            let mut by_part_bytes = 0usize;
+            dchunks.dedup(store, hasher, memory_pool, Some(phase1_res), |k, delta| {
+                let dst_p =
+                    usize::try_from(k.hash_key(store, hasher) & ((DISTINCT_PARTITIONS - 1) as u64))
+                        .expect("partition index fits in usize");
+                let prev_cap = by_part[dst_p].capacity();
+                by_part[dst_p].push((k, delta));
+                let new_cap = by_part[dst_p].capacity();
+                if new_cap > prev_cap {
+                    by_part_bytes =
+                        by_part_bytes.saturating_add((new_cap - prev_cap) * size_of::<(K, u64)>());
+                    w_tracked.sync(local_bytes.saturating_add(by_part_bytes))?;
+                }
+                Ok(())
+            })?;
+            for (dst_p, vec) in by_part.into_iter().enumerate() {
+                if !vec.is_empty() {
+                    local_bytes =
+                        local_bytes.saturating_add(vec.capacity() * size_of::<(K, u64)>());
+                    local[dst_p].push((agg_idx, vec));
+                }
+            }
+            w_tracked.sync(local_bytes)?;
+        }
+        w_tracked.sync_exact(local_bytes)?;
+        vec![Ok((local, w_tracked))]
+    } else {
+        let slots: Vec<Mutex<Option<DistinctWorkItem<K>>>> = work_items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let next_idx = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_threads)
+                .map(|w_idx| {
+                    let slots = &slots;
+                    let next_idx = &next_idx;
+                    s.spawn(move || -> WorkerCountsResult<K> {
+                        let mut local: GroupedDistinctCounts<K> =
+                            std::array::from_fn(|_| Vec::new());
+                        let mut local_bytes = 0usize;
+                        let mut w_tracked = TrackedReservation::new(
+                            format!("VortexAggregateExec::grouped_distinct_counts[{w_idx}]"),
+                            memory_pool,
+                        );
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= slots.len() {
+                                break;
+                            }
+                            let item = slots[idx]
+                                .lock()
+                                .map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "grouped distinct slot lock poisoned".to_owned(),
+                                    )
+                                })?
+                                .take();
+                            let Some((agg_idx, dchunks)) = item else {
+                                continue;
+                            };
+                            let mut by_part: [Vec<(K, u64)>; DISTINCT_PARTITIONS] =
+                                std::array::from_fn(|_| Vec::new());
+                            let mut by_part_bytes = 0usize;
+                            dchunks.dedup(
+                                store,
+                                hasher,
+                                memory_pool,
+                                Some(phase1_res),
+                                |k, delta| {
+                                    let dst_p = usize::try_from(
+                                        k.hash_key(store, hasher)
+                                            & ((DISTINCT_PARTITIONS - 1) as u64),
+                                    )
+                                    .expect("partition index fits in usize");
+                                    let prev_cap = by_part[dst_p].capacity();
+                                    by_part[dst_p].push((k, delta));
+                                    let new_cap = by_part[dst_p].capacity();
+                                    if new_cap > prev_cap {
+                                        by_part_bytes = by_part_bytes.saturating_add(
+                                            (new_cap - prev_cap) * size_of::<(K, u64)>(),
+                                        );
+                                        w_tracked
+                                            .sync(local_bytes.saturating_add(by_part_bytes))?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            for (dst_p, vec) in by_part.into_iter().enumerate() {
+                                if !vec.is_empty() {
+                                    local_bytes = local_bytes
+                                        .saturating_add(vec.capacity() * size_of::<(K, u64)>());
+                                    local[dst_p].push((agg_idx, vec));
+                                }
+                            }
+                            w_tracked.sync(local_bytes)?;
+                        }
+                        w_tracked.sync_exact(local_bytes)?;
+                        Ok((local, w_tracked))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        DataFusionError::Execution("grouped distinct thread panicked".to_owned())
+                    })?
+                })
+                .collect()
+        })
+    };
+
+    let mut reservations = Vec::with_capacity(worker_outputs.len());
+    for res in worker_outputs {
+        let (local, w_tracked) = res?;
+        for (p, items) in local.into_iter().enumerate() {
+            for (agg_idx, vec) in items {
+                out[p].push((agg_idx, vec));
+            }
+        }
+        reservations.push(w_tracked);
+    }
+    Ok((out, reservations))
 }

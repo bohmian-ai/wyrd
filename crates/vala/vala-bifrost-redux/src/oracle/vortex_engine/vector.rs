@@ -1163,6 +1163,9 @@ pub(crate) fn read_f64_col_row(
 /// hoisting `VortexColumn`, `PType`, `Dict` code `PType`, and nullability checks
 /// outside the row loop and avoiding zero-`memset` when `is_first == true`.
 ///
+/// When `out_valid` is `Some(v)`, records per-row validity (`1` = non-null,
+/// `0` = null) ONLY if at least one `NULL` is observed, returning `Ok(has_nulls)`.
+///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
@@ -1181,11 +1184,16 @@ pub(crate) fn pack_fixed_col_into_u128(
     dict_cache: &mut DictValuesCache,
     ctx: &mut ExecutionCtx,
     out: &mut Vec<u128>,
-) -> DataFusionResult<()> {
+    mut out_valid: Option<&mut Vec<u8>>,
+) -> DataFusionResult<bool> {
     if is_first {
         out.clear();
         out.reserve(len);
     }
+    if let Some(v) = out_valid.as_deref_mut() {
+        v.clear();
+    }
+    let mut any_null = false;
 
     macro_rules! pack_slice {
         ($slice:expr, $validity:expr, $off:expr, $to_bits:expr) => {{
@@ -1200,6 +1208,32 @@ pub(crate) fn pack_fixed_col_into_u128(
                     for (word, &v) in out.iter_mut().zip(vals.iter()) {
                         let bits: u64 = ($to_bits)(v);
                         *word |= null_mask | (u128::from(bits & mask) << shift);
+                    }
+                }
+            } else if let Some(valid_out) = out_valid.as_deref_mut() {
+                valid_out.reserve(len);
+                if is_first {
+                    for (r, &v) in vals.iter().enumerate() {
+                        if $validity.value($off + r) {
+                            let bits: u64 = ($to_bits)(v);
+                            out.push(null_mask | (u128::from(bits & mask) << shift));
+                            valid_out.push(1);
+                        } else {
+                            out.push(0);
+                            valid_out.push(0);
+                            any_null = true;
+                        }
+                    }
+                } else {
+                    for (r, &v) in vals.iter().enumerate() {
+                        if $validity.value($off + r) {
+                            let bits: u64 = ($to_bits)(v);
+                            out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                            valid_out.push(1);
+                        } else {
+                            valid_out.push(0);
+                            any_null = true;
+                        }
                     }
                 }
             } else if is_first {
@@ -1235,6 +1269,32 @@ pub(crate) fn pack_fixed_col_into_u128(
                     visit_dict_codes($codes, $off, len, |r, code| {
                         let bits: u64 = ($to_bits)($dvals[code]);
                         out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                    });
+                }
+            } else if let Some(valid_out) = out_valid.as_deref_mut() {
+                valid_out.reserve(len);
+                if is_first {
+                    visit_dict_codes($codes, $off, len, |r, code| {
+                        if $codes_val.value($off + r) && $dict_val.value(code) {
+                            let bits: u64 = ($to_bits)($dvals[code]);
+                            out.push(null_mask | (u128::from(bits & mask) << shift));
+                            valid_out.push(1);
+                        } else {
+                            out.push(0);
+                            valid_out.push(0);
+                            any_null = true;
+                        }
+                    });
+                } else {
+                    visit_dict_codes($codes, $off, len, |r, code| {
+                        if $codes_val.value($off + r) && $dict_val.value(code) {
+                            let bits: u64 = ($to_bits)($dvals[code]);
+                            out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                            valid_out.push(1);
+                        } else {
+                            valid_out.push(0);
+                            any_null = true;
+                        }
                     });
                 }
             } else if is_first {
@@ -1312,14 +1372,21 @@ pub(crate) fn pack_fixed_col_into_u128(
             }
         }
         VortexColumn::Constant { scalar, .. } => {
-            let word = scalar_as_fixed_bits(scalar, dt)
-                .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
+            let opt_bits = scalar_as_fixed_bits(scalar, dt);
+            let word =
+                opt_bits.map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
             if is_first {
                 out.resize(len, word);
             } else if word != 0 {
                 for w in out.iter_mut() {
                     *w |= word;
                 }
+            }
+            if opt_bits.is_none() && len > 0 {
+                if let Some(valid_out) = out_valid {
+                    valid_out.resize(len, 0);
+                }
+                any_null = true;
             }
         }
         VortexColumn::Dict {
@@ -1453,11 +1520,41 @@ pub(crate) fn pack_fixed_col_into_u128(
             if is_first {
                 out.resize(len, 0);
             }
+            if len > 0 {
+                if let Some(valid_out) = out_valid {
+                    valid_out.resize(len, 0);
+                }
+                any_null = true;
+            }
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let arr = array.as_ref();
             let off = *offset;
-            if is_first {
+            if let Some(valid_out) = out_valid {
+                valid_out.reserve(len);
+                if is_first {
+                    for r in 0..len {
+                        if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                            out.push(null_mask | (u128::from(bits & mask) << shift));
+                            valid_out.push(1);
+                        } else {
+                            out.push(0);
+                            valid_out.push(0);
+                            any_null = true;
+                        }
+                    }
+                } else {
+                    for (r, word) in out.iter_mut().enumerate().take(len) {
+                        if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                            *word |= null_mask | (u128::from(bits & mask) << shift);
+                            valid_out.push(1);
+                        } else {
+                            valid_out.push(0);
+                            any_null = true;
+                        }
+                    }
+                }
+            } else if is_first {
                 for r in 0..len {
                     let word = read_arrow_fixed_bits(arr, off + r, dt)
                         .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
@@ -1472,7 +1569,7 @@ pub(crate) fn pack_fixed_col_into_u128(
             }
         }
     }
-    Ok(())
+    Ok(any_null)
 }
 
 /// Canonicalizes `f32` bits for SQL grouping equality (`-0.0 -> +0.0`, all `NaN` identical).

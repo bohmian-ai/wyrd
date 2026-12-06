@@ -259,15 +259,221 @@ impl<K> Ord for HeapEntry<K> {
     }
 }
 
+/// Fast single-register rejection gate on the primary numeric aggregate sort
+/// column once [`StreamingTopK`]'s heap is full, rejecting >99.99% of groups
+/// before constructing [`BorrowedSortVal`] or calling `cmp_against`.
+#[derive(Clone, Copy)]
+enum FastNumericGate {
+    /// No fast gate (key sort, string sort, or `limit > TOP_K_HEAP_LIMIT`).
+    None,
+    /// Primary sort column is `CountStar`/`Count`/`CountDistinct` (`slot.lo` as `u64`, never NULL).
+    Count {
+        /// Aggregate slot index for the primary sort column.
+        agg_idx: usize,
+        /// `true` for `DESC`, `false` for `ASC`.
+        descending: bool,
+        /// `true` when secondary sort columns exist (ties must fall through).
+        has_tiebreaker: bool,
+        /// Current worst kept `u64` count in the full heap.
+        threshold: u64,
+        /// `true` once the heap has reached `limit` entries.
+        active: bool,
+    },
+    /// Primary sort column is signed `Sum` (`i64`, `slot.hi != 0`).
+    SumI64 {
+        /// Aggregate slot index for the primary sort column.
+        agg_idx: usize,
+        /// `true` for `DESC`, `false` for `ASC`.
+        descending: bool,
+        /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
+        nulls_first: bool,
+        /// `true` when secondary sort columns exist (ties must fall through).
+        has_tiebreaker: bool,
+        /// Current worst kept `Option<i64>` sum in the full heap.
+        threshold: Option<i64>,
+        /// `true` once the heap has reached `limit` entries.
+        active: bool,
+    },
+    /// Primary sort column is `Avg` (`f64`, `slot.hi != 0`).
+    AvgF64 {
+        /// Aggregate slot index for the primary sort column.
+        agg_idx: usize,
+        /// `true` for `DESC`, `false` for `ASC`.
+        descending: bool,
+        /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
+        nulls_first: bool,
+        /// `true` when secondary sort columns exist (ties must fall through).
+        has_tiebreaker: bool,
+        /// Current worst kept `Option<f64>` average in the full heap.
+        threshold: Option<f64>,
+        /// `true` once the heap has reached `limit` entries.
+        active: bool,
+    },
+}
+
+impl FastNumericGate {
+    /// Builds a [`FastNumericGate`] from `spec`, `num_key_cols`, and `aggs`.
+    fn new(spec: &TopKSpec, num_key_cols: usize, aggs: &[AggKind]) -> Self {
+        if spec.limit == 0 || spec.limit > TOP_K_HEAP_LIMIT || spec.sort_cols.is_empty() {
+            return Self::None;
+        }
+        let sc = spec.sort_cols[0];
+        if sc.output_col < num_key_cols {
+            return Self::None;
+        }
+        let agg_idx = sc.output_col - num_key_cols;
+        let has_tiebreaker = spec.sort_cols.len() > 1;
+        match aggs.get(agg_idx) {
+            Some(AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. }) => {
+                Self::Count {
+                    agg_idx,
+                    descending: sc.descending,
+                    has_tiebreaker,
+                    threshold: 0,
+                    active: false,
+                }
+            }
+            Some(AggKind::Sum { output_type, .. })
+                if !matches!(
+                    output_type,
+                    DataType::Float32 | DataType::Float64 | DataType::UInt64
+                ) =>
+            {
+                Self::SumI64 {
+                    agg_idx,
+                    descending: sc.descending,
+                    nulls_first: sc.nulls_first,
+                    has_tiebreaker,
+                    threshold: None,
+                    active: false,
+                }
+            }
+            Some(AggKind::Avg { .. }) => Self::AvgF64 {
+                agg_idx,
+                descending: sc.descending,
+                nulls_first: sc.nulls_first,
+                has_tiebreaker,
+                threshold: None,
+                active: false,
+            },
+            _ => Self::None,
+        }
+    }
+
+    /// Returns `true` when `slots` is strictly worse than (or equal without a
+    /// tiebreaker to) the current worst heap entry and can be rejected immediately.
+    #[inline]
+    fn fast_reject(self, slots: &[AccSlot]) -> bool {
+        match self {
+            Self::None => false,
+            Self::Count {
+                agg_idx,
+                descending,
+                has_tiebreaker,
+                threshold,
+                active,
+            } => {
+                if !active {
+                    return false;
+                }
+                let val = slots[agg_idx].lo;
+                match (descending, has_tiebreaker) {
+                    (true, false) => val <= threshold,
+                    (true, true) => val < threshold,
+                    (false, false) => val >= threshold,
+                    (false, true) => val > threshold,
+                }
+            }
+            Self::SumI64 {
+                agg_idx,
+                descending,
+                nulls_first,
+                has_tiebreaker,
+                threshold,
+                active,
+            } => {
+                if !active {
+                    return false;
+                }
+                let slot = slots[agg_idx];
+                let cand = (slot.hi != 0).then(|| slot.lo.cast_signed());
+                let ord = cmp_opt(cand, threshold, descending, nulls_first, Ord::cmp);
+                if has_tiebreaker {
+                    ord == Ordering::Greater
+                } else {
+                    ord != Ordering::Less
+                }
+            }
+            Self::AvgF64 {
+                agg_idx,
+                descending,
+                nulls_first,
+                has_tiebreaker,
+                threshold,
+                active,
+            } => {
+                if !active {
+                    return false;
+                }
+                let slot = slots[agg_idx];
+                let cand = (slot.hi != 0).then(|| f64::from_bits(slot.lo) / (slot.hi as f64));
+                let ord = cmp_opt(cand, threshold, descending, nulls_first, f64::total_cmp);
+                if has_tiebreaker {
+                    ord == Ordering::Greater
+                } else {
+                    ord != Ordering::Less
+                }
+            }
+        }
+    }
+
+    /// Refreshes the cached worst-entry threshold from `worst_primary`.
+    #[inline]
+    fn update_from_worst(&mut self, worst_primary: &SortKeyVal) {
+        match (self, worst_primary) {
+            (
+                Self::Count {
+                    threshold, active, ..
+                },
+                SortKeyVal::I64(Some(v)),
+            ) => {
+                *threshold = v.cast_unsigned();
+                *active = true;
+            }
+            (
+                Self::SumI64 {
+                    threshold, active, ..
+                },
+                SortKeyVal::I64(opt),
+            ) => {
+                *threshold = *opt;
+                *active = true;
+            }
+            (
+                Self::AvgF64 {
+                    threshold, active, ..
+                },
+                SortKeyVal::F64(opt),
+            ) => {
+                *threshold = *opt;
+                *active = true;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Bounded streaming Top-K selector fed directly from Phase 2 sub-buckets so
 /// high-cardinality partitions never materialize all `N` groups at once.
 ///
-/// Rejected candidates perform zero heap allocations: they are compared via
-/// borrowed [`BorrowedSortVal`] against the current worst heap entry before
-/// cloning `slots` or materializing owned [`SortKeyVal`]s.
+/// Rejected candidates perform zero heap allocations: they are rejected in a
+/// single register comparison via [`FastNumericGate`] when sorting on a numeric
+/// aggregate, or compared via borrowed [`BorrowedSortVal`] against `heap.peek()`
+/// before cloning `slots` or materializing owned [`SortKeyVal`]s.
 pub(crate) struct StreamingTopK<K> {
     limit: usize,
     sort_cols: Arc<[TopKSortCol]>,
+    fast_gate: FastNumericGate,
     heap: BinaryHeap<HeapEntry<K>>,
     overflow: Vec<HeapEntry<K>>,
     retained_bytes: usize,
@@ -276,7 +482,7 @@ pub(crate) struct StreamingTopK<K> {
 impl<K> StreamingTopK<K> {
     /// Creates a new [`StreamingTopK`] selector for `spec`.
     #[must_use]
-    pub(crate) fn new(spec: &TopKSpec) -> Self {
+    pub(crate) fn new(spec: &TopKSpec, num_key_cols: usize, aggs: &[AggKind]) -> Self {
         let cap = if spec.limit <= TOP_K_HEAP_LIMIT {
             spec.limit.saturating_add(1)
         } else {
@@ -285,6 +491,7 @@ impl<K> StreamingTopK<K> {
         Self {
             limit: spec.limit,
             sort_cols: Arc::from(spec.sort_cols.as_slice()),
+            fast_gate: FastNumericGate::new(spec, num_key_cols, aggs),
             heap: BinaryHeap::with_capacity(cap),
             overflow: Vec::new(),
             retained_bytes: 0,
@@ -328,6 +535,9 @@ impl<K> StreamingTopK<K> {
         if self.limit == 0 {
             return Ok(());
         }
+        if self.fast_gate.fast_reject(slots) {
+            return Ok(());
+        }
         if self.limit <= TOP_K_HEAP_LIMIT && self.heap.len() >= self.limit {
             if let Some(worst) = self.heap.peek() {
                 let mut ord = Ordering::Equal;
@@ -364,6 +574,11 @@ impl<K> StreamingTopK<K> {
         self.retained_bytes = self.retained_bytes.saturating_add(entry.owned_bytes());
         if self.limit <= TOP_K_HEAP_LIMIT {
             self.heap.push(entry);
+            if self.heap.len() >= self.limit
+                && let Some(worst) = self.heap.peek()
+            {
+                self.fast_gate.update_from_worst(&worst.sort_vals[0]);
+            }
         } else {
             self.overflow.push(entry);
         }

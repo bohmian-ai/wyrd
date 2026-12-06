@@ -85,14 +85,17 @@ pub(crate) use self::planner::fuse_vortex_plans;
 enum Phase1Error {
     ResourcesExhausted(String),
     Execution(String),
+    Shared(Arc<DataFusionError>),
 }
 
 impl Phase1Error {
-    /// Converts a [`DataFusionError`] into a cloneable [`Phase1Error`].
+    /// Converts a [`DataFusionError`] into a cloneable [`Phase1Error`],
+    /// preserving the original error chain (such as
+    /// [`DataFusionError::External`] tenant-invariant failures).
     fn from_df(err: DataFusionError) -> Self {
         match err {
             DataFusionError::ResourcesExhausted(msg) => Self::ResourcesExhausted(msg),
-            other => Self::Execution(other.to_string()),
+            other => Self::Shared(Arc::new(other)),
         }
     }
 
@@ -101,6 +104,7 @@ impl Phase1Error {
         match self {
             Self::ResourcesExhausted(msg) => DataFusionError::ResourcesExhausted(msg),
             Self::Execution(msg) => DataFusionError::Execution(msg),
+            Self::Shared(err) => DataFusionError::Shared(err),
         }
     }
 }

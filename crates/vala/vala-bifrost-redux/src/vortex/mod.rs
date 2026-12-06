@@ -1318,8 +1318,25 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                         .as_deref()
                         .is_some_and(|time| col.path == FieldPath::from_name(time))
                 });
+            let utf8_path_set: HashSet<&FieldPath> = if shared_onpair_parsers.is_some() {
+                utf8_paths.iter().map(|(path, _)| path).collect()
+            } else {
+                HashSet::new()
+            };
+            let (shared_utf8_blooms, non_shared_other_blooms): (
+                Vec<BloomColumn>,
+                Vec<BloomColumn>,
+            ) = other_blooms
+                .into_iter()
+                .partition(|col| utf8_path_set.contains(&col.path));
 
-            let mut table = wyrd_table_strategy(table, &other_blooms);
+            let mut table = wyrd_table_strategy(table, &non_shared_other_blooms);
+            let mut registered_roots: HashSet<String> = HashSet::new();
+            for col in &non_shared_other_blooms {
+                if let Some(vortex::dtype::Field::Name(root)) = col.path.parts().first() {
+                    registered_roots.insert(root.as_ref().to_owned());
+                }
+            }
             if let Some(ref balanced) = balanced_leaf {
                 table = table.with_default_strategy(Arc::clone(balanced));
             }
@@ -1329,19 +1346,24 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 let with_no_dict = table.with_default_strategy(Arc::clone(&no_dict_leaf));
                 let with_time_blooms = wyrd_table_strategy(with_no_dict, &time_blooms);
                 table = with_time_blooms.with_default_strategy(current_default);
+                for col in &time_blooms {
+                    if let Some(vortex::dtype::Field::Name(root)) = col.path.parts().first() {
+                        registered_roots.insert(root.as_ref().to_owned());
+                    }
+                }
             }
 
             if balanced_leaf.is_some() {
                 let mut seen_sort_keys = HashSet::new();
                 for sort_key in &sort_keys {
+                    let sort_path = FieldPath::from_name(sort_key.as_str());
                     if !bloom_names.contains(sort_key)
                         && time_column.as_deref() != Some(sort_key.as_str())
+                        && !utf8_path_set.contains(&sort_path)
                         && seen_sort_keys.insert(sort_key.as_str())
                     {
-                        table = table.with_field_writer(
-                            FieldPath::from_name(sort_key.as_str()),
-                            Arc::clone(&exempt_leaf),
-                        );
+                        table = table.with_field_writer(sort_path, Arc::clone(&exempt_leaf));
+                        registered_roots.insert(sort_key.clone());
                     }
                 }
             }
@@ -1353,14 +1375,20 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                     FieldPath::from_name(time_col.as_str()),
                     Arc::clone(&no_dict_leaf),
                 );
+                registered_roots.insert(time_col.clone());
             }
 
             if let Some(ref shared) = shared_onpair_parsers {
-                let bloom_by_path: HashMap<&FieldPath, &BloomColumn> =
-                    other_blooms.iter().map(|col| (&col.path, col)).collect();
+                let bloom_by_path: HashMap<&FieldPath, &BloomColumn> = shared_utf8_blooms
+                    .iter()
+                    .map(|col| (&col.path, col))
+                    .collect();
                 let sort_key_set: HashSet<&str> = sort_keys.iter().map(String::as_str).collect();
                 for (path, key) in &utf8_paths {
-                    if time_column.as_deref() == Some(key.as_str()) {
+                    let root_name = key.split('.').next().unwrap_or(key.as_str());
+                    if time_column.as_deref() == Some(key.as_str())
+                        || registered_roots.contains(root_name)
+                    {
                         continue;
                     }
                     let bloom = bloom_by_path.get(path).copied();

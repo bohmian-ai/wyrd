@@ -38,7 +38,7 @@ use super::vector::{
 };
 
 /// Number of Phase 1 radix partitions (matching `phase1::NUM_PARTITIONS`).
-pub(crate) const DISTINCT_PARTITIONS: usize = 16;
+pub(crate) const DISTINCT_PARTITIONS: usize = 32;
 
 /// Fixed block capacity for zero-realloc Phase 1 chunked distinct streams.
 const DISTINCT_BLOCK_CAP: usize = 8_192;
@@ -1709,8 +1709,10 @@ fn dedup_partition_pairs<K: GroupKey, V: DistinctValue>(
         let freed = chunk.capacity() * size_of::<(K, V)>();
         for (k, v) in chunk {
             let h = pair_hash(k, v, store, hasher);
-            let sb = usize::try_from((h >> 4) & ((DISTINCT_SUB_BUCKETS - 1) as u64))
-                .expect("sub-bucket index fits in usize");
+            let sb = usize::try_from(
+                (h >> DISTINCT_PARTITIONS.trailing_zeros()) & ((DISTINCT_SUB_BUCKETS - 1) as u64),
+            )
+            .expect("sub-bucket index fits in usize");
             sub_buckets[sb].push((k, v));
         }
         if let Some(p1) = phase1_res {

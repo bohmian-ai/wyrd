@@ -715,6 +715,15 @@ impl DictValuesCache {
         self.saw_compressed
     }
 
+    /// Returns `true` if `values_arr` is already cached in this worker's string
+    /// dictionary MRU cache.
+    #[inline]
+    pub(crate) fn contains_str(&self, values_arr: &VortexArrayRef) -> bool {
+        self.str_entries
+            .iter()
+            .any(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
+    }
+
     /// Returns total worker-local heap bytes retained by this cache.
     pub(crate) fn allocated_bytes(&self) -> usize {
         let str_bytes: usize = self
@@ -1154,6 +1163,28 @@ pub(crate) fn resolve_str_segment(
             ..
         } => {
             let off = *offset;
+            // Sparse post-filter fast path (e.g. Q22/Q21 `WHERE Title LIKE ...`):
+            // when the dictionary is not yet cached and we would otherwise
+            // decompress all ~24K entries for a tiny filtered slice, `take()`
+            // only the unique active codes and copy them into `scratch.arena`.
+            let would_full_decompress = !scratch.shared_dicts.allow_compressed()
+                || values.as_opt::<vortex_onpair::OnPair>().is_none();
+            if len > 0
+                && len.saturating_mul(4) < values.len()
+                && would_full_decompress
+                && !scratch.dict_cache.contains_str(values)
+                && !scratch.shared_dicts.contains(values)?
+            {
+                return resolve_sparse_str_dict_segment(
+                    codes,
+                    codes_validity,
+                    values,
+                    off,
+                    len,
+                    scratch,
+                    out,
+                );
+            }
             let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
             let null_h = hash_opt_bytes(hasher, None);
             if codes_validity.all_true() {
@@ -1202,6 +1233,126 @@ pub(crate) fn resolve_str_segment(
         VortexColumn::Primitive { .. } => {
             let null_h = hash_opt_bytes(scratch.hasher, None);
             out.resize(len, (GermanStr::NULL, null_h));
+        }
+    }
+    Ok(())
+}
+
+/// Decompresses ONLY the unique active dictionary codes referenced by a sparse
+/// filtered `VortexColumn::Dict` segment (`len * 4 < values.len()`) via
+/// `values.take(unique_codes)`, copying the few decoded strings into
+/// `scratch.arena` instead of decompressing the entire dictionary.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if FastLanes code unpacking, Vortex `take`,
+/// or `VarBinViewArray` execution fails.
+fn resolve_sparse_str_dict_segment(
+    codes: &DictCodes,
+    codes_validity: &Mask,
+    values: &VortexArrayRef,
+    offset: usize,
+    len: usize,
+    scratch: &mut WorkerScratch<'_>,
+    out: &mut Vec<(GermanStr, u64)>,
+) -> DataFusionResult<()> {
+    let null_h = hash_opt_bytes(scratch.hasher, None);
+    let mut row_to_unique: Vec<u32> = Vec::with_capacity(len);
+    let mut unique_codes: Vec<u32> = Vec::with_capacity(len.min(256));
+    let mut code_to_unique: std::collections::HashMap<u32, u32> =
+        std::collections::HashMap::with_capacity(len.min(256));
+
+    if codes_validity.all_true() {
+        visit_dict_codes(codes, offset, len, scratch.ctx, |_, code| {
+            let c32 = u32::try_from(code).expect("dict code fits in u32");
+            let uidx = *code_to_unique.entry(c32).or_insert_with(|| {
+                let next = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
+                unique_codes.push(c32);
+                next
+            });
+            row_to_unique.push(uidx);
+        })?;
+    } else {
+        visit_dict_codes(codes, offset, len, scratch.ctx, |r, code| {
+            if codes_validity.value(offset + r) {
+                let c32 = u32::try_from(code).expect("dict code fits in u32");
+                let uidx = *code_to_unique.entry(c32).or_insert_with(|| {
+                    let next = u32::try_from(unique_codes.len()).expect("unique codes fit in u32");
+                    unique_codes.push(c32);
+                    next
+                });
+                row_to_unique.push(uidx);
+            } else {
+                row_to_unique.push(u32::MAX);
+            }
+        })?;
+    }
+
+    let temp_res = datafusion::execution::memory_pool::MemoryConsumer::new(
+        "VortexAggregateExec::sparse_dict_take",
+    )
+    .register(scratch.shared_dicts.memory_pool());
+    let index_bytes = row_to_unique
+        .capacity()
+        .saturating_mul(size_of::<u32>())
+        .saturating_add(unique_codes.capacity().saturating_mul(size_of::<u32>()))
+        .saturating_add(
+            code_to_unique
+                .capacity()
+                .saturating_mul(size_of::<(u32, u32)>()),
+        );
+    temp_res.try_grow(index_bytes)?;
+
+    if unique_codes.is_empty() {
+        out.resize(len, (GermanStr::NULL, null_h));
+        return Ok(());
+    }
+
+    let indices = PrimitiveArray::new(
+        vortex::buffer::Buffer::from(unique_codes),
+        vortex::array::validity::Validity::NonNullable,
+    )
+    .into_array();
+    let taken = values
+        .take(indices)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute::<VarBinViewArray>(scratch.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let taken_validity = taken
+        .as_ref()
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(taken.len(), scratch.ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let taken_bytes = varbinview_allocated_bytes(&taken, &taken_validity)
+        .saturating_add(taken.len().saturating_mul(size_of::<(GermanStr, u64)>()));
+    temp_res.try_grow(taken_bytes)?;
+
+    let mut resolved_unique: Vec<(GermanStr, u64)> = Vec::with_capacity(taken.len());
+    let mut saw_non_empty = false;
+    for ui in 0..taken.len() {
+        if taken_validity.value(ui) {
+            let bytes = varbinview_bytes_at(&taken, ui);
+            if !bytes.is_empty() {
+                saw_non_empty = true;
+            }
+            resolved_unique.push((
+                GermanStr::from_bytes_in_arena(bytes, scratch.arena),
+                hash_opt_bytes(scratch.hasher, Some(bytes)),
+            ));
+        } else {
+            resolved_unique.push((GermanStr::NULL, null_h));
+        }
+    }
+    if saw_non_empty {
+        scratch.shared_dicts.mark_non_compressed_seen();
+    }
+
+    for &uidx in &row_to_unique {
+        if uidx == u32::MAX {
+            out.push((GermanStr::NULL, null_h));
+        } else {
+            out.push(resolved_unique[uidx as usize]);
         }
     }
     Ok(())

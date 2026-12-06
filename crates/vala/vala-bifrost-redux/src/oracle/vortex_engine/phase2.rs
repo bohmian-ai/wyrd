@@ -43,10 +43,12 @@ pub(crate) const PHASE2_DIRECT_THRESHOLD: usize = 32_768;
 
 /// Row threshold above which a Phase 2 partition uses an adaptive 2-pass
 /// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `64/32`
-/// so every leaf table stays L2-resident (`<= 24K` groups) even at 100M keys.
-pub(crate) const PHASE2_TWO_LEVEL_THRESHOLD: usize = 512_000;
+/// so extreme partitions stay L2-resident while normal high-cardinality
+/// partitions (`<= 8M` rows/part, e.g. 100M keys across 32 partitions = 3.1M/part)
+/// complete in a single 64-way scatter pass.
+pub(crate) const PHASE2_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
 
-/// Sub-bucket count when `<= 2` scattered input columns (L2-resident ~1 MiB).
+/// Sub-bucket count when `<= 2` scattered input columns (L2-resident ~1-2 MiB).
 pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 64;
 
 /// Sub-bucket count when `> 2` scattered input columns (bounded TLB footprint).
@@ -54,6 +56,12 @@ pub(crate) const PHASE2_SUB_BUCKETS_WIDE: usize = 32;
 
 /// Radix fanout per level in the 2-pass `16 -> 16` L2-resident split.
 const PHASE2_TWO_LEVEL_FANOUT: usize = 16;
+
+/// Bit shift past Phase 1's `NUM_PARTITIONS` radix bits (`log2(32) = 5`).
+const PHASE2_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
+
+/// Bit shift for Pass 2 of the 2-pass `16 -> 16` split (`5 + 4 = 9`).
+const PHASE2_PASS2_SHIFT: u32 = PHASE2_RADIX_SHIFT + PHASE2_TWO_LEVEL_FANOUT.trailing_zeros();
 
 /// Software prefetch lookahead distance for Phase 2 hash probes.
 const PREFETCH_DIST: usize = 8;
@@ -1049,21 +1057,21 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
 
     if total_rows > two_level_threshold {
         // Adaptive 2-pass `16 -> 16` radix split (256 leaf buckets, 16 TLB entries/pass):
-        // Pass 1 scatters by `(h >> 4) & 15`, stream-freeing Phase 1 chunks.
+        // Pass 1 scatters by `(h >> PHASE2_RADIX_SHIFT) & 15`, stream-freeing Phase 1 chunks.
         let topk_init = topk_heap.as_ref().map_or(0, StreamingTopK::allocated_bytes);
         let (mid_buckets, mut mid_bytes) = scatter_into_radix_buckets(
             inp.flushed,
             inp.scattered,
             inp.distinct,
             PHASE2_TWO_LEVEL_FANOUT,
-            4,
+            PHASE2_RADIX_SHIFT,
             p2,
             tracked,
             topk_init,
             true,
         )?;
-        // Pass 2 scatters each mid-bucket by `(h >> 8) & 15` into 16 L2-resident
-        // leaf buckets, stream-freeing each mid-bucket and leaf immediately.
+        // Pass 2 scatters each mid-bucket by `(h >> PHASE2_PASS2_SHIFT) & 15` into
+        // 16 L2-resident leaf buckets, stream-freeing each mid-bucket and leaf immediately.
         for mid in mid_buckets {
             let mid_chunk_bytes = mid.allocated_bytes();
             if mid.is_empty() {
@@ -1089,7 +1097,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
                 mid_scattered,
                 mid.distinct,
                 PHASE2_TWO_LEVEL_FANOUT,
-                8,
+                PHASE2_PASS2_SHIFT,
                 p2,
                 tracked,
                 pass2_base,
@@ -1130,7 +1138,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             inp.scattered,
             inp.distinct,
             num_sb,
-            4,
+            PHASE2_RADIX_SHIFT,
             p2,
             tracked,
             topk_init,

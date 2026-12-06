@@ -513,6 +513,64 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.scatter_count_only_row(key, hash, &store);
     }
 
+    /// Fused single-pass scatter for `FixedU32`/`FixedU64`/`FixedU128` when
+    /// `self.scattered_mode && self.distinct_streams.is_empty()` and the segment
+    /// has zero nulls: hashes `raw_keys` in registers directly into
+    /// `part_indices` / `scatter_parts` without materializing intermediate
+    /// `u32_khs` / `u64_khs` / `u128_khs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if scatter column resolution fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "generic fused fixed-key scatter helper reusing worker scratch buffers"
+    )]
+    pub(crate) fn scatter_fixed_segment_fused(
+        &mut self,
+        raw_keys: &[u128],
+        seg: &DecodedSegment,
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+        extract_key: impl Fn(u128) -> K,
+        hash_key: impl Fn(K) -> u64,
+    ) -> DataFusionResult<()> {
+        if scatter_spec.cols.is_empty() {
+            let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            for &w in raw_keys {
+                let key = extract_key(w);
+                let hash = hash_key(key);
+                self.scatter_count_only_row(key, hash, &store);
+            }
+            return Ok(());
+        }
+        bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
+        bufs.part_indices.clear();
+        bufs.part_indices.reserve(raw_keys.len());
+        let mut part_counts = [0usize; NUM_PARTITIONS];
+        for &w in raw_keys {
+            let key = extract_key(w);
+            let h = hash_key(key);
+            let p = u8::try_from(h & ((NUM_PARTITIONS - 1) as u64))
+                .expect("partition index fits in u8");
+            bufs.part_indices.push(p);
+            part_counts[usize::from(p)] += 1;
+        }
+        for (p, &cnt) in part_counts.iter().enumerate() {
+            if cnt > 0 {
+                self.roll_scatter_block(p, cnt);
+            }
+        }
+        for (&w, &p) in raw_keys.iter().zip(bufs.part_indices.iter()) {
+            self.scatter_parts[usize::from(p)].keys.push(extract_key(w));
+        }
+        for (ci, resolved) in bufs.resolved_scatter.iter().enumerate() {
+            resolved.scatter_by_indices(0, &bufs.part_indices, &mut self.scatter_parts, ci);
+        }
+        Ok(())
+    }
+
     /// Ensures partition `p`'s active scatter block has room for at least `needed`
     /// additional rows without reallocating, archiving the previous block into
     /// `completed_scatter_parts[p]` when full.
@@ -1680,6 +1738,20 @@ impl WorkerState {
                     bufs.row_indices_b = null_rows;
                     res_nn?;
                     res_null?;
+                } else if state.scattered_mode && state.distinct_streams.is_empty() {
+                    bufs.u32_khs = khs;
+                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let res = state.scatter_fixed_segment_fused(
+                        &fixed_keys,
+                        seg,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                        |w| u32::try_from(w).expect("FixedU32 fits in u32"),
+                        |k| mix_u64(u64::from(k)),
+                    );
+                    bufs.fixed_keys = fixed_keys;
+                    res?;
                 } else {
                     khs.reserve(bufs.fixed_keys.len());
                     for &w in &bufs.fixed_keys {
@@ -1752,6 +1824,20 @@ impl WorkerState {
                     bufs.row_indices_b = null_rows;
                     res_nn?;
                     res_null?;
+                } else if state.scattered_mode && state.distinct_streams.is_empty() {
+                    bufs.u64_khs = khs;
+                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let res = state.scatter_fixed_segment_fused(
+                        &fixed_keys,
+                        seg,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                        |w| u64::try_from(w).expect("FixedU64 fits in u64"),
+                        mix_u64,
+                    );
+                    bufs.fixed_keys = fixed_keys;
+                    res?;
                 } else {
                     khs.reserve(bufs.fixed_keys.len());
                     for &w in &bufs.fixed_keys {
@@ -1771,15 +1857,31 @@ impl WorkerState {
                     scratch.ctx,
                     &mut bufs.fixed_keys,
                 )?;
-                let mut khs = std::mem::take(&mut bufs.u128_khs);
-                khs.clear();
-                khs.reserve(bufs.fixed_keys.len());
-                for &k in &bufs.fixed_keys {
-                    khs.push((k, super::german_str::mix_u128(k)));
+                if state.scattered_mode && state.distinct_streams.is_empty() {
+                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let res = state.scatter_fixed_segment_fused(
+                        &fixed_keys,
+                        seg,
+                        scatter_spec,
+                        scratch,
+                        bufs,
+                        |w| w,
+                        mix_u128,
+                    );
+                    bufs.fixed_keys = fixed_keys;
+                    res?;
+                } else {
+                    let mut khs = std::mem::take(&mut bufs.u128_khs);
+                    khs.clear();
+                    khs.reserve(bufs.fixed_keys.len());
+                    for &k in &bufs.fixed_keys {
+                        khs.push((k, super::german_str::mix_u128(k)));
+                    }
+                    let res =
+                        state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                    bufs.u128_khs = khs;
+                    res?;
                 }
-                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
-                bufs.u128_khs = khs;
-                res?;
             }
             (Self::GermanStr(state), KeyLayout::GermanStr(schema)) => {
                 // Fast L1 dict-code pre-aggregation (both CountStar-only and Same-Dict

@@ -546,6 +546,31 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
     }
 
+    /// Merges one pre-folded compacted group `(key, hash, folded)` into the
+    /// worker's L2 table (flushing L2 if full), avoiding redundant hashing and
+    /// L2 probes across raw dictionary codes that share the same evaluated key.
+    pub(crate) fn ingest_pre_folded_accs(
+        &mut self,
+        key: K,
+        hash: u64,
+        folded: &[AccSlot],
+        aggs: &[AggKind],
+        dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) {
+        let slot_idx = self.l2_get_or_insert(key, hash, aggs, dicts, arena);
+        if self.num_aggs > 0 {
+            let base = slot_idx * self.num_aggs;
+            let store = StrStore::single(dicts, arena.as_slice());
+            for (ai, kind) in aggs.iter().enumerate() {
+                self.l2_accs[base + ai].merge(kind, folded[ai], &store);
+            }
+        }
+        if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
+            self.flush_l2_to_parts(true);
+        }
+    }
+
     /// Ingests a pre-aggregated run `(key, hash, count)` for count-star / empty
     /// aggregates (used by L1 single-column dictionary code pre-aggregation).
     #[inline]

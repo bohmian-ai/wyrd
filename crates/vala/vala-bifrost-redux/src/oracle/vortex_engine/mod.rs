@@ -63,7 +63,9 @@ use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
 use self::count_distinct::DistinctPartitionChunks;
-use self::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
+use self::dict_eval::{
+    ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
+};
 use self::german_str::{
     BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
 };
@@ -147,6 +149,42 @@ pub(crate) struct VortexAggregateSpec {
     pub(crate) output_schema: SchemaRef,
 }
 
+/// Marks every [`ComputedColSpec`] referenced as a GROUP BY key column in
+/// `spec.layout` so dictionary-lifted key evaluation enables automatic
+/// low-cardinality compaction.
+fn mark_group_key_computed_cols(spec: &mut VortexAggregateSpec) {
+    let base = spec.needed_scan_cols.len();
+    let mut mark = |proj_col: usize| {
+        if let Some(comp_idx) = proj_col.checked_sub(base)
+            && let Some(cc) = spec.computed_cols.get_mut(comp_idx)
+        {
+            cc.is_group_key = true;
+        }
+    };
+    match &spec.layout {
+        KeyLayout::Empty => {}
+        KeyLayout::FixedU32(s) | KeyLayout::FixedU64(s) | KeyLayout::FixedU128(s) => {
+            for col in &s.cols {
+                mark(col.proj_col);
+            }
+        }
+        KeyLayout::GermanStr(s) => {
+            mark(s.proj_col);
+        }
+        KeyLayout::FixedPlusStr(s) => {
+            for col in &s.fixed_schema.cols {
+                mark(col.proj_col);
+            }
+            mark(s.str_col.proj_col);
+        }
+        KeyLayout::RowBytes(s) => {
+            for &proj_col in &s.proj_cols {
+                mark(proj_col);
+            }
+        }
+    }
+}
+
 /// Fused orthogonal physical aggregation operator over [`VortexSource`].
 ///
 /// Supports both [`AggregateOutputMode::Final`] (local coordinator) and
@@ -165,7 +203,8 @@ pub(crate) struct VortexAggregateExec {
 impl VortexAggregateExec {
     /// Constructs a new [`VortexAggregateExec`] from `spec`.
     #[must_use]
-    pub(crate) fn from_spec(spec: VortexAggregateSpec) -> Self {
+    pub(crate) fn from_spec(mut spec: VortexAggregateSpec) -> Self {
+        mark_group_key_computed_cols(&mut spec);
         let output_partitions = spec.output_partitions.max(1);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&spec.output_schema)),
@@ -216,6 +255,7 @@ impl VortexAggregateExec {
             pool,
             allow_compressed_onpair,
         ));
+        let shared_eval = Arc::new(SharedDictEvalRegistry::new(pool));
         let vx_session = spec.vortex_source.vortex_session().clone();
 
         // Optional Morsel-0 semi-join pilot for unordered LIMIT K.
@@ -230,6 +270,7 @@ impl VortexAggregateExec {
                 file_scan_config: &spec.file_scan_config,
                 object_store: &object_store,
                 shared_dicts: &shared_dicts,
+                shared_eval: &shared_eval,
                 session: &vx_session,
                 memory_pool: pool,
             })
@@ -283,6 +324,7 @@ impl VortexAggregateExec {
             let spec_w = Arc::clone(&spec);
             let store = Arc::clone(&object_store);
             let sdicts = Arc::clone(&shared_dicts);
+            let seval = Arc::clone(&shared_eval);
             let locked_c = locked_keys.clone();
             let pool_c = Arc::clone(pool);
             let sess = vx_session.clone();
@@ -308,15 +350,15 @@ impl VortexAggregateExec {
                     let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                         .map_err(IngestError::from_df)?;
                     for seg in &mut segs {
-                        materialize_computed_cols(
-                            seg,
-                            &spec_w.computed_cols,
-                            &mut eval_cache,
-                            Some(&sdicts),
-                            &sess,
-                            &mut ctx,
-                        )
-                        .map_err(IngestError::from_df)?;
+                        let mut eval_ctx = DictEvalCtx {
+                            cache: &mut eval_cache,
+                            shared_eval: &seval,
+                            shared_dicts: Some(&sdicts),
+                            session: &sess,
+                            ctx: &mut ctx,
+                        };
+                        materialize_computed_cols(seg, &spec_w.computed_cols, &mut eval_ctx)
+                            .map_err(IngestError::from_df)?;
                         let mut scratch = WorkerScratch {
                             dict_cache: &mut dict_cache,
                             shared_dicts: &sdicts,
@@ -362,15 +404,15 @@ impl VortexAggregateExec {
                         let mut segs = peel_scan_batch(batch, &spec_w.needed_scan_cols, &mut ctx)
                             .map_err(IngestError::from_df)?;
                         for seg in &mut segs {
-                            materialize_computed_cols(
-                                seg,
-                                &spec_w.computed_cols,
-                                &mut eval_cache,
-                                Some(&sdicts),
-                                &sess,
-                                &mut ctx,
-                            )
-                            .map_err(IngestError::from_df)?;
+                            let mut eval_ctx = DictEvalCtx {
+                                cache: &mut eval_cache,
+                                shared_eval: &seval,
+                                shared_dicts: Some(&sdicts),
+                                session: &sess,
+                                ctx: &mut ctx,
+                            };
+                            materialize_computed_cols(seg, &spec_w.computed_cols, &mut eval_ctx)
+                                .map_err(IngestError::from_df)?;
                             let mut scratch = WorkerScratch {
                                 dict_cache: &mut dict_cache,
                                 shared_dicts: &sdicts,
@@ -450,8 +492,11 @@ impl VortexAggregateExec {
             worker_saw_compressed.push(saw_comp);
             total_rows = total_rows.saturating_add(wrows);
         }
-        // All replayed pilot batches have now been consumed and dropped by workers.
+        // All replayed pilot batches and shared dict-eval caches are no longer
+        // needed after Phase 1 ingest completes; drop them before Phase 2 merge
+        // so their memory reservations are returned to the pool immediately.
         drop(pilot_res);
+        drop(shared_eval);
 
         // Freeze shared borrowed dictionaries (single MemoryReservation for Phase 2).
         let registry = Arc::try_unwrap(shared_dicts).map_err(|_| {

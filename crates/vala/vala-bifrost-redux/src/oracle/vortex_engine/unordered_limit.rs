@@ -31,7 +31,9 @@ use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::agg_state::AccSlot;
-use super::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
+use super::dict_eval::{
+    ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
+};
 use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
@@ -260,6 +262,8 @@ pub(crate) struct PilotContext<'a> {
     pub(crate) object_store: &'a Arc<dyn ObjectStore>,
     /// Shared borrowed dictionary registry.
     pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
+    /// Query-scoped single-flight dictionary evaluation registry.
+    pub(crate) shared_eval: &'a SharedDictEvalRegistry,
     /// Vortex session.
     pub(crate) session: &'a vortex::session::VortexSession,
     /// Task memory pool for accounting `replayed_batches`.
@@ -287,6 +291,7 @@ pub(crate) async fn run_unordered_limit_pilot(
         file_scan_config,
         object_store,
         shared_dicts,
+        shared_eval,
         session,
         memory_pool,
     } = pctx;
@@ -368,14 +373,14 @@ pub(crate) async fn run_unordered_limit_pilot(
 
             let mut segments = peel_scan_batch(batch_for_peel, needed_cols, &mut ctx)?;
             for seg in &mut segments {
-                materialize_computed_cols(
-                    seg,
-                    computed_cols,
-                    &mut eval_cache,
-                    Some(shared_dicts),
+                let mut eval_ctx = DictEvalCtx {
+                    cache: &mut eval_cache,
+                    shared_eval,
+                    shared_dicts: Some(shared_dicts),
                     session,
-                    &mut ctx,
-                )?;
+                    ctx: &mut ctx,
+                };
+                materialize_computed_cols(seg, computed_cols, &mut eval_ctx)?;
                 pilot_scratch_res.sync(
                     eval_cache
                         .allocated_bytes()

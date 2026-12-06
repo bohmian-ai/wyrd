@@ -27,30 +27,80 @@
 //!   columns for the segment and evaluates `expr.evaluate(&batch)` directly.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 
 use arrow::array::{ArrayRef, new_null_array};
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use datafusion::common::ScalarValue;
+use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::logical_expr::ColumnarValue;
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
 use datafusion::physical_expr::{PhysicalExpr, ScalarFunctionExpr};
+use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
-use vortex::dtype::PType;
+use vortex::buffer::BufferAllocatorRef;
+use vortex::dtype::{DType, Nullability, PType};
 use vortex::expr::{ArrayExprExt as _, byte_length, root};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
+use vortex_onpair::{DictionaryView, OnPair, OnPairCompressedView};
 
-use super::german_str::{SharedBorrowedDictRegistry, varbinview_allocated_bytes};
+use super::german_str::{
+    BYTE_HASHER_SEED, SharedBorrowedDictRegistry, table_hash, varbinview_allocated_bytes,
+    varbinview_bytes_at,
+};
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, DictCodes, VortexColumn};
 
 /// Maximum cached `(dict_values, expr_idx)` entries per worker in [`DictEvalCache`].
 const MAX_DICT_EVAL_CACHE_ENTRIES: usize = 64;
+
+/// Minimum dictionary length eligible for automatic GROUP BY key compaction.
+const MIN_COMPACT_DICT_LEN: usize = 256;
+
+/// Sentinel compacted dictionary ID representing a SQL `NULL` value.
+pub(crate) const COMPACT_NULL_ID: u32 = u32::MAX;
+
+/// Deduplicated representation of a dictionary-lifted GROUP BY key column.
+///
+/// Built when a dict-lifted GROUP BY key expression evaluates over a dictionary
+/// of length `N >= 256` and yields `unique_len * 2 <= N` distinct non-null
+/// values. Maps each raw dictionary code `0..N` to a compacted ID in
+/// `0..unique_values.len()` or [`COMPACT_NULL_ID`] for `NULL`.
+#[derive(Clone)]
+pub(crate) struct CompactedDict {
+    /// Raw code -> compacted unique index (`0..unique_values.len()`) or [`COMPACT_NULL_ID`].
+    pub(crate) remap: Arc<Vec<u32>>,
+    /// Deduplicated non-null dictionary values (`unique_len * 2 <= raw_len`).
+    pub(crate) unique_values: VortexArrayRef,
+}
+
+impl CompactedDict {
+    /// Estimates heap bytes retained by the remap table and compacted values array.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.remap
+            .capacity()
+            .saturating_mul(size_of::<u32>())
+            .saturating_add(usize::try_from(self.unique_values.nbytes()).unwrap_or(0))
+    }
+}
+
+/// Anchored URL-host `regexp_replace` pattern evaluated directly over
+/// compressed `OnPair` dictionaries via prefix-only token expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefixDelimPattern {
+    /// When `true`, strips an optional leading `"www."` prefix from the host
+    /// (`^https?://(?:www\.)?([^/]+)/.*$`), backtracking to keep `"www."` when
+    /// it is the entire host (`http://www./...`).
+    pub(crate) strip_www: bool,
+}
 
 /// UTC time-of-day component extracted natively from Unix epoch seconds via
 /// exact Euclidean arithmetic (valid for both positive and negative timestamps).
@@ -88,6 +138,9 @@ pub(crate) enum NativeKernel {
     /// `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col0))`
     /// evaluated directly over primitive Unix epoch seconds.
     TimestampSecondsPart(TimePart),
+    /// Anchored URL host `regexp_replace` evaluated directly over compressed
+    /// `OnPair` dictionaries via prefix-only token decoding.
+    PrefixDelimExtract(PrefixDelimPattern),
 }
 
 /// Immutable specification for one computed column derived from raw scan columns.
@@ -104,11 +157,15 @@ pub(crate) struct ComputedColSpec {
     pub(crate) input_schema: SchemaRef,
     /// Output Arrow field produced by `expr`.
     pub(crate) output_field: FieldRef,
-    /// Optional native Vortex kernel fast path for single-column string length.
+    /// Optional native Vortex kernel fast path for single-column string length,
+    /// timestamp extraction, or prefix-delimited URL host extraction.
     pub(crate) native_kernel: Option<NativeKernel>,
     /// Whether evaluating `expr` on a 1-row `NULL` input yields a non-null value
     /// (true for `COALESCE`, `IS NULL`, `CASE WHEN x IS NULL ...`).
     pub(crate) maps_null_to_non_null: bool,
+    /// Whether this computed column is used as a GROUP BY key (eligible for
+    /// automatic dictionary compaction when `unique_len * 2 <= dict_len`).
+    pub(crate) is_group_key: bool,
 }
 
 impl ComputedColSpec {
@@ -139,7 +196,16 @@ impl ComputedColSpec {
             output_field,
             native_kernel,
             maps_null_to_non_null,
+            is_group_key: false,
         }
+    }
+
+    /// Marks whether this computed column participates as a GROUP BY key.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_group_key(mut self, is_group_key: bool) -> Self {
+        self.is_group_key = is_group_key;
+        self
     }
 }
 
@@ -182,7 +248,50 @@ fn detect_native_kernel(
             return Some(NativeKernel::TimestampSecondsPart(part));
         }
     }
+    if (sfn.args().len() == 3 || sfn.args().len() == 4)
+        && sfn.name() == "regexp_replace"
+        && matches!(
+            input_dt,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+        && let Some(col) = (sfn.args()[0].as_ref() as &dyn Any).downcast_ref::<Column>()
+        && col.index() == 0
+        && let Some(pattern) = extract_str_literal(&sfn.args()[1])
+        && let Some(replacement) = extract_str_literal(&sfn.args()[2])
+        && matches!(replacement, r"\1" | r"\\1" | "$1" | "${1}")
+    {
+        if let Some(flags_arg) = sfn.args().get(3) {
+            let flags = extract_str_literal(flags_arg)?;
+            if !matches!(flags, "" | "g") {
+                return None;
+            }
+        }
+        return match pattern {
+            r"^https?://(?:www\.)?([^/]+)/.*$" => {
+                Some(NativeKernel::PrefixDelimExtract(PrefixDelimPattern {
+                    strip_www: true,
+                }))
+            }
+            r"^https?://([^/]+)/.*$" => {
+                Some(NativeKernel::PrefixDelimExtract(PrefixDelimPattern {
+                    strip_www: false,
+                }))
+            }
+            _ => None,
+        };
+    }
     None
+}
+
+/// Extracts a non-null UTF-8 string slice from a [`Literal`] physical expression.
+fn extract_str_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<&str> {
+    let lit = (expr.as_ref() as &dyn Any).downcast_ref::<Literal>()?;
+    match lit.value() {
+        ScalarValue::Utf8(Some(s))
+        | ScalarValue::Utf8View(Some(s))
+        | ScalarValue::LargeUtf8(Some(s)) => Some(s.as_str()),
+        _ => None,
+    }
 }
 
 /// Returns `true` when `expr` yields timezone-free UTC Unix epoch seconds
@@ -263,23 +372,312 @@ fn probe_null_maps_to_non_null(expr: &Arc<dyn PhysicalExpr>, input_schema: &Sche
 }
 
 /// Cached evaluated dictionary values for one `(source_values_ptr, expr_idx)` pair.
-enum CachedEvalResult {
-    /// Evaluated Vortex array of length `source_values.len()` (wraps cleanly in `VortexColumn::Dict`).
-    Values(VortexArrayRef),
+pub(crate) enum CachedEvalResult {
+    /// Evaluated Vortex array of length `source_values.len()` (wraps cleanly in
+    /// `VortexColumn::Dict`), with optional compacted deduplication for
+    /// low-cardinality GROUP BY key expressions.
+    Values {
+        /// Evaluated values aligned 1:1 with `source_values`.
+        values: VortexArrayRef,
+        /// Optional compacted remap + unique values when `unique_len * 2 <= raw_len`.
+        compacted: Option<CompactedDict>,
+    },
     /// Constant scalar returned by `expr` across the entire dictionary.
     Constant(ScalarValue),
 }
 
-/// One MRU entry in [`DictEvalCache`].
+impl CachedEvalResult {
+    /// Estimates heap bytes retained by this evaluated dictionary entry.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Values { values, compacted } => usize::try_from(values.nbytes())
+                .unwrap_or(0)
+                .saturating_add(compacted.as_ref().map_or(0, CompactedDict::allocated_bytes)),
+            Self::Constant(_) => 64,
+        }
+    }
+}
+
+/// Key identifying one `(source_values, expr_idx)` slot in [`SharedDictEvalRegistry`].
+///
+/// Equality uses [`VortexArrayRef::ptr_eq`] plus `expr_idx`. Every active key in
+/// `entries` or `in_flight` keeps its `source_values` alive so pointer identity
+/// cannot alias across freed arrays.
+struct DictEvalKey {
+    /// Unwrapped source dictionary values array handle.
+    source_values: VortexArrayRef,
+    /// Expression index inside `VortexAggregateSpec::computed_cols`.
+    expr_idx: usize,
+}
+
+impl DictEvalKey {
+    /// Returns `true` when `self` matches `(source_values, expr_idx)` by pointer identity.
+    #[inline]
+    fn matches(&self, source_values: &VortexArrayRef, expr_idx: usize) -> bool {
+        self.expr_idx == expr_idx && VortexArrayRef::ptr_eq(&self.source_values, source_values)
+    }
+}
+
+/// Interior mutable state of [`SharedDictEvalRegistry`].
+struct DictEvalRegistryState {
+    /// Completed `(key, result)` entries keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
+    entries: Vec<(DictEvalKey, Arc<CachedEvalResult>)>,
+    /// Keys currently owned by one in-flight evaluating worker.
+    in_flight: Vec<DictEvalKey>,
+    /// Unique retained `source_values` handles whose `nbytes()` have been charged
+    /// to [`Self::reservation`] so staged-reader dictionaries are never retained
+    /// uncharged across Phase 1.
+    retained_sources: Vec<VortexArrayRef>,
+    /// Shared memory reservation accounting for all cached dictionary evaluation
+    /// results and unique retained source dictionaries.
+    reservation: MemoryReservation,
+    /// Number of threads currently parked inside `flight_done.wait` (test-only
+    /// deterministic synchronization hook).
+    #[cfg(test)]
+    waiters: usize,
+}
+
+/// RAII guard removing a key from [`DictEvalRegistryState::in_flight`] and
+/// waking waiting peers if the owning evaluation exits via error or panic.
+struct InFlightGuard<'a> {
+    /// Owning registry.
+    registry: &'a SharedDictEvalRegistry,
+    /// Key currently held in `in_flight`.
+    source_values: VortexArrayRef,
+    /// Expression index of the in-flight key.
+    expr_idx: usize,
+    /// Set to `false` once the normal completion path releases the slot.
+    active: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut guard = self
+            .registry
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .in_flight
+            .retain(|k| !k.matches(&self.source_values, self.expr_idx));
+        self.registry.flight_done.notify_all();
+    }
+}
+
+/// Query-scoped single-flight registry of dictionary-lifted [`ComputedColSpec`]
+/// evaluation results, keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
+///
+/// At most one concurrent worker evaluates `(source_values, expr_idx)` at a
+/// time while peers wait on [`Self::flight_done`] without holding the registry
+/// mutex. On fallback (`Ok(None)`) or error, waiting peers re-enter the lock
+/// loop so at most one peer can become the next evaluator — never splitting
+/// flights or duplicating entries/reservations.
+pub(crate) struct SharedDictEvalRegistry {
+    /// Mutex-protected entry table, in-flight set, retained sources, and reservation.
+    inner: Mutex<DictEvalRegistryState>,
+    /// Condition variable signaled whenever an in-flight evaluation completes or aborts.
+    flight_done: Condvar,
+    /// Test-only condition variable signaled whenever a peer parks in `flight_done.wait`.
+    #[cfg(test)]
+    waiter_arrived: Condvar,
+}
+
+impl SharedDictEvalRegistry {
+    /// Creates an empty registry charging `pool` under a single shared reservation.
+    #[must_use]
+    pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        let reservation =
+            MemoryConsumer::new("VortexAggregateExec[shared_dict_eval]").register(pool);
+        Self {
+            inner: Mutex::new(DictEvalRegistryState {
+                entries: Vec::new(),
+                in_flight: Vec::new(),
+                retained_sources: Vec::new(),
+                reservation,
+                #[cfg(test)]
+                waiters: 0,
+            }),
+            flight_done: Condvar::new(),
+            #[cfg(test)]
+            waiter_arrived: Condvar::new(),
+        }
+    }
+
+    /// Blocks until at least `target` threads are parked waiting on an in-flight
+    /// evaluation, allowing deterministic concurrency tests without sleeps.
+    #[cfg(test)]
+    pub(crate) fn wait_until_waiters(&self, target: usize) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while guard.waiters < target {
+            guard = self
+                .waiter_arrived
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Returns the bytes currently reserved by this registry.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.reservation.size())
+    }
+
+    /// Returns the number of cached evaluated entries stored in this registry.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.inner.lock().map_or(0, |g| g.entries.len())
+    }
+
+    /// Looks up an already-evaluated entry for `(source_values, expr_idx)`
+    /// without triggering evaluation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned.
+    pub(crate) fn get_if_cached(
+        &self,
+        source_values: &VortexArrayRef,
+        expr_idx: usize,
+    ) -> DataFusionResult<Option<Arc<CachedEvalResult>>> {
+        let guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+        })?;
+        Ok(guard
+            .entries
+            .iter()
+            .find(|(k, _)| k.matches(source_values, expr_idx))
+            .map(|(_, res)| Arc::clone(res)))
+    }
+
+    /// Single-flight lookup-or-evaluate for `(source_values, expr_idx)`.
+    ///
+    /// At most one concurrent worker executes `build` for a given key while
+    /// peers wait on [`Self::flight_done`] (never holding the registry mutex
+    /// during evaluation). Returning `Ok(None)` from `build` signals a fallible
+    /// expression fallback without caching a result; waiting peers then re-check
+    /// the registry under lock so flights never split.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `build`, [`DataFusionError::ResourcesExhausted`]
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on lock poisoning.
+    pub(crate) fn get_or_eval(
+        &self,
+        source_values: &VortexArrayRef,
+        expr_idx: usize,
+        build: impl FnOnce() -> DataFusionResult<Option<CachedEvalResult>>,
+    ) -> DataFusionResult<Option<Arc<CachedEvalResult>>> {
+        {
+            let mut guard = self.inner.lock().map_err(|_| {
+                DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+            })?;
+            loop {
+                if let Some((_, existing)) = guard
+                    .entries
+                    .iter()
+                    .find(|(k, _)| k.matches(source_values, expr_idx))
+                {
+                    return Ok(Some(Arc::clone(existing)));
+                }
+                if !guard
+                    .in_flight
+                    .iter()
+                    .any(|k| k.matches(source_values, expr_idx))
+                {
+                    guard.in_flight.push(DictEvalKey {
+                        source_values: source_values.clone(),
+                        expr_idx,
+                    });
+                    break;
+                }
+                #[cfg(test)]
+                {
+                    guard.waiters += 1;
+                    self.waiter_arrived.notify_all();
+                }
+                guard = self.flight_done.wait(guard).map_err(|_| {
+                    DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+                })?;
+                #[cfg(test)]
+                {
+                    guard.waiters -= 1;
+                }
+            }
+        }
+
+        let mut flight_guard = InFlightGuard {
+            registry: self,
+            source_values: source_values.clone(),
+            expr_idx,
+            active: true,
+        };
+
+        let built = build();
+
+        let mut guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
+        })?;
+        guard
+            .in_flight
+            .retain(|k| !k.matches(source_values, expr_idx));
+        flight_guard.active = false;
+        self.flight_done.notify_all();
+
+        match built? {
+            Some(result) => {
+                if let Some((_, existing)) = guard
+                    .entries
+                    .iter()
+                    .find(|(k, _)| k.matches(source_values, expr_idx))
+                {
+                    return Ok(Some(Arc::clone(existing)));
+                }
+                let source_newly_retained = !guard
+                    .retained_sources
+                    .iter()
+                    .any(|src| VortexArrayRef::ptr_eq(src, source_values));
+                let source_bytes = if source_newly_retained {
+                    usize::try_from(source_values.nbytes()).unwrap_or(0)
+                } else {
+                    0
+                };
+                let grow_bytes = result.allocated_bytes().saturating_add(source_bytes);
+                guard.reservation.try_grow(grow_bytes)?;
+                if source_newly_retained {
+                    guard.retained_sources.push(source_values.clone());
+                }
+                let arc = Arc::new(result);
+                guard.entries.push((
+                    DictEvalKey {
+                        source_values: source_values.clone(),
+                        expr_idx,
+                    },
+                    Arc::clone(&arc),
+                ));
+                Ok(Some(arc))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+/// One worker-local MRU pointer entry in [`DictEvalCache`].
 struct DictEvalEntry {
     /// Unwrapped dictionary values array handle keyed by pointer identity.
     source_values: VortexArrayRef,
     /// Computed-column expression index in [`VortexAggregateSpec::computed_cols`].
     expr_idx: usize,
-    /// Cached evaluated dictionary result (either array or constant scalar).
-    result: CachedEvalResult,
-    /// Estimated heap bytes retained by [`Self::result`].
-    allocated_bytes: usize,
+    /// Shared evaluated dictionary result owned and accounted by [`SharedDictEvalRegistry`].
+    result: Arc<CachedEvalResult>,
 }
 
 /// One cached decoded Arrow input array for a dictionary `values` array so
@@ -296,8 +694,8 @@ struct CachedDecodedInput {
     allocated_bytes: usize,
 }
 
-/// Per-worker MRU cache of dictionary-lifted [`ComputedColSpec`] evaluation
-/// results keyed by `(VortexArrayRef::ptr_eq, expr_idx)`.
+/// Per-worker lightweight L1 MRU cache of [`SharedDictEvalRegistry`] handles
+/// keyed by `(VortexArrayRef::ptr_eq, expr_idx)` plus per-worker sparsity tracking.
 #[derive(Default)]
 pub(crate) struct DictEvalCache {
     entries: Vec<DictEvalEntry>,
@@ -311,13 +709,11 @@ pub(crate) struct DictEvalCache {
 }
 
 impl DictEvalCache {
-    /// Estimates heap bytes retained by all cached evaluated dictionary values
-    /// and decoded input arrays.
+    /// Estimates heap bytes owned directly by this worker's scratch cache
+    /// (excluding shared results already accounted in [`SharedDictEvalRegistry`]).
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let eval_bytes: usize = self.entries.iter().map(|e| e.allocated_bytes).sum();
-        let input_bytes: usize = self.decoded_inputs.iter().map(|i| i.allocated_bytes).sum();
-        eval_bytes.saturating_add(input_bytes)
+        self.decoded_inputs.iter().map(|i| i.allocated_bytes).sum()
     }
 
     /// Drops all cached dictionary evaluation results.
@@ -453,15 +849,16 @@ impl DictEvalCache {
             let entry = self.entries.remove(pos);
             self.entries.insert(0, entry);
         }
-        Some(&self.entries[0].result)
+        Some(self.entries[0].result.as_ref())
     }
 
-    /// Inserts a newly evaluated dictionary result at the MRU head.
-    fn insert(&mut self, source_values: VortexArrayRef, expr_idx: usize, result: CachedEvalResult) {
-        let allocated_bytes = match &result {
-            CachedEvalResult::Values(arr) => usize::try_from(arr.nbytes()).unwrap_or(0),
-            CachedEvalResult::Constant(_) => 64,
-        };
+    /// Inserts a shared evaluated dictionary handle at the MRU head.
+    fn insert(
+        &mut self,
+        source_values: VortexArrayRef,
+        expr_idx: usize,
+        result: Arc<CachedEvalResult>,
+    ) {
         if self.entries.len() >= MAX_DICT_EVAL_CACHE_ENTRIES {
             self.entries.pop();
         }
@@ -471,10 +868,23 @@ impl DictEvalCache {
                 source_values,
                 expr_idx,
                 result,
-                allocated_bytes,
             },
         );
     }
+}
+
+/// Borrowed query and worker context for dictionary-lifted expression evaluation.
+pub(crate) struct DictEvalCtx<'a> {
+    /// Worker-local L1 pointer cache and sparsity tracker.
+    pub(crate) cache: &'a mut DictEvalCache,
+    /// Query-scoped single-flight dictionary evaluation registry.
+    pub(crate) shared_eval: &'a SharedDictEvalRegistry,
+    /// Optional shared borrowed string dictionary registry.
+    pub(crate) shared_dicts: Option<&'a SharedBorrowedDictRegistry>,
+    /// Vortex session for Arrow-to-Vortex array conversion.
+    pub(crate) session: &'a VortexSession,
+    /// Worker Vortex execution context.
+    pub(crate) ctx: &'a mut ExecutionCtx,
 }
 
 /// Materializes all `computed_cols` onto `seg.columns` in order so downstream
@@ -487,17 +897,14 @@ impl DictEvalCache {
 pub(crate) fn materialize_computed_cols(
     seg: &mut DecodedSegment,
     computed_cols: &[ComputedColSpec],
-    cache: &mut DictEvalCache,
-    shared_dicts: Option<&SharedBorrowedDictRegistry>,
-    session: &VortexSession,
-    ctx: &mut ExecutionCtx,
+    eval_ctx: &mut DictEvalCtx<'_>,
 ) -> DataFusionResult<()> {
     if computed_cols.is_empty() || seg.len == 0 {
         return Ok(());
     }
     let mut new_cols = Vec::with_capacity(computed_cols.len());
     for (expr_idx, spec) in computed_cols.iter().enumerate() {
-        let col = eval_computed_col(seg, expr_idx, spec, cache, shared_dicts, session, ctx)?;
+        let col = eval_computed_col(seg, expr_idx, spec, eval_ctx)?;
         new_cols.push(col);
     }
     seg.columns.extend(new_cols);
@@ -505,16 +912,13 @@ pub(crate) fn materialize_computed_cols(
 }
 
 /// Evaluates one [`ComputedColSpec`] against `seg`, lifting over
-/// [`VortexColumn::Dict`] or executing native primitive kernels when eligible
-/// and falling back cleanly otherwise.
+/// [`VortexColumn::Dict`] through [`SharedDictEvalRegistry`] or executing native
+/// primitive kernels when eligible and falling back cleanly otherwise.
 fn eval_computed_col(
     seg: &DecodedSegment,
     expr_idx: usize,
     spec: &ComputedColSpec,
-    cache: &mut DictEvalCache,
-    shared_dicts: Option<&SharedBorrowedDictRegistry>,
-    session: &VortexSession,
-    ctx: &mut ExecutionCtx,
+    eval_ctx: &mut DictEvalCtx<'_>,
 ) -> DataFusionResult<VortexColumn> {
     if let Some(NativeKernel::TimestampSecondsPart(part)) = spec.native_kernel
         && spec.input_proj_cols.len() == 1
@@ -543,6 +947,7 @@ fn eval_computed_col(
             values,
             offset,
             len,
+            ..
         } = &seg.columns[spec.input_proj_cols[0]]
     {
         // When the expression maps NULL -> non-null (e.g. COALESCE) and this
@@ -550,29 +955,56 @@ fn eval_computed_col(
         // to preserve exact SQL null semantics.
         let needs_null_remap = spec.maps_null_to_non_null && !codes_validity.all_true();
         if !needs_null_remap {
-            if let Some(cached) = cache.get(values, expr_idx) {
+            if let Some(cached) = eval_ctx.cache.get(values, expr_idx) {
                 return cached_result_to_col(cached, codes, codes_validity, *offset, *len);
+            }
+            if let Some(shared_hit) = eval_ctx.shared_eval.get_if_cached(values, expr_idx)? {
+                eval_ctx
+                    .cache
+                    .insert(values.clone(), expr_idx, Arc::clone(&shared_hit));
+                return cached_result_to_col(
+                    shared_hit.as_ref(),
+                    codes,
+                    codes_validity,
+                    *offset,
+                    *len,
+                );
             }
             // Sparsity gate: skip full-dict evaluation on tiny point queries,
             // but lift immediately on native kernels, small dicts, dense segments,
             // or once cumulative filtered rows for this dict reach `dict_len / 8`.
             let dict_len = values.len();
-            let cumulative_rows = cache.record_seen_rows(values, expr_idx, *len);
+            let cumulative_rows = eval_ctx.cache.record_seen_rows(values, expr_idx, *len);
             let allow_full_dict = spec.native_kernel.is_some()
                 || dict_len <= 256
                 || cumulative_rows.saturating_mul(8) >= dict_len;
             if allow_full_dict
                 && let Some(eval_res) =
-                    try_eval_on_dict_values(values, spec, cache, shared_dicts, session, ctx)?
+                    eval_ctx.shared_eval.get_or_eval(values, expr_idx, || {
+                        try_eval_on_dict_values(
+                            values,
+                            spec,
+                            eval_ctx.cache,
+                            eval_ctx.shared_dicts,
+                            eval_ctx.session,
+                            eval_ctx.ctx,
+                        )
+                    })?
             {
-                cache.insert(values.clone(), expr_idx, eval_res);
-                if let Some(cached) = cache.get(values, expr_idx) {
-                    return cached_result_to_col(cached, codes, codes_validity, *offset, *len);
-                }
+                eval_ctx
+                    .cache
+                    .insert(values.clone(), expr_idx, Arc::clone(&eval_res));
+                return cached_result_to_col(
+                    eval_res.as_ref(),
+                    codes,
+                    codes_validity,
+                    *offset,
+                    *len,
+                );
             }
         }
     }
-    eval_segment_rowwise(seg, spec, ctx)
+    eval_segment_rowwise(seg, spec, eval_ctx.ctx)
 }
 
 /// Evaluates `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col))`
@@ -643,10 +1075,11 @@ fn cached_result_to_col(
     len: usize,
 ) -> DataFusionResult<VortexColumn> {
     match cached {
-        CachedEvalResult::Values(eval_vals) => Ok(VortexColumn::Dict {
+        CachedEvalResult::Values { values, compacted } => Ok(VortexColumn::Dict {
             codes: codes.clone(),
             codes_validity: codes_validity.clone(),
-            values: eval_vals.clone(),
+            values: values.clone(),
+            compacted: compacted.clone(),
             offset,
             len,
         }),
@@ -661,7 +1094,9 @@ fn cached_result_to_col(
     }
 }
 
-/// Attempts to evaluate `spec` once over the dictionary's `values` array.
+/// Attempts to evaluate `spec` once over the dictionary's `values` array,
+/// automatically compacting low-cardinality GROUP BY key outputs
+/// (`unique_len * 2 <= dict_len` for `dict_len >= 256`).
 ///
 /// Returns `Ok(None)` if full-dict evaluation returns an error (e.g. a fallible
 /// `CAST` on an unreferenced filtered-out dictionary entry), signaling the caller
@@ -679,10 +1114,29 @@ fn try_eval_on_dict_values(
         && let Some(res) =
             try_eval_native_byte_length(values, kernel, spec.output_field.data_type(), ctx)?
     {
-        return Ok(Some(CachedEvalResult::Values(res)));
+        return Ok(Some(CachedEvalResult::Values {
+            values: res,
+            compacted: None,
+        }));
     }
 
-    // 2. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
+    // 2. Native OnPair prefix-only URL host extraction (stops decoding at closing `/`).
+    if let Some(NativeKernel::PrefixDelimExtract(pattern)) = spec.native_kernel
+        && let Some(res) =
+            try_eval_native_prefix_delim(values, pattern, spec.output_field.as_ref(), ctx)?
+    {
+        let compacted = if spec.is_group_key {
+            try_compact_str_values(&res, ctx)?
+        } else {
+            None
+        };
+        return Ok(Some(CachedEvalResult::Values {
+            values: res,
+            compacted,
+        }));
+    }
+
+    // 3. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
     // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
     let arrow_vals = cache.get_or_decode_arrow_input(values, expected_field, shared_dicts, ctx)?;
@@ -707,9 +1161,293 @@ fn try_eval_on_dict_values(
                 .arrow()
                 .from_arrow_array(arr, spec.output_field.as_ref())
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            Ok(Some(CachedEvalResult::Values(vx_arr)))
+            let compacted = if spec.is_group_key {
+                try_compact_str_values(&vx_arr, ctx)?
+            } else {
+                None
+            };
+            Ok(Some(CachedEvalResult::Values {
+                values: vx_arr,
+                compacted,
+            }))
         }
     }
+}
+
+/// Compact per-token bitset (`1` bit per `OnPair` dictionary token ID) marking
+/// tokens whose decoded bytes contain `b'\n'`.
+///
+/// Production `OnPair` dictionaries always include all 256 single-byte tokens
+/// (including `b'\n'`). Building this ~512-byte L1 bitset once per dictionary
+/// lets [`eval_native_prefix_delim`] halt token expansion at the closing `'/'`
+/// and verify that remaining tail token codes contain no `'\n'` with one
+/// bit-test per tail code and zero tail decoding.
+struct NewlineTokenBitset {
+    /// Bitset words indexed by `(code as usize) >> 6`.
+    words: Vec<u64>,
+}
+
+impl NewlineTokenBitset {
+    /// Builds a newline bitset over every token in `dict` once per dictionary.
+    fn from_dict(dict: impl DictionaryView) -> Self {
+        let num_tokens = dict.num_tokens();
+        let mut words = vec![0u64; num_tokens.div_ceil(64)];
+        for id in 0..num_tokens {
+            let code = u16::try_from(id).expect("OnPair token ID fits in u16");
+            if dict.token(code).contains(&b'\n') {
+                words[id >> 6] |= 1u64 << (id & 63);
+            }
+        }
+        Self { words }
+    }
+
+    /// Returns `true` when any token code in `tail_codes` decodes to bytes
+    /// containing `b'\n'`.
+    #[inline]
+    fn any_contains_newline(&self, tail_codes: &[u16]) -> bool {
+        tail_codes.iter().any(|&code| {
+            let idx = usize::from(code);
+            let word = self.words.get(idx >> 6).copied().unwrap_or(0);
+            (word & (1u64 << (idx & 63))) != 0
+        })
+    }
+}
+
+/// Execution counters returned by [`eval_native_prefix_delim_with_stats`] for
+/// verifying prefix-only early stopping in unit tests.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrefixDelimStats {
+    /// Rows that halted token expansion at the closing `'/'` without decoding
+    /// their remaining tail tokens.
+    pub(crate) early_stopped_rows: usize,
+    /// Total trailing token codes skipped across all early-stopped rows.
+    pub(crate) tail_tokens_skipped: usize,
+}
+
+/// Evaluates an anchored URL-host [`PrefixDelimPattern`] directly over a
+/// compressed `OnPair` dictionary using [`OnPairCompressedView::decode_row_until`].
+///
+/// Halts token expansion immediately once the scheme, optional `"www."`,
+/// non-empty host, and closing `'/'` are observed, then verifies via the
+/// L1-resident [`NewlineTokenBitset`] that no remaining tail token contains
+/// `'\n'` without decoding the URL tail. Non-matching rows (or rows whose tail
+/// actually contains `'\n'`) finish decoding so the exact original string is
+/// preserved.
+fn try_eval_native_prefix_delim(
+    values: &VortexArrayRef,
+    pattern: PrefixDelimPattern,
+    output_field: &arrow::datatypes::Field,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexArrayRef>> {
+    let Some((arr, _, _)) = eval_native_prefix_delim_inner(values, pattern, output_field, ctx)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(arr))
+}
+
+/// Test-visible entry point returning both the extracted [`VortexArrayRef`] and
+/// [`PrefixDelimStats`] proving that prefix-only early stopping executed.
+#[cfg(test)]
+pub(crate) fn eval_native_prefix_delim_with_stats(
+    values: &VortexArrayRef,
+    pattern: PrefixDelimPattern,
+    output_field: &arrow::datatypes::Field,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<(VortexArrayRef, PrefixDelimStats)>> {
+    let Some((arr, early_stopped_rows, tail_tokens_skipped)) =
+        eval_native_prefix_delim_inner(values, pattern, output_field, ctx)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((
+        arr,
+        PrefixDelimStats {
+            early_stopped_rows,
+            tail_tokens_skipped,
+        },
+    )))
+}
+
+/// Shared implementation of prefix-only `OnPair` URL host extraction returning
+/// `(extracted_array, early_stopped_rows, tail_tokens_skipped)`.
+fn eval_native_prefix_delim_inner(
+    values: &VortexArrayRef,
+    pattern: PrefixDelimPattern,
+    output_field: &arrow::datatypes::Field,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<(VortexArrayRef, usize, usize)>> {
+    let Some(onpair_view) = values.as_opt::<OnPair>() else {
+        return Ok(None);
+    };
+    let view = OnPairCompressedView::try_new(onpair_view, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let dict = view.dict();
+    let nl_bitset = NewlineTokenBitset::from_dict(dict);
+    let n = view.len();
+    let all_valid = view.all_valid();
+    let nullability = if output_field.is_nullable() || !all_valid {
+        Nullability::Nullable
+    } else {
+        Nullability::NonNullable
+    };
+    let mut builder = VarBinViewBuilder::with_capacity_in(
+        DType::Utf8(nullability),
+        n,
+        BufferAllocatorRef::static_ref().clone(),
+    );
+    let mut scratch = Vec::with_capacity(128);
+    let mut early_stopped_rows = 0usize;
+    let mut tail_tokens_skipped = 0usize;
+
+    for row in 0..n {
+        if !all_valid && !view.is_valid(row) {
+            builder.append_null();
+            continue;
+        }
+        scratch.clear();
+        let mut tokens_consumed = 0usize;
+        let mut capture_range: Option<(usize, usize)> = None;
+        view.decode_row_until(row, &mut scratch, |prefix| {
+            tokens_consumed += 1;
+            if let Some(range) = extract_prefix_delim_range(prefix, pattern) {
+                capture_range = Some(range);
+                true
+            } else {
+                false
+            }
+        });
+        let out_slice = if let Some((start, end)) = capture_range {
+            let remaining_codes = &view.row_codes(row)[tokens_consumed..];
+            let tail_has_newline = scratch[end + 1..].contains(&b'\n')
+                || nl_bitset.any_contains_newline(remaining_codes);
+            if tail_has_newline {
+                // Regex `.*$` does not match across `'\n'`; finish decoding the
+                // remaining tail tokens so the exact original string is returned.
+                for &code in remaining_codes {
+                    scratch.extend_from_slice(dict.token(code));
+                }
+                scratch.as_slice()
+            } else {
+                if !remaining_codes.is_empty() {
+                    early_stopped_rows += 1;
+                    tail_tokens_skipped += remaining_codes.len();
+                }
+                &scratch[start..end]
+            }
+        } else {
+            scratch.as_slice()
+        };
+        builder.append_value(out_slice);
+    }
+
+    Ok(Some((
+        builder.finish_into_varbinview().into_array(),
+        early_stopped_rows,
+        tail_tokens_skipped,
+    )))
+}
+
+/// Attempts to locate the captured host byte range `(start, end)` inside a
+/// decoded URL `prefix` once the scheme, optional `"www."`, non-empty host,
+/// and closing `'/'` have been observed.
+#[inline]
+fn extract_prefix_delim_range(
+    prefix: &[u8],
+    pattern: PrefixDelimPattern,
+) -> Option<(usize, usize)> {
+    let host_start = if prefix.starts_with(b"http://") {
+        7
+    } else if prefix.starts_with(b"https://") {
+        8
+    } else {
+        return None;
+    };
+    let rest = &prefix[host_start..];
+    let slash_rel = rest.iter().position(|&b| b == b'/')?;
+    if slash_rel == 0 {
+        return None;
+    }
+    let cap_start = if pattern.strip_www && slash_rel > 4 && rest[..slash_rel].starts_with(b"www.")
+    {
+        host_start + 4
+    } else {
+        host_start
+    };
+    Some((cap_start, host_start + slash_rel))
+}
+
+/// Deduplicates a string/binary dictionary of length `N >= 256` into a
+/// [`CompactedDict`] whenever `unique_len * 2 <= N`, preserving `NULL`s as
+/// [`COMPACT_NULL_ID`] (`u32::MAX`).
+fn try_compact_str_values(
+    values: &VortexArrayRef,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<CompactedDict>> {
+    let n = values.len();
+    if n < MIN_COMPACT_DICT_LEN || !matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+        return Ok(None);
+    }
+    let vbv = values
+        .clone()
+        .execute::<VarBinViewArray>(ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let validity = vbv
+        .validity()
+        .map_err(|e| DataFusionError::External(Box::new(e)))?
+        .execute_mask(n, ctx)
+        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+    let all_valid = validity.all_true();
+    let max_unique = n / 2;
+    let init_cap = max_unique.min(4096);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
+    let mut unique_src_idx: Vec<usize> = Vec::with_capacity(init_cap);
+    let mut unique_hashes: Vec<u64> = Vec::with_capacity(init_cap);
+    let mut remap: Vec<u32> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if !all_valid && !validity.value(i) {
+            remap.push(COMPACT_NULL_ID);
+            continue;
+        }
+        let bytes = varbinview_bytes_at(&vbv, i);
+        let h = table_hash(hasher.hash_bytes(bytes));
+        if let Some(&cid) = table.find(h, |&cid| {
+            varbinview_bytes_at(&vbv, unique_src_idx[cid as usize]) == bytes
+        }) {
+            remap.push(cid);
+        } else {
+            if unique_src_idx.len() >= max_unique {
+                return Ok(None);
+            }
+            let cid = u32::try_from(unique_src_idx.len()).map_err(|_| {
+                DataFusionError::Execution("compacted dictionary length exceeds u32".to_owned())
+            })?;
+            unique_src_idx.push(i);
+            unique_hashes.push(h);
+            table.insert_unique(h, cid, |&existing_cid| unique_hashes[existing_cid as usize]);
+            remap.push(cid);
+        }
+    }
+
+    let unique_dtype = match values.dtype() {
+        DType::Binary(_) => DType::Binary(Nullability::NonNullable),
+        _ => DType::Utf8(Nullability::NonNullable),
+    };
+    let mut builder = VarBinViewBuilder::with_capacity_in(
+        unique_dtype,
+        unique_src_idx.len(),
+        BufferAllocatorRef::static_ref().clone(),
+    );
+    for &src_i in &unique_src_idx {
+        builder.append_value(varbinview_bytes_at(&vbv, src_i));
+    }
+    Ok(Some(CompactedDict {
+        remap: Arc::new(remap),
+        unique_values: builder.finish_into_varbinview().into_array(),
+    }))
 }
 
 /// Evaluates `octet_length` / `byte_length` / `bit_length` directly on `values`
@@ -729,7 +1467,9 @@ fn try_eval_native_byte_length(
     let mul: u64 = match kernel {
         NativeKernel::ByteLength => 1,
         NativeKernel::BitLength => 8,
-        NativeKernel::TimestampSecondsPart(_) => return Ok(None),
+        NativeKernel::TimestampSecondsPart(_) | NativeKernel::PrefixDelimExtract(_) => {
+            return Ok(None);
+        }
     };
     let len = prim.len();
     let validity = prim

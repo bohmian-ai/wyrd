@@ -32,6 +32,7 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex_datafusion::VortexScanBatch;
 
+use super::dict_eval::CompactedDict;
 use super::german_str::{
     BorrowedDict, CompressedOnPairDict, SharedBorrowedDictRegistry, StrArena,
     varbinview_allocated_bytes,
@@ -200,6 +201,9 @@ pub(crate) enum VortexColumn {
         codes_validity: Mask,
         /// Unwrapped dictionary values array (primitive or utf8/binary).
         values: VortexArrayRef,
+        /// Optional deduplicated representation for low-cardinality GROUP BY
+        /// key expressions (`unique_len * 2 <= values.len()`).
+        compacted: Option<CompactedDict>,
         /// Start row offset inside `codes`.
         offset: usize,
         /// Segment row count.
@@ -591,6 +595,7 @@ fn build_vortex_column(
                 codes,
                 codes_validity,
                 values: unwrapped_vals,
+                compacted: None,
                 offset,
                 len,
             });

@@ -1938,12 +1938,26 @@ pub(super) fn vortex_scan_concurrency(
 /// Returns whether a scan whose projected compressed segment bytes total
 /// `compressed_scan_bytes` should admit newly read segments into a
 /// `RangeCache` with ceiling `cache_limit_bytes`.
+///
+/// When a scan carries pushed filter predicates whose referenced filter
+/// columns total `Some(filter_column_compressed_bytes)`, admission also
+/// succeeds when `filter_column_compressed_bytes <= cache_limit_bytes`, even
+/// if the full projected column set exceeds `cache_limit_bytes`. Unfiltered
+/// scans pass `None` and continue to require
+/// `compressed_scan_bytes <= cache_limit_bytes`.
 #[must_use]
 const fn should_admit_range_cache_writes(
     compressed_scan_bytes: u64,
+    filter_column_compressed_bytes: Option<u64>,
     cache_limit_bytes: u64,
 ) -> bool {
-    compressed_scan_bytes <= cache_limit_bytes
+    if compressed_scan_bytes <= cache_limit_bytes {
+        return true;
+    }
+    match filter_column_compressed_bytes {
+        Some(filter_bytes) => filter_bytes <= cache_limit_bytes,
+        None => false,
+    }
 }
 
 /// Computes projected compressed segment bytes across `files` using each
@@ -2060,9 +2074,90 @@ fn projected_compressed_bytes(
         .fold(0_u64, u64::saturating_add)
 }
 
+/// Extracts a minimal Arrow [`Schema`] containing the distinct fields
+/// referenced by `filters`, resolving each referenced column name against
+/// `required_schema` first and falling back to `physical_schema`.
+///
+/// Returns `None` when `filters` is empty, references no columns (for example
+/// a constant predicate), or references a column absent from both schemas.
+#[must_use]
+fn filter_referenced_schema(
+    filters: &[Expr],
+    required_schema: &Schema,
+    physical_schema: &Schema,
+) -> Option<Schema> {
+    if filters.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::new();
+    for expr in filters {
+        for col in expr.column_refs() {
+            if !seen.insert(col.name.as_str()) {
+                continue;
+            }
+            let field = required_schema
+                .fields()
+                .find(col.name.as_str())
+                .or_else(|| physical_schema.fields().find(col.name.as_str()))
+                .map(|(_, f)| Arc::clone(f))?;
+            fields.push(field);
+        }
+    }
+    if fields.is_empty() {
+        None
+    } else {
+        Some(Schema::new(fields))
+    }
+}
+
+/// Computes compressed segment bytes for the filter-referenced columns across
+/// `files` when `filters` references at least one known column.
+///
+/// Aligns `files` (which may be a pruned subsequence of `planned_kept`) with
+/// `planned_footers` so every surviving file uses its own cached footer.
+#[must_use]
+fn filter_column_compressed_bytes(
+    files: &[HotFileSource],
+    planned_kept: &[HotFileSource],
+    planned_footers: &[Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>],
+    filters: &[Expr],
+    required_schema: &Schema,
+    physical_schema: &Schema,
+) -> Option<u64> {
+    let filter_schema = filter_referenced_schema(filters, required_schema, physical_schema)?;
+    if files.len() == planned_kept.len() {
+        return Some(projected_compressed_bytes(
+            files,
+            planned_footers,
+            &filter_schema,
+        ));
+    }
+    let mut aligned_footers = Vec::with_capacity(files.len());
+    let mut cursor = 0usize;
+    for file in files {
+        let mut found = None;
+        while cursor < planned_kept.len() {
+            let candidate_idx = cursor;
+            cursor += 1;
+            if planned_kept[candidate_idx].location == file.location {
+                found = planned_footers.get(candidate_idx).cloned().flatten();
+                break;
+            }
+        }
+        aligned_footers.push(found);
+    }
+    Some(projected_compressed_bytes(
+        files,
+        &aligned_footers,
+        &filter_schema,
+    ))
+}
+
 /// Returns whether `RangeCache` writes should be admitted for a scan over
 /// `files` with optional memoized `compressed_bytes` from [`OracleTableProvider::scan_size`],
-/// using `cache_limit_bytes` as the admission ceiling.
+/// optional `filter_column_compressed_bytes` for pushed filter predicates, and
+/// `cache_limit_bytes` as the admission ceiling.
 ///
 /// On a memo miss (`compressed_bytes == None`), conservatively sums each
 /// file's full on-disk `size_bytes` (an upper bound on projected compressed
@@ -2071,6 +2166,7 @@ fn projected_compressed_bytes(
 fn should_admit_cache_writes_for_scan(
     files: &[HotFileSource],
     compressed_bytes: Option<u64>,
+    filter_column_compressed_bytes: Option<u64>,
     cache_limit_bytes: u64,
 ) -> bool {
     let estimated_compressed = compressed_bytes.unwrap_or_else(|| {
@@ -2079,7 +2175,11 @@ fn should_admit_cache_writes_for_scan(
             .map(|file| u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
             .fold(0_u64, u64::saturating_add)
     });
-    should_admit_range_cache_writes(estimated_compressed, cache_limit_bytes)
+    should_admit_range_cache_writes(
+        estimated_compressed,
+        filter_column_compressed_bytes,
+        cache_limit_bytes,
+    )
 }
 
 /// Strips table qualifiers from pushed filter expressions so memo keys match
@@ -2727,7 +2827,29 @@ impl OracleTableProvider {
                     required_schema,
                 ))
             });
-            should_admit_cache_writes_for_scan(&files, compressed_bytes, cache.limit_bytes())
+            let filter_bytes = if should_admit_cache_writes_for_scan(
+                &files,
+                compressed_bytes,
+                None,
+                cache.limit_bytes(),
+            ) {
+                None
+            } else {
+                filter_column_compressed_bytes(
+                    &files,
+                    &planned.kept,
+                    &planned.footers,
+                    filters,
+                    required_schema,
+                    &self.physical_schema,
+                )
+            };
+            should_admit_cache_writes_for_scan(
+                &files,
+                compressed_bytes,
+                filter_bytes,
+                cache.limit_bytes(),
+            )
         });
         let allow_exact = matches!(objects, HotObjects::Warehouse(_))
             && self.hot_files.is_empty()
@@ -5853,21 +5975,65 @@ pub(super) mod tests {
     }
 
     /// `should_admit_range_cache_writes` gates `RangeCache` admission on
-    /// projected compressed segment bytes rather than uncompressed bytes.
+    /// projected compressed segment bytes and admits selective filtered scans
+    /// whose filter-referenced columns fit within `cache_limit_bytes`.
     ///
     /// # Panics
     ///
     /// Panics if any `RangeCache` write-gate assertion fails.
     #[test]
-    fn range_cache_write_gate_uses_compressed_projected_bytes() {
+    fn should_admit_range_cache_writes_respects_projected_and_filter_column_budgets() {
         let limit_4gib = 4 * 1024 * 1024 * 1024;
-        assert!(should_admit_range_cache_writes(0, limit_4gib));
+        assert!(should_admit_range_cache_writes(0, None, limit_4gib));
         assert!(should_admit_range_cache_writes(
             2 * 1024 * 1024 * 1024,
+            None,
             limit_4gib
         ));
-        assert!(should_admit_range_cache_writes(limit_4gib, limit_4gib));
-        assert!(!should_admit_range_cache_writes(limit_4gib + 1, limit_4gib));
+        assert!(should_admit_range_cache_writes(
+            limit_4gib, None, limit_4gib
+        ));
+        // Unfiltered scan exceeding limit is rejected.
+        assert!(!should_admit_range_cache_writes(
+            limit_4gib + 1,
+            None,
+            limit_4gib
+        ));
+        // Filtered scan whose total projected bytes exceed limit, but whose
+        // filter-referenced columns fit within limit, is admitted.
+        assert!(should_admit_range_cache_writes(
+            limit_4gib + 1,
+            Some(limit_4gib / 4),
+            limit_4gib
+        ));
+        assert!(should_admit_range_cache_writes(
+            limit_4gib * 2,
+            Some(limit_4gib),
+            limit_4gib
+        ));
+        // Filtered scan whose filter-referenced columns also exceed limit is rejected.
+        assert!(!should_admit_range_cache_writes(
+            limit_4gib * 2,
+            Some(limit_4gib + 1),
+            limit_4gib
+        ));
+
+        // Constant predicate with no column references produces None so it
+        // never bypasses the unfiltered ceiling.
+        let schema = Schema::new(vec![
+            arrow::datatypes::Field::new("Title", arrow::datatypes::DataType::Utf8, false),
+            arrow::datatypes::Field::new("URL", arrow::datatypes::DataType::Utf8, false),
+        ]);
+        assert!(filter_referenced_schema(&[], &schema, &schema).is_none());
+        assert!(filter_referenced_schema(&[lit(true)], &schema, &schema).is_none());
+        let filter_schema = filter_referenced_schema(
+            &[datafusion::prelude::ident("Title").eq(lit("abc"))],
+            &schema,
+            &schema,
+        )
+        .expect("column-referencing filter must yield a filter schema");
+        assert_eq!(filter_schema.fields().len(), 1);
+        assert_eq!(filter_schema.field(0).name(), "Title");
     }
 
     /// Computes aggregate plan statistics using `StatisticsContext::compute`.
@@ -6928,6 +7094,7 @@ pub(super) mod tests {
                 should_admit_cache_writes_for_scan(
                     &small_plan.surviving_files,
                     Some(small_plan.compressed_bytes),
+                    None,
                     ceiling,
                 ),
                 "small scan below ceiling must admit cache writes regardless of sizing order"
@@ -6936,13 +7103,19 @@ pub(super) mod tests {
                 !should_admit_cache_writes_for_scan(
                     &large_plan.surviving_files,
                     Some(large_plan.compressed_bytes),
+                    None,
                     ceiling,
                 ),
                 "large scan above ceiling must reject cache writes regardless of sizing order"
             );
             // Conservative memo-miss policy: sums full on-disk size_bytes.
             assert!(
-                !should_admit_cache_writes_for_scan(&large_plan.surviving_files, None, ceiling),
+                !should_admit_cache_writes_for_scan(
+                    &large_plan.surviving_files,
+                    None,
+                    None,
+                    ceiling
+                ),
                 "memo miss on large files must conservatively reject cache writes"
             );
         }
@@ -7086,14 +7259,46 @@ pub(super) mod tests {
         // fit under `ceiling` -> admits cache writes even though total
         // `file.size_bytes` exceeds `ceiling`.
         assert!(
-            should_admit_cache_writes_for_scan(&planned.kept, Some(narrow_compressed), ceiling),
+            should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(narrow_compressed),
+                None,
+                ceiling,
+            ),
             "narrow projection on memo miss must admit cache writes"
         );
 
         // Case 2: Memo miss where projected columns exceed `ceiling` -> rejects.
         assert!(
-            !should_admit_cache_writes_for_scan(&planned.kept, Some(wide_compressed), ceiling),
+            !should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(wide_compressed),
+                None,
+                ceiling,
+            ),
             "wide projection exceeding ceiling on memo miss must reject cache writes"
+        );
+
+        // Case 2b: Wide projection exceeding `ceiling` WITH a pushed filter on
+        // the narrow column -> filter column bytes fit within `ceiling`, so
+        // RangeCache writes are admitted.
+        let filter_bytes = filter_column_compressed_bytes(
+            &planned.kept,
+            &planned.kept,
+            &planned.footers,
+            &[col("duration_ms").eq(lit(100_i64))],
+            &wide_schema,
+            &write_schema,
+        );
+        assert_eq!(filter_bytes, Some(narrow_compressed));
+        assert!(
+            should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(wide_compressed),
+                filter_bytes,
+                ceiling,
+            ),
+            "wide projection with selective filter whose filter column fits must admit cache writes"
         );
 
         // Case 3: Missing footer summary for one file -> falls back to full
@@ -7114,6 +7319,7 @@ pub(super) mod tests {
             !should_admit_cache_writes_for_scan(
                 &planned.kept,
                 Some(partial_compressed),
+                None,
                 file1_on_disk.saturating_sub(1),
             ),
             "fallback to on-disk size_bytes must reject when exceeding ceiling"
@@ -7227,6 +7433,7 @@ pub(super) mod tests {
             !should_admit_cache_writes_for_scan(
                 &planned.kept,
                 Some(renamed_compressed),
+                None,
                 renamed_compressed.saturating_sub(1),
             ),
             "renamed column exceeding cache ceiling must reject RangeCache writes"
@@ -7236,6 +7443,7 @@ pub(super) mod tests {
             should_admit_cache_writes_for_scan(
                 &planned.kept,
                 Some(renamed_compressed),
+                None,
                 renamed_compressed,
             ),
             "renamed column fitting under cache ceiling must admit RangeCache writes"

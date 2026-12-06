@@ -52,7 +52,7 @@ use vortex::session::VortexSession;
 use vortex_onpair::OnPair;
 
 use super::german_str::{
-    BYTE_HASHER_SEED, CompressedOnPairDict, SharedBorrowedDictRegistry, table_hash,
+    BYTE_HASHER_SEED, CompressedOnPairDict, SharedBorrowedDictRegistry, TokenDelimMeta, table_hash,
     varbinview_allocated_bytes, varbinview_bytes_at,
 };
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
@@ -1368,14 +1368,15 @@ enum NewlineTokenMatcher {
 }
 
 impl NewlineTokenMatcher {
-    /// Scans `view`'s token dictionary once to construct the narrowest matcher.
-    fn from_view(view: &CompressedOnPairDict) -> Self {
-        let num_tokens = view.num_tokens();
+    /// Builds the narrowest newline matcher directly from precomputed
+    /// [`TokenDelimMeta`] entries without rescanning token bytes.
+    fn from_meta(token_meta: &[TokenDelimMeta]) -> Self {
+        let num_tokens = token_meta.len();
         let mut first: Option<u16> = None;
         let mut words: Option<Vec<u64>> = None;
-        for id in 0..num_tokens {
-            let code = u16::try_from(id).expect("OnPair token ID fits in u16");
-            if view.dict_token(code).contains(&b'\n') {
+        for (id, &meta) in token_meta.iter().enumerate() {
+            if meta.has_newline() {
+                let code = u16::try_from(id).expect("OnPair token ID fits in u16");
                 if let Some(w) = words.as_mut() {
                     w[id >> 6] |= 1u64 << (id & 63);
                 } else if let Some(prev) = first {
@@ -1456,29 +1457,33 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
 }
 
 /// Incremental 2-state prefix-only URL host extractor for one compressed
-/// `OnPair` row.
+/// `OnPair` row using precomputed [`TokenDelimMeta`] for O(1) per-token
+/// delimiter and newline checks.
 ///
 /// - **State 0 (Scheme):** appends tokens until `scratch.len() >= 8` (or end of
 ///   row) and checks `http://` / `https://` once; non-matching rows bulk-append
 ///   remaining tokens with zero further checks.
-/// - **State 1 (Host):** scans only newly appended bytes for `'/'` (never
-///   rescanning earlier bytes), strips optional `"www."` (preserving
-///   `http://www./...` backtracking), checks tail tokens via `nl_matcher`, and
-///   returns `(extracted_slice, skipped_tail_token_count)`.
+/// - **State 1 (Host):** checks each token's [`TokenDelimMeta`] in O(1) without
+///   scanning token bytes for `'/'`, strips optional `"www."` (preserving
+///   `http://www./...` backtracking), checks tail tokens via `token_meta` and
+///   `nl_matcher`, and returns `(extracted_slice, skipped_tail_token_count)`.
 #[inline]
 fn extract_prefix_delim_row<'a>(
     view: &CompressedOnPairDict,
     row: usize,
     pattern: PrefixDelimPattern,
+    token_meta: &[TokenDelimMeta],
     nl_matcher: &NewlineTokenMatcher,
     scratch: &'a mut Vec<u8>,
 ) -> (&'a [u8], usize) {
     scratch.clear();
     let codes = view.row_codes(row);
     let mut idx = 0usize;
+    let mut last_tok_start = 0usize;
 
     // State 0 (Scheme): decode tokens until >= 8 bytes (or end of row).
     while idx < codes.len() && scratch.len() < 8 {
+        last_tok_start = scratch.len();
         scratch.extend_from_slice(view.dict_token(codes[idx]));
         idx += 1;
     }
@@ -1493,51 +1498,94 @@ fn extract_prefix_delim_row<'a>(
         return (scratch.as_slice(), 0);
     };
 
-    // State 1 (Host): scan ONLY newly appended bytes for '/'.
-    let mut scan_from = host_start;
-    let slash_pos = loop {
-        if scan_from < scratch.len()
-            && let Some(rel) = scratch[scan_from..].iter().position(|&b| b == b'/')
+    // If State 0 decoded past `host_start`, only `codes[idx - 1]` spans bytes
+    // at `>= host_start` because `last_tok_start < 8`.
+    if scratch.len() > host_start {
+        let last_code = codes[idx - 1];
+        let last_meta = token_meta[usize::from(last_code)];
+        if last_meta.has_slash() {
+            let slash_pos = match last_meta.first_slash_offset(view.dict_token(last_code)) {
+                Some(rel) if last_tok_start + rel >= host_start => Some(last_tok_start + rel),
+                _ => scratch[host_start..]
+                    .iter()
+                    .position(|&b| b == b'/')
+                    .map(|rel| host_start + rel),
+            };
+            if let Some(slash_pos) = slash_pos {
+                let remaining_codes = &codes[idx..];
+                if slash_pos == host_start {
+                    for &c in remaining_codes {
+                        scratch.extend_from_slice(view.dict_token(c));
+                    }
+                    return (scratch.as_slice(), 0);
+                }
+                let tail_has_newline = (last_meta.has_newline()
+                    && scratch[slash_pos + 1..].contains(&b'\n'))
+                    || nl_matcher.any_contains_newline(remaining_codes);
+                if tail_has_newline {
+                    for &c in remaining_codes {
+                        scratch.extend_from_slice(view.dict_token(c));
+                    }
+                    return (scratch.as_slice(), 0);
+                }
+                let cap_start = if pattern.strip_www
+                    && slash_pos - host_start > 4
+                    && scratch[host_start..host_start + 4] == *b"www."
+                {
+                    host_start + 4
+                } else {
+                    host_start
+                };
+                return (&scratch[cap_start..slash_pos], remaining_codes.len());
+            }
+        }
+    }
+
+    // State 1 (Host): check each token's precomputed metadata in O(1) without
+    // scanning token bytes for '/'.
+    while idx < codes.len() {
+        let code = codes[idx];
+        let meta = token_meta[usize::from(code)];
+        let tok = view.dict_token(code);
+        if !meta.has_slash() {
+            scratch.extend_from_slice(tok);
+            idx += 1;
+            continue;
+        }
+        let rel = meta
+            .first_slash_offset(tok)
+            .expect("has_slash guarantees a slash offset");
+        let slash_pos = scratch.len() + rel;
+        let remaining_codes = &codes[idx + 1..];
+        if slash_pos == host_start {
+            scratch.extend_from_slice(tok);
+            for &c in remaining_codes {
+                scratch.extend_from_slice(view.dict_token(c));
+            }
+            return (scratch.as_slice(), 0);
+        }
+        let tail_has_newline = (meta.has_newline() && tok[rel + 1..].contains(&b'\n'))
+            || nl_matcher.any_contains_newline(remaining_codes);
+        if tail_has_newline {
+            scratch.extend_from_slice(tok);
+            for &c in remaining_codes {
+                scratch.extend_from_slice(view.dict_token(c));
+            }
+            return (scratch.as_slice(), 0);
+        }
+        scratch.extend_from_slice(&tok[..rel]);
+        let cap_start = if pattern.strip_www
+            && slash_pos - host_start > 4
+            && scratch[host_start..host_start + 4] == *b"www."
         {
-            break Some(scan_from + rel);
-        }
-        if idx >= codes.len() {
-            break None;
-        }
-        scan_from = scratch.len().max(host_start);
-        scratch.extend_from_slice(view.dict_token(codes[idx]));
-        idx += 1;
-    };
-
-    let Some(slash_pos) = slash_pos else {
-        return (scratch.as_slice(), 0);
-    };
-    if slash_pos == host_start {
-        for &c in &codes[idx..] {
-            scratch.extend_from_slice(view.dict_token(c));
-        }
-        return (scratch.as_slice(), 0);
+            host_start + 4
+        } else {
+            host_start
+        };
+        return (&scratch[cap_start..slash_pos], remaining_codes.len());
     }
 
-    let remaining_codes = &codes[idx..];
-    let tail_has_newline = scratch[slash_pos + 1..].contains(&b'\n')
-        || nl_matcher.any_contains_newline(remaining_codes);
-    if tail_has_newline {
-        for &c in remaining_codes {
-            scratch.extend_from_slice(view.dict_token(c));
-        }
-        return (scratch.as_slice(), 0);
-    }
-
-    let cap_start = if pattern.strip_www
-        && slash_pos - host_start > 4
-        && scratch[host_start..host_start + 4] == *b"www."
-    {
-        host_start + 4
-    } else {
-        host_start
-    };
-    (&scratch[cap_start..slash_pos], remaining_codes.len())
+    (scratch.as_slice(), 0)
 }
 
 /// Evaluates an anchored URL-host [`PrefixDelimPattern`] over a shared unpacked
@@ -1559,7 +1607,8 @@ fn eval_native_prefix_delim_inner(
     output_field: &arrow::datatypes::Field,
     compact_group_key: bool,
 ) -> DataFusionResult<(CachedEvalResult, usize, usize)> {
-    let nl_matcher = NewlineTokenMatcher::from_view(view);
+    let token_meta = view.token_delim_meta();
+    let nl_matcher = NewlineTokenMatcher::from_meta(token_meta);
     let n = view.len();
     let all_valid = view.all_valid();
     let nullability = if output_field.is_nullable() || !all_valid {
@@ -1567,7 +1616,7 @@ fn eval_native_prefix_delim_inner(
     } else {
         Nullability::NonNullable
     };
-    let mut scratch = Vec::with_capacity(128);
+    let mut scratch = Vec::with_capacity(256);
     let mut early_stopped_rows = 0usize;
     let mut tail_tokens_skipped = 0usize;
 
@@ -1588,7 +1637,7 @@ fn eval_native_prefix_delim_inner(
                 continue;
             }
             let (out_slice, skipped) =
-                extract_prefix_delim_row(view, row, pattern, &nl_matcher, &mut scratch);
+                extract_prefix_delim_row(view, row, pattern, token_meta, &nl_matcher, &mut scratch);
             if skipped > 0 {
                 early_stopped_rows += 1;
                 tail_tokens_skipped += skipped;
@@ -1628,8 +1677,14 @@ fn eval_native_prefix_delim_inner(
                         full_builder.append_null();
                         continue;
                     }
-                    let (rem_slice, rem_skipped) =
-                        extract_prefix_delim_row(view, rem_row, pattern, &nl_matcher, &mut scratch);
+                    let (rem_slice, rem_skipped) = extract_prefix_delim_row(
+                        view,
+                        rem_row,
+                        pattern,
+                        token_meta,
+                        &nl_matcher,
+                        &mut scratch,
+                    );
                     if rem_skipped > 0 {
                         early_stopped_rows += 1;
                         tail_tokens_skipped += rem_skipped;
@@ -1690,7 +1745,7 @@ fn eval_native_prefix_delim_inner(
             continue;
         }
         let (out_slice, skipped) =
-            extract_prefix_delim_row(view, row, pattern, &nl_matcher, &mut scratch);
+            extract_prefix_delim_row(view, row, pattern, token_meta, &nl_matcher, &mut scratch);
         if skipped > 0 {
             early_stopped_rows += 1;
             tail_tokens_skipped += skipped;
@@ -1922,4 +1977,124 @@ fn eval_segment_rowwise(
 #[must_use]
 pub(crate) fn single_col_schema(field: &arrow::datatypes::Field) -> SchemaRef {
     Arc::new(Schema::new(vec![field.clone()]))
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::array::VortexSessionExecute as _;
+
+    use super::*;
+
+    /// Verifies token-metadata [`extract_prefix_delim_row`] matches canonical
+    /// regex semantics across multi-token hosts, `www.` stripping/backtracking,
+    /// empty hosts, missing slashes, non-HTTP schemes, and newlines before or
+    /// after `'/'`, while still skipping tail tokens on early-stopped rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any extracted value or early-stop counter diverges from expected.
+    #[test]
+    fn token_meta_extract_prefix_delim_row_parity_and_edge_cases() {
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let cases: &[(&str, &str, &str)] = &[
+            // (input, expected_strip_www, expected_no_strip_www)
+            (
+                "http://www.example.com/articles/2026/04/long-tail-segment?ref=home",
+                "example.com",
+                "www.example.com",
+            ),
+            (
+                "https://sub.domain.org/path/to/resource/with/many/tokens?a=1&b=2",
+                "sub.domain.org",
+                "sub.domain.org",
+            ),
+            ("http://www./backtrack/tail/tokens", "www.", "www."),
+            (
+                "http:///empty-host/tail",
+                "http:///empty-host/tail",
+                "http:///empty-host/tail",
+            ),
+            (
+                "http://no-slash-host.example.com",
+                "http://no-slash-host.example.com",
+                "http://no-slash-host.example.com",
+            ),
+            (
+                "ftp://www.other-scheme.com/path/tail",
+                "ftp://www.other-scheme.com/path/tail",
+                "ftp://www.other-scheme.com/path/tail",
+            ),
+            (
+                "http://www.nl-after-slash.com/seg1\nseg2/tail",
+                "http://www.nl-after-slash.com/seg1\nseg2/tail",
+                "http://www.nl-after-slash.com/seg1\nseg2/tail",
+            ),
+            (
+                "http://host\nwith-nl.com/path/tail/extra",
+                "host\nwith-nl.com",
+                "host\nwith-nl.com",
+            ),
+            (
+                "http://www.nl-in-tail-token.com/seg1/seg2/seg3/seg4\nend",
+                "http://www.nl-in-tail-token.com/seg1/seg2/seg3/seg4\nend",
+                "http://www.nl-in-tail-token.com/seg1/seg2/seg3/seg4\nend",
+            ),
+            ("http://a.io/x/y/z/w", "a.io", "a.io"),
+            ("", "", ""),
+        ];
+
+        // Repeat corpus enough times so OnPair builds multi-byte tokens covering
+        // both State 0 (scheme) and State 1 (host/tail) token boundaries.
+        let mut inputs: Vec<String> = Vec::new();
+        for &(inp, _, _) in cases {
+            inputs.push(inp.to_owned());
+        }
+        for i in 0..64 {
+            inputs.push(format!(
+                "https://www.repeated-{:02}.example.org/articles/{i:04}/section/detail?utm=test",
+                i % 8
+            ));
+        }
+
+        let vbv = VarBinViewArray::from_iter_str(inputs.iter().map(String::as_str)).into_array();
+        let onpair =
+            vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut ctx)
+                .expect("onpair compress");
+        let output_field = arrow::datatypes::Field::new("host", DataType::Utf8, false);
+
+        for strip_www in [true, false] {
+            let (res, stats) = eval_native_prefix_delim_with_stats(
+                &onpair,
+                PrefixDelimPattern { strip_www },
+                &output_field,
+                false,
+                &mut ctx,
+            )
+            .expect("eval succeeds")
+            .expect("array is OnPair");
+
+            assert!(
+                stats.early_stopped_rows > 0 && stats.tail_tokens_skipped > 0,
+                "expected early-stopped rows and skipped tail tokens (strip_www={strip_www})"
+            );
+
+            let CachedEvalResult::Values { values, .. } = res else {
+                panic!("expected Values result");
+            };
+            let out_vbv = values
+                .execute::<VarBinViewArray>(&mut ctx)
+                .expect("execute VarBinViewArray");
+            for (row, &(_, exp_strip, exp_no_strip)) in cases.iter().enumerate() {
+                let expected = if strip_www { exp_strip } else { exp_no_strip };
+                assert_eq!(
+                    varbinview_bytes_at(&out_vbv, row),
+                    expected.as_bytes(),
+                    "mismatch at row {row} (strip_www={strip_www})"
+                );
+            }
+        }
+    }
 }

@@ -55,6 +55,77 @@ const MAX_ARENA_ID: usize = (1usize << 15) - 1;
 /// Maximum dictionary slot index encodable in the 31-bit dict-slot field.
 const MAX_DICT_SLOT: usize = (1usize << 31) - 1;
 
+/// Maximum `OnPair` dictionary row count eligible for lazy per-entry hash
+/// caching on [`CompressedOnPairDict`] (at most 2 MiB per cached dictionary).
+const MAX_CACHED_HASH_DICT_LEN: usize = 262_144;
+
+/// Compact 2-byte per-token delimiter classification for [`CompressedOnPairDict`].
+///
+/// Bit 15 records whether the token contains `b'\n'`; bits `0..15` store either
+/// the exact byte offset of the first `b'/'` (`0..0x7FFE`), a fallback sentinel
+/// (`0x7FFE`) for tokens whose first `b'/'` lies at offset `>= 0x7FFE`, or
+/// `0x7FFF` when the token contains no `b'/'`.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TokenDelimMeta(u16);
+
+impl TokenDelimMeta {
+    /// High bit indicating that this token contains `b'\n'`.
+    const HAS_NEWLINE_BIT: u16 = 1u16 << 15;
+    /// Low 15 bits storing the first `b'/'` offset or a sentinel.
+    const SLASH_OFFSET_MASK: u16 = 0x7FFF;
+    /// Sentinel indicating that this token contains no `b'/'`.
+    const NO_SLASH: u16 = 0x7FFF;
+    /// Sentinel indicating that this token contains `b'/'` at offset `>= 0x7FFE`.
+    const LONG_SLASH_FALLBACK: u16 = 0x7FFE;
+
+    /// Classifies a single dictionary token's byte slice once.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_token_bytes(bytes: &[u8]) -> Self {
+        let mut bits = match bytes.iter().position(|&b| b == b'/') {
+            None => Self::NO_SLASH,
+            Some(pos) if pos < usize::from(Self::LONG_SLASH_FALLBACK) => {
+                u16::try_from(pos).expect("bounded slash offset fits in u16")
+            }
+            Some(_) => Self::LONG_SLASH_FALLBACK,
+        };
+        if bytes.contains(&b'\n') {
+            bits |= Self::HAS_NEWLINE_BIT;
+        }
+        Self(bits)
+    }
+
+    /// Returns `true` when this token contains at least one `b'\n'` byte.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_newline(self) -> bool {
+        (self.0 & Self::HAS_NEWLINE_BIT) != 0
+    }
+
+    /// Returns `true` when this token contains at least one `b'/'` byte.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn has_slash(self) -> bool {
+        (self.0 & Self::SLASH_OFFSET_MASK) != Self::NO_SLASH
+    }
+
+    /// Returns the byte offset of the first `b'/'` within `token_bytes`, or
+    /// `None` when this token contains no `b'/'`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn first_slash_offset(self, token_bytes: &[u8]) -> Option<usize> {
+        let raw = self.0 & Self::SLASH_OFFSET_MASK;
+        if raw == Self::NO_SLASH {
+            None
+        } else if raw == Self::LONG_SLASH_FALLBACK {
+            token_bytes.iter().position(|&b| b == b'/')
+        } else {
+            Some(usize::from(raw))
+        }
+    }
+}
+
 /// Compact 16-byte German-style string handle with inline storage up to 12 bytes
 /// and zero-copy borrowed dictionary or arena references for longer strings.
 ///
@@ -438,6 +509,13 @@ impl StrArena {
         offset
     }
 
+    /// Reserves capacity for at least `additional` more bytes in this arena so
+    /// bulk decoding avoids repeated reallocations.
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        self.buf.reserve(additional);
+    }
+
     /// Returns the underlying byte slice for resolution.
     #[inline]
     pub(crate) fn as_slice(&self) -> &[u8] {
@@ -512,6 +590,15 @@ pub(crate) struct CompressedOnPairDict {
     /// consumers that never compare dictionaries (e.g. expression evaluation)
     /// pay zero hashing overhead on unpack.
     dict_fingerprint: OnceLock<u64>,
+    /// Lazily computed per-token delimiter metadata (`b'/'` offset and `b'\n'`
+    /// presence), computed once on first prefix-delimiter extraction and reused
+    /// across workers and hot queries.
+    token_delim_meta: OnceLock<Box<[TokenDelimMeta]>>,
+    /// Lazily computed per-row 64-bit hashes of compressed token bytes using
+    /// [`BYTE_HASHER_SEED`] (and [`STR_NULL_HASH`] for nulls), populated only
+    /// when `self.len() <= MAX_CACHED_HASH_DICT_LEN` and reused across workers
+    /// and hot queries.
+    cached_hashes: OnceLock<Box<[u64]>>,
     /// Zero-copy unpacked `u16` token codes covering all rows.
     codes: Buffer<u16>,
     /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
@@ -639,6 +726,8 @@ impl CompressedOnPairDict {
             dict_bytes,
             dict_offsets,
             dict_fingerprint: OnceLock::new(),
+            token_delim_meta: OnceLock::new(),
+            cached_hashes: OnceLock::new(),
             codes,
             token_bytes,
             codes_offsets,
@@ -771,11 +860,118 @@ impl CompressedOnPairDict {
             && self.dict_offsets.as_slice() == other.dict_offsets.as_slice()
     }
 
+    /// Returns the lazily computed per-token delimiter metadata slice indexed
+    /// by `u16` token code (`0..self.num_tokens()`).
+    ///
+    /// Computed once per immutable [`CompressedOnPairDict`] and reused across
+    /// workers and hot queries. Its byte budget is pre-charged in
+    /// [`Self::allocated_bytes`].
+    #[inline]
+    pub(crate) fn token_delim_meta(&self) -> &[TokenDelimMeta] {
+        self.token_delim_meta.get_or_init(|| {
+            let num_tokens = self.num_tokens();
+            let mut meta = Vec::with_capacity(num_tokens);
+            for id in 0..num_tokens {
+                let code = u16::try_from(id).expect("OnPair token ID fits in u16");
+                meta.push(TokenDelimMeta::from_token_bytes(self.dict_token(code)));
+            }
+            meta.into_boxed_slice()
+        })
+    }
+
+    /// Returns the lazily computed per-row 64-bit hashes of compressed `OnPair`
+    /// token bytes (using [`BYTE_HASHER_SEED`] and [`STR_NULL_HASH`] for nulls),
+    /// or `None` when `self.len() > MAX_CACHED_HASH_DICT_LEN`.
+    ///
+    /// Computed once per immutable [`CompressedOnPairDict`] and reused across
+    /// workers and hot queries in [`DecodedOnPairCache`]. Its byte budget is
+    /// pre-charged in [`Self::allocated_bytes`].
+    #[inline]
+    pub(crate) fn entry_hashes(&self) -> Option<&[u64]> {
+        if self.len() > MAX_CACHED_HASH_DICT_LEN {
+            return None;
+        }
+        Some(self.cached_hashes.get_or_init(|| {
+            let n = self.len();
+            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+            let all_valid = self.all_valid();
+            let mut hashes = Vec::with_capacity(n);
+            if all_valid {
+                for i in 0..n {
+                    hashes.push(hasher.hash_bytes(self.token_bytes_at(i)));
+                }
+            } else {
+                for i in 0..n {
+                    if self.is_valid(i) {
+                        hashes.push(hasher.hash_bytes(self.token_bytes_at(i)));
+                    } else {
+                        hashes.push(STR_NULL_HASH);
+                    }
+                }
+            }
+            hashes.into_boxed_slice()
+        }))
+    }
+
+    /// Returns the cached per-row compressed token hashes if already populated,
+    /// without triggering full-dictionary hashing on sparse probes.
+    #[inline]
+    pub(crate) fn cached_hashes_if_ready(&self) -> Option<&[u64]> {
+        self.cached_hashes.get().map(Box::as_ref)
+    }
+
+    /// Returns the decoded byte length of `row` without copying token bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.len()`.
+    #[inline]
+    pub(crate) fn decoded_row_len(&self, row: usize) -> usize {
+        let offs = self.dict_offsets.as_slice();
+        let mut total = 0usize;
+        for &code in self.row_codes(row) {
+            let idx = usize::from(code);
+            total = total.saturating_add((offs[idx + 1] - offs[idx]) as usize);
+        }
+        total
+    }
+
     /// Appends the full decoded bytes of `row` to `out`.
     #[inline]
     pub(crate) fn decode_row_into(&self, row: usize, out: &mut Vec<u8>) {
         for &code in self.row_codes(row) {
             out.extend_from_slice(self.dict_token(code));
+        }
+    }
+
+    /// Decodes `row` directly into `arena` as a [`GermanStr`] without an
+    /// intermediate scratch copy.
+    ///
+    /// Strings of length `<= 12` are encoded inline and leave `arena`'s live
+    /// length unchanged; longer strings are written directly into `arena` in a
+    /// single pass.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.len()`, the decoded byte length exceeds
+    /// `u32::MAX - 1`, or the resulting arena offset exceeds 48 bits.
+    #[inline]
+    pub(crate) fn decode_row_into_arena(&self, row: usize, arena: &mut StrArena) -> GermanStr {
+        let codes = self.row_codes(row);
+        if codes.is_empty() {
+            return GermanStr::EMPTY;
+        }
+        let start = arena.buf.len();
+        for &code in codes {
+            arena.buf.extend_from_slice(self.dict_token(code));
+        }
+        let len = arena.buf.len() - start;
+        if len <= INLINE_STR_MAX {
+            let gs = GermanStr::from_inline(&arena.buf[start..]);
+            arena.buf.truncate(start);
+            gs
+        } else {
+            GermanStr::from_arena_offset(len, &arena.buf[start..], 0, start as u64)
         }
     }
 
@@ -856,7 +1052,8 @@ impl CompressedOnPairDict {
     }
 
     /// Estimates heap bytes retained by this unpacked dictionary view, including
-    /// any materialized validity bit-buffer.
+    /// any materialized validity bit-buffer and the bounded budget for lazily
+    /// initialized per-token delimiter metadata and per-row compressed hashes.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let mask_bytes = match &self.validity {
@@ -872,11 +1069,21 @@ impl CompressedOnPairDict {
         } else {
             self.token_bytes.len().saturating_add(raw_codes_bytes)
         };
+        let token_delim_bytes = self
+            .num_tokens()
+            .saturating_mul(size_of::<TokenDelimMeta>());
+        let cached_hash_bytes = if self.len() <= MAX_CACHED_HASH_DICT_LEN {
+            self.len().saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
         codes_bytes
             .saturating_add(self.codes_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dict_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dict_bytes.len())
             .saturating_add(mask_bytes)
+            .saturating_add(token_delim_bytes)
+            .saturating_add(cached_hash_bytes)
     }
 }
 
@@ -1801,4 +2008,195 @@ pub(crate) const fn mix_u128(x: u128) -> u64 {
 #[inline]
 pub(crate) const fn table_hash(hash: u64) -> u64 {
     hash.rotate_right(16)
+}
+
+#[cfg(test)]
+mod tests {
+    use vortex::array::{IntoArray as _, VortexSessionExecute as _};
+    use vortex::session::VortexSession;
+
+    use super::*;
+
+    /// Compresses `vals` into an `OnPair` array and unpacks it as a
+    /// [`CompressedOnPairDict`] fixture for unit tests.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `OnPair` compression or [`CompressedOnPairDict::try_new`] fails.
+    fn make_onpair_dict(vals: &[Option<&str>]) -> CompressedOnPairDict {
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let vbv = VarBinViewArray::from_iter_nullable_str(vals.iter().copied()).into_array();
+        let onpair =
+            vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut ctx)
+                .expect("onpair compress");
+        CompressedOnPairDict::try_new(&onpair, &mut ctx)
+            .expect("try_new succeeds")
+            .expect("array is OnPair")
+    }
+
+    /// Verifies [`CompressedOnPairDict::decode_row_into_arena`] matches
+    /// [`CompressedOnPairDict::decode_row_into`] across empty, inline (`<= 12 B`),
+    /// and out-of-line (`> 12 B`) strings without reallocating a pre-reserved arena.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any decoded byte slice or arena capacity invariant fails.
+    #[test]
+    fn decode_row_into_arena_matches_decode_row_into_without_realloc() {
+        let mut owned: Vec<String> = vec![
+            String::new(),
+            "a".to_owned(),
+            "short-12byte".to_owned(),
+            "thirteen-byte".to_owned(),
+            "https://www.example.org/articles/2026/04/deep-path?query=1&lang=en".to_owned(),
+        ];
+        for i in 0..64 {
+            owned.push(format!(
+                "https://www.domain-{:02}.example.org/items/{i:04}/detail?src=home",
+                i % 7
+            ));
+        }
+        let refs: Vec<Option<&str>> = owned.iter().map(|s| Some(s.as_str())).collect();
+        let dict = make_onpair_dict(&refs);
+
+        let mut reserve_bytes = 0usize;
+        let mut has_inline = false;
+        for (row, expected) in owned.iter().enumerate() {
+            let len = dict.decoded_row_len(row);
+            assert_eq!(len, expected.len(), "decoded_row_len mismatch at row {row}");
+            if len > INLINE_STR_MAX {
+                reserve_bytes = reserve_bytes.saturating_add(len);
+            } else if len > 0 {
+                has_inline = true;
+            }
+        }
+        if has_inline {
+            reserve_bytes = reserve_bytes.saturating_add(INLINE_STR_MAX);
+        }
+
+        let mut arena = StrArena::new();
+        arena.reserve(reserve_bytes);
+        let initial_cap = arena.allocated_bytes();
+        let mut handles = Vec::with_capacity(dict.len());
+
+        for (row, expected) in owned.iter().enumerate() {
+            let before_len = arena.len();
+            let gs = dict.decode_row_into_arena(row, &mut arena);
+            if expected.is_empty() {
+                assert!(gs.is_empty_non_null());
+                assert_eq!(arena.len(), before_len);
+            } else if expected.len() <= INLINE_STR_MAX {
+                assert!(gs.is_inline_or_null());
+                assert_eq!(arena.len(), before_len);
+            } else {
+                assert!(!gs.is_inline_or_null());
+                assert_eq!(arena.len(), before_len + expected.len());
+            }
+            handles.push(gs);
+        }
+        assert_eq!(
+            arena.allocated_bytes(),
+            initial_cap,
+            "pre-reserved arena must not reallocate during decode_row_into_arena"
+        );
+
+        let store = StrStore::single(&[], arena.as_slice());
+        let mut scratch = Vec::new();
+        for (row, &gs) in handles.iter().enumerate() {
+            scratch.clear();
+            dict.decode_row_into(row, &mut scratch);
+            store.with_bytes(gs, |resolved| {
+                assert_eq!(
+                    resolved,
+                    Some(scratch.as_slice()),
+                    "arena-decoded string must match decode_row_into at row {row}"
+                );
+            });
+        }
+    }
+
+    /// Verifies [`CompressedOnPairDict::entry_hashes`] computes exact
+    /// [`BYTE_HASHER_SEED`] hashes lazily once (including [`STR_NULL_HASH`] for
+    /// nulls), reuses the cached slice on repeated calls, and releases its
+    /// governed [`MetadataReservation`] when dropped.
+    ///
+    /// # Panics
+    ///
+    /// Panics if hash parity, pointer stability, or memory-root release fails.
+    #[test]
+    fn cached_hashes_lazy_parity_and_governed_reservation_release_on_drop() {
+        let mut owned: Vec<Option<String>> = Vec::with_capacity(128);
+        for i in 0..128 {
+            if i % 9 == 0 {
+                owned.push(None);
+            } else {
+                owned.push(Some(format!(
+                    "https://www.host-{:02}.example.net/path/{i:04}?k=v",
+                    i % 13
+                )));
+            }
+        }
+        let refs: Vec<Option<&str>> = owned.iter().map(|o| o.as_deref()).collect();
+        let mut dict = make_onpair_dict(&refs);
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let idle_bytes = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        let charged = dict.allocated_bytes();
+        assert!(
+            charged
+                >= dict.len() * size_of::<u64>() + dict.num_tokens() * size_of::<TokenDelimMeta>(),
+            "allocated_bytes must pre-charge cached_hashes and token_delim_meta"
+        );
+        let reservation = oracle
+            .metadata()
+            .try_reserve_metadata(charged)
+            .expect("reserve metadata");
+        dict.attach_cache_reservation(reservation);
+
+        assert!(
+            dict.cached_hashes_if_ready().is_none(),
+            "cached_hashes must remain unpopulated before first entry_hashes call"
+        );
+        let hashes_first = dict.entry_hashes().expect("within cached hash limit");
+        let hashes_second = dict.entry_hashes().expect("within cached hash limit");
+        assert!(
+            std::ptr::eq(hashes_first.as_ptr(), hashes_second.as_ptr()),
+            "repeated entry_hashes calls must reuse the same cached slice"
+        );
+        assert!(dict.cached_hashes_if_ready().is_some());
+
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        for (i, expected_opt) in refs.iter().enumerate() {
+            let expected_hash = if expected_opt.is_some() {
+                hash_opt_bytes(&hasher, Some(dict.token_bytes_at(i)))
+            } else {
+                STR_NULL_HASH
+            };
+            assert_eq!(hashes_first[i], expected_hash, "hash mismatch at row {i}");
+        }
+
+        let peak_bytes = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        assert!(
+            peak_bytes >= idle_bytes.saturating_add(charged),
+            "governed metadata reservation must remain active while dict is alive"
+        );
+
+        drop(dict);
+        let after_drop = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        assert_eq!(
+            after_drop, idle_bytes,
+            "dropping CompressedOnPairDict must release its governed MetadataReservation"
+        );
+    }
 }

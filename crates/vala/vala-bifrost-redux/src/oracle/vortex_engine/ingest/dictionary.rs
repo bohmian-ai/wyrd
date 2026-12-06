@@ -13,8 +13,8 @@ use vortex_onpair::OnPair;
 use super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg, TypedScatterCol};
 use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{
-    BorrowedDict, CompressedOnPairDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder,
-    StrStore, hash_opt_bytes, varbinview_bytes_at,
+    BorrowedDict, CompressedOnPairDict, GermanStr, HashedGermanStr, INLINE_STR_MAX, StrArena,
+    StrOutputDecoder, StrStore, hash_opt_bytes, varbinview_bytes_at,
 };
 use super::super::key_layout::GroupKey;
 use super::super::partitions::{NUM_PARTITIONS, PartitionScatter};
@@ -143,8 +143,6 @@ pub(crate) struct PendingDictPreAgg {
     compacted_accs: Vec<AccSlot>,
     /// Reusable per-compacted-group winning raw dictionary code for lazy `OnPair` `MIN`/`MAX`.
     best_codes: Vec<u32>,
-    /// Reusable byte scratch buffer for decoding winning `OnPair` `MIN`/`MAX` strings.
-    decode_buf: Vec<u8>,
 }
 
 impl PendingDictPreAgg {
@@ -172,7 +170,6 @@ impl PendingDictPreAgg {
             .saturating_add(self.raw_entries.capacity() * size_of::<(u32, u64, u32)>())
             .saturating_add(self.compacted_accs.capacity() * size_of::<AccSlot>())
             .saturating_add(self.best_codes.capacity() * size_of::<u32>())
-            .saturating_add(self.decode_buf.capacity())
     }
 
     /// Attempts to absorb `seg` into cross-segment L1 dictionary code-count
@@ -374,6 +371,7 @@ impl PendingDictPreAgg {
                     }
                 }
                 BorrowedDict::Compressed(comp) => {
+                    let cached_hashes = comp.entry_hashes();
                     for c in 0..dict_len {
                         let cnt = self.dict_counts[c];
                         if cnt == 0 {
@@ -385,9 +383,11 @@ impl PendingDictPreAgg {
                         self.active_codes.push(c32);
                         let (gs, h) = if all_valid || validity.value(c) {
                             let tok = comp.token_bytes_at(c);
+                            let h = cached_hashes
+                                .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                             (
                                 GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
-                                hash_opt_bytes(hasher, Some(tok)),
+                                h,
                             )
                         } else {
                             (GermanStr::NULL, null_hash)
@@ -418,15 +418,18 @@ impl PendingDictPreAgg {
                     }
                 }
                 BorrowedDict::Compressed(comp) => {
+                    let cached_hashes = comp.cached_hashes_if_ready();
                     for (aidx, &c32) in self.active_codes.iter().enumerate() {
                         let c = c32 as usize;
                         let cnt = self.dict_counts[c];
                         self.dict_counts[c] = 0;
                         let (gs, h) = if all_valid || validity.value(c) {
                             let tok = comp.token_bytes_at(c);
+                            let h = cached_hashes
+                                .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                             (
                                 GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
-                                hash_opt_bytes(hasher, Some(tok)),
+                                h,
                             )
                         } else {
                             (GermanStr::NULL, null_hash)
@@ -609,20 +612,39 @@ impl PendingDictPreAgg {
                             }
                         }
                     }
+                    let mut reserve_bytes = 0usize;
+                    let mut has_inline = false;
+                    for &winner in &self.best_codes {
+                        if winner != u32::MAX {
+                            let len = view.decoded_row_len(winner as usize);
+                            if len > INLINE_STR_MAX {
+                                reserve_bytes = reserve_bytes.saturating_add(len);
+                            } else if len > 0 {
+                                has_inline = true;
+                            }
+                        }
+                    }
+                    if null_best_code != u32::MAX {
+                        let len = view.decoded_row_len(null_best_code as usize);
+                        if len > INLINE_STR_MAX {
+                            reserve_bytes = reserve_bytes.saturating_add(len);
+                        } else if len > 0 {
+                            has_inline = true;
+                        }
+                    }
+                    if has_inline {
+                        reserve_bytes = reserve_bytes.saturating_add(INLINE_STR_MAX);
+                    }
+                    scratch.arena.reserve(reserve_bytes);
                     for (slot, &winner) in self.best_codes.iter().enumerate() {
                         if winner != u32::MAX {
-                            self.decode_buf.clear();
-                            view.decode_row_into(winner as usize, &mut self.decode_buf);
-                            let gs =
-                                GermanStr::from_bytes_in_arena(&self.decode_buf, scratch.arena);
+                            let gs = view.decode_row_into_arena(winner as usize, scratch.arena);
                             let (lo, hi) = gs.to_u64_pair();
                             self.compacted_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
                         }
                     }
                     if null_best_code != u32::MAX {
-                        self.decode_buf.clear();
-                        view.decode_row_into(null_best_code as usize, &mut self.decode_buf);
-                        let gs = GermanStr::from_bytes_in_arena(&self.decode_buf, scratch.arena);
+                        let gs = view.decode_row_into_arena(null_best_code as usize, scratch.arena);
                         let (lo, hi) = gs.to_u64_pair();
                         null_key_accs[ai] = AccSlot { lo, hi };
                     }
@@ -684,13 +706,20 @@ impl PendingDictPreAgg {
                 }
             }
             BorrowedDict::Compressed(comp) => {
+                let cached_hashes = if self.active_cids.len().saturating_mul(4) >= comp.len() {
+                    comp.entry_hashes()
+                } else {
+                    comp.cached_hashes_if_ready()
+                };
                 for (slot, &cid) in self.active_cids.iter().enumerate() {
                     let c = cid as usize;
                     let (gs, h) = if all_valid || validity.value(c) {
                         let tok = comp.token_bytes_at(c);
+                        let h = cached_hashes
+                            .map_or_else(|| hash_opt_bytes(hasher, Some(tok)), |hs| hs[c]);
                         (
                             GermanStr::from_compressed_dict_entry(tok, dict_slot, cid),
-                            hash_opt_bytes(hasher, Some(tok)),
+                            h,
                         )
                     } else {
                         (GermanStr::NULL, null_hash)

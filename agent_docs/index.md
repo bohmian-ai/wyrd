@@ -12,6 +12,10 @@ add detail without restating it.
 - [errors.md](errors.md): adding or changing an error a caller can see.
 - [agent-surfaces.md](agent-surfaces.md): MCP tools, CLI output, schemas,
   OpenAPI, or generated artifacts.
+- [experimental-design-implementation.md](experimental-design-implementation.md):
+  controlled ablation design, 8 mandatory implementation/review rules, 6-gate
+  verification protocol, and reproducible experiment logging for performance
+  and systems work.
 
 ## Directory rules
 

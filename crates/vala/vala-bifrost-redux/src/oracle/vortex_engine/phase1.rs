@@ -21,7 +21,9 @@ use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 
-use super::agg_state::{AccSlot, AggKind, ResolvedScatterCol, ScatterSpec, TypedScatterCol};
+use super::agg_state::{
+    AccSlot, AggKind, PreResolvedDictAgg, ResolvedScatterCol, ScatterSpec, TypedScatterCol,
+};
 use super::count_distinct::{
     DISTINCT_PARTITIONS, DistinctChunkAny, DistinctPartitionChunks, DistinctStreamAny,
     DistinctValKind, GroupKey,
@@ -30,7 +32,7 @@ use super::german_str::{
     BorrowedDict, GermanStr, HashedGermanStr, SharedBorrowedDicts, StrArena, StrStore,
     hash_opt_bytes, mix_u64, mix_u128, table_hash,
 };
-use super::key_layout::{FixedKeySchema, KeyLayout};
+use super::key_layout::KeyLayout;
 use super::unordered_limit::LockedKeys;
 use super::vector::{
     DecodedSegment, VortexColumn, WorkerScratch, read_dict_code, resolve_str_segment,
@@ -79,6 +81,22 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) dict_counts: Vec<u32>,
     /// Active dictionary codes touched in the current segment.
     pub(crate) active_codes: Vec<u32>,
+    /// Reusable resolved same-dict runs `(key, active_idx_opt, count)` for L1 co-pre-agg.
+    pub(crate) resolved_dict_runs: Vec<(HashedGermanStr, Option<usize>, u64)>,
+    /// Reusable pre-resolved per-aggregate dictionary values for L1 co-pre-agg.
+    pub(crate) pre_resolved_dict_aggs: Vec<PreResolvedDictAgg>,
+    /// Reusable `(u32, hash)` key buffer for `FixedU32` segments.
+    pub(crate) u32_khs: Vec<(u32, u64)>,
+    /// Reusable `(u64, hash)` key buffer for `FixedU64` segments.
+    pub(crate) u64_khs: Vec<(u64, u64)>,
+    /// Reusable `(u128, hash)` key buffer for `FixedU128` segments.
+    pub(crate) u128_khs: Vec<(u128, u64)>,
+    /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes` segments.
+    pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
+    /// Reusable `((u128, HashedGermanStr), hash)` key buffer for `FixedPlusStr` segments.
+    pub(crate) fixed_str_khs: Vec<((u128, HashedGermanStr), u64)>,
+    /// Reusable partition index buffer (`0..16`) for monomorphized Phase 1 column scatter.
+    pub(crate) part_indices: Vec<u8>,
     /// Pre-resolved segment scatter columns (initialized once from `ScatterSpec`).
     pub(crate) resolved_scatter: Vec<ResolvedScatterCol>,
     /// Lazily initialized Arrow `RowConverter` for `RowBytes` key layouts.
@@ -94,6 +112,16 @@ impl SegmentScratchBufs {
             .iter()
             .map(ResolvedScatterCol::allocated_bytes)
             .sum();
+        let pre_resolved_bytes: usize = self
+            .pre_resolved_dict_aggs
+            .capacity()
+            .saturating_mul(size_of::<PreResolvedDictAgg>())
+            .saturating_add(
+                self.pre_resolved_dict_aggs
+                    .iter()
+                    .map(PreResolvedDictAgg::allocated_bytes)
+                    .sum::<usize>(),
+            );
         (self.fixed_keys.capacity() * size_of::<u128>())
             .saturating_add(self.str_keys.capacity() * size_of::<(GermanStr, u64)>())
             .saturating_add(self.aux_str_buf.capacity() * size_of::<(GermanStr, u64)>())
@@ -104,6 +132,19 @@ impl SegmentScratchBufs {
             .saturating_add(self.seen_gen.capacity() * size_of::<u32>())
             .saturating_add(self.dict_counts.capacity() * size_of::<u32>())
             .saturating_add(self.active_codes.capacity() * size_of::<u32>())
+            .saturating_add(
+                self.resolved_dict_runs.capacity()
+                    * size_of::<(HashedGermanStr, Option<usize>, u64)>(),
+            )
+            .saturating_add(self.u32_khs.capacity() * size_of::<(u32, u64)>())
+            .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
+            .saturating_add(self.u128_khs.capacity() * size_of::<(u128, u64)>())
+            .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
+            .saturating_add(
+                self.fixed_str_khs.capacity() * size_of::<((u128, HashedGermanStr), u64)>(),
+            )
+            .saturating_add(self.part_indices.capacity())
+            .saturating_add(pre_resolved_bytes)
             .saturating_add(scatter_bytes)
     }
 
@@ -305,152 +346,6 @@ impl<K: GroupKey> Default for PartitionInput<K> {
     }
 }
 
-/// Number of slots in the fixed-size direct-mapped L2 Heavy-Hitter Cache (power of two).
-const L2_HH_SLOTS: usize = 16_384;
-/// Bitmask for indexing [`L2_HH_SLOTS`].
-const L2_HH_MASK: usize = L2_HH_SLOTS - 1;
-
-/// Execution mode for a worker's Phase 1 [`WorkerKeyState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Phase1Mode {
-    /// Initial L2-resident hash table (`<= PHASE1_L2_MAX_ENTRIES`), measuring
-    /// hit rate to select `HeavyHitter` vs `Scattered` on overflow.
-    L2Table,
-    /// Fixed-size 16,384-slot direct-mapped L2 Heavy-Hitter Cache for power-law
-    /// workloads (`>= 5%` hit rate during initial fill).
-    HeavyHitter,
-    /// Direct 16-way radix scatter for near-unique workloads (`< 5%` hit rate).
-    Scattered,
-}
-
-/// Fixed-size 16,384-slot direct-mapped L2 Heavy-Hitter Cache for power-law
-/// high-cardinality workloads.
-///
-/// Indexed by `(hash as usize) & L2_HH_MASK`: hits accumulate directly in L2
-/// in ~2 ns; collisions evict the displaced occupied slot to `flushed_parts[p]`
-/// and install the incoming key in its place.
-struct DirectMappedL2Cache<K: GroupKey> {
-    /// Occupancy byte per slot (`0` = empty, `1` = occupied).
-    occupied: Vec<u8>,
-    /// Key stored in each slot (valid only when `occupied[slot] != 0`).
-    keys: Vec<K>,
-    /// 64-bit hash stored in each slot (valid only when `occupied[slot] != 0`).
-    hashes: Vec<u64>,
-    /// Flat row-major accumulator slots (`L2_HH_SLOTS * num_aggs`).
-    accs: Vec<AccSlot>,
-    /// Number of aggregates per group.
-    num_aggs: usize,
-}
-
-impl<K: GroupKey> DirectMappedL2Cache<K> {
-    /// Allocates an empty 16,384-slot direct-mapped L2 Heavy-Hitter Cache.
-    fn new(aggs: &[AggKind]) -> Self {
-        let num_aggs = aggs.len();
-        let mut accs = Vec::with_capacity(L2_HH_SLOTS * num_aggs);
-        if num_aggs > 0 {
-            for _ in 0..L2_HH_SLOTS {
-                for kind in aggs {
-                    accs.push(AccSlot::init(kind));
-                }
-            }
-        }
-        Self {
-            occupied: vec![0u8; L2_HH_SLOTS],
-            keys: vec![K::default(); L2_HH_SLOTS],
-            hashes: vec![0u64; L2_HH_SLOTS],
-            accs,
-            num_aggs,
-        }
-    }
-
-    /// Estimates heap bytes retained by this fixed-size cache.
-    fn allocated_bytes(&self) -> usize {
-        self.occupied.capacity()
-            + self.keys.capacity() * size_of::<K>()
-            + self.hashes.capacity() * size_of::<u64>()
-            + self.accs.capacity() * size_of::<AccSlot>()
-    }
-
-    /// Probes `slot = (hash as usize) & L2_HH_MASK`. On a hit returns `slot`;
-    /// on a miss evicts any occupied displaced entry to `flushed_parts[p]` and
-    /// installs `(key, hash)` with freshly initialized accumulators.
-    #[inline]
-    fn probe_or_evict(
-        &mut self,
-        key: K,
-        hash: u64,
-        aggs: &[AggKind],
-        store: &StrStore<'_>,
-        flushed_parts: &mut [Vec<FlushedPart<K>>; NUM_PARTITIONS],
-    ) -> usize {
-        let slot = usize::try_from(hash & (L2_HH_MASK as u64)).expect("L2_HH_MASK fits in usize");
-        if self.occupied[slot] != 0 {
-            if self.hashes[slot] == hash && self.keys[slot].eq_key(key, store) {
-                return slot;
-            }
-            // Collision: evict displaced entry into its partition's flushed buffer.
-            let ev_hash = self.hashes[slot];
-            let ev_p = usize::try_from(ev_hash & ((NUM_PARTITIONS - 1) as u64))
-                .expect("partition index fits in usize");
-            if flushed_parts[ev_p].is_empty() {
-                flushed_parts[ev_p].push(FlushedPart {
-                    keys: Vec::new(),
-                    accs: Vec::new(),
-                });
-            }
-            let dst = flushed_parts[ev_p].last_mut().expect("non-empty");
-            dst.keys.push(self.keys[slot]);
-            if self.num_aggs > 0 {
-                let base = slot * self.num_aggs;
-                dst.accs
-                    .extend_from_slice(&self.accs[base..base + self.num_aggs]);
-                for (ai, kind) in aggs.iter().enumerate() {
-                    self.accs[base + ai] = AccSlot::init(kind);
-                }
-            }
-            self.keys[slot] = key;
-            self.hashes[slot] = hash;
-            return slot;
-        }
-        self.occupied[slot] = 1;
-        self.keys[slot] = key;
-        self.hashes[slot] = hash;
-        if self.num_aggs > 0 {
-            let base = slot * self.num_aggs;
-            for (ai, kind) in aggs.iter().enumerate() {
-                self.accs[base + ai] = AccSlot::init(kind);
-            }
-        }
-        slot
-    }
-
-    /// Drains all occupied slots into `flushed_parts` at worker completion.
-    fn drain_to_parts(&mut self, flushed_parts: &mut [Vec<FlushedPart<K>>; NUM_PARTITIONS]) {
-        for slot in 0..L2_HH_SLOTS {
-            if self.occupied[slot] == 0 {
-                continue;
-            }
-            let h = self.hashes[slot];
-            let p = usize::try_from(h & ((NUM_PARTITIONS - 1) as u64))
-                .expect("partition index fits in usize");
-            if flushed_parts[p].is_empty() {
-                flushed_parts[p].push(FlushedPart {
-                    keys: Vec::new(),
-                    accs: Vec::new(),
-                });
-            }
-            let dst = flushed_parts[p].last_mut().expect("non-empty");
-            dst.keys.push(self.keys[slot]);
-            if self.num_aggs > 0 {
-                let base = slot * self.num_aggs;
-                dst.accs
-                    .extend_from_slice(&self.accs[base..base + self.num_aggs]);
-            }
-            self.occupied[slot] = 0;
-        }
-    }
-}
-
 /// Worker-local Phase 1 state for a generic [`GroupKey`] `K`.
 pub(crate) struct WorkerKeyState<K: GroupKey> {
     /// Single L2-resident pre-aggregation table (`<= PHASE1_L2_MAX_ENTRIES`).
@@ -458,16 +353,11 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     l2_keys: Vec<K>,
     l2_hashes: Vec<u64>,
     l2_accs: Vec<AccSlot>,
-    /// Probe/hit counters during initial `l2_table` fill for adaptive mode selection.
-    l2_probes: u64,
-    l2_hits: u64,
     /// 1-register consecutive-key RLE `(last_key, last_slot)`.
     rle_last: Option<(K, usize)>,
-    /// Current Phase 1 execution mode (`L2Table`, `HeavyHitter`, or `Scattered`).
-    mode: Phase1Mode,
-    /// Optional 16,384-slot direct-mapped L2 Heavy-Hitter Cache (allocated only in `HeavyHitter` mode).
-    hh_cache: Option<Box<DirectMappedL2Cache<K>>>,
-    /// Pre-aggregated flushed chunks per partition (populated when L2 overflows, evicts, or finishes).
+    /// Whether this worker has overflowed L2 and is now scattering to 16 partitions.
+    scattered_mode: bool,
+    /// Pre-aggregated flushed chunks per partition (populated when L2 overflows or finishes).
     flushed_parts: [Vec<FlushedPart<K>>; NUM_PARTITIONS],
     /// 16 L1/TLB-resident raw scatter streams.
     scatter_parts: [PartitionScatter<K>; NUM_PARTITIONS],
@@ -505,11 +395,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             l2_keys: Vec::new(),
             l2_hashes: Vec::new(),
             l2_accs: Vec::new(),
-            l2_probes: 0,
-            l2_hits: 0,
             rle_last: None,
-            mode: Phase1Mode::L2Table,
-            hh_cache: None,
+            scattered_mode: false,
             flushed_parts: std::array::from_fn(|_| Vec::new()),
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
             distinct_streams,
@@ -523,10 +410,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             + self.l2_keys.capacity() * size_of::<K>()
             + self.l2_hashes.capacity() * size_of::<u64>()
             + self.l2_accs.capacity() * size_of::<AccSlot>();
-        let hh = self
-            .hh_cache
-            .as_deref()
-            .map_or(0, DirectMappedL2Cache::allocated_bytes);
         let flushed: usize = self
             .flushed_parts
             .iter()
@@ -543,22 +426,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .iter()
             .map(DistinctStreamAny::allocated_bytes)
             .sum();
-        l2.saturating_add(hh)
-            .saturating_add(flushed)
+        l2.saturating_add(flushed)
             .saturating_add(scatter)
             .saturating_add(distinct)
-    }
-
-    /// Transitions out of `L2Table` mode on overflow: flushes `l2_table` and
-    /// selects `Scattered` (`< 5%` hit rate) or `HeavyHitter` (`>= 5%` hit rate).
-    fn on_l2_overflow(&mut self, aggs: &[AggKind]) {
-        self.flush_l2_to_parts();
-        if self.l2_hits.saturating_mul(20) < self.l2_probes {
-            self.mode = Phase1Mode::Scattered;
-        } else {
-            self.hh_cache = Some(Box::new(DirectMappedL2Cache::new(aggs)));
-            self.mode = Phase1Mode::HeavyHitter;
-        }
     }
 
     /// Ingests an entire segment of `(key, hash)` pairs, hoisting `COUNT(DISTINCT)`
@@ -588,9 +458,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
             )?;
         }
 
-        // 2. Process rows in L2Table mode until segment ends or L2 overflows.
+        // 2. Process rows in L2 mode until segment ends or L2 overflows.
         let mut start_row = 0usize;
-        if self.mode == Phase1Mode::L2Table {
+        if !self.scattered_mode {
             for (r, &(key, hash)) in keys_and_hashes.iter().enumerate() {
                 let slot_idx =
                     self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
@@ -602,38 +472,18 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
                 start_row = r + 1;
                 if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
-                    self.on_l2_overflow(aggs);
+                    self.flush_l2_to_parts(false);
+                    self.scattered_mode = true;
                     break;
                 }
             }
-            if self.mode == Phase1Mode::L2Table || start_row >= keys_and_hashes.len() {
+            if !self.scattered_mode || start_row >= keys_and_hashes.len() {
                 return Ok(());
             }
         }
 
-        // 2b. Fixed-size 16K direct-mapped L2 Heavy-Hitter Cache mode.
-        if self.mode == Phase1Mode::HeavyHitter {
-            let hh = self
-                .hh_cache
-                .as_deref_mut()
-                .expect("hh_cache initialized in HeavyHitter mode");
-            for (offset, &(key, hash)) in keys_and_hashes[start_row..].iter().enumerate() {
-                let r = start_row + offset;
-                let slot = {
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    hh.probe_or_evict(key, hash, aggs, &store, &mut self.flushed_parts)
-                };
-                if self.num_aggs > 0 {
-                    let base = slot * self.num_aggs;
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        hh.accs[base + ai].update_from_segment(kind, seg, r, scratch)?;
-                    }
-                }
-            }
-            return Ok(());
-        }
-
-        // 3. Scattered mode: resolve all scatter columns ONCE per segment!
+        // 3. Scattered mode: resolve all scatter columns ONCE per segment and
+        //    scatter each column with a single hoisted variant + nullability loop!
         if scatter_spec.cols.is_empty() {
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
             for &(key, hash) in &keys_and_hashes[start_row..] {
@@ -655,71 +505,55 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
         } else {
             bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
-            for (offset, &(key, hash)) in keys_and_hashes[start_row..].iter().enumerate() {
-                let r = start_row + offset;
-                let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
-                    .expect("partition index fits in usize");
-                let part = &mut self.scatter_parts[p];
-                part.keys.push(key);
-                for (ci, col) in part.cols.iter_mut().enumerate() {
-                    col.push_from_resolved(&bufs.resolved_scatter[ci], r);
-                }
+            let tail = &keys_and_hashes[start_row..];
+            bufs.part_indices.clear();
+            bufs.part_indices.reserve(tail.len());
+            for &(key, hash) in tail {
+                let p = u8::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+                    .expect("partition index fits in u8");
+                bufs.part_indices.push(p);
+                self.scatter_parts[usize::from(p)].keys.push(key);
+            }
+            for (ci, resolved) in bufs.resolved_scatter.iter().enumerate() {
+                resolved.scatter_by_indices(
+                    start_row,
+                    &bufs.part_indices,
+                    &mut self.scatter_parts,
+                    ci,
+                );
             }
         }
         Ok(())
     }
 
-    /// Ingests one pre-aggregated dictionary code run `(key, hash, code, count)`
-    /// into the worker's L2 table (flushing to `flushed_parts` if L2 fills),
-    /// updating every aggregate slot from the same dictionary at `code`.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
-    pub(crate) fn ingest_same_dict_code_run(
+    /// Ingests one pre-aggregated dictionary code run `(key, hash, active_idx, count)`
+    /// into the worker's L2 table (reusing L2 allocations on flush), updating every
+    /// aggregate slot from `pre_resolved` with zero per-code dictionary lookups.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal hot-path pre-resolved dict co-pre-agg helper"
+    )]
+    pub(crate) fn ingest_pre_resolved_dict_run(
         &mut self,
         key_hash: (K, u64),
-        code: Option<usize>,
+        active_idx: Option<usize>,
         count: u64,
-        seg: &DecodedSegment,
         aggs: &[AggKind],
-        scratch: &mut WorkerScratch<'_>,
-    ) -> DataFusionResult<()> {
+        pre_resolved: &[PreResolvedDictAgg],
+        dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) {
         let (key, hash) = key_hash;
         if count == 0 {
-            return Ok(());
+            return;
         }
-        if self.mode == Phase1Mode::HeavyHitter {
-            let hh = self
-                .hh_cache
-                .as_deref_mut()
-                .expect("hh_cache initialized in HeavyHitter mode");
-            let slot = {
-                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                hh.probe_or_evict(key, hash, aggs, &store, &mut self.flushed_parts)
-            };
-            if self.num_aggs > 0 {
-                let base = slot * self.num_aggs;
-                if let Some(c) = code {
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        hh.accs[base + ai].update_from_dict_entry(kind, seg, c, count, scratch)?;
-                    }
-                } else {
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        if matches!(kind, AggKind::CountStar) {
-                            hh.accs[base + ai].add_count(count);
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let slot_idx = self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+        let slot_idx = self.l2_get_or_insert(key, hash, aggs, dicts, arena);
         if self.num_aggs > 0 {
             let base = slot_idx * self.num_aggs;
-            if let Some(c) = code {
-                for (ai, kind) in aggs.iter().enumerate() {
-                    self.l2_accs[base + ai].update_from_dict_entry(kind, seg, c, count, scratch)?;
+            if let Some(aidx) = active_idx {
+                let store = StrStore::single(dicts, arena.as_slice());
+                for (ai, pre) in pre_resolved.iter().enumerate() {
+                    self.l2_accs[base + ai].update_from_pre_resolved_dict(pre, aidx, count, &store);
                 }
             } else {
                 // Null dictionary code: only CountStar increments; all other aggs ignore NULL.
@@ -731,13 +565,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
         }
         if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
-            if self.mode == Phase1Mode::L2Table {
-                self.on_l2_overflow(aggs);
-            } else {
-                self.flush_l2_to_parts();
-            }
+            self.flush_l2_to_parts(true);
         }
-        Ok(())
     }
 
     /// Ingests a pre-aggregated run `(key, hash, count)` for count-star / empty
@@ -755,36 +584,19 @@ impl<K: GroupKey> WorkerKeyState<K> {
         if count == 0 {
             return;
         }
-        match self.mode {
-            Phase1Mode::L2Table => {
-                let slot_idx = self.l2_get_or_insert(key, hash, aggs, dicts, arena);
-                if self.num_aggs > 0 {
-                    let base = slot_idx * self.num_aggs;
-                    for ai in 0..self.num_aggs {
-                        self.l2_accs[base + ai].add_count(count);
-                    }
+        if !self.scattered_mode {
+            let slot_idx = self.l2_get_or_insert(key, hash, aggs, dicts, arena);
+            if self.num_aggs > 0 {
+                let base = slot_idx * self.num_aggs;
+                for ai in 0..self.num_aggs {
+                    self.l2_accs[base + ai].add_count(count);
                 }
-                if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
-                    self.on_l2_overflow(aggs);
-                }
-                return;
             }
-            Phase1Mode::HeavyHitter => {
-                let hh = self
-                    .hh_cache
-                    .as_deref_mut()
-                    .expect("hh_cache initialized in HeavyHitter mode");
-                let store = StrStore::single(dicts, arena.as_slice());
-                let slot = hh.probe_or_evict(key, hash, aggs, &store, &mut self.flushed_parts);
-                if self.num_aggs > 0 {
-                    let base = slot * self.num_aggs;
-                    for ai in 0..self.num_aggs {
-                        hh.accs[base + ai].add_count(count);
-                    }
-                }
-                return;
+            if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                self.flush_l2_to_parts(false);
+                self.scattered_mode = true;
             }
-            Phase1Mode::Scattered => {}
+            return;
         }
         let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
             .expect("partition index fits in usize");
@@ -815,39 +627,20 @@ impl<K: GroupKey> WorkerKeyState<K> {
         let (seg, row) = seg_row;
         let (aggs, scatter_spec) = aggs_spec;
 
-        match self.mode {
-            Phase1Mode::L2Table => {
-                let slot_idx =
-                    self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
-                if self.num_aggs > 0 {
-                    let base = slot_idx * self.num_aggs;
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        self.l2_accs[base + ai].update_from_segment(kind, seg, row, scratch)?;
-                    }
+        if !self.scattered_mode {
+            let slot_idx =
+                self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+            if self.num_aggs > 0 {
+                let base = slot_idx * self.num_aggs;
+                for (ai, kind) in aggs.iter().enumerate() {
+                    self.l2_accs[base + ai].update_from_segment(kind, seg, row, scratch)?;
                 }
-                if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
-                    self.on_l2_overflow(aggs);
-                }
-                return Ok(());
             }
-            Phase1Mode::HeavyHitter => {
-                let hh = self
-                    .hh_cache
-                    .as_deref_mut()
-                    .expect("hh_cache initialized in HeavyHitter mode");
-                let slot = {
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    hh.probe_or_evict(key, hash, aggs, &store, &mut self.flushed_parts)
-                };
-                if self.num_aggs > 0 {
-                    let base = slot * self.num_aggs;
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        hh.accs[base + ai].update_from_segment(kind, seg, row, scratch)?;
-                    }
-                }
-                return Ok(());
+            if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                self.flush_l2_to_parts(false);
+                self.scattered_mode = true;
             }
-            Phase1Mode::Scattered => {}
+            return Ok(());
         }
 
         let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
@@ -888,12 +681,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
         dicts: &[BorrowedDict],
         arena: &StrArena,
     ) -> usize {
-        self.l2_probes = self.l2_probes.saturating_add(1);
         let store = StrStore::single(dicts, arena.as_slice());
         if let Some((last_k, last_slot)) = self.rle_last
             && last_k.eq_key(key, &store)
         {
-            self.l2_hits = self.l2_hits.saturating_add(1);
             return last_slot;
         }
         let th = table_hash(hash);
@@ -915,8 +706,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
             for kind in aggs {
                 self.l2_accs.push(AccSlot::init(kind));
             }
-        } else {
-            self.l2_hits = self.l2_hits.saturating_add(1);
         }
         let slot = idx as usize;
         self.rle_last = Some((key, slot));
@@ -924,7 +713,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Flushes the worker's L2 table into per-partition [`FlushedPart`] chunks.
-    fn flush_l2_to_parts(&mut self) {
+    ///
+    /// When `keep_alloc` is `true`, retains the L2 table and vector capacities
+    /// via `.clear()` so repeated L2 flushes avoid reallocation churn.
+    fn flush_l2_to_parts(&mut self, keep_alloc: bool) {
         if self.l2_keys.is_empty() {
             return;
         }
@@ -948,27 +740,24 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 self.flushed_parts[p].push(chunk);
             }
         }
-        self.l2_table = FlatTagTable::new();
-        self.l2_keys = Vec::new();
-        self.l2_hashes = Vec::new();
-        self.l2_accs = Vec::new();
-        self.rle_last = None;
-    }
-
-    /// Flushes `l2_table` and drains `hh_cache` into `flushed_parts` so any
-    /// capacity growth is accounted in [`Self::allocated_bytes`] before final
-    /// Phase 1 memory reservation sync.
-    pub(crate) fn drain_l2_caches(&mut self) {
-        self.flush_l2_to_parts();
-        if let Some(mut hh) = self.hh_cache.take() {
-            hh.drain_to_parts(&mut self.flushed_parts);
+        if keep_alloc {
+            self.l2_table.clear();
+            self.l2_keys.clear();
+            self.l2_hashes.clear();
+            self.l2_accs.clear();
+        } else {
+            self.l2_table = FlatTagTable::new();
+            self.l2_keys = Vec::new();
+            self.l2_hashes = Vec::new();
+            self.l2_accs = Vec::new();
         }
+        self.rle_last = None;
     }
 
     /// Flushes any remaining L2 entries, tags all arena-backed [`GermanStr`]s with
     /// `worker_idx`, and returns the 16-partition chunks for Phase 2 handoff.
     pub(crate) fn finish(mut self, worker_idx: u16, aggs: &[AggKind]) -> FinishedWorkerParts<K> {
-        self.drain_l2_caches();
+        self.flush_l2_to_parts(false);
         for part_chunks in &mut self.flushed_parts {
             for chunk in part_chunks.iter_mut() {
                 for k in &mut chunk.keys {
@@ -1033,6 +822,24 @@ pub(crate) enum WorkerState {
 }
 
 impl WorkerState {
+    /// Flushes any remaining L2 pre-aggregation tables into partitioned `flushed_parts`
+    /// and releases L2 heap buffers so `allocated_bytes()` matches the handoff state.
+    pub(crate) fn flush_l2(&mut self) {
+        match self {
+            Self::Empty { .. } | Self::Locked { .. } => {}
+            Self::FixedU32(s) => s.flush_l2_to_parts(false),
+            Self::FixedU64(s) => s.flush_l2_to_parts(false),
+            Self::FixedU128(s) => s.flush_l2_to_parts(false),
+            Self::GermanStr(s) => s.flush_l2_to_parts(false),
+            Self::FixedPlusStr { main, empty_str } => {
+                main.flush_l2_to_parts(false);
+                if let Some(es) = empty_str.as_mut() {
+                    es.flush_l2_to_parts(false);
+                }
+            }
+        }
+    }
+
     /// Creates a new worker state matching `layout`, `aggs`, `scatter_spec`, and
     /// optional `locked_keys`.
     pub(crate) fn new(
@@ -1089,25 +896,6 @@ impl WorkerState {
                 main: WorkerKeyState::new(aggs, scatter_spec, false),
                 empty_str: None,
             },
-        }
-    }
-
-    /// Drains any L2 hash tables and direct-mapped heavy-hitter caches into
-    /// `flushed_parts` so final memory reservation sync accounts for drained
-    /// partition buffer capacities before Phase 2 starts.
-    pub(crate) fn drain_l2_caches(&mut self) {
-        match self {
-            Self::FixedU32(s) => s.drain_l2_caches(),
-            Self::FixedU64(s) => s.drain_l2_caches(),
-            Self::FixedU128(s) => s.drain_l2_caches(),
-            Self::GermanStr(s) => s.drain_l2_caches(),
-            Self::FixedPlusStr { main, empty_str } => {
-                main.drain_l2_caches();
-                if let Some(es) = empty_str.as_deref_mut() {
-                    es.drain_l2_caches();
-                }
-            }
-            Self::Empty { .. } | Self::Locked { .. } => {}
         }
     }
 
@@ -1173,21 +961,57 @@ impl WorkerState {
                 }
             }
             (Self::FixedU32(state), KeyLayout::FixedU32(schema)) => {
-                ingest_fixed_segment(state, schema, seg, aggs, scatter_spec, scratch, bufs, |w| {
+                schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+                let mut khs = std::mem::take(&mut bufs.u32_khs);
+                khs.clear();
+                khs.reserve(bufs.fixed_keys.len());
+                for &w in &bufs.fixed_keys {
                     let k = u32::try_from(w).expect("FixedU32 fits in u32");
-                    (k, mix_u64(u64::from(k)))
-                })?;
+                    khs.push((k, mix_u64(u64::from(k))));
+                }
+                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                bufs.u32_khs = khs;
+                res?;
             }
             (Self::FixedU64(state), KeyLayout::FixedU64(schema)) => {
-                ingest_fixed_segment(state, schema, seg, aggs, scatter_spec, scratch, bufs, |w| {
+                schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+                let mut khs = std::mem::take(&mut bufs.u64_khs);
+                khs.clear();
+                khs.reserve(bufs.fixed_keys.len());
+                for &w in &bufs.fixed_keys {
                     let k = u64::try_from(w).expect("FixedU64 fits in u64");
-                    (k, mix_u64(k))
-                })?;
+                    khs.push((k, mix_u64(k)));
+                }
+                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                bufs.u64_khs = khs;
+                res?;
             }
             (Self::FixedU128(state), KeyLayout::FixedU128(schema)) => {
-                ingest_fixed_segment(state, schema, seg, aggs, scatter_spec, scratch, bufs, |k| {
-                    (k, super::german_str::mix_u128(k))
-                })?;
+                schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+                let mut khs = std::mem::take(&mut bufs.u128_khs);
+                khs.clear();
+                khs.reserve(bufs.fixed_keys.len());
+                for &k in &bufs.fixed_keys {
+                    khs.push((k, super::german_str::mix_u128(k)));
+                }
+                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                bufs.u128_khs = khs;
+                res?;
             }
             (Self::GermanStr(state), KeyLayout::GermanStr(schema)) => {
                 // Fast L1 dict-code pre-aggregation (both CountStar-only and Same-Dict
@@ -1241,28 +1065,32 @@ impl WorkerState {
                                     }
                                 }
                             }
-                            let mut resolved_runs: Vec<(HashedGermanStr, Option<usize>, u64)> =
-                                Vec::with_capacity(bufs.active_codes.len() + 1);
+                            bufs.resolved_dict_runs.clear();
+                            bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
                             {
                                 let cached = scratch.get_or_decode_str(values)?;
-                                for &c32 in &bufs.active_codes {
+                                for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
                                     let c = c32 as usize;
                                     let cnt = u64::from(bufs.dict_counts[c]);
                                     bufs.dict_counts[c] = 0;
                                     let (gs, h) = cached.resolve(c, hasher);
-                                    resolved_runs.push((HashedGermanStr::new(gs, h), Some(c), cnt));
+                                    bufs.resolved_dict_runs.push((
+                                        HashedGermanStr::new(gs, h),
+                                        Some(aidx),
+                                        cnt,
+                                    ));
                                 }
                             }
                             if null_count > 0 {
                                 let nh = hash_opt_bytes(hasher, None);
-                                resolved_runs.push((
+                                bufs.resolved_dict_runs.push((
                                     HashedGermanStr::new(GermanStr::NULL, nh),
                                     None,
                                     null_count,
                                 ));
                             }
                             if is_count_star_only {
-                                for (hk, _, cnt) in resolved_runs {
+                                for &(hk, _, cnt) in &bufs.resolved_dict_runs {
                                     state.ingest_count_run(
                                         hk,
                                         hk.hash,
@@ -1273,15 +1101,28 @@ impl WorkerState {
                                     );
                                 }
                             } else {
-                                for (hk, code_opt, cnt) in resolved_runs {
-                                    state.ingest_same_dict_code_run(
+                                bufs.pre_resolved_dict_aggs.clear();
+                                bufs.pre_resolved_dict_aggs.reserve(aggs.len());
+                                for kind in aggs {
+                                    bufs.pre_resolved_dict_aggs.push(
+                                        PreResolvedDictAgg::resolve_for_codes(
+                                            kind,
+                                            seg,
+                                            &bufs.active_codes,
+                                            scratch,
+                                        )?,
+                                    );
+                                }
+                                for &(hk, aidx_opt, cnt) in &bufs.resolved_dict_runs {
+                                    state.ingest_pre_resolved_dict_run(
                                         (hk, hk.hash),
-                                        code_opt,
+                                        aidx_opt,
                                         cnt,
-                                        seg,
                                         aggs,
-                                        scratch,
-                                    )?;
+                                        &bufs.pre_resolved_dict_aggs,
+                                        scratch.local_dicts,
+                                        scratch.arena,
+                                    );
                                 }
                             }
                             return Ok(());
@@ -1294,12 +1135,15 @@ impl WorkerState {
                     scratch,
                     &mut bufs.str_keys,
                 )?;
-                let khs: Vec<(HashedGermanStr, u64)> = bufs
-                    .str_keys
-                    .iter()
-                    .map(|&(gs, h)| (HashedGermanStr::new(gs, h), h))
-                    .collect();
-                state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs)?;
+                let mut khs = std::mem::take(&mut bufs.str_khs);
+                khs.clear();
+                khs.reserve(bufs.str_keys.len());
+                for &(gs, h) in &bufs.str_keys {
+                    khs.push((HashedGermanStr::new(gs, h), h));
+                }
+                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                bufs.str_khs = khs;
+                res?;
             }
             (Self::GermanStr(state), KeyLayout::RowBytes(schema)) => {
                 let converter = if let Some(c) = bufs.row_converter.as_ref() {
@@ -1309,15 +1153,17 @@ impl WorkerState {
                     bufs.row_converter.as_ref().expect("just initialized")
                 };
                 let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
-                let khs: Vec<(HashedGermanStr, u64)> = keys
-                    .into_iter()
-                    .map(|gs| {
-                        let h = StrStore::single(&[], scratch.arena.as_slice())
-                            .hash_with(gs, scratch.hasher);
-                        (HashedGermanStr::new(gs, h), h)
-                    })
-                    .collect();
-                state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs)?;
+                let mut khs = std::mem::take(&mut bufs.str_khs);
+                khs.clear();
+                khs.reserve(keys.len());
+                let empty_store = StrStore::single(&[], scratch.arena.as_slice());
+                for gs in keys {
+                    let h = empty_store.hash_with(gs, scratch.hasher);
+                    khs.push((HashedGermanStr::new(gs, h), h));
+                }
+                let res = state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                bufs.str_khs = khs;
+                res?;
             }
             (Self::FixedPlusStr { main, empty_str }, KeyLayout::FixedPlusStr(schema)) => {
                 schema.fixed_schema.pack_segment_u128(
@@ -1424,15 +1270,19 @@ impl WorkerState {
                         }
                     }
                 } else {
-                    let khs: Vec<((u128, HashedGermanStr), u64)> = (0..seg.len)
-                        .map(|r| {
-                            let fixed = bufs.fixed_keys[r];
-                            let (gs, sh) = bufs.str_keys[r];
-                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                            ((fixed, HashedGermanStr::new(gs, sh)), h)
-                        })
-                        .collect();
-                    main.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs)?;
+                    let mut khs = std::mem::take(&mut bufs.fixed_str_khs);
+                    khs.clear();
+                    khs.reserve(seg.len);
+                    for r in 0..seg.len {
+                        let fixed = bufs.fixed_keys[r];
+                        let (gs, sh) = bufs.str_keys[r];
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
+                    }
+                    let res =
+                        main.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs);
+                    bufs.fixed_str_khs = khs;
+                    res?;
                 }
             }
             (Self::Locked { locked, accs, seen }, _) => {
@@ -1502,26 +1352,6 @@ fn prim_data_ptr(arr: &vortex::array::arrays::PrimitiveArray) -> usize {
         PType::I64 => arr.as_slice::<i64>().as_ptr() as usize,
         _ => 0,
     }
-}
-
-/// Shared segment-level ingestion helper for `FixedU32`, `FixedU64`, and `FixedU128`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal generic helper over fixed-width key layouts"
-)]
-fn ingest_fixed_segment<K: GroupKey>(
-    state: &mut WorkerKeyState<K>,
-    schema: &FixedKeySchema,
-    seg: &DecodedSegment,
-    aggs: &[AggKind],
-    scatter_spec: &ScatterSpec,
-    scratch: &mut WorkerScratch<'_>,
-    bufs: &mut SegmentScratchBufs,
-    map_word: impl Fn(u128) -> (K, u64),
-) -> DataFusionResult<()> {
-    schema.pack_segment_u128(seg, scratch.dict_cache, scratch.ctx, &mut bufs.fixed_keys)?;
-    let khs: Vec<(K, u64)> = bufs.fixed_keys.iter().map(|&w| map_word(w)).collect();
-    state.ingest_segment_rows(&khs, seg, aggs, scatter_spec, scratch, bufs)
 }
 
 /// Ingests one segment in locked-key semi-join mode (`LIMIT K`), resolving keys

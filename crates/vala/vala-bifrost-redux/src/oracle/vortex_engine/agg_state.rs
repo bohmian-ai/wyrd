@@ -207,6 +207,218 @@ impl AggKind {
 /// Compact 16-byte accumulator state slot for one `(group, aggregate)` pair.
 ///
 /// Encoding by [`AggKind`]:
+/// Pre-resolved aggregate input values for the active dictionary codes of one
+/// segment in same-dict co-pre-aggregation.
+///
+/// Built once per aggregate per segment outside the `active_codes` loop so
+/// inner accumulation performs zero `WorkerScratch` or `DictValuesCache`
+/// lookups and zero `ahash` calls for `MIN`/`MAX` byte accumulators.
+pub(crate) enum PreResolvedDictAgg {
+    /// `COUNT(*)`.
+    CountStar,
+    /// `COUNT(col)`: `1` when dictionary entry is valid, `0` when `NULL`.
+    CountValid(Vec<u8>),
+    /// `SUM(col)` as `i64`.
+    SumI64(Vec<Option<i64>>),
+    /// `SUM(col)` as `u64`.
+    SumU64(Vec<Option<u64>>),
+    /// `SUM(col)` as `f64`.
+    SumF64(Vec<Option<f64>>),
+    /// `AVG(col)` as `f64`.
+    AvgF64(Vec<Option<f64>>),
+    /// `MIN`/`MAX(col)` as `i64`.
+    MinMaxI64 {
+        /// `true` for `MIN`, `false` for `MAX`.
+        is_min: bool,
+        /// Per-active-code values.
+        vals: Vec<Option<i64>>,
+    },
+    /// `MIN`/`MAX(col)` as `u64`.
+    MinMaxU64 {
+        /// `true` for `MIN`, `false` for `MAX`.
+        is_min: bool,
+        /// Per-active-code values.
+        vals: Vec<Option<u64>>,
+    },
+    /// `MIN`/`MAX(col)` as `f64`.
+    MinMaxF64 {
+        /// `true` for `MIN`, `false` for `MAX`.
+        is_min: bool,
+        /// Per-active-code values.
+        vals: Vec<Option<f64>>,
+    },
+    /// `MIN`/`MAX(col)` over UTF-8/binary strings (`GermanStr::NULL` for nulls, zero hashing).
+    MinMaxBytes {
+        /// `true` for `MIN`, `false` for `MAX`.
+        is_min: bool,
+        /// Per-active-code [`GermanStr`] handles.
+        vals: Vec<GermanStr>,
+    },
+    /// Aggregate handled outside the dict co-pre-agg path (`CountDistinct`).
+    NoOp,
+}
+
+impl PreResolvedDictAgg {
+    /// Estimates heap bytes retained by this pre-resolved dictionary buffer.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::CountStar | Self::NoOp => 0,
+            Self::CountValid(v) => v.capacity(),
+            Self::SumI64(v) | Self::MinMaxI64 { vals: v, .. } => {
+                v.capacity() * size_of::<Option<i64>>()
+            }
+            Self::SumU64(v) | Self::MinMaxU64 { vals: v, .. } => {
+                v.capacity() * size_of::<Option<u64>>()
+            }
+            Self::SumF64(v) | Self::AvgF64(v) | Self::MinMaxF64 { vals: v, .. } => {
+                v.capacity() * size_of::<Option<f64>>()
+            }
+            Self::MinMaxBytes { vals: v, .. } => v.capacity() * size_of::<GermanStr>(),
+        }
+    }
+
+    /// Resolves `kind`'s dictionary column ONCE for all `active_codes` in `seg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn resolve_for_codes(
+        kind: &AggKind,
+        seg: &DecodedSegment,
+        active_codes: &[u32],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<Self> {
+        let k = active_codes.len();
+        match kind {
+            AggKind::CountStar => Ok(Self::CountStar),
+            AggKind::CountDistinct { .. } => Ok(Self::NoOp),
+            AggKind::Count { proj_col, .. } => {
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(Self::NoOp);
+                };
+                let mut valid = Vec::with_capacity(k);
+                if matches!(
+                    values.dtype(),
+                    vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
+                ) {
+                    let cached = scratch.get_or_decode_str(values)?;
+                    for &c in active_codes {
+                        valid.push(u8::from(cached.is_valid(c as usize)));
+                    }
+                } else {
+                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                    for &c in active_codes {
+                        valid.push(u8::from(cached.is_valid(c as usize)));
+                    }
+                }
+                Ok(Self::CountValid(valid))
+            }
+            AggKind::Sum {
+                proj_col,
+                output_type,
+                ..
+            } => {
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(Self::NoOp);
+                };
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                match output_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_f64(c as usize));
+                        }
+                        Ok(Self::SumF64(vals))
+                    }
+                    DataType::UInt64 => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_u64(c as usize));
+                        }
+                        Ok(Self::SumU64(vals))
+                    }
+                    _ => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_i64(c as usize));
+                        }
+                        Ok(Self::SumI64(vals))
+                    }
+                }
+            }
+            AggKind::Avg { proj_col, .. } => {
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(Self::NoOp);
+                };
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                let mut vals = Vec::with_capacity(k);
+                for &c in active_codes {
+                    vals.push(cached.get_f64(c as usize));
+                }
+                Ok(Self::AvgF64(vals))
+            }
+            AggKind::Min {
+                proj_col,
+                data_type,
+            }
+            | AggKind::Max {
+                proj_col,
+                data_type,
+            } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(Self::NoOp);
+                };
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                match data_type {
+                    DataType::Float32 | DataType::Float64 => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_f64(c as usize));
+                        }
+                        Ok(Self::MinMaxF64 { is_min, vals })
+                    }
+                    DataType::UInt64 => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_u64(c as usize));
+                        }
+                        Ok(Self::MinMaxU64 { is_min, vals })
+                    }
+                    _ => {
+                        let mut vals = Vec::with_capacity(k);
+                        for &c in active_codes {
+                            vals.push(cached.get_i64(c as usize));
+                        }
+                        Ok(Self::MinMaxI64 { is_min, vals })
+                    }
+                }
+            }
+            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(Self::NoOp);
+                };
+                let cached = scratch.get_or_decode_str(values)?;
+                let mut vals = Vec::with_capacity(k);
+                for &c in active_codes {
+                    vals.push(cached.get_german_str(c as usize));
+                }
+                Ok(Self::MinMaxBytes { is_min, vals })
+            }
+        }
+    }
+}
+
+/// Fixed 16-byte accumulator slot shared by Phase 1 L2 tables, Phase 2 tables,
+/// and `FlushedPart` chunks.
+///
 /// - `CountStar` / `Count` / `CountDistinct`: `lo = count as u64`, `hi = 0`.
 /// - `Sum` (signed/unsigned int): `lo = sum bits`, `hi = has_val as u64`.
 /// - `Sum` (float): `lo = sum.to_bits()`, `hi = has_val as u64`.
@@ -450,127 +662,75 @@ impl AccSlot {
         Ok(())
     }
 
-    /// Updates this slot with a pre-aggregated dictionary value at index `code`
-    /// occurring `run_len` times (used by Same-Dict Co-Pre-Aggregation in Phase 1).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    /// Updates this slot from a pre-resolved [`PreResolvedDictAgg`] entry at
+    /// `active_idx` with multiplicity `run_len` (zero per-code dictionary lookups
+    /// or hashing).
     #[inline]
-    pub(crate) fn update_from_dict_entry(
+    pub(crate) fn update_from_pre_resolved_dict(
         &mut self,
-        kind: &AggKind,
-        seg: &DecodedSegment,
-        code: usize,
+        pre: &PreResolvedDictAgg,
+        active_idx: usize,
         run_len: u64,
-        scratch: &mut WorkerScratch<'_>,
-    ) -> DataFusionResult<()> {
-        match kind {
-            AggKind::CountStar => {
+        store: &StrStore<'_>,
+    ) {
+        match pre {
+            PreResolvedDictAgg::CountStar => {
                 self.lo = self.lo.wrapping_add(run_len);
             }
-            AggKind::Count { proj_col, .. } => {
-                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
-                    let valid = if matches!(
-                        values.dtype(),
-                        vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
-                    ) {
-                        scratch.get_or_decode_str(values)?.is_valid(code)
+            PreResolvedDictAgg::CountValid(valid) => {
+                if valid[active_idx] != 0 {
+                    self.lo = self.lo.wrapping_add(run_len);
+                }
+            }
+            PreResolvedDictAgg::SumI64(vals) => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_sum_i64(v.wrapping_mul(run_len.cast_signed()));
+                }
+            }
+            PreResolvedDictAgg::SumU64(vals) => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_sum_u64(v.wrapping_mul(run_len));
+                }
+            }
+            PreResolvedDictAgg::SumF64(vals) => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_sum_f64(v * (run_len as f64));
+                }
+            }
+            PreResolvedDictAgg::AvgF64(vals) => {
+                if let Some(v) = vals[active_idx] {
+                    let prev = if self.hi == 0 {
+                        0.0
                     } else {
-                        scratch
-                            .dict_cache
-                            .get_or_decode_prim(values, scratch.ctx)?
-                            .is_valid(code)
+                        f64::from_bits(self.lo)
                     };
-                    if valid {
-                        self.lo = self.lo.wrapping_add(run_len);
-                    }
+                    self.lo = (prev + v * (run_len as f64)).to_bits();
+                    self.hi = self.hi.wrapping_add(run_len);
                 }
             }
-            AggKind::Sum {
-                proj_col,
-                output_type,
-                ..
-            } => {
-                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
-                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                    match output_type {
-                        DataType::Float32 | DataType::Float64 => {
-                            if let Some(v) = cached.get_f64(code) {
-                                self.update_sum_f64(v * (run_len as f64));
-                            }
-                        }
-                        DataType::UInt64 => {
-                            if let Some(v) = cached.get_u64(code) {
-                                self.update_sum_u64(v.wrapping_mul(run_len));
-                            }
-                        }
-                        _ => {
-                            if let Some(v) = cached.get_i64(code) {
-                                self.update_sum_i64(v.wrapping_mul(run_len.cast_signed()));
-                            }
-                        }
-                    }
+            PreResolvedDictAgg::MinMaxI64 { is_min, vals } => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_minmax_i64(v, *is_min);
                 }
             }
-            AggKind::Avg { proj_col, .. } => {
-                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
-                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                    if let Some(v) = cached.get_f64(code) {
-                        let prev = if self.hi == 0 {
-                            0.0
-                        } else {
-                            f64::from_bits(self.lo)
-                        };
-                        self.lo = (prev + v * (run_len as f64)).to_bits();
-                        self.hi = self.hi.wrapping_add(run_len);
-                    }
+            PreResolvedDictAgg::MinMaxU64 { is_min, vals } => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_minmax_u64(v, *is_min);
                 }
             }
-            AggKind::Min {
-                proj_col,
-                data_type,
-            }
-            | AggKind::Max {
-                proj_col,
-                data_type,
-            } => {
-                let is_min = matches!(kind, AggKind::Min { .. });
-                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
-                    let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                    match data_type {
-                        DataType::Float32 | DataType::Float64 => {
-                            if let Some(v) = cached.get_f64(code) {
-                                self.update_minmax_f64(v, is_min);
-                            }
-                        }
-                        DataType::UInt64 => {
-                            if let Some(v) = cached.get_u64(code) {
-                                self.update_minmax_u64(v, is_min);
-                            }
-                        }
-                        _ => {
-                            if let Some(v) = cached.get_i64(code) {
-                                self.update_minmax_i64(v, is_min);
-                            }
-                        }
-                    }
+            PreResolvedDictAgg::MinMaxF64 { is_min, vals } => {
+                if let Some(v) = vals[active_idx] {
+                    self.update_minmax_f64(v, *is_min);
                 }
             }
-            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
-                let is_min = matches!(kind, AggKind::MinBytes { .. });
-                if let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col] {
-                    let hasher = scratch.hasher;
-                    let (gs, _) = scratch.get_or_decode_str(values)?.resolve(code, hasher);
-                    if !gs.is_null() {
-                        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                        self.update_minmax_bytes(gs, &store, is_min);
-                    }
+            PreResolvedDictAgg::MinMaxBytes { is_min, vals } => {
+                let gs = vals[active_idx];
+                if !gs.is_null() {
+                    self.update_minmax_bytes(gs, store, *is_min);
                 }
             }
-            AggKind::CountDistinct { .. } => {}
+            PreResolvedDictAgg::NoOp => {}
         }
-        Ok(())
     }
 
     /// Updates this slot from one row of a [`DecodedSegment`].
@@ -1423,6 +1583,65 @@ impl TypedScatterCol {
         }
     }
 
+    /// Scatters all rows of `self` into `dsts[indices[i]].cols[col_idx]` using
+    /// a single hoisted variant + nullability check outside the row loop.
+    pub(crate) fn scatter_by_indices<K: super::count_distinct::GroupKey>(
+        &self,
+        indices: &[u8],
+        dsts: &mut [super::phase1::PartitionScatter<K>],
+        col_idx: usize,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        macro_rules! scatter_nullable {
+            ($src:expr, $variant:ident) => {{
+                if let Some(src_nulls) = &$src.nulls {
+                    for (i, &sb) in indices.iter().enumerate() {
+                        let Self::$variant(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
+                            unreachable!();
+                        };
+                        if src_nulls.is_valid(i) {
+                            dst.push_non_null($src.values[i]);
+                        } else {
+                            dst.push_opt(None);
+                        }
+                    }
+                } else {
+                    for (i, &sb) in indices.iter().enumerate() {
+                        let Self::$variant(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
+                            unreachable!();
+                        };
+                        dst.push_non_null($src.values[i]);
+                    }
+                }
+            }};
+        }
+        match self {
+            Self::Bool(src) => {
+                for (i, &sb) in indices.iter().enumerate() {
+                    let Self::Bool(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[i]);
+                }
+            }
+            Self::I16(src) => scatter_nullable!(src, I16),
+            Self::I32(src) => scatter_nullable!(src, I32),
+            Self::I64(src) => scatter_nullable!(src, I64),
+            Self::U64(src) => scatter_nullable!(src, U64),
+            Self::F64(src) => scatter_nullable!(src, F64),
+            Self::Str(src) => {
+                for (i, &sb) in indices.iter().enumerate() {
+                    let Self::Str(dst) = &mut dsts[usize::from(sb)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[i]);
+                }
+            }
+        }
+    }
+
     /// Reserves capacity for at least `additional` more rows.
     #[inline]
     pub(crate) fn reserve(&mut self, additional: usize) {
@@ -1447,88 +1666,6 @@ impl TypedScatterCol {
             Self::U64(v) => v.allocated_bytes(),
             Self::F64(v) => v.allocated_bytes(),
             Self::Str(v) => v.capacity() * size_of::<GermanStr>(),
-        }
-    }
-
-    /// Appends row `row` from a pre-resolved segment scatter column (zero per-row
-    /// `VortexColumn` or `DictValuesCache` dispatch, and zero null-branching when
-    /// `has_nulls == false`).
-    #[inline]
-    pub(crate) fn push_from_resolved(&mut self, src: &ResolvedScatterCol, row: usize) {
-        match (self, src) {
-            (Self::Bool(dst), ResolvedScatterCol::Bool(v)) => dst.push(v[row]),
-            (
-                Self::I16(dst),
-                ResolvedScatterCol::I64 {
-                    vals,
-                    valid,
-                    has_nulls,
-                },
-            ) => {
-                if *has_nulls {
-                    dst.push_opt((valid[row] != 0).then(|| i16::try_from(vals[row]).unwrap_or(0)));
-                } else {
-                    dst.push_non_null(i16::try_from(vals[row]).unwrap_or(0));
-                }
-            }
-            (
-                Self::I32(dst),
-                ResolvedScatterCol::I64 {
-                    vals,
-                    valid,
-                    has_nulls,
-                },
-            ) => {
-                if *has_nulls {
-                    dst.push_opt((valid[row] != 0).then(|| i32::try_from(vals[row]).unwrap_or(0)));
-                } else {
-                    dst.push_non_null(i32::try_from(vals[row]).unwrap_or(0));
-                }
-            }
-            (
-                Self::I64(dst),
-                ResolvedScatterCol::I64 {
-                    vals,
-                    valid,
-                    has_nulls,
-                },
-            ) => {
-                if *has_nulls {
-                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
-                } else {
-                    dst.push_non_null(vals[row]);
-                }
-            }
-            (
-                Self::U64(dst),
-                ResolvedScatterCol::U64 {
-                    vals,
-                    valid,
-                    has_nulls,
-                },
-            ) => {
-                if *has_nulls {
-                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
-                } else {
-                    dst.push_non_null(vals[row]);
-                }
-            }
-            (
-                Self::F64(dst),
-                ResolvedScatterCol::F64 {
-                    vals,
-                    valid,
-                    has_nulls,
-                },
-            ) => {
-                if *has_nulls {
-                    dst.push_opt((valid[row] != 0).then(|| vals[row]));
-                } else {
-                    dst.push_non_null(vals[row]);
-                }
-            }
-            (Self::Str(dst), ResolvedScatterCol::Str(v)) => dst.push(v[row].0),
-            _ => unreachable!("mismatched TypedScatterCol and ResolvedScatterCol"),
         }
     }
 
@@ -1584,21 +1721,6 @@ impl TypedScatterCol {
             }
         }
         Ok(())
-    }
-
-    /// Copies row `src_row` from `src` into `self` (used during Phase 2 sub-bucket scatter).
-    #[inline]
-    pub(crate) fn push_from_col(&mut self, src: &Self, src_row: usize) {
-        match (self, src) {
-            (Self::Bool(dst), Self::Bool(s)) => dst.push(s[src_row]),
-            (Self::I16(dst), Self::I16(s)) => dst.push_from(s, src_row),
-            (Self::I32(dst), Self::I32(s)) => dst.push_from(s, src_row),
-            (Self::I64(dst), Self::I64(s)) => dst.push_from(s, src_row),
-            (Self::U64(dst), Self::U64(s)) => dst.push_from(s, src_row),
-            (Self::F64(dst), Self::F64(s)) => dst.push_from(s, src_row),
-            (Self::Str(dst), Self::Str(s)) => dst.push(s[src_row]),
-            _ => unreachable!("mismatched TypedScatterCol kinds"),
-        }
     }
 
     /// Tags any arena-backed [`GermanStr`] values in this column with `worker_idx`.
@@ -1791,6 +1913,180 @@ impl ResolvedScatterCol {
                 Ok(())
             }
             Self::Str(v) => resolve_str_segment(col, len, scratch, v),
+        }
+    }
+
+    /// Scatters rows `start_row..start_row + indices.len()` from `self` into
+    /// `dsts[indices[i]].cols[col_idx]` using a single hoisted variant + null-flag
+    /// dispatch outside the row loop (zero per-row enum branching).
+    pub(crate) fn scatter_by_indices<K: super::count_distinct::GroupKey>(
+        &self,
+        start_row: usize,
+        indices: &[u8],
+        dsts: &mut [super::phase1::PartitionScatter<K>],
+        col_idx: usize,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        match (self, &dsts[0].cols[col_idx]) {
+            (Self::Bool(src), TypedScatterCol::Bool(_)) => {
+                for (i, &p) in indices.iter().enumerate() {
+                    let TypedScatterCol::Bool(dst) = &mut dsts[usize::from(p)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[start_row + i]);
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I16(_),
+            ) => {
+                if *has_nulls {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I16(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_opt((valid[r] != 0).then(|| i16::try_from(vals[r]).unwrap_or(0)));
+                    }
+                } else {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I16(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(i16::try_from(vals[r]).unwrap_or(0));
+                    }
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I32(_),
+            ) => {
+                if *has_nulls {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I32(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_opt((valid[r] != 0).then(|| i32::try_from(vals[r]).unwrap_or(0)));
+                    }
+                } else {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I32(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(i32::try_from(vals[r]).unwrap_or(0));
+                    }
+                }
+            }
+            (
+                Self::I64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::I64(_),
+            ) => {
+                if *has_nulls {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_opt((valid[r] != 0).then(|| vals[r]));
+                    }
+                } else {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::I64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r]);
+                    }
+                }
+            }
+            (
+                Self::U64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::U64(_),
+            ) => {
+                if *has_nulls {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::U64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_opt((valid[r] != 0).then(|| vals[r]));
+                    }
+                } else {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::U64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r]);
+                    }
+                }
+            }
+            (
+                Self::F64 {
+                    vals,
+                    valid,
+                    has_nulls,
+                },
+                TypedScatterCol::F64(_),
+            ) => {
+                if *has_nulls {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::F64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_opt((valid[r] != 0).then(|| vals[r]));
+                    }
+                } else {
+                    for (i, &p) in indices.iter().enumerate() {
+                        let r = start_row + i;
+                        let TypedScatterCol::F64(dst) = &mut dsts[usize::from(p)].cols[col_idx]
+                        else {
+                            unreachable!();
+                        };
+                        dst.push_non_null(vals[r]);
+                    }
+                }
+            }
+            (Self::Str(src), TypedScatterCol::Str(_)) => {
+                for (i, &p) in indices.iter().enumerate() {
+                    let TypedScatterCol::Str(dst) = &mut dsts[usize::from(p)].cols[col_idx] else {
+                        unreachable!();
+                    };
+                    dst.push(src[start_row + i].0);
+                }
+            }
+            _ => unreachable!("mismatched ResolvedScatterCol and TypedScatterCol"),
         }
     }
 }

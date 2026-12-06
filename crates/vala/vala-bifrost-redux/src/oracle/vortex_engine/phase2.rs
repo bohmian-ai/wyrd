@@ -12,7 +12,8 @@
 //!   and accurate [`TrackedReservation`] accounting for Phase 2 tables and
 //!   sub-bucket scatter buffers.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::ArrayRef;
 use arrow::datatypes::SchemaRef;
@@ -250,20 +251,93 @@ pub(crate) fn run_phase2_for_output_partition(
                 return Ok(Vec::new());
             }
             let mut final_accs = accs.clone();
+            let mut work_items: Vec<(usize, DistinctPartitionChunks<()>)> = Vec::new();
             for slot in distinct_parts {
                 if let Some(agg_chunks) = take_slot(slot)? {
-                    for (agg_idx, chunks) in agg_chunks {
-                        let mut uniq = 0u64;
-                        chunks.dedup(
-                            &store,
-                            &hasher,
-                            memory_pool,
-                            Some(&phase1.phase1_reservations),
-                            |()| {
-                                uniq += 1;
-                                Ok(())
-                            },
-                        )?;
+                    work_items.extend(agg_chunks);
+                }
+            }
+            if work_items.len() <= 1 {
+                for (agg_idx, chunks) in work_items {
+                    let mut uniq = 0u64;
+                    chunks.dedup(
+                        &store,
+                        &hasher,
+                        memory_pool,
+                        Some(&phase1.phase1_reservations),
+                        |(), delta| {
+                            uniq += delta;
+                            Ok(())
+                        },
+                    )?;
+                    final_accs[agg_idx].add_count(uniq);
+                }
+            } else {
+                type GlobalDistinctWorkItem = (usize, DistinctPartitionChunks<()>);
+                let avail =
+                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+                let num_threads = work_items.len().min(avail).clamp(1, NUM_PARTITIONS);
+                let slots: Vec<Mutex<Option<GlobalDistinctWorkItem>>> = work_items
+                    .into_iter()
+                    .map(|item| Mutex::new(Some(item)))
+                    .collect();
+                let next_idx = AtomicUsize::new(0);
+                let store_ref = &store;
+                let hasher_ref = &hasher;
+                let p1_res_ref = &phase1.phase1_reservations;
+                let thread_results: Vec<DataFusionResult<Vec<(usize, u64)>>> =
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = (0..num_threads)
+                            .map(|_| {
+                                let slots = &slots;
+                                let next_idx = &next_idx;
+                                s.spawn(move || -> DataFusionResult<Vec<(usize, u64)>> {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                                        if idx >= slots.len() {
+                                            break;
+                                        }
+                                        let taken = {
+                                            let mut guard = slots[idx].lock().map_err(|_| {
+                                                DataFusionError::Execution(
+                                                    "global distinct slot lock poisoned".to_owned(),
+                                                )
+                                            })?;
+                                            guard.take()
+                                        };
+                                        if let Some((agg_idx, chunks)) = taken {
+                                            let mut uniq = 0u64;
+                                            chunks.dedup(
+                                                store_ref,
+                                                hasher_ref,
+                                                memory_pool,
+                                                Some(p1_res_ref),
+                                                |(), delta| {
+                                                    uniq += delta;
+                                                    Ok(())
+                                                },
+                                            )?;
+                                            local.push((agg_idx, uniq));
+                                        }
+                                    }
+                                    Ok(local)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "global distinct thread panicked".to_owned(),
+                                    )
+                                })?
+                            })
+                            .collect()
+                    });
+                for res in thread_results {
+                    for (agg_idx, uniq) in res? {
                         final_accs[agg_idx].add_count(uniq);
                     }
                 }
@@ -532,28 +606,41 @@ fn execute_phase2_partition<K: GroupKey>(
         tracked.sync(sb_bytes)?;
     }
 
-    // Scatter raw chunks, stream-freeing each Phase 1 worker chunk immediately.
+    // Scatter raw chunks, stream-freeing each Phase 1 worker chunk immediately,
+    // using a single hoisted variant + nullability loop per scatter column.
+    let mut sb_indices: Vec<u8> = Vec::new();
     for sp in inp.scattered.drain(..) {
         let freed = sp.allocated_bytes();
         let has_rle = !sp.run_lens.is_empty();
-        for (i, &k) in sp.keys.iter().enumerate() {
-            let h = k.hash_key(store, hasher);
-            let sb = usize::try_from((h >> 4) & sb_mask).expect("sub-bucket index fits in usize");
-            let dst = &mut sb_scattered[sb];
-            dst.keys.push(k);
-            if has_rle {
+        if has_rle {
+            for (i, &k) in sp.keys.iter().enumerate() {
+                let h = k.hash_key(store, hasher);
+                let sb =
+                    usize::try_from((h >> 4) & sb_mask).expect("sub-bucket index fits in usize");
+                let dst = &mut sb_scattered[sb];
+                dst.keys.push(k);
                 dst.run_lens.push(sp.run_lens[i]);
-            } else {
-                for ci in 0..sp.cols.len() {
-                    dst.cols[ci].push_from_col(&sp.cols[ci], i);
-                }
+            }
+        } else {
+            sb_indices.clear();
+            sb_indices.reserve(sp.keys.len());
+            for &k in &sp.keys {
+                let h = k.hash_key(store, hasher);
+                let sb = u8::try_from((h >> 4) & sb_mask).expect("sub-bucket index fits in u8");
+                sb_indices.push(sb);
+                sb_scattered[usize::from(sb)].keys.push(k);
+            }
+            for (ci, col) in sp.cols.iter().enumerate() {
+                col.scatter_by_indices(&sb_indices, &mut sb_scattered, ci);
             }
         }
         drop(sp);
         phase1_res.release(freed);
         sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
-        tracked.sync(sb_bytes)?;
+        tracked.sync(sb_bytes.saturating_add(sb_indices.capacity()))?;
     }
+    drop(sb_indices);
+    tracked.sync(sb_bytes)?;
 
     // Scatter any co-occurring COUNT(DISTINCT) streams by the SAME group_hash sub-bucket!
     let mut sb_distinct: Vec<Vec<(usize, DistinctPartitionChunks<K>)>> =
@@ -703,12 +790,17 @@ fn apply_distinct_into_table<K: GroupKey>(
     let num_aggs = p2.aggs.len();
     let p1_opt = release_phase1.then_some(p2.phase1_res);
     for (agg_idx, chunks) in distinct {
-        chunks.dedup(p2.store, p2.hasher, p2.memory_pool, p1_opt, |k| {
+        let mut prev_alloc = p2_table.allocated_bytes();
+        chunks.dedup(p2.store, p2.hasher, p2.memory_pool, p1_opt, |k, delta| {
             let h = k.hash_key(p2.store, p2.hasher);
             let (slot, inserted) = p2_table.probe_or_insert(k, h, p2.aggs, p2.store, p2.hasher);
-            p2_table.accs[slot * num_aggs + agg_idx].add_count(1);
+            p2_table.accs[slot * num_aggs + agg_idx].add_count(delta);
             if inserted {
-                tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
+                let cur_alloc = p2_table.allocated_bytes();
+                if cur_alloc > prev_alloc {
+                    prev_alloc = cur_alloc;
+                    tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+                }
             }
             Ok(())
         })?;
@@ -745,6 +837,7 @@ fn merge_into_table<K: GroupKey>(
     } = *p2;
     let num_aggs = aggs.len();
     let mut ring = [0u64; PREFETCH_DIST];
+    let mut prev_alloc = p2_table.allocated_bytes();
 
     // 1. Merge pre-aggregated flushed chunks.
     for chunk in flushed.drain(..) {
@@ -768,7 +861,11 @@ fn merge_into_table<K: GroupKey>(
             let k = chunk.keys[i];
             let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
             if inserted {
-                tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
+                let cur_alloc = p2_table.allocated_bytes();
+                if cur_alloc > prev_alloc {
+                    prev_alloc = cur_alloc;
+                    tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+                }
             }
             if num_aggs > 0 {
                 let dst_base = slot * num_aggs;
@@ -807,7 +904,11 @@ fn merge_into_table<K: GroupKey>(
             let k = sp.keys[i];
             let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
             if inserted {
-                tracked.sync(base_bytes.saturating_add(p2_table.allocated_bytes()))?;
+                let cur_alloc = p2_table.allocated_bytes();
+                if cur_alloc > prev_alloc {
+                    prev_alloc = cur_alloc;
+                    tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+                }
             }
             if num_aggs > 0 {
                 let run_len = if has_rle {

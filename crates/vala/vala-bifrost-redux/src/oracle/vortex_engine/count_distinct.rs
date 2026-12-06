@@ -17,11 +17,12 @@
 //! - 1-register consecutive-run dedup runs on the isolated distinct stream
 //!   without ever affecting co-occurring `SUM`/`COUNT`/`AVG` accumulators.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
@@ -46,9 +47,16 @@ const DISTINCT_DIRECT_THRESHOLD: usize = 32_768;
 /// Number of L2-resident sub-buckets for high-cardinality distinct dedup.
 const DISTINCT_SUB_BUCKETS: usize = 64;
 
+/// Minimum pair count in a single partition before deduplicating its 64
+/// sub-buckets in parallel across worker threads.
+const DISTINCT_PARALLEL_THRESHOLD: usize = 512_000;
+
+/// Maximum worker threads used for parallel 64-sub-bucket distinct dedup.
+const DISTINCT_PARALLEL_MAX_THREADS: usize = 8;
+
 /// Orthogonal group-key trait shared by [`super::phase1`], [`super::phase2`],
 /// and [`DistinctWorkerStream`].
-pub(crate) trait GroupKey: Copy + Default + Send + Sync + 'static {
+pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     /// Whether `Phase2Table<Self>` should store a side `hashes: Vec<u64>` array.
     ///
     /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is
@@ -236,6 +244,12 @@ impl GroupKey for (u128, HashedGermanStr) {
 /// Compact native distinct value trait eliminating enum tag padding in Phase 1
 /// and Phase 2 buffers (`i32`: 4 B, `i64`: 8 B, `GermanStr`: 16 B).
 pub(crate) trait DistinctValue: Copy + Send + Sync + 'static {
+    /// Whether deduplication tables should store a side `u64` hash for `Self`.
+    ///
+    /// `false` for fixed-width integers (`i32`, `i64`) whose hash is a 3-cycle
+    /// `mix_u64`; `true` for variable-length [`HashedGermanStr`].
+    const STORES_HASH: bool = false;
+
     /// Computes the 64-bit hash of `self` consistently with `hasher`.
     fn hash_val(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
@@ -277,6 +291,8 @@ impl DistinctValue for i64 {
 }
 
 impl DistinctValue for HashedGermanStr {
+    const STORES_HASH: bool = true;
+
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         self.hash
@@ -482,15 +498,13 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                     for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         if valid_buf[r] != 0 {
                             let i = i32::try_from(i64_buf[r]).unwrap_or(0);
-                            let vh = mix_u64(u64::from(i.cast_unsigned()));
-                            stream.push(gk, gh, i, vh, &store);
+                            stream.push(gk, gh, i, 0, &store);
                         }
                     }
                 } else {
                     for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
                         let i = i32::try_from(v).unwrap_or(0);
-                        let vh = mix_u64(u64::from(i.cast_unsigned()));
-                        stream.push(gk, gh, i, vh, &store);
+                        stream.push(gk, gh, i, 0, &store);
                     }
                 }
             }
@@ -509,15 +523,12 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 if has_nulls {
                     for (r, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         if valid_buf[r] != 0 {
-                            let v = i64_buf[r];
-                            let vh = mix_u64(v.cast_unsigned());
-                            stream.push(gk, gh, v, vh, &store);
+                            stream.push(gk, gh, i64_buf[r], 0, &store);
                         }
                     }
                 } else {
                     for (&(gk, gh), &v) in keys_and_hashes.iter().zip(i64_buf.iter()) {
-                        let vh = mix_u64(v.cast_unsigned());
-                        stream.push(gk, gh, v, vh, &store);
+                        stream.push(gk, gh, v, 0, &store);
                     }
                 }
             }
@@ -794,33 +805,77 @@ impl<K: GroupKey> DistinctPartitionChunks<K> {
         }
     }
 
-    /// Deduplicates all `(group_key, val)` pairs in `self`, invoking `on_unique(group_key)`
-    /// once per unique pair.
+    /// Deduplicates all `(group_key, val)` pairs in `self`, invoking
+    /// `on_unique_count(group_key, delta)` with batched unique counts per group.
     ///
-    /// Charges actual vector `capacity()` (including `hashes`) against `memory_pool`
-    /// and releases drained Phase 1 chunk reservations via `phase1_res` when provided.
+    /// Charges actual vector `capacity()` against `memory_pool`, releases
+    /// drained Phase 1 chunk reservations via `phase1_res` when provided, and
+    /// parallelizes 64-sub-bucket deduplication on skewed partitions (`>= 512K` pairs).
     ///
     /// # Errors
     ///
-    /// Returns [`datafusion::common::DataFusionError::ResourcesExhausted`] if memory reservation hits the pool limit.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if memory reservation hits the pool limit.
     pub(crate) fn dedup(
         self,
         store: &StrStore<'_>,
         hasher: &LocalByteHasher,
         memory_pool: &Arc<dyn MemoryPool>,
         phase1_res: Option<&Phase1ReservationPool>,
-        on_unique: impl FnMut(K) -> DataFusionResult<()>,
+        on_unique_count: impl FnMut(K, u64) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        self.dedup_with_threshold(
+            store,
+            hasher,
+            memory_pool,
+            phase1_res,
+            DISTINCT_PARALLEL_THRESHOLD,
+            on_unique_count,
+        )
+    }
+
+    /// Deduplicates all `(group_key, val)` pairs using an explicit
+    /// `parallel_threshold` for deterministic testing of the parallel 64-sub-bucket path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if memory reservation hits the pool limit.
+    pub(crate) fn dedup_with_threshold(
+        self,
+        store: &StrStore<'_>,
+        hasher: &LocalByteHasher,
+        memory_pool: &Arc<dyn MemoryPool>,
+        phase1_res: Option<&Phase1ReservationPool>,
+        parallel_threshold: usize,
+        on_unique_count: impl FnMut(K, u64) -> DataFusionResult<()>,
     ) -> DataFusionResult<()> {
         match self {
-            Self::I32(chunks) => {
-                dedup_partition_pairs(chunks, store, hasher, memory_pool, phase1_res, on_unique)
-            }
-            Self::I64(chunks) => {
-                dedup_partition_pairs(chunks, store, hasher, memory_pool, phase1_res, on_unique)
-            }
-            Self::Str(chunks) => {
-                dedup_partition_pairs(chunks, store, hasher, memory_pool, phase1_res, on_unique)
-            }
+            Self::I32(chunks) => dedup_partition_pairs(
+                chunks,
+                store,
+                hasher,
+                memory_pool,
+                phase1_res,
+                parallel_threshold,
+                on_unique_count,
+            ),
+            Self::I64(chunks) => dedup_partition_pairs(
+                chunks,
+                store,
+                hasher,
+                memory_pool,
+                phase1_res,
+                parallel_threshold,
+                on_unique_count,
+            ),
+            Self::Str(chunks) => dedup_partition_pairs(
+                chunks,
+                store,
+                hasher,
+                memory_pool,
+                phase1_res,
+                parallel_threshold,
+                on_unique_count,
+            ),
         }
     }
 
@@ -913,31 +968,226 @@ fn scatter_pairs_by_group_sb<K: GroupKey, V: DistinctValue>(
     Ok((sbs, accounted))
 }
 
-/// Phase 2 radix deduplication over all Phase 1 chunks for one partition `p`,
-/// invoking `on_unique(group_key)` once per unique `(group_key, val)`.
+/// Compact thread-local accumulator for batching per-group unique counts before
+/// merging into `Phase2Table`, avoiding millions of redundant outer table probes.
+struct LocalGroupCounts<K: GroupKey> {
+    /// Open-addressed hash table mapping `(hash, key)` to slot index in `keys`/`counts`.
+    table: FlatTagTable<u32>,
+    /// Distinct group keys observed by this thread.
+    keys: Vec<K>,
+    /// Precomputed key hashes parallel to `keys`.
+    hashes: Vec<u64>,
+    /// Unique value counts parallel to `keys`.
+    counts: Vec<u64>,
+    /// One-slot MRU cache `(key, slot)` for consecutive identical group keys.
+    last: Option<(K, usize)>,
+}
+
+impl<K: GroupKey> LocalGroupCounts<K> {
+    /// Creates an empty [`LocalGroupCounts`].
+    fn new() -> Self {
+        Self {
+            table: FlatTagTable::new(),
+            keys: Vec::new(),
+            hashes: Vec::new(),
+            counts: Vec::new(),
+            last: None,
+        }
+    }
+
+    /// Increments the unique count for `key` by `1`.
+    #[inline]
+    fn add_one(&mut self, key: K, store: &StrStore<'_>, hasher: &LocalByteHasher) {
+        if let Some((last_k, last_slot)) = self.last
+            && last_k.eq_key(key, store)
+        {
+            self.counts[last_slot] += 1;
+            return;
+        }
+        let h = key.hash_key(store, hasher);
+        let th = table_hash(h);
+        let next_idx = u32::try_from(self.keys.len()).expect("local group count fits in u32");
+        let keys_ref: &[K] = &self.keys;
+        let hashes_ref: &[u64] = &self.hashes;
+        let (&mut idx, inserted) = self.table.get_or_insert_with(
+            th,
+            |&slot| {
+                let s = slot as usize;
+                hashes_ref[s] == h && keys_ref[s].eq_key(key, store)
+            },
+            |&slot| table_hash(hashes_ref[slot as usize]),
+            || next_idx,
+        );
+        let slot = idx as usize;
+        if inserted {
+            self.keys.push(key);
+            self.hashes.push(h);
+            self.counts.push(1);
+        } else {
+            self.counts[slot] += 1;
+        }
+        self.last = Some((key, slot));
+    }
+
+    /// Estimates heap bytes retained by this accumulator.
+    fn allocated_bytes(&self) -> usize {
+        self.table.allocation_size()
+            + self.keys.capacity() * size_of::<K>()
+            + self.hashes.capacity() * size_of::<u64>()
+            + self.counts.capacity() * size_of::<u64>()
+    }
+
+    /// Emits all accumulated `(key, count)` pairs into `on_unique_count`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`DataFusionError`] returned by `on_unique_count`.
+    fn emit_into(
+        self,
+        mut on_unique_count: impl FnMut(K, u64) -> DataFusionResult<()>,
+    ) -> DataFusionResult<()> {
+        for (k, c) in self.keys.into_iter().zip(self.counts) {
+            on_unique_count(k, c)?;
+        }
+        Ok(())
+    }
+}
+
+/// Deduplicates one sub-bucket slice `bucket` into `local_counts` using reusable
+/// `table`/`seen`/`seen_hashes`/`hashes`, omitting `seen_hashes` when
+/// `K::STORES_HASH || V::STORES_HASH` is `false`, and calling `tracked.sync`
+/// only when heap capacity actually increases.
 ///
-/// Charges actual vector `capacity()` (including `hashes`) in both direct and
-/// 64-way radix paths, and releases drained Phase 1 chunk reservations.
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if `tracked.sync` fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hot-path sub-bucket dedup helper avoiding per-bucket allocations"
+)]
+fn dedup_bucket_into_local<K: GroupKey, V: DistinctValue>(
+    bucket: &[(K, V)],
+    table: &mut FlatTagTable<u32>,
+    seen: &mut Vec<(K, V)>,
+    seen_hashes: &mut Vec<u64>,
+    hashes: &mut Vec<u64>,
+    local_counts: &mut LocalGroupCounts<K>,
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+    tracked: &mut TrackedReservation,
+    base_bytes: usize,
+) -> DataFusionResult<()> {
+    let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
+    table.clear();
+    seen.clear();
+    seen_hashes.clear();
+    hashes.clear();
+    hashes.reserve(bucket.len());
+    for &(k, v) in bucket {
+        hashes.push(pair_hash(k, v, store, hasher));
+    }
+
+    let calc_alloc = |t: &FlatTagTable<u32>,
+                      s: &Vec<(K, V)>,
+                      sh: &Vec<u64>,
+                      hs: &Vec<u64>,
+                      lc: &LocalGroupCounts<K>| {
+        base_bytes
+            .saturating_add(hs.capacity() * size_of::<u64>())
+            .saturating_add(t.allocation_size())
+            .saturating_add(s.capacity() * size_of::<(K, V)>())
+            .saturating_add(sh.capacity() * size_of::<u64>())
+            .saturating_add(lc.allocated_bytes())
+    };
+    let mut prev_alloc = calc_alloc(table, seen, seen_hashes, hashes, local_counts);
+    tracked.sync(prev_alloc)?;
+
+    for (i, &(k, v)) in bucket.iter().enumerate() {
+        if i + 8 < hashes.len() {
+            table.prefetch(table_hash(hashes[i + 8]));
+            prefetch_slice_element(bucket, i + 8);
+        }
+        let h = hashes[i];
+        let th = table_hash(h);
+        let next_idx = u32::try_from(seen.len()).expect("distinct count fits in u32");
+        let seen_ref: &[(K, V)] = seen;
+        let seen_hashes_ref: &[u64] = seen_hashes;
+        let (_, inserted) = table.get_or_insert_with(
+            th,
+            |&idx| {
+                let s = idx as usize;
+                let (ek, ev) = seen_ref[s];
+                if pair_stores_hash {
+                    seen_hashes_ref[s] == h && ek.eq_key(k, store) && ev.eq_val(v, store)
+                } else {
+                    ek.eq_key(k, store) && ev.eq_val(v, store)
+                }
+            },
+            |&idx| {
+                let s = idx as usize;
+                if pair_stores_hash {
+                    table_hash(seen_hashes_ref[s])
+                } else {
+                    let (ek, ev) = seen_ref[s];
+                    table_hash(pair_hash(ek, ev, store, hasher))
+                }
+            },
+            || next_idx,
+        );
+        if inserted {
+            seen.push((k, v));
+            if pair_stores_hash {
+                seen_hashes.push(h);
+            }
+            local_counts.add_one(k, store, hasher);
+            let cur_alloc = calc_alloc(table, seen, seen_hashes, hashes, local_counts);
+            if cur_alloc > prev_alloc {
+                prev_alloc = cur_alloc;
+                tracked.sync(cur_alloc)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Phase 2 radix deduplication over all Phase 1 chunks for one partition `p`,
+/// invoking `on_unique_count(group_key, count)` with batched per-group unique counts.
+///
+/// Charges actual vector `capacity()` against `memory_pool`, releases drained
+/// Phase 1 chunk reservations, omits `seen_hashes` for fixed integer pairs, and
+/// parallelizes the 64 sub-buckets across up to 8 threads when
+/// `total_pairs >= parallel_threshold`.
 fn dedup_partition_pairs<K: GroupKey, V: DistinctValue>(
     mut chunks: Vec<Vec<(K, V)>>,
     store: &StrStore<'_>,
     hasher: &LocalByteHasher,
     memory_pool: &Arc<dyn MemoryPool>,
     phase1_res: Option<&Phase1ReservationPool>,
-    mut on_unique: impl FnMut(K) -> DataFusionResult<()>,
+    parallel_threshold: usize,
+    mut on_unique_count: impl FnMut(K, u64) -> DataFusionResult<()>,
 ) -> DataFusionResult<()> {
     let total_pairs: usize = chunks.iter().map(Vec::len).sum();
     if total_pairs == 0 {
         return Ok(());
     }
 
+    let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
     let mut tracked = TrackedReservation::new("VortexAggregateExec::distinct", memory_pool);
 
     if total_pairs <= DISTINCT_DIRECT_THRESHOLD {
         let init_cap = total_pairs.min(16_384);
         let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
-        let mut seen: Vec<(K, V, u64)> = Vec::with_capacity(init_cap);
-        tracked.sync(table.allocation_size() + seen.capacity() * size_of::<(K, V, u64)>())?;
+        let mut seen: Vec<(K, V)> = Vec::with_capacity(init_cap);
+        let mut seen_hashes: Vec<u64> = if pair_stores_hash {
+            Vec::with_capacity(init_cap)
+        } else {
+            Vec::new()
+        };
+        let mut local_counts = LocalGroupCounts::new();
+        let mut prev_alloc = table.allocation_size()
+            + seen.capacity() * size_of::<(K, V)>()
+            + seen_hashes.capacity() * size_of::<u64>();
+        tracked.sync(prev_alloc)?;
 
         for chunk in chunks.drain(..) {
             let freed = chunk.capacity() * size_of::<(K, V)>();
@@ -945,35 +1195,67 @@ fn dedup_partition_pairs<K: GroupKey, V: DistinctValue>(
                 let h = pair_hash(k, v, store, hasher);
                 let th = table_hash(h);
                 let next_idx = u32::try_from(seen.len()).expect("distinct count fits in u32");
-                let seen_ref: &[(K, V, u64)] = &seen;
+                let seen_ref: &[(K, V)] = &seen;
+                let seen_hashes_ref: &[u64] = &seen_hashes;
                 let (_, inserted) = table.get_or_insert_with(
                     th,
                     |&idx| {
-                        let (ek, ev, eh) = seen_ref[idx as usize];
-                        eh == h && ek.eq_key(k, store) && ev.eq_val(v, store)
+                        let s = idx as usize;
+                        let (ek, ev) = seen_ref[s];
+                        if pair_stores_hash {
+                            seen_hashes_ref[s] == h && ek.eq_key(k, store) && ev.eq_val(v, store)
+                        } else {
+                            ek.eq_key(k, store) && ev.eq_val(v, store)
+                        }
                     },
-                    |&idx| table_hash(seen_ref[idx as usize].2),
+                    |&idx| {
+                        let s = idx as usize;
+                        if pair_stores_hash {
+                            table_hash(seen_hashes_ref[s])
+                        } else {
+                            let (ek, ev) = seen_ref[s];
+                            table_hash(pair_hash(ek, ev, store, hasher))
+                        }
+                    },
                     || next_idx,
                 );
                 if inserted {
-                    seen.push((k, v, h));
-                    tracked.sync(
-                        table.allocation_size() + seen.capacity() * size_of::<(K, V, u64)>(),
-                    )?;
-                    on_unique(k)?;
+                    seen.push((k, v));
+                    if pair_stores_hash {
+                        seen_hashes.push(h);
+                    }
+                    local_counts.add_one(k, store, hasher);
+                    let cur_alloc = table.allocation_size()
+                        + seen.capacity() * size_of::<(K, V)>()
+                        + seen_hashes.capacity() * size_of::<u64>()
+                        + local_counts.allocated_bytes();
+                    if cur_alloc > prev_alloc {
+                        prev_alloc = cur_alloc;
+                        tracked.sync(cur_alloc)?;
+                    }
                 }
             }
             if let Some(p1) = phase1_res {
                 p1.release(freed);
             }
         }
+        local_counts.emit_into(on_unique_count)?;
         tracked.sync_exact(0)?;
         return Ok(());
     }
 
-    // High-cardinality path: scatter into 64 L2-resident sub-buckets while
+    // High-cardinality path: pre-reserve 64 L2-resident sub-buckets while
     // stream-freeing each Phase 1 worker chunk and charging actual capacity().
-    let mut sub_buckets: Vec<Vec<(K, V)>> = (0..DISTINCT_SUB_BUCKETS).map(|_| Vec::new()).collect();
+    let sb_init_cap = total_pairs.div_ceil(DISTINCT_SUB_BUCKETS);
+    let mut sub_buckets: Vec<Vec<(K, V)>> = (0..DISTINCT_SUB_BUCKETS)
+        .map(|_| Vec::with_capacity(sb_init_cap))
+        .collect();
+    let mut sb_bytes: usize = sub_buckets
+        .iter()
+        .map(|b| b.capacity() * size_of::<(K, V)>())
+        .sum();
+    tracked.sync(sb_bytes)?;
+
     for chunk in chunks.drain(..) {
         let freed = chunk.capacity() * size_of::<(K, V)>();
         for (k, v) in chunk {
@@ -985,75 +1267,137 @@ fn dedup_partition_pairs<K: GroupKey, V: DistinctValue>(
         if let Some(p1) = phase1_res {
             p1.release(freed);
         }
-        let sb_bytes: usize = sub_buckets
+        sb_bytes = sub_buckets
             .iter()
             .map(|b| b.capacity() * size_of::<(K, V)>())
             .sum();
         tracked.sync(sb_bytes)?;
     }
+    tracked.sync_exact(sb_bytes)?;
 
-    let mut remaining_sb_bytes: usize = sub_buckets
-        .iter()
-        .map(|b| b.capacity() * size_of::<(K, V)>())
-        .sum();
-    tracked.sync_exact(remaining_sb_bytes)?;
+    // Parallel 64-sub-bucket dedup for skewed high-cardinality partitions.
+    let avail = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let num_workers = avail.clamp(1, DISTINCT_PARALLEL_MAX_THREADS);
+    if total_pairs >= parallel_threshold && num_workers > 1 {
+        type WorkerDedupResult<G> = DataFusionResult<(LocalGroupCounts<G>, TrackedReservation)>;
+        let sb_slots: Vec<Mutex<Vec<(K, V)>>> = sub_buckets.into_iter().map(Mutex::new).collect();
+        let sb_tracked = Mutex::new((tracked, sb_bytes));
+        let next_sb = AtomicUsize::new(0);
+        let worker_results: Vec<WorkerDedupResult<K>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..num_workers)
+                .map(|w_idx| {
+                    let sb_slots = &sb_slots;
+                    let sb_tracked = &sb_tracked;
+                    let next_sb = &next_sb;
+                    s.spawn(move || -> WorkerDedupResult<K> {
+                        let mut table: FlatTagTable<u32> = FlatTagTable::new();
+                        let mut seen: Vec<(K, V)> = Vec::new();
+                        let mut seen_hashes: Vec<u64> = Vec::new();
+                        let mut hashes: Vec<u64> = Vec::new();
+                        let mut local_counts = LocalGroupCounts::new();
+                        let mut w_tracked = TrackedReservation::new(
+                            format!("VortexAggregateExec::distinct_sb[{w_idx}]"),
+                            memory_pool,
+                        );
+                        loop {
+                            let sb_idx = next_sb.fetch_add(1, Ordering::Relaxed);
+                            if sb_idx >= DISTINCT_SUB_BUCKETS {
+                                break;
+                            }
+                            let bucket = {
+                                let mut guard = sb_slots[sb_idx].lock().map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "distinct sub-bucket lock poisoned".to_owned(),
+                                    )
+                                })?;
+                                std::mem::take(&mut *guard)
+                            };
+                            let bucket_cap_bytes = bucket.capacity() * size_of::<(K, V)>();
+                            if !bucket.is_empty() {
+                                dedup_bucket_into_local(
+                                    &bucket,
+                                    &mut table,
+                                    &mut seen,
+                                    &mut seen_hashes,
+                                    &mut hashes,
+                                    &mut local_counts,
+                                    store,
+                                    hasher,
+                                    &mut w_tracked,
+                                    0,
+                                )?;
+                            }
+                            drop(bucket);
+                            if bucket_cap_bytes > 0 {
+                                let mut guard = sb_tracked.lock().map_err(|_| {
+                                    DataFusionError::Execution(
+                                        "distinct sub-bucket reservation lock poisoned".to_owned(),
+                                    )
+                                })?;
+                                guard.1 = guard.1.saturating_sub(bucket_cap_bytes);
+                                let rem = guard.1;
+                                guard.0.sync_exact(rem)?;
+                            }
+                        }
+                        drop(table);
+                        drop(seen);
+                        drop(seen_hashes);
+                        drop(hashes);
+                        w_tracked.sync_exact(local_counts.allocated_bytes())?;
+                        Ok((local_counts, w_tracked))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().map_err(|_| {
+                        DataFusionError::Execution("distinct worker thread panicked".to_owned())
+                    })?
+                })
+                .collect()
+        });
+        drop(sb_slots);
+        let (mut tracked, _) = sb_tracked.into_inner().map_err(|_| {
+            DataFusionError::Execution("distinct sub-bucket reservation lock poisoned".to_owned())
+        })?;
+        tracked.sync_exact(0)?;
+        for res in worker_results {
+            let (local_counts, mut w_tracked) = res?;
+            local_counts.emit_into(&mut on_unique_count)?;
+            w_tracked.sync_exact(0)?;
+        }
+        return Ok(());
+    }
 
-    // Reuse a single L2-resident FlatTagTable across all 64 sub-buckets.
+    // Serial 64-sub-bucket path reusing a single L2-resident FlatTagTable + LocalGroupCounts.
+    let mut remaining_sb_bytes = sb_bytes;
     let mut table: FlatTagTable<u32> = FlatTagTable::new();
-    let mut seen: Vec<(K, V, u64)> = Vec::new();
+    let mut seen: Vec<(K, V)> = Vec::new();
+    let mut seen_hashes: Vec<u64> = Vec::new();
     let mut hashes: Vec<u64> = Vec::new();
+    let mut local_counts = LocalGroupCounts::new();
     for bucket in sub_buckets.drain(..) {
         let bucket_cap_bytes = bucket.capacity() * size_of::<(K, V)>();
         if bucket.is_empty() {
             remaining_sb_bytes = remaining_sb_bytes.saturating_sub(bucket_cap_bytes);
             continue;
         }
-        table.clear();
-        seen.clear();
-        hashes.clear();
-        hashes.reserve(bucket.len());
-        for &(k, v) in &bucket {
-            hashes.push(pair_hash(k, v, store, hasher));
-        }
-        let hashes_bytes = hashes.capacity() * size_of::<u64>();
-        tracked.sync(
-            remaining_sb_bytes
-                .saturating_add(hashes_bytes)
-                .saturating_add(table.allocation_size())
-                .saturating_add(seen.capacity() * size_of::<(K, V, u64)>()),
+        dedup_bucket_into_local(
+            &bucket,
+            &mut table,
+            &mut seen,
+            &mut seen_hashes,
+            &mut hashes,
+            &mut local_counts,
+            store,
+            hasher,
+            &mut tracked,
+            remaining_sb_bytes,
         )?;
-
-        for (i, &(k, v)) in bucket.iter().enumerate() {
-            if i + 8 < hashes.len() {
-                table.prefetch(table_hash(hashes[i + 8]));
-                prefetch_slice_element(&bucket, i + 8);
-            }
-            let h = hashes[i];
-            let th = table_hash(h);
-            let next_idx = u32::try_from(seen.len()).expect("distinct count fits in u32");
-            let seen_ref: &[(K, V, u64)] = &seen;
-            let (_, inserted) = table.get_or_insert_with(
-                th,
-                |&idx| {
-                    let (ek, ev, eh) = seen_ref[idx as usize];
-                    eh == h && ek.eq_key(k, store) && ev.eq_val(v, store)
-                },
-                |&idx| table_hash(seen_ref[idx as usize].2),
-                || next_idx,
-            );
-            if inserted {
-                seen.push((k, v, h));
-                tracked.sync(
-                    remaining_sb_bytes
-                        .saturating_add(hashes_bytes)
-                        .saturating_add(table.allocation_size())
-                        .saturating_add(seen.capacity() * size_of::<(K, V, u64)>()),
-                )?;
-                on_unique(k)?;
-            }
-        }
         remaining_sb_bytes = remaining_sb_bytes.saturating_sub(bucket_cap_bytes);
     }
+    local_counts.emit_into(on_unique_count)?;
     tracked.sync_exact(0)?;
     Ok(())
 }

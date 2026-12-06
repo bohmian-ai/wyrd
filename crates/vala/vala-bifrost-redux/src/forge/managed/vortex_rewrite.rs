@@ -92,8 +92,7 @@ use crate::oracle::telemetry::laned_vortex_runtime;
 use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BifrostVortexWriter, SharedOnPairParsers, VortexSeal, VortexWriterOptions, bifrost_session,
-    storage_schema,
+    BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session, storage_schema,
 };
 
 use super::identity::ForgeOutputIdentity;
@@ -447,7 +446,6 @@ async fn rewrite_vortex_plan_inner(
     let forge_root = crate::catalog::layout::forge_data_root(params.table.metadata().location());
     let writer_uuid = Uuid::new_v4();
     let next_local_ordinal = Arc::new(AtomicU64::new(0));
-    let shared_onpair_parsers = Arc::new(SharedOnPairParsers::new());
     let variant_layout = Arc::new(
         if variant_field_paths(physical_schema.fields()).is_empty() {
             CombinedVariantLayout::default()
@@ -543,7 +541,6 @@ async fn rewrite_vortex_plan_inner(
             tenant: params.tenant,
             cancel: local_cancel.clone(),
             variant_layout: Arc::clone(&variant_layout),
-            shared_onpair_parsers: Arc::clone(&shared_onpair_parsers),
             #[cfg(test)]
             test_metrics: test_metrics.clone(),
         };
@@ -643,9 +640,6 @@ struct VortexWriterWorkerConfig {
     cancel: CancellationToken,
     /// Combined Variant shredding layout derived from all source Vortex footers.
     variant_layout: Arc<CombinedVariantLayout>,
-    /// Per-job shared OnPair parsers reused across every UTF-8 column chunk
-    /// and output file emitted by this compaction job.
-    shared_onpair_parsers: Arc<SharedOnPairParsers>,
     /// Optional test-owned per-rewrite metrics for active/peak open writers.
     #[cfg(test)]
     test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
@@ -899,7 +893,7 @@ async fn run_vortex_writer_worker(
                                 bloom_columns: &cfg.bloom_columns,
                                 row_block_size: cfg.row_block_size,
                                 compression_preset: None,
-                                shared_onpair_parsers: Some(Arc::clone(&cfg.shared_onpair_parsers)),
+                                shared_onpair_parsers: None,
                             },
                         ) {
                             Ok(opened) => opened,

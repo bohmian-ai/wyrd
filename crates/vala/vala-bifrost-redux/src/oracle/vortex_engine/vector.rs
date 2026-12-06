@@ -479,6 +479,31 @@ impl CachedStrDict {
         (entry.gstr, entry.hash)
     }
 
+    /// Returns the [`GermanStr`] handle for dictionary entry `idx` without
+    /// computing a 64-bit hash (used by `MIN`/`MAX` byte accumulators and other
+    /// callers that never hash the value).
+    #[inline]
+    pub(crate) fn get_german_str(&self, idx: usize) -> GermanStr {
+        let entry = &self.lazy[idx];
+        if entry.resolved {
+            return entry.gstr;
+        }
+        if !self.validity.value(idx) {
+            return GermanStr::NULL;
+        }
+        let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
+        match &self.dict {
+            BorrowedDict::Decoded(values) => {
+                let bytes = varbinview_bytes_at(values, idx);
+                GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32)
+            }
+            BorrowedDict::Compressed(comp) => {
+                let token_bytes = comp.token_bytes_at(idx);
+                GermanStr::from_compressed_dict_entry(token_bytes, self.dict_slot, idx_u32)
+            }
+        }
+    }
+
     /// Returns the number of entries in this dictionary.
     #[inline]
     pub(crate) fn len(&self) -> usize {

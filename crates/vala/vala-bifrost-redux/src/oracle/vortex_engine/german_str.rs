@@ -368,16 +368,6 @@ pub(crate) struct HashedGermanStr {
     pub(crate) hash: u64,
 }
 
-impl Default for HashedGermanStr {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            str: GermanStr::NULL,
-            hash: STR_NULL_HASH,
-        }
-    }
-}
-
 impl HashedGermanStr {
     /// Creates a new [`HashedGermanStr`] from `(str, hash)`.
     #[inline]

@@ -1892,51 +1892,260 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     );
 }
 
+/// Verifies parallel global `COUNT(DISTINCT)` and parallel 64-sub-bucket skewed
+/// grouped `COUNT(DISTINCT)` parity across integer and string value types.
 #[tokio::test]
-async fn wave_c2b_l2_heavy_hitter_cache_power_law_and_unique_scatter_parity() {
+async fn wave_d_parallel_count_distinct_global_and_skewed_grouped_parity() {
+    // 1. Global parallel COUNT(DISTINCT) over multiple Vortex files with NULLs and `""`.
     let schema = Arc::new(Schema::new(vec![
-        Field::new("skew_k", DataType::Int32, false),
-        Field::new("uniq_k", DataType::Int32, false),
-        Field::new("v", DataType::Int64, false),
+        Field::new("g", DataType::Int32, false),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("tag", DataType::Utf8View, true),
     ]));
-    // 45,000 rows:
-    // - `skew_k`: 50% hot keys (0..16), 50% unique keys (100..22_600) -> >20K distinct keys AND
-    //   high hit rate during the initial 16K fill -> triggers DirectMappedL2Cache (HeavyHitter)!
-    // - `uniq_k`: 100% unique keys (0..45_000) -> 0% hit rate -> triggers Scattered mode!
-    let n = 45_000i32;
-    let cap = usize::try_from(n).expect("positive");
-    let mut skew_k = Vec::with_capacity(cap);
-    let mut uniq_k = Vec::with_capacity(cap);
-    let mut v = Vec::with_capacity(cap);
-    for i in 0..n {
-        if i % 2 == 0 {
-            skew_k.push(i % 16);
-        } else {
-            skew_k.push(100 + (i / 2));
-        }
-        uniq_k.push(i);
-        v.push(i64::from(i % 97));
-    }
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(Int32Array::from(skew_k)),
-            Arc::new(Int32Array::from(uniq_k)),
-            Arc::new(Int64Array::from(v)),
-        ],
+    let build_batch = |offset: i32, count: i32| -> RecordBatch {
+        let g: Vec<i32> = (0..count)
+            .map(|i| if i % 5 == 0 { 0 } else { (i % 7) + 1 })
+            .collect();
+        let uid: Vec<Option<i64>> = (0..count)
+            .map(|i| {
+                if i % 11 == 0 {
+                    None
+                } else {
+                    Some(i64::from((offset + i) % 9_000))
+                }
+            })
+            .collect();
+        let tag: Vec<Option<String>> = (0..count)
+            .map(|i| match i % 13 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!("tag_{}", (offset + i) % 3_500)),
+            })
+            .collect();
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(g)),
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(tag)),
+            ],
+        )
+        .expect("batch")
+    };
+    let ctx = setup_vortex_table(
+        &[build_batch(0, 12_000), build_batch(6_000, 12_000)],
+        4,
+        None,
     )
-    .expect("batch");
-    let ctx = setup_vortex_table(&[batch], 2, None).await;
+    .await;
 
     assert_sql_parity(
         &ctx,
-        "SELECT skew_k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY skew_k ORDER BY c DESC, skew_k ASC LIMIT 25",
-        "layout=FixedU32",
+        "SELECT COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) FROM t",
+        "layout=Empty",
     )
     .await;
     assert_sql_parity(
         &ctx,
-        "SELECT uniq_k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY uniq_k ORDER BY s DESC, uniq_k ASC LIMIT 25",
+        "SELECT g, COUNT(DISTINCT uid), COUNT(DISTINCT tag), COUNT(*) FROM t GROUP BY g ORDER BY g",
+        "layout=FixedU32",
+    )
+    .await;
+
+    // 2. Deterministic parallel 64-sub-bucket dedup via `dedup_with_threshold(..., 1_024, ...)`
+    //    covering skewed grouped (u32, i64) and (u32, HashedGermanStr) pairs.
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let mut i64_pairs: Vec<(u32, i64)> = Vec::with_capacity(40_000);
+    let mut expected_i64: std::collections::BTreeMap<u32, std::collections::HashSet<i64>> =
+        std::collections::BTreeMap::new();
+    for i in 0u32..40_000 {
+        let g = if i % 4 != 0 { 0u32 } else { i % 8 };
+        let v = (i64::from(i) * 17) % 12_345;
+        i64_pairs.push((g, v));
+        expected_i64.entry(g).or_default().insert(v);
+    }
+    let chunks_i64 = super::count_distinct::DistinctPartitionChunks::I64(vec![i64_pairs]);
+    let empty_store = StrStore::new(&[], &[]);
+    let mut actual_i64: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    chunks_i64
+        .dedup_with_threshold(&empty_store, &hasher, &pool, None, 1_024, |k, delta| {
+            *actual_i64.entry(k).or_insert(0) += delta;
+            Ok(())
+        })
+        .expect("parallel i64 dedup");
+    let expected_i64_counts: std::collections::BTreeMap<u32, u64> = expected_i64
+        .into_iter()
+        .map(|(k, s)| (k, s.len() as u64))
+        .collect();
+    assert_eq!(
+        actual_i64, expected_i64_counts,
+        "parallel 64-sub-bucket i64 distinct counts mismatch"
+    );
+
+    let mut arena = StrArena::new();
+    let mut str_pairs: Vec<(u32, super::german_str::HashedGermanStr)> = Vec::with_capacity(36_000);
+    let mut expected_str: std::collections::BTreeMap<u32, std::collections::HashSet<String>> =
+        std::collections::BTreeMap::new();
+    for i in 0i32..36_000 {
+        let g = if i % 3 != 0 {
+            0u32
+        } else {
+            u32::try_from(i % 6).expect("non-negative")
+        };
+        let s = if i % 100 == 0 {
+            String::new()
+        } else {
+            format!("https://distinct.example.org/p/{}", (i * 13) % 9_001)
+        };
+        let gs = GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena);
+        let h = super::german_str::hash_opt_bytes(&hasher, Some(s.as_bytes()));
+        str_pairs.push((g, super::german_str::HashedGermanStr::new(gs, h)));
+        expected_str.entry(g).or_default().insert(s);
+    }
+    let arenas = vec![arena.into_vec()];
+    let str_store = StrStore::new(&[], &arenas);
+    let chunks_str = super::count_distinct::DistinctPartitionChunks::Str(vec![str_pairs]);
+    let mut actual_str: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+    chunks_str
+        .dedup_with_threshold(&str_store, &hasher, &pool, None, 1_024, |k, delta| {
+            *actual_str.entry(k).or_insert(0) += delta;
+            Ok(())
+        })
+        .expect("parallel str dedup");
+    let expected_str_counts: std::collections::BTreeMap<u32, u64> = expected_str
+        .into_iter()
+        .map(|(k, s)| (k, s.len() as u64))
+        .collect();
+    assert_eq!(
+        actual_str, expected_str_counts,
+        "parallel 64-sub-bucket str distinct counts mismatch"
+    );
+}
+
+/// Verifies hoisted same-dict co-pre-aggregation and L2 buffer reuse across
+/// `PHASE1_L2_MAX_ENTRIES` flush with `COUNT(*)`, `AVG`, `MIN`, and `MAX` bytes.
+#[tokio::test]
+async fn wave_d_same_dict_co_pre_agg_l2_flush_reuse_parity() {
+    // >16,384 distinct dictionary keys so `ingest_pre_resolved_dict_run` crosses
+    // `PHASE1_L2_MAX_ENTRIES` and exercises `flush_l2_to_parts(true)` L2 buffer reuse
+    // with CountStar + Avg(octet_length) + MinBytes + MaxBytes.
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let n = 40_000i32;
+    let mut refs: Vec<Option<String>> = Vec::with_capacity(usize::try_from(n).expect("positive"));
+    for i in 0..n {
+        if i % 50 == 0 {
+            refs.push(None);
+        } else {
+            let domain_id = i % 19_000;
+            refs.push(Some(format!(
+                "https://domain-{domain_id:05}.example.com/page/{}",
+                i % 3
+            )));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT regexp_replace(referer, '^https?://([^/]+)/.*$', '$1') AS host, \
+                COUNT(*) AS c, \
+                AVG(octet_length(referer)) AS avg_len, \
+                MIN(referer) AS min_ref, \
+                MAX(referer) AS max_ref \
+         FROM t \
+         GROUP BY host \
+         ORDER BY c DESC, host ASC \
+         LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+}
+
+/// Verifies monomorphized Phase 1 (`ResolvedScatterCol::scatter_by_indices`) and
+/// Phase 2 (`TypedScatterCol::scatter_by_indices`) scatter with mixed nullable and
+/// non-nullable `I16`, `I32`, `I64`, `F64`, `Bool`/`COUNT`, and `Str` columns,
+/// skewing >32,768 rows into one partition so Phase 2 32-way sub-bucket scatter
+/// is guaranteed to execute.
+#[tokio::test]
+async fn wave_d_monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
+    // First 20,000 rows have distinct keys (crossing PHASE1_L2_MAX_ENTRIES into
+    // Phase 1 Scattered mode); remaining 38,000 rows share key 0 so its partition
+    // exceeds PHASE2_DIRECT_THRESHOLD (32,768) and runs Phase 2 32-way sub-bucket
+    // `TypedScatterCol::scatter_by_indices`.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v_i16_nn", DataType::Int16, false),
+        Field::new("v_i16_null", DataType::Int16, true),
+        Field::new("v_i32_nn", DataType::Int32, false),
+        Field::new("v_i32_null", DataType::Int32, true),
+        Field::new("v_i64_null", DataType::Int64, true),
+        Field::new("v_f64_nn", DataType::Float64, false),
+        Field::new("v_f64_null", DataType::Float64, true),
+        Field::new("v_str", DataType::Utf8View, true),
+    ]));
+    let n = 58_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut v_i16_nn = Vec::with_capacity(cap);
+    let mut v_i16_null = Vec::with_capacity(cap);
+    let mut v_i32_nn = Vec::with_capacity(cap);
+    let mut v_i32_null = Vec::with_capacity(cap);
+    let mut v_i64_null = Vec::with_capacity(cap);
+    let mut v_f64_nn = Vec::with_capacity(cap);
+    let mut v_f64_null = Vec::with_capacity(cap);
+    let mut v_str = Vec::with_capacity(cap);
+    for i in 0..n {
+        k.push(if i < 20_000 { i } else { 0 });
+        let s16 = i16::try_from(i % 500).expect("fits i16");
+        v_i16_nn.push(s16);
+        v_i16_null.push((i % 7 != 0).then_some(s16));
+        v_i32_nn.push(i % 10_000);
+        v_i32_null.push((i % 9 != 0).then_some(i % 10_000));
+        v_i64_null.push((i % 11 != 0).then_some(i64::from(i) * 3));
+        v_f64_nn.push(f64::from(i % 250) * 0.5);
+        v_f64_null.push((i % 5 != 0).then_some(f64::from(i % 250) * 1.25));
+        v_str.push((i % 13 != 0).then(|| format!("val_{:05}", i % 1000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(arrow::array::Int16Array::from(v_i16_nn)),
+            Arc::new(arrow::array::Int16Array::from(v_i16_null)),
+            Arc::new(Int32Array::from(v_i32_nn)),
+            Arc::new(Int32Array::from(v_i32_null)),
+            Arc::new(Int64Array::from(v_i64_null)),
+            Arc::new(arrow::array::Float64Array::from(v_f64_nn)),
+            Arc::new(arrow::array::Float64Array::from(v_f64_null)),
+            Arc::new(arrow::array::StringViewArray::from(v_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, \
+                SUM(v_i16_nn), SUM(v_i16_null), \
+                SUM(v_i32_nn), COUNT(v_i32_null), \
+                SUM(v_i64_null), \
+                AVG(v_f64_nn), MIN(v_f64_null), \
+                MIN(v_str), MAX(v_str) \
+         FROM t \
+         GROUP BY k \
+         ORDER BY k ASC \
+         LIMIT 30",
         "layout=FixedU32",
     )
     .await;

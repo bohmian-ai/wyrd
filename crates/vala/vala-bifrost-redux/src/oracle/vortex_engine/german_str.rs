@@ -15,12 +15,14 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::PType;
 use vortex::mask::Mask;
-use vortex::session::VortexSession;
-use vortex_onpair::{OnPair, OnPairArraySlotsExt as _, OnPairCompressedView};
+use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
+
+use crate::resources::MetadataReservation;
+use crate::storage::DecodedOnPairCache;
 
 /// Fixed seed shared across all workers' [`LocalByteHasher`] instances so
 /// identical keys always route to the same partition and sub-bucket.
@@ -490,30 +492,37 @@ pub(crate) fn varbinview_allocated_bytes(values: &VarBinViewArray, validity: &Ma
         .saturating_add(mask_bytes)
 }
 
-/// Owned compressed-token view over one `OnPair`-encoded string dictionary.
+/// Owned, immutable, zero-copy unpacked view over one `OnPair`-encoded string
+/// dictionary.
 ///
-/// Stores flat little-endian `u16` token bytes and per-row byte offsets so
-/// Phase 1 and Phase 2 hash and compare compressed tokens directly without
-/// decompressing a single string. Retains `source` for lazy single-row decoding
-/// of surviving output rows via [`OnPairCompressedView`].
+/// Stores zero-copy `Buffer<u16>` token codes (aliased as little-endian
+/// `token_bytes` on little-endian platforms), flat `Buffer<u32>` row and token
+/// offsets, `ByteBuffer` dictionary bytes, and the row validity [`Mask`].
+/// Shared across Phase 1/2 compressed string grouping, prefix-only URL host
+/// extraction (`PrefixDelimExtract`), lazy prefix-first `MIN`/`MAX`
+/// comparisons (`cmp_rows_lazy`), and lazy output decoding (`StrOutputDecoder`),
+/// and cached across hot queries in [`DecodedOnPairCache`].
 pub(crate) struct CompressedOnPairDict {
-    /// Source `OnPair` array retained for lazy single-row output decoding.
-    source: VortexArrayRef,
-    /// Vortex session retained for lazy `OnPairCompressedView` creation at output time.
-    session: VortexSession,
     /// Dictionary bytes blob from `OnPairData::dict_bytes()`.
     dict_bytes: ByteBuffer,
-    /// Zero-copy dictionary token offsets for exact cross-chunk equality.
-    dict_offsets: PrimitiveArray,
+    /// Zero-copy `u32` dictionary token byte boundaries (`num_tokens + 1` entries).
+    dict_offsets: Buffer<u32>,
     /// 64-bit fingerprint over `(dict_bytes, dict_offsets)`.
     dict_fingerprint: u64,
-    /// Zero-copy little-endian encoding of all rows' `u16` token codes.
+    /// Zero-copy unpacked `u16` token codes covering all rows.
+    codes: Buffer<u16>,
+    /// Zero-copy little-endian byte view of [`Self::codes`] for byte-level
+    /// hashing and equality (`GermanStr` compressed token references).
     token_bytes: ByteBuffer,
     /// Flat `u32` per-row token code offsets (`len + 1` entries into `codes`),
     /// zero-copy when the source `OnPair` stores `PType::U32` offsets.
     codes_offsets: Buffer<u32>,
     /// Row validity mask aligned with `0..len`.
     validity: Mask,
+    /// Optional Oracle memory-ledger reservation owned by [`DecodedOnPairCache`],
+    /// kept alive until the final `Arc<CompressedOnPairDict>` drops even if
+    /// evicted from the cache while a query still references it.
+    cache_reservation: Option<MetadataReservation>,
 }
 
 impl CompressedOnPairDict {
@@ -524,7 +533,7 @@ impl CompressedOnPairDict {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if reading `OnPair` codes, offsets, or
-    /// validity fails.
+    /// validity fails, or if any token code or offset is out of bounds.
     pub(crate) fn try_new(
         source: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
@@ -534,23 +543,21 @@ impl CompressedOnPairDict {
         };
         let is_little_endian = u16::from_ne_bytes([1, 0]) == 1;
         let dict_bytes = onpair_view.dict_bytes().clone();
-        let dict_offsets = onpair_view
+        let dict_offsets_prim = onpair_view
             .dict_offsets()
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let dict_offsets = validate_and_flatten_offsets(dict_offsets_prim, dict_bytes.len())?;
 
         let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
         let bytes_hash = hasher.hash_bytes(dict_bytes.as_slice());
-        let offsets_hash = if is_little_endian && dict_offsets.ptype() == PType::U32 {
-            hasher.hash_bytes(dict_offsets.buffer_handle().as_host().as_slice())
+        let offsets_hash = if is_little_endian {
+            let off_buf = dict_offsets.clone().into_byte_buffer();
+            hasher.hash_bytes(off_buf.as_slice())
         } else {
             let mut off_bytes = Vec::with_capacity(dict_offsets.len().saturating_mul(4));
-            for i in 0..dict_offsets.len() {
-                let val = prim_usize_at_checked(&dict_offsets, i)?;
-                let o = u32::try_from(val).map_err(|_| {
-                    DataFusionError::Execution("OnPair dict_offset exceeds u32::MAX".to_owned())
-                })?;
+            for &o in dict_offsets.as_slice() {
                 off_bytes.extend_from_slice(&o.to_le_bytes());
             }
             hasher.hash_bytes(&off_bytes)
@@ -562,17 +569,41 @@ impl CompressedOnPairDict {
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let token_bytes = if is_little_endian && codes_prim.ptype() == PType::U16 {
-            codes_prim.buffer_handle().as_host().clone()
+        let (codes, token_bytes) = if codes_prim.ptype() == PType::U16 {
+            let codes_buf = codes_prim.into_buffer::<u16>();
+            let tok_bytes = if is_little_endian {
+                codes_buf.clone().into_byte_buffer()
+            } else {
+                let mut bytes = Vec::with_capacity(codes_buf.len().saturating_mul(2));
+                for &c in codes_buf.as_slice() {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                ByteBuffer::from(bytes)
+            };
+            (codes_buf, tok_bytes)
         } else {
-            let mut bytes = Vec::with_capacity(codes_prim.len().saturating_mul(2));
+            let mut codes_vec = Vec::with_capacity(codes_prim.len());
+            let mut bytes = if is_little_endian {
+                Vec::new()
+            } else {
+                Vec::with_capacity(codes_prim.len().saturating_mul(2))
+            };
             for i in 0..codes_prim.len() {
                 let c = u16::try_from(prim_usize_at_checked(&codes_prim, i)?).map_err(|_| {
                     DataFusionError::Execution("OnPair token code exceeds u16::MAX".to_owned())
                 })?;
-                bytes.extend_from_slice(&c.to_le_bytes());
+                codes_vec.push(c);
+                if !is_little_endian {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
             }
-            ByteBuffer::from(bytes)
+            let codes_buf = Buffer::from(codes_vec);
+            let tok_bytes = if is_little_endian {
+                codes_buf.clone().into_byte_buffer()
+            } else {
+                ByteBuffer::from(bytes)
+            };
+            (codes_buf, tok_bytes)
         };
         let codes_offsets_prim = onpair_view
             .codes_offsets()
@@ -586,8 +617,18 @@ impl CompressedOnPairDict {
                 onpair_view.len().saturating_add(1),
             )));
         }
-        let num_tokens = token_bytes.len() / 2;
-        let codes_offsets = validate_and_flatten_offsets(codes_offsets_prim, num_tokens)?;
+        let num_codes = codes.len();
+        let codes_offsets = validate_and_flatten_offsets(codes_offsets_prim, num_codes)?;
+        let num_tokens = dict_offsets.len().saturating_sub(1);
+        if let Some(&bad_code) = codes
+            .as_slice()
+            .iter()
+            .find(|&&c| usize::from(c) >= num_tokens)
+        {
+            return Err(DataFusionError::Execution(format!(
+                "OnPair token code {bad_code} >= dict entries {num_tokens}"
+            )));
+        }
         let validity = onpair_view
             .array()
             .validity()
@@ -596,24 +637,77 @@ impl CompressedOnPairDict {
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
         Ok(Some(Self {
-            source: source.clone(),
-            session: ctx.session().clone(),
             dict_bytes,
             dict_offsets,
             dict_fingerprint,
+            codes,
             token_bytes,
             codes_offsets,
             validity,
+            cache_reservation: None,
         }))
     }
 
-    /// Returns the compressed token byte slice for dictionary entry `idx`.
+    /// Attaches a shared Oracle memory-ledger [`MetadataReservation`] owned by
+    /// [`DecodedOnPairCache`] so the reservation persists until the final
+    /// `Arc<CompressedOnPairDict>` drops.
+    pub(crate) fn attach_cache_reservation(&mut self, reservation: MetadataReservation) {
+        self.cache_reservation = Some(reservation);
+    }
+
+    /// Returns `true` when this dictionary already carries a shared
+    /// [`DecodedOnPairCache`] [`MetadataReservation`], so query-scoped
+    /// registries do not double-charge the same shared allocation.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_cache_charged(&self) -> bool {
+        self.cache_reservation.is_some()
+    }
+
+    /// Returns the compressed little-endian token byte slice for dictionary entry `idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx >= self.len()`.
     #[inline]
     pub(crate) fn token_bytes_at(&self, idx: usize) -> &[u8] {
         let offs = self.codes_offsets.as_slice();
         let start = (offs[idx] as usize) * 2;
         let end = (offs[idx + 1] as usize) * 2;
         &self.token_bytes.as_slice()[start..end]
+    }
+
+    /// Returns the unpacked `u16` token code slice for `row`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row >= self.len()`.
+    #[inline]
+    pub(crate) fn row_codes(&self, row: usize) -> &[u16] {
+        let offs = self.codes_offsets.as_slice();
+        let start = offs[row] as usize;
+        let end = offs[row + 1] as usize;
+        &self.codes.as_slice()[start..end]
+    }
+
+    /// Returns the number of tokens in this dictionary.
+    #[inline]
+    pub(crate) fn num_tokens(&self) -> usize {
+        self.dict_offsets.len().saturating_sub(1)
+    }
+
+    /// Returns the decoded byte slice for token `code`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `usize::from(code) >= self.num_tokens()`.
+    #[inline]
+    pub(crate) fn dict_token(&self, code: u16) -> &[u8] {
+        let idx = usize::from(code);
+        let offs = self.dict_offsets.as_slice();
+        let start = offs[idx] as usize;
+        let end = offs[idx + 1] as usize;
+        &self.dict_bytes.as_slice()[start..end]
     }
 
     /// Returns the number of rows in this dictionary.
@@ -628,6 +722,18 @@ impl CompressedOnPairDict {
         &self.validity
     }
 
+    /// Returns `true` when every row is valid (non-null).
+    #[inline]
+    pub(crate) fn all_valid(&self) -> bool {
+        self.validity.all_true()
+    }
+
+    /// Returns `true` when `row` is valid (non-null).
+    #[inline]
+    pub(crate) fn is_valid(&self, row: usize) -> bool {
+        self.validity.value(row)
+    }
+
     /// Returns `true` when entry `idx` is a valid empty string `""` (0 tokens).
     #[inline]
     pub(crate) fn is_empty_str(&self, idx: usize) -> bool {
@@ -639,32 +745,63 @@ impl CompressedOnPairDict {
     /// dictionary `(dict_bytes, dict_offsets)`.
     #[inline]
     pub(crate) fn shares_dictionary_with(&self, other: &Self) -> bool {
-        if self.dict_fingerprint != other.dict_fingerprint
-            || self.dict_bytes.as_slice() != other.dict_bytes.as_slice()
-            || self.dict_offsets.len() != other.dict_offsets.len()
-        {
-            return false;
-        }
-        if self.dict_offsets.ptype() == other.dict_offsets.ptype() {
-            self.dict_offsets.buffer_handle().as_host().as_slice()
-                == other.dict_offsets.buffer_handle().as_host().as_slice()
-        } else {
-            (0..self.dict_offsets.len()).all(|i| {
-                prim_usize_at(&self.dict_offsets, i) == prim_usize_at(&other.dict_offsets, i)
-            })
+        self.dict_fingerprint == other.dict_fingerprint
+            && self.dict_bytes.as_slice() == other.dict_bytes.as_slice()
+            && self.dict_offsets.as_slice() == other.dict_offsets.as_slice()
+    }
+
+    /// Appends the full decoded bytes of `row` to `out`.
+    #[inline]
+    pub(crate) fn decode_row_into(&self, row: usize, out: &mut Vec<u8>) {
+        for &code in self.row_codes(row) {
+            out.extend_from_slice(self.dict_token(code));
         }
     }
 
-    /// Returns the underlying `OnPair` [`VortexArrayRef`] for lazy output decoding.
+    /// Compares two compressed rows lexicographically by their decoded bytes
+    /// without allocating or materializing either full string, skipping any
+    /// shared token-code prefix and returning on the first differing byte.
     #[inline]
-    pub(crate) fn source(&self) -> &VortexArrayRef {
-        &self.source
-    }
+    pub(crate) fn cmp_rows_lazy(&self, row_a: usize, row_b: usize) -> Ordering {
+        let codes_a = self.row_codes(row_a);
+        let codes_b = self.row_codes(row_b);
+        let common = codes_a
+            .iter()
+            .zip(codes_b.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let rem_a = &codes_a[common..];
+        let rem_b = &codes_b[common..];
+        let mut idx_a = 0usize;
+        let mut idx_b = 0usize;
+        let mut cur_a: &[u8] = &[];
+        let mut cur_b: &[u8] = &[];
 
-    /// Returns the [`VortexSession`] retained for lazy `OnPairCompressedView` creation.
-    #[inline]
-    pub(crate) fn session(&self) -> &VortexSession {
-        &self.session
+        loop {
+            while cur_a.is_empty() && idx_a < rem_a.len() {
+                cur_a = self.dict_token(rem_a[idx_a]);
+                idx_a += 1;
+            }
+            while cur_b.is_empty() && idx_b < rem_b.len() {
+                cur_b = self.dict_token(rem_b[idx_b]);
+                idx_b += 1;
+            }
+            match (cur_a.is_empty(), cur_b.is_empty()) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Less,
+                (false, true) => return Ordering::Greater,
+                (false, false) => {
+                    let common_len = cur_a.len().min(cur_b.len());
+                    match cur_a[..common_len].cmp(&cur_b[..common_len]) {
+                        Ordering::Equal => {
+                            cur_a = &cur_a[common_len..];
+                            cur_b = &cur_b[common_len..];
+                        }
+                        ordering => return ordering,
+                    }
+                }
+            }
+        }
     }
 
     /// Decodes an inline compressed little-endian `u16` token byte slice directly
@@ -673,7 +810,7 @@ impl CompressedOnPairDict {
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if `token_bytes` has odd length or
-    /// any token code or dictionary slice is out of bounds.
+    /// any token code is out of bounds.
     pub(crate) fn decode_token_bytes_into(
         &self,
         token_bytes: &[u8],
@@ -684,37 +821,41 @@ impl CompressedOnPairDict {
                 "inline compressed OnPair token bytes must have even length".to_owned(),
             ));
         }
-        let dict_bytes = self.dict_bytes.as_slice();
-        let num_entries = self.dict_offsets.len().saturating_sub(1);
+        let num_entries = self.num_tokens();
         for &pair in token_bytes.as_chunks::<2>().0 {
-            let code = usize::from(u16::from_le_bytes(pair));
-            if code >= num_entries {
+            let code = u16::from_le_bytes(pair);
+            if usize::from(code) >= num_entries {
                 return Err(DataFusionError::Execution(format!(
                     "inline compressed OnPair token code {code} >= dict entries {num_entries}"
                 )));
             }
-            let start = prim_usize_at_checked(&self.dict_offsets, code)?;
-            let end = prim_usize_at_checked(&self.dict_offsets, code + 1)?;
-            let tok = dict_bytes.get(start..end).ok_or_else(|| {
-                DataFusionError::Execution(format!(
-                    "OnPair dict token slice {start}..{end} out of bounds ({})",
-                    dict_bytes.len()
-                ))
-            })?;
-            out.extend_from_slice(tok);
+            out.extend_from_slice(self.dict_token(code));
         }
         Ok(())
     }
 
-    /// Estimates heap bytes retained by this compressed dictionary view,
-    /// using full backing allocation sizes so sliced arrays are never under-charged.
+    /// Estimates heap bytes retained by this unpacked dictionary view, including
+    /// any materialized validity bit-buffer.
+    #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        self.token_bytes
-            .len()
+        let mask_bytes = match &self.validity {
+            Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
+            Mask::Values(v) => v.bit_buffer().len().div_ceil(8),
+        };
+        // On little-endian `U16`, `codes` and `token_bytes` alias the same
+        // backing `ByteBuffer` (identical base pointer); count once when aliased,
+        // or sum both buffers when separate (e.g. big-endian).
+        let raw_codes_bytes = self.codes.len().saturating_mul(size_of::<u16>());
+        let codes_bytes = if self.token_bytes.as_ptr() == self.codes.as_ptr().cast::<u8>() {
+            self.token_bytes.len().max(raw_codes_bytes)
+        } else {
+            self.token_bytes.len().saturating_add(raw_codes_bytes)
+        };
+        codes_bytes
             .saturating_add(self.codes_offsets.len().saturating_mul(size_of::<u32>()))
-            .saturating_add(usize::try_from(self.dict_offsets.nbytes()).unwrap_or(usize::MAX))
+            .saturating_add(self.dict_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dict_bytes.len())
-            .max(usize::try_from(self.source.nbytes()).unwrap_or(usize::MAX))
+            .saturating_add(mask_bytes)
     }
 }
 
@@ -805,13 +946,6 @@ fn prim_usize_at_checked(arr: &PrimitiveArray, idx: usize) -> DataFusionResult<u
     }
 }
 
-/// Reads a pre-validated non-negative integer element at `idx` from a canonical
-/// [`PrimitiveArray`] as `usize`.
-#[inline]
-fn prim_usize_at(arr: &PrimitiveArray, idx: usize) -> usize {
-    prim_usize_at_checked(arr, idx).expect("validated non-negative OnPair integer offset")
-}
-
 /// One shared zero-copy borrowed string dictionary registered in
 /// [`SharedBorrowedDictRegistry`].
 #[derive(Clone)]
@@ -859,6 +993,8 @@ pub(crate) struct SharedBorrowedDictRegistry {
     allow_compressed_fast: AtomicBool,
     /// Task memory pool backing the registry's shared [`MemoryReservation`].
     pool: Arc<dyn MemoryPool>,
+    /// Optional node-wide LRU cache of immutable unpacked [`CompressedOnPairDict`]s.
+    onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Mutex-protected dictionary table, single-flight gates, and reservation.
     inner: Mutex<BorrowedDictRegistryState>,
 }
@@ -888,11 +1024,23 @@ impl SharedBorrowedDictRegistry {
     /// sharing a single dictionary stay compressed (zero decompression) across
     /// Phase 1 and Phase 2; mixed dictionaries are automatically detected and
     /// reconciled at the Phase 1 -> Phase 2 boundary.
+    #[cfg(test)]
     pub(crate) fn new(pool: &Arc<dyn MemoryPool>, allow_compressed_onpair: bool) -> Self {
+        Self::with_onpair_cache(pool, allow_compressed_onpair, None)
+    }
+
+    /// Creates an empty registry charging `pool` under a single shared
+    /// reservation, optionally backed by the node-wide [`DecodedOnPairCache`].
+    pub(crate) fn with_onpair_cache(
+        pool: &Arc<dyn MemoryPool>,
+        allow_compressed_onpair: bool,
+        onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    ) -> Self {
         let reservation = MemoryConsumer::new("VortexAggregateExec[shared_dicts]").register(pool);
         Self {
             allow_compressed_fast: AtomicBool::new(allow_compressed_onpair),
             pool: Arc::clone(pool),
+            onpair_cache,
             inner: Mutex::new(BorrowedDictRegistryState {
                 dicts: Vec::new(),
                 in_flight_compressed: Vec::new(),
@@ -906,6 +1054,12 @@ impl SharedBorrowedDictRegistry {
                 reservation,
             }),
         }
+    }
+
+    /// Returns the optional node-wide [`DecodedOnPairCache`] backing this registry.
+    #[inline]
+    pub(crate) fn onpair_cache(&self) -> Option<&Arc<DecodedOnPairCache>> {
+        self.onpair_cache.as_ref()
     }
 
     /// Returns the query [`MemoryPool`] backing this registry for temporary
@@ -1068,7 +1222,9 @@ impl SharedBorrowedDictRegistry {
                 "shared dictionary count exceeds 31-bit GermanStr limit".to_owned(),
             ));
         }
-        guard.reservation.try_grow(comp.allocated_bytes())?;
+        if !comp.is_cache_charged() {
+            guard.reservation.try_grow(comp.allocated_bytes())?;
+        }
         guard.any_compressed = true;
         guard.dicts.push((
             source_values.clone(),
@@ -1096,7 +1252,7 @@ impl SharedBorrowedDictRegistry {
     pub(crate) fn get_or_try_register_compressed(
         &self,
         source_values: &VortexArrayRef,
-        build: impl FnOnce() -> DataFusionResult<Option<CompressedOnPairDict>>,
+        build: impl FnOnce() -> DataFusionResult<Option<Arc<CompressedOnPairDict>>>,
     ) -> DataFusionResult<Option<(u32, Arc<CompressedOnPairDict>)>> {
         if !self.allow_compressed() {
             return Ok(None);
@@ -1146,9 +1302,30 @@ impl SharedBorrowedDictRegistry {
             return Ok(None);
         }
         match build()? {
-            Some(comp) => self.try_register_compressed(source_values, &Arc::new(comp)),
+            Some(comp) => self.try_register_compressed(source_values, &comp),
             None => Ok(None),
         }
+    }
+
+    /// Single-flight lookup-or-unpack for a compressed `OnPair` dictionary,
+    /// consulting the node-wide [`DecodedOnPairCache`] before unpacking.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if unpacking `OnPair` buffers fails,
+    /// reserving memory fails, or the registry mutex is poisoned.
+    pub(crate) fn get_or_try_build_compressed(
+        &self,
+        source_values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Option<(u32, Arc<CompressedOnPairDict>)>> {
+        self.get_or_try_register_compressed(source_values, || {
+            if let Some(cache) = &self.onpair_cache {
+                cache.get_or_try_build(source_values, ctx)
+            } else {
+                CompressedOnPairDict::try_new(source_values, ctx).map(|o| o.map(Arc::new))
+            }
+        })
     }
 
     /// Single-flight lookup-or-decode for a UTF-8 `VarBinViewArray` dictionary.
@@ -1353,12 +1530,12 @@ impl SharedBorrowedDicts {
 /// Lazy single-row decoder for materializing compressed `OnPair` [`GermanStr`]
 /// keys at output time (or during mixed-dictionary reconciliation).
 ///
-/// Caches at most one [`OnPairCompressedView`] per `dict_slot` and reuses a
-/// single `Vec<u8>` scratch buffer so only surviving output rows are ever
-/// decompressed.
+/// Decodes surviving output rows directly from [`CompressedOnPairDict`]'s
+/// already-unpacked `(codes, codes_offsets, dict_bytes, dict_offsets)` using a
+/// single reusable `Vec<u8>` scratch buffer, with zero `OnPair` re-unpacking.
 pub(crate) struct StrOutputDecoder<'a> {
-    /// Cached compressed `OnPair` views indexed by `dict_slot`.
-    views: Vec<Option<OnPairCompressedView<'a>>>,
+    /// Phantom lifetime matching [`StrStore`] call sites.
+    _marker: std::marker::PhantomData<&'a ()>,
     /// First compressed dictionary slot encountered (fast-path lookup hint).
     first_compressed_slot: Option<usize>,
     /// Reusable output scratch buffer for single-entry decompression.
@@ -1367,9 +1544,9 @@ pub(crate) struct StrOutputDecoder<'a> {
 
 impl<'a> StrOutputDecoder<'a> {
     /// Creates a new lazy decoder for `num_dicts` dictionary slots.
-    pub(crate) fn new(num_dicts: usize) -> Self {
+    pub(crate) fn new(_num_dicts: usize) -> Self {
         Self {
-            views: (0..num_dicts).map(|_| None).collect(),
+            _marker: std::marker::PhantomData,
             first_compressed_slot: None,
             scratch: Vec::new(),
         }
@@ -1380,12 +1557,12 @@ impl<'a> StrOutputDecoder<'a> {
     /// Decoded and inline strings incur zero extra work; inline compressed `OnPair`
     /// handles decode directly from the shared dictionary's `(dict_bytes, dict_offsets)`;
     /// out-of-line compressed `OnPair` references decode only the single referenced
-    /// dictionary entry.
+    /// dictionary entry directly from [`CompressedOnPairDict`].
     ///
     /// # Errors
     ///
-    /// Returns a [`DataFusionError`] if initializing the [`OnPairCompressedView`]
-    /// or decoding the single row fails.
+    /// Returns a [`DataFusionError`] if a compressed reference points to a
+    /// non-compressed slot or contains malformed inline token bytes.
     #[inline]
     pub(crate) fn with_decoded_bytes<R>(
         &mut self,
@@ -1422,29 +1599,13 @@ impl<'a> StrOutputDecoder<'a> {
             return Ok(f(Some(&self.scratch)));
         }
         let (slot, idx) = s.dict_coords();
-        if slot >= self.views.len() {
-            self.views.resize_with(slot + 1, || None);
-        }
-        if self.views[slot].is_none() {
-            let BorrowedDict::Compressed(comp) = &store.dicts[slot] else {
-                return Err(DataFusionError::Execution(
-                    "compressed GermanStr points to non-compressed dict slot".to_owned(),
-                ));
-            };
-            let onpair = comp.source().as_opt::<OnPair>().ok_or_else(|| {
-                DataFusionError::Execution(
-                    "CompressedOnPairDict source is not an OnPair array".to_owned(),
-                )
-            })?;
-            let mut ctx = comp.session().create_execution_ctx();
-            let view = OnPairCompressedView::try_new(onpair, &mut ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            self.views[slot] = Some(view);
-        }
+        let BorrowedDict::Compressed(comp) = &store.dicts[slot] else {
+            return Err(DataFusionError::Execution(
+                "compressed GermanStr points to non-compressed dict slot".to_owned(),
+            ));
+        };
         self.scratch.clear();
-        let view = self.views[slot].as_ref().expect("just initialized");
-        view.decode_row_into(idx, &mut self.scratch)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        comp.decode_row_into(idx, &mut self.scratch);
         Ok(f(Some(&self.scratch)))
     }
 }

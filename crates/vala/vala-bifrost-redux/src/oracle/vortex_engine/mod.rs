@@ -251,11 +251,18 @@ impl VortexAggregateExec {
                 .top_k
                 .as_ref()
                 .is_some_and(|tk| tk.sorts_on_str_key(&spec.layout));
-        let shared_dicts = Arc::new(SharedBorrowedDictRegistry::new(
+        let decoded_onpair_cache = context
+            .session_config()
+            .get_extension::<crate::storage::DecodedOnPairCache>();
+        let shared_dicts = Arc::new(SharedBorrowedDictRegistry::with_onpair_cache(
             pool,
             allow_compressed_onpair,
+            decoded_onpair_cache.clone(),
         ));
-        let shared_eval = Arc::new(SharedDictEvalRegistry::new(pool));
+        let shared_eval = Arc::new(SharedDictEvalRegistry::with_onpair_cache(
+            pool,
+            decoded_onpair_cache,
+        ));
         let vx_session = spec.vortex_source.vortex_session().clone();
 
         // Optional Morsel-0 semi-join pilot for unordered LIMIT K.

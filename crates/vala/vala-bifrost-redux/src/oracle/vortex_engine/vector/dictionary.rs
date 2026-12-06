@@ -9,7 +9,7 @@ use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::mask::Mask;
 
 use super::super::german_str::{
-    BorrowedDict, CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
+    BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
     varbinview_allocated_bytes, varbinview_bytes_at,
 };
 use super::read::{read_prim_f64, read_prim_i64, read_prim_u64};
@@ -338,10 +338,8 @@ impl DictValuesCache {
         }
 
         if shared_dicts.allow_compressed()
-            && let Some((dict_slot, comp)) = shared_dicts
-                .get_or_try_register_compressed(values_arr, || {
-                    CompressedOnPairDict::try_new(values_arr, ctx)
-                })?
+            && let Some((dict_slot, comp)) =
+                shared_dicts.get_or_try_build_compressed(values_arr, ctx)?
         {
             self.saw_compressed = true;
             let validity = comp.validity().clone();

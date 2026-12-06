@@ -1,15 +1,30 @@
 //! The node's warehouse byte cache: Parquet byte ranges and Vortex segments.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 #[cfg(test)]
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::{Bytes, BytesMut};
+use datafusion::error::Result as DataFusionResult;
+use lru::LruCache;
 #[cfg(test)]
 use object_store::path::Path;
+use vortex::array::arrays::bool::BoolArrayExt as _;
+use vortex::array::arrays::{Bool, Constant, Primitive, Slice};
+use vortex::array::validity::Validity;
+use vortex::array::{ArrayId, ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::buffer::ByteBuffer;
+use vortex::encodings::fastlanes::{
+    BitPacked, BitPackedArrayExt as _, Delta, DeltaArrayExt as _, FoR, FoRArrayExt as _,
+};
+use vortex_onpair::OnPair;
 
+use crate::oracle::vortex_engine::german_str::CompressedOnPairDict;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 
 /// Maximum single byte range or Vortex segment admitted to [`RangeCache`] (`32 MiB`).
@@ -545,6 +560,517 @@ impl std::fmt::Debug for RangeCache {
     }
 }
 
+/// Default upper bound for [`DecodedOnPairCache`] (`4 GiB` on 32+ GiB pods).
+///
+/// Actual cache ceiling is `min(data_cache_bytes, MAX_DECODED_ONPAIR_CACHE_BYTES)`
+/// so smaller pods scale proportionally and every cached entry is dynamically
+/// charged to [`OracleMetadataResources`].
+pub(crate) const MAX_DECODED_ONPAIR_CACHE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+/// Number of independent LRU shards in [`DecodedOnPairCache`] to eliminate lock
+/// contention across parallel scan/ingest workers.
+const DECODED_ONPAIR_SHARDS: usize = 32;
+
+/// Maximum Vortex array tree nodes inspected when building a [`DecodedOnPairKey`].
+const MAX_ONPAIR_KEY_NODES: usize = 32;
+
+/// Maximum host buffer handles pinned by one [`DecodedOnPairKey`].
+const MAX_ONPAIR_KEY_BUFFERS: usize = 16;
+
+/// ABA-safe, zero-content-hash structural key identifying an immutable
+/// host-resident `OnPair` Vortex array.
+///
+/// Combines the exact tree structure (`encoding_id`, `len`, nullability, slot
+/// presence, and encoding metadata such as BitPacked width/offset or FoR
+/// reference) with the `(ptr_addr, len)` of every host buffer in the subtree.
+/// Each cached entry retains lightweight `ByteBuffer` clones of those exact
+/// host buffers so the backing allocations cannot be freed or reused at the
+/// same address while cached.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct DecodedOnPairKey {
+    /// Number of visible rows in the `OnPair` array.
+    row_len: usize,
+    /// Validity kind tag (`0` NonNullable, `1` AllValid, `2` AllInvalid, `3` Array).
+    validity_tag: u8,
+    /// Depth-first node descriptors `(encoding_id, len, is_nullable, slot_mask)`.
+    nodes: Vec<(ArrayId, usize, bool, u32)>,
+    /// Concatenated deterministic `metadata_fmt` descriptions separated by `\x1f`.
+    metadata: String,
+    /// Immutable host buffer identities `(ptr_addr, byte_len)` in traversal order.
+    buffers: Vec<(usize, usize)>,
+}
+
+/// Estimated per-entry `LruCache` node overhead (linked-list pointers + map bucket).
+const LRU_NODE_OVERHEAD_BYTES: usize = 64;
+
+impl DecodedOnPairKey {
+    /// Returns the heap bytes owned by this key's internal vectors and metadata string.
+    #[inline]
+    fn structural_bytes(&self) -> usize {
+        self.nodes
+            .capacity()
+            .saturating_mul(size_of::<(ArrayId, usize, bool, u32)>())
+            .saturating_add(self.metadata.capacity())
+            .saturating_add(
+                self.buffers
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, usize)>()),
+            )
+    }
+}
+
+/// Computes the cache-owned structural overhead (excluding `RangeCache`-backed
+/// byte payloads and `CompressedOnPairDict::allocated_bytes`) for one entry.
+#[inline]
+fn entry_structural_bytes(key: &DecodedOnPairKey, pinned_buffers: &[ByteBuffer]) -> usize {
+    size_of::<DecodedOnPairKey>()
+        .saturating_add(key.structural_bytes())
+        .saturating_add(size_of::<DecodedOnPairEntry>())
+        .saturating_add(pinned_buffers.len().saturating_mul(size_of::<ByteBuffer>()))
+        .saturating_add(LRU_NODE_OVERHEAD_BYTES)
+}
+
+/// One cached unpacked [`CompressedOnPairDict`] entry inside a [`DecodedOnPairShard`].
+struct DecodedOnPairEntry {
+    /// Shared immutable zero-copy unpacked `OnPair` dictionary (carrying its
+    /// own [`MetadataReservation`] until the final `Arc` drops).
+    dict: Arc<CompressedOnPairDict>,
+    /// Exact retained byte charge (`dict.allocated_bytes() + structural_bytes`)
+    /// accounted against [`DecodedOnPairCache::limit_bytes`].
+    charged_bytes: usize,
+    /// Monotonic access sequence used for global LRU eviction across shards.
+    last_access: u64,
+    /// Retained lightweight `ByteBuffer` clones pinning every host buffer in the
+    /// cache key so addresses can never suffer ABA reuse while cached.
+    _pinned_buffers: Vec<ByteBuffer>,
+    /// Optional Oracle memory-root reservation for this cache entry's structural
+    /// overhead (key, metadata string, pinned-buffer handles, LRU node), released
+    /// when evicted from the cache.
+    _structural_reservation: Option<MetadataReservation>,
+}
+
+/// One lock-independent shard of [`DecodedOnPairCache`].
+struct DecodedOnPairShard {
+    /// Per-shard LRU table (eviction is driven by global byte budget).
+    lru: LruCache<DecodedOnPairKey, DecodedOnPairEntry>,
+}
+
+/// Bounded, sharded, ledger-charged LRU cache of immutable unpacked
+/// [`CompressedOnPairDict`] segments.
+///
+/// Eliminates repeated FastLanes BitPacked `u16` code and `u32` offset unpacks
+/// across hot queries by keying on the immutable host buffer identities of
+/// `RangeCache`-backed `OnPair` segments (O(1) lookup, zero content hashing,
+/// 100% ABA-free via retained `ByteBuffer` pins).
+pub(crate) struct DecodedOnPairCache {
+    /// Independent LRU shards indexed by `(key_hash as usize) & (SHARDS - 1)`.
+    shards: [Mutex<DecodedOnPairShard>; DECODED_ONPAIR_SHARDS],
+    /// Hard byte ceiling across all shards combined.
+    limit_bytes: usize,
+    /// Current retained byte total across all shards.
+    total_bytes: AtomicUsize,
+    /// Monotonic access counter for global LRU victim selection across shards.
+    access_clock: AtomicU64,
+    /// Optional Oracle metadata-memory root charging every cached entry.
+    resources: Option<OracleMetadataResources>,
+}
+
+impl DecodedOnPairCache {
+    /// Builds an empty [`DecodedOnPairCache`] capped at `limit_bytes`, charging
+    /// every cached entry to `resources` when present.
+    #[must_use]
+    pub(crate) fn new(limit_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
+        Self {
+            shards: std::array::from_fn(|_| {
+                Mutex::new(DecodedOnPairShard {
+                    lru: LruCache::unbounded(),
+                })
+            }),
+            limit_bytes,
+            total_bytes: AtomicUsize::new(0),
+            access_clock: AtomicU64::new(1),
+            resources,
+        }
+    }
+
+    /// Returns the total retained bytes currently cached across all shards.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes.load(AtomicOrdering::Acquire)
+    }
+
+    /// Returns the total number of cached entries across all shards.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.lock().map_or(0, |guard| guard.lru.len()))
+            .sum()
+    }
+
+    /// Drops every cached unpacked `OnPair` entry and releases all associated
+    /// memory-ledger reservations.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            if let Ok(mut guard) = shard.lock() {
+                while let Some((_, entry)) = guard.lru.pop_lru() {
+                    self.total_bytes
+                        .fetch_sub(entry.charged_bytes, AtomicOrdering::AcqRel);
+                }
+            }
+        }
+    }
+
+    /// Computes the shard index for `key`.
+    #[inline]
+    fn shard_index(key: &DecodedOnPairKey) -> usize {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        usize::try_from(hasher.finish() & ((DECODED_ONPAIR_SHARDS - 1) as u64))
+            .expect("shard mask fits in usize")
+    }
+
+    /// Looks up `key` in its owning shard, updating its LRU recency and access
+    /// timestamp on hit.
+    fn get(&self, key: &DecodedOnPairKey) -> Option<Arc<CompressedOnPairDict>> {
+        let idx = Self::shard_index(key);
+        let mut guard = self.shards[idx].lock().ok()?;
+        let entry = guard.lru.get_mut(key)?;
+        entry.last_access = self.access_clock.fetch_add(1, AtomicOrdering::Relaxed);
+        Some(Arc::clone(&entry.dict))
+    }
+
+    /// Evicts the single globally oldest LRU entry across all shards.
+    ///
+    /// Acquires at most one shard lock at a time (never nested), guaranteeing
+    /// deadlock freedom. Returns `true` if an entry was evicted.
+    fn evict_one_lru(&self) -> bool {
+        let mut oldest: Option<(usize, u64)> = None;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if let Ok(guard) = shard.lock()
+                && let Some((_, entry)) = guard.lru.peek_lru()
+            {
+                let seq = entry.last_access;
+                if oldest.is_none_or(|(_, best_seq)| seq < best_seq) {
+                    oldest = Some((idx, seq));
+                }
+            }
+        }
+        let Some((victim_idx, _)) = oldest else {
+            return false;
+        };
+        if let Ok(mut guard) = self.shards[victim_idx].lock()
+            && let Some((_, evicted)) = guard.lru.pop_lru()
+        {
+            self.total_bytes
+                .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Evicts globally oldest LRU entries until `total_bytes <= limit_bytes`
+    /// or no entries remain.
+    fn evict_to_limit(&self) {
+        while self.total_bytes.load(AtomicOrdering::Acquire) > self.limit_bytes {
+            if !self.evict_one_lru() {
+                break;
+            }
+        }
+    }
+
+    /// Inserts `(key, dict, pinned_buffers)` into the cache if it fits within
+    /// `limit_bytes` and the Oracle memory ledger, returning the canonical
+    /// `Arc<CompressedOnPairDict>` (reusing an existing concurrent insertion if
+    /// another worker beat us to the same key).
+    ///
+    /// When `resources` is configured, the dictionary's own [`MetadataReservation`]
+    /// is attached directly to [`CompressedOnPairDict`] so it stays charged until
+    /// the final `Arc` drops (even if evicted while a query still borrows it),
+    /// while structural cache overhead is charged on [`DecodedOnPairEntry`].
+    fn insert_or_get(
+        &self,
+        key: DecodedOnPairKey,
+        mut dict: CompressedOnPairDict,
+        mut pinned_buffers: Vec<ByteBuffer>,
+    ) -> Arc<CompressedOnPairDict> {
+        pinned_buffers.shrink_to_fit();
+        let dict_bytes = dict.allocated_bytes();
+        let structural_bytes = entry_structural_bytes(&key, &pinned_buffers);
+        let charged_bytes = dict_bytes.saturating_add(structural_bytes);
+        if self.limit_bytes == 0 || dict_bytes == 0 || charged_bytes > self.limit_bytes {
+            return Arc::new(dict);
+        }
+        let idx = Self::shard_index(&key);
+        // Fast check before reserving metadata bytes in case a peer already inserted.
+        if let Ok(mut guard) = self.shards[idx].lock()
+            && let Some(existing) = guard.lru.get_mut(&key)
+        {
+            existing.last_access = self.access_clock.fetch_add(1, AtomicOrdering::Relaxed);
+            return Arc::clone(&existing.dict);
+        }
+        let (dict_reservation, structural_reservation) = if let Some(resources) = &self.resources {
+            let dict_res = loop {
+                match resources.try_reserve_metadata(dict_bytes) {
+                    Ok(res) => break res,
+                    Err(_) => {
+                        if !self.evict_one_lru() {
+                            return Arc::new(dict);
+                        }
+                    }
+                }
+            };
+            let struct_res = loop {
+                match resources.try_reserve_metadata(structural_bytes) {
+                    Ok(res) => break res,
+                    Err(_) => {
+                        if !self.evict_one_lru() {
+                            drop(dict_res);
+                            return Arc::new(dict);
+                        }
+                    }
+                }
+            };
+            (Some(dict_res), Some(struct_res))
+        } else {
+            (None, None)
+        };
+        if let Some(res) = dict_reservation {
+            dict.attach_cache_reservation(res);
+        }
+        let arc = Arc::new(dict);
+        let canonical = {
+            let Ok(mut guard) = self.shards[idx].lock() else {
+                return arc;
+            };
+            if let Some(existing) = guard.lru.get_mut(&key) {
+                existing.last_access = self.access_clock.fetch_add(1, AtomicOrdering::Relaxed);
+                return Arc::clone(&existing.dict);
+            }
+            let seq = self.access_clock.fetch_add(1, AtomicOrdering::Relaxed);
+            guard.lru.put(
+                key,
+                DecodedOnPairEntry {
+                    dict: Arc::clone(&arc),
+                    charged_bytes,
+                    last_access: seq,
+                    _pinned_buffers: pinned_buffers,
+                    _structural_reservation: structural_reservation,
+                },
+            );
+            self.total_bytes
+                .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+            arc
+        };
+        if self.total_bytes.load(AtomicOrdering::Acquire) > self.limit_bytes {
+            self.evict_to_limit();
+        }
+        canonical
+    }
+
+    /// Looks up or unpacks `source` into an immutable [`CompressedOnPairDict`].
+    ///
+    /// Returns `Ok(None)` when `source` is not an [`OnPair`] array. Host-resident
+    /// `OnPair` arrays are cached by their structural + host-buffer-pointer key;
+    /// non-host or oversized arrays bypass caching and unpack directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if unpacking `OnPair` buffers fails.
+    pub(crate) fn get_or_try_build(
+        &self,
+        source: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Option<Arc<CompressedOnPairDict>>> {
+        if source.as_opt::<OnPair>().is_none() {
+            return Ok(None);
+        }
+        let key_opt = if self.limit_bytes > 0 {
+            extract_onpair_key(source)
+        } else {
+            None
+        };
+        if let Some(key) = &key_opt
+            && let Some(hit) = self.get(key)
+        {
+            return Ok(Some(hit));
+        }
+        let Some(dict) = CompressedOnPairDict::try_new(source, ctx)? else {
+            return Ok(None);
+        };
+        if let Some(key) = key_opt
+            && let Some(pinned) = collect_pinned_buffers(source)
+        {
+            return Ok(Some(self.insert_or_get(key, dict, pinned)));
+        }
+        Ok(Some(Arc::new(dict)))
+    }
+}
+
+impl std::fmt::Debug for DecodedOnPairCache {
+    /// Shows the cache's byte usage and ceiling, never its dictionary contents.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DecodedOnPairCache")
+            .field("limit_bytes", &self.limit_bytes)
+            .field(
+                "total_bytes",
+                &self.total_bytes.load(AtomicOrdering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Display adapter forwarding [`VortexArrayRef::metadata_fmt`] into `write!`.
+struct NodeMetaDisplay<'a>(&'a VortexArrayRef);
+
+impl std::fmt::Display for NodeMetaDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.metadata_fmt(f)
+    }
+}
+
+/// Appends explicit semantic metadata for every audited Vortex encoding allowed
+/// inside a cached `OnPair` subtree, returning `false` (fail-closed) for any
+/// unknown encoding whose `metadata_fmt` might omit semantic state.
+fn write_audited_node_metadata(node: &VortexArrayRef, out: &mut String) -> bool {
+    if node.as_opt::<OnPair>().is_some() {
+        let _ = write!(out, "\x1fonpair:{}", NodeMetaDisplay(node));
+        true
+    } else if let Some(prim) = node.as_opt::<Primitive>() {
+        let _ = write!(out, "\x1fprim:{:?}", prim.ptype());
+        true
+    } else if let Some(bp) = node.as_opt::<BitPacked>() {
+        let _ = write!(
+            out,
+            "\x1fbp:off={},meta={}",
+            bp.offset(),
+            NodeMetaDisplay(node),
+        );
+        if let Some(patches) = bp.patches() {
+            let _ = write!(
+                out,
+                ",patches=(off={},len={},chunk_off={:?})",
+                patches.offset(),
+                patches.array_len(),
+                patches.offset_within_chunk(),
+            );
+        }
+        true
+    } else if let Some(for_arr) = node.as_opt::<FoR>() {
+        let _ = write!(
+            out,
+            "\x1ffor:refs={:?},meta={}",
+            for_arr.references(),
+            NodeMetaDisplay(node),
+        );
+        true
+    } else if let Some(delta) = node.as_opt::<Delta>() {
+        let _ = write!(out, "\x1fdelta:off={}", delta.offset());
+        true
+    } else if let Some(bool_arr) = node.as_opt::<Bool>() {
+        let _ = write!(
+            out,
+            "\x1fbool:off={},meta={}",
+            bool_arr.to_bit_buffer().offset(),
+            NodeMetaDisplay(node),
+        );
+        true
+    } else if let Some(constant) = node.as_opt::<Constant>() {
+        let _ = write!(out, "\x1fconst:{:?}", constant.scalar());
+        true
+    } else if node.encoding_id().as_ref() == "vortex.shared" {
+        let _ = write!(out, "\x1fshared");
+        true
+    } else if let Some(slice) = node.as_opt::<Slice>() {
+        let _ = write!(out, "\x1fslice:{:?}", slice.slice_range());
+        true
+    } else {
+        false
+    }
+}
+
+/// Extracts an ABA-safe structural + host-buffer-pointer key from an [`OnPair`]
+/// array without cloning any buffers or hashing buffer contents.
+///
+/// Returns `None` if `source` is not an `OnPair` array, contains non-host
+/// buffers, contains an unaudited child encoding, has no host buffers to pin,
+/// or exceeds the bounded node/buffer cap.
+fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
+    let onpair = source.as_opt::<OnPair>()?;
+    let validity_tag = match onpair.array().validity().ok()? {
+        Validity::NonNullable => 0u8,
+        Validity::AllValid => 1u8,
+        Validity::AllInvalid => 2u8,
+        Validity::Array(_) => 3u8,
+    };
+    let mut nodes = Vec::with_capacity(8);
+    let mut metadata = String::with_capacity(128);
+    let mut buffers = Vec::with_capacity(8);
+    for node in source.depth_first_traversal() {
+        if nodes.len() >= MAX_ONPAIR_KEY_NODES {
+            return None;
+        }
+        let mut slot_mask = 0u32;
+        for (i, slot) in node.slots().iter().enumerate() {
+            if i < 32 && slot.is_some() {
+                slot_mask |= 1u32 << i;
+            }
+        }
+        nodes.push((
+            node.encoding_id(),
+            node.len(),
+            node.dtype().is_nullable(),
+            slot_mask,
+        ));
+        if !write_audited_node_metadata(&node, &mut metadata) {
+            return None;
+        }
+        for handle in node.buffer_handles() {
+            let host = handle.as_host_opt()?;
+            if buffers.len() >= MAX_ONPAIR_KEY_BUFFERS {
+                return None;
+            }
+            buffers.push((host.as_ptr().addr(), host.len()));
+        }
+    }
+    if buffers.is_empty() {
+        return None;
+    }
+    nodes.shrink_to_fit();
+    metadata.shrink_to_fit();
+    buffers.shrink_to_fit();
+    Some(DecodedOnPairKey {
+        row_len: onpair.len(),
+        validity_tag,
+        nodes,
+        metadata,
+        buffers,
+    })
+}
+
+/// Collects lightweight `ByteBuffer` clones of every host buffer in `source`'s
+/// subtree so cached entries pin their backing allocations against ABA reuse.
+fn collect_pinned_buffers(source: &VortexArrayRef) -> Option<Vec<ByteBuffer>> {
+    let mut pinned = Vec::with_capacity(8);
+    for node in source.depth_first_traversal() {
+        for handle in node.buffer_handles() {
+            let host = handle.as_host_opt()?;
+            if pinned.len() >= MAX_ONPAIR_KEY_BUFFERS {
+                return None;
+            }
+            pinned.push(host.clone());
+        }
+    }
+    if pinned.is_empty() {
+        return None;
+    }
+    Some(pinned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,5 +1504,377 @@ mod tests {
             cache.peek_segment(&path, 2).is_none(),
             "7 MiB segment exceeding per-entry cap (6 MiB) must be skipped"
         );
+    }
+
+    /// Helper building a host-resident `OnPair`-compressed Vortex array for
+    /// [`DecodedOnPairCache`] tests.
+    fn make_test_onpair(
+        seed: usize,
+        rows: usize,
+        nullable: bool,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexArrayRef {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+
+        let vals: Vec<Option<String>> = (0..rows)
+            .map(|i| {
+                if nullable && i % 11 == 0 {
+                    None
+                } else {
+                    Some(format!(
+                        "https://www.domain-{seed:02}-{:02}.example.org/articles/{seed}/{i:05}?ref=home",
+                        i % 19
+                    ))
+                }
+            })
+            .collect();
+        let vbv = if nullable {
+            VarBinViewArray::from_iter_nullable_str(vals.iter().map(|s| s.as_deref())).into_array()
+        } else {
+            VarBinViewArray::from_iter_str(vals.iter().map(|s| s.as_deref().unwrap_or("")))
+                .into_array()
+        };
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), ctx)
+            .expect("onpair compress")
+    }
+
+    /// Verifies [`DecodedOnPairCache`] returns `Arc::ptr_eq` hits with zero
+    /// re-unpack, distinguishes different slices and nullable masks, enforces
+    /// global LRU byte-budget eviction under a tight cap, releases memory-root
+    /// reservations on eviction/clear, and scales cleanly across concurrent
+    /// multi-threaded shard accesses.
+    #[test]
+    fn decoded_onpair_cache_hit_lru_eviction_concurrency_and_nullable_parity() {
+        use std::sync::Barrier;
+
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::optimizer::ArrayOptimizer as _;
+
+        let session = vortex::session::VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let oracle = crate::resources::OracleResources::for_test();
+
+        let arr0 = make_test_onpair(0, 512, false, &mut ctx);
+        let arr1 = make_test_onpair(1, 512, true, &mut ctx);
+        let arr2 = make_test_onpair(2, 512, false, &mut ctx);
+
+        // Measure exact total_bytes (dict + structural overhead) of each entry.
+        let probe = DecodedOnPairCache::new(64 * 1024 * 1024, Some(oracle.metadata()));
+        let d0 = probe
+            .get_or_try_build(&arr0, &mut ctx)
+            .expect("build 0")
+            .expect("is onpair");
+        let b0 = probe.total_bytes();
+        assert!(
+            b0 > d0.allocated_bytes(),
+            "cache total_bytes ({b0}) must include structural overhead above dict bytes ({})",
+            d0.allocated_bytes()
+        );
+        assert!(
+            d0.is_cache_charged(),
+            "cached dict must carry its own MetadataReservation"
+        );
+        let d0_hit = probe
+            .get_or_try_build(&arr0, &mut ctx)
+            .expect("hit 0")
+            .expect("is onpair");
+        assert!(
+            Arc::ptr_eq(&d0, &d0_hit),
+            "cache hit must return the exact same Arc<CompressedOnPairDict>"
+        );
+
+        // Nullable OnPair parity: decoded rows and validity match source exactly.
+        let before_1 = probe.total_bytes();
+        let d1 = probe
+            .get_or_try_build(&arr1, &mut ctx)
+            .expect("build 1")
+            .expect("is onpair");
+        let b1 = probe.total_bytes() - before_1;
+        let d1_hit = probe
+            .get_or_try_build(&arr1, &mut ctx)
+            .expect("hit 1")
+            .expect("is onpair");
+        assert!(Arc::ptr_eq(&d1, &d1_hit));
+        assert!(!d1.all_valid());
+        let mut scratch = Vec::new();
+        for row in 0..512 {
+            if row % 11 == 0 {
+                assert!(!d1.is_valid(row), "row {row} must be null");
+            } else {
+                assert!(d1.is_valid(row), "row {row} must be valid");
+                scratch.clear();
+                d1.decode_row_into(row, &mut scratch);
+                let expected = format!(
+                    "https://www.domain-01-{:02}.example.org/articles/1/{row:05}?ref=home",
+                    row % 19
+                );
+                assert_eq!(scratch.as_slice(), expected.as_bytes());
+            }
+        }
+
+        // Distinct slices of the same OnPair array must never alias in the cache.
+        let slice_a = arr0
+            .slice(0..64)
+            .expect("slice a")
+            .optimize_ctx(&ctx)
+            .expect("opt slice a");
+        let slice_b = arr0
+            .slice(64..128)
+            .expect("slice b")
+            .optimize_ctx(&ctx)
+            .expect("opt slice b");
+        let da = probe
+            .get_or_try_build(&slice_a, &mut ctx)
+            .expect("slice a")
+            .expect("onpair");
+        let db = probe
+            .get_or_try_build(&slice_b, &mut ctx)
+            .expect("slice b")
+            .expect("onpair");
+        assert!(!Arc::ptr_eq(&da, &db), "distinct slices must not alias");
+        let mut buf_a = Vec::new();
+        let mut buf_b = Vec::new();
+        da.decode_row_into(0, &mut buf_a);
+        db.decode_row_into(0, &mut buf_b);
+        assert_ne!(buf_a, buf_b, "row 0 of slice 0..64 vs 64..128 must differ");
+
+        let before_2 = probe.total_bytes();
+        let _d2 = probe
+            .get_or_try_build(&arr2, &mut ctx)
+            .expect("build 2")
+            .expect("is onpair");
+        let b2 = probe.total_bytes() - before_2;
+        probe.clear();
+        assert_eq!(probe.total_bytes(), 0);
+        assert_eq!(probe.entry_count(), 0);
+
+        // Tight byte budget: fits arr0 + arr1, inserting arr2 must evict LRU (arr0).
+        let tight_limit = b0 + b1 + b2.saturating_sub(1);
+        let tight = DecodedOnPairCache::new(tight_limit, Some(oracle.metadata()));
+        let t0 = tight
+            .get_or_try_build(&arr0, &mut ctx)
+            .expect("t0")
+            .expect("onpair");
+        let t1 = tight
+            .get_or_try_build(&arr1, &mut ctx)
+            .expect("t1")
+            .expect("onpair");
+        // Touch arr0 so arr1 becomes the oldest LRU victim.
+        let t0_again = tight
+            .get_or_try_build(&arr0, &mut ctx)
+            .expect("t0 again")
+            .expect("onpair");
+        assert!(Arc::ptr_eq(&t0, &t0_again));
+        let _t2 = tight
+            .get_or_try_build(&arr2, &mut ctx)
+            .expect("t2")
+            .expect("onpair");
+        assert!(
+            tight.total_bytes() <= tight_limit,
+            "total_bytes {} must stay within tight cap {tight_limit}",
+            tight.total_bytes()
+        );
+        // arr0 and arr2 should remain resident; arr1 was evicted.
+        let t0_after = tight
+            .get_or_try_build(&arr0, &mut ctx)
+            .expect("t0 after")
+            .expect("onpair");
+        assert!(
+            Arc::ptr_eq(&t0, &t0_after),
+            "recently touched arr0 must survive eviction"
+        );
+        let t1_rebuilt = tight
+            .get_or_try_build(&arr1, &mut ctx)
+            .expect("t1 rebuilt")
+            .expect("onpair");
+        assert!(
+            !Arc::ptr_eq(&t1, &t1_rebuilt),
+            "evicted LRU entry arr1 must have been rebuilt"
+        );
+        tight.clear();
+        assert_eq!(tight.total_bytes(), 0);
+
+        // Concurrent multi-thread access across shards: all 8 threads receive
+        // identical Arc::ptr_eq instances for every cached OnPair array.
+        let shared = Arc::new(DecodedOnPairCache::new(
+            64 * 1024 * 1024,
+            Some(oracle.metadata()),
+        ));
+        let inputs = Arc::new(vec![arr0, arr1, arr2]);
+        let n_threads = 8usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let cache = Arc::clone(&shared);
+            let arrs = Arc::clone(&inputs);
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let sess = vortex::session::VortexSession::empty();
+                let mut local_ctx = sess.create_execution_ctx();
+                bar.wait();
+                arrs.iter()
+                    .map(|a| {
+                        cache
+                            .get_or_try_build(a, &mut local_ctx)
+                            .expect("concurrent get_or_try_build")
+                            .expect("onpair")
+                    })
+                    .collect::<Vec<_>>()
+            }));
+        }
+        let per_thread: Vec<Vec<Arc<CompressedOnPairDict>>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread join"))
+            .collect();
+        for (slot, first_arc) in per_thread[0].iter().enumerate() {
+            for (t, thread_arcs) in per_thread.iter().enumerate().skip(1) {
+                assert!(
+                    Arc::ptr_eq(first_arc, &thread_arcs[slot]),
+                    "thread {t} must share the same cached Arc for array {slot}"
+                );
+            }
+        }
+        assert_eq!(shared.entry_count(), inputs.len());
+    }
+
+    /// Proves that two patched `BitPacked` `OnPair` arrays sharing the exact
+    /// same backing buffers (packed codes, patch indices, patch values,
+    /// `dict_bytes`, `dict_offsets`, `codes_offsets`) with different
+    /// `Patches::offset()` values produce distinct [`DecodedOnPairCache`] keys
+    /// and decode to their exact distinct strings.
+    #[test]
+    fn decoded_onpair_cache_distinguishes_bitpacked_patch_offsets() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+        use vortex::array::buffer::BufferHandle;
+        use vortex::array::patches::Patches;
+        use vortex::buffer::Buffer;
+        use vortex::dtype::{DType, Nullability, PType};
+        use vortex::encodings::fastlanes::BitPackedData;
+        use vortex_onpair::OnPairArraySlotsExt as _;
+
+        let session = vortex::session::VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        // Build a base OnPair array to obtain a valid dictionary with >= 256 tokens.
+        let base_rows: Vec<&str> = (0..16)
+            .map(|i| {
+                if i % 2 == 0 {
+                    "alpha_token"
+                } else {
+                    "beta_token"
+                }
+            })
+            .collect();
+        let base_vbv = VarBinViewArray::from_iter_str(base_rows).into_array();
+        let base_onpair =
+            vortex_onpair::onpair_compress(&base_vbv, vortex_onpair::Config::default(), &mut ctx)
+                .expect("base onpair");
+        let base_view = base_onpair.as_opt::<OnPair>().expect("onpair");
+        let dict_bytes = BufferHandle::new_host(base_view.dict_bytes().clone());
+        let dict_offsets = base_view.dict_offsets().clone();
+
+        // 4 single-token rows; pack at bit_width=4 so code 65 ('A') must live in Patches.
+        // Shared packed buffer has all-zero codes (4 rows of 1 token each).
+        let base_codes = PrimitiveArray::new(Buffer::from(vec![0u16; 4]), Validity::NonNullable);
+        let packed_base =
+            BitPackedData::encode(&base_codes.into_array(), 4, &mut ctx).expect("bitpack");
+        let packed_handle = packed_base.packed().clone();
+
+        // Shared patch buffers: patch index = [2], patch value = [65u16] ('A' > 15).
+        // With Patches::offset = 0 -> patches row 2; with Patches::offset = 1 -> patches row 1!
+        let patch_indices =
+            PrimitiveArray::new(Buffer::from(vec![2u32]), Validity::NonNullable).into_array();
+        let patch_values =
+            PrimitiveArray::new(Buffer::from(vec![65u16]), Validity::NonNullable).into_array();
+
+        let patches_a = Patches::new(
+            4,
+            0,
+            patch_indices.clone(),
+            patch_values.clone(),
+            None,
+            &mut ctx,
+        )
+        .expect("patches_a");
+        let patches_b =
+            Patches::new(4, 1, patch_indices, patch_values, None, &mut ctx).expect("patches_b");
+
+        let bp_a = BitPacked::try_new(
+            packed_handle.clone(),
+            PType::U16,
+            Validity::NonNullable,
+            Some(patches_a),
+            4,
+            4,
+            0,
+        )
+        .expect("bp_a")
+        .into_array();
+        let bp_b = BitPacked::try_new(
+            packed_handle,
+            PType::U16,
+            Validity::NonNullable,
+            Some(patches_b),
+            4,
+            4,
+            0,
+        )
+        .expect("bp_b")
+        .into_array();
+
+        let codes_offsets =
+            PrimitiveArray::new(Buffer::from(vec![0u32, 1, 2, 3, 4]), Validity::NonNullable)
+                .into_array();
+        let uncomp_lens =
+            PrimitiveArray::new(Buffer::from(vec![1u32; 4]), Validity::NonNullable).into_array();
+        let dtype = DType::Utf8(Nullability::NonNullable);
+
+        let onpair_a = OnPair::try_new(
+            dtype.clone(),
+            dict_bytes.clone(),
+            dict_offsets.clone(),
+            bp_a,
+            codes_offsets.clone(),
+            uncomp_lens.clone(),
+            Validity::NonNullable,
+        )
+        .expect("onpair_a")
+        .into_array();
+        let onpair_b = OnPair::try_new(
+            dtype,
+            dict_bytes,
+            dict_offsets,
+            bp_b,
+            codes_offsets,
+            uncomp_lens,
+            Validity::NonNullable,
+        )
+        .expect("onpair_b")
+        .into_array();
+
+        let cache = DecodedOnPairCache::new(16 * 1024 * 1024, None);
+        let da = cache
+            .get_or_try_build(&onpair_a, &mut ctx)
+            .expect("build a")
+            .expect("is onpair");
+        let db = cache
+            .get_or_try_build(&onpair_b, &mut ctx)
+            .expect("build b")
+            .expect("is onpair");
+
+        assert!(
+            !Arc::ptr_eq(&da, &db),
+            "patched BitPacked OnPair arrays with different Patches::offset must not collide"
+        );
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(da.row_codes(2), &[65u16]);
+        assert_eq!(da.row_codes(1), &[0u16]);
+        assert_eq!(db.row_codes(1), &[65u16]);
+        assert_eq!(db.row_codes(2), &[0u16]);
     }
 }

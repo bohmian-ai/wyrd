@@ -27,7 +27,6 @@
 //!   columns for the segment and evaluates `expr.evaluate(&batch)` directly.
 
 use std::any::Any;
-use std::cmp::Ordering;
 use std::sync::{Arc, Condvar, Mutex};
 
 use arrow::array::{ArrayRef, new_null_array};
@@ -45,19 +44,20 @@ use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::builders::{ArrayBuilder as _, VarBinViewBuilder};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::{ArrowSessionExt as _, ExecuteArrowExt as _};
-use vortex::buffer::{BufferAllocatorRef, ByteBuffer};
+use vortex::buffer::BufferAllocatorRef;
 use vortex::dtype::{DType, Nullability, PType};
 use vortex::expr::{ArrayExprExt as _, byte_length, root};
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
-use vortex_onpair::{DictionaryView, OnPair, OnPairCompressedView};
+use vortex_onpair::OnPair;
 
 use super::german_str::{
-    BYTE_HASHER_SEED, SharedBorrowedDictRegistry, table_hash, varbinview_allocated_bytes,
-    varbinview_bytes_at,
+    BYTE_HASHER_SEED, CompressedOnPairDict, SharedBorrowedDictRegistry, table_hash,
+    varbinview_allocated_bytes, varbinview_bytes_at,
 };
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, DictCodes, VortexColumn};
+use crate::storage::DecodedOnPairCache;
 
 /// Maximum cached `(dict_values, expr_idx)` entries per worker in [`DictEvalCache`].
 const MAX_DICT_EVAL_CACHE_ENTRIES: usize = 64;
@@ -414,181 +414,6 @@ impl CachedEvalResult {
     }
 }
 
-/// Owned, query-scoped unpacked view over one `OnPair` dictionary array.
-///
-/// Unpacks BitPacked `codes` and `codes_offsets` **once per dictionary** across
-/// all workers and shares the unpacked buffers between prefix-only URL host
-/// extraction (`PrefixDelimExtract`) and lazy prefix-first `MIN`/`MAX`
-/// comparisons (`cmp_rows_lazy`), eliminating redundant per-worker BitPacked
-/// unpacks.
-pub(crate) struct SharedOnPairView {
-    /// Flat unpacked `u16` token codes covering all visible rows.
-    codes: Vec<u16>,
-    /// Zero-based per-row boundaries into `codes` (`len + 1` entries).
-    offsets: Vec<u64>,
-    /// Flat concatenated decoded bytes of all dictionary tokens.
-    dict_bytes: ByteBuffer,
-    /// Per-token byte boundaries into `dict_bytes` (`num_tokens + 1` entries).
-    dict_offsets: Vec<u32>,
-    /// Row validity mask (`len` entries).
-    validity: Mask,
-}
-
-impl SharedOnPairView {
-    /// Unpacks `source` into a [`SharedOnPairView`] when `source` is an [`OnPair`]
-    /// array, returning `Ok(None)` for non-`OnPair` arrays.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`DataFusionError`] if `OnPairCompressedView::try_new` fails or
-    /// dictionary token offsets overflow `u32`.
-    pub(crate) fn try_new(
-        source: &VortexArrayRef,
-        ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<Option<Self>> {
-        let Some(onpair_view) = source.as_opt::<OnPair>() else {
-            return Ok(None);
-        };
-        let view = OnPairCompressedView::try_new(onpair_view, ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let dict = view.dict();
-        let num_tokens = dict.num_tokens();
-        let mut dict_bytes_vec = Vec::with_capacity(onpair_view.dict_bytes().len());
-        let mut dict_offsets = Vec::with_capacity(num_tokens.saturating_add(1));
-        dict_offsets.push(0u32);
-        for id in 0..num_tokens {
-            let code = u16::try_from(id).expect("OnPair token ID fits in u16");
-            dict_bytes_vec.extend_from_slice(dict.token(code));
-            let end = u32::try_from(dict_bytes_vec.len()).map_err(|_| {
-                DataFusionError::Execution("OnPair dict_bytes length exceeds u32".to_owned())
-            })?;
-            dict_offsets.push(end);
-        }
-        Ok(Some(Self {
-            codes: view.codes().to_vec(),
-            offsets: view.offsets().to_vec(),
-            dict_bytes: ByteBuffer::from(dict_bytes_vec),
-            dict_offsets,
-            validity: view.validity().clone(),
-        }))
-    }
-
-    /// Estimates heap bytes retained by this unpacked `OnPair` view, including
-    /// any materialized validity bit-buffer.
-    #[must_use]
-    pub(crate) fn allocated_bytes(&self) -> usize {
-        let mask_bytes = match &self.validity {
-            Mask::AllTrue(_) | Mask::AllFalse(_) => 0,
-            Mask::Values(v) => v.bit_buffer().len().div_ceil(8),
-        };
-        self.codes
-            .capacity()
-            .saturating_mul(size_of::<u16>())
-            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u64>()))
-            .saturating_add(self.dict_bytes.len())
-            .saturating_add(
-                self.dict_offsets
-                    .capacity()
-                    .saturating_mul(size_of::<u32>()),
-            )
-            .saturating_add(mask_bytes)
-    }
-
-    /// Returns the number of rows in this view.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.validity.len()
-    }
-
-    /// Returns `true` when every row is valid (non-null).
-    #[inline]
-    pub(crate) fn all_valid(&self) -> bool {
-        self.validity.all_true()
-    }
-
-    /// Returns `true` when `row` is valid (non-null).
-    #[inline]
-    pub(crate) fn is_valid(&self, row: usize) -> bool {
-        self.validity.value(row)
-    }
-
-    /// Returns the unpacked `u16` token code slice for `row`.
-    #[inline]
-    pub(crate) fn row_codes(&self, row: usize) -> &[u16] {
-        let start = usize::try_from(self.offsets[row]).expect("OnPair row offset fits in usize");
-        let end = usize::try_from(self.offsets[row + 1]).expect("OnPair row offset fits in usize");
-        &self.codes[start..end]
-    }
-
-    /// Returns the number of tokens in this dictionary.
-    #[inline]
-    pub(crate) fn num_tokens(&self) -> usize {
-        self.dict_offsets.len().saturating_sub(1)
-    }
-
-    /// Returns the decoded byte slice for token `code`.
-    #[inline]
-    pub(crate) fn token(&self, code: u16) -> &[u8] {
-        let idx = usize::from(code);
-        let start = self.dict_offsets[idx] as usize;
-        let end = self.dict_offsets[idx + 1] as usize;
-        &self.dict_bytes.as_slice()[start..end]
-    }
-
-    /// Appends the full decoded bytes of `row` to `out`.
-    #[inline]
-    pub(crate) fn decode_row_into(&self, row: usize, out: &mut Vec<u8>) {
-        for &code in self.row_codes(row) {
-            out.extend_from_slice(self.token(code));
-        }
-    }
-
-    /// Compares two compressed rows lexicographically by their decoded bytes
-    /// without allocating or materializing either full string.
-    #[inline]
-    pub(crate) fn cmp_rows_lazy(&self, row_a: usize, row_b: usize) -> Ordering {
-        let codes_a = self.row_codes(row_a);
-        let codes_b = self.row_codes(row_b);
-        let common = codes_a
-            .iter()
-            .zip(codes_b.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let rem_a = &codes_a[common..];
-        let rem_b = &codes_b[common..];
-        let mut idx_a = 0usize;
-        let mut idx_b = 0usize;
-        let mut cur_a: &[u8] = &[];
-        let mut cur_b: &[u8] = &[];
-
-        loop {
-            while cur_a.is_empty() && idx_a < rem_a.len() {
-                cur_a = self.token(rem_a[idx_a]);
-                idx_a += 1;
-            }
-            while cur_b.is_empty() && idx_b < rem_b.len() {
-                cur_b = self.token(rem_b[idx_b]);
-                idx_b += 1;
-            }
-            match (cur_a.is_empty(), cur_b.is_empty()) {
-                (true, true) => return Ordering::Equal,
-                (true, false) => return Ordering::Less,
-                (false, true) => return Ordering::Greater,
-                (false, false) => {
-                    let common_len = cur_a.len().min(cur_b.len());
-                    match cur_a[..common_len].cmp(&cur_b[..common_len]) {
-                        Ordering::Equal => {
-                            cur_a = &cur_a[common_len..];
-                            cur_b = &cur_b[common_len..];
-                        }
-                        ordering => return ordering,
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Key identifying one `(source_values, expr_idx)` slot in [`SharedDictEvalRegistry`].
 ///
 /// Equality uses [`VortexArrayRef::ptr_eq`] plus `expr_idx`. Every active key in
@@ -615,10 +440,11 @@ struct DictEvalRegistryState {
     entries: Vec<(DictEvalKey, Arc<CachedEvalResult>)>,
     /// Keys currently owned by one in-flight evaluating worker.
     in_flight: Vec<DictEvalKey>,
-    /// Cached unpacked [`SharedOnPairView`]s keyed by `source_values` pointer identity,
+    /// Cached unpacked [`CompressedOnPairDict`]s keyed by `source_values` pointer identity,
     /// shared across `PrefixDelimExtract` and lazy `MIN`/`MAX` so each `OnPair`
-    /// dictionary's BitPacked codes are unpacked at most once per query.
-    onpair_views: Vec<(VortexArrayRef, Arc<SharedOnPairView>)>,
+    /// dictionary's BitPacked codes are unpacked at most once per query (and reused
+    /// across queries via [`DecodedOnPairCache`]).
+    onpair_views: Vec<(VortexArrayRef, Arc<CompressedOnPairDict>)>,
     /// Source `OnPair` arrays currently being unpacked by one worker.
     in_flight_onpair: Vec<VortexArrayRef>,
     /// Unique retained `source_values` handles whose `nbytes()` have been charged
@@ -702,6 +528,8 @@ impl Drop for OnPairFlightGuard<'_> {
 /// loop so at most one peer can become the next evaluator — never splitting
 /// flights or duplicating entries/reservations.
 pub(crate) struct SharedDictEvalRegistry {
+    /// Optional node-wide LRU cache of immutable unpacked [`CompressedOnPairDict`]s.
+    onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Mutex-protected entry table, in-flight set, retained sources, and reservation.
     inner: Mutex<DictEvalRegistryState>,
     /// Condition variable signaled whenever an in-flight evaluation completes or aborts.
@@ -713,11 +541,23 @@ pub(crate) struct SharedDictEvalRegistry {
 
 impl SharedDictEvalRegistry {
     /// Creates an empty registry charging `pool` under a single shared reservation.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(pool: &Arc<dyn MemoryPool>) -> Self {
+        Self::with_onpair_cache(pool, None)
+    }
+
+    /// Creates an empty registry charging `pool` under a single shared
+    /// reservation, optionally backed by the node-wide [`DecodedOnPairCache`].
+    #[must_use]
+    pub(crate) fn with_onpair_cache(
+        pool: &Arc<dyn MemoryPool>,
+        onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    ) -> Self {
         let reservation =
             MemoryConsumer::new("VortexAggregateExec[shared_dict_eval]").register(pool);
         Self {
+            onpair_cache,
             inner: Mutex::new(DictEvalRegistryState {
                 entries: Vec::new(),
                 in_flight: Vec::new(),
@@ -764,7 +604,7 @@ impl SharedDictEvalRegistry {
         self.inner.lock().map_or(0, |g| g.entries.len())
     }
 
-    /// Returns the number of cached [`SharedOnPairView`]s stored in this registry.
+    /// Returns the number of cached [`CompressedOnPairDict`]s stored in this registry.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn onpair_view_count(&self) -> usize {
@@ -903,9 +743,10 @@ impl SharedDictEvalRegistry {
         }
     }
 
-    /// Single-flight lookup-or-unpack for a query-scoped [`SharedOnPairView`]
-    /// over `source_values`, charging both the unpacked view and any newly
-    /// retained `source_values` to this registry's [`MemoryReservation`].
+    /// Single-flight lookup-or-unpack for a query-scoped [`CompressedOnPairDict`]
+    /// over `source_values`, consulting the node-wide [`DecodedOnPairCache`]
+    /// first and charging both the unpacked view and any newly retained
+    /// `source_values` to this registry's [`MemoryReservation`].
     ///
     /// Returns `Ok(None)` when `source_values` is not an `OnPair` array.
     ///
@@ -917,7 +758,7 @@ impl SharedDictEvalRegistry {
         &self,
         source_values: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
-    ) -> DataFusionResult<Option<Arc<SharedOnPairView>>> {
+    ) -> DataFusionResult<Option<Arc<CompressedOnPairDict>>> {
         if source_values.as_opt::<OnPair>().is_none() {
             return Ok(None);
         }
@@ -953,7 +794,11 @@ impl SharedDictEvalRegistry {
             active: true,
         };
 
-        let built = SharedOnPairView::try_new(source_values, ctx);
+        let built = if let Some(cache) = &self.onpair_cache {
+            cache.get_or_try_build(source_values, ctx)
+        } else {
+            CompressedOnPairDict::try_new(source_values, ctx).map(|o| o.map(Arc::new))
+        };
 
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedDictEvalRegistry lock poisoned".to_owned())
@@ -965,7 +810,7 @@ impl SharedDictEvalRegistry {
         self.flight_done.notify_all();
 
         match built? {
-            Some(view) => {
+            Some(arc) => {
                 if let Some((_, existing)) = guard
                     .onpair_views
                     .iter()
@@ -982,12 +827,16 @@ impl SharedDictEvalRegistry {
                 } else {
                     0
                 };
-                let grow_bytes = view.allocated_bytes().saturating_add(source_bytes);
+                let view_bytes = if arc.is_cache_charged() {
+                    0
+                } else {
+                    arc.allocated_bytes()
+                };
+                let grow_bytes = view_bytes.saturating_add(source_bytes);
                 guard.reservation.try_grow(grow_bytes)?;
                 if source_newly_retained {
                     guard.retained_sources.push(source_values.clone());
                 }
-                let arc = Arc::new(view);
                 guard
                     .onpair_views
                     .push((source_values.clone(), Arc::clone(&arc)));
@@ -1520,13 +1369,13 @@ enum NewlineTokenMatcher {
 
 impl NewlineTokenMatcher {
     /// Scans `view`'s token dictionary once to construct the narrowest matcher.
-    fn from_view(view: &SharedOnPairView) -> Self {
+    fn from_view(view: &CompressedOnPairDict) -> Self {
         let num_tokens = view.num_tokens();
         let mut first: Option<u16> = None;
         let mut words: Option<Vec<u64>> = None;
         for id in 0..num_tokens {
             let code = u16::try_from(id).expect("OnPair token ID fits in u16");
-            if view.token(code).contains(&b'\n') {
+            if view.dict_token(code).contains(&b'\n') {
                 if let Some(w) = words.as_mut() {
                     w[id >> 6] |= 1u64 << (id & 63);
                 } else if let Some(prev) = first {
@@ -1592,7 +1441,7 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
     compact_group_key: bool,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<(CachedEvalResult, PrefixDelimStats)>> {
-    let Some(view) = SharedOnPairView::try_new(values, ctx)? else {
+    let Some(view) = CompressedOnPairDict::try_new(values, ctx)? else {
         return Ok(None);
     };
     let (res, early_stopped_rows, tail_tokens_skipped) =
@@ -1618,7 +1467,7 @@ pub(crate) fn eval_native_prefix_delim_with_stats(
 ///   returns `(extracted_slice, skipped_tail_token_count)`.
 #[inline]
 fn extract_prefix_delim_row<'a>(
-    view: &SharedOnPairView,
+    view: &CompressedOnPairDict,
     row: usize,
     pattern: PrefixDelimPattern,
     nl_matcher: &NewlineTokenMatcher,
@@ -1630,7 +1479,7 @@ fn extract_prefix_delim_row<'a>(
 
     // State 0 (Scheme): decode tokens until >= 8 bytes (or end of row).
     while idx < codes.len() && scratch.len() < 8 {
-        scratch.extend_from_slice(view.token(codes[idx]));
+        scratch.extend_from_slice(view.dict_token(codes[idx]));
         idx += 1;
     }
     let host_start = if scratch.starts_with(b"http://") {
@@ -1639,7 +1488,7 @@ fn extract_prefix_delim_row<'a>(
         8
     } else {
         for &c in &codes[idx..] {
-            scratch.extend_from_slice(view.token(c));
+            scratch.extend_from_slice(view.dict_token(c));
         }
         return (scratch.as_slice(), 0);
     };
@@ -1656,7 +1505,7 @@ fn extract_prefix_delim_row<'a>(
             break None;
         }
         scan_from = scratch.len().max(host_start);
-        scratch.extend_from_slice(view.token(codes[idx]));
+        scratch.extend_from_slice(view.dict_token(codes[idx]));
         idx += 1;
     };
 
@@ -1665,7 +1514,7 @@ fn extract_prefix_delim_row<'a>(
     };
     if slash_pos == host_start {
         for &c in &codes[idx..] {
-            scratch.extend_from_slice(view.token(c));
+            scratch.extend_from_slice(view.dict_token(c));
         }
         return (scratch.as_slice(), 0);
     }
@@ -1675,7 +1524,7 @@ fn extract_prefix_delim_row<'a>(
         || nl_matcher.any_contains_newline(remaining_codes);
     if tail_has_newline {
         for &c in remaining_codes {
-            scratch.extend_from_slice(view.token(c));
+            scratch.extend_from_slice(view.dict_token(c));
         }
         return (scratch.as_slice(), 0);
     }
@@ -1692,7 +1541,7 @@ fn extract_prefix_delim_row<'a>(
 }
 
 /// Evaluates an anchored URL-host [`PrefixDelimPattern`] over a shared unpacked
-/// [`SharedOnPairView`], fusing `FlatTagTable` compaction directly when
+/// [`CompressedOnPairDict`], fusing `FlatTagTable` compaction directly when
 /// `compact_group_key && n >= MIN_COMPACT_DICT_LEN` so low-cardinality GROUP BY
 /// keys never allocate a full `N`-entry intermediate `VarBinViewArray`.
 ///
@@ -1705,7 +1554,7 @@ fn extract_prefix_delim_row<'a>(
 /// Returns [`DataFusionError::Execution`] if compacted dictionary cardinality
 /// exceeds `u32::MAX`.
 fn eval_native_prefix_delim_inner(
-    view: &SharedOnPairView,
+    view: &CompressedOnPairDict,
     pattern: PrefixDelimPattern,
     output_field: &arrow::datatypes::Field,
     compact_group_key: bool,

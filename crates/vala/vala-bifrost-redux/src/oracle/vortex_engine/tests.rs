@@ -4036,7 +4036,7 @@ fn shared_dict_registry_single_flight_dedup_concurrent() {
                 let (slot, comp) = reg
                     .get_or_try_register_compressed(&arr, || {
                         cnt.fetch_add(1, Ordering::SeqCst);
-                        CompressedOnPairDict::try_new(&arr, &mut local_ctx)
+                        CompressedOnPairDict::try_new(&arr, &mut local_ctx).map(|o| o.map(Arc::new))
                     })
                     .expect("compressed register")
                     .expect("compressed hit");
@@ -5755,7 +5755,7 @@ async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
                 .expect("is onpair")
         }));
     }
-    let views: Vec<Arc<super::dict_eval::SharedOnPairView>> = handles
+    let views: Vec<Arc<super::german_str::CompressedOnPairDict>> = handles
         .into_iter()
         .map(|h| h.join().expect("join"))
         .collect();
@@ -5795,4 +5795,381 @@ async fn shared_onpair_view_single_flight_reuse_oom_and_release() {
     assert_eq!(tight_reg.onpair_view_count(), 0);
     assert_eq!(tight_reg.reserved_bytes(), 0);
     assert_eq!(tight_pool.reserved(), 0);
+}
+
+/// Verifies [`crate::storage::DecodedOnPairCache`] shares the exact same
+/// `Arc<CompressedOnPairDict>` across both [`SharedBorrowedDictRegistry`] and
+/// [`SharedDictEvalRegistry`] (zero duplicate unpacks), and that unified
+/// `cmp_rows_lazy` / `decode_row_into` match canonical UTF-8 on nullable `OnPair`.
+#[tokio::test]
+async fn decoded_onpair_cache_shared_across_borrowed_and_eval_registries() {
+    use vortex::array::arrays::VarBinViewArray;
+
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+
+    let urls: Vec<Option<String>> = (0..256usize)
+        .map(|i| {
+            if i % 13 == 0 {
+                None
+            } else {
+                Some(format!(
+                    "https://www.site-{:02}.example.com/path/segment/{i:04}",
+                    i % 12
+                ))
+            }
+        })
+        .collect();
+    let vbv =
+        VarBinViewArray::from_iter_nullable_str(urls.iter().map(|s| s.as_deref())).into_array();
+    let onpair =
+        vortex_onpair::onpair_compress(&vbv, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair");
+
+    let oracle = crate::resources::OracleResources::for_test();
+    let cache = Arc::new(crate::storage::DecodedOnPairCache::new(
+        16 * 1024 * 1024,
+        Some(oracle.metadata()),
+    ));
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let borrowed_reg = super::german_str::SharedBorrowedDictRegistry::with_onpair_cache(
+        &pool,
+        true,
+        Some(Arc::clone(&cache)),
+    );
+    let eval_reg = super::dict_eval::SharedDictEvalRegistry::with_onpair_cache(
+        &pool,
+        Some(Arc::clone(&cache)),
+    );
+
+    let (_, from_borrowed) = borrowed_reg
+        .get_or_try_build_compressed(&onpair, &mut vx_ctx)
+        .expect("borrowed build")
+        .expect("is onpair");
+    let from_eval = eval_reg
+        .get_or_build_onpair_view(&onpair, &mut vx_ctx)
+        .expect("eval build")
+        .expect("is onpair");
+
+    assert!(
+        Arc::ptr_eq(&from_borrowed, &from_eval),
+        "SharedBorrowedDictRegistry and SharedDictEvalRegistry must share one cached Arc<CompressedOnPairDict>"
+    );
+    assert!(
+        from_borrowed.is_cache_charged(),
+        "cached dict must carry its shared MetadataReservation"
+    );
+    let source_bytes = usize::try_from(onpair.nbytes()).expect("nbytes fits in usize");
+    assert_eq!(
+        eval_reg.reserved_bytes(),
+        source_bytes,
+        "SharedDictEvalRegistry must not double-charge a cache-owned CompressedOnPairDict"
+    );
+    assert_eq!(cache.entry_count(), 1);
+
+    // Verify lazy comparison and single-row decode parity on nullable OnPair.
+    let mut scratch = Vec::new();
+    for i in 1..40usize {
+        if let (Some(a), Some(b)) = (&urls[i], &urls[i + 1]) {
+            assert_eq!(
+                from_eval.cmp_rows_lazy(i, i + 1),
+                a.as_bytes().cmp(b.as_bytes()),
+                "cmp_rows_lazy mismatch for rows {i} vs {}",
+                i + 1
+            );
+            scratch.clear();
+            from_eval.decode_row_into(i, &mut scratch);
+            assert_eq!(scratch.as_slice(), a.as_bytes());
+        }
+    }
+}
+
+/// Verifies the 4,096-slot direct-mapped L2 heavy-hitter filter on
+/// `WorkerKeyState<HashedGermanStr>`:
+/// 1. Absorbs Zipfian repeat URLs across multiple `CompressedOnPairDict`s after
+///    L2 overflow into `scattered_mode`, reducing scattered entries drastically,
+///    accounts the 128 KiB buffer in `allocated_bytes()`, and preserves exact
+///    counts across `redecode_compressed`.
+/// 2. Matches DataFusion SQL results exactly in both `Final` and `Partial`
+///    modes on multi-file Zipfian `GROUP BY url` `COUNT(*)` workloads that
+///    overflow L2 and mix multiple `OnPair` dictionaries.
+#[tokio::test]
+async fn hashed_german_str_heavy_hitter_filter_scatter_redecode_and_sql_parity() {
+    use std::collections::HashMap;
+
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use vortex::array::arrays::VarBinViewArray;
+
+    use super::agg_state::{AggKind, ScatterSpec};
+    use super::german_str::{
+        BYTE_HASHER_SEED, CompressedOnPairDict, GermanStr, HashedGermanStr,
+        SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
+    };
+    use super::ingest::{RedecodeCtx, WorkerKeyState};
+    use super::memory::TrackedReservation;
+
+    // --- Part 1: Direct WorkerKeyState<HashedGermanStr> heavy-hitter + redecode proof ---
+    let session =
+        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+    let mut vx_ctx = session.create_execution_ctx();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, true);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    // Build two distinct OnPair dictionaries sharing 32 hot Zipfian URLs plus
+    // 17,000 unique tail URLs (> INGEST_L2_MAX_ENTRIES = 16,384) to force scatter mode.
+    let hot_urls: Vec<String> = (0..32usize)
+        .map(|i| format!("https://hot-portal-{i:02}.example.com/landing/index.html?src=top"))
+        .collect();
+    let mut dict1_strs: Vec<String> = hot_urls.clone();
+    for i in 0..17_000usize {
+        dict1_strs.push(format!(
+            "https://tail-a-{:04}.example.org/page/{i:06}/detail",
+            i % 100
+        ));
+    }
+    let vbv1 = VarBinViewArray::from_iter_str(dict1_strs.iter().map(String::as_str)).into_array();
+    let onpair1 =
+        vortex_onpair::onpair_compress(&vbv1, vortex_onpair::Config::default(), &mut vx_ctx)
+            .expect("onpair1");
+    let (slot1, comp1) = reg
+        .get_or_try_register_compressed(&onpair1, || {
+            CompressedOnPairDict::try_new(&onpair1, &mut vx_ctx).map(|o| o.map(Arc::new))
+        })
+        .expect("reg1")
+        .expect("comp1");
+
+    // Second dictionary uses a distinct vocabulary (triggering mixed mode) while
+    // repeating the exact same 32 hot URLs.
+    let mut dict2_strs: Vec<String> = hot_urls.clone();
+    for i in 0..256usize {
+        dict2_strs.push(format!(
+            "https://alt-vocab-{i:04}.completely-different-host.net/z/{i:05}"
+        ));
+    }
+    let vbv2 = VarBinViewArray::from_iter_str(dict2_strs.iter().map(String::as_str)).into_array();
+    let (slot2, dec2) = reg
+        .get_or_register_decoded(&vbv2, || {
+            let v = Arc::new(
+                vbv2.clone()
+                    .execute::<VarBinViewArray>(&mut vx_ctx)
+                    .expect("vbv2"),
+            );
+            Ok((v, 65_536))
+        })
+        .expect("reg2");
+
+    let local_dicts = reg.snapshot();
+    let mut arena = StrArena::new();
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let mut state: WorkerKeyState<HashedGermanStr> =
+        WorkerKeyState::new(&aggs, &scatter_spec, false);
+    let mut expected_counts: HashMap<String, u64> = HashMap::new();
+
+    // 1a. Ingest all 9,032 entries from dict1 to overflow L2 into scattered_mode.
+    for (i, s) in dict1_strs.iter().enumerate() {
+        let tok = comp1.token_bytes_at(i);
+        let gs = GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
+        let h = hash_opt_bytes(&hasher, Some(tok));
+        state.ingest_count_run(
+            HashedGermanStr::new(gs, h),
+            h,
+            1,
+            &aggs,
+            &local_dicts,
+            &arena,
+        );
+        *expected_counts.entry(s.clone()).or_insert(0) += 1;
+    }
+    assert!(
+        state.is_scattered(),
+        "17,032 distinct keys must overflow L2 into scattered_mode"
+    );
+    assert!(
+        state.allocated_bytes() >= 4_096 * 32,
+        "allocated_bytes() must account for the 128 KiB heavy-hitter buffer"
+    );
+
+    // 1b. Repeat the 32 hot compressed URLs 50 times each in scattered_mode ->
+    //     absorbed in L2 heavy-hitter table without scattering 1,600 entries.
+    for _round in 0..50usize {
+        for (i, s) in hot_urls.iter().enumerate() {
+            let tok = comp1.token_bytes_at(i);
+            let gs =
+                GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(i).expect("u32"));
+            let h = hash_opt_bytes(&hasher, Some(tok));
+            state.ingest_count_run(
+                HashedGermanStr::new(gs, h),
+                h,
+                3,
+                &aggs,
+                &local_dicts,
+                &arena,
+            );
+            *expected_counts.entry(s.clone()).or_insert(0) += 3;
+        }
+    }
+    // Also ingest the decoded hot URLs from dict2 in scattered_mode.
+    for _round in 0..20usize {
+        for (i, s) in hot_urls.iter().enumerate() {
+            let bytes = super::german_str::varbinview_bytes_at(&dec2, i);
+            let gs = GermanStr::from_dict_entry(bytes, slot2, u32::try_from(i).expect("u32"));
+            let h = hash_opt_bytes(&hasher, Some(bytes));
+            state.ingest_count_run(
+                HashedGermanStr::new(gs, h),
+                h,
+                2,
+                &aggs,
+                &local_dicts,
+                &arena,
+            );
+            *expected_counts.entry(s.clone()).or_insert(0) += 2;
+        }
+    }
+
+    // 1c. Redecode compressed keys (including those buffered inside heavy_hitter),
+    //     finish worker, and verify exact total counts for every single URL.
+    let frozen_dicts = reg.freeze().expect("freeze");
+    assert!(frozen_dicts.has_mixed_compressed());
+    let dict_only_store = StrStore::new(frozen_dicts.as_slice(), &[]);
+    let mut decoder = StrOutputDecoder::new(frozen_dicts.as_slice().len());
+    let mut tracked = TrackedReservation::new("test_hh_redecode", &pool);
+    let mut rctx = RedecodeCtx {
+        store: &dict_only_store,
+        decoder: &mut decoder,
+        arena: &mut arena,
+        arena_id: 0,
+        hasher: &hasher,
+    };
+    state
+        .redecode_compressed(&mut rctx, &mut tracked, 0)
+        .expect("redecode_compressed");
+    let finished = state.finish(0, &aggs);
+    let arenas = vec![arena.into_vec()];
+    let final_store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+
+    let mut actual_counts: HashMap<String, u64> = HashMap::new();
+    let mut scattered_entries = 0usize;
+    for part in &finished.flushed {
+        for fp in part {
+            for (i, k) in fp.keys.iter().enumerate() {
+                assert!(!k.str.is_compressed_ref(), "flushed key must be redecoded");
+                let s = final_store.with_bytes(k.str, |opt| {
+                    std::str::from_utf8(opt.expect("non-null"))
+                        .expect("utf8")
+                        .to_owned()
+                });
+                *actual_counts.entry(s).or_insert(0) += fp.accs[i].lo;
+            }
+        }
+    }
+    for part in &finished.scattered {
+        for sp in part {
+            scattered_entries += sp.keys.len();
+            for (i, k) in sp.keys.iter().enumerate() {
+                assert!(
+                    !k.str.is_compressed_ref(),
+                    "scattered key (including heavy-hitter flushed) must be redecoded"
+                );
+                let s = final_store.with_bytes(k.str, |opt| {
+                    std::str::from_utf8(opt.expect("non-null"))
+                        .expect("utf8")
+                        .to_owned()
+                });
+                *actual_counts.entry(s).or_insert(0) += u64::from(sp.run_lens[i]);
+            }
+        }
+    }
+    assert_eq!(actual_counts, expected_counts);
+    // 50 * 32 + 20 * 32 = 2,240 hot repeats + ~648 overflow tail rows = ~2,888 runs;
+    // heavy-hitter absorption collapses the 2,240 hot repeats into <= 64 entries.
+    assert!(
+        scattered_entries < 1_000,
+        "heavy-hitter filter should absorb repeated hot URLs (got {scattered_entries} scattered entries)"
+    );
+
+    // --- Part 2: End-to-end Final + Partial SQL parity across 3 Vortex files ---
+    let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+    let mut file_batches = Vec::new();
+    for file_idx in 0..3usize {
+        let mut col: Vec<Option<String>> = Vec::with_capacity(7_000);
+        // 32 Zipfian heavy-hitter URLs repeated across every file.
+        for r in 0..960usize {
+            col.push(Some(hot_urls[r % hot_urls.len()].clone()));
+        }
+        // 6,000 distinct per-file URLs (18,000 total > INGEST_L2_MAX_ENTRIES)
+        // plus nulls so scattered_mode + heavy_hitter + NULLs all exercise together.
+        for i in 0..6_000usize {
+            if i % 500 == 0 {
+                col.push(None);
+            } else {
+                col.push(Some(format!(
+                    "https://file-{file_idx}-host-{:03}.example.com/item/{file_idx}/{i:05}",
+                    i % 128
+                )));
+            }
+        }
+        file_batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(col)) as ArrayRef],
+            )
+            .expect("batch"),
+        );
+    }
+
+    // Use target_partitions = 1 so the single worker deterministically ingests
+    // all 18,000+ distinct URLs (> INGEST_L2_MAX_ENTRIES = 16,384) and activates
+    // the 4K heavy-hitter filter in both Final and Partial modes.
+    let ctx = setup_vortex_table(&file_batches, 1, None).await;
+    let sql = "SELECT url, COUNT(*) AS c FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 50";
+    // Final mode parity + explicit heavy-hitter activation assertion
+    let before_final = super::ingest::heavy_hitter_activations_for_test();
+    assert_sql_parity(&ctx, sql, "layout=GermanStr").await;
+    assert!(
+        super::ingest::heavy_hitter_activations_for_test() > before_final,
+        "Final mode SQL parity test must deterministically activate the 4K heavy-hitter filter"
+    );
+
+    // Partial mode parity (simulating follower VortexAggregateExec(Partial) -> Final)
+    let df_base = ctx.sql(sql).await.expect("sql base");
+    let base_plan = df_base.create_physical_plan().await.expect("plan base");
+    let base_batches = collect(base_plan, ctx.task_ctx())
+        .await
+        .expect("collect base");
+
+    let df_part = ctx.sql(sql).await.expect("sql part");
+    let part_plan = df_part.create_physical_plan().await.expect("plan part");
+    let mut saw_partial = false;
+    let rewritten = part_plan
+        .transform_up(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                let fused = fuse_vortex_plans(Arc::clone(&node));
+                if fused.downcast_ref::<VortexAggregateExec>().is_some() {
+                    saw_partial = true;
+                    return Ok(Transformed::yes(fused));
+                }
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    assert!(saw_partial, "expected Partial VortexAggregateExec fusion");
+    let before_partial = super::ingest::heavy_hitter_activations_for_test();
+    let part_batches = collect(rewritten, ctx.task_ctx())
+        .await
+        .expect("collect part");
+    assert!(
+        super::ingest::heavy_hitter_activations_for_test() > before_partial,
+        "Partial mode SQL parity test must deterministically activate the 4K heavy-hitter filter"
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&base_batches),
+        batches_to_sorted_lines(&part_batches),
+        "Partial mode with heavy-hitter filter must match DataFusion baseline exactly"
+    );
 }

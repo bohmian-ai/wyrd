@@ -34,8 +34,7 @@ use vortex_datafusion::VortexScanBatch;
 
 use super::dict_eval::{CompactedDict, SharedDictEvalRegistry};
 use super::german_str::{
-    BorrowedDict, CompressedOnPairDict, SharedBorrowedDictRegistry, StrArena,
-    varbinview_allocated_bytes,
+    BorrowedDict, SharedBorrowedDictRegistry, StrArena, varbinview_allocated_bytes,
 };
 
 mod dictionary;
@@ -254,7 +253,7 @@ pub(crate) struct WorkerScratch<'a> {
     /// Shared zero-copy borrowed dictionary registry.
     pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
     /// Optional query-scoped dictionary evaluation registry for reusing
-    /// unpacked [`super::dict_eval::SharedOnPairView`]s across workers.
+    /// unpacked [`super::german_str::CompressedOnPairDict`]s across workers.
     pub(crate) shared_eval: Option<&'a SharedDictEvalRegistry>,
     /// Worker-local cached snapshot of shared borrowed dictionaries (refreshed
     /// ONLY on `DictValuesCache` miss, never per segment or per row).
@@ -282,9 +281,7 @@ impl WorkerScratch<'_> {
         if self.shared_dicts.allow_compressed()
             && let Some((dict_slot, comp)) = self
                 .shared_dicts
-                .get_or_try_register_compressed(values_arr, || {
-                    CompressedOnPairDict::try_new(values_arr, self.ctx)
-                })?
+                .get_or_try_build_compressed(values_arr, self.ctx)?
         {
             self.dict_cache.mark_saw_compressed();
             if (dict_slot as usize) >= self.local_dicts.len() {

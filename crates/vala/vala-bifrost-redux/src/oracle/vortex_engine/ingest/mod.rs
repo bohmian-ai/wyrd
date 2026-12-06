@@ -43,10 +43,12 @@ use super::vector::{
 };
 
 pub(crate) use self::dictionary::PendingDictPreAgg;
-use self::dictionary::RedecodeCtx;
+pub(crate) use self::dictionary::RedecodeCtx;
 pub(crate) use self::locked::LockedAggState;
 use self::worker::FixedIntKey;
 pub(crate) use self::worker::WorkerKeyState;
+#[cfg(test)]
+pub(crate) use self::worker::heavy_hitter_activations_for_test;
 
 /// Maximum entries held in a worker's single L2-resident pre-aggregation table
 /// before switching to `NUM_PARTITIONS`-way L1/TLB-resident scatter.
@@ -420,7 +422,7 @@ pub(crate) enum WorkerState {
         /// Worker key/accumulator state.
         state: WorkerKeyState<HashedGermanStr>,
         /// Cross-segment L1 dictionary code pre-aggregation state.
-        pending_dict: PendingDictPreAgg,
+        pending_dict: Box<PendingDictPreAgg>,
     },
     /// Arrow `RowConverter` fallback key state.
     RowBytes {
@@ -460,24 +462,25 @@ impl WorkerState {
         } = self
         {
             pending_dict.flush_into(state, aggs, scratch)?;
-            *pending_dict = PendingDictPreAgg::default();
+            **pending_dict = PendingDictPreAgg::default();
         }
         Ok(())
     }
 
-    /// Flushes any remaining L2 pre-aggregation tables into partitioned `flushed_parts`
-    /// and releases L2 heap buffers so `allocated_bytes()` matches the handoff state.
+    /// Flushes any remaining L2 pre-aggregation tables and buffered heavy-hitter
+    /// entries into partitioned chunks and releases their heap buffers so
+    /// `allocated_bytes()` matches the exact handoff state before `sync_exact`.
     pub(crate) fn flush_l2(&mut self) {
         match self {
             Self::Empty { .. } | Self::Locked(_) => {}
-            Self::FixedU32 { state, .. } => state.flush_l2_to_parts(false),
-            Self::FixedU64 { state, .. } => state.flush_l2_to_parts(false),
-            Self::FixedU128 { state, .. } => state.flush_l2_to_parts(false),
+            Self::FixedU32 { state, .. } => state.flush_buffered_for_handoff(),
+            Self::FixedU64 { state, .. } => state.flush_buffered_for_handoff(),
+            Self::FixedU128 { state, .. } => state.flush_buffered_for_handoff(),
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
-                state.flush_l2_to_parts(false);
+                state.flush_buffered_for_handoff();
             }
             Self::FixedPlusStr(fps) => {
-                fps.main.flush_l2_to_parts(false);
+                fps.main.flush_buffered_for_handoff();
                 fps.empty_str.flush_l2_to_parts(false);
             }
         }
@@ -596,7 +599,7 @@ impl WorkerState {
             KeyLayout::GermanStr(schema) => Self::GermanStr {
                 schema: schema.clone(),
                 state: WorkerKeyState::new(aggs, scatter_spec, false),
-                pending_dict: PendingDictPreAgg::default(),
+                pending_dict: Box::new(PendingDictPreAgg::default()),
             },
             KeyLayout::RowBytes(schema) => Self::RowBytes {
                 schema: schema.clone(),

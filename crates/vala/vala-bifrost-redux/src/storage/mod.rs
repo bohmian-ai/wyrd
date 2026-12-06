@@ -17,7 +17,9 @@ use wyrd_storage::CloudStore;
 
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
 use crate::storage::footer_cache::FooterCache;
-pub(crate) use crate::storage::range_cache::RangeCache;
+pub(crate) use crate::storage::range_cache::{
+    DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
+};
 
 pub use crate::storage::error::BifrostStorageError;
 pub(crate) use crate::storage::error::error_chain_contains_not_found;
@@ -50,6 +52,10 @@ pub struct BifrostStorage {
     /// warehouse objects; absent on a node that serves no Oracle or has a zero
     /// budget.
     data_cache: Option<Arc<RangeCache>>,
+    /// The node-wide bounded LRU cache of immutable unpacked `OnPair` string
+    /// dictionaries shared across Oracle queries; absent when `data_cache` is
+    /// absent.
+    decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Shared Oracle metadata-memory issuer bound when Oracle caches are
     /// attached, reused by catalog snapshot caching.
     metadata_resources: Option<OracleMetadataResources>,
@@ -81,6 +87,7 @@ impl BifrostStorage {
             policy,
             metadata_cache: None,
             data_cache: None,
+            decoded_onpair_cache: None,
             metadata_resources: None,
         })
     }
@@ -162,6 +169,11 @@ impl BifrostStorage {
         }
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
+            let decoded_limit = ranges.min(MAX_DECODED_ONPAIR_CACHE_BYTES);
+            self.decoded_onpair_cache = Some(Arc::new(DecodedOnPairCache::new(
+                decoded_limit,
+                Some(resources.clone()),
+            )));
         }
         self.metadata_resources = Some(resources.clone());
         Ok(self)
@@ -198,12 +210,22 @@ impl BifrostStorage {
         self.data_cache.as_ref()
     }
 
+    /// Returns the node-wide LRU cache of immutable unpacked `OnPair`
+    /// dictionaries, when this node has one.
+    #[must_use]
+    pub(crate) fn decoded_onpair_cache(&self) -> Option<&Arc<DecodedOnPairCache>> {
+        self.decoded_onpair_cache.as_ref()
+    }
+
     /// Drops every cached range/segment entry so a test read barrier observes
     /// a real object-store ranged read instead of a warm-cache hit.
     #[cfg(feature = "test-support")]
     pub fn clear_data_cache_for_test(&self) {
         if let Some(cache) = &self.data_cache {
             cache.clear_for_test();
+        }
+        if let Some(cache) = &self.decoded_onpair_cache {
+            cache.clear();
         }
     }
 

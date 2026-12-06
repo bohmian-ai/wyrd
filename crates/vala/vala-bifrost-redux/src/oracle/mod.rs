@@ -3029,6 +3029,9 @@ impl Oracle {
                     let mut config = shape
                         .session_config()
                         .with_extension(Arc::new(OracleExecutionLock::new()));
+                    if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
+                        config = config.with_extension(Arc::clone(cache));
+                    }
                     config.options_mut().execution.target_partitions =
                         cached.template.target_partitions;
                     return Ok(Some(RetainedPhysicalPlan {
@@ -3049,9 +3052,12 @@ impl Oracle {
         // Installed empty before any planning happens. The lock owns no runtime
         // and no memory; it is the one place a planned leaf's concrete source,
         // grant, and drained batches arrive once, after admission.
-        let config = shape
+        let mut config = shape
             .session_config()
             .with_extension(Arc::new(OracleExecutionLock::new()));
+        if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
+            config = config.with_extension(Arc::clone(cache));
+        }
         let default_catalog = config.options().catalog.default_catalog.clone();
         let default_schema = config.options().catalog.default_schema.clone();
         let providers = planned.profile.provider_setup.timer();

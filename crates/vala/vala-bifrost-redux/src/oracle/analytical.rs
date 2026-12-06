@@ -547,6 +547,9 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
             tenant,
         ));
         config.set_extension(Arc::clone(&self.detached_local_worker));
+        if let Some(cache) = self.objects.storage().decoded_onpair_cache() {
+            config.set_extension(Arc::clone(cache));
+        }
         builder = builder.with_config(config);
         Ok(builder
             .with_runtime_env(Arc::clone(graph.runtime()))

@@ -11,10 +11,10 @@ use vortex::dtype::PType;
 use vortex_onpair::OnPair;
 
 use super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg, TypedScatterCol};
-use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict, SharedOnPairView};
+use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{
-    BorrowedDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
-    varbinview_bytes_at,
+    BorrowedDict, CompressedOnPairDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder,
+    StrStore, hash_opt_bytes, varbinview_bytes_at,
 };
 use super::super::key_layout::GroupKey;
 use super::super::partitions::{NUM_PARTITIONS, PartitionScatter};
@@ -574,8 +574,10 @@ impl PendingDictPreAgg {
             {
                 let view_opt = if let Some(seval) = scratch.shared_eval {
                     seval.get_or_build_onpair_view(vals, scratch.ctx)?
+                } else if let Some(cache) = scratch.shared_dicts.onpair_cache() {
+                    cache.get_or_try_build(vals, scratch.ctx)?
                 } else {
-                    SharedOnPairView::try_new(vals, scratch.ctx)?.map(Arc::new)
+                    CompressedOnPairDict::try_new(vals, scratch.ctx)?.map(Arc::new)
                 };
                 if let Some(view) = view_opt {
                     let is_min = matches!(kind, AggKind::MinBytes { .. });

@@ -50,6 +50,21 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     /// `true` for variable-length string keys.
     const STORES_HASH: bool = false;
 
+    /// Whether [`super::ingest::WorkerKeyState`] enables the 4,096-slot
+    /// direct-mapped L2 heavy-hitter filter in count-only scatter mode.
+    const ENABLE_HEAVY_HITTER_FILTER: bool = false;
+
+    /// Returns a placeholder key value used to initialize empty fixed-size
+    /// heavy-hitter slots (`count == 0`). Never read as a live key.
+    fn empty_sentinel() -> Self;
+
+    /// Returns the precomputed 64-bit hash embedded in `self` for key types
+    /// that enable [`Self::ENABLE_HEAVY_HITTER_FILTER`].
+    #[inline]
+    fn cached_hash(self) -> u64 {
+        0
+    }
+
     /// Computes the 64-bit hash of `self` using `store` and `hasher`.
     fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
@@ -110,6 +125,8 @@ pub(crate) fn redecode_hashed_german_str<'a>(
 
 impl GroupKey for () {
     #[inline]
+    fn empty_sentinel() -> Self {}
+    #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         0
     }
@@ -122,6 +139,10 @@ impl GroupKey for () {
 }
 
 impl GroupKey for u32 {
+    #[inline]
+    fn empty_sentinel() -> Self {
+        0
+    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(u64::from(self))
@@ -138,6 +159,10 @@ impl GroupKey for u32 {
 
 impl GroupKey for u64 {
     #[inline]
+    fn empty_sentinel() -> Self {
+        0
+    }
+    #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(self)
     }
@@ -152,6 +177,10 @@ impl GroupKey for u64 {
 }
 
 impl GroupKey for u128 {
+    #[inline]
+    fn empty_sentinel() -> Self {
+        0
+    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self)
@@ -168,7 +197,16 @@ impl GroupKey for u128 {
 
 impl GroupKey for HashedGermanStr {
     const STORES_HASH: bool = false;
+    const ENABLE_HEAVY_HITTER_FILTER: bool = true;
 
+    #[inline]
+    fn empty_sentinel() -> Self {
+        Self::new(GermanStr::NULL, 0)
+    }
+    #[inline]
+    fn cached_hash(self) -> u64 {
+        self.hash
+    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         self.hash
@@ -199,6 +237,10 @@ impl GroupKey for HashedGermanStr {
 impl GroupKey for (u128, HashedGermanStr) {
     const STORES_HASH: bool = false;
 
+    #[inline]
+    fn empty_sentinel() -> Self {
+        (0, HashedGermanStr::new(GermanStr::NULL, 0))
+    }
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self.0) ^ self.1.hash.rotate_left(17)

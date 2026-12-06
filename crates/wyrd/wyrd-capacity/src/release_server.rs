@@ -395,9 +395,14 @@ impl LocalServer {
     }
 
     /// Spawns the serving process with the benchmark timing snapshot on and
-    /// the standard pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`], or
-    /// host memory when smaller), unless `env` overrides them, appending to
-    /// `server.log`, and waits until it is ready.
+    /// resource limits resolved via [`resolve_resource_limits`]: when
+    /// `WYRD_USE_NATIVE_RESOURCES` is `"1"` or `"true"`, CPU and memory caps
+    /// are omitted so `wyrd-server` auto-detects native host resources;
+    /// otherwise `WYRD_BIFROST_EFFECTIVE_CPU`/`WYRD_CPU_LIMIT` and
+    /// `WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`/`WYRD_MEMORY_LIMIT_BYTES`
+    /// override the default pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`],
+    /// or host memory when smaller), unless `env` overrides them. Appends to
+    /// `server.log` and waits until the server is ready.
     ///
     /// # Errors
     ///
@@ -413,11 +418,32 @@ impl LocalServer {
             .create(true)
             .append(true)
             .open(self.log_path())?;
-        let memory = SERVER_MEMORY_BYTES.min(self.host.memory_bytes).to_string();
-        let child = operator(binary, self.root.path(), storage_url, env)
-            .env("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")
-            .env("WYRD_BIFROST_EFFECTIVE_CPU", SERVER_VCPUS.to_string())
-            .env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", memory)
+        let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES").ok();
+        let cpu_limit = std::env::var("WYRD_CPU_LIMIT").ok();
+        let effective_cpu = std::env::var("WYRD_BIFROST_EFFECTIVE_CPU").ok();
+        let mem_limit = std::env::var("WYRD_MEMORY_LIMIT_BYTES").ok();
+        let process_mem_limit = std::env::var("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES").ok();
+        let (resolved_cpu, resolved_mem) = resolve_resource_limits(
+            use_native.as_deref(),
+            cpu_limit.as_deref(),
+            effective_cpu.as_deref(),
+            mem_limit.as_deref(),
+            process_mem_limit.as_deref(),
+            self.host.memory_bytes,
+        );
+        let mut command = operator(binary, self.root.path(), storage_url, env);
+        command.env("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1");
+        if let Some(cpu) = resolved_cpu {
+            command.env("WYRD_BIFROST_EFFECTIVE_CPU", cpu);
+        } else {
+            command.env_remove("WYRD_BIFROST_EFFECTIVE_CPU");
+        }
+        if let Some(mem) = resolved_mem {
+            command.env("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES", mem);
+        } else {
+            command.env_remove("WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES");
+        }
+        let child = command
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -1267,6 +1293,42 @@ impl Drop for OperatorRun {
     }
 }
 
+/// Resolves the `(WYRD_BIFROST_EFFECTIVE_CPU, WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES)`
+/// pair to pass to `wyrd-server`.
+///
+/// When `use_native` is `"1"` or `"true"` (case-insensitive), returns
+/// `(None, None)` so `wyrd-server` auto-detects native host resources.
+/// Otherwise prefers non-empty `effective_cpu` / `cpu_limit` and
+/// `process_mem_limit` / `mem_limit`, falling back to [`SERVER_VCPUS`] and
+/// `SERVER_MEMORY_BYTES.min(host_memory_bytes)`.
+fn resolve_resource_limits(
+    use_native: Option<&str>,
+    cpu_limit: Option<&str>,
+    effective_cpu: Option<&str>,
+    mem_limit: Option<&str>,
+    process_mem_limit: Option<&str>,
+    host_memory_bytes: u64,
+) -> (Option<String>, Option<String>) {
+    let native = use_native
+        .map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if native {
+        return (None, None);
+    }
+    let non_empty = |val: Option<&str>| {
+        val.map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    };
+    let cpu = non_empty(effective_cpu)
+        .or_else(|| non_empty(cpu_limit))
+        .unwrap_or_else(|| SERVER_VCPUS.to_string());
+    let mem = non_empty(process_mem_limit)
+        .or_else(|| non_empty(mem_limit))
+        .unwrap_or_else(|| SERVER_MEMORY_BYTES.min(host_memory_bytes).to_string());
+    (Some(cpu), Some(mem))
+}
+
 #[cfg(test)]
 mod tests {
     use super::Metrics;
@@ -1423,5 +1485,65 @@ mod tests {
         );
         let ab: Vec<(f64, f64)> = metrics.buckets("w", &[]).into_iter().collect();
         assert_eq!(ab, vec![(0.5, 12.0), (f64::INFINITY, 6.0)]);
+    }
+
+    /// Resource limits honor native auto-detection when
+    /// `WYRD_USE_NATIVE_RESOURCES` is set, respect explicit environment caps,
+    /// and otherwise fall back to the default pod shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics when any resolution mode returns unexpected CPU or memory limits.
+    #[test]
+    fn resolve_resource_limits_handles_native_env_and_defaults() {
+        use super::{SERVER_MEMORY_BYTES, SERVER_VCPUS, resolve_resource_limits};
+
+        let host_mem = 64 * (1_u64 << 30);
+
+        assert_eq!(
+            resolve_resource_limits(
+                Some("1"),
+                Some("8"),
+                Some("4"),
+                Some("1024"),
+                None,
+                host_mem
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_resource_limits(Some("true"), None, None, None, None, host_mem),
+            (None, None)
+        );
+        assert_eq!(
+            resolve_resource_limits(None, Some("8"), None, Some("17179869184"), None, host_mem),
+            (Some("8".to_owned()), Some("17179869184".to_owned()))
+        );
+        assert_eq!(
+            resolve_resource_limits(
+                None,
+                Some("8"),
+                Some("12"),
+                Some("17179869184"),
+                Some("21474836480"),
+                host_mem,
+            ),
+            (Some("12".to_owned()), Some("21474836480".to_owned()))
+        );
+        assert_eq!(
+            resolve_resource_limits(None, None, None, None, None, host_mem),
+            (
+                Some(SERVER_VCPUS.to_string()),
+                Some(SERVER_MEMORY_BYTES.to_string()),
+            )
+        );
+        let small_host_mem = 8 * (1_u64 << 30);
+        assert_eq!(
+            resolve_resource_limits(None, None, None, None, None, small_host_mem),
+            (
+                Some(SERVER_VCPUS.to_string()),
+                Some(small_host_mem.to_string()),
+            )
+        );
     }
 }

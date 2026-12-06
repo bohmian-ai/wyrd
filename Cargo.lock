@@ -11830,6 +11830,7 @@ dependencies = [
  "hdrhistogram",
  "hex",
  "http",
+ "iceberg",
  "metrics",
  "metrics-exporter-prometheus",
  "num-traits",

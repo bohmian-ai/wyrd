@@ -9,6 +9,7 @@
 //! 1 cold + 2 hot) with optional CPU/heap profiling and DataFusion result
 //! verification.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Write as _;
@@ -25,6 +26,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use chrono::Utc;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use futures_util::StreamExt as _;
+use iceberg::spec::{DataFileFormat, Manifest, ManifestContentType, ManifestList, TableMetadata};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -78,6 +80,15 @@ const INGEST_CONCURRENCY: usize = 8;
 const QUERIES_SQL: &str =
     include_str!("../../../../../../benchmarks/fixtures/bifrost/clickbench/queries.sql");
 
+/// Execution scope for one ClickBench invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickBenchRunMode {
+    /// Load (or reuse saved state) and execute the ClickBench query suite.
+    Full,
+    /// Load, compact, and persist state under `--keep-state` without running queries.
+    LoadOnly,
+}
+
 /// Parsed CLI configuration for `capacity clickbench`.
 #[derive(Debug, Clone)]
 pub struct ClickBenchConfig {
@@ -95,6 +106,8 @@ pub struct ClickBenchConfig {
     /// Optional pre-loaded state directory produced by `--keep-state` to reuse
     /// directly, skipping download and ingest.
     pub reuse_state: Option<PathBuf>,
+    /// Execution mode (`Full` or `LoadOnly` when `--load-only` is passed).
+    pub run_mode: ClickBenchRunMode,
     /// Whether to cross-check query results against local DataFusion.
     pub verify: bool,
     /// Whether to enable tuned ClickBench layout (`Balanced` Vortex
@@ -117,10 +130,31 @@ pub struct LoadMetrics {
     pub rows_loaded: u64,
     /// Average ingest throughput (`rows_loaded / load_time_secs`).
     pub rows_per_sec: f64,
-    /// Total published object bytes on disk under the server's object storage.
+    /// Live published data-file bytes referenced by the current Iceberg snapshot.
     pub data_size_bytes: u64,
-    /// Total published object count on disk.
+    /// Live published data-file count referenced by the current Iceberg snapshot.
     pub published_objects: u64,
+    /// Live `.vortex` bytes referenced by the current Iceberg snapshot.
+    #[serde(default)]
+    pub live_vortex_bytes: u64,
+    /// Live `.vortex` object count referenced by the current Iceberg snapshot.
+    #[serde(default)]
+    pub live_vortex_objects: u64,
+    /// Live `.parquet` bytes referenced by the current Iceberg snapshot.
+    #[serde(default)]
+    pub live_parquet_bytes: u64,
+    /// Live `.parquet` object count referenced by the current Iceberg snapshot.
+    #[serde(default)]
+    pub live_parquet_objects: u64,
+    /// Total bytes on disk under the server's storage directory (live + superseded + metadata).
+    #[serde(default)]
+    pub total_disk_bytes: u64,
+    /// Total `.vortex` bytes on disk under the server's storage directory (live + superseded).
+    #[serde(default)]
+    pub total_vortex_bytes: u64,
+    /// Total `.vortex` object count on disk under the server's storage directory (live + superseded).
+    #[serde(default)]
+    pub total_vortex_objects: u64,
     /// Detected published object format (`"vortex"`, `"parquet"`, or `"mixed"`).
     #[serde(default = "default_storage_format")]
     pub storage_format: String,
@@ -196,8 +230,22 @@ pub struct WyrdMetadata {
     pub rows_loaded: u64,
     /// Average ingest throughput in rows/s.
     pub rows_per_sec: f64,
-    /// Published Parquet object count on disk.
+    /// Live published data-file count referenced by the current Iceberg snapshot.
     pub published_objects: u64,
+    /// Live `.vortex` bytes referenced by the current Iceberg snapshot.
+    pub live_vortex_bytes: u64,
+    /// Live `.vortex` object count referenced by the current Iceberg snapshot.
+    pub live_vortex_objects: u64,
+    /// Live `.parquet` bytes referenced by the current Iceberg snapshot.
+    pub live_parquet_bytes: u64,
+    /// Live `.parquet` object count referenced by the current Iceberg snapshot.
+    pub live_parquet_objects: u64,
+    /// Total bytes on disk under the server's storage directory (live + superseded + metadata).
+    pub total_disk_bytes: u64,
+    /// Total `.vortex` bytes on disk under the server's storage directory (live + superseded).
+    pub total_vortex_bytes: u64,
+    /// Total `.vortex` object count on disk under the server's storage directory (live + superseded).
+    pub total_vortex_objects: u64,
     /// Whether DataFusion result verification ran and passed.
     pub verified: bool,
     /// Whether the tuned ClickBench physical layout (`LZ4_RAW` + sort order + Bloom filters) was used.
@@ -254,6 +302,7 @@ impl ClickBenchRunner {
         let mut data_dir = default_data_dir();
         let mut keep_state: Option<PathBuf> = None;
         let mut reuse_state: Option<PathBuf> = None;
+        let mut run_mode = ClickBenchRunMode::Full;
         let mut verify = false;
         let mut tuned = false;
         let mut allow_dirty = false;
@@ -335,6 +384,10 @@ impl ClickBenchRunner {
                     reuse_state = Some(PathBuf::from(value));
                     i += 2;
                 }
+                "--load-only" => {
+                    run_mode = ClickBenchRunMode::LoadOnly;
+                    i += 1;
+                }
                 "--verify" => {
                     verify = true;
                     i += 1;
@@ -368,7 +421,7 @@ impl ClickBenchRunner {
                 }
                 other => {
                     return Err(format!(
-                        "unknown clickbench flag '{other}'; expected --files, --queries, --runs, --data-dir, --keep-state, --reuse-state, --verify, --tuned, --profile [cpu|heap|both], or --allow-dirty"
+                        "unknown clickbench flag '{other}'; expected --files, --queries, --runs, --data-dir, --keep-state, --reuse-state, --load-only, --verify, --tuned, --profile [cpu|heap|both], or --allow-dirty"
                     ));
                 }
             }
@@ -376,6 +429,12 @@ impl ClickBenchRunner {
 
         if keep_state.is_some() && reuse_state.is_some() {
             return Err("--keep-state and --reuse-state cannot be used together".to_owned());
+        }
+        if run_mode == ClickBenchRunMode::LoadOnly && reuse_state.is_some() {
+            return Err("--load-only and --reuse-state cannot be used together".to_owned());
+        }
+        if run_mode == ClickBenchRunMode::LoadOnly && keep_state.is_none() {
+            return Err("--load-only requires --keep-state <dir>".to_owned());
         }
 
         Ok(Self {
@@ -386,6 +445,7 @@ impl ClickBenchRunner {
                 data_dir,
                 keep_state,
                 reuse_state,
+                run_mode,
                 verify,
                 tuned,
                 allow_dirty,
@@ -450,18 +510,34 @@ impl ClickBenchRunner {
         };
 
         let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
-            let state = read_saved_state(state_dir)?;
+            let mut state = read_saved_state(state_dir)?;
+            let storage_dir = state_dir.join("storage");
+            if state.load.total_disk_bytes == 0 && storage_dir.exists() {
+                let measured = measure_published_storage(&storage_dir)?;
+                state.load.data_size_bytes = measured.live_data_bytes();
+                state.load.published_objects = measured.live_data_objects();
+                state.load.live_vortex_bytes = measured.live_vortex_bytes;
+                state.load.live_vortex_objects = measured.live_vortex_objects;
+                state.load.live_parquet_bytes = measured.live_parquet_bytes;
+                state.load.live_parquet_objects = measured.live_parquet_objects;
+                state.load.total_disk_bytes = measured.total_disk_bytes;
+                state.load.total_vortex_bytes = measured.total_vortex_bytes;
+                state.load.total_vortex_objects = measured.total_vortex_objects;
+                state.load.storage_format = measured.format;
+            }
             eprintln!(
-                "[clickbench] reusing pre-loaded state in {} ({} rows, {} objects, {:.2} GiB)...",
+                "[clickbench] reusing pre-loaded state in {} ({} rows, {} live objects / {:.2} GiB live, {:.2} GiB total disk / {} total vortex objects)...",
                 state_dir.display(),
                 state.load.rows_loaded,
                 state.load.published_objects,
                 to_gib(state.load.data_size_bytes),
+                to_gib(state.load.total_disk_bytes),
+                state.load.total_vortex_objects,
             );
             restore_postgres_dump(&state_dir.join("postgres.dump"))?;
             let server = LocalServer::start_reusing_storage(
                 &binary,
-                state_dir.join("storage"),
+                storage_dir,
                 SecretString::from(state.api_key),
                 server_env,
             )
@@ -518,13 +594,33 @@ impl ClickBenchRunner {
                 );
             }
 
+            if self.config.run_mode == ClickBenchRunMode::LoadOnly {
+                eprintln!(
+                    "[clickbench] loaded {} rows in {:.2}s ({:.0} rows/s), live {} objects ({:.2} GiB), total disk {:.2} GiB ({} vortex objects); --load-only set, stopping server.",
+                    load.rows_loaded,
+                    load.load_time_secs,
+                    load.rows_per_sec,
+                    load.published_objects,
+                    to_gib(load.data_size_bytes),
+                    to_gib(load.total_disk_bytes),
+                    load.total_vortex_objects,
+                );
+                server
+                    .stop(&out_dir.join("server-load.log"))
+                    .await
+                    .map_err(|error| format!("stop wyrd-server after --load-only: {error}"))?;
+                return Ok(0);
+            }
+
             eprintln!(
-                "[clickbench] loaded {} rows in {:.2}s ({:.0} rows/s), published {} objects ({:.2} GiB); restarting server for cold queries...",
+                "[clickbench] loaded {} rows in {:.2}s ({:.0} rows/s), live {} objects ({:.2} GiB), total disk {:.2} GiB ({} vortex objects); restarting server for cold queries...",
                 load.rows_loaded,
                 load.load_time_secs,
                 load.rows_per_sec,
                 load.published_objects,
                 to_gib(load.data_size_bytes),
+                to_gib(load.total_disk_bytes),
+                load.total_vortex_objects,
             );
 
             if let Err(error) = server.restart(&binary, server_env).await {
@@ -855,8 +951,15 @@ impl ClickBenchRunner {
             load_time_secs,
             rows_loaded: total_rows,
             rows_per_sec,
-            data_size_bytes: storage.bytes,
-            published_objects: storage.object_count,
+            data_size_bytes: storage.live_data_bytes(),
+            published_objects: storage.live_data_objects(),
+            live_vortex_bytes: storage.live_vortex_bytes,
+            live_vortex_objects: storage.live_vortex_objects,
+            live_parquet_bytes: storage.live_parquet_bytes,
+            live_parquet_objects: storage.live_parquet_objects,
+            total_disk_bytes: storage.total_disk_bytes,
+            total_vortex_bytes: storage.total_vortex_bytes,
+            total_vortex_objects: storage.total_vortex_objects,
             storage_format: storage.format,
         })
     }
@@ -1431,23 +1534,258 @@ fn read_parquet_schema(path: &Path) -> Result<SchemaRef, String> {
     Ok(Arc::clone(builder.schema()))
 }
 
-/// Published object-store totals and detected file format for one ClickBench run.
+/// Published object-store footprint for one ClickBench run, distinguishing
+/// live data files referenced by the current Iceberg snapshot from total
+/// on-disk bytes (including superseded files and metadata).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PublishedStorageMetrics {
-    /// Total published `.parquet` and `.vortex` bytes on disk.
-    bytes: u64,
-    /// Total published `.parquet` and `.vortex` object count on disk.
-    object_count: u64,
-    /// Detected storage format: `"vortex"`, `"parquet"`, or `"mixed"`.
+    /// Live `.vortex` data-file bytes referenced by the current Iceberg snapshot (`status != Deleted`).
+    live_vortex_bytes: u64,
+    /// Live `.vortex` data-file count referenced by the current Iceberg snapshot (`status != Deleted`).
+    live_vortex_objects: u64,
+    /// Live `.parquet` data-file bytes referenced by the current Iceberg snapshot (`status != Deleted`).
+    live_parquet_bytes: u64,
+    /// Live `.parquet` data-file count referenced by the current Iceberg snapshot (`status != Deleted`).
+    live_parquet_objects: u64,
+    /// Total bytes of all files on disk under `storage_dir` (data files, metadata, and superseded files).
+    total_disk_bytes: u64,
+    /// Total `.vortex` file bytes on disk under `storage_dir` (live + superseded).
+    total_vortex_bytes: u64,
+    /// Total `.vortex` file count on disk under `storage_dir` (live + superseded).
+    total_vortex_objects: u64,
+    /// Total `.parquet` file bytes on disk under `storage_dir` (live + superseded).
+    total_parquet_bytes: u64,
+    /// Total `.parquet` file count on disk under `storage_dir` (live + superseded).
+    total_parquet_objects: u64,
+    /// Detected live storage format: `"vortex"`, `"parquet"`, `"mixed"`, or `"unknown"`.
     format: String,
 }
 
-/// Walks `storage_dir` recursively and sums `.parquet` and `.vortex` file sizes
-/// and counts, detecting the published storage format.
+impl PublishedStorageMetrics {
+    /// Returns total live data-file bytes (`.vortex` + `.parquet`) referenced by the current snapshot.
+    const fn live_data_bytes(&self) -> u64 {
+        self.live_vortex_bytes + self.live_parquet_bytes
+    }
+
+    /// Returns total live data-file object count (`.vortex` + `.parquet`) referenced by the current snapshot.
+    const fn live_data_objects(&self) -> u64 {
+        self.live_vortex_objects + self.live_parquet_objects
+    }
+}
+
+/// Live data-file totals parsed from one Iceberg snapshot's manifests.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LiveSnapshotTotals {
+    /// Live `.vortex` data-file bytes (`status != Deleted`).
+    vortex_bytes: u64,
+    /// Live `.vortex` data-file count (`status != Deleted`).
+    vortex_objects: u64,
+    /// Live `.parquet` data-file bytes (`status != Deleted`).
+    parquet_bytes: u64,
+    /// Live `.parquet` data-file count (`status != Deleted`).
+    parquet_objects: u64,
+}
+
+/// Returns true when `path` is inside a `datasets/hits/metadata` directory.
+fn is_hits_metadata_path(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut comps = parent.components().rev();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (Some(c0), Some(c1), Some(c2))
+            if c0.as_os_str() == "metadata"
+                && c1.as_os_str() == "hits"
+                && c2.as_os_str() == "datasets"
+    )
+}
+
+/// Extracts the leading numeric metadata version prefix from `<version>-<uuid>.metadata.json`
+/// or `v<version>.metadata.json`, returning `0` when absent.
+fn metadata_version_prefix(path: &Path) -> u64 {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return 0;
+    };
+    let stem = name.strip_suffix(".metadata.json").unwrap_or(name);
+    let digits = stem
+        .strip_prefix('v')
+        .unwrap_or(stem)
+        .split('-')
+        .next()
+        .unwrap_or("");
+    digits.parse::<u64>().unwrap_or(0)
+}
+
+/// Resolves an Iceberg file URI (such as `file:///...` or a relative path) to a
+/// local filesystem path under `storage_dir` or `metadata_dir`.
+///
+/// # Errors
+///
+/// Returns an error if a `file://` URI cannot be converted to a local filesystem path.
+fn resolve_iceberg_local_path(
+    uri: &str,
+    storage_dir: &Path,
+    metadata_dir: &Path,
+) -> Result<PathBuf, String> {
+    if uri.starts_with("file://") {
+        if let Ok(parsed) = url::Url::parse(uri)
+            && let Ok(path) = parsed.to_file_path()
+        {
+            return Ok(path);
+        }
+        return uri
+            .strip_prefix("file://")
+            .filter(|rest| !rest.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("invalid file URI in Iceberg metadata: {uri}"));
+    }
+    let path = Path::new(uri);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    let under_storage = storage_dir.join(path);
+    if under_storage.exists() {
+        return Ok(under_storage);
+    }
+    Ok(metadata_dir.join(path))
+}
+
+/// Parses the latest Iceberg table metadata JSON and its current snapshot's Avro
+/// manifest list and data manifests, summing only live (`status != Deleted`)
+/// `.vortex` and `.parquet` data files.
+///
+/// # Errors
+///
+/// Returns an error if any metadata JSON, manifest list, or data manifest cannot
+/// be read or parsed.
+fn measure_live_snapshot_from_metadata(
+    metadata_files: &[PathBuf],
+    storage_dir: &Path,
+) -> Result<LiveSnapshotTotals, String> {
+    let hits_files: Vec<&PathBuf> = metadata_files
+        .iter()
+        .filter(|path| is_hits_metadata_path(path))
+        .collect();
+    let candidates: Vec<&PathBuf> = if hits_files.is_empty() {
+        metadata_files.iter().collect()
+    } else {
+        hits_files
+    };
+
+    let mut latest: Option<(i64, i64, u64, PathBuf, TableMetadata)> = None;
+    for path in candidates {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("read Iceberg metadata {}: {error}", path.display()))?;
+        let metadata: TableMetadata = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("parse Iceberg metadata {}: {error}", path.display()))?;
+        let key = (
+            metadata.last_updated_ms(),
+            metadata.last_sequence_number(),
+            metadata_version_prefix(path),
+        );
+        let replace = match &latest {
+            None => true,
+            Some((updated, seq, ver, prev_path, _)) => {
+                (key.0, key.1, key.2, path.as_path()) > (*updated, *seq, *ver, prev_path.as_path())
+            }
+        };
+        if replace {
+            latest = Some((key.0, key.1, key.2, path.clone(), metadata));
+        }
+    }
+
+    let Some((_, _, _, metadata_path, metadata)) = latest else {
+        return Ok(LiveSnapshotTotals::default());
+    };
+    let Some(snapshot) = metadata.current_snapshot() else {
+        return Ok(LiveSnapshotTotals::default());
+    };
+    let metadata_dir = metadata_path.parent().unwrap_or(storage_dir);
+    let manifest_list_path =
+        resolve_iceberg_local_path(snapshot.manifest_list(), storage_dir, metadata_dir)?;
+    let manifest_list_bytes = fs::read(&manifest_list_path).map_err(|error| {
+        format!(
+            "read Iceberg manifest list {}: {error}",
+            manifest_list_path.display()
+        )
+    })?;
+    let manifest_list =
+        ManifestList::parse_with_version(&manifest_list_bytes, metadata.format_version()).map_err(
+            |error| {
+                format!(
+                    "parse Iceberg manifest list {}: {error}",
+                    manifest_list_path.display()
+                )
+            },
+        )?;
+
+    let mut totals = LiveSnapshotTotals::default();
+    let mut seen_paths = HashSet::<String>::new();
+    for manifest_file in manifest_list.entries() {
+        if manifest_file.content != ManifestContentType::Data {
+            continue;
+        }
+        let manifest_path =
+            resolve_iceberg_local_path(&manifest_file.manifest_path, storage_dir, metadata_dir)?;
+        let manifest_bytes = fs::read(&manifest_path).map_err(|error| {
+            format!("read Iceberg manifest {}: {error}", manifest_path.display())
+        })?;
+        let manifest = Manifest::parse_avro(&manifest_bytes).map_err(|error| {
+            format!(
+                "parse Iceberg manifest {}: {error}",
+                manifest_path.display()
+            )
+        })?;
+        for entry in manifest.entries() {
+            if !entry.is_alive() {
+                continue;
+            }
+            let data_file = entry.data_file();
+            if !seen_paths.insert(data_file.file_path().to_owned()) {
+                continue;
+            }
+            let file_bytes = data_file.file_size_in_bytes();
+            let ext = Path::new(data_file.file_path())
+                .extension()
+                .and_then(|e| e.to_str());
+            match ext {
+                Some("vortex") => {
+                    totals.vortex_bytes += file_bytes;
+                    totals.vortex_objects += 1;
+                }
+                Some("parquet") => {
+                    totals.parquet_bytes += file_bytes;
+                    totals.parquet_objects += 1;
+                }
+                _ if data_file.file_format() == DataFileFormat::Parquet => {
+                    totals.parquet_bytes += file_bytes;
+                    totals.parquet_objects += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(totals)
+}
+
+/// Walks `storage_dir` recursively to compute total on-disk bytes and file
+/// counts, and parses the latest Iceberg table metadata JSON and Avro
+/// manifests (when present) to compute live data-file bytes and counts
+/// referenced by the current snapshot (`status != Deleted`).
+///
+/// # Errors
+///
+/// Returns an error if `storage_dir` cannot be traversed, any file cannot be
+/// stat'd, or Iceberg metadata/manifests present under `storage_dir` cannot be
+/// read or parsed.
 fn measure_published_storage(storage_dir: &Path) -> Result<PublishedStorageMetrics, String> {
-    let mut bytes = 0_u64;
-    let mut parquet_count = 0_u64;
-    let mut vortex_count = 0_u64;
+    let mut total_disk_bytes = 0_u64;
+    let mut total_parquet_bytes = 0_u64;
+    let mut total_parquet_objects = 0_u64;
+    let mut total_vortex_bytes = 0_u64;
+    let mut total_vortex_objects = 0_u64;
+    let mut metadata_files = Vec::new();
     let mut stack = vec![storage_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = fs::read_dir(&dir)
@@ -1458,36 +1796,68 @@ fn measure_published_storage(storage_dir: &Path) -> Result<PublishedStorageMetri
             if path.is_dir() {
                 stack.push(path);
             } else {
+                let meta = entry
+                    .metadata()
+                    .map_err(|error| format!("stat {}: {error}", path.display()))?;
+                let len = meta.len();
+                total_disk_bytes += len;
                 match path.extension().and_then(|e| e.to_str()) {
                     Some("parquet") => {
-                        let meta = entry
-                            .metadata()
-                            .map_err(|error| format!("stat {}: {error}", path.display()))?;
-                        bytes += meta.len();
-                        parquet_count += 1;
+                        total_parquet_bytes += len;
+                        total_parquet_objects += 1;
                     }
                     Some("vortex") => {
-                        let meta = entry
-                            .metadata()
-                            .map_err(|error| format!("stat {}: {error}", path.display()))?;
-                        bytes += meta.len();
-                        vortex_count += 1;
+                        total_vortex_bytes += len;
+                        total_vortex_objects += 1;
                     }
-                    _ => {}
+                    _ => {
+                        if path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .is_some_and(|name| name.ends_with(".metadata.json"))
+                        {
+                            metadata_files.push(path);
+                        }
+                    }
                 }
             }
         }
     }
-    let format = match (vortex_count > 0, parquet_count > 0) {
+
+    let live = if metadata_files.is_empty() {
+        LiveSnapshotTotals {
+            vortex_bytes: total_vortex_bytes,
+            vortex_objects: total_vortex_objects,
+            parquet_bytes: total_parquet_bytes,
+            parquet_objects: total_parquet_objects,
+        }
+    } else {
+        measure_live_snapshot_from_metadata(&metadata_files, storage_dir)?
+    };
+
+    let (has_vortex, has_parquet) = if live.vortex_objects > 0 || live.parquet_objects > 0 {
+        (live.vortex_objects > 0, live.parquet_objects > 0)
+    } else {
+        (total_vortex_objects > 0, total_parquet_objects > 0)
+    };
+    let format = match (has_vortex, has_parquet) {
         (true, false) => "vortex",
         (false, true) => "parquet",
         (true, true) => "mixed",
         (false, false) => "unknown",
     }
     .to_owned();
+
     Ok(PublishedStorageMetrics {
-        bytes,
-        object_count: parquet_count + vortex_count,
+        live_vortex_bytes: live.vortex_bytes,
+        live_vortex_objects: live.vortex_objects,
+        live_parquet_bytes: live.parquet_bytes,
+        live_parquet_objects: live.parquet_objects,
+        total_disk_bytes,
+        total_vortex_bytes,
+        total_vortex_objects,
+        total_parquet_bytes,
+        total_parquet_objects,
         format,
     })
 }
@@ -1725,17 +2095,21 @@ async fn trigger_global_forge_compaction(
         return Err("post-compaction sort-order probe returned 0 rows".to_owned());
     }
     let storage = measure_published_storage(&server.storage_dir())?;
-    if storage.object_count == 0 {
-        return Err("post-compaction storage contains 0 published data files".to_owned());
+    if storage.live_data_objects() == 0 {
+        return Err("post-compaction storage contains 0 live published data files".to_owned());
     }
     eprintln!(
-        "[clickbench] Forge global sort compaction settled in {:.1}s (snapshot={:?}, files={:?}->{:?}, rewritten={}->{}, rows={after_rows})",
+        "[clickbench] Forge global sort compaction settled in {:.1}s (snapshot={:?}, files={:?}->{:?}, rewritten={}->{}, live={:.2} GiB/{} objects, disk={:.2} GiB/{} vortex objects, rows={after_rows})",
         started.elapsed().as_secs_f64(),
         settled.snapshot_id,
         before.data_files,
         settled.data_files,
         settled.input_files.saturating_sub(before.input_files),
         settled.output_files.saturating_sub(before.output_files),
+        to_gib(storage.live_data_bytes()),
+        storage.live_data_objects(),
+        to_gib(storage.total_disk_bytes),
+        storage.total_vortex_objects,
     );
     Ok(())
 }
@@ -2583,6 +2957,13 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
             rows_loaded: ctx.load.rows_loaded,
             rows_per_sec: ctx.load.rows_per_sec,
             published_objects: ctx.load.published_objects,
+            live_vortex_bytes: ctx.load.live_vortex_bytes,
+            live_vortex_objects: ctx.load.live_vortex_objects,
+            live_parquet_bytes: ctx.load.live_parquet_bytes,
+            live_parquet_objects: ctx.load.live_parquet_objects,
+            total_disk_bytes: ctx.load.total_disk_bytes,
+            total_vortex_bytes: ctx.load.total_vortex_bytes,
+            total_vortex_objects: ctx.load.total_vortex_objects,
             verified: ctx.verified,
             tuned: ctx.config.tuned,
             profile_mode: ctx.config.profile.map(|m| format!("{m:?}").to_lowercase()),
@@ -2628,10 +3009,21 @@ fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
     );
     let _ = writeln!(
         out,
-        "- **Published {} size:** {:.2} GiB ({} objects)",
+        "- **Live {} size:** {:.2} GiB ({} objects; live Vortex: {:.2} GiB / {} objects, live Parquet: {:.2} GiB / {} objects)",
         ctx.load.storage_format,
         to_gib(ctx.load.data_size_bytes),
-        ctx.load.published_objects
+        ctx.load.published_objects,
+        to_gib(ctx.load.live_vortex_bytes),
+        ctx.load.live_vortex_objects,
+        to_gib(ctx.load.live_parquet_bytes),
+        ctx.load.live_parquet_objects,
+    );
+    let _ = writeln!(
+        out,
+        "- **Total disk footprint:** {:.2} GiB (total Vortex on disk: {:.2} GiB / {} objects)",
+        to_gib(ctx.load.total_disk_bytes),
+        to_gib(ctx.load.total_vortex_bytes),
+        ctx.load.total_vortex_objects,
     );
     let _ = writeln!(
         out,
@@ -2813,6 +3205,33 @@ mod tests {
 
         let bad_query = vec!["--queries".to_owned(), "43".to_owned()];
         assert!(ClickBenchRunner::parse_args(&bad_query, Path::new(".")).is_err());
+
+        let load_only_ok: Vec<String> = ["--keep-state", "/tmp/cb-state", "--load-only"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let load_only_runner =
+            ClickBenchRunner::parse_args(&load_only_ok, Path::new(".")).expect("load-only parses");
+        assert_eq!(
+            load_only_runner.config.run_mode,
+            ClickBenchRunMode::LoadOnly
+        );
+        assert_eq!(
+            load_only_runner.config.keep_state,
+            Some(PathBuf::from("/tmp/cb-state"))
+        );
+
+        let load_only_without_keep = vec!["--load-only".to_owned()];
+        assert!(ClickBenchRunner::parse_args(&load_only_without_keep, Path::new(".")).is_err());
+
+        let load_only_with_reuse: Vec<String> = ["--reuse-state", "/tmp/cb-state", "--load-only"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(
+            ClickBenchRunner::parse_args(&load_only_with_reuse, Path::new(".")).err(),
+            Some("--load-only and --reuse-state cannot be used together".to_owned())
+        );
     }
 
     #[test]
@@ -3025,6 +3444,9 @@ mod tests {
         assert!(evaluate_compaction_progress(&before, &settled).expect("settled"));
     }
 
+    /// Without Iceberg metadata on disk, `measure_published_storage` falls back
+    /// to summing `.vortex` and `.parquet` files directly while still reporting
+    /// total on-disk bytes including non-data files.
     #[test]
     fn measure_published_storage_counts_vortex_and_parquet_objects() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -3035,14 +3457,257 @@ mod tests {
         fs::write(nested.join("manifest.avro"), vec![3_u8; 1024]).expect("write metadata");
 
         let vortex_only = measure_published_storage(root.path()).expect("measure vortex");
-        assert_eq!(vortex_only.bytes, 768);
-        assert_eq!(vortex_only.object_count, 2);
+        assert_eq!(vortex_only.live_data_bytes(), 768);
+        assert_eq!(vortex_only.live_data_objects(), 2);
+        assert_eq!(vortex_only.live_vortex_bytes, 768);
+        assert_eq!(vortex_only.live_vortex_objects, 2);
+        assert_eq!(vortex_only.total_vortex_bytes, 768);
+        assert_eq!(vortex_only.total_vortex_objects, 2);
+        assert_eq!(vortex_only.total_disk_bytes, 768 + 1024);
         assert_eq!(vortex_only.format, "vortex");
 
         fs::write(nested.join("part-002.parquet"), vec![4_u8; 128]).expect("write parquet");
         let mixed = measure_published_storage(root.path()).expect("measure mixed");
-        assert_eq!(mixed.bytes, 896);
-        assert_eq!(mixed.object_count, 3);
+        assert_eq!(mixed.live_data_bytes(), 896);
+        assert_eq!(mixed.live_data_objects(), 3);
+        assert_eq!(mixed.total_disk_bytes, 896 + 1024);
         assert_eq!(mixed.format, "mixed");
+    }
+
+    /// `measure_published_storage` parses the latest Iceberg metadata JSON and
+    /// its current snapshot's Avro manifest list / manifests so that only
+    /// `ADDED` and `EXISTING` (`status != 2`) data files are counted as live,
+    /// while `DELETED` manifest entries and unreferenced superseded `.vortex`
+    /// files on disk remain visible in `total_disk_bytes` and
+    /// `total_vortex_objects`.
+    #[tokio::test]
+    async fn measure_published_storage_separates_live_snapshot_files_from_dead_disk_files() {
+        use iceberg::io::FileIO;
+        use iceberg::spec::{
+            DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, ManifestListWriter,
+            ManifestWriterBuilder, NestedField, Operation, PartitionSpec, PrimitiveType, Schema,
+            Snapshot, Summary, TableMetadataBuilder, Type, UnboundPartitionSpec,
+        };
+
+        let root = tempfile::tempdir().expect("tempdir");
+        let table_dir = root.path().join("tenant-1/datasets/hits");
+        let data_dir = table_dir.join("data");
+        let metadata_dir = table_dir.join("metadata");
+        fs::create_dir_all(&data_dir).expect("create data dir");
+        fs::create_dir_all(&metadata_dir).expect("create metadata dir");
+
+        // Write two live compacted Vortex files and two dead superseded Scribe Vortex files on disk.
+        let live_added_path = data_dir.join("compacted-0.vortex");
+        let live_existing_path = data_dir.join("compacted-1.vortex");
+        let deleted_scribe_path = data_dir.join("scribe-deleted.vortex");
+        let orphan_scribe_path = data_dir.join("scribe-superseded.vortex");
+        fs::write(&live_added_path, vec![1_u8; 1000]).expect("write live added");
+        fs::write(&live_existing_path, vec![2_u8; 2000]).expect("write live existing");
+        fs::write(&deleted_scribe_path, vec![3_u8; 4000]).expect("write deleted scribe");
+        fs::write(&orphan_scribe_path, vec![4_u8; 8000]).expect("write orphan scribe");
+
+        let file_io = FileIO::new_with_fs();
+        let schema = Arc::new(
+            Schema::builder()
+                .with_schema_id(0)
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                ])
+                .build()
+                .expect("build schema"),
+        );
+        let partition_spec = PartitionSpec::builder(Arc::clone(&schema))
+            .with_spec_id(0)
+            .build()
+            .expect("build partition spec");
+
+        let build_file = |path: &Path, size: u64| {
+            DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(format!("file://{}", path.display()))
+                .file_format(DataFileFormat::Parquet)
+                .file_size_in_bytes(size)
+                .record_count(10)
+                .partition_spec_id(0)
+                .partition(iceberg::spec::Struct::empty())
+                .build()
+                .expect("build data file")
+        };
+
+        // Write an Avro data manifest with 1 ADDED, 1 EXISTING, and 1 DELETED (status=2) entry.
+        let manifest_path = metadata_dir.join("snap-2-manifest.avro");
+        let manifest_uri = format!("file://{}", manifest_path.display());
+        let output = file_io
+            .new_output(&manifest_uri)
+            .expect("manifest output file");
+        let mut manifest_writer = ManifestWriterBuilder::new(
+            output,
+            Some(2),
+            Arc::clone(&schema),
+            partition_spec.clone(),
+        )
+        .build_v2_data();
+        manifest_writer
+            .add_file(build_file(&live_added_path, 1000), 2)
+            .expect("add live added");
+        manifest_writer
+            .add_existing_file(build_file(&live_existing_path, 2000), 1, 1, Some(1))
+            .expect("add live existing");
+        manifest_writer
+            .add_delete_file(build_file(&deleted_scribe_path, 4000), 1, Some(1))
+            .expect("add deleted");
+        let manifest_file = manifest_writer
+            .write_manifest_file()
+            .await
+            .expect("write manifest");
+
+        // Write the Avro manifest list referencing that manifest.
+        let manifest_list_path = metadata_dir.join("snap-2-list.avro");
+        let manifest_list_uri = format!("file://{}", manifest_list_path.display());
+        let list_output = file_io
+            .new_output(&manifest_list_uri)
+            .expect("manifest list output");
+        let mut list_writer = ManifestListWriter::v2(
+            list_output.writer().await.expect("open list writer"),
+            2,
+            Some(1),
+            2,
+        );
+        list_writer
+            .add_manifests(vec![manifest_file].into_iter())
+            .expect("add manifests");
+        list_writer.close().await.expect("close manifest list");
+
+        // Write an older v1 metadata JSON (should be ignored in favor of v2) and latest v2 metadata JSON.
+        let table_location = format!("file://{}", table_dir.display());
+        let base_meta = TableMetadataBuilder::new(
+            (*schema).clone(),
+            UnboundPartitionSpec::builder().with_spec_id(0).build(),
+            iceberg::spec::SortOrder::unsorted_order(),
+            table_location,
+            FormatVersion::V2,
+            std::collections::HashMap::new(),
+        )
+        .expect("init metadata builder")
+        .build()
+        .expect("build base metadata")
+        .metadata;
+
+        let v1_path = metadata_dir.join("1-old.metadata.json");
+        fs::write(
+            &v1_path,
+            serde_json::to_vec(&base_meta).expect("serialize v1"),
+        )
+        .expect("write v1 metadata");
+
+        let snap2 = Snapshot::builder()
+            .with_snapshot_id(2)
+            .with_sequence_number(2)
+            .with_timestamp_ms(base_meta.last_updated_ms() + 1_000)
+            .with_manifest_list(manifest_list_uri)
+            .with_summary(Summary {
+                operation: Operation::Replace,
+                additional_properties: std::collections::HashMap::new(),
+            })
+            .with_schema_id(0)
+            .build();
+        let v2_meta = TableMetadataBuilder::new_from_metadata(base_meta, None)
+            .set_branch_snapshot(snap2, "main")
+            .expect("set branch snapshot")
+            .build()
+            .expect("build v2 metadata")
+            .metadata;
+        let v2_path = metadata_dir.join("2-latest.metadata.json");
+        fs::write(
+            &v2_path,
+            serde_json::to_vec(&v2_meta).expect("serialize v2"),
+        )
+        .expect("write v2 metadata");
+
+        let measured = measure_published_storage(root.path()).expect("measure storage");
+        assert_eq!(measured.live_vortex_bytes, 3000);
+        assert_eq!(measured.live_vortex_objects, 2);
+        assert_eq!(measured.live_data_bytes(), 3000);
+        assert_eq!(measured.live_data_objects(), 2);
+        assert_eq!(measured.total_vortex_bytes, 15_000);
+        assert_eq!(measured.total_vortex_objects, 4);
+        assert!(
+            measured.total_disk_bytes > 15_000,
+            "total_disk_bytes must include metadata and Avro files in addition to Vortex files"
+        );
+        assert_eq!(measured.format, "vortex");
+    }
+
+    /// `build_result_json` and `render_summary_markdown` expose both live
+    /// snapshot size and total on-disk footprint so un-GC'd bloat is never
+    /// hidden while `data_size` reflects honest live bytes.
+    #[test]
+    fn result_json_and_summary_report_live_and_total_disk_footprint() {
+        let load = LoadMetrics {
+            load_time_secs: 42.5,
+            rows_loaded: 1_000_000,
+            rows_per_sec: 23_529.4,
+            data_size_bytes: 12 * (1 << 30),
+            published_objects: 6,
+            live_vortex_bytes: 12 * (1 << 30),
+            live_vortex_objects: 6,
+            live_parquet_bytes: 0,
+            live_parquet_objects: 0,
+            total_disk_bytes: 23 * (1 << 30),
+            total_vortex_bytes: 22 * (1 << 30),
+            total_vortex_objects: 235,
+            storage_format: "vortex".to_owned(),
+        };
+        let config = ClickBenchConfig {
+            files: 100,
+            queries: None,
+            runs: 3,
+            data_dir: PathBuf::from("/tmp/hits"),
+            keep_state: None,
+            reuse_state: None,
+            run_mode: ClickBenchRunMode::Full,
+            verify: true,
+            tuned: true,
+            allow_dirty: false,
+            profile: None,
+        };
+        let host = Host {
+            cpu_model: "Test CPU".to_owned(),
+            cpus: 16,
+            memory_bytes: 32 * (1 << 30),
+            os: "Linux",
+            os_version: "6.0".to_owned(),
+            arch: "x86_64",
+        };
+        let profile_note = ProfileNote::default();
+        let ctx = ReportContext {
+            config: &config,
+            commit: "deadbeef",
+            dirty: false,
+            host: &host,
+            load: &load,
+            timings: &[],
+            verified: true,
+            profile_note: &profile_note,
+            failures: &[],
+        };
+
+        let result = build_result_json(&ctx);
+        assert_eq!(result.data_size, 12 * (1 << 30));
+        assert_eq!(result.wyrd.live_vortex_bytes, 12 * (1 << 30));
+        assert_eq!(result.wyrd.live_vortex_objects, 6);
+        assert_eq!(result.wyrd.live_parquet_bytes, 0);
+        assert_eq!(result.wyrd.live_parquet_objects, 0);
+        assert_eq!(result.wyrd.total_disk_bytes, 23 * (1 << 30));
+        assert_eq!(result.wyrd.total_vortex_bytes, 22 * (1 << 30));
+        assert_eq!(result.wyrd.total_vortex_objects, 235);
+
+        let md = render_summary_markdown(&ctx);
+        assert!(md.contains("Live vortex size:"));
+        assert!(md.contains("12.00 GiB (6 objects"));
+        assert!(md.contains("live Parquet: 0.00 GiB / 0 objects"));
+        assert!(md.contains("Total disk footprint:"));
+        assert!(md.contains("23.00 GiB"));
+        assert!(md.contains("235 objects"));
     }
 }

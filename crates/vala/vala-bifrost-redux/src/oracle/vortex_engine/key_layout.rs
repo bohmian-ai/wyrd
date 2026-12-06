@@ -791,11 +791,9 @@ pub(crate) fn vortex_col_to_arrow_slice(
             len,
             ..
         } => {
-            let dict = vortex::array::arrays::DictArray::try_new(
-                codes.clone().into_array(),
-                values.clone(),
-            )
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let dict =
+                vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
             let arr = dict
                 .into_array()
                 .execute_arrow(None, ctx)

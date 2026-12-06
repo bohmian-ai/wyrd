@@ -47,7 +47,7 @@ use vortex::session::VortexSession;
 
 use super::german_str::{SharedBorrowedDictRegistry, varbinview_allocated_bytes};
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
-use super::vector::{DecodedSegment, VortexColumn};
+use super::vector::{DecodedSegment, DictCodes, VortexColumn};
 
 /// Maximum cached `(dict_values, expr_idx)` entries per worker in [`DictEvalCache`].
 const MAX_DICT_EVAL_CACHE_ENTRIES: usize = 64;
@@ -632,7 +632,7 @@ fn try_eval_native_timestamp_part(
 /// dictionary's original `codes` and `codes_validity`.
 fn cached_result_to_col(
     cached: &CachedEvalResult,
-    codes: &PrimitiveArray,
+    codes: &DictCodes,
     codes_validity: &Mask,
     offset: usize,
     len: usize,

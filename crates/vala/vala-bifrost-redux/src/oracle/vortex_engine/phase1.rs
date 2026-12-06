@@ -36,7 +36,7 @@ use super::german_str::{
 use super::key_layout::KeyLayout;
 use super::unordered_limit::LockedKeys;
 use super::vector::{
-    DecodedSegment, VortexColumn, WorkerScratch, read_str_col_row, resolve_str_segment,
+    DecodedSegment, DictCodes, VortexColumn, WorkerScratch, read_str_col_row, resolve_str_segment,
     visit_dict_codes,
 };
 
@@ -264,14 +264,6 @@ impl Phase1ReservationPool {
         }
     }
 
-    /// Adds an additional [`TrackedReservation`] (e.g. pre-deduplicated grouped
-    /// distinct count buffers) to this pool so Phase 2 releases it as chunks drain.
-    pub(crate) fn push(&self, res: TrackedReservation) {
-        if let Ok(mut guard) = self.reservations.lock() {
-            guard.push(res);
-        }
-    }
-
     /// Releases up to `bytes` from the remaining Phase 1 reservations as Phase 2
     /// stream-frees drained worker chunks.
     pub(crate) fn release(&self, mut bytes: usize) {
@@ -369,9 +361,9 @@ pub(crate) struct PartitionInput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Raw scattered chunks from workers that overflowed L2.
     pub(crate) scattered: Vec<PartitionScatter<K>>,
-    /// Pre-deduplicated skew-free grouped `COUNT(DISTINCT)` partial `(key, delta)`
-    /// counts routed to this partition by `group_hash & 15`.
-    pub(crate) distinct_counts: Vec<(usize, Vec<(K, u64)>)>,
+    /// Grouped `COUNT(DISTINCT)` chunks routed to this partition by
+    /// `group_hash & 15`, paired with `(agg_idx, chunks, total_pairs_across_all_parts)`.
+    pub(crate) distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
     /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed
     /// keys (`FixedU32`/`FixedU64`), populated only on partition `0`.
     pub(crate) null_acc: Option<Vec<AccSlot>>,
@@ -385,7 +377,7 @@ impl<K: GroupKey> Default for PartitionInput<K> {
         Self {
             flushed: Vec::new(),
             scattered: Vec::new(),
-            distinct_counts: Vec::new(),
+            distinct: Vec::new(),
             null_acc: None,
             null_distinct: Vec::new(),
         }
@@ -464,6 +456,61 @@ impl<K: GroupKey> WorkerKeyState<K> {
             null_distinct: Vec::new(),
             num_aggs: aggs.len(),
         }
+    }
+
+    /// Scatters one count-only row (`scattered_mode == true`, `scatter_spec.cols.is_empty()`)
+    /// directly into the 16-partition RLE scatter buffers, rolling blocks only
+    /// when `keys.len() == keys.capacity()`.
+    #[inline]
+    fn scatter_count_only_row(&mut self, key: K, hash: u64, store: &StrStore<'_>) {
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let part = &mut self.scatter_parts[p];
+        if let Some(&last_k) = part.keys.last()
+            && !part.run_lens.is_empty()
+            && last_k.eq_key(key, store)
+        {
+            let last_rl = part.run_lens.last_mut().expect("non-empty run_lens");
+            if *last_rl < u16::MAX {
+                *last_rl += 1;
+                return;
+            }
+        }
+        if part.keys.len() == part.keys.capacity() {
+            self.roll_scatter_block(p, 1);
+        }
+        let part = &mut self.scatter_parts[p];
+        part.keys.push(key);
+        part.run_lens.push(1);
+    }
+
+    /// Ingests one count-only row (`scatter_spec.cols.is_empty()`, no `COUNT(DISTINCT)`)
+    /// into L2 or the 16-partition RLE scatter buffers.
+    #[inline]
+    fn ingest_count_only_row(
+        &mut self,
+        key: K,
+        hash: u64,
+        aggs: &[AggKind],
+        local_dicts: &[BorrowedDict],
+        arena: &StrArena,
+    ) {
+        if !self.scattered_mode {
+            let slot_idx = self.l2_get_or_insert(key, hash, aggs, local_dicts, arena);
+            if self.num_aggs > 0 {
+                let base = slot_idx * self.num_aggs;
+                for ai in 0..self.num_aggs {
+                    self.l2_accs[base + ai].add_count(1);
+                }
+            }
+            if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                self.flush_l2_to_parts(false);
+                self.scattered_mode = true;
+            }
+            return;
+        }
+        let store = StrStore::single(local_dicts, arena.as_slice());
+        self.scatter_count_only_row(key, hash, &store);
     }
 
     /// Ensures partition `p`'s active scatter block has room for at least `needed`
@@ -1761,16 +1808,16 @@ impl WorkerState {
                             bufs.active_codes.clear();
                             let mut null_count = 0u64;
                             if codes_validity.all_true() {
-                                visit_dict_codes(codes, off, seg.len, |_, code| {
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
                                     if bufs.dict_counts[code] == 0 {
                                         bufs.active_codes.push(
                                             u32::try_from(code).expect("dict code fits in u32"),
                                         );
                                     }
                                     bufs.dict_counts[code] += 1;
-                                });
+                                })?;
                             } else {
-                                visit_dict_codes(codes, off, seg.len, |r, code| {
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
                                     if codes_validity.value(off + r) {
                                         if bufs.dict_counts[code] == 0 {
                                             bufs.active_codes.push(
@@ -1781,7 +1828,7 @@ impl WorkerState {
                                     } else {
                                         null_count += 1;
                                     }
-                                });
+                                })?;
                             }
                             bufs.resolved_dict_runs.clear();
                             bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
@@ -1890,6 +1937,7 @@ impl WorkerState {
                     scratch.ctx,
                     &mut bufs.fixed_keys,
                 )?;
+                let count_only = main.distinct_streams.is_empty() && scatter_spec.cols.is_empty();
                 // Fast path when string column is a Dict and no CountDistinct: skip resolving/hashing `""` codes!
                 if main.distinct_streams.is_empty()
                     && let VortexColumn::Dict {
@@ -1901,22 +1949,149 @@ impl WorkerState {
                     } = &seg.columns[schema.str_col.proj_col]
                 {
                     let off = *offset;
-                    let hasher = scratch.hasher;
-                    let null_hash = hash_opt_bytes(hasher, None);
+                    if count_only {
+                        // Fused single-pass Dict -> main/empty_str ingestion (zero `str_keys`
+                        // and zero intermediate `main_khs`/`empty_khs`/`row_indices` writes).
+                        let (cached, was_hit) = scratch.dict_cache.get_or_decode_str(
+                            values,
+                            scratch.shared_dicts,
+                            scratch.ctx,
+                        )?;
+                        if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
+                            *scratch.local_dicts = scratch.shared_dicts.snapshot();
+                        }
+                        let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
+                        let arena: &StrArena = scratch.arena;
+                        let hasher = scratch.hasher;
+                        let null_hash = hash_opt_bytes(hasher, None);
+                        let fixed_keys = bufs.fixed_keys.as_slice();
+                        let es = empty_str.get_or_insert_with(|| {
+                            Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                        });
+                        if main.scattered_mode && es.scattered_mode {
+                            let store = StrStore::single(local_dicts, arena.as_slice());
+                            if codes_validity.all_true() {
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                    let fixed = fixed_keys[r];
+                                    if cached.is_empty_str_code(code) {
+                                        es.scatter_count_only_row(fixed, mix_u128(fixed), &store);
+                                    } else {
+                                        let (gs, sh) = cached.resolve(code, hasher);
+                                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                        main.scatter_count_only_row(
+                                            (fixed, HashedGermanStr::new(gs, sh)),
+                                            h,
+                                            &store,
+                                        );
+                                    }
+                                })?;
+                            } else {
+                                visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                    let fixed = fixed_keys[r];
+                                    if codes_validity.value(off + r) {
+                                        if cached.is_empty_str_code(code) {
+                                            es.scatter_count_only_row(
+                                                fixed,
+                                                mix_u128(fixed),
+                                                &store,
+                                            );
+                                        } else {
+                                            let (gs, sh) = cached.resolve(code, hasher);
+                                            let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                            main.scatter_count_only_row(
+                                                (fixed, HashedGermanStr::new(gs, sh)),
+                                                h,
+                                                &store,
+                                            );
+                                        }
+                                    } else {
+                                        let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
+                                        main.scatter_count_only_row(
+                                            (
+                                                fixed,
+                                                HashedGermanStr::new(GermanStr::NULL, null_hash),
+                                            ),
+                                            h,
+                                            &store,
+                                        );
+                                    }
+                                })?;
+                            }
+                        } else if codes_validity.all_true() {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                let fixed = fixed_keys[r];
+                                if cached.is_empty_str_code(code) {
+                                    es.ingest_count_only_row(
+                                        fixed,
+                                        mix_u128(fixed),
+                                        aggs,
+                                        local_dicts,
+                                        arena,
+                                    );
+                                } else {
+                                    let (gs, sh) = cached.resolve(code, hasher);
+                                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                    main.ingest_count_only_row(
+                                        (fixed, HashedGermanStr::new(gs, sh)),
+                                        h,
+                                        aggs,
+                                        local_dicts,
+                                        arena,
+                                    );
+                                }
+                            })?;
+                        } else {
+                            visit_dict_codes(codes, off, seg.len, scratch.ctx, |r, code| {
+                                let fixed = fixed_keys[r];
+                                if codes_validity.value(off + r) {
+                                    if cached.is_empty_str_code(code) {
+                                        es.ingest_count_only_row(
+                                            fixed,
+                                            mix_u128(fixed),
+                                            aggs,
+                                            local_dicts,
+                                            arena,
+                                        );
+                                    } else {
+                                        let (gs, sh) = cached.resolve(code, hasher);
+                                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                        main.ingest_count_only_row(
+                                            (fixed, HashedGermanStr::new(gs, sh)),
+                                            h,
+                                            aggs,
+                                            local_dicts,
+                                            arena,
+                                        );
+                                    }
+                                } else {
+                                    let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
+                                    main.ingest_count_only_row(
+                                        (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
+                                        h,
+                                        aggs,
+                                        local_dicts,
+                                        arena,
+                                    );
+                                }
+                            })?;
+                        }
+                        return Ok(());
+                    }
                     bufs.str_keys.clear();
                     bufs.str_keys.reserve(seg.len);
                     {
-                        let cached = scratch.get_or_decode_str(values)?;
+                        let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
+                        let null_hash = hash_opt_bytes(hasher, None);
                         if codes_validity.all_true() {
-                            visit_dict_codes(codes, off, seg.len, |_, code| {
+                            visit_dict_codes(codes, off, seg.len, ctx, |_, code| {
                                 if cached.is_empty_str_code(code) {
                                     bufs.str_keys.push((GermanStr::EMPTY, 0));
                                 } else {
                                     bufs.str_keys.push(cached.resolve(code, hasher));
                                 }
-                            });
+                            })?;
                         } else {
-                            visit_dict_codes(codes, off, seg.len, |r, code| {
+                            visit_dict_codes(codes, off, seg.len, ctx, |r, code| {
                                 if codes_validity.value(off + r) {
                                     if cached.is_empty_str_code(code) {
                                         bufs.str_keys.push((GermanStr::EMPTY, 0));
@@ -1926,7 +2101,7 @@ impl WorkerState {
                                 } else {
                                     bufs.str_keys.push((GermanStr::NULL, null_hash));
                                 }
-                            });
+                            })?;
                         }
                     }
                     ingest_fixed_plus_str_batched(
@@ -1946,7 +2121,49 @@ impl WorkerState {
                     scratch,
                     &mut bufs.str_keys,
                 )?;
-                if main.distinct_streams.is_empty() {
+                if count_only {
+                    let es = empty_str.get_or_insert_with(|| {
+                        Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                    });
+                    if main.scattered_mode && es.scattered_mode {
+                        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                        for (&fixed, &(gs, sh)) in bufs.fixed_keys.iter().zip(bufs.str_keys.iter())
+                        {
+                            if gs.is_empty_non_null() {
+                                es.scatter_count_only_row(fixed, mix_u128(fixed), &store);
+                            } else {
+                                let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                main.scatter_count_only_row(
+                                    (fixed, HashedGermanStr::new(gs, sh)),
+                                    h,
+                                    &store,
+                                );
+                            }
+                        }
+                    } else {
+                        for (&fixed, &(gs, sh)) in bufs.fixed_keys.iter().zip(bufs.str_keys.iter())
+                        {
+                            if gs.is_empty_non_null() {
+                                es.ingest_count_only_row(
+                                    fixed,
+                                    mix_u128(fixed),
+                                    aggs,
+                                    scratch.local_dicts,
+                                    scratch.arena,
+                                );
+                            } else {
+                                let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                                main.ingest_count_only_row(
+                                    (fixed, HashedGermanStr::new(gs, sh)),
+                                    h,
+                                    aggs,
+                                    scratch.local_dicts,
+                                    scratch.arena,
+                                );
+                            }
+                        }
+                    }
+                } else if main.distinct_streams.is_empty() {
                     ingest_fixed_plus_str_batched(
                         main,
                         empty_str,
@@ -2074,11 +2291,10 @@ fn ingest_fixed_plus_str_batched(
 fn aggs_share_same_dict(
     aggs: &[AggKind],
     seg: &DecodedSegment,
-    key_codes: &vortex::array::arrays::PrimitiveArray,
+    key_codes: &DictCodes,
     key_offset: usize,
     key_validity: &vortex::mask::Mask,
 ) -> bool {
-    let key_ptr = prim_data_ptr(key_codes);
     for agg in aggs {
         let proj_col = match agg {
             AggKind::CountStar => continue,
@@ -2100,32 +2316,12 @@ fn aggs_share_same_dict(
         else {
             return false;
         };
-        let same_buf = codes.ptype() == key_codes.ptype()
-            && codes.len() == key_codes.len()
-            && prim_data_ptr(codes) == key_ptr;
-        if !same_buf || *offset != key_offset || codes_validity != key_validity {
+        if !codes.same_source(key_codes) || *offset != key_offset || codes_validity != key_validity
+        {
             return false;
         }
     }
     true
-}
-
-/// Returns the raw data pointer address of a [`PrimitiveArray`]'s backing buffer
-/// for identity comparison across shared dictionary code arrays.
-#[inline]
-fn prim_data_ptr(arr: &vortex::array::arrays::PrimitiveArray) -> usize {
-    use vortex::dtype::PType;
-    match arr.ptype() {
-        PType::U8 => arr.as_slice::<u8>().as_ptr() as usize,
-        PType::U16 => arr.as_slice::<u16>().as_ptr() as usize,
-        PType::U32 => arr.as_slice::<u32>().as_ptr() as usize,
-        PType::U64 => arr.as_slice::<u64>().as_ptr() as usize,
-        PType::I8 => arr.as_slice::<i8>().as_ptr() as usize,
-        PType::I16 => arr.as_slice::<i16>().as_ptr() as usize,
-        PType::I32 => arr.as_slice::<i32>().as_ptr() as usize,
-        PType::I64 => arr.as_slice::<i64>().as_ptr() as usize,
-        _ => 0,
-    }
 }
 
 /// Ingests one segment in locked-key semi-join mode (`LIMIT K`), resolving keys

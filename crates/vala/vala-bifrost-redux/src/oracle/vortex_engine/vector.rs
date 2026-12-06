@@ -29,9 +29,10 @@ use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{
     Chunked, Constant, Dict, Extension, PrimitiveArray, Slice, StructArray, VarBinViewArray,
 };
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
 use vortex::dtype::{DType, PType};
+use vortex::encodings::fastlanes::{BitPacked, FL_CHUNK_SIZE, FoR, unpack_primitive_chunks};
 use vortex::layout::arrays::shared::{Shared, SharedArrayExt as _};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
@@ -44,6 +45,91 @@ use super::german_str::{
 
 /// Maximum number of decoded dictionaries retained in a worker's MRU cache.
 const DICT_CACHE_CAPACITY: usize = 16;
+
+/// Dictionary code buffer for [`VortexColumn::Dict`]: either a lazy
+/// FastLanes-encoded Vortex array (`BitPacked`/`FoR`/`Slice`) streamed in
+/// 1,024-element L1 stack chunks with zero heap allocation, or an already
+/// canonicalized [`PrimitiveArray`].
+#[derive(Clone)]
+pub(crate) enum DictCodes {
+    /// Raw FastLanes-packed (or sliced) Vortex integer codes array.
+    Packed(VortexArrayRef),
+    /// Materialized canonical [`PrimitiveArray`] codes.
+    Primitive(PrimitiveArray),
+}
+
+impl DictCodes {
+    /// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
+    /// FastLanes `BitPacked` or `FoR` integer array eligible for zero-allocation
+    /// streaming chunk unpack.
+    fn is_streamable_packed(arr: &VortexArrayRef) -> bool {
+        if !arr.dtype().is_primitive() {
+            return false;
+        }
+        let mut cur = arr;
+        while let Some(sliced) = cur.as_opt::<Slice>() {
+            cur = sliced.child();
+        }
+        cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
+    }
+
+    /// Returns `true` when `self` and `other` reference the exact same underlying
+    /// dictionary code buffer (used by same-dict co-pre-aggregation).
+    pub(crate) fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Packed(a), Self::Packed(b)) => VortexArrayRef::ptr_eq(a, b),
+            (Self::Primitive(a), Self::Primitive(b)) => {
+                a.ptype() == b.ptype() && a.len() == b.len() && prim_data_ptr(a) == prim_data_ptr(b)
+            }
+            _ => false,
+        }
+    }
+
+    /// Converts these dictionary codes to a [`VortexArrayRef`] (zero-copy).
+    pub(crate) fn to_array_ref(&self) -> VortexArrayRef {
+        match self {
+            Self::Packed(arr) => arr.clone(),
+            Self::Primitive(prim) => prim.clone().into_array(),
+        }
+    }
+
+    /// Reads one dictionary code at `idx` as `usize` (scalar fallback path).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if executing a 1-element packed slice fails.
+    #[inline]
+    pub(crate) fn read_at(&self, idx: usize, ctx: &mut ExecutionCtx) -> DataFusionResult<usize> {
+        match self {
+            Self::Primitive(prim) => Ok(read_prim_code(prim, idx)),
+            Self::Packed(arr) => {
+                let one = arr
+                    .slice(idx..idx + 1)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                    .execute::<PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                Ok(read_prim_code(&one, 0))
+            }
+        }
+    }
+}
+
+/// Returns the raw data pointer address of a [`PrimitiveArray`]'s backing buffer
+/// for identity comparison across shared dictionary code arrays.
+#[inline]
+fn prim_data_ptr(arr: &PrimitiveArray) -> usize {
+    match arr.ptype() {
+        PType::U8 => arr.as_slice::<u8>().as_ptr() as usize,
+        PType::U16 => arr.as_slice::<u16>().as_ptr() as usize,
+        PType::U32 => arr.as_slice::<u32>().as_ptr() as usize,
+        PType::U64 => arr.as_slice::<u64>().as_ptr() as usize,
+        PType::I8 => arr.as_slice::<i8>().as_ptr() as usize,
+        PType::I16 => arr.as_slice::<i16>().as_ptr() as usize,
+        PType::I32 => arr.as_slice::<i32>().as_ptr() as usize,
+        PType::I64 => arr.as_slice::<i64>().as_ptr() as usize,
+        _ => 0,
+    }
+}
 
 /// Unified representation of one non-chunked, non-sliced column segment.
 pub(crate) enum VortexColumn {
@@ -61,8 +147,8 @@ pub(crate) enum VortexColumn {
     /// Native Vortex dictionary array with `vortex.shared` (and temporal
     /// `vortex.ext`) peeled from `values`.
     Dict {
-        /// Decoded dictionary codes sliced by `(offset, len)`.
-        codes: PrimitiveArray,
+        /// Dictionary codes (either lazy FastLanes-packed or canonical primitive).
+        codes: DictCodes,
         /// Validity mask of `codes`.
         codes_validity: Mask,
         /// Unwrapped dictionary values array (primitive or utf8/binary).
@@ -146,6 +232,28 @@ impl WorkerScratch<'_> {
             *self.local_dicts = self.shared_dicts.snapshot();
         }
         Ok(cached)
+    }
+
+    /// Ensures `values_arr` is decoded in `dict_cache` and `local_dicts` is up
+    /// to date, returning disjoint borrows of `(&mut CachedStrDict, &mut ExecutionCtx,
+    /// &LocalByteHasher)` so streaming [`visit_dict_codes`] can unpack FastLanes
+    /// codes while resolving dictionary strings in one pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if decoding or memory reservation fails.
+    #[inline]
+    pub(crate) fn get_or_decode_str_with_ctx(
+        &mut self,
+        values_arr: &VortexArrayRef,
+    ) -> DataFusionResult<(&mut CachedStrDict, &mut ExecutionCtx, &LocalByteHasher)> {
+        let (cached, was_hit) =
+            self.dict_cache
+                .get_or_decode_str(values_arr, self.shared_dicts, self.ctx)?;
+        if !was_hit || (cached.dict_slot as usize) >= self.local_dicts.len() {
+            *self.local_dicts = self.shared_dicts.snapshot();
+        }
+        Ok((cached, self.ctx, self.hasher))
     }
 }
 
@@ -345,17 +453,21 @@ fn build_vortex_column(
         if unwrapped_vals.dtype().is_primitive()
             || matches!(unwrapped_vals.dtype(), DType::Utf8(_) | DType::Binary(_))
         {
-            let codes = dict
-                .codes()
-                .clone()
-                .execute::<PrimitiveArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let codes_validity = codes
-                .as_ref()
+            let raw_codes = dict.codes();
+            let codes_validity = raw_codes
                 .validity()
                 .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute_mask(codes.len(), ctx)
+                .execute_mask(raw_codes.len(), ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let codes = if DictCodes::is_streamable_packed(raw_codes) {
+                DictCodes::Packed(raw_codes.clone())
+            } else {
+                let prim = raw_codes
+                    .clone()
+                    .execute::<PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                DictCodes::Primitive(prim)
+            };
             return Ok(VortexColumn::Dict {
                 codes,
                 codes_validity,
@@ -745,10 +857,96 @@ impl DictValuesCache {
     }
 }
 
-/// Visits dictionary codes `codes[offset..offset + len]` as `(row_idx, code)`,
-/// hoisting `match codes.ptype()` outside the row loop.
+/// Visits dictionary codes `codes[offset..offset + len]` as `(row_idx, code)`.
+///
+/// For [`DictCodes::Packed`], streams 1,024-element L1-resident stack chunks via
+/// FastLanes [`unpack_primitive_chunks`] with zero heap allocation, falling back
+/// to canonical [`PrimitiveArray`] execution only for unsupported encodings.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if FastLanes unpacking or fallback execution fails.
 #[inline]
 pub(crate) fn visit_dict_codes(
+    codes: &DictCodes,
+    offset: usize,
+    len: usize,
+    ctx: &mut ExecutionCtx,
+    mut f: impl FnMut(usize, usize),
+) -> DataFusionResult<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    match codes {
+        DictCodes::Primitive(prim) => {
+            visit_prim_codes(prim, offset, len, f);
+            Ok(())
+        }
+        DictCodes::Packed(arr) => {
+            let sliced = if offset == 0 && len == arr.len() {
+                arr.clone()
+            } else {
+                arr.slice(offset..offset + len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            let mut row_idx = 0usize;
+            let handled = match sliced.dtype() {
+                DType::Primitive(PType::U8, _) => {
+                    let mut scratch = [0u8; FL_CHUNK_SIZE];
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        for &c in chunk {
+                            f(row_idx, usize::from(c));
+                            row_idx += 1;
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }
+                DType::Primitive(PType::U16, _) => {
+                    let mut scratch = [0u16; FL_CHUNK_SIZE];
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        for &c in chunk {
+                            f(row_idx, usize::from(c));
+                            row_idx += 1;
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }
+                DType::Primitive(PType::U32, _) => {
+                    let mut scratch = [0u32; FL_CHUNK_SIZE];
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        for &c in chunk {
+                            f(row_idx, usize::try_from(c).unwrap_or(0));
+                            row_idx += 1;
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }
+                DType::Primitive(PType::U64, _) => {
+                    let mut scratch = [0u64; FL_CHUNK_SIZE];
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        for &c in chunk {
+                            f(row_idx, usize::try_from(c).unwrap_or(0));
+                            row_idx += 1;
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }
+                _ => false,
+            };
+            if !handled {
+                let prim = sliced
+                    .execute::<PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                visit_prim_codes(&prim, 0, len, f);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Visits canonical [`PrimitiveArray`] dictionary codes `codes[offset..offset + len]`.
+#[inline]
+fn visit_prim_codes(
     codes: &PrimitiveArray,
     offset: usize,
     len: usize,
@@ -778,15 +976,15 @@ pub(crate) fn visit_dict_codes(
         }
         _ => {
             for r in 0..len {
-                f(r, read_dict_code(codes, offset + r));
+                f(r, read_prim_code(codes, offset + r));
             }
         }
     }
 }
 
-/// Reads dictionary code at `idx` from a [`PrimitiveArray`] as `usize`.
+/// Reads dictionary code at `idx` from a canonical [`PrimitiveArray`] as `usize`.
 #[inline]
-pub(crate) fn read_dict_code(codes: &PrimitiveArray, idx: usize) -> usize {
+fn read_prim_code(codes: &PrimitiveArray, idx: usize) -> usize {
     match codes.ptype() {
         PType::U8 => usize::from(codes.as_slice::<u8>()[idx]),
         PType::U16 => usize::from(codes.as_slice::<u16>()[idx]),
@@ -833,7 +1031,7 @@ pub(crate) fn col_is_valid_row(
             if !codes_validity.value(idx) {
                 return Ok(false);
             }
-            let code = read_dict_code(codes, idx);
+            let code = codes.read_at(idx, scratch.ctx)?;
             if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
                 let cached = scratch.get_or_decode_str(values)?;
                 Ok(cached.is_valid(code))
@@ -868,7 +1066,7 @@ pub(crate) fn read_str_col_row(
             if !codes_validity.value(idx) {
                 return Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)));
             }
-            let code = read_dict_code(codes, idx);
+            let code = codes.read_at(idx, scratch.ctx)?;
             let hasher = scratch.hasher;
             let cached = scratch.get_or_decode_str(values)?;
             Ok(cached.resolve(code, hasher))
@@ -942,43 +1140,21 @@ pub(crate) fn resolve_str_segment(
             offset,
             ..
         } => {
-            let hasher = scratch.hasher;
-            let cached = scratch.get_or_decode_str(values)?;
+            let off = *offset;
+            let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
             let null_h = hash_opt_bytes(hasher, None);
             if codes_validity.all_true() {
-                match codes.ptype() {
-                    PType::U8 => {
-                        for &c in &codes.as_slice::<u8>()[*offset..*offset + len] {
-                            out.push(cached.resolve(usize::from(c), hasher));
-                        }
-                    }
-                    PType::U16 => {
-                        for &c in &codes.as_slice::<u16>()[*offset..*offset + len] {
-                            out.push(cached.resolve(usize::from(c), hasher));
-                        }
-                    }
-                    PType::U32 => {
-                        for &c in &codes.as_slice::<u32>()[*offset..*offset + len] {
-                            out.push(cached.resolve(usize::try_from(c).unwrap_or(0), hasher));
-                        }
-                    }
-                    _ => {
-                        for r in 0..len {
-                            let code = read_dict_code(codes, *offset + r);
-                            out.push(cached.resolve(code, hasher));
-                        }
-                    }
-                }
+                visit_dict_codes(codes, off, len, ctx, |_, code| {
+                    out.push(cached.resolve(code, hasher));
+                })?;
             } else {
-                for r in 0..len {
-                    let idx = *offset + r;
-                    if codes_validity.value(idx) {
-                        let code = read_dict_code(codes, idx);
+                visit_dict_codes(codes, off, len, ctx, |r, code| {
+                    if codes_validity.value(off + r) {
                         out.push(cached.resolve(code, hasher));
                     } else {
                         out.push((GermanStr::NULL, null_h));
                     }
-                }
+                })?;
             }
         }
         VortexColumn::OnPair { array, offset, .. } => {
@@ -1059,7 +1235,7 @@ pub(crate) fn read_i64_col_row(
             if !codes_validity.value(idx) {
                 return Ok(None);
             }
-            let code = read_dict_code(codes, idx);
+            let code = codes.read_at(idx, ctx)?;
             Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_i64(code))
         }
     }
@@ -1106,7 +1282,7 @@ pub(crate) fn read_u64_col_row(
             if !codes_validity.value(idx) {
                 return Ok(None);
             }
-            let code = read_dict_code(codes, idx);
+            let code = codes.read_at(idx, ctx)?;
             Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_u64(code))
         }
     }
@@ -1153,7 +1329,7 @@ pub(crate) fn read_f64_col_row(
             if !codes_validity.value(idx) {
                 return Ok(None);
             }
-            let code = read_dict_code(codes, idx);
+            let code = codes.read_at(idx, ctx)?;
             Ok(dict_cache.get_or_decode_prim(values, ctx)?.get_f64(code))
         }
     }
@@ -1261,20 +1437,20 @@ pub(crate) fn pack_fixed_col_into_u128(
             let both_valid = $codes_val.all_true() && $dict_val.all_true();
             if both_valid {
                 if is_first {
-                    visit_dict_codes($codes, $off, len, |_, code| {
+                    visit_dict_codes($codes, $off, len, ctx, |_, code| {
                         let bits: u64 = ($to_bits)($dvals[code]);
                         out.push(null_mask | (u128::from(bits & mask) << shift));
-                    });
+                    })?;
                 } else {
-                    visit_dict_codes($codes, $off, len, |r, code| {
+                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
                         let bits: u64 = ($to_bits)($dvals[code]);
                         out[r] |= null_mask | (u128::from(bits & mask) << shift);
-                    });
+                    })?;
                 }
             } else if let Some(valid_out) = out_valid.as_deref_mut() {
                 valid_out.reserve(len);
                 if is_first {
-                    visit_dict_codes($codes, $off, len, |r, code| {
+                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
                         if $codes_val.value($off + r) && $dict_val.value(code) {
                             let bits: u64 = ($to_bits)($dvals[code]);
                             out.push(null_mask | (u128::from(bits & mask) << shift));
@@ -1284,9 +1460,9 @@ pub(crate) fn pack_fixed_col_into_u128(
                             valid_out.push(0);
                             any_null = true;
                         }
-                    });
+                    })?;
                 } else {
-                    visit_dict_codes($codes, $off, len, |r, code| {
+                    visit_dict_codes($codes, $off, len, ctx, |r, code| {
                         if $codes_val.value($off + r) && $dict_val.value(code) {
                             let bits: u64 = ($to_bits)($dvals[code]);
                             out[r] |= null_mask | (u128::from(bits & mask) << shift);
@@ -1295,24 +1471,24 @@ pub(crate) fn pack_fixed_col_into_u128(
                             valid_out.push(0);
                             any_null = true;
                         }
-                    });
+                    })?;
                 }
             } else if is_first {
-                visit_dict_codes($codes, $off, len, |r, code| {
+                visit_dict_codes($codes, $off, len, ctx, |r, code| {
                     if $codes_val.value($off + r) && $dict_val.value(code) {
                         let bits: u64 = ($to_bits)($dvals[code]);
                         out.push(null_mask | (u128::from(bits & mask) << shift));
                     } else {
                         out.push(0);
                     }
-                });
+                })?;
             } else {
-                visit_dict_codes($codes, $off, len, |r, code| {
+                visit_dict_codes($codes, $off, len, ctx, |r, code| {
                     if $codes_val.value($off + r) && $dict_val.value(code) {
                         let bits: u64 = ($to_bits)($dvals[code]);
                         out[r] |= null_mask | (u128::from(bits & mask) << shift);
                     }
-                });
+                })?;
             }
         }};
     }
@@ -1698,14 +1874,14 @@ pub(crate) fn resolve_i64_segment(
             macro_rules! resolve_dict_i64 {
                 ($dvals:expr, $conv:expr) => {{
                     if codes_validity.all_true() && cached.validity.all_true() {
-                        visit_dict_codes(codes, off, len, |_, code| {
+                        visit_dict_codes(codes, off, len, ctx, |_, code| {
                             out_vals.push(($conv)($dvals[code]));
-                        });
+                        })?;
                         Ok(false)
                     } else {
                         out_valid.reserve(len);
                         let mut any_null = false;
-                        visit_dict_codes(codes, off, len, |r, code| {
+                        visit_dict_codes(codes, off, len, ctx, |r, code| {
                             if codes_validity.value(off + r) && cached.validity.value(code) {
                                 out_vals.push(($conv)($dvals[code]));
                                 out_valid.push(1);
@@ -1714,7 +1890,7 @@ pub(crate) fn resolve_i64_segment(
                                 out_valid.push(0);
                                 any_null = true;
                             }
-                        });
+                        })?;
                         Ok(any_null)
                     }
                 }};
@@ -1833,18 +2009,16 @@ pub(crate) fn resolve_u64_segment(
             let off = *offset;
             let cached = dict_cache.get_or_decode_prim(values, ctx)?;
             if codes_validity.all_true() && cached.validity.all_true() {
-                for r in 0..len {
-                    let code = read_dict_code(codes, off + r);
+                visit_dict_codes(codes, off, len, ctx, |_, code| {
                     out_vals.push(read_prim_u64(&cached.values, code).unwrap_or(0));
-                }
+                })?;
                 Ok(false)
             } else {
                 out_valid.reserve(len);
                 let mut any_null = false;
-                for r in 0..len {
-                    let idx = off + r;
-                    if codes_validity.value(idx)
-                        && let Some(v) = cached.get_u64(read_dict_code(codes, idx))
+                visit_dict_codes(codes, off, len, ctx, |r, code| {
+                    if codes_validity.value(off + r)
+                        && let Some(v) = cached.get_u64(code)
                     {
                         out_vals.push(v);
                         out_valid.push(1);
@@ -1853,7 +2027,7 @@ pub(crate) fn resolve_u64_segment(
                         out_valid.push(0);
                         any_null = true;
                     }
-                }
+                })?;
                 Ok(any_null)
             }
         }
@@ -1955,18 +2129,16 @@ pub(crate) fn resolve_f64_segment(
             let off = *offset;
             let cached = dict_cache.get_or_decode_prim(values, ctx)?;
             if codes_validity.all_true() && cached.validity.all_true() {
-                for r in 0..len {
-                    let code = read_dict_code(codes, off + r);
+                visit_dict_codes(codes, off, len, ctx, |_, code| {
                     out_vals.push(read_prim_f64(&cached.values, code).unwrap_or(0.0));
-                }
+                })?;
                 Ok(false)
             } else {
                 out_valid.reserve(len);
                 let mut any_null = false;
-                for r in 0..len {
-                    let idx = off + r;
-                    if codes_validity.value(idx)
-                        && let Some(v) = cached.get_f64(read_dict_code(codes, idx))
+                visit_dict_codes(codes, off, len, ctx, |r, code| {
+                    if codes_validity.value(off + r)
+                        && let Some(v) = cached.get_f64(code)
                     {
                         out_vals.push(v);
                         out_valid.push(1);
@@ -1975,7 +2147,7 @@ pub(crate) fn resolve_f64_segment(
                         out_valid.push(0);
                         any_null = true;
                     }
-                }
+                })?;
                 Ok(any_null)
             }
         }
@@ -2080,28 +2252,24 @@ pub(crate) fn resolve_valid_segment(
         } => {
             let off = *offset;
             if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
-                let cached = scratch.get_or_decode_str(values)?;
+                let (cached, ctx, _) = scratch.get_or_decode_str_with_ctx(values)?;
                 if codes_validity.all_true() && cached.validity.all_true() {
                     out_valid.resize(len, 1);
                 } else {
-                    for r in 0..len {
-                        let idx = off + r;
-                        let ok = codes_validity.value(idx)
-                            && cached.is_valid(read_dict_code(codes, idx));
+                    visit_dict_codes(codes, off, len, ctx, |r, code| {
+                        let ok = codes_validity.value(off + r) && cached.is_valid(code);
                         out_valid.push(u8::from(ok));
-                    }
+                    })?;
                 }
             } else {
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
                 if codes_validity.all_true() && cached.validity.all_true() {
                     out_valid.resize(len, 1);
                 } else {
-                    for r in 0..len {
-                        let idx = off + r;
-                        let ok = codes_validity.value(idx)
-                            && cached.is_valid(read_dict_code(codes, idx));
+                    visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                        let ok = codes_validity.value(off + r) && cached.is_valid(code);
                         out_valid.push(u8::from(ok));
-                    }
+                    })?;
                 }
             }
         }

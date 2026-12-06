@@ -59,7 +59,7 @@ use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
-use self::count_distinct::{DistinctPartitionChunks, GroupKey, dedup_grouped_distinct_parallel};
+use self::count_distinct::{DistinctPartitionChunks, GroupKey};
 use self::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
 use self::german_str::{
     BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, StrOutputDecoder, StrStore,
@@ -466,46 +466,11 @@ impl VortexAggregateExec {
 
         let arenas: Vec<Vec<u8>> = worker_arenas.into_iter().map(StrArena::into_vec).collect();
         let phase1_res = Phase1ReservationPool::new(worker_reservations);
-
-        let has_grouped_distinct = locked_keys.is_none()
-            && !matches!(spec.layout, KeyLayout::Empty)
-            && spec.aggs.iter().any(AggKind::is_count_distinct);
-
-        let (frozen_dicts, arenas, data, phase1_res) = if let Some(locked) = locked_keys {
-            let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-            let data = assemble_locked_data(locked, worker_states, &spec.aggs, &store);
-            (frozen_dicts, arenas, data, phase1_res)
-        } else if has_grouped_distinct {
-            let layout_c = spec.layout.clone();
-            let aggs_c = spec.aggs.clone();
-            let pool_c = Arc::clone(pool);
-            tokio::task::spawn_blocking(move || {
-                let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-                let data = assemble_phase1_data(
-                    worker_states,
-                    &layout_c,
-                    &aggs_c,
-                    &store,
-                    &pool_c,
-                    &phase1_res,
-                )?;
-                Ok::<_, DataFusionError>((frozen_dicts, arenas, data, phase1_res))
-            })
-            .await
-            .map_err(|e| Phase1Error::Execution(format!("grouped distinct join error: {e}")))?
-            .map_err(Phase1Error::from_df)?
+        let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
+        let data = if let Some(locked) = locked_keys {
+            assemble_locked_data(locked, worker_states, &spec.aggs, &store)
         } else {
-            let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-            let data = assemble_phase1_data(
-                worker_states,
-                &spec.layout,
-                &spec.aggs,
-                &store,
-                pool,
-                &phase1_res,
-            )
-            .map_err(Phase1Error::from_df)?;
-            (frozen_dicts, arenas, data, phase1_res)
+            assemble_phase1_data(worker_states, &spec.layout, &spec.aggs, &store)
         };
 
         Ok(Arc::new(Phase1Output {
@@ -556,15 +521,13 @@ fn assemble_locked_data(
     }
 }
 
-/// Finishes one worker's [`WorkerKeyState`] into the 16-partition accumulator array
-/// and the skew-free 16-partition grouped `COUNT(DISTINCT)` collector.
+/// Finishes one worker's [`WorkerKeyState`] into the 16-partition accumulator array.
 fn finish_into_parts<K: GroupKey>(
     state: WorkerKeyState<K>,
     worker_idx: u16,
     aggs: &[AggKind],
     store: &StrStore<'_>,
     parts: &mut [PartitionInput<K>; NUM_PARTITIONS],
-    raw_distinct: &mut [Vec<(usize, DistinctPartitionChunks<K>)>; NUM_PARTITIONS],
 ) {
     let finished = state.finish(worker_idx, aggs);
     for (p, fl_vec) in finished.flushed.into_iter().enumerate() {
@@ -576,12 +539,18 @@ fn finish_into_parts<K: GroupKey>(
     for (agg_idx, d_parts) in finished.distinct {
         for (p, chunk) in d_parts.into_iter().enumerate() {
             if !chunk.is_empty() {
-                if let Some((_, existing)) =
-                    raw_distinct[p].iter_mut().find(|(idx, _)| *idx == agg_idx)
+                if let Some((_, existing, _)) = parts[p]
+                    .distinct
+                    .iter_mut()
+                    .find(|(idx, _, _)| *idx == agg_idx)
                 {
                     existing.push_chunk(chunk);
                 } else {
-                    raw_distinct[p].push((agg_idx, DistinctPartitionChunks::from_chunk(chunk)));
+                    parts[p].distinct.push((
+                        agg_idx,
+                        DistinctPartitionChunks::from_chunk(chunk),
+                        0,
+                    ));
                 }
             }
         }
@@ -614,38 +583,44 @@ fn finish_into_parts<K: GroupKey>(
     }
 }
 
-/// Generic Phase 1 partition assembly helper deduplicating all fixed/string layouts
-/// and executing skew-free parallel grouped `COUNT(DISTINCT)` deduplication when present.
+/// Computes total distinct pair counts per aggregate across all 16 partitions
+/// and stores them alongside each partition's [`DistinctPartitionChunks`] so
+/// Phase 2 enables inner parallel sub-bucket dedup only on mathematically skewed
+/// partitions (`part_pairs * 16 > total_pairs * 2`).
+fn attach_distinct_totals<K: GroupKey>(
+    parts: &mut [PartitionInput<K>; NUM_PARTITIONS],
+    num_aggs: usize,
+) {
+    let mut totals = vec![0usize; num_aggs];
+    for part in parts.iter() {
+        for (agg_idx, dchunks, _) in &part.distinct {
+            totals[*agg_idx] = totals[*agg_idx].saturating_add(dchunks.total_pairs());
+        }
+    }
+    for part in parts.iter_mut() {
+        for (agg_idx, _, total_pairs) in &mut part.distinct {
+            *total_pairs = totals[*agg_idx];
+        }
+    }
+}
+
+/// Generic Phase 1 partition assembly helper deduplicating all fixed/string layouts.
 fn assemble_parts<K: GroupKey>(
     worker_states: Vec<WorkerState>,
     aggs: &[AggKind],
     store: &StrStore<'_>,
-    memory_pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    phase1_res: &Phase1ReservationPool,
     extract: impl Fn(WorkerState) -> Option<WorkerKeyState<K>>,
-) -> DataFusionResult<[PartitionSlot<K>; NUM_PARTITIONS]> {
+) -> [PartitionSlot<K>; NUM_PARTITIONS] {
     let mut parts: [PartitionInput<K>; NUM_PARTITIONS] =
         std::array::from_fn(|_| PartitionInput::default());
-    let mut raw_distinct: [Vec<(usize, DistinctPartitionChunks<K>)>; NUM_PARTITIONS] =
-        std::array::from_fn(|_| Vec::new());
     for (w_idx, st) in worker_states.into_iter().enumerate() {
         if let Some(ks) = extract(st) {
             let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-            finish_into_parts(ks, w16, aggs, store, &mut parts, &mut raw_distinct);
+            finish_into_parts(ks, w16, aggs, store, &mut parts);
         }
     }
-    if raw_distinct.iter().any(|v| !v.is_empty()) {
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let (grouped_counts, counts_res_list) =
-            dedup_grouped_distinct_parallel(raw_distinct, store, &hasher, memory_pool, phase1_res)?;
-        for res in counts_res_list {
-            phase1_res.push(res);
-        }
-        for (p, items) in grouped_counts.into_iter().enumerate() {
-            parts[p].distinct_counts = items;
-        }
-    }
-    Ok(parts.map(|p| Mutex::new(Some(p))))
+    attach_distinct_totals(&mut parts, aggs.len());
+    parts.map(|p| Mutex::new(Some(p)))
 }
 
 /// Collates all workers' Phase 1 states into the 16-partition [`Phase1Data`].
@@ -654,9 +629,7 @@ fn assemble_phase1_data(
     layout: &KeyLayout,
     aggs: &[AggKind],
     store: &StrStore<'_>,
-    memory_pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-    phase1_res: &Phase1ReservationPool,
-) -> DataFusionResult<Phase1Data> {
+) -> Phase1Data {
     match layout {
         KeyLayout::Empty => {
             let mut merged_accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
@@ -689,117 +662,55 @@ fn assemble_phase1_data(
                     }
                 }
             }
-            Ok(Phase1Data::Empty {
+            Phase1Data::Empty {
                 accs: merged_accs,
                 distinct_parts: distinct_parts.map(|v| Mutex::new(Some(v))),
-            })
+            }
         }
-        KeyLayout::FixedU32(_) => Ok(Phase1Data::FixedU32(assemble_parts(
-            worker_states,
-            aggs,
-            store,
-            memory_pool,
-            phase1_res,
-            |st| match st {
+        KeyLayout::FixedU32(_) => {
+            Phase1Data::FixedU32(assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU32(s) => Some(s),
                 _ => None,
-            },
-        )?)),
-        KeyLayout::FixedU64(_) => Ok(Phase1Data::FixedU64(assemble_parts(
-            worker_states,
-            aggs,
-            store,
-            memory_pool,
-            phase1_res,
-            |st| match st {
+            }))
+        }
+        KeyLayout::FixedU64(_) => {
+            Phase1Data::FixedU64(assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU64(s) => Some(s),
                 _ => None,
-            },
-        )?)),
-        KeyLayout::FixedU128(_) => Ok(Phase1Data::FixedU128(assemble_parts(
-            worker_states,
-            aggs,
-            store,
-            memory_pool,
-            phase1_res,
-            |st| match st {
+            }))
+        }
+        KeyLayout::FixedU128(_) => {
+            Phase1Data::FixedU128(assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU128(s) => Some(s),
                 _ => None,
-            },
-        )?)),
+            }))
+        }
         KeyLayout::GermanStr(_) | KeyLayout::RowBytes(_) => {
-            Ok(Phase1Data::GermanStr(assemble_parts(
-                worker_states,
-                aggs,
-                store,
-                memory_pool,
-                phase1_res,
-                |st| match st {
-                    WorkerState::GermanStr(s) => Some(s),
-                    _ => None,
-                },
-            )?))
+            Phase1Data::GermanStr(assemble_parts(worker_states, aggs, store, |st| match st {
+                WorkerState::GermanStr(s) => Some(s),
+                _ => None,
+            }))
         }
         KeyLayout::FixedPlusStr(_) => {
-            type RawDistinctParts<G> = [Vec<(usize, DistinctPartitionChunks<G>)>; NUM_PARTITIONS];
             let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
                 NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
-            let mut main_distinct: RawDistinctParts<(u128, german_str::HashedGermanStr)> =
-                std::array::from_fn(|_| Vec::new());
             let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
                 std::array::from_fn(|_| PartitionInput::default());
-            let mut empty_distinct: RawDistinctParts<u128> = std::array::from_fn(|_| Vec::new());
             for (w_idx, st) in worker_states.into_iter().enumerate() {
                 if let WorkerState::FixedPlusStr { main, empty_str } = st {
                     let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                    finish_into_parts(main, w16, aggs, store, &mut main_parts, &mut main_distinct);
+                    finish_into_parts(main, w16, aggs, store, &mut main_parts);
                     if let Some(es) = empty_str {
-                        finish_into_parts(
-                            *es,
-                            w16,
-                            aggs,
-                            store,
-                            &mut empty_parts,
-                            &mut empty_distinct,
-                        );
+                        finish_into_parts(*es, w16, aggs, store, &mut empty_parts);
                     }
                 }
             }
-            let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-            if main_distinct.iter().any(|v| !v.is_empty()) {
-                let (grouped_counts, counts_res_list) = dedup_grouped_distinct_parallel(
-                    main_distinct,
-                    store,
-                    &hasher,
-                    memory_pool,
-                    phase1_res,
-                )?;
-                for res in counts_res_list {
-                    phase1_res.push(res);
-                }
-                for (p, items) in grouped_counts.into_iter().enumerate() {
-                    main_parts[p].distinct_counts = items;
-                }
-            }
-            if empty_distinct.iter().any(|v| !v.is_empty()) {
-                let (grouped_counts, counts_res_list) = dedup_grouped_distinct_parallel(
-                    empty_distinct,
-                    store,
-                    &hasher,
-                    memory_pool,
-                    phase1_res,
-                )?;
-                for res in counts_res_list {
-                    phase1_res.push(res);
-                }
-                for (p, items) in grouped_counts.into_iter().enumerate() {
-                    empty_parts[p].distinct_counts = items;
-                }
-            }
-            Ok(Phase1Data::FixedPlusStr {
+            attach_distinct_totals(&mut main_parts, aggs.len());
+            attach_distinct_totals(&mut empty_parts, aggs.len());
+            Phase1Data::FixedPlusStr {
                 main: main_parts.map(|p| Mutex::new(Some(p))),
                 empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
-            })
+            }
         }
     }
 }

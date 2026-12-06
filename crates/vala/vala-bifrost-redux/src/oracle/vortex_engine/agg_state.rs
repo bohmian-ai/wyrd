@@ -144,6 +144,22 @@ impl AggKind {
         matches!(self, Self::CountDistinct { .. })
     }
 
+    /// Returns the number of 64-bit state words required by this aggregate in
+    /// compact word-packed Phase 2 storage (`1` = 8 B for `CountStar`/`Count`/
+    /// `CountDistinct`; `2` = 16 B for `Sum`/`Avg`/`Min`/`Max`/`MinBytes`/`MaxBytes`).
+    #[inline]
+    pub(crate) const fn word_count(&self) -> usize {
+        match self {
+            Self::CountStar | Self::Count { .. } | Self::CountDistinct { .. } => 1,
+            Self::Sum { .. }
+            | Self::Avg { .. }
+            | Self::Min { .. }
+            | Self::Max { .. }
+            | Self::MinBytes { .. }
+            | Self::MaxBytes { .. } => 2,
+        }
+    }
+
     /// Returns the number of Arrow output columns emitted by this aggregate in `mode`.
     #[inline]
     pub(crate) const fn output_col_count(&self, mode: AggregateOutputMode) -> usize {
@@ -201,6 +217,160 @@ impl AggKind {
                 data_type,
             } => Some((*proj_col, ScatterColKind::from_data_type(data_type))),
         }
+    }
+}
+
+/// Compact word-packed accumulator layout for Phase 2 hash tables.
+///
+/// `CountStar`, `Count`, and `CountDistinct` occupy **1 `u64` word (8 B)**
+/// instead of a 16-byte [`AccSlot`]; `Sum`, `Avg`, `Min`, `Max`, `MinBytes`,
+/// and `MaxBytes` occupy **2 `u64` words (16 B)**.
+pub(crate) struct AccWordLayout {
+    /// Total `u64` words per group.
+    pub(crate) stride: usize,
+    /// Word offset of each aggregate within a group's `stride`-word slice.
+    pub(crate) offsets: Vec<usize>,
+}
+
+impl AccWordLayout {
+    /// Builds a compact word-packed layout for `aggs`.
+    #[must_use]
+    pub(crate) fn new(aggs: &[AggKind]) -> Self {
+        let mut offsets = Vec::with_capacity(aggs.len());
+        let mut stride = 0usize;
+        for kind in aggs {
+            offsets.push(stride);
+            stride += kind.word_count();
+        }
+        Self { stride, offsets }
+    }
+
+    /// Appends one group's initial identity accumulator words to `dst`.
+    #[inline]
+    pub(crate) fn init_group(&self, dst: &mut Vec<u64>, aggs: &[AggKind]) {
+        for kind in aggs {
+            if kind.word_count() == 1 {
+                dst.push(0);
+            } else {
+                let slot = AccSlot::init(kind);
+                dst.push(slot.lo);
+                dst.push(slot.hi);
+            }
+        }
+    }
+
+    /// Reads aggregate `kind` at `offset` from `group_words` as an [`AccSlot`].
+    #[inline]
+    pub(crate) fn read_slot(group_words: &[u64], offset: usize, kind: &AggKind) -> AccSlot {
+        if kind.word_count() == 1 {
+            AccSlot {
+                lo: group_words[offset],
+                hi: 0,
+            }
+        } else {
+            AccSlot {
+                lo: group_words[offset],
+                hi: group_words[offset + 1],
+            }
+        }
+    }
+
+    /// Merges a pre-aggregated [`AccSlot`] into `group_words` at `offset`.
+    #[inline]
+    pub(crate) fn merge_slot(
+        group_words: &mut [u64],
+        offset: usize,
+        kind: &AggKind,
+        other: AccSlot,
+        store: &StrStore<'_>,
+    ) {
+        if kind.word_count() == 1 {
+            group_words[offset] = group_words[offset].wrapping_add(other.lo);
+        } else {
+            let mut slot = AccSlot {
+                lo: group_words[offset],
+                hi: group_words[offset + 1],
+            };
+            slot.merge(kind, other, store);
+            group_words[offset] = slot.lo;
+            group_words[offset + 1] = slot.hi;
+        }
+    }
+
+    /// Updates `group_words` at `offset` from a scattered SoA value at `row`.
+    #[inline]
+    pub(crate) fn update_from_scatter(
+        group_words: &mut [u64],
+        offset: usize,
+        kind: &AggKind,
+        scatter_col: Option<&TypedScatterCol>,
+        row: usize,
+        run_len: u64,
+        store: &StrStore<'_>,
+    ) {
+        match kind {
+            AggKind::CountStar => {
+                group_words[offset] = group_words[offset].wrapping_add(run_len);
+            }
+            AggKind::Count { .. } => {
+                if let Some(col) = scatter_col
+                    && col.is_valid(row)
+                {
+                    group_words[offset] = group_words[offset].wrapping_add(run_len);
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
+            _ => {
+                let mut slot = AccSlot {
+                    lo: group_words[offset],
+                    hi: group_words[offset + 1],
+                };
+                slot.update_from_scatter(kind, scatter_col, row, run_len, store);
+                group_words[offset] = slot.lo;
+                group_words[offset + 1] = slot.hi;
+            }
+        }
+    }
+
+    /// Adds `delta` to a 1-word count accumulator (`CountStar`/`Count`/`CountDistinct`).
+    #[inline]
+    pub(crate) fn add_count(group_words: &mut [u64], offset: usize, delta: u64) {
+        group_words[offset] = group_words[offset].wrapping_add(delta);
+    }
+
+    /// Unpacks one group's `stride`-word slice into `dst` (reusing `dst`'s capacity).
+    #[inline]
+    pub(crate) fn unpack_group(
+        &self,
+        group_words: &[u64],
+        aggs: &[AggKind],
+        dst: &mut Vec<AccSlot>,
+    ) {
+        dst.clear();
+        for (ai, kind) in aggs.iter().enumerate() {
+            dst.push(Self::read_slot(group_words, self.offsets[ai], kind));
+        }
+    }
+
+    /// Unpacks all `num_groups` groups from `acc_words` into a flat `Vec<AccSlot>`
+    /// for batch emission.
+    pub(crate) fn unpack_all(
+        &self,
+        acc_words: &[u64],
+        num_groups: usize,
+        aggs: &[AggKind],
+    ) -> Vec<AccSlot> {
+        let mut out = Vec::with_capacity(num_groups * aggs.len());
+        if self.stride == 0 {
+            return out;
+        }
+        for gi in 0..num_groups {
+            let gw = &acc_words[gi * self.stride..(gi + 1) * self.stride];
+            for (ai, kind) in aggs.iter().enumerate() {
+                out.push(Self::read_slot(gw, self.offsets[ai], kind));
+            }
+        }
+        out
     }
 }
 
@@ -1563,7 +1733,7 @@ impl<T: Copy + Default> NullableVec<T> {
 
     /// Appends an optional value, initializing `nulls` lazily on the first `None`.
     #[inline]
-    fn push_opt(&mut self, opt: Option<T>) {
+    pub(crate) fn push_opt(&mut self, opt: Option<T>) {
         if let Some(v) = opt {
             if let Some(nb) = self.nulls.as_mut() {
                 nb.append_non_null();

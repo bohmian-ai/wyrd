@@ -1552,8 +1552,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     let arenas = vec![arena.into_vec()];
     let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
     let p1_res = super::phase1::Phase1ReservationPool::new(Vec::new());
-    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store, &pool, &p1_res)
-        .expect("assemble");
+    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store);
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8View, true),
         Field::new("c", DataType::Int64, false),
@@ -1744,8 +1743,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     let p1_res_m = super::phase1::Phase1ReservationPool::new(Vec::new());
     let data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
-        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m, &pool, &p1_res_m)
-            .expect("assemble mixed")
+        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m)
     };
     let phase1_m = Arc::new(super::phase1::Phase1Output {
         borrowed_dicts: frozen_m,
@@ -2707,4 +2705,500 @@ async fn wave_f_native_timestamp_seconds_part_parity() {
         "VortexAggregateExec",
     )
     .await;
+}
+
+/// Verifies Wave G fused single-pass `FixedPlusStr` `COUNT(*)` scatter
+/// (`scatter_spec.cols.is_empty()`) across `L2 -> Scattered` transitions with
+/// `""`, `NULL`, and non-empty strings for both Vortex `Dict` and non-`Dict` columns.
+#[tokio::test]
+async fn wave_g_fused_fixed_plus_str_count_only_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, false),
+        Field::new("dict_phrase", DataType::Utf8View, true),
+        Field::new("raw_phrase", DataType::Utf8View, true),
+    ]));
+    // Two 38,000-row batches on a single worker: batch 1 overflows BOTH `main`
+    // and `empty_str` past PHASE1_L2_MAX_ENTRIES (16,384) into `scattered_mode`,
+    // and batch 2 enters the hoisted `main.scattered_mode && es.scattered_mode` path.
+    let make_batch = |offset: i32| {
+        let n = 38_000i32;
+        let cap = usize::try_from(n).expect("positive");
+        let mut uid = Vec::with_capacity(cap);
+        let mut dict_phrase = Vec::with_capacity(cap);
+        let mut raw_phrase = Vec::with_capacity(cap);
+        for j in 0..n {
+            let i = offset + j;
+            // ~19,000 distinct empty-string keys (j % 2 == 0) + ~19,000 non-empty/NULL
+            // keys (j % 2 == 1) per batch so both L2 tables overflow on batch 1.
+            uid.push(i64::from(i / 2));
+            let kind = if j % 2 == 0 {
+                0
+            } else if j % 6 == 1 {
+                1
+            } else {
+                2
+            };
+            dict_phrase.push(match kind {
+                0 => Some(String::new()),
+                1 => None,
+                _ => Some(format!("d-{}", i % 32)),
+            });
+            raw_phrase.push(match kind {
+                0 => Some(String::new()),
+                1 => None,
+                _ => Some(format!("unique-payload-row-{i}-{}", i % 7_919)),
+            });
+        }
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(dict_phrase)),
+                Arc::new(arrow::array::StringViewArray::from(raw_phrase)),
+            ],
+        )
+        .expect("batch")
+    };
+    let ctx = setup_vortex_table(&[make_batch(0), make_batch(10_000)], 1, None).await;
+
+    // Dict FixedPlusStr COUNT(*) (Q16/Q18 shape).
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, dict_phrase, COUNT(*) AS c \
+         FROM t GROUP BY uid, dict_phrase ORDER BY c DESC, uid ASC, dict_phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Non-Dict FixedPlusStr COUNT(*).
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, raw_phrase, COUNT(*) AS c \
+         FROM t GROUP BY uid, raw_phrase ORDER BY c DESC, uid ASC, raw_phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+}
+
+/// Verifies Wave G `group_hash & 15` grouped `COUNT(DISTINCT)` parity across
+/// both uniform high-cardinality groups (`Q13` shape) and heavily skewed groups
+/// (`Q09` shape), plus global `COUNT(DISTINCT)` without thread oversubscription.
+#[tokio::test]
+async fn wave_g_skewed_and_uniform_group_hash_count_distinct_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("skew_key", DataType::Int32, false),
+        Field::new("unif_key", DataType::Utf8View, true),
+        Field::new("uid", DataType::Int64, true),
+    ]));
+    let n = 24_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut skew_key = Vec::with_capacity(cap);
+    let mut unif_key = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    for i in 0..n {
+        skew_key.push(if i % 2 == 0 { 229 } else { i % 15 });
+        unif_key.push((i % 23 != 0).then(|| format!("phrase_{}", i % 2_000)));
+        uid.push((i % 17 != 0).then_some(i64::from((i * 11) % 6_000)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(skew_key)),
+            Arc::new(arrow::array::StringViewArray::from(unif_key)),
+            Arc::new(Int64Array::from(uid)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT skew_key, COUNT(DISTINCT uid) AS d, COUNT(*) AS c \
+         FROM t GROUP BY skew_key ORDER BY d DESC, skew_key ASC",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT unif_key, COUNT(DISTINCT uid) AS d, COUNT(*) AS c \
+         FROM t GROUP BY unif_key ORDER BY d DESC, unif_key ASC NULLS LAST LIMIT 30",
+        "layout=GermanStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT uid), COUNT(DISTINCT unif_key) FROM t",
+        "layout=Empty",
+    )
+    .await;
+}
+
+/// Verifies Wave G adaptive 2-pass `16 -> 16` Phase 2 radix split parity
+/// against the direct path across `FlushedPart`, `PartitionScatter`, grouped
+/// `DistinctPartitionChunks`, `HAVING`, and `StreamingTopK`, with zero leaked
+/// memory reservation.
+#[test]
+fn wave_g_two_pass_16x16_phase2_radix_parity() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec, TypedScatterCol};
+    use super::count_distinct::{DistinctChunkAny, DistinctPartitionChunks};
+    use super::german_str::{BYTE_HASHER_SEED, StrStore};
+    use super::having::{HavingOp, HavingPredicate, HavingThreshold};
+    use super::phase1::{
+        FlushedPart, PartitionInput, PartitionScatter, Phase1ReservationPool, TrackedReservation,
+    };
+    use super::phase2::{Phase2Context, execute_phase2_partition_with_thresholds};
+    use super::top_k::{BorrowedSortVal, TopKSortCol, TopKSpec};
+
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+        },
+        AggKind::CountDistinct {
+            proj_col: 2,
+            input_type: DataType::Int32,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("cnt", DataType::Int64, false),
+        Field::new("sum_v", DataType::Int64, true),
+        Field::new("dist_v", DataType::Int64, false),
+    ]));
+    let having = vec![HavingPredicate {
+        agg_idx: 0,
+        op: HavingOp::Gt,
+        threshold: HavingThreshold::I64(2),
+    }];
+    let top_k = TopKSpec {
+        limit: 15,
+        sort_cols: vec![
+            TopKSortCol {
+                output_col: 1,
+                descending: true,
+                nulls_first: false,
+            },
+            TopKSortCol {
+                output_col: 0,
+                descending: false,
+                nulls_first: false,
+            },
+        ],
+    };
+
+    let build_input = || {
+        let mut fl = FlushedPart {
+            keys: Vec::new(),
+            accs: Vec::new(),
+        };
+        for k in 0u32..120 {
+            fl.keys.push(k);
+            let mut c = AccSlot::init(&aggs[0]);
+            c.add_count(u64::from(k % 4) + 1);
+            let mut s = AccSlot::init(&aggs[1]);
+            s.lo = i64::from(k * 10).cast_unsigned();
+            s.hi = 1;
+            fl.accs.push(c);
+            fl.accs.push(s);
+            fl.accs.push(AccSlot::init(&aggs[2]));
+        }
+        let mut sp = PartitionScatter::new(&scatter_spec);
+        for i in 0u32..600 {
+            let k = i % 150;
+            sp.keys.push(k);
+            if let TypedScatterCol::I64(nv) = &mut sp.cols[0] {
+                nv.push_opt(Some(i64::from((i % 7) + 1)));
+            }
+        }
+        let mut d_pairs: Vec<(u32, i32)> = Vec::new();
+        for i in 0u32..900 {
+            d_pairs.push((i % 150, i32::try_from(i % 29).expect("fits")));
+        }
+        let total_d = d_pairs.len();
+        PartitionInput {
+            flushed: vec![fl],
+            scattered: vec![sp],
+            distinct: vec![(
+                2,
+                DistinctPartitionChunks::from_chunk(DistinctChunkAny::I32(vec![d_pairs])),
+                total_d,
+            )],
+            null_acc: None,
+            null_distinct: Vec::new(),
+        }
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let store = StrStore::new(&[], &[]);
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let p1_res = Phase1ReservationPool::new(Vec::new());
+    let p2 = Phase2Context {
+        aggs: &aggs,
+        scatter_spec: &scatter_spec,
+        mode: AggregateOutputMode::Final,
+        having: &having,
+        top_k: Some(&top_k),
+        num_key_cols: 1,
+        store: &store,
+        hasher: &hasher,
+        output_schema: &output_schema,
+        memory_pool: &pool,
+        phase1_res: &p1_res,
+    };
+
+    let key_sort_val = |k: Option<u32>, _: usize| BorrowedSortVal::I64(k.map(i64::from));
+    let decode_keys =
+        |ks: &[Option<u32>]| -> datafusion::error::Result<Vec<arrow::array::ArrayRef>> {
+            let arr: Int32Array = ks
+                .iter()
+                .map(|k| k.map(|v| i32::try_from(v).expect("fits")))
+                .collect();
+            Ok(vec![Arc::new(arr)])
+        };
+
+    let mut tracked_direct = TrackedReservation::new("direct".to_owned(), &pool);
+    let direct_batches = execute_phase2_partition_with_thresholds(
+        build_input(),
+        &p2,
+        &mut tracked_direct,
+        usize::MAX,
+        usize::MAX,
+        &key_sort_val,
+        &decode_keys,
+    )
+    .expect("direct phase2");
+
+    let mut tracked_two_level = TrackedReservation::new("two_level".to_owned(), &pool);
+    let two_level_batches = execute_phase2_partition_with_thresholds(
+        build_input(),
+        &p2,
+        &mut tracked_two_level,
+        4,
+        16,
+        &key_sort_val,
+        &decode_keys,
+    )
+    .expect("2-pass 16x16 phase2");
+
+    assert_eq!(pool.reserved(), 0, "all Phase 2 reservations must be freed");
+    let direct_txt =
+        arrow::util::pretty::pretty_format_batches(&direct_batches).expect("format direct");
+    let two_level_txt =
+        arrow::util::pretty::pretty_format_batches(&two_level_batches).expect("format 2-level");
+    assert_eq!(
+        direct_txt.to_string(),
+        two_level_txt.to_string(),
+        "2-pass 16x16 Phase 2 output must match direct path identically"
+    );
+}
+
+/// Verifies Wave G compact word-packed `AccWordLayout` (`1 word = 8 B` for
+/// `CountStar`/`Count`/`CountDistinct`, `2 words = 16 B` for `Sum`/`Avg`/`Min`/
+/// `Max`/`MinBytes`/`MaxBytes`) across both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn wave_g_compact_acc_words_all_aggs_final_and_partial_parity() {
+    use super::agg_state::{AccWordLayout, AggKind};
+
+    let sample_aggs = vec![
+        AggKind::CountStar,
+        AggKind::Count {
+            proj_col: 1,
+            input_type: DataType::Int64,
+        },
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+        },
+        AggKind::Avg {
+            proj_col: 2,
+            input_type: DataType::Float64,
+        },
+        AggKind::Min {
+            proj_col: 1,
+            data_type: DataType::Int64,
+        },
+        AggKind::Max {
+            proj_col: 1,
+            data_type: DataType::Int64,
+        },
+        AggKind::MinBytes {
+            proj_col: 3,
+            data_type: DataType::Utf8View,
+        },
+        AggKind::MaxBytes {
+            proj_col: 3,
+            data_type: DataType::Utf8View,
+        },
+        AggKind::CountDistinct {
+            proj_col: 4,
+            input_type: DataType::Int32,
+        },
+    ];
+    let wl = AccWordLayout::new(&sample_aggs);
+    assert_eq!(wl.offsets, vec![0, 1, 2, 4, 6, 8, 10, 12, 14]);
+    assert_eq!(
+        wl.stride, 15,
+        "3x 1-word + 6x 2-word = 15 words (120 B vs 144 B)"
+    );
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("vi", DataType::Int64, true),
+        Field::new("vf", DataType::Float64, true),
+        Field::new("vs", DataType::Utf8View, true),
+        Field::new("vd", DataType::Int32, true),
+    ]));
+    let n = 6_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut vi = Vec::with_capacity(cap);
+    let mut vf = Vec::with_capacity(cap);
+    let mut vs = Vec::with_capacity(cap);
+    let mut vd = Vec::with_capacity(cap);
+    for i in 0..n {
+        k.push(i % 250);
+        vi.push((i % 7 != 0).then_some(i64::from(i % 97) - 30));
+        vf.push((i % 9 != 0).then_some(f64::from(i % 53) * 0.5));
+        vs.push((i % 11 != 0).then(|| format!("s_{:03}", i % 40)));
+        vd.push((i % 13 != 0).then_some(i % 31));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int64Array::from(vi)),
+            Arc::new(Float64Array::from(vf)),
+            Arc::new(arrow::array::StringViewArray::from(vs)),
+            Arc::new(Int32Array::from(vd)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs), COUNT(DISTINCT vd) \
+         FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
+        "layout=FixedU32",
+    )
+    .await;
+    // Partial -> Final parity (without COUNT(DISTINCT), which stays Final-only).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs) \
+         FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
+        "VortexAggregateExec",
+    )
+    .await;
+}
+
+/// Verifies Wave G streaming L1 `FastLanes` `BitPacked` dictionary code unpack
+/// (`DictCodes::Packed` + `visit_dict_codes`) across `U8`, `U16`, and `U32`
+/// codes, non-zero slice offsets, and nullable validity masks.
+#[test]
+fn wave_g_fastlanes_bitpacked_dict_codes_streaming_parity() {
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::validity::Validity;
+    use vortex::buffer::Buffer;
+    use vortex::encodings::fastlanes::bitpack_compress::bitpack_encode;
+    use vortex::session::VortexSession;
+
+    use super::vector::{DictCodes, visit_dict_codes};
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    let len = 3_100usize; // > 3 FastLanes 1,024-element blocks + tail
+
+    // U8 codes (bit_width = 5)
+    let u8_vals: Vec<u8> = (0..len)
+        .map(|i| u8::try_from(i % 29).expect("u8"))
+        .collect();
+    let u8_prim = PrimitiveArray::new(
+        Buffer::from_iter(u8_vals.iter().copied()),
+        Validity::NonNullable,
+    );
+    let u8_bp = bitpack_encode(&u8_prim, 5, None, &mut ctx)
+        .expect("bitpack u8")
+        .into_array();
+    let u8_packed = DictCodes::Packed(u8_bp);
+    for (off, slice_len) in [(0, len), (17, 2_050), (1_024, 1_025), (2_900, 200)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u8_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u8");
+        let expected: Vec<usize> = u8_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::from(v))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u8 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+
+    // U16 codes (bit_width = 11, with nulls via Validity::from_iter)
+    let u16_vals: Vec<u16> = (0..len)
+        .map(|i| u16::try_from((i * 37) % 1_900).expect("u16"))
+        .collect();
+    let validity = Validity::from_iter((0..len).map(|i| i % 13 != 0));
+    let u16_prim = PrimitiveArray::new(Buffer::from_iter(u16_vals.iter().copied()), validity);
+    let u16_bp = bitpack_encode(&u16_prim, 11, None, &mut ctx)
+        .expect("bitpack u16")
+        .into_array();
+    let u16_packed = DictCodes::Packed(u16_bp);
+    for (off, slice_len) in [(0, len), (513, 1_537), (2_048, 1_052)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u16_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u16");
+        let expected: Vec<usize> = u16_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::from(v))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u16 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
+
+    // U32 codes (bit_width = 17)
+    let u32_vals: Vec<u32> = (0..len)
+        .map(|i| u32::try_from((i * 1_009) % 120_000).expect("u32"))
+        .collect();
+    let u32_prim = PrimitiveArray::new(
+        Buffer::from_iter(u32_vals.iter().copied()),
+        Validity::NonNullable,
+    );
+    let u32_bp = bitpack_encode(&u32_prim, 17, None, &mut ctx)
+        .expect("bitpack u32")
+        .into_array();
+    let u32_packed = DictCodes::Packed(u32_bp);
+    for (off, slice_len) in [(0, len), (33, 2_500)] {
+        let mut got = Vec::with_capacity(slice_len);
+        visit_dict_codes(&u32_packed, off, slice_len, &mut ctx, |r, c| {
+            assert_eq!(r, got.len());
+            got.push(c);
+        })
+        .expect("visit u32");
+        let expected: Vec<usize> = u32_vals[off..off + slice_len]
+            .iter()
+            .map(|&v| usize::try_from(v).expect("usize"))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "u32 packed mismatch at off={off}, len={slice_len}"
+        );
+    }
 }

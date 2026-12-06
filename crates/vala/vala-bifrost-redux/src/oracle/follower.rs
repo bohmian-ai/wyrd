@@ -549,7 +549,6 @@ impl<T> ScribeTailResolver<T> {
                     event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
                         crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                     ),
-                    footer: None,
                 });
             }
             let staged = staged_scan(
@@ -571,13 +570,13 @@ impl<T> ScribeTailResolver<T> {
     }
 }
 
-/// Builds a Scribe follower's staged leaf: the shared hot Parquet scan of
+/// Builds a Scribe follower's staged leaf: the shared hot Vortex scan of
 /// `files` at the signed closure `required_schema`, evaluated to the
 /// requirements' outputs when `requirements` is present.
 ///
-/// The files are read through [`super::exec::hot_parquet_scan`] as
+/// The files are read through [`super::vortex_scan::vortex_source`] as
 /// [`super::exec::HotObjects::Staged`], so they share the published files'
-/// per-file planning and footer tenant proof yet are never cached, and each
+/// per-file planning and seal tenant proof yet are never cached, and each
 /// file holds `lease` until the plan drops. The requirements' filter and
 /// outputs are placed above the scan as `DataFusion`'s own operators and
 /// pushed into it, so each staged file decodes only the leaves its own
@@ -595,18 +594,38 @@ pub(super) fn staged_scan(
     requirements: Option<&ReadRequirements>,
     options: &Arc<datafusion::config::ConfigOptions>,
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
-    // A staged run's footer is never cached, so its row groups are
-    // unknown; one partition per run is the split a decoded follower
-    // plan has always had.
+    // Allow intra-file partitioning when a single staged run exceeds the
+    // per-partition scan byte threshold; otherwise keep one partition per run.
     let runs = files.len();
-    let mut staged = super::exec::hot_parquet_scan(
+    let single_large_run = runs == 1
+        && u64::try_from(files[0].size_bytes).unwrap_or(0)
+            > crate::scan_sizing::ORACLE_PARTITION_SCAN_BYTES;
+    let max_partitions = if single_large_run { None } else { Some(runs) };
+    let effective_partitions = max_partitions
+        .map_or(options.execution.target_partitions, |cap| {
+            cap.min(options.execution.target_partitions)
+        })
+        .max(1);
+    let scan_concurrency = Some(super::exec::vortex_scan_concurrency(
+        &files,
+        effective_partitions,
+        options.optimizer.repartition_file_min_size,
+    ));
+    let objects = super::exec::HotObjects::Staged(lease);
+    let mut staged = super::exec::hot_file_scan(
+        super::vortex_scan::vortex_source_with_options(
+            &objects,
+            tenant,
+            required_schema,
+            false,
+            scan_concurrency,
+        ),
         files,
-        super::exec::HotObjects::Staged(lease),
-        tenant,
+        &objects,
         required_schema,
         None,
         options,
-        Some(runs),
+        max_partitions,
     )?;
     if let Some(requirements) = requirements {
         if let Some(filter) = &requirements.filter {
@@ -982,6 +1001,7 @@ where
         codec
             .require_complete_consumption()
             .map_err(|error| PhysicalPlanFollowerError::PostResolutionDecode(error.to_string()))?;
+        let plan = super::vortex_engine::fuse_vortex_plans(plan);
         Ok(plan)
     }
 
@@ -2810,17 +2830,19 @@ pub(crate) mod tests {
         (plan, request.capture_id)
     }
 
-    /// A selective filter skips the staged row groups that cannot match.
+    /// A selective filter prunes the staged Vortex run's non-matching zones.
     ///
-    /// The staged run holds `[1, 2, 3]` one row per row group. A `value = 2`
+    /// The staged run holds `[1, 2, 3]`, one row per zone. A `value = 2`
     /// `FilterExec` over the resolved Scribe leaf, pushed into its scan by
-    /// `DataFusion`'s own `FilterPushdown`, must return only `2` and record two
-    /// pruned row groups in the scan evidence a follower footer reports: staged
-    /// runs prune natively rather than being decoded whole and filtered after.
+    /// `DataFusion`'s own `FilterPushdown`, must return only `2`, evaluated
+    /// by the scan itself rather than decoded whole and filtered after. The
+    /// follower footer's evidence opens the run once, counts its bytes, and
+    /// reports its one split scanned and the other two zones' rows pruned
+    /// inside it, as page-index rows.
     ///
     /// # Panics
-    /// Panics when resolution or execution fails, the wrong rows survive, or
-    /// the scan evidence records no scanned bytes or no pruned row group.
+    /// Panics when resolution or execution fails, the wrong rows survive, the
+    /// filter does not run natively, or the scan evidence differs.
     #[tokio::test]
     async fn scribe_staged_scan_prunes_non_matching_row_groups() {
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
@@ -2853,9 +2875,13 @@ pub(crate) mod tests {
         let evidence = FollowerScanEvidence(super::super::exec::OracleQueryScanStats::from_plan(
             plan.as_ref(),
         ));
-        let rows = collect(plan, Arc::new(TaskContext::default()))
+        let rows = collect(Arc::clone(&plan), Arc::new(TaskContext::default()))
             .await
             .expect("the staged scan executes");
+        assert!(
+            crate::vortex::tests::filter_in_vortex_scan(plan.as_ref()),
+            "the filter runs in the staged scan"
+        );
         let values = rows
             .iter()
             .flat_map(|batch| {
@@ -2873,12 +2899,13 @@ pub(crate) mod tests {
         assert_eq!(stats.files_scanned, 1, "the staged run is opened once");
         assert!(
             stats.bytes_scanned.is_some_and(|bytes| bytes > 0),
-            "the staged run's Parquet bytes reach the footer evidence"
+            "the staged run's bytes reach the footer evidence"
         );
-        assert_eq!(stats.row_groups_scanned, 1, "one row group can match");
+        assert_eq!(stats.row_groups_scanned, 1, "the run's one split can match");
+        assert_eq!(stats.row_groups_pruned, 0, "the split is kept");
         assert_eq!(
-            stats.row_groups_pruned, 2,
-            "the other row groups are skipped"
+            stats.rows_pruned_page_index, 2,
+            "the other zones' rows are skipped inside the split"
         );
     }
 

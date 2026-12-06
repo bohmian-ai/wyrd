@@ -1750,9 +1750,14 @@ async fn worker_selects_current_iceberg_files() {
         planned_paths(&promoted, &forge, ForgeCompactionType::FilesWithDelete).await;
     assert_eq!(base, cow_head, "copy-on-write plans the current head");
     assert_eq!(
-        groups,
-        vec![live.clone()],
-        "copy-on-write plans one table-wide Full group whatever type it names"
+        groups.len(),
+        2,
+        "copy-on-write delegates to Full and plans one group per partition: {groups:?}"
+    );
+    assert_eq!(
+        groups.iter().flatten().cloned().collect::<BTreeSet<_>>(),
+        live,
+        "copy-on-write Full groups cover every live file whatever type it names"
     );
 
     assert_rewrite_draws_on_shared_root(&promoted, &forge).await;

@@ -12,7 +12,7 @@ authors = { workspace = true }
 # every benchmark timing, the Scribe stage/publish control, and the sampled
 # heap profile. Only `bench:build` enables it; a build without it records only
 # operational metrics and refuses `metrics.benchmark_snapshot`.
-bench = ["wyrd-benchmark/bench", "dep:nix"]
+bench = ["wyrd-benchmark/bench", "dep:nix", "dep:iceberg"]
 cloud = ["wyrd-storage/cloud", "vala-bifrost-redux/cloud"]
 storage-emulator = ["cloud", "wyrd-storage/emulator"]
 test-support = [

@@ -1,7 +1,9 @@
-//! Seeded, stratified Variant sample of one claim's staged runs.
+//! Seeded, stratified Variant sample of one claim's rows.
 //!
 //! A claim's final objects all share one Variant layout, chosen before the
-//! writer opens. [`ClaimVariantSample`] reads the claim's local runs twice:
+//! writer opens. An assembled claim's rows are its local runs; a direct
+//! claim's are its frozen batches, read in memory. [`ClaimVariantSample`]
+//! reads the claim's rows twice:
 //! pass 1 reads only `sub_principal_id` to count each subject's rows,
 //! pass 2 reads `sub_principal_id` and the Variant columns and offers every row to
 //! the fork's [`VariantSampler`], which keeps a row when its seeded hash falls
@@ -15,7 +17,7 @@
 //! reconstructed or encoded to be sampled.
 //!
 //! The seed is the claim identity and a row's position is its position across
-//! the runs in claim order, so a re-run claim picks the same sample.
+//! the runs or batches in claim order, so a re-run claim picks the same sample.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,9 @@ use std::path::{Path, PathBuf};
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Schema};
 use iceberg::writer::file_writer::variant_shredding::{VariantLayout, VariantSampler};
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use std::sync::Arc;
+
+use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::SUB_PRINCIPAL_ID;
 
 use crate::contracts::ScribeError;
@@ -33,25 +36,55 @@ use crate::scribe::assembly::StagingClaimId;
 use crate::scribe::claim_assembly::MERGE_BATCH_ROWS;
 use crate::scribe::claim_merge::shaped_batch_rows;
 use crate::scribe::memory::{MemoryCategory, retained_arrow_bytes};
+use crate::vortex::{SealedBatches, SealedRun};
 
-/// One claim's runs and the seed that makes its Variant sample reproducible.
+/// One claim's rows and the seed that makes its Variant sample reproducible.
 pub struct ClaimVariantSample<'a> {
-    /// The claim's staged runs in claim order; row positions follow this order.
-    runs: &'a [PathBuf],
-    /// Logical schema every run carries.
+    /// The claim's rows in claim order; row positions follow this order.
+    rows: ClaimRows<'a>,
+    /// Logical schema every run or batch carries.
     schema: &'a Schema,
     /// First eight bytes of the claim identity.
     seed: u64,
 }
 
+/// Where a sampled claim's rows live.
+enum ClaimRows<'a> {
+    /// An assembled claim's staged runs on local disk, sealed for the
+    /// claim's tenant.
+    Runs(&'a [PathBuf], DataTenantId),
+    /// A direct claim's frozen batches, already charged to the memtable
+    /// budget, so sampling them reserves nothing more.
+    Frozen(&'a [RecordBatch]),
+}
+
 impl<'a> ClaimVariantSample<'a> {
-    /// Plans the sample of `runs`, seeded by `claim`.
+    /// Plans the sample of `runs`, sealed for `tenant`, seeded by `claim`.
     #[must_use]
-    pub fn new(claim: StagingClaimId, runs: &'a [PathBuf], schema: &'a Schema) -> Self {
+    pub fn new(
+        claim: StagingClaimId,
+        runs: &'a [PathBuf],
+        tenant: DataTenantId,
+        schema: &'a Schema,
+    ) -> Self {
+        Self::of(claim, ClaimRows::Runs(runs, tenant), schema)
+    }
+
+    /// Plans the sample of a direct claim's frozen `batches`, seeded by `claim`.
+    ///
+    /// The batches may be shredded with their generation's layout; the
+    /// sampler reads them as decoded, exactly like a shredded run.
+    #[must_use]
+    pub fn frozen(claim: StagingClaimId, batches: &'a [RecordBatch], schema: &'a Schema) -> Self {
+        Self::of(claim, ClaimRows::Frozen(batches), schema)
+    }
+
+    /// Seeds the sample of `rows` from the first eight bytes of `claim`.
+    fn of(claim: StagingClaimId, rows: ClaimRows<'a>, schema: &'a Schema) -> Self {
         let mut seed = [0_u8; 8];
         seed.copy_from_slice(&claim.as_bytes()[..8]);
         Self {
-            runs,
+            rows,
             schema,
             seed: u64::from_le_bytes(seed),
         }
@@ -123,11 +156,13 @@ impl<'a> ClaimVariantSample<'a> {
         Ok(sampler.layout())
     }
 
-    /// Reads `columns` of every run in claim order and visits each batch in its physical layout.
+    /// Reads `columns` of every run or frozen batch in claim order and visits each batch in its physical layout.
     ///
-    /// Each batch's footer-shaped estimate is reserved from `memory` twice
+    /// Each run batch's footer-shaped estimate is reserved from `memory` twice
     /// over before it is decoded, a bound covering the batch and the
     /// sampler's work beside it, and held until the next batch replaces it.
+    /// Frozen batches are visited whole and in place; `visit` reads the
+    /// columns it needs by name.
     ///
     /// # Errors
     ///
@@ -140,9 +175,13 @@ impl<'a> ClaimVariantSample<'a> {
         columns: &[impl AsRef<str>],
         mut visit: impl FnMut(&RecordBatch) -> Result<(), ScribeError>,
     ) -> Result<(), ScribeError> {
+        let (runs, tenant) = match self.rows {
+            ClaimRows::Runs(runs, tenant) => (runs, tenant),
+            ClaimRows::Frozen(batches) => return batches.iter().try_for_each(visit),
+        };
         let mut lease = memory.try_reserve_maintenance(MemoryCategory::Persistence, 0)?;
-        for run in self.runs {
-            let (mut reader, workspace) = self.run_reader(run, columns)?;
+        for run in runs {
+            let (mut reader, workspace) = self.run_reader(run, tenant, columns)?;
             loop {
                 lease.resize_maintenance(workspace)?;
                 let Some(batch) = reader.next() else {
@@ -158,51 +197,45 @@ impl<'a> ClaimVariantSample<'a> {
         Ok(())
     }
 
-    /// Opens one run projected to the named top-level columns.
+    /// Opens one run, its seal proved for `tenant`, projected to the named
+    /// top-level columns.
     ///
-    /// Shredding rewrites a column's storage but never adds or reorders
-    /// top-level fields, so each logical field is one Parquet root column at
-    /// the same index in every run, shredded or not. Batches are shaped by the
-    /// projected columns' footer width; the returned workspace is twice the
-    /// bytes one batch may hold.
+    /// A run decodes in the Variant layout it stores
+    /// ([`SealedRun::stored_schema`]), so the sampler reconstructs only the
+    /// values it selects. Shredding never adds or reorders top-level fields,
+    /// so each logical field is the column at the same index in every run.
+    /// Batches are shaped by the projected columns' footer width;
+    /// the returned workspace is twice the bytes one batch may hold.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the run cannot be opened or its
-    /// reader cannot be built.
+    /// Returns [`ScribeError::Internal`] when the run cannot be opened, its
+    /// seal refuses `tenant`, or its reader cannot be built.
     fn run_reader(
         &self,
         run: &Path,
+        tenant: DataTenantId,
         columns: &[impl AsRef<str>],
-    ) -> Result<
-        (
-            parquet::arrow::arrow_reader::ParquetRecordBatchReader,
-            usize,
-        ),
-        ScribeError,
-    > {
-        let file = std::fs::File::open(run).map_err(|error| ScribeError::Internal {
-            detail: format!("open the staged run for Variant sampling: {error}"),
-        })?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file).map_err(|error| {
-            ScribeError::Internal {
-                detail: format!("build the staged run Variant sampling reader: {error}"),
-            }
-        })?;
+    ) -> Result<(SealedBatches, usize), ScribeError> {
+        let refuse = |error: crate::vortex::VortexFormatError| ScribeError::Internal {
+            detail: format!("read the staged run for Variant sampling: {error}"),
+        };
+        let sealed = SealedRun::open(run, tenant).map_err(refuse)?;
         let roots: Vec<usize> = columns
             .iter()
             .filter_map(|name| self.schema.index_of(name.as_ref()).ok())
             .collect();
-        let (batch_rows, row_bytes) =
-            shaped_batch_rows(builder.metadata(), Some(&roots), MERGE_BATCH_ROWS);
-        let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
-        let reader = builder
-            .with_projection(mask)
-            .with_batch_size(batch_rows)
-            .build()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("start the staged run Variant sampling read: {error}"),
-            })?;
+        let (batch_rows, row_bytes) = shaped_batch_rows(&sealed, Some(&roots), MERGE_BATCH_ROWS);
+        let stored = Arc::new(
+            sealed
+                .stored_schema()
+                .map_err(refuse)?
+                .project(&roots)
+                .map_err(|error| ScribeError::Internal {
+                    detail: format!("project the staged run for Variant sampling: {error}"),
+                })?,
+        );
+        let reader = sealed.into_batches_as(stored, batch_rows).map_err(refuse)?;
         Ok((
             reader,
             batch_rows.saturating_mul(row_bytes).saturating_mul(2),
@@ -272,16 +305,17 @@ mod tests {
         let batch =
             RecordBatch::try_new(sample_schema(), vec![principals, variant]).expect("run batch");
         let path = dir.join(name);
-        let mut writer = parquet::arrow::ArrowWriter::try_new(
-            std::fs::File::create(&path).expect("run file"),
-            sample_schema(),
-            None,
+        std::fs::write(
+            &path,
+            crate::vortex::tests::write_sealed(&batch, &[], *TENANT),
         )
-        .expect("run writer");
-        writer.write(&batch).expect("write run");
-        writer.close().expect("close run");
+        .expect("run file");
         path
     }
+
+    /// The tenant every sampled run is sealed for.
+    static TENANT: std::sync::LazyLock<DataTenantId> =
+        std::sync::LazyLock::new(DataTenantId::new_v7);
 
     /// `count` rows for `principal`, each holding `json`.
     fn rows(principal: &str, count: usize, json: &str) -> Vec<(String, String)> {
@@ -294,7 +328,7 @@ mod tests {
     fn shredded(runs: &[PathBuf]) -> Vec<String> {
         let schema = sample_schema();
         let claim = StagingClaimId::from_hex(&"2a".repeat(32)).expect("claim id");
-        let layout = ClaimVariantSample::new(claim, runs, &schema)
+        let layout = ClaimVariantSample::new(claim, runs, *TENANT, &schema)
             .layout(&ScribeResources::for_test())
             .expect("claim sample");
         let physical = layout.physical_schema(&schema).expect("physical schema");
@@ -329,12 +363,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("runs");
         let busy = write_run(
             dir.path(),
-            "busy.parquet",
+            "busy.vortex",
             &rows("busy", 20_000, r#"{"common":1}"#),
         );
         let small = write_run(
             dir.path(),
-            "small.parquet",
+            "small.vortex",
             &rows("small", 40, r#"{"rare":1}"#),
         );
         assert_eq!(shredded(&[busy, small]), ["common", "rare"]);
@@ -350,12 +384,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("runs");
         let busy = write_run(
             dir.path(),
-            "busy.parquet",
+            "busy.vortex",
             &rows("busy", 20_000, r#"{"common":1}"#),
         );
         let mut few = rows("tiny", 10, r#"{"rare":1}"#);
         few.extend(rows("quiet", 20, r#"{"common":1}"#));
-        let few = write_run(dir.path(), "few.parquet", &few);
+        let few = write_run(dir.path(), "few.vortex", &few);
         assert_eq!(shredded(&[busy, few]), ["common", "rare"]);
     }
 
@@ -364,8 +398,8 @@ mod tests {
     fn no_variant_column_reads_no_run() {
         let schema = Schema::new(vec![Field::new(SUB_PRINCIPAL_ID, DataType::Utf8, false)]);
         let claim = StagingClaimId::from_hex(&"2a".repeat(32)).expect("claim id");
-        let missing = [PathBuf::from("/nonexistent/run.parquet")];
-        let layout = ClaimVariantSample::new(claim, &missing, &schema)
+        let missing = [PathBuf::from("/nonexistent/run.vortex")];
+        let layout = ClaimVariantSample::new(claim, &missing, *TENANT, &schema)
             .layout(&ScribeResources::for_test())
             .expect("no run is opened");
         assert_eq!(layout, VariantLayout::default());

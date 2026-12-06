@@ -597,19 +597,12 @@ pub async fn compose_bifrost(
                 ServerBootError::Scribe("Scribe role fence exceeds the WAL epoch range".to_owned())
             })?),
         );
-        let scribe_output_volume = bifrost_resources
-            .scribe()
-            .and_then(|resources| resources.output_scratch())
-            .ok_or_else(|| {
-                ServerBootError::Scribe(
-                    "live Scribe role requires a registered output scratch root".to_owned(),
-                )
-            })?;
         let configured_geometry = scribe_config
             .scribe_geometry(
                 resolve_forge_config(&forge_runtime)
                     .0
                     .default_target_file_size_bytes,
+                u64::try_from(bifrost_resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
             )
             .map_err(|error| ServerBootError::Scribe(error.to_string()))?;
         #[cfg(feature = "test-support")]
@@ -693,13 +686,14 @@ pub async fn compose_bifrost(
         // and a field added to only one of them compiles cleanly on the
         // all-features route while breaking the default-feature production
         // server. One initializer makes that divergence unrepresentable.
-        // The unstaged bound keeps two rotated generations waiting per staging
-        // worker, so staging never idles for lack of work, and never lets the
-        // backlog hold more than half the shared memory queries also use.
+        // The freeze bound keeps two frozen hot-target keys waiting per
+        // staging worker, so staging never idles for lack of work; a key past
+        // its target beyond that stays writable until staging drains. It never
+        // exceeds half the shared memory queries also use.
         let admission_defaults = AdmissionConfig {
             memory_limit_bytes: pod_memory_limit,
-            immutable_limit_bytes: geometry
-                .shard_generation_rotation_usize()
+            immutable_limit_bytes: usize::try_from(geometry.staging_target_file_size_bytes())
+                .unwrap_or(usize::MAX)
                 .saturating_mul(2)
                 .saturating_mul(scribe_workers.persistence_cpu_threads)
                 .min(pod_memory_limit / 2),
@@ -725,8 +719,7 @@ pub async fn compose_bifrost(
             ServerBootError::Scribe(
                 "Scribe publication requires the platform operator pool".to_owned(),
             )
-        })?)
-        .with_output_scratch(scribe_output_volume);
+        })?);
         #[cfg(feature = "test-support")]
         let persistence = persistence.with_test_faults(
             test_controls
@@ -807,7 +800,9 @@ pub async fn compose_bifrost(
     let forge = if roles.contains(&BifrostRuntimeRole::ForgeCoordinator)
         || roles.contains(&BifrostRuntimeRole::ForgeWorker)
     {
-        let (forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        let (mut forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        forge_config.max_plan_parallelism =
+            ForgeConfig::default_max_plan_parallelism(resource_plan.effective_cpu);
         #[cfg(feature = "test-support")]
         let forge_config = test_controls
             .as_ref()
@@ -1113,23 +1108,24 @@ pub async fn compose_bifrost(
 /// Every bound comes from values the immutable [`ResourcePlan`] already
 /// resolved, so a node cannot admit compaction work its own resource plan did
 /// not reserve. Memory is not bounded here: each rewrite charges the shared
-/// governor through its own pool. Running parallelism is twelve units per
-/// effective CPU, `RisingWave`'s Iceberg-mode compactor multiplier over its
-/// worker threads (`ceil(effective_cpu × 12)`), and waiting parallelism is
-/// four times that, so a burst of planned work queues rather than being refused
-/// while earlier plans still run. Tenant fairness is unrelated to either and
-/// stays with the SQL fair claim.
+/// governor through its own pool. Running parallelism is one unit per
+/// effective CPU (`effective_cpu.max(1)`), and waiting parallelism is roomy
+/// (`(effective_cpu × 16).max(64)`) so all `BinPack` plans of a compaction
+/// attempt fit in the pending queue without rejection while earlier plans run
+/// within the pod's CPU and memory budget. Tenant fairness is unrelated to
+/// either and stays with the SQL fair claim.
 fn forge_compaction_worker_config(
     plan: &ResourcePlan,
     forge_runtime: &ForgeRuntimeConfig,
 ) -> ForgeWorkerConfig {
-    let max_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(12))
+    let max_task_parallelism = u32::try_from(plan.effective_cpu).unwrap_or(u32::MAX).max(1);
+    let pending_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(16).max(64))
         .unwrap_or(u32::MAX)
-        .max(1);
+        .max(max_task_parallelism);
     ForgeWorkerConfig {
         per_tenant_active_cap: forge_runtime.resolved_per_tenant_active_cap(),
         max_task_parallelism,
-        pending_task_parallelism: max_task_parallelism.saturating_mul(4),
+        pending_task_parallelism,
         ..ForgeWorkerConfig::default()
     }
 }
@@ -2466,19 +2462,41 @@ mod tests {
         let forge_runtime = ForgeRuntimeConfig::default();
         let worker = super::forge_compaction_worker_config(&plan, &forge_runtime);
         assert_eq!(
-            worker.max_task_parallelism, 72,
-            "twelve per effective CPU, the Iceberg compactor multiplier"
+            worker.max_task_parallelism, 6,
+            "one parallelism unit per effective CPU"
         );
         assert_eq!(
-            worker.pending_task_parallelism, 288,
-            "four times running parallelism may wait"
+            worker.pending_task_parallelism, 96,
+            "pending queue holds (effective_cpu * 16).max(64)"
         );
         assert_eq!(worker.per_tenant_active_cap, 1);
         worker
             .validate()
             .expect("composition-derived bounds are usable");
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            3,
+            "per-plan parallelism allocates half of effective CPU clamped to 1..=8"
+        );
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 8);
+        plan.effective_cpu = 16;
+        let worker_16 = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_16.max_task_parallelism, 16);
+        assert_eq!(worker_16.pending_task_parallelism, 256);
         plan.effective_cpu = 0;
-        super::forge_compaction_worker_config(&plan, &forge_runtime)
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            1,
+            "per-plan parallelism never falls below one"
+        );
+        let worker_zero = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_zero.max_task_parallelism, 1);
+        assert_eq!(worker_zero.pending_task_parallelism, 64);
+        worker_zero
             .validate()
             .expect("running parallelism never falls below one");
 
@@ -2530,15 +2548,15 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the resolved config or interval differs from the compiled
-    /// defaults, including the 1 GiB deployment file target.
+    /// defaults, including the 2 GiB deployment file target.
     #[test]
     fn resolve_forge_config_defaults_match_compiled_defaults() {
         let (config, maintenance_interval) = resolve_forge_config(&ForgeRuntimeConfig::default());
         assert_eq!(config, ForgeConfig::default());
         assert_eq!(
             config.default_target_file_size_bytes,
-            1024 * 1024 * 1024,
-            "an unset deployment file target is 1 GiB, not Iceberg's 512 MiB"
+            2 * 1024 * 1024 * 1024,
+            "an unset deployment file target is 2 GiB, not Iceberg's 512 MiB"
         );
         assert_eq!(maintenance_interval, DEFAULT_MAINTENANCE_INTERVAL);
     }
@@ -2558,11 +2576,11 @@ mod tests {
             orphan_gc_max_list_pages: Some(64),
             orphan_gc_run_budget_secs: Some(30),
             maintenance_interval_secs: Some(45),
-            target_file_size_bytes: Some(2_147_483_648),
+            target_file_size_bytes: Some(4_294_967_296),
             ..ForgeRuntimeConfig::default()
         };
         let (config, maintenance_interval) = resolve_forge_config(&runtime);
-        assert_eq!(config.default_target_file_size_bytes, 2_147_483_648);
+        assert_eq!(config.default_target_file_size_bytes, 4_294_967_296);
         assert_eq!(config.orphan_gc_ttl, Duration::from_hours(1));
         assert_eq!(config.snapshot_retention, Duration::from_hours(12));
         assert_eq!(config.orphan_gc_max_list_pages, 64);

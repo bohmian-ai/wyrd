@@ -34,8 +34,13 @@ for crate in crates/shared/*/; do
 done
 
 # Test tooling never reaches a production package.
-deny 'wyrd-testing|wyrd-bench|mockall|wiremock|mockito' --workspace \
-  --exclude wyrd-testing --exclude wyrd-sdk-ts-testing --exclude wyrd-bench
+deny 'wyrd-testing|wyrd-capacity|wyrd-bench|mockall|wiremock|mockito' --workspace \
+  --exclude wyrd-testing --exclude wyrd-capacity --exclude wyrd-sdk-ts-testing --exclude wyrd-bench
+
+# The out-of-process capacity benchmark driver never depends on the server or
+# Bifrost engine crates, so `bench:build` compiles `wyrd-server` and `capacity`
+# in one uniform build without unifying test-support features.
+deny 'wyrd-server|vala-bifrost-redux|wyrd-gateway|wyrd-auth' -p wyrd-capacity
 
 # Client tier: contracts, clients, CLI, and SDKs stay free of server,
 # database, engine, and cloud crates.

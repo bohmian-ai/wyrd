@@ -31,22 +31,26 @@ use crate::scribe::wal::{
 const REPLAY_RECORD_OVERHEAD_BYTES: usize = 1024;
 /// Replayed state for one seal-key.
 ///
-/// The `shard_id` field carries the pod-local shard lane recorded in the WAL
-/// segment header. Replay dispatch MUST use this value rather than recomputing
-/// a shard via `shard_for`, because the routing key now includes the client
-/// `batch_id` and a re-derived key would produce the wrong lane.
+/// The `shard_id` field carries the shard recorded with the WAL records: the
+/// record's own shard in a v9 segment, the segment header's in a v8 one.
+/// Replay dispatch MUST use this value rather than recomputing a shard via
+/// `shard_for`, because the routing key includes the client `batch_id` and a
+/// re-derived key would produce the wrong shard. `wal_lane` is the segment
+/// chain the records were read from, which keys their acknowledgement fences.
 #[derive(Debug, Clone)]
 pub struct ReplayedSealKey {
     /// Original WAL stream that owns the recovered records.
     pub stream: StreamIdentity,
     /// The seal-key this state belongs to.
     pub seal_key: SealKey,
-    /// Recorded pod-local shard lane from the WAL segment header.
+    /// Shard that wrote the records.
     ///
     /// Dispatch MUST use this field for replay routing so that per-shard
     /// `synced_not_inserted` and pending-FIFO dedup state rebuild exactly
     /// where the original writes lived.
     pub shard_id: u8,
+    /// WAL lane holding the records; their batch fences carry this lane.
+    pub wal_lane: u8,
     /// Ordered list of data record payloads (Arrow IPC bytes).
     pub data_records: Vec<Vec<u8>>,
     /// Per-append metadata derived from WAL record headers.
@@ -305,16 +309,17 @@ pub(crate) fn replay_wal_directory_stream_accounted(
     } else {
         WalReader::open_directory_unfiltered(wal_dir)?
     };
-    // Key is (stream, shard_id) so that each shard's records accumulate
-    // independently with the correct shard_id threaded to ReplayedSealKey.
+    // Key is (stream, recorded shard) so that each shard's records accumulate
+    // independently, even where several shards share one WAL lane.
     let mut accumulators: HashMap<(StreamIdentity, u8), ReplayAccumulator<'_>> = HashMap::new();
 
     reader.for_each_stream_record_accounted(
         governor,
         wal,
         fences,
-        |stream, shard_id, accounted| {
+        |stream, wal_lane, accounted| {
             let (segment_path, record, payload_memory) = accounted.into_parts();
+            let shard_id = record.shard_id.unwrap_or(wal_lane);
             if cancelled.is_some_and(|cancelled| cancelled.load(Ordering::Acquire)) {
                 return Err(ScribeError::Internal {
                     detail: "WAL replay cancelled".to_owned(),
@@ -330,6 +335,7 @@ pub(crate) fn replay_wal_directory_stream_accounted(
                 entry.insert(ReplayAccumulator::new(
                     stream,
                     shard_id,
+                    wal_lane,
                     sealed_lsn_map(&shard_manifest_path(wal_dir, stream, shard_id))?,
                     governor,
                 )?);
@@ -374,10 +380,14 @@ pub(crate) fn replay_wal_directory_stream_accounted(
                 }
             }
             // A completely cursor-suppressed segment has no cohort member and can
-            // retire at EOF. Any pending/visible state remains pinned for handoff.
+            // retire at EOF. Any pending/visible state remains pinned for handoff,
+            // whichever of the lane's shards holds it.
             Ok(accumulators
-                .get(&key)
-                .is_some_and(ReplayAccumulator::segment_retirement_safe))
+                .iter()
+                .filter(|((accumulated, _), accumulator)| {
+                    *accumulated == stream && accumulator.wal_lane == wal_lane
+                })
+                .all(|(_, accumulator)| accumulator.segment_retirement_safe()))
         },
     )?;
 
@@ -450,15 +460,17 @@ fn sealed_lsn_map(manifest_path: &Path) -> Result<HashMap<String, WalLsn>, Scrib
 /// Owns the dedupe index and one bounded replay batch while the WAL reader
 /// advances. The index survives batch boundaries; decoded state does not.
 ///
-/// The `shard_id` field is the segment-header-recorded shard lane for this
-/// stream. It is threaded into every [`ReplayedSealKey`] so that replay
-/// dispatch can route back to the exact original lane without recomputing
-/// the routing key.
+/// The `shard_id` field is the recorded shard of this accumulator's records.
+/// It is threaded into every [`ReplayedSealKey`] so that replay dispatch can
+/// route back to the exact original shard without recomputing the routing
+/// key.
 struct ReplayAccumulator<'a> {
     /// WAL stream identity for the records in this accumulator.
     stream: StreamIdentity,
-    /// Recorded pod-local shard lane from the WAL segment header.
+    /// Shard that wrote this accumulator's records.
     shard_id: u8,
+    /// WAL lane the records are read from.
+    wal_lane: u8,
     /// Per-seal-key manifest watermarks below which records are skipped.
     sealed_lsn_map: HashMap<String, WalLsn>,
     /// Incomplete v8 batches retained until their terminal COMMIT is read.
@@ -486,15 +498,17 @@ struct ReplayAccumulator<'a> {
 impl<'a> ReplayAccumulator<'a> {
     /// Create an empty bounded replay batch with a zero-sized reservation.
     ///
-    /// The `shard_id` is taken from the WAL segment header and threaded into
-    /// every [`ReplayedSealKey`] so that the caller can dispatch each replayed
-    /// append back to its recorded lane.
+    /// The recorded `shard_id` and the `wal_lane` it was read from are
+    /// threaded into every [`ReplayedSealKey`] so that the caller can dispatch
+    /// each replayed append back to its recorded shard and fence it on its
+    /// lane.
     ///
     /// # Errors
     /// Returns [`ScribeError`] when the initial memory reservation fails.
     fn new(
         stream: StreamIdentity,
         shard_id: u8,
+        wal_lane: u8,
         sealed_lsn_map: HashMap<String, WalLsn>,
         governor: Option<&'a ScribeResources>,
     ) -> Result<Self, ScribeError> {
@@ -510,6 +524,7 @@ impl<'a> ReplayAccumulator<'a> {
         Ok(Self {
             stream,
             shard_id,
+            wal_lane,
             sealed_lsn_map,
             pending_batches: HashMap::new(),
             pending_memory,
@@ -694,12 +709,23 @@ impl<'a> ReplayAccumulator<'a> {
             }
             return Ok(());
         }
-        let pending = self
-            .pending_batches
-            .remove(&record.batch_id)
-            .ok_or_else(|| ScribeError::Internal {
+        let Some(pending) = self.pending_batches.remove(&record.batch_id) else {
+            // A batch whose SLICE records lived in an older WAL segment that was
+            // retired after sealing can leave its terminal COMMIT in the next
+            // surviving segment. When the shard's manifest watermark already
+            // covers `record.lsn`, every slice of that batch is durably sealed
+            // and the orphan COMMIT is safe to skip.
+            if self
+                .sealed_lsn_map
+                .values()
+                .any(|sealed| record.lsn <= *sealed)
+            {
+                return Ok(());
+            }
+            return Err(ScribeError::Internal {
                 detail: "WAL v8 COMMIT has no preceding complete slice set".to_owned(),
-            })?;
+            });
+        };
         validate_pending_batch(&pending, record, &identity)?;
         let pending_bytes = pending.memory_bytes()?;
         self.transfer_pending_to_completed(pending_bytes)?;
@@ -807,6 +833,7 @@ impl<'a> ReplayAccumulator<'a> {
                 stream: self.stream,
                 seal_key: seal_key.clone(),
                 shard_id: self.shard_id,
+                wal_lane: self.wal_lane,
                 data_records: Vec::new(),
                 append_metas: Vec::new(),
                 wal_segments: Vec::new(),
@@ -1172,8 +1199,8 @@ fn count_rows(data: &[u8]) -> usize {
 /// Merge an incoming per-shard replay state for the same seal key into the
 /// accumulated result map.
 ///
-/// When the same seal key was written across multiple shards (as is normal
-/// under batch-spread routing), this function is called once per contributing
+/// When the same seal key was written across multiple shards (as after a
+/// shard-count change), this function is called once per contributing
 /// shard. After merging, the two parallel append vectors (`data_records`,
 /// `append_metas`) are sorted by [`WalLsn`] so that the caller always
 /// observes appends in their original temporal order. Pod-global
@@ -1294,6 +1321,24 @@ mod tests {
         }
     }
 
+    /// Writes `manifest` at `path`, creating its shard directory, which a
+    /// shard whose records share the volume lane has no segments in.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the directory or manifest cannot be written.
+    fn write_shard_manifest(
+        path: std::path::PathBuf,
+        manifest: &crate::scribe::manifest::Manifest,
+    ) -> Result<(), ScribeError> {
+        if let Some(directory) = path.parent() {
+            std::fs::create_dir_all(directory).map_err(|error| ScribeError::Internal {
+                detail: error.to_string(),
+            })?;
+        }
+        crate::scribe::manifest::write_atomic(path, manifest)
+    }
+
     fn replay_key(tenant: DataTenantId) -> SealKey {
         SealKey::new(
             tenant,
@@ -1314,8 +1359,9 @@ mod tests {
             crate::scribe::embedded_scribe_resources(crate::scribe::AdmissionConfig::default());
         let baseline = resources.snapshot().expect("baseline snapshot");
         let stream = StreamIdentity::new(NodeId::generate(), WriterEpoch::new(1));
-        let mut accumulator = ReplayAccumulator::new(stream, 0, HashMap::new(), Some(&resources))
-            .expect("replay accumulator");
+        let mut accumulator =
+            ReplayAccumulator::new(stream, 0, 0, HashMap::new(), Some(&resources))
+                .expect("replay accumulator");
         let payload = resources
             .try_reserve_maintenance(MemoryCategory::Decode, 3)
             .expect("payload lease");
@@ -1392,8 +1438,8 @@ mod tests {
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&first_key, crate::scribe::wal::WalLsn::new(0));
-        crate::scribe::manifest::write_atomic(
-            shard_manifest_path(temp_dir.path(), stream, test_shard(&first_key, [1; 16])),
+        write_shard_manifest(
+            shard_manifest_path(temp_dir.path(), stream, test_shard(&first_key)),
             &manifest,
         )
         .expect("manifest");
@@ -1407,12 +1453,11 @@ mod tests {
         );
     }
 
-    /// Returns the test-routing shard lane `batch_id` of `key` is written to.
-    fn test_shard(key: &SealKey, batch_id: [u8; 16]) -> u8 {
+    /// Returns the test-routing shard lane `key` is written to.
+    fn test_shard(key: &SealKey) -> u8 {
         u8::try_from(crate::scribe::routing::shard_for(
             key.tenant,
             &key.table,
-            uuid::Uuid::from_bytes(batch_id),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("test shard lane fits the WAL header")
@@ -1420,14 +1465,15 @@ mod tests {
 
     /// One lane's watermark never hides another lane's records of the same key.
     ///
-    /// Every lane draws LSNs from the stream's shared counter, so a second
-    /// lane's earlier record of the key sits below the first lane's staged
+    /// A key's records sit on two lanes after a shard-count change. Every
+    /// lane draws LSNs from the stream's shared counter, so the other lane's
+    /// earlier record of the key sits below the first lane's staged
     /// watermark; replay must still restore it.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture cannot route two batches to distinct lanes, or
-    /// when replay drops the unstaged lane's record or restores the staged one.
+    /// Panics when replay drops the unstaged lane's record or restores the
+    /// staged one.
     #[test]
     fn replay_watermark_covers_only_its_own_shard() {
         let temp_dir = TempDir::new().expect("temp dir");
@@ -1440,16 +1486,12 @@ mod tests {
             WalConfig::default(),
         )
         .expect("writer");
-        let unstaged = [1_u8; 16];
-        let unstaged_shard = test_shard(&key, unstaged);
-        let staged = (2_u8..=u8::MAX)
-            .map(|byte| [byte; 16])
-            .find(|batch| test_shard(&key, *batch) != unstaged_shard)
-            .expect("a batch on another lane");
-        wal.append_and_commit_for_replay_test(&key, unstaged, b"unstaged")
+        let unstaged_shard = test_shard(&key);
+        let staged_shard = (unstaged_shard + 1) % 2;
+        wal.append_and_commit_on_shard_for_replay_test(&key, unstaged_shard, [1; 16], b"unstaged")
             .expect("unstaged lane append");
         let staged_lsn = wal
-            .append_and_commit_for_replay_test(&key, staged, b"staged")
+            .append_and_commit_on_shard_for_replay_test(&key, staged_shard, [2; 16], b"staged")
             .expect("staged lane append");
         let stream = crate::scribe::stream_identity::StreamIdentity::new(
             node_id,
@@ -1457,8 +1499,8 @@ mod tests {
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&key, staged_lsn);
-        crate::scribe::manifest::write_atomic(
-            shard_manifest_path(temp_dir.path(), stream, test_shard(&key, staged)),
+        write_shard_manifest(
+            shard_manifest_path(temp_dir.path(), stream, staged_shard),
             &manifest,
         )
         .expect("staged lane manifest");
@@ -1498,29 +1540,12 @@ mod tests {
                 crate::test_support::day_partition(2026, 7, day),
             )
         });
-        let mut batch_ids = Vec::new();
+        let batch_ids = [[1_u8; 16], [2; 16], [3; 16]];
         let target_shard = crate::scribe::routing::shard_for(
             tenant,
             &keys[0].table,
-            uuid::Uuid::from_bytes([0; 16]),
             crate::scribe::routing::TEST_SHARD_COUNT,
         );
-        for candidate in 0_u128..10_000 {
-            let id = uuid::Uuid::from_u128(candidate);
-            if crate::scribe::routing::shard_for(
-                tenant,
-                &keys[0].table,
-                id,
-                crate::scribe::routing::TEST_SHARD_COUNT,
-            ) == target_shard
-            {
-                batch_ids.push(*id.as_bytes());
-                if batch_ids.len() == keys.len() {
-                    break;
-                }
-            }
-        }
-        assert_eq!(batch_ids.len(), keys.len());
         let first_lsn = writer
             .append_and_commit_for_replay_test(&keys[0], batch_ids[0], b"committed-a")
             .expect("committed A");
@@ -1536,7 +1561,7 @@ mod tests {
         );
         let mut manifest = crate::scribe::manifest::Manifest::new(stream);
         manifest.update_sealed_lsn(&keys[0], first_lsn);
-        crate::scribe::manifest::write_atomic(
+        write_shard_manifest(
             shard_manifest_path(
                 temp_dir.path(),
                 stream,
@@ -2618,7 +2643,6 @@ mod tests {
         let shard_id = u8::try_from(crate::scribe::routing::shard_for(
             tenant,
             &seal_key.table,
-            uuid::Uuid::nil(),
             crate::scribe::routing::TEST_SHARD_COUNT,
         ))
         .expect("fixed shard count fits u8");

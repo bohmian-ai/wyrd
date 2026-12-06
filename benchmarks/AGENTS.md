@@ -1,7 +1,7 @@
 # benchmarks
 
 Benchmarks are opt-in experiments run by the `capacity` harness in
-`crates/wyrd/wyrd-testing`. [README.md](README.md) owns the commands, flags,
+`crates/wyrd/wyrd-capacity`. [README.md](README.md) owns the commands, flags,
 records, and readers. These rules keep every run and every reading the same,
 whoever runs it.
 
@@ -33,8 +33,8 @@ whoever runs it.
 ## Reading results
 
 - ALWAYS report an L1 sweep by pasting the Markdown table it ends with
-  verbatim (or `capacity report <sweep.json>`, which renders the same
-  table), then add interpretation in prose below it. Read a case's full
+  verbatim from its saved `summary.md` (or `capacity report <sweep.json>`,
+  which renders the same table), then add interpretation in prose below it. Read a case's full
   evidence with `capacity report <case-record.json>`.
 - Report an L2 run by pasting its `capacity report <record.json>` output.
   Compare two L2 runs with `capacity compare <before.json> <after.json>`

@@ -986,6 +986,9 @@ pub const ORACLE_IPC_FRAMING_SCRATCH_BYTES: usize = 64 * 1024;
 pub struct QueryIpcEncoder {
     /// Single per-query writer over a drainable in-memory sink.
     writer: arrow::ipc::writer::StreamWriter<Vec<u8>>,
+    /// Wire-normalized schema when execution emitted top-level `Utf8View`
+    /// columns that must be demoted back to `Utf8` on the wire.
+    wire_schema: Option<SchemaRef>,
     /// Whether the writer already emitted its end-of-stream delta.
     finished: bool,
     /// Largest single fragment this encoder has retained before handing it out.
@@ -1016,11 +1019,16 @@ impl QueryIpcEncoder {
     /// Returns [`BifrostError::QueryExecutionFailed`] when Arrow IPC rejects
     /// the output schema.
     pub fn new(schema: &SchemaRef) -> Result<(Self, QuerySchemaFrame), BifrostError> {
-        let mut writer = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), schema)
+        let wire_schema = demote_utf8_view_schema(schema);
+        let effective_schema = wire_schema.as_ref().unwrap_or(schema);
+        let schema_fingerprint =
+            hex::encode(SchemaFingerprint::from_arrow_schema(effective_schema).0);
+        let mut writer = arrow::ipc::writer::StreamWriter::try_new(Vec::new(), effective_schema)
             .map_err(|_| BifrostError::QueryExecutionFailed)?;
         let arrow_ipc_schema = std::mem::take(writer.get_mut());
         let mut encoder = Self {
             writer,
+            wire_schema,
             finished: false,
             peak_retained_ipc_bytes: 0,
         };
@@ -1028,7 +1036,7 @@ impl QueryIpcEncoder {
         Ok((
             encoder,
             QuerySchemaFrame {
-                schema_fingerprint: hex::encode(SchemaFingerprint::from_arrow_schema(schema).0),
+                schema_fingerprint,
                 arrow_ipc_schema,
             },
         ))
@@ -1054,8 +1062,15 @@ impl QueryIpcEncoder {
         if batch.num_rows() == 0 {
             return Ok(None);
         }
+        let converted;
+        let to_write = if let Some(wire_schema) = &self.wire_schema {
+            converted = demote_utf8_view_batch(batch, wire_schema)?;
+            &converted
+        } else {
+            batch
+        };
         self.writer
-            .write(batch)
+            .write(to_write)
             .map_err(|_| BifrostError::QueryExecutionFailed)?;
         let arrow_ipc_batch = std::mem::take(self.writer.get_mut());
         self.observe_retained(arrow_ipc_batch.len());
@@ -1561,6 +1576,65 @@ impl OracleQueryStream {
         })
         .await;
     }
+}
+
+/// Demotes top-level `DataType::Utf8View` fields back to `DataType::Utf8` for
+/// wire IPC compatibility, returning `None` when no conversion is needed.
+fn demote_utf8_view_schema(schema: &SchemaRef) -> Option<SchemaRef> {
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), arrow::datatypes::DataType::Utf8View))
+    {
+        return None;
+    }
+    let fields: Vec<arrow::datatypes::Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if matches!(field.data_type(), arrow::datatypes::DataType::Utf8View) {
+                arrow::datatypes::Field::new(
+                    field.name(),
+                    arrow::datatypes::DataType::Utf8,
+                    field.is_nullable(),
+                )
+                .with_metadata(field.metadata().clone())
+            } else {
+                field.as_ref().clone()
+            }
+        })
+        .collect();
+    Some(Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
+
+/// Casts top-level `Utf8View` columns in `batch` back to `Utf8` to match
+/// `wire_schema` before IPC encoding.
+fn demote_utf8_view_batch(
+    batch: &RecordBatch,
+    wire_schema: &SchemaRef,
+) -> Result<RecordBatch, BifrostError> {
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(wire_schema.fields().iter())
+        .map(|(col, field)| {
+            if col.data_type() == field.data_type() {
+                Ok(Arc::clone(col))
+            } else {
+                arrow::compute::cast(col, field.data_type())
+                    .map_err(|_| BifrostError::QueryExecutionFailed)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    RecordBatch::try_new_with_options(
+        Arc::clone(wire_schema),
+        columns,
+        &arrow::record_batch::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|_| BifrostError::QueryExecutionFailed)
 }
 
 #[cfg(test)]

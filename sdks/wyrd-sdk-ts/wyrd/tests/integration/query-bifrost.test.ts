@@ -251,7 +251,7 @@ test.for([
   {
     fault: "type mismatch",
     sql: `SELECT value + 1 AS n FROM ${LIVE_ROWS}`,
-    detail: "Cannot coerce arithmetic expression Utf8 + Int64",
+    detail: "Cannot coerce arithmetic expression Utf8View + Int64",
   },
   {
     fault: "ambiguous reference",

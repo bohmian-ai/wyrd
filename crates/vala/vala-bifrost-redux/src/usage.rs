@@ -389,7 +389,7 @@ fn add_sizes(field: &Field, array: &ArrayRef, out: &mut [u64]) -> Result<(), Str
             let width = usize::try_from(*width).map_err(|error| error.to_string())?;
             for (row, size) in out.iter_mut().enumerate() {
                 if list.is_valid(row) {
-                    let start = usize::try_from(list.value_offset(row))
+                    let start = usize::try_from(list.value_offset_at(row))
                         .map_err(|error| error.to_string())?;
                     *size += values[start..start + width].iter().sum::<u64>();
                 }

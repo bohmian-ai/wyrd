@@ -7,6 +7,60 @@ use crate::storage::error::BifrostStorageError;
 /// One mebibyte, for the Oracle cache bounds below.
 const MIB: u64 = 1024 * 1024;
 
+/// Default upper bound for the decoded-metadata cache (`512 MiB`).
+const METADATA_CACHE_DEFAULT_CAP: u64 = 512 * MIB;
+
+/// Explicit upper bound for the decoded-metadata cache (`1 GiB`).
+const METADATA_CACHE_EXPLICIT_CAP: u64 = 1024 * MIB;
+
+/// Default and explicit upper bound for the byte-range data cache (`8 GiB`).
+///
+/// Scaling `data_cache_bytes` up to `8 GiB` on large pods (defaulting to
+/// `managed_bytes / 8`, capped at `managed_bytes / 4`, and charged dynamically
+/// to the Oracle memory root) lets full-table scans on 32+ GiB pods keep hot
+/// compressed segments resident without displacing active query work.
+const DATA_CACHE_CAP: u64 = 8192 * MIB;
+
+/// Static sizing bounds for one Oracle cache ceiling.
+struct CacheBounds {
+    /// Human-readable cache name used in configuration errors.
+    name: &'static str,
+    /// Divisor of `managed_bytes` for the unconfigured default ceiling.
+    default_divisor: u64,
+    /// Divisor of `managed_bytes` for the hard maximum share.
+    max_share_divisor: u64,
+    /// Human-readable label for `max_share_divisor`.
+    max_share_label: &'static str,
+    /// Absolute ceiling for the derived default value.
+    default_cap: u64,
+    /// Absolute ceiling for an explicit operator-provided value.
+    explicit_cap: u64,
+    /// Human-readable label for `explicit_cap`.
+    explicit_cap_label: &'static str,
+}
+
+/// Sizing bounds for the decoded-metadata cache.
+const METADATA_CACHE_BOUNDS: CacheBounds = CacheBounds {
+    name: "decoded-metadata cache",
+    default_divisor: 20,
+    max_share_divisor: 8,
+    max_share_label: "an eighth",
+    default_cap: METADATA_CACHE_DEFAULT_CAP,
+    explicit_cap: METADATA_CACHE_EXPLICIT_CAP,
+    explicit_cap_label: "1GiB",
+};
+
+/// Sizing bounds for the byte-range data cache.
+const DATA_CACHE_BOUNDS: CacheBounds = CacheBounds {
+    name: "byte-range cache",
+    default_divisor: 8,
+    max_share_divisor: 4,
+    max_share_label: "a quarter",
+    default_cap: DATA_CACHE_CAP,
+    explicit_cap: DATA_CACHE_CAP,
+    explicit_cap_label: "8GiB",
+};
+
 /// The configured, still-unvalidated storage-I/O scalars.
 ///
 /// Every field is optional because every field has a defensible default, and a
@@ -29,8 +83,12 @@ pub struct BifrostStorageConfig {
     /// which for an Oracle-serving node is a share of managed memory and for
     /// every other node is nothing at all.
     pub metadata_cache_bytes: Option<u64>,
-    /// Charged-byte ceiling for cached Parquet byte ranges, resolved exactly
-    /// as `metadata_cache_bytes` is.
+    /// Charged-byte ceiling for cached object-store byte ranges and segments.
+    ///
+    /// Defaults to `managed_bytes / 8` within `32 MiB..=8 GiB` (explicit
+    /// `1 MiB..=8 GiB`), and may not exceed `managed_bytes / 4` so large
+    /// Oracle pods retain compressed column working sets while staying bounded
+    /// by the shared Oracle memory root.
     pub data_cache_bytes: Option<u64>,
 }
 
@@ -110,13 +168,13 @@ impl BifrostStoragePolicy {
             ));
         }
         let metadata_cache_bytes = Self::resolve_cache_bytes(
-            "decoded-metadata cache",
+            &METADATA_CACHE_BOUNDS,
             config.metadata_cache_bytes,
             managed_bytes,
             serves_oracle,
         )?;
         let data_cache_bytes = Self::resolve_cache_bytes(
-            "byte-range cache",
+            &DATA_CACHE_BOUNDS,
             config.data_cache_bytes,
             managed_bytes,
             serves_oracle,
@@ -131,46 +189,53 @@ impl BifrostStoragePolicy {
         })
     }
 
-    /// Resolves one Oracle cache's ceiling, named `cache` in refusals, against
+    /// Resolves one Oracle cache's ceiling, governed by `bounds`, against
     /// managed memory.
     ///
-    /// The one-eighth share is the hard rule in both directions: it caps what
-    /// an operator may ask for and what an absent value derives to, so no
-    /// configuration produces a node whose cache can crowd out its queries.
+    /// `managed_bytes / bounds.max_share_divisor` is the hard rule in both
+    /// directions: it caps what an operator may ask for and what an absent
+    /// value derives to, so no configuration produces a node whose cache can
+    /// crowd out its queries.
     ///
     /// # Errors
     /// Returns [`BifrostStorageError::InvalidConfiguration`] when a requested
-    /// ceiling is outside 1 MiB..=1 GiB, exceeds the managed-memory share, or
-    /// when an Oracle node's managed memory cannot fund the minimum cache.
+    /// ceiling is outside `1 MiB..=bounds.explicit_cap`, exceeds the
+    /// managed-memory share, or when an Oracle node's managed memory cannot
+    /// fund the minimum cache.
     fn resolve_cache_bytes(
-        cache: &str,
+        bounds: &CacheBounds,
         requested: Option<u64>,
         managed_bytes: u64,
         serves_oracle: bool,
     ) -> Result<u64, BifrostStorageError> {
         let invalid = |detail: String| BifrostStorageError::InvalidConfiguration { detail };
-        let share = managed_bytes / 8;
+        let share = managed_bytes / bounds.max_share_divisor;
         match requested {
             Some(0) => Ok(0),
             Some(bytes) => {
-                if !(MIB..=1024 * MIB).contains(&bytes) {
+                if !(MIB..=bounds.explicit_cap).contains(&bytes) {
                     return Err(invalid(format!(
-                        "{cache} must be between 1MiB and 1GiB, or zero"
+                        "{} must be between 1MiB and {}, or zero",
+                        bounds.name, bounds.explicit_cap_label
                     )));
                 }
                 if bytes > share {
                     return Err(invalid(format!(
-                        "{cache} must not exceed an eighth of managed memory"
+                        "{} must not exceed {} of managed memory",
+                        bounds.name, bounds.max_share_label
                     )));
                 }
                 Ok(bytes)
             }
             None if !serves_oracle => Ok(0),
             None => {
-                let derived = (managed_bytes / 20).clamp(32 * MIB, 512 * MIB).min(share);
+                let derived = (managed_bytes / bounds.default_divisor)
+                    .clamp(32 * MIB, bounds.default_cap)
+                    .min(share);
                 if derived < MIB {
                     return Err(invalid(format!(
-                        "managed memory cannot fund an Oracle {cache}"
+                        "managed memory cannot fund an Oracle {}",
+                        bounds.name
                     )));
                 }
                 Ok(derived)
@@ -254,10 +319,24 @@ mod tests {
         assert_eq!(defaults.max_retries(), 3);
         assert_eq!(defaults.max_retry_elapsed(), Duration::from_mins(1));
         assert_eq!(defaults.max_concurrent_requests(), 128);
-        // A twentieth of 8GiB is 409MiB, inside the 32MiB..=512MiB band and
-        // well under the one-eighth share.
+        // A twentieth of 8GiB is 409MiB (metadata) and an eighth is 1GiB (data).
         assert_eq!(defaults.metadata_cache_bytes(), managed / 20);
-        assert_eq!(defaults.data_cache_bytes(), managed / 20);
+        assert_eq!(defaults.data_cache_bytes(), managed / 8);
+
+        let pod_32gib = 31 * 1024 * MIB;
+        let medium =
+            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), pod_32gib, true)
+                .expect("a 32GiB Oracle node resolves");
+        assert_eq!(
+            medium.metadata_cache_bytes(),
+            512 * MIB,
+            "metadata cache stays capped at 512MiB on 32GiB nodes"
+        );
+        assert_eq!(
+            medium.data_cache_bytes(),
+            pod_32gib / 8,
+            "byte-range cache scales to an eighth (~3.875GiB) on 32GiB nodes"
+        );
 
         let huge =
             BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), 512 * 1024 * MIB, true)
@@ -265,8 +344,51 @@ mod tests {
         assert_eq!(
             huge.metadata_cache_bytes(),
             512 * MIB,
-            "the derived share is capped rather than growing with the node"
+            "the derived metadata cache share is capped rather than growing with the node"
         );
+        assert_eq!(
+            huge.data_cache_bytes(),
+            8192 * MIB,
+            "the derived byte-range cache share is capped at 8GiB on huge nodes"
+        );
+
+        let explicit_7gib_data = BifrostStoragePolicy::resolve(
+            BifrostStorageConfig {
+                data_cache_bytes: Some(7 * 1024 * MIB),
+                ..BifrostStorageConfig::default()
+            },
+            pod_32gib,
+            true,
+        )
+        .expect("explicit 7GiB byte-range cache resolves on a 32GiB node");
+        assert_eq!(explicit_7gib_data.data_cache_bytes(), 7 * 1024 * MIB);
+
+        let explicit_8gib_on_32gib = BifrostStoragePolicy::resolve(
+            BifrostStorageConfig {
+                data_cache_bytes: Some(8192 * MIB),
+                ..BifrostStorageConfig::default()
+            },
+            pod_32gib,
+            true,
+        );
+        assert!(
+            matches!(
+                explicit_8gib_on_32gib,
+                Err(BifrostStorageError::InvalidConfiguration { .. })
+            ),
+            "8GiB exceeds a quarter of 31GiB managed memory and must be refused"
+        );
+
+        let explicit_8gib_on_64gib = BifrostStoragePolicy::resolve(
+            BifrostStorageConfig {
+                data_cache_bytes: Some(8192 * MIB),
+                ..BifrostStorageConfig::default()
+            },
+            63 * 1024 * MIB,
+            true,
+        )
+        .expect("explicit 8GiB byte-range cache resolves on a 64GiB node");
+        assert_eq!(explicit_8gib_on_64gib.data_cache_bytes(), 8192 * MIB);
 
         let scribe_only =
             BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed, false)
@@ -295,6 +417,10 @@ mod tests {
             },
             BifrostStorageConfig {
                 data_cache_bytes: Some(MIB - 1),
+                ..BifrostStorageConfig::default()
+            },
+            BifrostStorageConfig {
+                data_cache_bytes: Some(8192 * MIB + 1),
                 ..BifrostStorageConfig::default()
             },
             BifrostStorageConfig {

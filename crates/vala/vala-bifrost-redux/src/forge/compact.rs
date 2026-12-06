@@ -26,20 +26,27 @@ use crate::storage::BifrostStorage;
 use super::Forge;
 use super::error::ForgeError;
 
+/// Default cap on per-plan compaction parallelism derived from available CPUs.
+///
+/// Caps a single `BinPack` group at 8 cores so a 16-vCPU pod runs at most two
+/// concurrent groups (`2 × 8 = 16`) with bounded per-group memory instead of
+/// oversubscribing CPUs or spill storage.
+pub const DEFAULT_MAX_PLAN_PARALLELISM_CAP: usize = 8;
+
 const DEFAULT_MAX_CONCURRENT_READS: usize = 4;
 const DEFAULT_MAX_OPEN_OPERATIONS_PER_TABLE: usize = 256;
 const DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE: usize = 256;
 /// Default small-file threshold as a percentage of a table's file target.
 ///
-/// At the 1 GiB default target this is 768 MiB: a 512 MiB staged file is
+/// At the 2 GiB default target this is 1.5 GiB: a 512 MiB staged file is
 /// selected, while a merged output that reached the target is not.
 const DEFAULT_SMALL_FILE_THRESHOLD_PERCENT: u8 = 75;
-/// Deployment-wide rewrite file target for tables that declare none: 1 GiB.
+/// Deployment-wide rewrite file target for tables that declare none: 2 GiB.
 ///
 /// Replaces Iceberg's 512 MiB writer default so every Bifrost table, built-in
 /// or registered, compacts toward the same soft target unless its own
 /// `write.target-file-size-bytes` property says otherwise.
-pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Default cap on metadata records one maintenance pass visits. Retained from
 /// the per-tick bound that previously governed every Forge pass, so a single
 /// manifest rewrite or cleanup traversal stays bounded on a fragmented table.
@@ -129,6 +136,18 @@ pub struct ForgeConfig {
     pub max_maintenance_bytes_per_tick: u64,
     /// Maximum concurrent staged-object reads during rewrite.
     pub max_concurrent_reads: usize,
+    /// Maximum input and output parallelism a single planned compaction group
+    /// may request from `iceberg-compaction-core`.
+    ///
+    /// Defaults to half of the host's portable
+    /// `std::thread::available_parallelism()` clamped to
+    /// `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (8); server boot derives it from
+    /// `ResourcePlan::effective_cpu` with the same formula so at most two
+    /// concurrent `BinPack` groups share a pod without CPU or memory
+    /// oversubscription. At planning time a [`ForgeWorker`](super::ForgeWorker)
+    /// further bounds this by its own `max_task_parallelism` so no planned
+    /// group can exceed the worker's admission budget.
+    pub max_plan_parallelism: usize,
     /// Maximum staging hints drained by one wake-up.
     pub max_hints_per_wake: usize,
     /// Maximum bounded open operations classified for one table and family.
@@ -160,6 +179,8 @@ pub struct ForgeConfig {
 impl Default for ForgeConfig {
     /// Return the production defaults for Forge maintenance limits.
     fn default() -> Self {
+        let default_cpus =
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         Self {
             lease_ttl: Duration::from_mins(15),
             iceberg_total_retry_timeout: Duration::from_mins(5),
@@ -175,6 +196,7 @@ impl Default for ForgeConfig {
             max_maintenance_items_per_tick: DEFAULT_MAX_MAINTENANCE_ITEMS_PER_TICK,
             max_maintenance_bytes_per_tick: DEFAULT_MAX_MAINTENANCE_BYTES_PER_TICK,
             max_concurrent_reads: DEFAULT_MAX_CONCURRENT_READS,
+            max_plan_parallelism: Self::default_max_plan_parallelism(default_cpus),
             max_hints_per_wake: 256,
             max_open_operations_per_table: DEFAULT_MAX_OPEN_OPERATIONS_PER_TABLE,
             max_retained_snapshots_per_table: DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE,
@@ -186,6 +208,18 @@ impl Default for ForgeConfig {
 }
 
 impl ForgeConfig {
+    /// Derives the default per-plan compaction parallelism cap for a node with
+    /// `effective_cpu` logical CPUs.
+    ///
+    /// Allocates `effective_cpu / 2` clamped into
+    /// `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (8) so small pods never fall
+    /// below one and larger pods run at most two concurrent `BinPack` groups
+    /// without oversubscribing CPUs or memory.
+    #[must_use]
+    pub fn default_max_plan_parallelism(effective_cpu: usize) -> usize {
+        (effective_cpu / 2).clamp(1, DEFAULT_MAX_PLAN_PARALLELISM_CAP)
+    }
+
     /// Validate compaction, recovery, expiry, and garbage-collection limits.
     ///
     /// # Errors
@@ -207,6 +241,7 @@ impl ForgeConfig {
             || self.max_maintenance_items_per_tick == 0
             || self.max_maintenance_bytes_per_tick == 0
             || self.max_concurrent_reads == 0
+            || self.max_plan_parallelism == 0
             || self.max_hints_per_wake == 0
             || self.max_open_operations_per_table == 0
             || self.max_retained_snapshots_per_table == 0
@@ -699,5 +734,42 @@ mod tests {
             };
             assert_eq!(config.validate().is_ok(), valid, "percent {percent}");
         }
+    }
+
+    /// The default rewrite file target is 2 GiB and the per-plan parallelism
+    /// cap defaults within `1..=8`, scales as `(effective_cpu / 2).clamp(1, 8)`,
+    /// and rejects zero.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the default target, CPU scaling, or zero validation
+    /// deviates from the documented bounds.
+    #[test]
+    fn forge_config_bounds_max_plan_parallelism() {
+        let default = ForgeConfig::default();
+        assert_eq!(DEFAULT_TARGET_FILE_SIZE_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(
+            default.default_target_file_size_bytes,
+            2 * 1024 * 1024 * 1024
+        );
+        assert!(
+            (1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP).contains(&default.max_plan_parallelism),
+            "default max_plan_parallelism must lie in 1..={DEFAULT_MAX_PLAN_PARALLELISM_CAP}"
+        );
+        assert!(default.validate().is_ok());
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(0), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(64),
+            DEFAULT_MAX_PLAN_PARALLELISM_CAP
+        );
+        let zero = ForgeConfig {
+            max_plan_parallelism: 0,
+            ..ForgeConfig::default()
+        };
+        assert!(zero.validate().is_err());
     }
 }

@@ -293,13 +293,9 @@ pub struct ScribeImpl {
     pressure_config: ScribePressureConfig,
     /// Validated geometry this Scribe booted with.
     ///
-    /// The shard owners and the persistence runtime each received their own copy
-    /// of this value at start and enforce it from there, so nothing in the
-    /// serving path reads it back. It is retained only so a scaled production
-    /// test can assert through [`Self::geometry_for_test`] that the geometry it
-    /// configured is the one the pod actually booted with, and is therefore
-    /// compiled out of a production build.
-    #[cfg(any(test, feature = "test-support"))]
+    /// The shard owners and the persistence runtime each received their own
+    /// copy at start. Admission and the pressure scan read the pod memtable
+    /// budget from this one.
     geometry: geometry::ScribeGeometry,
     /// Bounded persistence CPU lane retained for replay and seal preparation.
     persistence_cpu: ScribePersistenceCpuPool,
@@ -324,6 +320,10 @@ pub struct ScribeImpl {
     /// Wakes test-tier observers after the owner enters draining.
     #[cfg(any(test, feature = "test-support"))]
     shutdown_draining_notify: tokio::sync::Notify,
+    /// Whether [`Self::request_pressure_seal`] holds its relief, so a journey
+    /// can observe the pod at the full memtable budget.
+    #[cfg(any(test, feature = "test-support"))]
+    pressure_seals_paused: AtomicBool,
     /// False while startup WAL recovery is active or has failed.
     recovery_ready: AtomicBool,
     /// Cooperative V1 recovery cancellation observed between WAL records and phases.
@@ -639,15 +639,16 @@ impl ScribeEmbeddedConfig {
     ///
     /// # Panics
     ///
-    /// Panics when the embedded default rotation targets are not a coherent
-    /// geometry, which is a construction invariant rather than an input.
+    /// Panics when the embedded defaults are not a coherent geometry, which is
+    /// a construction invariant rather than an input.
     fn default_geometry(wal: &wal::WalWriter) -> geometry::ScribeGeometry {
-        geometry::ScribeGeometry::for_uniform_shard_rotation(
+        geometry::ScribeGeometry::for_memtable_budget(
             wal.segment_bytes(),
-            memtable::MEMTABLE_ROTATION_BYTES,
+            geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
             ScribePressureConfig::default().seal_max_age,
+            geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
         )
-        .expect("the embedded default rotation targets form a coherent geometry")
+        .expect("the embedded defaults form a coherent geometry")
     }
 }
 
@@ -1171,6 +1172,7 @@ impl ScribeImpl {
             .as_ref()
             .is_some_and(|persistence| persistence.operator_pool.is_some())
             .then(|| Arc::new(receipt_cleaner::CleanupHealth::default()));
+        let freeze_limit_bytes = config.admission.immutable_limit_bytes;
         let admission =
             AdmissionController::with_cleanup(config.admission, memory.clone(), cleanup.clone());
         let ScribeBuildConfig {
@@ -1233,8 +1235,10 @@ impl ScribeImpl {
                 wal_io: wal_io.clone(),
                 persistence: persistence.clone(),
                 control_postgres: control_postgres.clone(),
+                fence_operator: fence_operator.clone(),
                 stream,
                 memory_ownership,
+                freeze_limit_bytes,
                 hot_sources: Arc::clone(&hot_sources),
             },
             &coordination_runtime,
@@ -1265,7 +1269,6 @@ impl ScribeImpl {
             memory,
             ingest_limits,
             pressure_config: ScribePressureConfig::new(75, 50, seal_max_age),
-            #[cfg(any(test, feature = "test-support"))]
             geometry,
             hot_sources,
             tail_captures: tail_rpc::RetainedCaptures::default(),
@@ -1280,6 +1283,8 @@ impl ScribeImpl {
             ingress_observer,
             #[cfg(any(test, feature = "test-support"))]
             shutdown_draining_notify: tokio::sync::Notify::new(),
+            #[cfg(any(test, feature = "test-support"))]
+            pressure_seals_paused: AtomicBool::new(false),
             recovery_ready: AtomicBool::new(true),
             recovery_cancelled: Arc::new(AtomicBool::new(false)),
             persistence,
@@ -1356,6 +1361,7 @@ impl ScribeImpl {
             "closed",
             "invalid",
             "cleanup",
+            "memtable_budget",
         ] {
             metrics::counter!("bifrost_scribe_rejections_total", "reason" => reason).increment(0);
         }
@@ -1401,12 +1407,13 @@ impl ScribeImpl {
         std::mem::forget(temp_dir);
 
         let resources = embedded_scribe_resources(admission_config);
-        let geometry = geometry::ScribeGeometry::for_uniform_shard_rotation(
+        let geometry = geometry::ScribeGeometry::for_memtable_budget(
             wal.segment_bytes(),
-            memtable::MEMTABLE_ROTATION_BYTES,
+            geometry::DEFAULT_MEMTABLE_BUDGET_BYTES,
             ScribePressureConfig::default().seal_max_age,
+            geometry::DEFAULT_STAGING_TARGET_FILE_SIZE_BYTES,
         )
-        .expect("the static test rotation targets form a coherent geometry");
+        .expect("the static test defaults form a coherent geometry");
         Self::build(ScribeBuildConfig {
             catalog: None,
             operator,
@@ -1718,6 +1725,20 @@ impl ScribeImpl {
         self.shards.flush_all().await.map(|_| ())
     }
 
+    /// Run one committed-generation retirement pass on every shard and wait
+    /// for its physical WAL cleanup.
+    ///
+    /// The same pass the age tick starts, awaited, so a case can assert what
+    /// retirement kept without timing a background tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when a shard has stopped or cannot run the pass.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn retire_committed_for_test(&self) -> Result<(), ScribeError> {
+        self.shards.retire_committed().await
+    }
+
     /// Returns the physical schema of the Variant layout this process learned
     /// for `tenant`'s `table` at any version, or `None` while it stays cold.
     #[must_use]
@@ -1838,23 +1859,40 @@ impl ScribeImpl {
         )
     }
 
-    /// Request a coordinated pressure seal that drains ingress toward low-water.
+    /// Request a coordinated pressure seal of the largest writable keys.
     ///
-    /// This is the single definition of the flush-first hysteresis, shared by
-    /// the admission path (`Scribe::prepare_and_dispatch`) and the periodic age
-    /// scanner (`Scribe::check_age`). It is a no-op below the high-water mark;
-    /// at or above it, it selects the largest writable buckets aggregated across
-    /// all shards (shard-count-invariant, via
+    /// This is the single definition of Scribe memory pressure, shared by the
+    /// admission path and the periodic age scanner (`Scribe::check_age`). Two
+    /// Scribe-owned sources ask for release: ingress at or above its
+    /// high-water mark drains toward low-water, and writable plus frozen
+    /// memtable bytes past 7/8 of the pod memtable budget drain back to 7/8.
+    /// Frozen bytes are already on their way out, so the budget asks writable
+    /// keys only for the overage they do not cover; otherwise every tick
+    /// before persistence releases a frozen key would freeze one more. The larger request wins. It
+    /// is a no-op when neither asks. It selects the largest writable buckets
+    /// aggregated across all shards (shard-count-invariant, via
     /// [`memtable::Memtable::select_pressure_victims`]) sufficient to release
-    /// occupancy down to the low-water target, and fans a fire-and-forget flush
-    /// signal to their owners. It never blocks or busy-waits: freezing and
+    /// that many bytes, and fans a fire-and-forget flush signal to their
+    /// owners. It never blocks or busy-waits: freezing and
     /// persistence proceed asynchronously, and callers retry the reservation
     /// once (admission) or wait for the next tick (scanner).
-    fn request_pressure_seal_toward_low_water(&self) {
+    fn request_pressure_seal(&self) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.pressure_seals_paused.load(Ordering::Acquire) {
+            return;
+        }
         let snapshot = self.pressure_snapshot();
-        let Some(to_release) =
-            snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent)
-        else {
+        let ingress =
+            snapshot.pressure_release_bytes(self.pressure_config.ingress_high_water_percent);
+        let frozen = snapshot.categories[memory::MemoryCategory::Immutable as usize];
+        let budget = self
+            .geometry
+            .memtable_pressure_release_bytes(
+                snapshot.categories[memory::MemoryCategory::Active as usize].saturating_add(frozen),
+            )
+            .and_then(|over| over.checked_sub(frozen))
+            .filter(|bytes| *bytes > 0);
+        let Some(to_release) = ingress.max(budget) else {
             return;
         };
         let candidates = self
@@ -1874,10 +1912,29 @@ impl ScribeImpl {
         self.shards.request_pressure_flush(&victims);
     }
 
+    /// Stops [`Self::request_pressure_seal`] from sealing until
+    /// [`Self::resume_pressure_seals_for_test`].
+    ///
+    /// Admission still measures the budget and still refuses at the full
+    /// budget; only the relief is held, on both admission and the lifecycle
+    /// tick. A journey can then observe the pod at the full budget, which a
+    /// concurrent audit write or tick would otherwise relieve first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_pressure_seals_for_test(&self) {
+        self.pressure_seals_paused.store(true, Ordering::Release);
+    }
+
+    /// Lets [`Self::request_pressure_seal`] seal again after
+    /// [`Self::pause_pressure_seals_for_test`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn resume_pressure_seals_for_test(&self) {
+        self.pressure_seals_paused.store(false, Ordering::Release);
+    }
+
     /// Publish one coalescing lifecycle age tick to every shard owner.
     ///
     /// The ingress-pressure branch shares its hysteresis with admission through
-    /// `Scribe::request_pressure_seal_toward_low_water`: crossing the ingress
+    /// `Scribe::request_pressure_seal`: crossing the ingress
     /// high-water mark seals down toward low-water; below low-water it no-ops.
     /// The independent WAL-disk soft-pressure branch is unchanged.
     ///
@@ -1917,7 +1974,7 @@ impl ScribeImpl {
             emit_memtable_gauges(&stats);
         }
         self.shards.request_expired_flush(now);
-        self.request_pressure_seal_toward_low_water();
+        self.request_pressure_seal();
     }
 
     /// Return the current admission, lane, and shard health metrics.
@@ -2148,10 +2205,6 @@ mod constructor_rotation_tests {
         .expect("embedded Scribe");
         assert_eq!(wal.segment_bytes(), segment_bytes);
         assert_eq!(
-            scribe.shards.rotation_thresholds_for_test(),
-            (segment_bytes, memtable::MEMTABLE_ROTATION_BYTES)
-        );
-        assert_eq!(
             scribe.pressure_config.seal_max_age,
             ScribePressureConfig::default().seal_max_age
         );
@@ -2205,22 +2258,21 @@ mod constructor_rotation_tests {
                 resources,
                 staging_file_publisher: None,
                 geometry_for_test: Some(
-                    geometry::ScribeGeometry::for_uniform_shard_rotation(
+                    geometry::ScribeGeometry::for_memtable_budget(
                         segment_bytes,
                         memtable_bytes,
                         max_age,
+                        scaled_target_bytes,
                     )
-                    .expect("nondefault geometry")
-                    .with_staging_target_file_size_bytes(scaled_target_bytes)
-                    .expect("scaled assembled-object target"),
+                    .expect("nondefault geometry"),
                 ),
             },
         )
         .with_ingest_limits_for_test(ingest_limits);
 
         assert_eq!(
-            scribe.shards.rotation_thresholds_for_test(),
-            (segment_bytes, memtable_bytes)
+            scribe.geometry_for_test().wal_segment_bytes(),
+            segment_bytes
         );
         assert_eq!(scribe.pressure_config.seal_max_age, max_age);
         assert_eq!(
@@ -2638,17 +2690,35 @@ impl ScribeImpl {
 
     /// Freezes every active bucket and waits until each is a durable staged member.
     ///
-    /// This is the first half of [`Self::flush_staged`] taken on its own: it
-    /// publishes nothing, so a caller can read rows served by staged runs
-    /// before anything publishes them. Shards freeze one after another, so only
-    /// rows acknowledged before the call are guaranteed to move. Returns the
-    /// writable rows it froze.
+    /// This is the freeze of [`Self::flush_staged`] taken on its own, under a
+    /// staging hold ([`crate::scribe::staging_runtime::ScribeStagingRuntime::hold_staging`]):
+    /// every generation it freezes stages as a member, even one at or above
+    /// the direct-publication floor, so it publishes nothing and a caller can
+    /// read rows served by staged runs before anything publishes them. Shards
+    /// freeze one after another, so only rows acknowledged before the call are
+    /// guaranteed to move. Returns the writable rows it froze.
     ///
     /// # Errors
     ///
     /// Returns [`ScribeError`] when a shard cannot freeze its writable
     /// generations; those rows stay appendable and WAL-authoritative.
     pub async fn stage_writable(&self) -> Result<usize, ScribeError> {
+        let staging = self
+            .persistence
+            .as_ref()
+            .and_then(|persistence| persistence.staging_runtime());
+        let _held = staging.as_deref().map(|staging| staging.hold_staging());
+        self.freeze_writable().await
+    }
+
+    /// Freezes every active bucket and waits until each is durable: a staged
+    /// member, or a direct claim once it reaches the direct floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when a shard cannot freeze its writable
+    /// generations; those rows stay appendable and WAL-authoritative.
+    async fn freeze_writable(&self) -> Result<usize, ScribeError> {
         let rows = self.shards.flush_all().await?;
         self.shards.drain().await;
         if let Some(persistence) = &self.persistence {
@@ -2680,7 +2750,7 @@ impl ScribeImpl {
     /// retirement pass. Members that did not publish stay durable and staged
     /// and the WAL stays authoritative for their rows, so the caller may retry.
     pub async fn flush_staged(&self) -> Result<usize, ScribeError> {
-        self.stage_writable().await?;
+        self.freeze_writable().await?;
         let Some(persistence) = &self.persistence else {
             return Ok(0);
         };
@@ -2720,17 +2790,21 @@ impl ScribeImpl {
             });
         }
         if let Some(persistence) = &self.persistence {
-            let restored = persistence.restore_staging().await?;
+            // Publications reconcile first: a direct claim that crashed after
+            // its manifest became durable is settled by whether that
+            // publication committed, which staging recovery must know before
+            // it decides the claim's WAL range.
+            let reconciled = persistence.recover_staged_publications().await?;
+            tracing::debug!(
+                recovered = reconciled.len(),
+                stream = %self.stream,
+                "Scribe staged publications reconciled before WAL replay"
+            );
+            let restored = persistence.restore_staging(&reconciled).await?;
             tracing::debug!(
                 restored,
                 stream = %self.stream,
                 "Scribe staged members restored before WAL replay"
-            );
-            let recovered = persistence.recover_staged_publications().await?;
-            tracing::debug!(
-                recovered,
-                stream = %self.stream,
-                "Scribe staged publications reconciled before WAL replay"
             );
             persistence.restore_publication_revisions().await?;
             let emitter_ready = self

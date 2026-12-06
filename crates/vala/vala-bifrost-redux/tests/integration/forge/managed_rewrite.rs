@@ -20,8 +20,7 @@ use arrow::datatypes::{DataType, Field, Int64Type, Schema as ArrowSchema};
 use arrow::util::display::array_value_to_string;
 use futures_util::TryStreamExt as _;
 use iceberg::metadata_columns::{
-    RESERVED_COL_NAME_FILE, RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-    RESERVED_COL_NAME_ROW_ID,
+    RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER, RESERVED_COL_NAME_ROW_ID,
 };
 use iceberg::spec::{DataContentType, DataFile, FormatVersion, ManifestContentType, Operation};
 use iceberg::table::Table;
@@ -719,7 +718,7 @@ async fn managed_rewrite_scaled_geometry_has_no_legacy_file_or_group_ceiling() {
     let properties = table.metadata().properties();
     assert_eq!(
         properties.get("write.target-file-size-bytes"),
-        Some(&(1024_u64 * 1024 * 1024).to_string()),
+        Some(&(2 * 1024_u64 * 1024 * 1024).to_string()),
         "the fixture table persists the resolved deployment target, not a legacy ceiling"
     );
 
@@ -1171,10 +1170,11 @@ impl LineageTable {
 
     /// Scans every live row with its hidden lineage and current file.
     ///
-    /// The scan asks the fork reader for both reserved columns and `_file`
-    /// beside the key column, which is the resolution any reader of the table
-    /// gets: a physical value when a rewrite wrote one, otherwise the value
-    /// inherited from the file's `first_row_id` and data sequence number.
+    /// Resolves both reserved v3 lineage columns (`_row_id` and
+    /// `_last_updated_sequence_number`) beside the key column across both
+    /// Parquet and Vortex data files: a physical non-null value when a rewrite
+    /// wrote one, otherwise the value inherited from the manifest task's
+    /// `first_row_id` + row ordinal and data sequence number.
     ///
     /// # Panics
     ///
@@ -1185,50 +1185,137 @@ impl LineageTable {
         if table.metadata().current_snapshot().is_none() {
             return rows;
         }
-        let batches: Vec<RecordBatch> = table
+        let tasks: Vec<iceberg::scan::FileScanTask> = table
             .scan()
-            .select([
-                self.key_column,
-                RESERVED_COL_NAME_ROW_ID,
-                RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-                RESERVED_COL_NAME_FILE,
-            ])
             .build()
             .expect("lineage scan builds")
-            .to_arrow()
+            .plan_files()
             .await
-            .expect("lineage scan starts")
+            .expect("lineage plan starts")
             .try_collect()
             .await
-            .expect("lineage scan reads");
-        for batch in &batches {
-            let lineage_column = |name: &str, to: &DataType| {
-                let column = batch
-                    .column_by_name(name)
-                    .unwrap_or_else(|| panic!("the scan returns {name}"));
-                let values = cast(column, to).expect("lineage values cast");
-                assert_eq!(values.null_count(), 0, "every live row carries {name}");
-                values
+            .expect("lineage plan reads");
+        for task in tasks {
+            let mut deleted_positions = BTreeSet::new();
+            for delete in &task.deletes {
+                assert_eq!(
+                    delete.file_type,
+                    iceberg::spec::DataContentType::PositionDeletes,
+                    "lineage test only expects position deletes"
+                );
+                let delete_bytes = table
+                    .file_io()
+                    .new_input(&delete.file_path)
+                    .expect("position delete input")
+                    .read()
+                    .await
+                    .expect("position delete bytes");
+                let delete_batches: Vec<RecordBatch> =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                        delete_bytes,
+                    )
+                    .expect("position delete parquet")
+                    .build()
+                    .expect("position delete reader")
+                    .collect::<Result<_, _>>()
+                    .expect("position delete batches");
+                for batch in &delete_batches {
+                    let paths = cast(
+                        batch
+                            .column_by_name("file_path")
+                            .expect("delete file_path column"),
+                        &DataType::Utf8,
+                    )
+                    .expect("file_path casts");
+                    let paths = paths.as_string::<i32>();
+                    let positions = batch
+                        .column_by_name("pos")
+                        .expect("delete pos column")
+                        .as_primitive::<Int64Type>();
+                    for row in 0..batch.num_rows() {
+                        if paths.value(row) == task.data_file_path {
+                            deleted_positions.insert(positions.value(row));
+                        }
+                    }
+                }
+            }
+
+            let data_bytes = table
+                .file_io()
+                .new_input(&task.data_file_path)
+                .expect("data file input")
+                .read()
+                .await
+                .expect("data file bytes");
+            let batches: Vec<RecordBatch> = if task.data_file_format
+                == iceberg::spec::DataFileFormat::Vortex
+            {
+                tokio::task::spawn_blocking(move || {
+                    let mut tmp = tempfile::NamedTempFile::new().expect("temp vortex file");
+                    std::io::Write::write_all(&mut tmp, &data_bytes)
+                        .expect("write temp vortex file");
+                    let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(tmp.path())
+                        .expect("lineage data file is sealed Vortex");
+                    run.into_batches(None, 8_192)
+                        .expect("lineage Vortex reader")
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("lineage Vortex batches")
+                })
+                .await
+                .expect("join lineage Vortex reader")
+            } else {
+                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(data_bytes)
+                    .expect("lineage data file is Parquet")
+                    .build()
+                    .expect("lineage Parquet reader")
+                    .collect::<Result<_, _>>()
+                    .expect("lineage Parquet batches")
             };
-            let row_ids = lineage_column(RESERVED_COL_NAME_ROW_ID, &DataType::Int64);
-            let sequences = lineage_column(
-                RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER,
-                &DataType::Int64,
-            );
-            let files = lineage_column(RESERVED_COL_NAME_FILE, &DataType::Utf8);
-            let row_ids = row_ids.as_primitive::<Int64Type>();
-            let sequences = sequences.as_primitive::<Int64Type>();
-            let files = files.as_string::<i32>();
-            let keys = batch
-                .column_by_name(self.key_column)
-                .expect("the scan returns the key column");
-            for row in 0..batch.num_rows() {
-                let live = LiveRow {
-                    key: array_value_to_string(keys, row).expect("key renders"),
-                    row_id: row_ids.value(row),
-                    last_updated_sequence_number: sequences.value(row),
-                };
-                rows.push((live, files.value(row).to_owned()));
+
+            let mut row_pos: i64 = 0;
+            let inherited_seq = task.data_sequence_number.unwrap_or(task.sequence_number);
+            for batch in &batches {
+                let physical_row_ids = batch.column_by_name(RESERVED_COL_NAME_ROW_ID).map(|col| {
+                    cast(col, &DataType::Int64).expect("physical _row_id casts to Int64")
+                });
+                let physical_seqs = batch
+                    .column_by_name(RESERVED_COL_NAME_LAST_UPDATED_SEQUENCE_NUMBER)
+                    .map(|col| {
+                        cast(col, &DataType::Int64)
+                            .expect("physical _last_updated_sequence_number casts to Int64")
+                    });
+                let keys = batch
+                    .column_by_name(self.key_column)
+                    .expect("the scan returns the key column");
+                for row in 0..batch.num_rows() {
+                    let current_pos = row_pos;
+                    row_pos += 1;
+                    if deleted_positions.contains(&current_pos) {
+                        continue;
+                    }
+                    let row_id = physical_row_ids
+                        .as_ref()
+                        .and_then(|col| {
+                            let arr = col.as_primitive::<Int64Type>();
+                            (!arr.is_null(row)).then(|| arr.value(row))
+                        })
+                        .unwrap_or_else(|| {
+                            task.first_row_id.expect("v3 file carries first_row_id") + current_pos
+                        });
+                    let last_updated_sequence_number = physical_seqs
+                        .as_ref()
+                        .and_then(|col| {
+                            let arr = col.as_primitive::<Int64Type>();
+                            (!arr.is_null(row)).then(|| arr.value(row))
+                        })
+                        .unwrap_or(inherited_seq);
+                    let live = LiveRow {
+                        key: array_value_to_string(keys, row).expect("key renders"),
+                        row_id,
+                        last_updated_sequence_number,
+                    };
+                    rows.push((live, task.data_file_path.clone()));
+                }
             }
         }
         rows
@@ -1788,25 +1875,32 @@ async fn assert_per_file_layouts(
     assert_eq!(&rows, expected, "{read} objects keep every logical row");
 }
 
-/// Reads every live row of the table through the Iceberg reader.
+/// Reads every live row of the table from its current Iceberg snapshot.
 ///
 /// # Panics
 ///
 /// Panics when the scan fails.
 async fn published_rows(promoted: &PromotedRewriteFixture) -> BTreeSet<(i64, String)> {
-    let batches: Vec<RecordBatch> = promoted
+    let tasks: Vec<iceberg::scan::FileScanTask> = promoted
         .load_table()
         .await
         .scan()
-        .select(["value", "v", "events"])
         .build()
         .expect("published scan builds")
-        .to_arrow()
+        .plan_files()
         .await
-        .expect("published scan starts")
+        .expect("published plan starts")
         .try_collect()
         .await
-        .expect("published scan reads");
+        .expect("published plan reads");
+    let mut batches = Vec::new();
+    for task in tasks {
+        assert!(
+            task.deletes.is_empty(),
+            "published_rows fixture expects no delete files"
+        );
+        batches.extend(promoted.object_batches(&task.data_file_path).await);
+    }
     logical_rows(&batches)
 }
 

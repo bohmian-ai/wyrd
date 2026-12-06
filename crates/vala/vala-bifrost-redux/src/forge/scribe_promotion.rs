@@ -365,7 +365,7 @@ fn validate_promoted_object(
         });
     }
 
-    let footer = crate::parquet::PromotedObjectFooter::decode(
+    let footer = crate::vortex::promoted_object::PromotedObjectFooter::decode(
         bytes,
         &record.object_key,
         std::slice::from_ref(&definition.schema),

@@ -10,6 +10,7 @@ use std::error::Error;
 use std::fmt;
 #[cfg(test)]
 use std::fs::File;
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,35 +22,36 @@ use arrow::datatypes::Field;
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
+#[cfg(test)]
 use bytes::Bytes;
 use datafusion::catalog::Session;
-use datafusion::common::config::TableParquetOptions;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::{Transformed, TransformedResult as _, TreeNode as _};
 use datafusion::common::{Statistics, plan_err};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::listing::PartitionedFile;
-use datafusion::datasource::physical_plan::parquet::metadata::{
-    CachedParquetMetaData, DFParquetMetadata,
-};
+#[cfg(test)]
+use datafusion::datasource::physical_plan::ParquetSource;
+#[cfg(test)]
 use datafusion::datasource::physical_plan::parquet::{
     CachedParquetFileReaderFactory, DefaultParquetFileReaderFactory, ParquetFileReaderFactory,
 };
 use datafusion::datasource::physical_plan::{
-    FileGroup, FileScanConfig, FileScanConfigBuilder, ParquetSource,
+    FileGroup, FileScanConfig, FileScanConfigBuilder, FileSource,
 };
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::object_store::local::LocalFileSystem;
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::joins::{HashJoinExec, SortMergeJoinExec};
+#[cfg(test)]
+use datafusion::physical_plan::metrics::{Count, MetricType};
 use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricValue, MetricsSet,
+    ExecutionPlanMetricsSet, MetricBuilder, MetricValue, MetricsSet,
 };
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
@@ -59,24 +61,34 @@ use datafusion_distributed::{
     DistributedLeafExec, WorkerPlanRewriteEvent, WorkerPlanRewriteEventResponse,
     WorkerPlanRewriteHandler,
 };
+#[cfg(test)]
 use futures_util::FutureExt;
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt as _, TryStreamExt as _};
+#[cfg(test)]
 use futures_util::future::BoxFuture;
 use iceberg::scan::FileScanTask;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use iceberg_datafusion::physical_plan::IcebergTableScan;
+#[cfg(test)]
 use object_store::{ObjectStore, ObjectStoreExt as _};
+#[cfg(test)]
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
+#[cfg(test)]
 use parquet::arrow::async_reader::AsyncFileReader;
+#[cfg(test)]
 use parquet::errors::ParquetError;
+#[cfg(test)]
 use parquet::file::metadata::ParquetMetaData;
+use vortex_datafusion::VortexSource;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::BifrostError;
 
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::catalog::{TimeAxis, TimePrecision};
 use crate::scribe::hot_source::StagedSourceLease;
-use crate::storage::{RangeCache, error_chain_contains_not_found};
+#[cfg(test)]
+use crate::storage::RangeCache;
+use crate::storage::error_chain_contains_not_found;
 use wyrd_spec::vala::api::{QueryClass, WorkerScanStats};
 
 use super::live::LiveScribeExec;
@@ -99,36 +111,76 @@ pub fn remote_partition_attempts_for_test() -> u64 {
     REMOTE_PARTITION_ATTEMPTS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Reads one `DataFusion` Parquet scan's pruning metrics as
-/// [`PruningEvidence`].
+/// Extracts pruning evidence, output rows, and scanned bytes from one scan's
+/// `MetricsSet` in a single pass.
 ///
 /// `DataFusion` records every row group it considers as either pruned or
-/// matched by statistics, then, of those statistics kept, as pruned or matched
-/// by Bloom filters; with no predicate both stages record every group as
-/// matched. The groups read are therefore the Bloom stage's matches. Files
-/// its `FilePruner` skipped before opening them are counted per file by
-/// [`files_pruned`], so a planned file count can be reduced to the files opened.
-fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
-    let pruning = |name: &str| match metrics.sum_by_name(name) {
-        Some(MetricValue::PruningMetrics {
-            pruning_metrics, ..
-        }) => (
-            pruning_metrics.pruned() as u64,
-            pruning_metrics.matched() as u64,
-        ),
-        _ => (0, 0),
-    };
+/// matched by statistics; with no predicate every group is matched. The Bloom
+/// stage then records only the statistics-kept groups it actually evaluated,
+/// skipping groups statistics fully matched and groups without a loaded Bloom
+/// filter. The groups read are therefore the statistics matches less the
+/// Bloom-pruned groups. Files its `FilePruner` skipped before opening them are
+/// counted per file by [`files_pruned`], so a planned file count can be reduced
+/// to the files opened.
+fn fold_scan_metrics(metrics: &MetricsSet) -> (PruningEvidence, Option<u64>, Option<u64>) {
     let files_pruned = files_pruned(metrics);
-    let (statistics_pruned, _) = pruning("row_groups_pruned_statistics");
-    let (bloom_pruned, bloom_matched) = pruning("row_groups_pruned_bloom_filter");
-    let (page_rows_pruned, _) = pruning("page_index_rows_pruned");
-    PruningEvidence {
-        files_pruned,
-        row_groups_scanned: bloom_matched,
-        row_groups_pruned: statistics_pruned.saturating_add(bloom_pruned),
-        row_groups_pruned_bloom: bloom_pruned,
-        rows_pruned_page_index: page_rows_pruned,
+    let mut statistics_pruned = 0_u64;
+    let mut statistics_matched = 0_u64;
+    let mut bloom_pruned = 0_u64;
+    let mut page_rows_pruned = 0_u64;
+    let mut output_rows: Option<u64> = None;
+    let mut bytes_scanned: Option<u64> = None;
+
+    for metric in metrics.iter() {
+        match metric.value() {
+            MetricValue::PruningMetrics {
+                name,
+                pruning_metrics,
+            } => match name.as_ref() {
+                "row_groups_pruned_statistics" => {
+                    statistics_pruned =
+                        statistics_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                    statistics_matched =
+                        statistics_matched.saturating_add(pruning_metrics.matched() as u64);
+                }
+                "row_groups_pruned_bloom_filter" => {
+                    bloom_pruned = bloom_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                }
+                "page_index_rows_pruned" => {
+                    page_rows_pruned =
+                        page_rows_pruned.saturating_add(pruning_metrics.pruned() as u64);
+                }
+                _ => {}
+            },
+            MetricValue::OutputRows(count) => {
+                output_rows = Some(
+                    output_rows
+                        .unwrap_or(0)
+                        .saturating_add(count.value() as u64),
+                );
+            }
+            MetricValue::Count { name, count } if name.as_ref() == "bytes_scanned" => {
+                bytes_scanned = Some(
+                    bytes_scanned
+                        .unwrap_or(0)
+                        .saturating_add(count.value() as u64),
+                );
+            }
+            _ => {}
+        }
     }
+
+    (
+        PruningEvidence {
+            files_pruned,
+            row_groups_scanned: statistics_matched.saturating_sub(bloom_pruned),
+            row_groups_pruned: statistics_pruned.saturating_add(bloom_pruned),
+            row_groups_pruned_bloom: bloom_pruned,
+            rows_pruned_page_index: page_rows_pruned,
+        },
+        output_rows,
+        bytes_scanned,
+    )
 }
 
 /// Counts the files of one scan its `FilePruner` skipped, per file.
@@ -164,6 +216,12 @@ fn files_pruned(metrics: &MetricsSet) -> u64 {
         *opened.entry(file.value()).or_default() |= recorded;
     }
     opened.values().filter(|opened| !**opened).count() as u64
+}
+
+/// Returns only the [`PruningEvidence`] component extracted by
+/// [`fold_scan_metrics`] for one `DataFusion` scan's `MetricsSet`.
+fn parquet_pruning(metrics: &MetricsSet) -> PruningEvidence {
+    fold_scan_metrics(metrics).0
 }
 
 /// Per-mechanism row-group and page pruning evidence of one or more scans.
@@ -367,16 +425,15 @@ impl OracleQueryScanStats {
         let mut rows: Option<u64> = None;
         for metrics in &self.physical_metrics {
             let metrics = metrics.clone_inner();
-            self.pruning.add(parquet_pruning(&metrics));
-            if let Some(output) = metrics.output_rows() {
-                rows = Some(rows.unwrap_or(0).saturating_add(output as u64));
+            let (pruning, output, scanned) = fold_scan_metrics(&metrics);
+            self.pruning.add(pruning);
+            if let Some(output) = output {
+                rows = Some(rows.unwrap_or(0).saturating_add(output));
             }
-            let Some(MetricValue::Count { count, .. }) = metrics.sum_by_name("bytes_scanned")
-            else {
-                continue;
-            };
-            available = true;
-            total = total.saturating_add(count.value() as u64);
+            if let Some(scanned) = scanned {
+                available = true;
+                total = total.saturating_add(scanned);
+            }
         }
         if available {
             self.physical_bytes_scanned = Some(total);
@@ -398,6 +455,26 @@ impl OracleQueryScanStats {
         self.files_scanned = self.files_scanned.saturating_sub(self.pruning.files_pruned);
     }
 
+    /// Records partition count, planned file paths, and optional local metrics
+    /// from one [`FileScanConfig`].
+    fn record_file_scan_config(config: &FileScanConfig, local_metrics: bool, stats: &mut Self) {
+        stats.partitions_scanned = stats
+            .partitions_scanned
+            .saturating_add(config.file_groups.len() as u64);
+        stats.planned_files.extend(
+            config
+                .file_groups
+                .iter()
+                .flat_map(FileGroup::iter)
+                .map(|file| file.object_meta.location.clone()),
+        );
+        if local_metrics {
+            stats
+                .physical_metrics
+                .push(config.file_source.metrics().clone());
+        }
+    }
+
     /// Visits each physical node exactly once, accumulating leaf scan evidence.
     ///
     /// A network boundary returns its stage plan as a child, and a split leaf
@@ -410,21 +487,10 @@ impl OracleQueryScanStats {
         if let Some(source) = plan.downcast_ref::<DataSourceExec>()
             && let Some(config) = source.data_source().downcast_ref::<FileScanConfig>()
         {
-            stats.partitions_scanned = stats
-                .partitions_scanned
-                .saturating_add(config.file_groups.len() as u64);
-            stats.planned_files.extend(
-                config
-                    .file_groups
-                    .iter()
-                    .flat_map(FileGroup::iter)
-                    .map(|file| file.object_meta.location.clone()),
-            );
-            if local_metrics {
-                stats
-                    .physical_metrics
-                    .push(config.file_source.metrics().clone());
-            }
+            Self::record_file_scan_config(config, local_metrics, stats);
+        }
+        if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
         if let Some(source) = plan.downcast_ref::<LiveScribeExec>() {
             stats.remote_handles.push(Arc::clone(source.scan_metrics()));
@@ -689,8 +755,8 @@ fn sum_named_count(metrics: &MetricsSet, name: &str) -> Option<u64> {
 /// it is a separate production decision with its own evidence requirements.
 ///
 /// This owner therefore exposes the fact the journey actually needs — which
-/// columns the signed closure handed to each Parquet scan, published or hot,
-/// as [`hot_parquet_scan`] builds it — without changing
+/// columns the signed closure handed to each file scan, published or hot,
+/// as [`hot_file_scan`] builds it — without changing
 /// what any metric means and without adding production logging. It exists only
 /// under `test-support`; the production build has no recorder and no call site.
 #[cfg(feature = "test-support")]
@@ -723,7 +789,7 @@ pub mod iceberg_projection_probe {
             .unwrap_or_default()
     }
 
-    /// Records one Parquet scan's closure as the scan is built.
+    /// Records one file scan's closure as the scan is built.
     pub(super) fn record(projection: Option<&[String]>) {
         if let Ok(mut observed) = OBSERVED.lock() {
             observed.push(projection.map(<[String]>::to_vec));
@@ -762,6 +828,7 @@ where
     }
 }
 
+#[cfg(test)]
 /// Proves one scanned object's footer names the authenticated tenant.
 ///
 /// This is the one tenant check of the shared Parquet scan: published Iceberg
@@ -822,6 +889,7 @@ pub(crate) fn is_stale_iceberg_object_error(error: &DataFusionError) -> bool {
     false
 }
 
+#[cfg(test)]
 /// Opens every object an Oracle Parquet scan reads through `DataFusion`'s own
 /// reader factory, and proves each footer's tenant before a row is decoded.
 ///
@@ -840,6 +908,7 @@ struct TenantParquetReaderFactory {
     ranges: Option<(Arc<RangeCache>, Arc<dyn ObjectStore>)>,
 }
 
+#[cfg(test)]
 impl ParquetFileReaderFactory for TenantParquetReaderFactory {
     /// Opens `file` through the inner factory behind the tenant check.
     ///
@@ -873,6 +942,7 @@ impl ParquetFileReaderFactory for TenantParquetReaderFactory {
     }
 }
 
+#[cfg(test)]
 /// One opened object whose footer is tenant-proved when it is loaded.
 struct TenantParquetReader {
     /// `DataFusion`'s reader for the object.
@@ -884,6 +954,7 @@ struct TenantParquetReader {
     ranges: Option<CachedRanges>,
 }
 
+#[cfg(test)]
 /// One warehouse object's reads through the node's byte-range cache.
 ///
 /// A cache hit reads no store, so this keeps the two things a store read
@@ -904,6 +975,7 @@ struct CachedRanges {
     present: bool,
 }
 
+#[cfg(test)]
 impl CachedRanges {
     /// Returns the cached bytes of `range`, counting them as scanned, once
     /// the object is confirmed to exist.
@@ -928,6 +1000,7 @@ impl CachedRanges {
     }
 }
 
+#[cfg(test)]
 /// Marks a read failure caused by a vanished object as stale.
 ///
 /// A pinned cut can name an object that Forge removed after the cut was
@@ -944,6 +1017,19 @@ fn mark_stale(error: ParquetError) -> ParquetError {
     }
 }
 
+/// Marks a Vortex read failure caused by a vanished object as stale, as
+/// [`mark_stale`] does for a Parquet read.
+pub(super) fn mark_vortex_stale(error: vortex::error::VortexError) -> vortex::error::VortexError {
+    if error_chain_contains_not_found(&error) {
+        vortex::error::VortexError::external(OracleIcebergStaleObject {
+            source: Box::new(error),
+        })
+    } else {
+        error
+    }
+}
+
+#[cfg(test)]
 impl AsyncFileReader for TenantParquetReader {
     /// Reads one byte range from the range cache, else through the inner
     /// reader, caching what it read.
@@ -964,9 +1050,11 @@ impl AsyncFileReader for TenantParquetReader {
                 .get_bytes(range.clone())
                 .await
                 .map_err(mark_stale)?;
-            if let Some(ranges) = &self.ranges {
-                ranges.cache.put(&ranges.path, range, &bytes);
-            }
+            let bytes = if let Some(ranges) = &self.ranges {
+                ranges.cache.put(&ranges.path, range, bytes)
+            } else {
+                bytes
+            };
             Ok(bytes)
         }
         .boxed()
@@ -1012,7 +1100,7 @@ impl AsyncFileReader for TenantParquetReader {
                             "the object store returned fewer byte ranges than requested".to_owned(),
                         )
                     })?;
-                    cached.cache.put(&cached.path, range, &bytes);
+                    let bytes = cached.cache.put(&cached.path, range, bytes);
                     *slot = Some(bytes);
                 }
             }
@@ -1045,15 +1133,15 @@ impl AsyncFileReader for TenantParquetReader {
     }
 }
 
-/// Reads a tenant's warehouse Parquet objects through the node's object store,
-/// proving every footer's tenant before a row is decoded.
+/// Reads a tenant's warehouse objects through the node's object store,
+/// proving every file's tenant before a row is decoded.
 ///
-/// The leader's own scans take their reader factory from here. A distributed
-/// stage reaches a worker as plain `DataFusion` protobuf, which carries the
-/// scan but never its reader factory, so the decoded scan would read through
-/// the default factory and skip the proof; [`Self::bind`] restores the same
-/// factory there through upstream's [`WorkerPlanRewriteHandler`] seam. A footer
-/// is therefore proved identically wherever its scan runs.
+/// A distributed stage reaches a worker as protobuf, which carries the scan
+/// but never its reads, so the decoded scan would read without the proof;
+/// [`Self::bind`] restores the reads the leader composed through upstream's
+/// [`WorkerPlanRewriteHandler`] seam: [`super::vortex_scan::vortex_source`]'s
+/// for a Vortex scan, this tenant's Parquet reader factory for a Parquet
+/// scan. A file is therefore proved identically wherever its scan runs.
 #[derive(Debug)]
 pub(crate) struct TenantWarehouseReads {
     /// The node's warehouse store and footer cache.
@@ -1070,7 +1158,9 @@ impl TenantWarehouseReads {
 
     /// Builds `DataFusion`'s warehouse reader factory — footer-cached when the
     /// node has a footer cache — behind the tenant proof and the node's
-    /// byte-range cache, when it has one.
+    /// byte-range cache, when it has one. Only the Parquet reference scan
+    /// tests read through it.
+    #[cfg(test)]
     fn reader_factory(&self) -> Arc<dyn ParquetFileReaderFactory> {
         let store = Arc::clone(self.objects.storage().objects());
         let inner: Arc<dyn ParquetFileReaderFactory> = match self.objects.storage().metadata_cache()
@@ -1094,17 +1184,16 @@ impl TenantWarehouseReads {
     }
 
     /// Rebinds every file scan in a decoded stage plan to this tenant's
-    /// warehouse reader factory.
+    /// warehouse reads.
     ///
-    /// Only the scan's reader factory changes; its files, projection,
-    /// predicate, and partitioning are the ones the coordinator planned.
+    /// Only the scan's reads change; its files, projection, predicates, and
+    /// partitioning are the ones the coordinator planned.
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` plan error when a file scan is not a Parquet
-    /// scan of warehouse-relative paths, the only file scan Oracle plans.
+    /// Returns a `DataFusion` plan error when a file scan is not a Vortex scan
+    /// of warehouse-relative paths, the only file scan Oracle plans.
     fn bind(&self, plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        let factory = self.reader_factory();
         plan.transform_up(|node| {
             let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
                 return Ok(Transformed::no(node));
@@ -1112,18 +1201,15 @@ impl TenantWarehouseReads {
             let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>() else {
                 return Ok(Transformed::no(node));
             };
-            let Some(parquet) = config.file_source().downcast_ref::<ParquetSource>() else {
-                return plan_err!("Oracle stages read only Parquet file scans");
-            };
             if config.object_store_url != ObjectStoreUrl::local_filesystem() {
-                return plan_err!("Oracle stages read only warehouse-relative Parquet files");
+                return plan_err!("Oracle stages read only warehouse-relative files");
             }
+            let Some(vortex) = config.file_source().downcast_ref::<VortexSource>() else {
+                return plan_err!("Oracle stages read only Vortex file scans");
+            };
             let mut config = config.clone();
-            config.file_source = Arc::new(
-                parquet
-                    .clone()
-                    .with_parquet_file_reader_factory(Arc::clone(&factory)),
-            );
+            config.file_source =
+                super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant);
             let exec = exec.clone().with_data_source(Arc::new(config));
             Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
         })
@@ -1157,12 +1243,61 @@ pub(crate) enum HotObjects {
     Staged(Option<Arc<StagedSourceLease>>),
 }
 
-/// Builds one hot leaf: a plain `DataFusion` Parquet scan of `files`.
+/// The Parquet reference scan of `files`: `DataFusion`'s `ParquetSource`
+/// behind the tenant reader factory, planned by [`hot_file_scan`]. Tests read
+/// it as the Parquet side of the Vortex parity proofs and to exercise the
+/// shared leaf planning.
 ///
-/// The leader's hot files, a follower's hot assignment, and a Scribe
-/// follower's staged runs all use it. `DataFusion` owns the read, the footer
-/// cache, pruning, the row filter, and memory; Wyrd adds only the reader
-/// factory that proves every footer's tenant.
+/// # Errors
+///
+/// As [`hot_file_scan`].
+#[cfg(test)]
+pub(super) fn hot_parquet_scan(
+    files: Vec<HotFileSource>,
+    objects: HotObjects,
+    tenant: DataTenantId,
+    schema: &SchemaRef,
+    time_column: Option<&str>,
+    options: &Arc<ConfigOptions>,
+    max_partitions: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let factory: Arc<dyn ParquetFileReaderFactory> = match &objects {
+        HotObjects::Warehouse(store) => {
+            TenantWarehouseReads::new(Arc::clone(store), tenant).reader_factory()
+        }
+        HotObjects::Staged(_) => Arc::new(TenantParquetReaderFactory {
+            inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
+                datafusion::object_store::local::LocalFileSystem::new(),
+            ))),
+            tenant,
+            ranges: None,
+        }),
+    };
+    let source = ParquetSource::new(Arc::clone(schema))
+        .with_table_parquet_options(datafusion::common::config::TableParquetOptions {
+            global: options.execution.parquet.clone(),
+            ..datafusion::common::config::TableParquetOptions::default()
+        })
+        .with_parquet_file_reader_factory(factory);
+    hot_file_scan(
+        Arc::new(source),
+        files,
+        &objects,
+        schema,
+        time_column,
+        options,
+        max_partitions,
+    )
+}
+
+/// Plans `source` over `files` as one hot leaf, whatever its file format.
+///
+/// The leader's persisted files, a follower's hot assignment, and a Scribe
+/// follower's staged runs all use it. The source owns the read, the footer
+/// cache, pruning and the row filter; Wyrd adds only the reader factory that
+/// proves every file's tenant. Warehouse locations are made relative to the
+/// warehouse, and a staged lease, when present, rides on every file so
+/// staged runs stay on disk.
 ///
 /// The leaf splits its files itself, through the same
 /// `DataSource::repartitioned` call the optimizer makes, into the session's
@@ -1190,14 +1325,46 @@ pub(crate) enum HotObjects {
 ///
 /// Returns the `DataFusion` error raised when a warehouse location is outside
 /// the warehouse or the file statistics cannot be merged.
-pub(super) fn hot_parquet_scan(
+pub(super) fn hot_file_scan(
+    source: Arc<dyn FileSource>,
     files: Vec<HotFileSource>,
-    objects: HotObjects,
-    tenant: DataTenantId,
+    objects: &HotObjects,
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
     max_partitions: Option<usize>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    hot_file_scan_with_statistics(
+        source,
+        files,
+        objects,
+        schema,
+        time_column,
+        options,
+        (max_partitions, None),
+    )
+}
+
+/// Like [`hot_file_scan`], optionally supplying verified `exact_statistics`
+/// derived from already tenant-proved cached Vortex footers for an unfiltered,
+/// delete-free, published-only scan.
+///
+/// Whenever `exact_statistics` is `None` (staged runs, hot files, live routes,
+/// filtered scans, or any unvalidated footer), all merged statistics remain
+/// `Precision::Inexact`.
+///
+/// # Errors
+///
+/// Returns the `DataFusion` error raised when a warehouse location is outside
+/// the warehouse or the file statistics cannot be merged.
+fn hot_file_scan_with_statistics(
+    source: Arc<dyn FileSource>,
+    files: Vec<HotFileSource>,
+    objects: &HotObjects,
+    schema: &SchemaRef,
+    time_column: Option<&str>,
+    options: &Arc<ConfigOptions>,
+    (max_partitions, exact_statistics): (Option<usize>, Option<Statistics>),
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     #[cfg(feature = "test-support")]
     iceberg_projection_probe::record(Some(
@@ -1207,46 +1374,22 @@ pub(super) fn hot_parquet_scan(
             .map(|field| field.name().clone())
             .collect::<Vec<_>>(),
     ));
-    let (factory, warehouse, lease): (Arc<dyn ParquetFileReaderFactory>, _, _) = match objects {
-        HotObjects::Warehouse(store) => (
-            TenantWarehouseReads::new(Arc::clone(&store), tenant).reader_factory(),
-            Some(store),
-            None,
-        ),
-        HotObjects::Staged(lease) => (
-            Arc::new(TenantParquetReaderFactory {
-                inner: Arc::new(DefaultParquetFileReaderFactory::new(Arc::new(
-                    LocalFileSystem::new(),
-                ))),
-                tenant,
-                ranges: None,
-            }),
-            None,
-            lease,
-        ),
-    };
-    let source = ParquetSource::new(Arc::clone(schema))
-        .with_table_parquet_options(TableParquetOptions {
-            global: options.execution.parquet.clone(),
-            ..TableParquetOptions::default()
-        })
-        .with_parquet_file_reader_factory(factory);
     let files = files
         .into_iter()
         .map(|file| {
             let statistics = file.statistics(schema, time_column);
-            let path = match &warehouse {
-                Some(store) => store
+            let path = match objects {
+                HotObjects::Warehouse(store) => store
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                None => file.location,
+                HotObjects::Staged(_) => file.location,
             };
             let mut partitioned =
                 PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX));
             if let Some(statistics) = statistics {
                 partitioned = partitioned.with_statistics(Arc::new(statistics));
             }
-            if let Some(lease) = &lease {
+            if let HotObjects::Staged(Some(lease)) = objects {
                 partitioned = partitioned.with_extension(Arc::clone(lease));
             }
             Ok(partitioned)
@@ -1262,16 +1405,17 @@ pub(super) fn hot_parquet_scan(
         groups.push(FileGroup::new(Vec::new()));
     }
     // Only the file pruner reads a file's exact bounds. Every merged statistic
-    // is inexact, so no aggregate is answered without opening (and proving)
-    // a footer.
-    let (mut groups, statistics) =
+    // is inexact unless the caller proved every file's cached Vortex footer
+    // for an unfiltered, delete-free, published-only scan.
+    let (mut groups, inexact_statistics) =
         compute_all_files_statistics(groups, Arc::clone(schema), true, true)?;
     for group in &mut groups {
         if let Some(statistics) = group.statistics_mut() {
             *statistics = std::mem::take(statistics).to_inexact();
         }
     }
-    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), Arc::new(source))
+    let statistics = exact_statistics.unwrap_or(inexact_statistics);
+    let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
         .with_file_groups(groups)
         .with_statistics(statistics)
         .build();
@@ -1287,7 +1431,7 @@ pub(super) fn hot_parquet_scan(
 }
 
 /// Lists the data files Iceberg plans for the pinned snapshot `scan` names,
-/// as sources [`hot_parquet_scan`] reads exactly like hot files.
+/// as sources [`hot_file_scan`] reads exactly like hot files.
 ///
 /// Iceberg only lists the files, planned with the scan's pushed predicate so
 /// manifest statistics drop files, reading at most `concurrency` manifests and
@@ -1373,7 +1517,6 @@ pub(super) async fn published_files(
                 size_bytes: usize::try_from(task.file_size_in_bytes).unwrap_or(usize::MAX),
                 row_count: task.record_count,
                 event_time,
-                footer: None,
             }
         })
         .collect())
@@ -1400,14 +1543,6 @@ pub(crate) struct HotFileSource {
     /// Carried from the durable `vala.file_list` row so a scan can decide the
     /// file before it is opened. Unusable statistics retain the file.
     pub(crate) event_time: crate::catalog::event_time::EventTimeStatistics,
-    /// The object's footer, when the node's footer cache already held it as
-    /// the query was planned.
-    ///
-    /// Its statistics replace the declared ones (see [`Self::statistics`]).
-    /// Planning never reads a footer: `None` for a footer not yet cached,
-    /// which the scan reads only if the file survives its pruning, and
-    /// always for a staged run.
-    pub(crate) footer: Option<Arc<ParquetMetaData>>,
 }
 
 impl HotFileSource {
@@ -1422,32 +1557,75 @@ impl HotFileSource {
     /// The row count is inexact, so `count(*)` still opens the file. Bounded
     /// statistics become exact `time_column` min/max through
     /// [`set_time_bounds`], which `DataFusion`'s file pruner requires to skip
-    /// the file before its footer is read; [`hot_parquet_scan`] makes every
+    /// the file before its footer is read; [`hot_file_scan`] makes every
     /// merged statistic inexact so only that pruner sees them. A `schema`
     /// without `time_column`, or no `time_column` at all, carries no bounds,
     /// and the file is kept.
-    fn statistics(&self, schema: &SchemaRef, time_column: Option<&str>) -> Option<Statistics> {
-        if let Some(footer) = &self.footer
-            && let Ok(mut statistics) =
-                DFParquetMetadata::statistics_from_parquet_metadata(footer, schema)
-        {
-            statistics.num_rows = statistics.num_rows.to_inexact();
-            return Some(statistics);
+    fn statistics(&self, schema: &Schema, time_column: Option<&str>) -> Option<Statistics> {
+        let bounds = match (self.event_time, time_column) {
+            (
+                crate::catalog::event_time::EventTimeStatistics::Bounded {
+                    min_micros,
+                    max_micros,
+                },
+                Some(column),
+            ) => Some((column, min_micros, max_micros)),
+            _ => None,
+        };
+        if self.row_count.is_none() && bounds.is_none() {
+            return None;
         }
         let mut statistics = Statistics::new_unknown(schema);
+        let mut populated = false;
         if let Some(rows) = self.row_count {
             statistics.num_rows = Precision::Inexact(usize::try_from(rows).unwrap_or(usize::MAX));
+            populated = true;
         }
-        if let crate::catalog::event_time::EventTimeStatistics::Bounded {
-            min_micros,
-            max_micros,
-        } = self.event_time
-            && let Some(time_column) = time_column
+        if let Some((column, min_micros, max_micros)) = bounds
+            && set_time_bounds_checked(&mut statistics, schema, column, min_micros, max_micros)
         {
-            set_time_bounds(&mut statistics, schema, time_column, min_micros, max_micros);
+            populated = true;
         }
-        (statistics != Statistics::new_unknown(schema)).then_some(statistics)
+        populated.then_some(statistics)
     }
+}
+
+/// Records exact min/max of `time_column` in `statistics`, returning whether
+/// bounds were applied.
+fn set_time_bounds_checked(
+    statistics: &mut Statistics,
+    schema: &Schema,
+    time_column: &str,
+    min_micros: i64,
+    max_micros: i64,
+) -> bool {
+    use datafusion::scalar::ScalarValue;
+    let Ok(index) = schema.index_of(time_column) else {
+        return false;
+    };
+    let arrow::datatypes::DataType::Timestamp(_, zone) = schema.field(index).data_type() else {
+        return false;
+    };
+    let Some(precision) = TimePrecision::of(schema.field(index).data_type()) else {
+        return false;
+    };
+    let (Some(min), Some(max)) = (
+        precision.lower_from_micros(min_micros),
+        precision.upper_from_micros(max_micros),
+    ) else {
+        return false;
+    };
+    let scalar = |value| match precision {
+        TimePrecision::Micros => ScalarValue::TimestampMicrosecond(Some(value), zone.clone()),
+        TimePrecision::Nanos => ScalarValue::TimestampNanosecond(Some(value), zone.clone()),
+    };
+    let column = &mut statistics.column_statistics[index];
+    column.min_value = Precision::Exact(scalar(min));
+    column.max_value = Precision::Exact(scalar(max));
+    if !schema.field(index).is_nullable() && min != max {
+        column.null_count = Precision::Exact(0);
+    }
+    true
 }
 
 /// Records exact min/max of `time_column` in `statistics`, which describe one
@@ -1468,37 +1646,240 @@ pub(crate) fn set_time_bounds(
     min_micros: i64,
     max_micros: i64,
 ) {
+    let _ = set_time_bounds_checked(statistics, schema, time_column, min_micros, max_micros);
+}
+
+/// Lists the published data files from a cached immutable Iceberg snapshot,
+/// pruning synchronously in memory against each file's recorded Iceberg column
+/// bounds without invoking async `iceberg::scan::TableScan::plan_files`.
+///
+/// Reuses `precomputed_sizer` when the caller already compiled a [`ScanSizer`]
+/// for the exact `filters`, avoiding redundant `DFSchema` and `PruningPredicate`
+/// construction on hot filtered queries.
+///
+/// Refuses encrypted files and snapshots carrying delete files identically to
+/// [`published_files`]. Any column with NaN counts, missing bounds, or an
+/// unsupported type fails open so files are never falsely pruned.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryTenantInvariant`] when any data file carries
+/// encryption key metadata and a not-implemented error when the snapshot
+/// carries delete files.
+fn cached_published_files(
+    snapshot: &crate::catalog::CachedPinnedSnapshot,
+    schema: &SchemaRef,
+    filters: &[Expr],
+    precomputed_sizer: Option<&crate::scan_sizing::ScanSizer<'_>>,
+) -> DataFusionResult<Vec<HotFileSource>> {
+    if snapshot.has_key_metadata {
+        return Err(QueryCatalogError::external(
+            BifrostError::QueryTenantInvariant,
+        ));
+    }
+    if snapshot.has_deletes {
+        return Err(DataFusionError::NotImplemented(
+            "a published snapshot carries delete files, which Oracle does not apply".to_owned(),
+        ));
+    }
+    if snapshot.data_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let to_source = |file: &crate::catalog::CachedSnapshotDataFile| HotFileSource {
+        location: file.data_file_path.clone(),
+        size_bytes: usize::try_from(file.file_size_in_bytes).unwrap_or(usize::MAX),
+        row_count: Some(file.record_count),
+        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+        ),
+    };
+    if filters.is_empty() {
+        return Ok(snapshot.data_files.iter().map(to_source).collect());
+    }
+    let stats = CachedSnapshotPruningStatistics {
+        files: &snapshot.data_files,
+        schema,
+    };
+    let keep = if let Some(sizer) = precomputed_sizer {
+        sizer.keep_with(&stats)
+    } else {
+        let scope = crate::scan_sizing::ScanScope {
+            columns: Vec::new(),
+            filters: filters.to_vec(),
+        };
+        let sizer = crate::scan_sizing::ScanSizer::new(&scope, schema);
+        sizer.keep_with(&stats)
+    };
+    Ok(snapshot
+        .data_files
+        .iter()
+        .zip(keep)
+        .filter(|(_, keep)| *keep)
+        .map(|(file, _)| to_source(file))
+        .collect())
+}
+
+/// Synchronous `DataFusion` [`PruningStatistics`] adapter over cached Iceberg
+/// `DataFile` lower/upper bounds and null counts.
+struct CachedSnapshotPruningStatistics<'a> {
+    /// Cached live data files for one immutable snapshot.
+    files: &'a [crate::catalog::CachedSnapshotDataFile],
+    /// Physical Arrow schema carrying `PARQUET:field_id` metadata per field.
+    schema: &'a SchemaRef,
+}
+
+impl CachedSnapshotPruningStatistics<'_> {
+    /// Resolves `(field_id, data_type)` for a top-level column in `self.schema`.
+    fn column_field(
+        &self,
+        column: &datafusion::common::Column,
+    ) -> Option<(i32, &arrow::datatypes::DataType)> {
+        let field = self.schema.field_with_name(&column.name).ok()?;
+        let id = field
+            .metadata()
+            .get("PARQUET:field_id")
+            .and_then(|value| value.parse::<i32>().ok())?;
+        Some((id, field.data_type()))
+    }
+
+    /// Projects one bound map (`lower_bounds` or `upper_bounds`) across all
+    /// cached files into an Arrow array, returning `None` if any file reports
+    /// NaN values on `field_id` or if the column type is not supported.
+    fn bound_array(
+        &self,
+        column: &datafusion::common::Column,
+        upper: bool,
+    ) -> Option<arrow::array::ArrayRef> {
+        use datafusion::scalar::ScalarValue;
+        let (field_id, data_type) = self.column_field(column)?;
+        if self
+            .files
+            .iter()
+            .any(|file| file.nan_value_counts.get(&field_id).copied().unwrap_or(0) > 0)
+        {
+            return None;
+        }
+        let null_scalar = ScalarValue::try_from(data_type).ok()?;
+        let mut scalars = Vec::with_capacity(self.files.len());
+        let mut any_present = false;
+        for file in self.files {
+            let map = if upper {
+                &file.upper_bounds
+            } else {
+                &file.lower_bounds
+            };
+            match map.get(&field_id) {
+                Some(datum) => {
+                    let scalar = iceberg_datum_to_scalar(datum, data_type)?;
+                    any_present = true;
+                    scalars.push(scalar);
+                }
+                None => scalars.push(null_scalar.clone()),
+            }
+        }
+        if !any_present {
+            return None;
+        }
+        ScalarValue::iter_to_array(scalars).ok()
+    }
+}
+
+/// Converts a primitive Iceberg [`Datum`](iceberg::spec::Datum) to a
+/// `DataFusion` [`ScalarValue`] matching `target`, returning `None` for
+/// unsupported or mismatched types so pruning fails open.
+fn iceberg_datum_to_scalar(
+    datum: &iceberg::spec::Datum,
+    target: &arrow::datatypes::DataType,
+) -> Option<datafusion::scalar::ScalarValue> {
+    use arrow::datatypes::{DataType, TimeUnit};
     use datafusion::scalar::ScalarValue;
-    let Ok(index) = schema.index_of(time_column) else {
-        return;
-    };
-    let arrow::datatypes::DataType::Timestamp(_, zone) = schema.field(index).data_type() else {
-        return;
-    };
-    let Some(precision) = TimePrecision::of(schema.field(index).data_type()) else {
-        return;
-    };
-    let (Some(min), Some(max)) = (
-        precision.lower_from_micros(min_micros),
-        precision.upper_from_micros(max_micros),
-    ) else {
-        return;
-    };
-    let scalar = |value| match precision {
-        TimePrecision::Micros => ScalarValue::TimestampMicrosecond(Some(value), zone.clone()),
-        TimePrecision::Nanos => ScalarValue::TimestampNanosecond(Some(value), zone.clone()),
-    };
-    let column = &mut statistics.column_statistics[index];
-    column.min_value = Precision::Exact(scalar(min));
-    column.max_value = Precision::Exact(scalar(max));
-    // A required column holds no null, which a `TopK` threshold's
-    // `IS NULL OR ...` filter needs to know before it can skip the container.
-    // Not for a single instant: exact equal bounds with no null make
-    // `DataFusion`'s Parquet opener replace the column with a literal before
-    // it builds the file pruner, which then keeps the file and reads its
-    // footer even when the predicate excludes the instant.
-    if !schema.field(index).is_nullable() && min != max {
-        column.null_count = Precision::Exact(0);
+    use iceberg::spec::PrimitiveLiteral;
+
+    match (datum.literal(), target) {
+        (PrimitiveLiteral::Boolean(v), DataType::Boolean) => Some(ScalarValue::Boolean(Some(*v))),
+        (PrimitiveLiteral::Int(v), DataType::Int32) => Some(ScalarValue::Int32(Some(*v))),
+        (PrimitiveLiteral::Int(v), DataType::Date32) => Some(ScalarValue::Date32(Some(*v))),
+        (PrimitiveLiteral::Long(v), DataType::Int64) => Some(ScalarValue::Int64(Some(*v))),
+        (PrimitiveLiteral::Float(v), DataType::Float32) => {
+            Some(ScalarValue::Float32(Some(v.into_inner())))
+        }
+        (PrimitiveLiteral::Double(v), DataType::Float64) => {
+            Some(ScalarValue::Float64(Some(v.into_inner())))
+        }
+        (PrimitiveLiteral::String(v), DataType::Utf8) => Some(ScalarValue::Utf8(Some(v.clone()))),
+        (PrimitiveLiteral::String(v), DataType::Utf8View) => {
+            Some(ScalarValue::Utf8View(Some(v.clone())))
+        }
+        (PrimitiveLiteral::String(v), DataType::LargeUtf8) => {
+            Some(ScalarValue::LargeUtf8(Some(v.clone())))
+        }
+        (PrimitiveLiteral::Binary(v), DataType::Binary) => {
+            Some(ScalarValue::Binary(Some(v.clone())))
+        }
+        (PrimitiveLiteral::Binary(v), DataType::FixedSizeBinary(size))
+            if i32::try_from(v.len()).ok() == Some(*size) =>
+        {
+            Some(ScalarValue::FixedSizeBinary(*size, Some(v.clone())))
+        }
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Microsecond, tz))
+            if matches!(
+                datum.data_type(),
+                iceberg::spec::PrimitiveType::Timestamp | iceberg::spec::PrimitiveType::Timestamptz
+            ) =>
+        {
+            Some(ScalarValue::TimestampMicrosecond(Some(*v), tz.clone()))
+        }
+        (PrimitiveLiteral::Long(v), DataType::Timestamp(TimeUnit::Nanosecond, tz))
+            if matches!(
+                datum.data_type(),
+                iceberg::spec::PrimitiveType::TimestampNs
+                    | iceberg::spec::PrimitiveType::TimestamptzNs
+            ) =>
+        {
+            Some(ScalarValue::TimestampNanosecond(Some(*v), tz.clone()))
+        }
+        _ => None,
+    }
+}
+
+impl datafusion::common::pruning::PruningStatistics for CachedSnapshotPruningStatistics<'_> {
+    fn min_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.bound_array(column, false)
+    }
+
+    fn max_values(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        self.bound_array(column, true)
+    }
+
+    fn num_containers(&self) -> usize {
+        self.files.len()
+    }
+
+    fn null_counts(&self, column: &datafusion::common::Column) -> Option<arrow::array::ArrayRef> {
+        let (field_id, _) = self.column_field(column)?;
+        let counts: arrow::array::UInt64Array = self
+            .files
+            .iter()
+            .map(|file| file.null_value_counts.get(&field_id).copied())
+            .collect();
+        Some(Arc::new(counts))
+    }
+
+    fn row_counts(&self) -> Option<arrow::array::ArrayRef> {
+        let counts: arrow::array::UInt64Array = self
+            .files
+            .iter()
+            .map(|file| Some(file.record_count))
+            .collect();
+        Some(Arc::new(counts))
+    }
+
+    fn contained(
+        &self,
+        _column: &datafusion::common::Column,
+        _values: &std::collections::HashSet<datafusion::scalar::ScalarValue>,
+    ) -> Option<arrow::array::BooleanArray> {
+        None
     }
 }
 
@@ -1506,6 +1887,9 @@ pub(crate) fn set_time_bounds(
 pub(crate) struct OracleTableInputs {
     /// Pinned Iceberg table for the sealed cut.
     pub(crate) table: iceberg::table::Table,
+    /// Cached immutable snapshot file list and column bounds from
+    /// `BifrostCatalog::materialize_cut`, when available.
+    pub(crate) cached_snapshot: Option<Arc<crate::catalog::CachedPinnedSnapshot>>,
     /// The warehouse store every published footer and hot object is read through.
     pub(crate) objects: Arc<BifrostIcebergStorage>,
     /// Leader-local hot files absent from the pinned Iceberg snapshot.
@@ -1522,6 +1906,9 @@ pub(crate) struct OracleTableInputs {
 pub(crate) struct OracleTableProvider {
     /// Pinned Iceberg provider built from immutable table metadata.
     iceberg: IcebergStaticTableProvider,
+    /// Cached immutable snapshot file list and bounds, allowing synchronous
+    /// file pruning without invoking async `iceberg::scan::TableScan::plan_files`.
+    cached_snapshot: Option<Arc<crate::catalog::CachedPinnedSnapshot>>,
     /// Pinned hot files absent from the selected Iceberg manifest.
     hot_files: Vec<HotFileSource>,
     /// The warehouse store every published footer and hot object is read through.
@@ -1542,13 +1929,295 @@ pub(crate) struct OracleTableProvider {
     /// own scope; the routes are set once, before the physical plan reads
     /// them in [`TableProvider::scan`].
     live: std::sync::OnceLock<super::live::LiveTableRoutes>,
-    /// The files last planned and the pushed filters they were planned with.
+    /// The files planned per distinct pushed-filter set for this query,
+    /// capped at [`MAX_SCAN_MEMO_ENTRIES`].
     ///
-    /// Sizing plans a scan's files before the physical plan does; the scan
-    /// with the same filters reuses them instead of listing the manifests,
-    /// rebuilding every file's statistics, and looking every footer up in
-    /// the node's footer cache again.
-    planned: std::sync::Mutex<Option<(Vec<Expr>, Arc<PlannedFiles>)>>,
+    /// Sizing plans each scan's files before the physical plan does; a query
+    /// that scans the same table multiple times with different filters (such as
+    /// verification joins over `execution_events`) retains up to
+    /// [`MAX_SCAN_MEMO_ENTRIES`] filter sets instead of thrashing a single
+    /// slot, evicting the oldest entry when full and recomputing cleanly on a
+    /// miss.
+    planned: std::sync::Mutex<Vec<(Vec<Expr>, Arc<PlannedFiles>)>>,
+    /// Single-pass per-file pruning results produced by [`Self::scan_size`]
+    /// and consumed by [`Self::persisted_input`], keyed by the pushed filters
+    /// and capped at [`MAX_SCAN_MEMO_ENTRIES`].
+    ///
+    /// Only populated when `scope.filters` introduces no extra above-scan
+    /// predicates beyond `pushed`, so a scope-narrowed scan never pollutes
+    /// another scan sharing the same pushed filters.
+    pruned: std::sync::Mutex<Vec<(Vec<Expr>, PrePrunedPlan)>>,
+    /// Set to `true` by [`Self::scan_size`] whenever any candidate file fell
+    /// back because its footer or filter metadata segment was not yet cached.
+    ///
+    /// Used by the physical-plan cache to skip admitting cold, un-prepruned
+    /// plans so the subsequent warm query can pre-prune from cached footers
+    /// and cache the optimal plan instead.
+    cold_sizing: AtomicBool,
+}
+
+/// Maximum number of distinct filter-set entries retained in each per-query
+/// scan memo (`planned` and `pruned`) on [`OracleTableProvider`].
+///
+/// Bounding the memo keeps retained file descriptors and footer `Arc`
+/// references bounded even for queries with many distinct scans; evicted
+/// entries recompute cleanly on a miss.
+const MAX_SCAN_MEMO_ENTRIES: usize = 8;
+
+/// Inserts or updates `(key, value)` in a bounded per-query memo, evicting the
+/// oldest entry when inserting a new key would exceed [`MAX_SCAN_MEMO_ENTRIES`].
+fn insert_bounded_memo<K: PartialEq, V>(memo: &mut Vec<(K, V)>, key: K, value: V) {
+    if let Some((_, existing)) = memo.iter_mut().find(|(k, _)| *k == key) {
+        *existing = value;
+        return;
+    }
+    if memo.len() >= MAX_SCAN_MEMO_ENTRIES {
+        memo.remove(0);
+    }
+    memo.push((key, value));
+}
+
+/// Computes the per-partition Vortex `scan_concurrency` for `files` under
+/// `effective_partitions` DataFusion partitions and `repartition_file_min_size`.
+///
+/// [`hot_file_scan`] runs `FileScanConfig::repartitioned`, which splits files
+/// by byte range across all `effective_partitions` whenever the total file
+/// bytes meet `repartition_file_min_size`. Setting `scan_concurrency > 1` on
+/// top of full DataFusion partitioning over-subscribes CPU cores (for example,
+/// 16 partitions × 2 pipelines = 32 pipelines on 16 vCPUs). Intra-file
+/// concurrency is therefore enabled only when DataFusion will genuinely execute
+/// fewer partitions than `effective_partitions`.
+#[must_use]
+pub(super) fn vortex_scan_concurrency(
+    files: &[HotFileSource],
+    effective_partitions: usize,
+    repartition_file_min_size: usize,
+) -> usize {
+    if files.is_empty() || effective_partitions <= 1 {
+        return 1;
+    }
+    let total_bytes = files
+        .iter()
+        .map(|file| u64::try_from(file.size_bytes).unwrap_or(0))
+        .fold(0_u64, u64::saturating_add);
+    let min_split_bytes = u64::try_from(repartition_file_min_size).unwrap_or(u64::MAX);
+    let planned_partitions = if total_bytes >= min_split_bytes {
+        effective_partitions
+    } else {
+        files.len().min(effective_partitions).max(1)
+    };
+    if planned_partitions >= effective_partitions {
+        1
+    } else {
+        (effective_partitions / planned_partitions).clamp(1, 4)
+    }
+}
+
+/// Returns whether a scan whose projected compressed segment bytes total
+/// `compressed_scan_bytes` should admit newly read segments into a
+/// `RangeCache` with ceiling `cache_limit_bytes`.
+#[must_use]
+const fn should_admit_range_cache_writes(
+    compressed_scan_bytes: u64,
+    cache_limit_bytes: u64,
+) -> bool {
+    compressed_scan_bytes <= cache_limit_bytes
+}
+
+/// Computes projected compressed segment bytes across `files` using each
+/// file's cached [`crate::vortex::evidence::VortexFileSizingSummary`] when
+/// available, falling back to full on-disk `size_bytes` when a file's footer
+/// summary is unavailable or field-ID resolution is uncertain.
+///
+/// When `required_schema` carries Iceberg `PARQUET:field_id` metadata on every
+/// field, projected field IDs are collected once into a borrowed membership
+/// set and resolved against each cached file's sealed `storage_schema` so
+/// renamed columns still map to their original footer summary names. When
+/// `required_schema` carries no field IDs, column names are matched directly
+/// via `Schema::fields().find(...)` without allocating errors. Partial field-ID
+/// coverage or unmapped summary columns conservatively fall back to full
+/// on-disk `size_bytes`.
+///
+/// Used by [`OracleTableProvider::persisted_input`] on `PrePrunedPlan` memo
+/// misses (for example when an above-scan filter prevents memoizing
+/// `PrePrunedPlan`) so `RangeCache` write admission still compares projected
+/// column working-set bytes against `cache.limit_bytes()` instead of summing
+/// all on-disk columns.
+#[must_use]
+fn projected_compressed_bytes(
+    files: &[HotFileSource],
+    footers: &[Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>],
+    required_schema: &Schema,
+) -> u64 {
+    use crate::tables::fields::PARQUET_FIELD_ID;
+
+    /// Strategy for mapping `required_schema` columns to each file's original
+    /// footer summary column names.
+    enum ProjectionMatch<'a> {
+        /// No columns are projected (e.g. `SELECT COUNT(*)`).
+        Empty,
+        /// Every projected field carries `PARQUET:field_id`.
+        ByFieldId(std::collections::HashSet<&'a str>),
+        /// No projected field carries `PARQUET:field_id`; match by exact name.
+        ByName,
+        /// Mixed field-ID presence makes rename-safe resolution uncertain.
+        Uncertain,
+    }
+
+    let strategy = if required_schema.fields().is_empty() {
+        ProjectionMatch::Empty
+    } else {
+        let mut ids = std::collections::HashSet::with_capacity(required_schema.fields().len());
+        let mut missing_id = false;
+        for field in required_schema.fields() {
+            if let Some(id) = field.metadata().get(PARQUET_FIELD_ID) {
+                ids.insert(id.as_str());
+            } else {
+                missing_id = true;
+            }
+        }
+        if ids.is_empty() {
+            ProjectionMatch::ByName
+        } else if missing_id {
+            ProjectionMatch::Uncertain
+        } else {
+            ProjectionMatch::ByFieldId(ids)
+        }
+    };
+
+    files
+        .iter()
+        .enumerate()
+        .map(|(idx, file)| {
+            let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            let Some(cached) = footers.get(idx).and_then(Option::as_ref) else {
+                return on_disk;
+            };
+            match &strategy {
+                ProjectionMatch::Empty => {
+                    cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |_| false)
+                }
+                ProjectionMatch::ByName => {
+                    cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |name| {
+                            required_schema.fields().find(name).is_some()
+                        })
+                }
+                ProjectionMatch::Uncertain => on_disk,
+                ProjectionMatch::ByFieldId(required_ids) => {
+                    let storage_schema = cached.storage_schema();
+                    let storage_has_all_ids = !storage_schema.fields().is_empty()
+                        && storage_schema
+                            .fields()
+                            .iter()
+                            .all(|field| field.metadata().contains_key(PARQUET_FIELD_ID));
+                    if !storage_has_all_ids {
+                        return on_disk;
+                    }
+                    let uncertain = std::cell::Cell::new(false);
+                    let bytes = cached
+                        .sizing_summary()
+                        .compressed_bytes(false, on_disk, |name| {
+                            let Some((_, field)) = storage_schema.fields().find(name) else {
+                                uncertain.set(true);
+                                return false;
+                            };
+                            let Some(id) = field.metadata().get(PARQUET_FIELD_ID) else {
+                                uncertain.set(true);
+                                return false;
+                            };
+                            required_ids.contains(id.as_str())
+                        });
+                    if uncertain.get() { on_disk } else { bytes }
+                }
+            }
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// Returns whether `RangeCache` writes should be admitted for a scan over
+/// `files` with optional memoized `compressed_bytes` from [`OracleTableProvider::scan_size`],
+/// using `cache_limit_bytes` as the admission ceiling.
+///
+/// On a memo miss (`compressed_bytes == None`), conservatively sums each
+/// file's full on-disk `size_bytes` (an upper bound on projected compressed
+/// segment bytes) so an unsized large scan never thrashes the cache.
+#[must_use]
+fn should_admit_cache_writes_for_scan(
+    files: &[HotFileSource],
+    compressed_bytes: Option<u64>,
+    cache_limit_bytes: u64,
+) -> bool {
+    let estimated_compressed = compressed_bytes.unwrap_or_else(|| {
+        files
+            .iter()
+            .map(|file| u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
+            .fold(0_u64, u64::saturating_add)
+    });
+    should_admit_range_cache_writes(estimated_compressed, cache_limit_bytes)
+}
+
+/// Strips table qualifiers from pushed filter expressions so memo keys match
+/// between logical-plan sizing (`OracleScans::collect`, which sees qualified
+/// columns) and physical planning (`TableProvider::scan`, which receives
+/// unqualified columns).
+fn normalize_filter_key(filters: &[Expr]) -> Vec<Expr> {
+    filters
+        .iter()
+        .map(|expr| datafusion::logical_expr::expr_rewriter::unnormalize_col(expr.clone()))
+        .collect()
+}
+
+/// Returns whether `scope_filters` carries the exact same deduplicated set of
+/// normalized conjunction-split predicates as `pushed` (i.e. no extra
+/// above-scan predicates contributed to file elimination).
+///
+/// `OracleScans::collect` concatenates `TableScan.filters` with the `Filter`
+/// directly above it, so any `TableProviderFilterPushDown::Inexact` predicate
+/// appears twice in `scope_filters` and once in `pushed`. Deduplicating both
+/// sides ensures repeated inexact predicates still match while any distinct
+/// above-scan predicate still returns `false`.
+fn scope_filters_match_pushed(pushed: &[Expr], scope_filters: &[Expr]) -> bool {
+    let normalize_conjuncts = |exprs: &[Expr]| -> Vec<Expr> {
+        let mut out = Vec::new();
+        for expr in exprs
+            .iter()
+            .flat_map(datafusion::logical_expr::utils::split_conjunction)
+            .map(|expr| datafusion::logical_expr::expr_rewriter::unnormalize_col(expr.clone()))
+        {
+            if !out.contains(&expr) {
+                out.push(expr);
+            }
+        }
+        out
+    };
+    let pushed_set = normalize_conjuncts(pushed);
+    let scope_set = normalize_conjuncts(scope_filters);
+    pushed_set.len() == scope_set.len() && scope_set.iter().all(|expr| pushed_set.contains(expr))
+}
+
+/// Per-file pruning result from single-pass [`OracleTableProvider::scan_size`],
+/// carried straight into [`OracleTableProvider::persisted_input`] so 0-row
+/// files are dropped before `DataSourceExec` and `max_partitions` collapses to
+/// surviving splits while preserving truthful pruning metrics and per-scan
+/// `RangeCache` admission accounting.
+#[derive(Clone)]
+struct PrePrunedPlan {
+    /// Files with at least one possibly matching row (or unread footer).
+    surviving_files: Vec<HotFileSource>,
+    /// Kept split count across `surviving_files`, capping `max_partitions`.
+    kept_splits: usize,
+    /// Files ruled out by file-level bounds or zone-map statistics during sizing.
+    pruned_by_statistics: usize,
+    /// Files ruled out by Bloom filters alone during sizing.
+    pruned_by_bloom: usize,
+    /// Persisted projected compressed segment bytes across `surviving_files`,
+    /// used by [`OracleTableProvider::persisted_input`] to decide `RangeCache`
+    /// write admission for this scan independently of other scans.
+    compressed_bytes: u64,
 }
 
 /// One scan's files as planned for its pushed filters, shared by sizing and
@@ -1556,16 +2225,15 @@ pub(crate) struct OracleTableProvider {
 ///
 /// Each kept file's statistics are built and its footer looked up once per
 /// query here rather than once per caller.
-#[derive(Debug)]
 struct PlannedFiles {
-    /// Every file the scan reads: the published files Iceberg keeps under the
-    /// pushed filters, then the hot files.
-    files: Vec<HotFileSource>,
     /// The files whose declared bounds leave them possibly matching the
     /// pushed filters; a footer is read only for these.
     kept: Vec<HotFileSource>,
-    /// Each kept file's footer in `kept` order, `None` for one not read.
-    footers: Vec<Option<Arc<ParquetMetaData>>>,
+    /// Files dropped by declared time-column bounds before footer loading.
+    pre_dropped_bounds: usize,
+    /// Each kept file opened and validated via the cross-query cache in `kept`
+    /// order, `None` for one that could not be opened or validated.
+    footers: Vec<Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>>,
 }
 
 impl fmt::Debug for OracleTableProvider {
@@ -1629,6 +2297,7 @@ impl OracleTableProvider {
     pub(crate) async fn try_new(inputs: OracleTableInputs) -> DataFusionResult<Self> {
         let OracleTableInputs {
             table,
+            cached_snapshot,
             objects,
             hot_files,
             context,
@@ -1643,9 +2312,10 @@ impl OracleTableProvider {
         let iceberg = IcebergStaticTableProvider::try_new_from_table(table)
             .await
             .map_err(|error| DataFusionError::External(Box::new(error)))?;
-        let physical_schema = iceberg.schema();
+        let physical_schema = promote_utf8_to_view(&iceberg.schema());
         Ok(Self {
             iceberg,
+            cached_snapshot,
             time_axis,
             hot_files,
             objects,
@@ -1653,110 +2323,193 @@ impl OracleTableProvider {
             context,
             table: table_name,
             live: live.map(std::sync::OnceLock::from).unwrap_or_default(),
-            planned: std::sync::Mutex::new(None),
+            planned: std::sync::Mutex::new(Vec::new()),
+            pruned: std::sync::Mutex::new(Vec::new()),
+            cold_sizing: AtomicBool::new(false),
         })
     }
 }
 
 impl OracleTableProvider {
-    /// Returns each of `files`' footer the node's footer cache already
-    /// holds, in `files` order, `None` for one it does not hold, without
-    /// reading any object.
+    /// Loads each of `files`' Vortex footer and metadata segments into the
+    /// node's footer cache, where the scan's opener finds them, as
+    /// `DataFusion`'s `ListingTable` loads Parquet footers per file per scan
+    /// when it infers statistics; a file already cached costs one lookup.
     ///
-    /// Planning never fetches a footer: the scan reads one only for a file
-    /// its pruner keeps, by the declared bounds and any `TopK` threshold, and
-    /// caches it there. A held footer gives sizing and the file pruner every
-    /// column's bounds for free. Presence is checked first, so a footer not
-    /// held counts no cache lookup and `bifrost_footer_cache_misses_total`
-    /// counts only the scans' reads; every footer is `None` on a node
-    /// without a cache.
-    fn cached_footers(&self, files: &[HotFileSource]) -> Vec<Option<Arc<ParquetMetaData>>> {
+    /// Fetches run `meta_fetch_concurrency` at a time, as `DataFusion`'s do.
+    /// A failed fetch is left to the scan, which reports it with its
+    /// stale-object marker; a node without a cache does nothing.
+    ///
+    /// Returns each file opened on its footer in `files` order, its segments
+    /// read through the node's byte cache, `None` for one that was not read;
+    /// every file is `None` on a node without a cache.
+    async fn cache_footers(
+        &self,
+        files: &[HotFileSource],
+        options: &ConfigOptions,
+    ) -> Vec<Option<Arc<super::vortex_scan::CachedOpenedVortexFile>>> {
         let Some(cache) = self.objects.storage().metadata_cache() else {
             return vec![None; files.len()];
         };
-        files
-            .iter()
-            .map(|file| {
-                let path = self.objects.relativize(&file.location).ok()?;
-                let meta =
-                    PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX))
-                        .object_meta;
-                if !cache.contains_key(&meta.location) {
-                    return None;
-                }
-                let cached = cache.get(&meta.location)?;
-                if !cached.is_valid_for(&meta) {
-                    return None;
-                }
-                cached
-                    .file_metadata
-                    .as_any()
-                    .downcast_ref::<CachedParquetMetaData>()
-                    .map(|footer| Arc::clone(footer.parquet_metadata()))
+        let store = self.objects.storage().objects();
+        let tenant = self.context.data_tenant_id;
+        let metadata_resources = self.objects.storage().metadata_resources();
+        // Fast path: when every file is already warm in OpenedVortexFileCache,
+        // return synchronously without allocating per-file futures or a
+        // buffered stream.
+        let mut results = Vec::with_capacity(files.len());
+        let mut misses = Vec::new();
+        for (idx, file) in files.iter().enumerate() {
+            let Ok(path) = self.objects.relativize_str(&file.location) else {
+                results.push(None);
+                continue;
+            };
+            let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            if let Some(hit) =
+                super::vortex_scan::try_get_cached_vortex_file(cache, path, tenant, size)
+            {
+                results.push(Some(hit));
+            } else {
+                results.push(None);
+                misses.push((idx, path.to_owned(), size));
+            }
+        }
+        if misses.is_empty() {
+            return results;
+        }
+        let fetches: Vec<_> = misses
+            .into_iter()
+            .map(|(idx, path, size)| async move {
+                let opened = super::vortex_scan::open_cached_vortex_file(
+                    store,
+                    cache,
+                    self.objects.storage().data_cache(),
+                    metadata_resources,
+                    tenant,
+                    path,
+                    size,
+                )
+                .await
+                .ok();
+                (idx, opened)
             })
+            .collect();
+        let fetched: Vec<_> = futures_util::stream::iter(fetches)
+            .buffered(options.execution.meta_fetch_concurrency.get())
             .collect()
+            .await;
+        for (idx, opened) in fetched {
+            results[idx] = opened;
+        }
+        results
     }
 
-    /// Plans the files one scan under the pushed `filters` reads, reusing
-    /// the previous plan when it was made with the same filters.
-    ///
-    /// Lists the pinned snapshot's published files Iceberg keeps under
-    /// `filters` and appends the hot files, keeps those [`Self::keep`] cannot
-    /// rule out under `filters`, and takes the kept files' already cached
-    /// footers through [`Self::cached_footers`]. Sizing and the physical scan
-    /// both call this, so one query lists, prunes, and looks its footers up
-    /// once.
+    /// Test convenience wrapper around [`Self::planned_files_with_key`] that
+    /// normalizes `filters` on the fly with no pre-compiled sizer.
     ///
     /// # Errors
     ///
-    /// Returns a `DataFusion` error when Iceberg cannot list the snapshot's
-    /// files or a listed file is refused (see [`published_files`]).
+    /// Propagates any error from [`Self::planned_files_with_key`].
+    #[cfg(test)]
     async fn planned_files(
         &self,
         state: &dyn Session,
         filters: &[Expr],
     ) -> DataFusionResult<Arc<PlannedFiles>> {
+        let filter_key = normalize_filter_key(filters);
+        self.planned_files_with_key(state, filters, &filter_key, None)
+            .await
+    }
+
+    /// Plans the files one scan under the pushed `filters` reads, reusing
+    /// the previous plan when it was made with the same pre-normalized
+    /// `filter_key`.
+    ///
+    /// Lists the pinned snapshot's published files Iceberg keeps under
+    /// `filters` and appends the hot files, keeps those [`Self::keep`] cannot
+    /// rule out under `filters`, and loads the kept files' footers through
+    /// [`Self::cache_footers`]. Accepts an optional pre-compiled
+    /// `precomputed_sizer` (when the caller already built a
+    /// [`crate::scan_sizing::ScanSizer`] for the exact `filters`) so hot
+    /// filtered queries avoid duplicate filter normalization and
+    /// `PruningPredicate` compilation. Sizing and the physical scan both call
+    /// this, so one query lists, prunes, and looks its footers up once.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `DataFusion` error when Iceberg cannot list the snapshot's
+    /// files or a listed file is refused (see [`published_files`]).
+    async fn planned_files_with_key(
+        &self,
+        state: &dyn Session,
+        filters: &[Expr],
+        filter_key: &[Expr],
+        precomputed_sizer: Option<&crate::scan_sizing::ScanSizer<'_>>,
+    ) -> DataFusionResult<Arc<PlannedFiles>> {
         if let Ok(planned) = self.planned.lock()
-            && let Some((planned_filters, files)) = planned.as_ref()
-            && planned_filters.as_slice() == filters
+            && let Some((_, files)) = planned
+                .iter()
+                .find(|(planned_filters, _)| planned_filters.as_slice() == filter_key)
         {
             return Ok(Arc::clone(files));
         }
-        let published = self.iceberg.scan(state, None, filters, None).await?;
-        let published = published
-            .downcast_ref::<IcebergTableScan>()
-            .ok_or_else(|| {
-                DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
-            })?;
-        let mut files = published_files(
-            published,
-            state.config().target_partitions(),
-            self.time_axis.column(),
-        )
-        .await?;
-        files.extend(self.hot_files.iter().cloned());
-        let pushed = crate::scan_sizing::ScanScope {
-            columns: Vec::new(),
-            filters: filters.to_vec(),
+        let mut files = if let Some(snapshot) = &self.cached_snapshot {
+            cached_published_files(snapshot, &self.physical_schema, filters, precomputed_sizer)?
+        } else {
+            let published = self.iceberg.scan(state, None, filters, None).await?;
+            let published = published
+                .downcast_ref::<IcebergTableScan>()
+                .ok_or_else(|| {
+                    DataFusionError::Plan("Oracle requires the pinned IcebergTableScan".to_owned())
+                })?;
+            published_files(
+                published,
+                state.config().target_partitions(),
+                self.time_axis.column(),
+            )
+            .await?
         };
-        let keep = self.keep(
-            &files,
-            &crate::scan_sizing::ScanSizer::new(&pushed, &self.physical_schema),
-        );
-        let kept: Vec<HotFileSource> = files
-            .iter()
-            .zip(keep)
-            .filter(|(_, keep)| *keep)
-            .map(|(file, _)| file.clone())
-            .collect();
-        let footers = self.cached_footers(&kept);
+        files.extend(self.hot_files.iter().cloned());
+        let has_bounded_time = !filters.is_empty()
+            && files.iter().any(|file| {
+                matches!(
+                    file.event_time,
+                    crate::catalog::event_time::EventTimeStatistics::Bounded { .. }
+                )
+            });
+        let (kept, pre_dropped_bounds) = if has_bounded_time {
+            let total = files.len();
+            let keep = if let Some(sizer) = precomputed_sizer {
+                self.keep(&files, sizer)
+            } else {
+                let pushed = crate::scan_sizing::ScanScope {
+                    columns: Vec::new(),
+                    filters: filters.to_vec(),
+                };
+                self.keep(
+                    &files,
+                    &crate::scan_sizing::ScanSizer::new(&pushed, &self.physical_schema),
+                )
+            };
+            let kept: Vec<HotFileSource> = files
+                .into_iter()
+                .zip(keep)
+                .filter(|(_, keep)| *keep)
+                .map(|(file, _)| file)
+                .collect();
+            let dropped = total.saturating_sub(kept.len());
+            (kept, dropped)
+        } else {
+            (files, 0)
+        };
+        let footers = self.cache_footers(&kept, state.config().options()).await;
         let planned = Arc::new(PlannedFiles {
-            files,
             kept,
+            pre_dropped_bounds,
             footers,
         });
         if let Ok(mut memo) = self.planned.lock() {
-            *memo = Some((filters.to_vec(), Arc::clone(&planned)));
+            insert_bounded_memo(&mut memo, filter_key.to_vec(), Arc::clone(&planned));
         }
         Ok(planned)
     }
@@ -1772,10 +2525,16 @@ impl OracleTableProvider {
         let _ = self.live.set(routes);
     }
 
+    /// Returns `true` when [`Self::scan_size`] encountered any candidate file
+    /// whose footer or pruning metadata segment was not yet cached.
+    pub(super) fn had_cold_sizing(&self) -> bool {
+        self.cold_sizing.load(Ordering::Acquire)
+    }
+
     /// Estimates what one scan of this table reads, before its physical plan
     /// exists: the bytes, and the row groups of its Parquet files.
     ///
-    /// The files are those [`Self::planned_files`] keeps under `pushed`, the
+    /// The files are those [`Self::planned_files_with_key`] keeps under `pushed`, the
     /// same files [`Self::persisted_input`] scans, less those [`Self::keep`]
     /// rules out under the scope's filters, which may add conjuncts evaluated
     /// above the scan. Each remaining file is sized by
@@ -1795,22 +2554,161 @@ impl OracleTableProvider {
         scope: &crate::scan_sizing::ScanScope,
     ) -> DataFusionResult<crate::scan_sizing::ScanSize> {
         let sizer = crate::scan_sizing::ScanSizer::new(scope, &self.physical_schema);
-        let planned = self.planned_files(state, pushed).await?;
-        let persisted = planned
-            .kept
-            .iter()
-            .zip(&planned.footers)
-            .zip(self.keep(&planned.kept, &sizer))
-            .filter(|(_, keep)| *keep)
-            .map(|((file, footer), _)| {
-                sizer.file_size(
-                    footer.as_deref(),
-                    u64::try_from(file.size_bytes).unwrap_or(u64::MAX),
-                )
-            })
-            .fold(crate::scan_sizing::ScanSize::default(), |total, size| {
-                total.plus(size)
-            });
+        let filter_key = normalize_filter_key(pushed);
+        let matches_pushed = scope_filters_match_pushed(pushed, &scope.filters);
+        let planned = self
+            .planned_files_with_key(state, pushed, &filter_key, matches_pushed.then_some(&sizer))
+            .await?;
+        let pre_dropped_bounds = planned.pre_dropped_bounds;
+        let scope_keep = self.keep(&planned.kept, &sizer);
+        let mut scope_dropped_bounds = 0_usize;
+        let mut candidates = Vec::with_capacity(planned.kept.len());
+        for ((file, footer), keep) in planned.kept.iter().zip(&planned.footers).zip(scope_keep) {
+            if keep {
+                candidates.push((file, footer));
+            } else {
+                scope_dropped_bounds += 1;
+            }
+        }
+        let vortex_filter = if !candidates.is_empty() && sizer.has_pruning() {
+            sizer.vortex_filter_with_converter(
+                super::vortex_scan::oracle_expression_converter().as_ref(),
+            )
+        } else {
+            None
+        };
+        let filter_columns = if vortex_filter.is_some() {
+            sizer.filter_columns()
+        } else {
+            Vec::new()
+        };
+        let mut results: Vec<(&HotFileSource, crate::scan_sizing::VortexFileSizing)> =
+            Vec::with_capacity(candidates.len());
+        let mut async_candidates: Vec<(
+            usize,
+            &HotFileSource,
+            &Arc<super::vortex_scan::CachedOpenedVortexFile>,
+        )> = Vec::new();
+        for (file, footer) in &candidates {
+            let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+            match (footer.as_ref(), vortex_filter.as_ref()) {
+                (Some(cached), Some(filter))
+                    if cached.sizing_summary().needs_split_pruning(&filter_columns) =>
+                {
+                    let slot = results.len();
+                    results.push((*file, crate::scan_sizing::VortexFileSizing::default()));
+                    async_candidates.push((slot, *file, cached));
+                    let _ = filter;
+                }
+                (Some(cached), filter) => {
+                    let sizing = sizer.size_vortex_file_with_summary_sync(
+                        Some(cached.file()),
+                        Some(cached.sizing_summary()),
+                        filter,
+                        on_disk,
+                    );
+                    results.push((*file, sizing));
+                }
+                (None, _) => {
+                    let sizing =
+                        sizer.size_vortex_file_with_summary_sync(None, None, None, on_disk);
+                    results.push((*file, sizing));
+                }
+            }
+        }
+        if let Some(filter) = vortex_filter.as_ref()
+            && !async_candidates.is_empty()
+        {
+            if let [(slot, file, cached)] = async_candidates.as_slice() {
+                let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+                let sizing = sizer
+                    .size_vortex_file_with_summary(
+                        cached.file(),
+                        cached.sizing_summary(),
+                        filter,
+                        on_disk,
+                    )
+                    .await;
+                results[*slot].1 = sizing;
+            } else {
+                let futs: Vec<_> = async_candidates
+                    .into_iter()
+                    .map(|(slot, file, cached)| {
+                        let on_disk = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
+                        let sizer = &sizer;
+                        async move {
+                            let sizing = sizer
+                                .size_vortex_file_with_summary(
+                                    cached.file(),
+                                    cached.sizing_summary(),
+                                    filter,
+                                    on_disk,
+                                )
+                                .await;
+                            (slot, sizing)
+                        }
+                    })
+                    .collect();
+                let async_results: Vec<_> = futures_util::stream::iter(futs)
+                    .buffered(
+                        state
+                            .config()
+                            .options()
+                            .execution
+                            .meta_fetch_concurrency
+                            .get(),
+                    )
+                    .collect()
+                    .await;
+                for (slot, sizing) in async_results {
+                    results[slot].1 = sizing;
+                }
+            }
+        }
+
+        let mut persisted = crate::scan_sizing::ScanSize::default();
+        let mut persisted_compressed = 0_u64;
+        let mut surviving_files = Vec::with_capacity(results.len());
+        let mut kept_splits = 0_usize;
+        let mut pruned_by_statistics = pre_dropped_bounds.saturating_add(scope_dropped_bounds);
+        let mut pruned_by_bloom = 0_usize;
+        let mut had_cold_fallback = false;
+        for (file, sizing) in results {
+            had_cold_fallback |= sizing.fell_back;
+            persisted = persisted.plus(sizing.size);
+            persisted_compressed = persisted_compressed.saturating_add(sizing.compressed_bytes);
+            if sizing.keep {
+                surviving_files.push(file.clone());
+                let file_splits = usize::try_from(sizing.size.row_groups)
+                    .unwrap_or(usize::MAX)
+                    .max(1);
+                kept_splits = kept_splits.saturating_add(file_splits);
+            } else {
+                match sizing.pruned_by {
+                    Some(crate::scan_sizing::FilePrunedBy::Bloom) => {
+                        pruned_by_bloom += 1;
+                    }
+                    Some(crate::scan_sizing::FilePrunedBy::Statistics) | None => {
+                        pruned_by_statistics += 1;
+                    }
+                }
+            }
+        }
+        if had_cold_fallback {
+            self.cold_sizing.store(true, Ordering::Release);
+        }
+        if matches_pushed {
+            let plan = PrePrunedPlan {
+                surviving_files,
+                kept_splits,
+                pruned_by_statistics,
+                pruned_by_bloom,
+                compressed_bytes: persisted_compressed,
+            };
+            if let Ok(mut guard) = self.pruned.lock() {
+                insert_bounded_memo(&mut guard, filter_key, plan);
+            }
+        }
         let live = self.live.get().map_or(0, |live| {
             live.routes
                 .iter()
@@ -1835,19 +2733,29 @@ impl OracleTableProvider {
         files: &[HotFileSource],
         sizer: &crate::scan_sizing::ScanSizer<'_>,
     ) -> Vec<bool> {
+        let time_column = self.time_axis.column();
+        if !sizer.prunes_column(time_column)
+            || !files.iter().any(|file| {
+                matches!(
+                    file.event_time,
+                    crate::catalog::event_time::EventTimeStatistics::Bounded { .. }
+                )
+            })
+        {
+            return vec![true; files.len()];
+        }
+        let unknown = Arc::new(Statistics::new_unknown(&self.physical_schema));
         let statistics: Vec<_> = files
             .iter()
             .map(|file| {
-                Arc::new(
-                    file.statistics(&self.physical_schema, Some(self.time_axis.column()))
-                        .unwrap_or_else(|| Statistics::new_unknown(&self.physical_schema)),
-                )
+                file.statistics(&self.physical_schema, Some(time_column))
+                    .map_or_else(|| Arc::clone(&unknown), Arc::new)
             })
             .collect();
         sizer.keep(&statistics, files.len())
     }
 
-    /// Builds this cut's persisted leaf: one `DataFusion` Parquet scan over
+    /// Builds this cut's persisted leaf: one Vortex scan over
     /// the published Iceberg objects and the unpublished hot files, as a
     /// listing table plans one `DataSourceExec` over all of its files.
     ///
@@ -1868,44 +2776,122 @@ impl OracleTableProvider {
         state: &dyn Session,
         required_schema: &SchemaRef,
         filters: &[Expr],
-        limit: Option<usize>,
+        has_live_routes: bool,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         let options = state.config().options();
-        let planned = self.planned_files(state, filters).await?;
-        // `kept` is the in-order subsequence of `files` the filters keep.
-        let mut footers = planned.kept.iter().zip(&planned.footers).peekable();
-        let files = planned
-            .files
-            .iter()
-            .map(|file| {
-                let mut file = file.clone();
-                if let Some((kept, footer)) = footers.peek()
-                    && kept.location == file.location
-                {
-                    file.footer.clone_from(footer);
-                    footers.next();
-                }
-                file
+        let filter_key = normalize_filter_key(filters);
+        let planned = self
+            .planned_files_with_key(state, filters, &filter_key, None)
+            .await?;
+        let pre_pruned = self.pruned.lock().ok().and_then(|guard| {
+            guard
+                .iter()
+                .find(|(pruned_filters, _)| *pruned_filters == filter_key)
+                .map(|(_, plan)| plan.clone())
+        });
+        let objects = HotObjects::Warehouse(Arc::clone(&self.objects));
+        let (files, max_partitions, pruned_stats, pruned_bloom, compressed_bytes) = match pre_pruned
+        {
+            Some(pruned) => (
+                pruned.surviving_files,
+                Some(pruned.kept_splits.max(1)),
+                pruned.pruned_by_statistics,
+                pruned.pruned_by_bloom,
+                Some(pruned.compressed_bytes),
+            ),
+            None => (
+                planned.kept.clone(),
+                None,
+                planned.pre_dropped_bounds,
+                0,
+                None,
+            ),
+        };
+        let cache_writes = self.objects.storage().data_cache().is_none_or(|cache| {
+            let compressed_bytes = compressed_bytes.or_else(|| {
+                Some(projected_compressed_bytes(
+                    &files,
+                    &planned.footers,
+                    required_schema,
+                ))
+            });
+            should_admit_cache_writes_for_scan(&files, compressed_bytes, cache.limit_bytes())
+        });
+        let allow_exact = matches!(objects, HotObjects::Warehouse(_))
+            && self.hot_files.is_empty()
+            && !has_live_routes
+            && filters.is_empty()
+            && pruned_stats == 0
+            && pruned_bloom == 0
+            && self
+                .cached_snapshot
+                .as_ref()
+                .is_none_or(|snapshot| !snapshot.has_deletes);
+        let exact_statistics = if allow_exact
+            && files.len() == planned.footers.len()
+            && planned.footers.iter().all(Option::is_some)
+        {
+            let validated: Vec<_> = planned
+                .footers
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .as_ref()
+                        .map(|cached| (cached.file().footer(), cached.storage_schema().as_ref()))
+                })
+                .collect();
+            crate::vortex::evidence::exact_vortex_statistics(required_schema, &validated)
+        } else {
+            None
+        };
+        let effective_partitions = max_partitions
+            .map_or(options.execution.target_partitions, |cap| {
+                cap.min(options.execution.target_partitions)
             })
-            .collect();
-        // The row groups of the files the pushed filters keep, whose footers
-        // were cached when the scan was sized; one not cached leaves the row
-        // groups unknown and the scan every partition.
-        let max_partitions = planned
-            .footers
-            .iter()
-            .map(|footer| footer.as_ref().map(|footer| footer.num_row_groups()))
-            .sum();
-        let scan = hot_parquet_scan(
-            files,
-            HotObjects::Warehouse(Arc::clone(&self.objects)),
+            .max(1);
+        let scan_concurrency = vortex_scan_concurrency(
+            &files,
+            effective_partitions,
+            options.optimizer.repartition_file_min_size,
+        );
+        let source = super::vortex_scan::vortex_source_with_options(
+            &objects,
             self.context.data_tenant_id,
+            required_schema,
+            cache_writes,
+            Some(scan_concurrency),
+        );
+        // Preserve truthful pruning metrics for files dropped before DataSourceExec.
+        if pruned_stats > 0 || pruned_bloom > 0 {
+            let stats_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
+            if pruned_stats > 0 {
+                stats_pm.add_pruned(pruned_stats);
+            }
+            if pruned_bloom > 0 {
+                stats_pm.add_matched(pruned_bloom);
+            }
+            MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+                name: "row_groups_pruned_statistics".into(),
+                pruning_metrics: stats_pm,
+            });
+        }
+        if pruned_bloom > 0 {
+            let bloom_pm = datafusion::physical_plan::metrics::PruningMetrics::new();
+            bloom_pm.add_pruned(pruned_bloom);
+            MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+                name: "row_groups_pruned_bloom_filter".into(),
+                pruning_metrics: bloom_pm,
+            });
+        }
+        hot_file_scan_with_statistics(
+            source,
+            files,
+            &objects,
             required_schema,
             Some(self.time_axis.column()),
             options,
-            max_partitions,
-        )?;
-        Ok(scan.with_fetch(limit).unwrap_or(scan))
+            (max_partitions, exact_statistics),
+        )
     }
 }
 
@@ -1955,7 +2941,7 @@ impl TableProvider for OracleTableProvider {
         state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
-        limit: Option<usize>,
+        _limit: Option<usize>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
         // One closure, derived once, governs every leaf below and every
         // operator above. Nothing downstream recomputes a column set or order.
@@ -1965,8 +2951,9 @@ impl TableProvider for OracleTableProvider {
             projection,
         )?;
         let required_schema = Arc::clone(&scan_projection.required_schema);
+        let has_live_routes = self.live.get().is_some_and(|live| !live.routes.is_empty());
         let mut inputs = vec![
-            self.persisted_input(state, &required_schema, filters, limit)
+            self.persisted_input(state, &required_schema, filters, has_live_routes)
                 .await?,
         ];
         // One live leaf over the discovered routes. It captures routes and the
@@ -2197,6 +3184,37 @@ pub(super) fn project_plan_by_name(
 ///
 /// Returns a `DataFusion` error when a required field is missing, a cast fails,
 /// or Arrow rejects the projected batch.
+/// Promotes top-level `DataType::Utf8` columns to `DataType::Utf8View` so
+/// scans, `FilterExec`, `AggregateExec`, and `SortExec` operate on
+/// inline-prefix string views without copying `StringArray` buffers.
+///
+/// [`super::query_stream::QueryIpcEncoder`] demotes `Utf8View` back to `Utf8`
+/// at the wire boundary so external callers continue to observe `Utf8`.
+pub(crate) fn promote_utf8_to_view(schema: &SchemaRef) -> SchemaRef {
+    use arrow::datatypes::{DataType, Field};
+    if !schema
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Utf8))
+    {
+        return Arc::clone(schema);
+    }
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if matches!(field.data_type(), DataType::Utf8) {
+                Field::new(field.name(), DataType::Utf8View, field.is_nullable())
+                    .with_metadata(field.metadata().clone())
+            } else {
+                field.as_ref().clone()
+            }
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+/// Projects and casts a hot/memtable batch into the target closure schema.
 pub(super) fn project_batch(
     batch: &RecordBatch,
     schema: SchemaRef,
@@ -2280,7 +3298,7 @@ pub(super) mod tests {
     ///
     /// # Panics
     /// Panics when the temporary root cannot be created.
-    fn fixture_objects() -> Arc<BifrostIcebergStorage> {
+    pub(in crate::oracle) fn fixture_objects() -> Arc<BifrostIcebergStorage> {
         warehouse_objects(&tempfile::tempdir().expect("fixture storage root").keep())
     }
 
@@ -2601,11 +3619,11 @@ pub(super) mod tests {
             write_grouped_fixture(&schema, &[service_block(&schema, "checkout", 0, ROWS)]);
         let filter = col("value").eq(lit(TARGET));
 
-        let (groups, selection, skipped) = hot_file_plan(&published, &schema, Some(&filter))
-            .select_pages(vec![0])
-            .expect("page selection");
-        assert_eq!(groups, vec![0]);
-        let selection = selection.expect("the sorted column's page index excludes pages");
+        let (mut groups, skipped) =
+            hot_file_plan(&published, &schema, Some(&filter)).select_pages(vec![0]);
+        let Some((0, Some(selection))) = groups.pop().filter(|_| groups.is_empty()) else {
+            panic!("the sorted column's page index excludes pages of group 0 alone");
+        };
         let kept = selection.row_count();
         assert!(
             kept > 0 && kept < usize::try_from(ROWS).expect("fixture rows fit usize"),
@@ -2618,6 +3636,7 @@ pub(super) mod tests {
                 .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Optional),
         )
         .expect("reader builder")
+        .with_row_groups(vec![0])
         .with_row_selection(selection)
         .build()
         .expect("selected reader")
@@ -2634,11 +3653,9 @@ pub(super) mod tests {
         })
         .sum();
         assert_eq!(matching, 1, "the selection must keep the matching row");
-        let (groups, unchanged, none_skipped) = hot_file_plan(&published, &schema, None)
-            .select_pages(vec![0])
-            .expect("page selection");
+        let (groups, none_skipped) = hot_file_plan(&published, &schema, None).select_pages(vec![0]);
         assert!(
-            groups == vec![0] && unchanged.is_none() && none_skipped == 0,
+            groups == vec![(0, None)] && none_skipped == 0,
             "an empty conjunction leaves the reader unchanged"
         );
         assert_eq!(
@@ -2901,7 +3918,6 @@ pub(super) mod tests {
             size_bytes,
             row_count: None,
             event_time: unusable_event_time(),
-            footer: None,
         }
     }
 
@@ -3173,55 +4189,68 @@ pub(super) mod tests {
         }
     }
 
-    /// A scan decoded from the wire reads its warehouse object only once a
-    /// worker binds it, and then only for the footer's own tenant.
+    /// A Vortex stage scan crosses the wire with the stage codec and reads its
+    /// warehouse object only as the tenant a worker binds it to.
     ///
-    /// The hot scan is round-tripped through `DataFusion`'s own physical plan
-    /// protobuf, exactly as a distributed stage reaches a worker, which drops
-    /// its reader factory. Bound for the fixture tenant it reads every row;
-    /// bound for another tenant it refuses before any row.
+    /// The planned scan, its pushed predicate and projection included, is
+    /// round-tripped through the stage codec as a distributed stage reaches a
+    /// worker, which drops its reads. Bound for the fixture tenant it returns
+    /// exactly what the leader's own scan returns; bound for another tenant it
+    /// is refused as a tenant invariant.
     ///
     /// # Panics
     ///
-    /// Panics when the decoded scan does not round-trip, the proven tenant
-    /// does not read every row, or the foreign tenant reads one.
+    /// Panics when the scan does not round-trip, the proven tenant reads other
+    /// rows than the leader, or the foreign tenant reads a row or is not
+    /// refused.
     #[tokio::test]
-    async fn decoded_stage_scans_read_only_as_the_bound_tenant() {
-        let root = tempfile::tempdir().expect("decoded-scan fixture directory");
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "value",
-            DataType::Int64,
-            false,
-        )]));
-        let size = write_split_fixture(&root.path().join("stage.parquet"), &schema, &[1, 2, 3]);
-        let scan = fixture_hot_scan(
-            root.path(),
-            vec![split_file("stage.parquet", size)],
-            *FIXTURE_TENANT,
-            &schema,
-            &crate::resources::OracleSessionShape::for_test().config_options(),
-        );
-        let context = Arc::new(TaskContext::default());
-        let decoded = datafusion_proto::bytes::physical_plan_from_bytes(
-            &datafusion_proto::bytes::physical_plan_to_bytes(scan).expect("the scan encodes"),
-            &context,
-        )
-        .expect("the scan decodes");
+    async fn decoded_vortex_stage_scans_read_only_as_the_bound_tenant() {
+        use datafusion_proto::bytes::{
+            physical_plan_from_bytes_with_extension_codec,
+            physical_plan_to_bytes_with_extension_codec,
+        };
 
-        let proven = TenantWarehouseReads::new(warehouse_objects(root.path()), *FIXTURE_TENANT)
+        let batch = super::super::vortex_scan::tests::large_batch(20_000);
+        let table = super::super::nested_pushdown::tests::HotTable::new_vortex(
+            &bytes::Bytes::from(crate::vortex::tests::write_sealed(
+                &batch,
+                &[],
+                *FIXTURE_TENANT,
+            )),
+            batch.schema(),
+        );
+        let sql = "SELECT name FROM t WHERE id >= 19990 ORDER BY name";
+        let expected = table.sql(sql).await;
+        assert_eq!(
+            expected.num_rows(),
+            10,
+            "the leader's scan keeps the predicate's rows"
+        );
+
+        let codec = super::super::vortex_scan::vortex_stage_codec();
+        let context = table.context().task_ctx();
+        let decoded = physical_plan_from_bytes_with_extension_codec(
+            &physical_plan_to_bytes_with_extension_codec(table.plan(sql).await, &codec)
+                .expect("the stage encodes"),
+            &context,
+            &codec,
+        )
+        .expect("the stage decodes");
+
+        let proven = TenantWarehouseReads::new(Arc::clone(table.warehouse()), *FIXTURE_TENANT)
             .bind(Arc::clone(&decoded))
             .expect("the proven tenant binds");
-        let mut rows = collect_int64(
-            proven
-                .execute(0, Arc::clone(&context))
-                .expect("proven stream"),
-        )
-        .await;
-        rows.sort_unstable();
-        assert_eq!(rows, vec![1, 2, 3], "the proven tenant reads every row");
+        let read = datafusion::physical_plan::collect(proven, Arc::clone(&context))
+            .await
+            .expect("the proven tenant reads");
+        assert_eq!(
+            arrow::compute::concat_batches(&expected.schema(), &read).expect("rows"),
+            expected,
+            "the bound stage reads what the leader reads"
+        );
 
         let foreign =
-            TenantWarehouseReads::new(warehouse_objects(root.path()), DataTenantId::new_v7())
+            TenantWarehouseReads::new(Arc::clone(table.warehouse()), DataTenantId::new_v7())
                 .bind(decoded)
                 .expect("a foreign tenant binds");
         let mut stream = foreign.execute(0, context).expect("foreign stream");
@@ -3801,15 +4830,18 @@ pub(super) mod tests {
             .map(|(name, values)| {
                 let path = root.join(name);
                 let size = write_split_fixture(&path, schema, values);
-                let footer = ArrowReaderMetadata::load(
-                    &File::open(&path).expect("day file opens"),
-                    parquet::arrow::arrow_reader::ArrowReaderOptions::new(),
-                )
-                .expect("day footer reads")
-                .metadata()
-                .clone();
+                let event_time = match (values.iter().min().copied(), values.iter().max().copied())
+                {
+                    (Some(min_micros), Some(max_micros)) => {
+                        crate::catalog::event_time::EventTimeStatistics::Bounded {
+                            min_micros,
+                            max_micros,
+                        }
+                    }
+                    _ => unusable_event_time(),
+                };
                 HotFileSource {
-                    footer: Some(footer),
+                    event_time,
                     ..split_file(name, size)
                 }
             })
@@ -4525,7 +5557,7 @@ pub(super) mod tests {
     /// # Panics
     /// Panics if the fixture schema, metadata, or table cannot be constructed,
     /// which would mean the fixture no longer has the shape the owner asserts.
-    fn projection_fixture_table() -> iceberg::table::Table {
+    pub(in crate::oracle) fn projection_fixture_table() -> iceberg::table::Table {
         use iceberg::spec::TableMetadataBuilder;
         use iceberg::spec::{
             FormatVersion, NestedField, PrimitiveType, Schema as IcebergSchema, SortOrder,
@@ -4669,6 +5701,7 @@ pub(super) mod tests {
         .expect("live fixture batch");
         let provider = OracleTableProvider::try_new(OracleTableInputs {
             table: projection_fixture_table(),
+            cached_snapshot: None,
             objects: fixture_objects(),
             hot_files: Vec::new(),
             context,
@@ -5320,6 +6353,1468 @@ pub(super) mod tests {
         assert!(
             matches!(&error, ParquetError::External(source) if source.is::<OracleIcebergStaleObject>()),
             "a vanished object fails as stale: {error}"
+        );
+    }
+
+    /// `vortex_scan_concurrency` returns `1` whenever DataFusion's byte-range
+    /// repartitioning already fans out across `effective_partitions` (avoiding
+    /// 2×–4× pipeline over-subscription on compacted files), and enables
+    /// bounded intra-file concurrency only when files stay unsplit below
+    /// `repartition_file_min_size` without oversubscribing `effective_partitions`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any concurrency expectation fails.
+    #[test]
+    fn vortex_scan_concurrency_avoids_oversubscription_on_repartitioned_scans() {
+        let make_files = |count: usize, size_bytes: usize| -> Vec<HotFileSource> {
+            (0..count)
+                .map(|idx| HotFileSource {
+                    location: format!("tenant/hits/part-{idx}.vortex"),
+                    size_bytes,
+                    row_count: None,
+                    event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                        crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                    ),
+                })
+                .collect()
+        };
+        let min_split = 10 * 1024 * 1024; // DataFusion default 10 MiB
+
+        // 7 compacted 2 GiB files on 16 cores: FileScanConfig::repartitioned
+        // already splits into 16 partitions, so intra-file concurrency must be 1.
+        let compacted_7 = make_files(7, 2 * 1024 * 1024 * 1024);
+        assert_eq!(vortex_scan_concurrency(&compacted_7, 16, min_split), 1);
+
+        // Single 2 GiB file on 16 cores: also split across 16 partitions.
+        let single_2gib = make_files(1, 2 * 1024 * 1024 * 1024);
+        assert_eq!(vortex_scan_concurrency(&single_2gib, 16, min_split), 1);
+
+        // Many small files >= effective_partitions: already 1:1 with partitions.
+        let many_small = make_files(16, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&many_small, 16, min_split), 1);
+
+        // Single small file with 1 effective partition: 1.
+        let single_small = make_files(1, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&single_small, 1, min_split), 1);
+
+        // Below repartition_file_min_size with more effective partitions than
+        // files: DataFusion keeps 1 partition per file, so bounded intra-file
+        // concurrency (1..=4) fills unused cores without oversubscribing.
+        assert_eq!(vortex_scan_concurrency(&single_small, 4, min_split), 4);
+        let two_small = make_files(2, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&two_small, 4, min_split), 2);
+        // 3 small files on 4 effective partitions: 4 / 3 == 1, avoiding 6
+        // oversubscribed pipelines.
+        let three_small = make_files(3, 256 * 1024);
+        assert_eq!(vortex_scan_concurrency(&three_small, 4, min_split), 1);
+        assert_eq!(vortex_scan_concurrency(&[], 16, min_split), 1);
+    }
+
+    /// `should_admit_range_cache_writes` gates `RangeCache` admission on
+    /// projected compressed segment bytes rather than uncompressed bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any `RangeCache` write-gate assertion fails.
+    #[test]
+    fn range_cache_write_gate_uses_compressed_projected_bytes() {
+        let limit_4gib = 4 * 1024 * 1024 * 1024;
+        assert!(should_admit_range_cache_writes(0, limit_4gib));
+        assert!(should_admit_range_cache_writes(
+            2 * 1024 * 1024 * 1024,
+            limit_4gib
+        ));
+        assert!(should_admit_range_cache_writes(limit_4gib, limit_4gib));
+        assert!(!should_admit_range_cache_writes(limit_4gib + 1, limit_4gib));
+    }
+
+    /// Computes aggregate plan statistics using `StatisticsContext::compute`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `StatisticsContext::compute` returns an error for `plan`.
+    fn plan_stats(plan: &Arc<dyn ExecutionPlan>) -> Arc<Statistics> {
+        datafusion::physical_plan::StatisticsContext::default()
+            .compute(
+                plan.as_ref(),
+                &datafusion::physical_plan::StatisticsArgs::default(),
+            )
+            .expect("plan statistics")
+    }
+
+    /// Builds a `LoggedStore`-backed `BifrostIcebergStorage` with optional
+    /// metadata cache and writes `batches` as sealed immutable Vortex objects
+    /// for `file_tenants`, returning `(tempdir, storage, read_log, cached_snapshot)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the temporary directory cannot be created, `BifrostStorage`
+    /// is not uniquely owned, any sealed Vortex object cannot be written, or
+    /// batch sizes overflow `u64`.
+    fn exact_stats_fixture(
+        with_metadata_cache: bool,
+        batches: &[(DataTenantId, RecordBatch)],
+    ) -> (
+        tempfile::TempDir,
+        Arc<BifrostIcebergStorage>,
+        Arc<super::super::vortex_scan::tests::ReadLog>,
+        Arc<crate::catalog::CachedPinnedSnapshot>,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_url = format!("file://{}", dir.path().display());
+        let log = Arc::new(super::super::vortex_scan::tests::ReadLog::default());
+        let log_for_store = Arc::clone(&log);
+        let storage = crate::storage::BifrostStorage::for_test(dir.path(), with_metadata_cache);
+        let storage = Arc::into_inner(storage)
+            .expect("unique test storage")
+            .with_objects_for_test(|inner| {
+                Arc::new(super::super::vortex_scan::tests::LoggedStore {
+                    inner,
+                    log: log_for_store,
+                })
+            });
+        let objects = Arc::new(BifrostIcebergStorage::new(Arc::new(storage), &root_url));
+
+        let mut data_files = Vec::with_capacity(batches.len());
+        let rel_dir = dir.path().join("tenant/spans");
+        std::fs::create_dir_all(&rel_dir).expect("create tenant dir");
+        for (idx, (file_tenant, batch)) in batches.iter().enumerate() {
+            let bytes = crate::vortex::tests::write_sealed(batch, &[], *file_tenant);
+            let rel = format!("tenant/spans/part-{idx}.vortex");
+            let location = format!("{root_url}/{rel}");
+            let len = bytes.len();
+            std::fs::write(dir.path().join(&rel), &bytes).expect("write sealed vortex object");
+            data_files.push(crate::catalog::CachedSnapshotDataFile {
+                data_file_path: location,
+                file_size_in_bytes: u64::try_from(len).expect("size fits u64"),
+                record_count: u64::try_from(batch.num_rows()).expect("rows fit u64"),
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                null_value_counts: HashMap::new(),
+                nan_value_counts: HashMap::new(),
+            });
+        }
+        let mut snapshot = crate::catalog::CachedPinnedSnapshot::empty_for_test();
+        snapshot.data_files = data_files;
+        (dir, objects, log, Arc::new(snapshot))
+    }
+
+    /// Builds an [`AuthorizedQueryContext`] for `tenant`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing the internal test [`AuthorizedQueryContext`]
+    /// fails.
+    fn exact_stats_context(tenant: DataTenantId) -> AuthorizedQueryContext {
+        let principal = Principal::new(
+            PrincipalId::new(uuid::Uuid::now_v7()),
+            wyrd_runtime::PrincipalKind::User,
+            tenant,
+            PermissionSet::default(),
+        );
+        AuthorizedQueryContext::try_new(
+            principal,
+            tenant,
+            RequestId::now_v7(),
+            None,
+            AuthMethod::Internal,
+            wyrd_runtime::Permission::bifrost_query_read(),
+        )
+        .expect("query context")
+    }
+
+    /// Builds a projection-fixture `RecordBatch` with explicit `duration_ms`
+    /// (nullable) and `event_time` values.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `durations` and `times` have different lengths or fail Arrow
+    /// `RecordBatch` validation against `schema`.
+    fn exact_stats_batch(
+        schema: &SchemaRef,
+        durations: &[Option<i64>],
+        times: &[i64],
+    ) -> RecordBatch {
+        let n = durations.len();
+        let payloads: Vec<&str> = (0..n).map(|_| "payload").collect();
+        let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(StringArray::from(payloads)) as ArrayRef,
+                Arc::new(Int64Array::from(durations.to_vec())) as ArrayRef,
+                Arc::new(StringArray::from(statuses)) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(times.to_vec()).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+        )
+        .expect("fixture batch")
+    }
+
+    /// Unfiltered published-only Vortex scans with validated cached footers
+    /// expose `Precision::Exact` `num_rows`, `null_count`, `min_value`, and
+    /// `max_value`, allowing DataFusion's `AggregateStatistics` optimizer to
+    /// answer `COUNT(*)`, `COUNT(col)`, `MIN(col)`, and `MAX(col)` directly
+    /// from cached footers with zero data-segment reads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if statistics are not exact, the optimized physical plan still
+    /// contains a `DataSourceExec`, any store read occurs after footer
+    /// warming, or any aggregate result is wrong.
+    #[tokio::test]
+    async fn exact_vortex_statistics_answers_count_min_max_from_cached_footers_with_zero_data_reads()
+     {
+        use datafusion::physical_plan::collect;
+        use datafusion::scalar::ScalarValue;
+
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        // File 1: 3 rows with [Some(10), None, Some(50)]
+        let batch1 = exact_stats_batch(
+            &write_schema,
+            &[Some(10), None, Some(50)],
+            &[
+                1_700_000_000_000_000,
+                1_700_000_001_000_000,
+                1_700_000_002_000_000,
+            ],
+        );
+        // File 2: 2 rows, one all-null-ish and one high value [None, Some(90)]
+        let batch2 = exact_stats_batch(
+            &write_schema,
+            &[None, Some(90)],
+            &[1_700_000_003_000_000, 1_700_000_004_000_000],
+        );
+        // File 3: 2 rows with all-null duration_ms [None, None]
+        let batch3 = exact_stats_batch(
+            &write_schema,
+            &[None, None],
+            &[1_700_000_005_000_000, 1_700_000_006_000_000],
+        );
+
+        let (_dir, objects, log, snapshot) = exact_stats_fixture(
+            true,
+            &[(tenant, batch1), (tenant, batch2), (tenant, batch3)],
+        );
+        let provider = Arc::new(
+            OracleTableProvider::try_new(OracleTableInputs {
+                table,
+                cached_snapshot: Some(snapshot),
+                objects,
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("oracle provider"),
+        );
+
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+        ctx.register_table("spans", Arc::clone(&provider) as Arc<dyn TableProvider>)
+            .expect("register spans");
+
+        // Warm footers once via scan_size, then verify exact statistics directly.
+        let _ = provider
+            .scan_size(&ctx.state(), &[], &crate::scan_sizing::ScanScope::default())
+            .await
+            .expect("warm footers");
+
+        let direct_scan = provider
+            .scan(&ctx.state(), Some(&[1, 3]), &[], None)
+            .await
+            .expect("direct unfiltered scan");
+        let stats = plan_stats(&direct_scan);
+        assert_eq!(stats.num_rows, Precision::Exact(7));
+        assert_eq!(stats.column_statistics[0].null_count, Precision::Exact(4));
+        assert_eq!(
+            stats.column_statistics[0].min_value,
+            Precision::Exact(ScalarValue::Int64(Some(10)))
+        );
+        assert_eq!(
+            stats.column_statistics[0].max_value,
+            Precision::Exact(ScalarValue::Int64(Some(90)))
+        );
+        assert_eq!(stats.column_statistics[1].null_count, Precision::Exact(0));
+        assert_eq!(
+            stats.column_statistics[1].min_value,
+            Precision::Exact(ScalarValue::TimestampMicrosecond(
+                Some(1_700_000_000_000_000),
+                Some("+00:00".into()),
+            ))
+        );
+        assert_eq!(
+            stats.column_statistics[1].max_value,
+            Precision::Exact(ScalarValue::TimestampMicrosecond(
+                Some(1_700_000_006_000_000),
+                Some("+00:00".into()),
+            ))
+        );
+
+        // Record store reads after footer warming; metadata-only aggregates must
+        // issue ZERO store reads and optimize away DataSourceExec completely.
+        let reads_before = log.ranges(u64::MAX).len();
+        let df = ctx
+            .sql(
+                "SELECT count(*) AS c_all, count(duration_ms) AS c_dur, \
+                 min(duration_ms) AS min_dur, max(duration_ms) AS max_dur, \
+                 min(event_time) AS min_t, max(event_time) AS max_t \
+                 FROM spans",
+            )
+            .await
+            .expect("plan aggregates");
+        let physical = df.create_physical_plan().await.expect("physical plan");
+        let mut has_data_source = false;
+        let _ = physical.apply(|node| {
+            if node.downcast_ref::<DataSourceExec>().is_some() {
+                has_data_source = true;
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        });
+        assert!(
+            !has_data_source,
+            "AggregateStatistics must eliminate DataSourceExec for exact cached Vortex footers; plan:\n{}",
+            datafusion::physical_plan::displayable(physical.as_ref()).indent(true)
+        );
+        let batches = collect(physical, ctx.task_ctx())
+            .await
+            .expect("execute metadata-only aggregate");
+        let reads_after = log.ranges(u64::MAX).len();
+        assert_eq!(
+            reads_after, reads_before,
+            "metadata-only COUNT/MIN/MAX must perform zero object-store reads"
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c_all")
+                .value(0),
+            7
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("c_dur")
+                .value(0),
+            3
+        );
+        assert_eq!(
+            batches[0]
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("min_dur")
+                .value(0),
+            10
+        );
+        assert_eq!(
+            batches[0]
+                .column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("max_dur")
+                .value(0),
+            90
+        );
+        assert_eq!(
+            batches[0]
+                .column(4)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .expect("min_t")
+                .value(0),
+            1_700_000_000_000_000
+        );
+        assert_eq!(
+            batches[0]
+                .column(5)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .expect("max_t")
+                .value(0),
+            1_700_000_006_000_000
+        );
+    }
+
+    /// Strict safety invariant: any filter, live/memtable route, hot file,
+    /// staged run, delete file, uncached/foreign-tenant footer, or missing/NaN
+    /// column stat MUST keep statistics `Precision::Inexact` (or `Absent`),
+    /// never exposing false exactness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any fallback condition exposes `Precision::Exact` or bypasses
+    /// tenant seal validation.
+    #[tokio::test]
+    async fn exact_vortex_statistics_falls_back_to_inexact_on_every_unsafe_condition() {
+        use datafusion::physical_plan::collect;
+
+        let tenant = DataTenantId::new_v7();
+        let foreign_tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let batch = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(20), Some(30)],
+            &[
+                1_700_000_000_000_000,
+                1_700_000_001_000_000,
+                1_700_000_002_000_000,
+            ],
+        );
+
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch.clone())]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        // 1. Pushed filter present -> must stay Inexact and return filtered count.
+        let filtered_provider = Arc::new(
+            OracleTableProvider::try_new(OracleTableInputs {
+                table: table.clone(),
+                cached_snapshot: Some(Arc::clone(&snapshot)),
+                objects: Arc::clone(&objects),
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("filtered provider"),
+        );
+        let filter_expr = col("duration_ms").gt(lit(15_i64));
+        let filtered_scan = filtered_provider
+            .scan(
+                &ctx.state(),
+                Some(&[1]),
+                std::slice::from_ref(&filter_expr),
+                None,
+            )
+            .await
+            .expect("filtered scan");
+        assert!(
+            matches!(
+                plan_stats(&filtered_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "filtered scan must never expose Precision::Exact"
+        );
+        ctx.register_table(
+            "spans_filtered",
+            filtered_provider as Arc<dyn TableProvider>,
+        )
+        .expect("register");
+        let filtered_batches = ctx
+            .sql("SELECT count(*) FROM spans_filtered WHERE duration_ms > 15")
+            .await
+            .expect("sql")
+            .collect()
+            .await
+            .expect("collect");
+        assert_eq!(
+            filtered_batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count")
+                .value(0),
+            2
+        );
+
+        // 2. Live/memtable routes present -> must stay Inexact.
+        let live_provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: Some(one_live_route(tenant)),
+        })
+        .await
+        .expect("live provider");
+        let live_scan = live_provider
+            .scan(&ctx.state(), Some(&[1]), &[], None)
+            .await
+            .expect("live scan");
+        assert!(
+            matches!(
+                plan_stats(&live_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "live-route scan must never expose Precision::Exact"
+        );
+
+        // 3. Hot files present -> must stay Inexact.
+        let hot_provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: vec![HotFileSource {
+                location: snapshot.data_files[0].data_file_path.clone(),
+                size_bytes: usize::try_from(snapshot.data_files[0].file_size_in_bytes)
+                    .expect("size"),
+                row_count: Some(3),
+                event_time: unusable_event_time(),
+            }],
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("hot provider");
+        let hot_scan = hot_provider
+            .scan(&ctx.state(), Some(&[1]), &[], None)
+            .await
+            .expect("hot scan");
+        assert!(
+            matches!(
+                plan_stats(&hot_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "scan with hot_files must never expose Precision::Exact"
+        );
+
+        // 4. Staged run (HotObjects::Staged) -> hot_file_scan stays Inexact.
+        let staged_objects = HotObjects::Staged(None);
+        let staged_source =
+            super::super::vortex_scan::vortex_source(&staged_objects, tenant, &write_schema);
+        let staged_scan = hot_file_scan(
+            staged_source,
+            vec![HotFileSource {
+                location: "/tmp/staged-run.vortex".to_owned(),
+                size_bytes: 1024,
+                row_count: Some(3),
+                event_time: unusable_event_time(),
+            }],
+            &staged_objects,
+            &write_schema,
+            Some(FIXTURE_TIME_COLUMN),
+            ctx.state().config().options(),
+            None,
+        )
+        .expect("staged scan");
+        assert!(
+            matches!(
+                plan_stats(&staged_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "staged scan must never expose Precision::Exact"
+        );
+
+        // 5. Delete files present -> refused (never exact).
+        let mut delete_snapshot = crate::catalog::CachedPinnedSnapshot::empty_for_test();
+        delete_snapshot.data_files = snapshot.data_files.clone();
+        delete_snapshot.has_deletes = true;
+        let delete_provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::new(delete_snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("delete provider");
+        assert!(
+            delete_provider
+                .scan(&ctx.state(), Some(&[1]), &[], None)
+                .await
+                .is_err(),
+            "snapshot with delete files must be refused"
+        );
+
+        // 6. No metadata cache -> footers not cached/validated -> stays Inexact.
+        let (_uncached_dir, uncached_objects, _, uncached_snapshot) =
+            exact_stats_fixture(false, &[(tenant, batch.clone())]);
+        let uncached_provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(uncached_snapshot),
+            objects: uncached_objects,
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("uncached provider");
+        let uncached_scan = uncached_provider
+            .scan(&ctx.state(), Some(&[1]), &[], None)
+            .await
+            .expect("uncached scan");
+        assert!(
+            matches!(
+                plan_stats(&uncached_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "uncached-footer scan must never expose Precision::Exact"
+        );
+
+        // 7. Foreign-tenant sealed file -> seal check fails in cache_footers,
+        // so stats stay Inexact AND executing COUNT(*) fails with
+        // QueryTenantInvariant (zero tenant-isolation bypass).
+        let (_foreign_dir, foreign_objects, _, foreign_snapshot) =
+            exact_stats_fixture(true, &[(foreign_tenant, batch)]);
+        let foreign_provider = Arc::new(
+            OracleTableProvider::try_new(OracleTableInputs {
+                table,
+                cached_snapshot: Some(foreign_snapshot),
+                objects: foreign_objects,
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("foreign provider"),
+        );
+        let foreign_scan = foreign_provider
+            .scan(&ctx.state(), Some(&[1]), &[], None)
+            .await
+            .expect("foreign scan builds");
+        assert!(
+            matches!(
+                plan_stats(&foreign_scan).num_rows,
+                Precision::Inexact(_) | Precision::Absent
+            ),
+            "foreign-tenant file must never expose Precision::Exact"
+        );
+        ctx.register_table("spans_foreign", foreign_provider as Arc<dyn TableProvider>)
+            .expect("register foreign");
+        let foreign_plan = ctx
+            .sql("SELECT count(*) FROM spans_foreign")
+            .await
+            .expect("plan foreign")
+            .create_physical_plan()
+            .await
+            .expect("physical foreign");
+        let err = collect(foreign_plan, ctx.task_ctx())
+            .await
+            .expect_err("foreign-tenant COUNT(*) must fail tenant proof");
+        assert!(
+            is_tenant_invariant_error(&err),
+            "expected QueryTenantInvariant, got: {err}"
+        );
+
+        // 8. Missing/NaN column stats: num_rows stays Exact while the float
+        // column with NaN or a missing column stays Absent for min/max.
+        let float_schema = Arc::new(Schema::new(vec![
+            Field::new("f", DataType::Float64, true),
+            Field::new("only_in_query", DataType::Int64, true),
+        ]));
+        let float_storage_schema =
+            Arc::new(Schema::new(vec![Field::new("f", DataType::Float64, true)]));
+        let nan_batch = RecordBatch::try_new(
+            Arc::clone(&float_storage_schema),
+            vec![Arc::new(arrow::array::Float64Array::from(vec![
+                Some(1.0),
+                Some(f64::NAN),
+                Some(5.0),
+            ])) as ArrayRef],
+        )
+        .expect("nan batch");
+        let nan_file =
+            crate::vortex::tests::open(crate::vortex::tests::write_sealed(&nan_batch, &[], tenant));
+        let nan_stats = crate::vortex::evidence::exact_vortex_statistics(
+            &float_schema,
+            &[(nan_file.footer(), float_storage_schema.as_ref())],
+        )
+        .expect("exact_vortex_statistics");
+        assert_eq!(nan_stats.num_rows, Precision::Exact(3));
+        assert_eq!(nan_stats.column_statistics[0].min_value, Precision::Absent);
+        assert_eq!(nan_stats.column_statistics[0].max_value, Precision::Absent);
+        assert_eq!(nan_stats.column_statistics[1].null_count, Precision::Absent);
+        assert_eq!(nan_stats.column_statistics[1].min_value, Precision::Absent);
+        assert_eq!(nan_stats.column_statistics[1].max_value, Precision::Absent);
+    }
+
+    /// Precomputed `VortexFileSizingSummary` matches footer-walk byte sizes
+    /// identically, skips `LayoutReader` split pruning on single-zone
+    /// non-Bloom columns while keeping it on Bloom columns, and
+    /// `OracleTableProvider` retains multiple filter-set memos without
+    /// thrashing on multi-scan queries.
+    ///
+    /// # Panics
+    ///
+    /// Panics if summary byte counts diverge from footer walks, pruning
+    /// classification is wrong, or multi-scan memos overwrite each other.
+    #[tokio::test]
+    async fn vortex_sizing_summary_and_multi_scan_memo_preserve_exact_sizing() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+        let batch = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(20), Some(30)],
+            &[
+                1_700_000_000_000_000,
+                1_700_000_001_000_000,
+                1_700_000_002_000_000,
+            ],
+        );
+        let bytes_with_bloom = crate::vortex::tests::write_sealed(&batch, &["status_code"], tenant);
+        let on_disk = u64::try_from(bytes_with_bloom.len()).expect("len");
+        let file = crate::vortex::tests::open(bytes_with_bloom);
+        let summary = crate::vortex::evidence::VortexFileSizingSummary::from_footer(file.footer());
+
+        assert_eq!(
+            summary.uncompressed_bytes(true, |_| true),
+            crate::vortex::evidence::column_bytes(file.footer(), |_| true)
+        );
+        assert_eq!(
+            summary.uncompressed_bytes(false, |c| c == "duration_ms" || c == FIXTURE_TIME_COLUMN),
+            crate::vortex::evidence::column_bytes(file.footer(), |c| {
+                c == "duration_ms" || c == FIXTURE_TIME_COLUMN
+            })
+        );
+        assert_eq!(
+            summary.compressed_bytes(false, on_disk, |c| c == "duration_ms"),
+            crate::vortex::evidence::compressed_column_bytes(file.footer(), |c| {
+                c == "duration_ms"
+            })
+        );
+        assert!(
+            !summary.needs_split_pruning(&["duration_ms".to_owned()]),
+            "single-zone non-Bloom column must use synchronous file.can_prune"
+        );
+        assert!(
+            summary.needs_split_pruning(&["status_code".to_owned()]),
+            "Bloom column must still run split_pruning_evaluation"
+        );
+
+        // Multi-scan memo: two distinct filter sets stay memoized concurrently.
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table,
+            cached_snapshot: Some(snapshot),
+            objects,
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+        let filter_a = vec![col("duration_ms").eq(lit(10_i64))];
+        let filter_b = vec![col("duration_ms").eq(lit(20_i64))];
+        let scope_a = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: filter_a.clone(),
+        };
+        let scope_b = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: filter_b.clone(),
+        };
+        let _ = provider
+            .scan_size(&ctx.state(), &filter_a, &scope_a)
+            .await
+            .expect("scan_size a");
+        let _ = provider
+            .scan_size(&ctx.state(), &filter_b, &scope_b)
+            .await
+            .expect("scan_size b");
+        assert_eq!(
+            provider.planned.lock().expect("planned").len(),
+            2,
+            "both filter sets must remain in planned memo"
+        );
+        assert_eq!(
+            provider.pruned.lock().expect("pruned").len(),
+            2,
+            "both filter sets must remain in pruned memo"
+        );
+    }
+
+    /// Two scans sharing one [`OracleTableProvider`] with identical `pushed`
+    /// filters (`[]`) and different above-scan `scope.filters` must never
+    /// pollute `self.pruned` or silently drop rows from either scan in either
+    /// visitation order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if sizing or physical execution fails, or if any row is lost in
+    /// either visitation order.
+    #[tokio::test]
+    async fn pruned_memo_does_not_collide_on_above_scan_scope_filters() {
+        use datafusion::physical_plan::collect;
+
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        // Two files with disjoint duration_ms ranges: [10, 20] and [100, 200].
+        let batch_low = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(20)],
+            &[1_700_000_000_000_000, 1_700_000_001_000_000],
+        );
+        let batch_high = exact_stats_batch(
+            &write_schema,
+            &[Some(100), Some(200)],
+            &[1_700_000_002_000_000, 1_700_000_003_000_000],
+        );
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, batch_low), (tenant, batch_high)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let scope_low = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").lt(lit(50_i64))],
+        };
+        let scope_high = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").gt(lit(50_i64))],
+        };
+        let scope_all = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: Vec::new(),
+        };
+
+        let collect_durations = |batches: Vec<RecordBatch>| -> Vec<i64> {
+            let mut vals: Vec<i64> = batches
+                .iter()
+                .flat_map(|b| {
+                    let arr = b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("duration_ms");
+                    (0..arr.len()).map(|i| arr.value(i)).collect::<Vec<_>>()
+                })
+                .collect();
+            vals.sort_unstable();
+            vals
+        };
+
+        for scopes in [
+            [&scope_low, &scope_high],
+            [&scope_high, &scope_low],
+            [&scope_all, &scope_high],
+            [&scope_high, &scope_all],
+        ] {
+            let provider = OracleTableProvider::try_new(OracleTableInputs {
+                table: table.clone(),
+                cached_snapshot: Some(Arc::clone(&snapshot)),
+                objects: Arc::clone(&objects),
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider");
+
+            for scope in scopes {
+                let _ = provider
+                    .scan_size(&ctx.state(), &[], scope)
+                    .await
+                    .expect("scan_size");
+            }
+
+            // Physical scan with `filters = []` must see all 4 rows from both
+            // files, regardless of which above-scan scope filter ran last.
+            let plan = provider
+                .scan(&ctx.state(), Some(&[1]), &[], None)
+                .await
+                .expect("physical scan");
+            let batches = collect(plan, ctx.task_ctx()).await.expect("collect");
+            assert_eq!(
+                collect_durations(batches),
+                vec![10, 20, 100, 200],
+                "above-scan scope predicates must never drop rows from another scan sharing pushed=[]"
+            );
+        }
+    }
+
+    /// Exceeding [`MAX_SCAN_MEMO_ENTRIES`] with distinct pushed filter sets
+    /// keeps both `planned` and `pruned` memos bounded and recomputes evicted
+    /// entries cleanly on a miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either memo exceeds [`MAX_SCAN_MEMO_ENTRIES`] or if scanning
+    /// an evicted or retained filter returns wrong results.
+    #[tokio::test]
+    async fn scan_memos_stay_bounded_and_recompute_cleanly_on_eviction() {
+        use datafusion::physical_plan::collect;
+
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let durations: Vec<Option<i64>> = (0..16).map(Some).collect();
+        let times: Vec<i64> = (0..16).map(|i| 1_700_000_000_000_000 + i).collect();
+        let batch = exact_stats_batch(&write_schema, &durations, &times);
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table,
+            cached_snapshot: Some(snapshot),
+            objects,
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let total_filters = MAX_SCAN_MEMO_ENTRIES + 4;
+        for idx in 0..total_filters {
+            let filter = vec![col("duration_ms").eq(lit(i64::try_from(idx).expect("idx")))];
+            let scope = crate::scan_sizing::ScanScope {
+                columns: vec!["duration_ms".to_owned()],
+                filters: filter.clone(),
+            };
+            let _ = provider
+                .scan_size(&ctx.state(), &filter, &scope)
+                .await
+                .expect("scan_size");
+            assert!(
+                provider.planned.lock().expect("planned").len() <= MAX_SCAN_MEMO_ENTRIES,
+                "planned memo must never exceed MAX_SCAN_MEMO_ENTRIES"
+            );
+            assert!(
+                provider.pruned.lock().expect("pruned").len() <= MAX_SCAN_MEMO_ENTRIES,
+                "pruned memo must never exceed MAX_SCAN_MEMO_ENTRIES"
+            );
+        }
+        assert_eq!(
+            provider.planned.lock().expect("planned").len(),
+            MAX_SCAN_MEMO_ENTRIES
+        );
+        assert_eq!(
+            provider.pruned.lock().expect("pruned").len(),
+            MAX_SCAN_MEMO_ENTRIES
+        );
+
+        // First filter was evicted; scanning it must recompute cleanly and
+        // still keep the memo bounded.
+        let evicted_filter = vec![col("duration_ms").eq(lit(0_i64))];
+        let evicted_plan = provider
+            .scan(&ctx.state(), Some(&[1]), &evicted_filter, None)
+            .await
+            .expect("evicted scan");
+        let evicted_rows: usize = collect(evicted_plan, ctx.task_ctx())
+            .await
+            .expect("collect evicted")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(
+            evicted_rows >= 1,
+            "evicted scan must recompute and read file"
+        );
+        assert!(
+            provider.planned.lock().expect("planned").len() <= MAX_SCAN_MEMO_ENTRIES,
+            "recomputation after eviction must remain bounded"
+        );
+
+        // Most recent filter was retained; scanning it must also succeed.
+        let retained_filter =
+            vec![col("duration_ms").eq(lit(i64::try_from(total_filters - 1).expect("last idx")))];
+        let retained_plan = provider
+            .scan(&ctx.state(), Some(&[1]), &retained_filter, None)
+            .await
+            .expect("retained scan");
+        let retained_rows: usize = collect(retained_plan, ctx.task_ctx())
+            .await
+            .expect("collect retained")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert!(retained_rows >= 1, "retained scan must read file");
+    }
+
+    /// `RangeCache` write admission uses each scan's own memoized
+    /// `compressed_bytes` regardless of sizing/planning order, and falls back
+    /// conservatively to total on-disk `size_bytes` on a memo miss.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction fails or if either scan's cache-write
+    /// admission decision depends on the other scan's order.
+    #[tokio::test]
+    async fn range_cache_admission_uses_per_scan_compressed_bytes_regardless_of_order() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        // Small file: 2 rows with tiny constant payload, duration_ms = 10.
+        let small_batch = exact_stats_batch(
+            &write_schema,
+            &[Some(10), Some(10)],
+            &[1_700_000_000_000_000, 1_700_000_001_000_000],
+        );
+
+        // Large file: 512 rows with high-entropy 256-byte payloads, duration_ms = 200.
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_ascii = || -> char {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+            (b'a' + idx) as char
+        };
+        let n = 512_usize;
+        let large_payloads: Vec<String> = (0..n)
+            .map(|_| (0..256).map(|_| next_ascii()).collect())
+            .collect();
+        let large_statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+        let large_durations: Vec<Option<i64>> = (0..n).map(|_| Some(200)).collect();
+        let large_times: Vec<i64> = (0..n)
+            .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+            .collect();
+        let large_batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(StringArray::from(large_payloads)) as ArrayRef,
+                Arc::new(Int64Array::from(large_durations)) as ArrayRef,
+                Arc::new(StringArray::from(large_statuses)) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(large_times).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+        )
+        .expect("large batch");
+
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, small_batch), (tenant, large_batch)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let small_filter = vec![col("duration_ms").eq(lit(10_i64))];
+        let large_filter = vec![col("duration_ms").eq(lit(200_i64))];
+        let small_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["unused_payload".to_owned(), "duration_ms".to_owned()],
+            filters: small_filter.clone(),
+        };
+        let large_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["unused_payload".to_owned(), "duration_ms".to_owned()],
+            filters: large_filter.clone(),
+        };
+
+        for order in [
+            [(&large_filter, &large_scope), (&small_filter, &small_scope)],
+            [(&small_filter, &small_scope), (&large_filter, &large_scope)],
+        ] {
+            let provider = OracleTableProvider::try_new(OracleTableInputs {
+                table: table.clone(),
+                cached_snapshot: Some(Arc::clone(&snapshot)),
+                objects: Arc::clone(&objects),
+                hot_files: Vec::new(),
+                context: exact_stats_context(tenant),
+                table_name: "bifrost.traces.spans".to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider");
+
+            for (filter, scope) in order {
+                let _ = provider
+                    .scan_size(&ctx.state(), filter, scope)
+                    .await
+                    .expect("scan_size");
+            }
+
+            let small_key = normalize_filter_key(&small_filter);
+            let large_key = normalize_filter_key(&large_filter);
+            let (small_plan, large_plan) = {
+                let guard = provider.pruned.lock().expect("pruned");
+                let s = guard
+                    .iter()
+                    .find(|(k, _)| *k == small_key)
+                    .expect("small plan")
+                    .1
+                    .clone();
+                let l = guard
+                    .iter()
+                    .find(|(k, _)| *k == large_key)
+                    .expect("large plan")
+                    .1
+                    .clone();
+                (s, l)
+            };
+
+            assert!(
+                small_plan.compressed_bytes < large_plan.compressed_bytes,
+                "small scan ({}) must have fewer compressed bytes than large scan ({})",
+                small_plan.compressed_bytes,
+                large_plan.compressed_bytes
+            );
+            let ceiling = u64::midpoint(small_plan.compressed_bytes, large_plan.compressed_bytes);
+            assert!(
+                should_admit_cache_writes_for_scan(
+                    &small_plan.surviving_files,
+                    Some(small_plan.compressed_bytes),
+                    ceiling,
+                ),
+                "small scan below ceiling must admit cache writes regardless of sizing order"
+            );
+            assert!(
+                !should_admit_cache_writes_for_scan(
+                    &large_plan.surviving_files,
+                    Some(large_plan.compressed_bytes),
+                    ceiling,
+                ),
+                "large scan above ceiling must reject cache writes regardless of sizing order"
+            );
+            // Conservative memo-miss policy: sums full on-disk size_bytes.
+            assert!(
+                !should_admit_cache_writes_for_scan(&large_plan.surviving_files, None, ceiling),
+                "memo miss on large files must conservatively reject cache writes"
+            );
+        }
+    }
+
+    /// On a `PrePrunedPlan` memo miss (for example when an above-scan filter
+    /// prevents memoizing `PrePrunedPlan`), `projected_compressed_bytes` uses
+    /// each file's cached `VortexFileSizingSummary` for projected columns and
+    /// falls back to full on-disk `size_bytes` only for files whose footer
+    /// summary is unavailable:
+    /// 1. Projected columns fit under `cache_limit_bytes` even when total
+    ///    `file.size_bytes` exceeds it -> admits cache writes (`true`).
+    /// 2. Projected columns exceed `cache_limit_bytes` -> rejects (`false`).
+    /// 3. Missing footer summary -> falls back to `file.size_bytes` for that
+    ///    file while keeping cached summaries for other files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction or any admission assertion fails.
+    #[tokio::test]
+    async fn range_cache_admission_on_memo_miss_uses_projected_footer_summary() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let make_large_batch = |seed: u64, duration: i64| -> RecordBatch {
+            let mut state: u64 = seed;
+            let mut next_ascii = || -> char {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+                (b'a' + idx) as char
+            };
+            let n = 512_usize;
+            let payloads: Vec<String> = (0..n)
+                .map(|_| (0..256).map(|_| next_ascii()).collect())
+                .collect();
+            let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+            let durations: Vec<Option<i64>> = (0..n).map(|_| Some(duration)).collect();
+            let times: Vec<i64> = (0..n)
+                .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+                .collect();
+            RecordBatch::try_new(
+                Arc::clone(&write_schema),
+                vec![
+                    Arc::new(StringArray::from(payloads)) as ArrayRef,
+                    Arc::new(Int64Array::from(durations)) as ArrayRef,
+                    Arc::new(StringArray::from(statuses)) as ArrayRef,
+                    Arc::new(TimestampMicrosecondArray::from(times).with_timezone("+00:00"))
+                        as ArrayRef,
+                ],
+            )
+            .expect("large batch")
+        };
+
+        let batch_a = make_large_batch(0x517c_c1b7_2722_0a95, 100);
+        let batch_b = make_large_batch(0x9e37_79b9_7f4a_7c15, 200);
+        let (_dir, objects, _, snapshot) =
+            exact_stats_fixture(true, &[(tenant, batch_a), (tenant, batch_b)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+
+        // Simulate an above-scan filter (pushed is empty, scope has a filter),
+        // which intentionally skips storing `PrePrunedPlan` in `self.pruned`.
+        let above_scan_scope = crate::scan_sizing::ScanScope {
+            columns: vec!["duration_ms".to_owned()],
+            filters: vec![col("duration_ms").gt(lit(50_i64))],
+        };
+        let _ = provider
+            .scan_size(&ctx.state(), &[], &above_scan_scope)
+            .await
+            .expect("scan_size");
+        assert!(
+            provider.pruned.lock().expect("pruned").is_empty(),
+            "above-scan filter must leave pruned memo empty (memo miss)"
+        );
+
+        let planned = provider
+            .planned_files(&ctx.state(), &[])
+            .await
+            .expect("planned_files");
+        assert_eq!(planned.kept.len(), 2);
+        assert!(
+            planned.footers.iter().all(Option::is_some),
+            "both files must have cached footer summaries"
+        );
+
+        let total_on_disk: u64 = planned
+            .kept
+            .iter()
+            .map(|f| u64::try_from(f.size_bytes).expect("size"))
+            .sum();
+        let narrow_schema = Schema::new(vec![
+            write_schema
+                .field_with_name("duration_ms")
+                .expect("field")
+                .clone(),
+        ]);
+        let wide_schema = Schema::new(vec![
+            write_schema
+                .field_with_name("unused_payload")
+                .expect("field")
+                .clone(),
+        ]);
+
+        let narrow_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &narrow_schema);
+        let wide_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &wide_schema);
+
+        assert!(
+            narrow_compressed < wide_compressed && wide_compressed <= total_on_disk,
+            "narrow ({narrow_compressed}) must be strictly smaller than wide ({wide_compressed}) <= on-disk ({total_on_disk})"
+        );
+
+        // Ceiling sits strictly between narrow projected bytes and wide/on-disk bytes.
+        let ceiling = u64::midpoint(narrow_compressed, wide_compressed);
+        assert!(
+            total_on_disk > ceiling,
+            "total on-disk bytes ({total_on_disk}) must exceed ceiling ({ceiling})"
+        );
+
+        // Case 1: Memo miss with cached footer summaries where projected columns
+        // fit under `ceiling` -> admits cache writes even though total
+        // `file.size_bytes` exceeds `ceiling`.
+        assert!(
+            should_admit_cache_writes_for_scan(&planned.kept, Some(narrow_compressed), ceiling),
+            "narrow projection on memo miss must admit cache writes"
+        );
+
+        // Case 2: Memo miss where projected columns exceed `ceiling` -> rejects.
+        assert!(
+            !should_admit_cache_writes_for_scan(&planned.kept, Some(wide_compressed), ceiling),
+            "wide projection exceeding ceiling on memo miss must reject cache writes"
+        );
+
+        // Case 3: Missing footer summary for one file -> falls back to full
+        // on-disk `size_bytes` for that file while using cached summary for the
+        // other file.
+        let partial_footers = vec![planned.footers[0].clone(), None];
+        let partial_compressed =
+            projected_compressed_bytes(&planned.kept, &partial_footers, &narrow_schema);
+        let file0_narrow =
+            projected_compressed_bytes(&planned.kept[..1], &planned.footers[..1], &narrow_schema);
+        let file1_on_disk = u64::try_from(planned.kept[1].size_bytes).expect("file1 size");
+        assert_eq!(
+            partial_compressed,
+            file0_narrow.saturating_add(file1_on_disk),
+            "missing footer must fall back to on-disk size_bytes for that file only"
+        );
+        assert!(
+            !should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(partial_compressed),
+                file1_on_disk.saturating_sub(1),
+            ),
+            "fallback to on-disk size_bytes must reject when exceeding ceiling"
+        );
+    }
+
+    /// On a `PrePrunedPlan` memo miss reading a **renamed** column (same
+    /// Iceberg `PARQUET:field_id`, different Arrow field name),
+    /// `projected_compressed_bytes` resolves the field ID against each cached
+    /// file's sealed `storage_schema` to account for the original summary
+    /// column's compressed bytes:
+    /// 1. Renamed wide column exceeding `cache_limit_bytes` rejects
+    ///    `RangeCache` writes (`false`) instead of contributing 0 bytes.
+    /// 2. Renamed wide column fitting under `cache_limit_bytes` admits
+    ///    `RangeCache` writes (`true`).
+    /// 3. Partial `PARQUET:field_id` metadata conservatively falls back to
+    ///    full on-disk `size_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if fixture construction or any admission assertion fails.
+    #[tokio::test]
+    async fn range_cache_admission_on_memo_miss_resolves_renamed_column_by_field_id() {
+        let tenant = DataTenantId::new_v7();
+        let table = projection_fixture_table();
+        let iceberg_provider = IcebergStaticTableProvider::try_new_from_table(table.clone())
+            .await
+            .expect("iceberg provider");
+        let write_schema = iceberg_provider.schema();
+
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_ascii = || -> char {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let idx = u8::try_from((state >> 56) % 26).expect("mod 26");
+            (b'a' + idx) as char
+        };
+        let n = 512_usize;
+        let payloads: Vec<String> = (0..n)
+            .map(|_| (0..256).map(|_| next_ascii()).collect())
+            .collect();
+        let statuses: Vec<&str> = (0..n).map(|_| "STATUS_CODE_OK").collect();
+        let durations: Vec<Option<i64>> = (0..n).map(|_| Some(100)).collect();
+        let times: Vec<i64> = (0..n)
+            .map(|i| 1_700_000_010_000_000 + i64::try_from(i).expect("i"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&write_schema),
+            vec![
+                Arc::new(StringArray::from(payloads)) as ArrayRef,
+                Arc::new(Int64Array::from(durations)) as ArrayRef,
+                Arc::new(StringArray::from(statuses)) as ArrayRef,
+                Arc::new(TimestampMicrosecondArray::from(times).with_timezone("+00:00"))
+                    as ArrayRef,
+            ],
+        )
+        .expect("large batch");
+
+        let (_dir, objects, _, snapshot) = exact_stats_fixture(true, &[(tenant, batch)]);
+        let ctx = datafusion::prelude::SessionContext::new_with_config(
+            crate::resources::OracleSessionShape::for_test().session_config(),
+        );
+        let provider = OracleTableProvider::try_new(OracleTableInputs {
+            table: table.clone(),
+            cached_snapshot: Some(Arc::clone(&snapshot)),
+            objects: Arc::clone(&objects),
+            hot_files: Vec::new(),
+            context: exact_stats_context(tenant),
+            table_name: "bifrost.traces.spans".to_owned(),
+            live: None,
+        })
+        .await
+        .expect("provider");
+
+        let planned = provider
+            .planned_files(&ctx.state(), &[])
+            .await
+            .expect("planned_files");
+        assert_eq!(planned.kept.len(), 1);
+        assert!(planned.footers[0].is_some());
+
+        let original_payload = write_schema
+            .field_with_name("unused_payload")
+            .expect("unused_payload field");
+        assert!(
+            original_payload
+                .metadata()
+                .contains_key(crate::tables::fields::PARQUET_FIELD_ID),
+            "fixture field must carry PARQUET:field_id"
+        );
+        let original_schema = Schema::new(vec![original_payload.clone()]);
+        let renamed_payload = original_payload.clone().with_name("renamed_payload");
+        let renamed_schema = Schema::new(vec![renamed_payload]);
+
+        let original_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &original_schema);
+        let renamed_compressed =
+            projected_compressed_bytes(&planned.kept, &planned.footers, &renamed_schema);
+        assert!(
+            original_compressed > 0,
+            "original payload column must report positive compressed bytes"
+        );
+        assert_eq!(
+            renamed_compressed, original_compressed,
+            "renamed column with matching PARQUET:field_id must resolve to original summary column bytes"
+        );
+
+        // Exceeding cache ceiling -> rejects RangeCache writes.
+        assert!(
+            !should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(renamed_compressed),
+                renamed_compressed.saturating_sub(1),
+            ),
+            "renamed column exceeding cache ceiling must reject RangeCache writes"
+        );
+        // Fitting within cache ceiling -> admits RangeCache writes.
+        assert!(
+            should_admit_cache_writes_for_scan(
+                &planned.kept,
+                Some(renamed_compressed),
+                renamed_compressed,
+            ),
+            "renamed column fitting under cache ceiling must admit RangeCache writes"
+        );
+
+        // Partial PARQUET:field_id metadata -> conservative fallback to on-disk size_bytes.
+        let duration_no_id = write_schema
+            .field_with_name("duration_ms")
+            .expect("duration_ms")
+            .clone()
+            .with_metadata(std::collections::HashMap::new());
+        let partial_id_schema = Schema::new(vec![
+            original_payload.clone().with_name("renamed_payload"),
+            duration_no_id,
+        ]);
+        let on_disk = u64::try_from(planned.kept[0].size_bytes).expect("size");
+        assert_eq!(
+            projected_compressed_bytes(&planned.kept, &planned.footers, &partial_id_schema),
+            on_disk,
+            "partial PARQUET:field_id metadata must conservatively fall back to file.size_bytes"
         );
     }
 }

@@ -1188,7 +1188,6 @@ impl WyrdState {
     /// # Errors
     /// Returns `WYRD_SDK_409_BIFROST_CLOSED` after shutdown; `None` means no
     /// writer has started.
-    #[cfg(feature = "test-support")]
     #[cfg(feature = "internal")]
     pub fn bifrost_metrics(&self) -> Result<Option<crate::bifrost::BifrostMetrics>, WyrdError> {
         Ok(self

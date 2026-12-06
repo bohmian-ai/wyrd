@@ -113,8 +113,11 @@ pub struct ScribeDataFileV1 {
     pub lower_bounds: BTreeMap<i32, ScribeColumnBoundV1>,
     /// Upper bound per Iceberg field id.
     pub upper_bounds: BTreeMap<i32, ScribeColumnBoundV1>,
-    /// Ascending row-group offsets within the object.
-    pub split_offsets: Vec<i64>,
+    /// Ascending row-group offsets within a Parquet object; absent for a
+    /// Vortex object, which has no row groups. Their presence names the
+    /// object's format, so the record needs no separate format field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_offsets: Option<Vec<i64>>,
 }
 
 impl ScribeDataFileV1 {
@@ -126,15 +129,14 @@ impl ScribeDataFileV1 {
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when the file is not a Parquet data
-    /// file, omits row-group split offsets, carries delete-file or encryption
-    /// state Scribe never writes, or has a bound with no binary serialization.
+    /// Returns [`ScribeError::Internal`] when the file is not a Parquet or
+    /// Vortex data file, a Parquet file omits row-group split offsets or a
+    /// Vortex file carries them, the file carries delete-file or encryption
+    /// state Scribe never writes, or a bound has no binary serialization.
     pub fn from_data_file(data_file: &DataFile) -> Result<Self, ScribeError> {
-        if data_file.content_type() != DataContentType::Data
-            || data_file.file_format() != DataFileFormat::Parquet
-        {
+        if data_file.content_type() != DataContentType::Data {
             return Err(ScribeError::Internal {
-                detail: "promotion evidence requires a Parquet data file".to_owned(),
+                detail: "promotion evidence requires a data file".to_owned(),
             });
         }
         if data_file.equality_ids().is_some()
@@ -147,12 +149,21 @@ impl ScribeDataFileV1 {
                 detail: "promotion evidence carries state Scribe never writes".to_owned(),
             });
         }
-        let split_offsets = data_file
-            .split_offsets()
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "promotion evidence omits row-group split offsets".to_owned(),
-            })?
-            .to_vec();
+        let split_offsets = match (data_file.file_format(), data_file.split_offsets()) {
+            (DataFileFormat::Parquet, Some(offsets)) => Some(offsets.to_vec()),
+            (DataFileFormat::Vortex, None) => None,
+            (DataFileFormat::Parquet | DataFileFormat::Vortex, _) => {
+                return Err(ScribeError::Internal {
+                    detail: "promotion evidence split offsets disagree with its file format"
+                        .to_owned(),
+                });
+            }
+            _ => {
+                return Err(ScribeError::Internal {
+                    detail: "promotion evidence requires a Parquet or Vortex data file".to_owned(),
+                });
+            }
+        };
         Ok(Self {
             record_count: data_file.record_count(),
             file_size_in_bytes: data_file.file_size_in_bytes(),
@@ -276,7 +287,8 @@ impl ScribePublishedHotFileV1 {
         }
     }
 
-    /// Rebuilds the exact Iceberg `DataFile` this record was derived from.
+    /// Rebuilds the exact Iceberg `DataFile` this record was derived from: a
+    /// Parquet file when the record carries split offsets, otherwise Vortex.
     ///
     /// # Errors
     ///
@@ -290,7 +302,11 @@ impl ScribePublishedHotFileV1 {
         builder
             .content(DataContentType::Data)
             .file_path(self.object_key.clone())
-            .file_format(DataFileFormat::Parquet)
+            .file_format(if self.data_file.split_offsets.is_some() {
+                DataFileFormat::Parquet
+            } else {
+                DataFileFormat::Vortex
+            })
             .partition(partition.iceberg_struct())
             .record_count(self.data_file.record_count)
             .file_size_in_bytes(self.data_file.file_size_in_bytes)
@@ -300,7 +316,7 @@ impl ScribePublishedHotFileV1 {
             .nan_value_counts(counts_map(&self.data_file.nan_value_counts))
             .lower_bounds(bounds_map(&self.data_file.lower_bounds)?)
             .upper_bounds(bounds_map(&self.data_file.upper_bounds)?)
-            .split_offsets(Some(self.data_file.split_offsets.clone()))
+            .split_offsets(self.data_file.split_offsets.clone())
             .partition_spec_id(partition.spec_id())
             .sort_order_id(self.sort_order_id);
         builder.build().map_err(|error| ScribeError::Internal {
@@ -491,7 +507,7 @@ mod tests {
                             .expect("upper bound"),
                     ),
                 ]),
-                split_offsets: vec![4],
+                split_offsets: Some(vec![4]),
             },
         )
     }
@@ -543,7 +559,34 @@ mod tests {
         );
         assert_eq!(
             rebuilt.split_offsets(),
-            Some(original.data_file.split_offsets.as_slice())
+            original.data_file.split_offsets.as_deref()
+        );
+    }
+
+    /// A record for an object with no row-group split offsets, as a Vortex
+    /// object has, decodes, re-encodes without the field, rebuilds a Vortex
+    /// data file that carries none, and derives back from that file.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the record does not decode, the field reappears, the
+    /// rebuilt file is not Vortex or carries split offsets, or it does not
+    /// derive the same evidence.
+    #[test]
+    fn promotion_record_without_split_offsets_round_trips_and_rebuilds() {
+        let mut encoded = record().to_json().expect("record encodes");
+        encoded["data_file"]
+            .as_object_mut()
+            .expect("data file object")
+            .remove("split_offsets");
+        let decoded = ScribePublishedHotFileV1::from_json(&encoded).expect("record decodes");
+        assert_eq!(decoded.to_json().expect("record re-encodes"), encoded);
+        let rebuilt = decoded.data_file().expect("data file rebuilds");
+        assert_eq!(rebuilt.file_format(), DataFileFormat::Vortex);
+        assert_eq!(rebuilt.split_offsets(), None);
+        assert_eq!(
+            ScribeDataFileV1::from_data_file(&rebuilt).expect("evidence derives"),
+            decoded.data_file
         );
     }
 

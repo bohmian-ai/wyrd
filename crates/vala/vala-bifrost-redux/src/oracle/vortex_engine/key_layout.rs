@@ -1,0 +1,1075 @@
+//! Seven orthogonal width-driven physical key layouts for `GROUP BY` execution.
+//!
+//! [`KeyLayout`] selects the narrowest physical key representation strictly
+//! from the key columns' types and bit widths:
+//!
+//! 1. [`KeyLayout::Empty`] — global aggregation (0 keys).
+//! 2. [`KeyLayout::FixedU32`] — packed fixed-width keys fitting in `<= 32` bits.
+//! 3. [`KeyLayout::FixedU64`] — packed fixed-width keys fitting in `33..=64` bits.
+//! 4. [`KeyLayout::FixedU128`] — packed fixed-width keys fitting in `65..=128` bits.
+//! 5. [`KeyLayout::GermanStr`] — single UTF-8/binary key as 16-byte [`GermanStr`].
+//! 6. [`KeyLayout::FixedPlusStr`] — fixed-width key(s) fitting in `u64` plus one
+//!    [`GermanStr`] key, with column-order normalization and structural separation
+//!    of `NULL` vs `""`.
+//! 7. [`KeyLayout::RowBytes`] — arbitrary multi-column or wide fallback encoded
+//!    via Arrow [`RowConverter`] into [`GermanStr`].
+
+use std::sync::Arc;
+
+use arrow::array::{
+    Array as _, ArrayRef, BinaryBuilder, BinaryViewBuilder, BooleanBuilder, LargeBinaryBuilder,
+    LargeStringBuilder, PrimitiveBuilder, StringBuilder, StringViewBuilder,
+};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType, Date32Type, Date64Type, FieldRef, Float32Type, Float64Type,
+    Int8Type, Int16Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
+};
+use arrow::row::{RowConverter, SortField};
+use datafusion::common::hash_utils::LocalByteHasher;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use vortex::array::IntoArray as _;
+use vortex::array::arrays::ConstantArray;
+use vortex::arrow::ExecuteArrowExt as _;
+
+use super::german_str::{
+    GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes, mix_u64,
+    mix_u128,
+};
+use super::top_k::BorrowedSortVal;
+use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, pack_fixed_col_into_u128};
+
+/// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
+/// engines.
+pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
+    /// Whether `MergeTable<Self>` should store a side `hashes: Vec<u64>` array.
+    ///
+    /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is
+    /// 3 cycles (`mix_u64`/`mix_u128`), saving ~33% table memory on `u128` keys.
+    /// `true` for variable-length string keys.
+    const STORES_HASH: bool = false;
+
+    /// Computes the 64-bit hash of `self` using `store` and `hasher`.
+    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
+
+    /// Returns `true` when `self` and `other` represent the same SQL group key.
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool;
+
+    /// Tags any ingest local arena reference inside `self` with `worker_idx`.
+    fn tag_arena_id(self, worker_idx: u16) -> Self;
+
+    /// Decodes any compressed `OnPair` [`GermanStr`] inside `self` to canonical
+    /// UTF-8 in `arena` (tagged with `arena_id`) and recomputes its 64-bit hash.
+    ///
+    /// Returns `(redecoded_key, new_hash, was_compressed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        _store: &StrStore<'a>,
+        _decoder: &mut StrOutputDecoder<'a>,
+        _arena: &mut StrArena,
+        _arena_id: u16,
+        _hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        Ok((self, 0, false))
+    }
+}
+
+/// Decodes a single [`HashedGermanStr`] to canonical UTF-8 in `arena` when it
+/// references a compressed `OnPair` dictionary entry.
+///
+/// Returns `(redecoded, was_compressed)`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+#[inline]
+pub(crate) fn redecode_hashed_german_str<'a>(
+    v: HashedGermanStr,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+) -> DataFusionResult<(HashedGermanStr, bool)> {
+    if !v.str.is_compressed_ref() {
+        return Ok((v, false));
+    }
+    let (new_gs, new_hash) = decoder.with_decoded_bytes(store, v.str, |opt| {
+        let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
+        let h = hash_opt_bytes(hasher, opt);
+        (gs, h)
+    })?;
+    Ok((HashedGermanStr::new(new_gs, new_hash), true))
+}
+
+impl GroupKey for () {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        0
+    }
+    #[inline]
+    fn eq_key(self, _other: Self, _store: &StrStore<'_>) -> bool {
+        true
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {}
+}
+
+impl GroupKey for u32 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(u64::from(self))
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for u64 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(self)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for u128 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u128(self)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for HashedGermanStr {
+    const STORES_HASH: bool = false;
+
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+        self.hash == other.hash && store.eq(self.str, other.str)
+    }
+    #[inline]
+    fn tag_arena_id(self, worker_idx: u16) -> Self {
+        self.with_arena_id(worker_idx)
+    }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_v, changed) =
+            redecode_hashed_german_str(self, store, decoder, arena, arena_id, hasher)?;
+        Ok((new_v, new_v.hash, changed))
+    }
+}
+
+impl GroupKey for (u128, HashedGermanStr) {
+    const STORES_HASH: bool = false;
+
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u128(self.0) ^ self.1.hash.rotate_left(17)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+        self.0 == other.0 && self.1.hash == other.1.hash && store.eq(self.1.str, other.1.str)
+    }
+    #[inline]
+    fn tag_arena_id(self, worker_idx: u16) -> Self {
+        (self.0, self.1.with_arena_id(worker_idx))
+    }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_s, changed) =
+            redecode_hashed_german_str(self.1, store, decoder, arena, arena_id, hasher)?;
+        let h = mix_u128(self.0) ^ new_s.hash.rotate_left(17);
+        Ok(((self.0, new_s), h, changed))
+    }
+}
+
+/// Describes one fixed-width key column packed into a `u32`, `u64`, or `u128`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedKeyCol {
+    /// Column index inside the scan's needed-column projection.
+    pub(crate) proj_col: usize,
+    /// Arrow data type of this key column.
+    pub(crate) data_type: DataType,
+    /// Whether this column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+    /// Starting bit offset of the value bits in the packed integer.
+    pub(crate) bit_offset: u8,
+    /// Number of value bits (`1`, `8`, `16`, `32`, or `64`).
+    pub(crate) bit_width: u8,
+    /// Bit position of the validity flag (`1` = non-null, `0` = null), when `nullable`.
+    pub(crate) null_bit: Option<u8>,
+}
+
+/// Bit-packed layout for 1 or more fixed-width key columns fitting in `u32`/`u64`/`u128`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedKeySchema {
+    /// Packed columns in output order.
+    pub(crate) cols: Vec<FixedKeyCol>,
+    /// Total bits consumed (including nullability flags).
+    pub(crate) total_bits: u16,
+    /// When `true`, `cols.len() == 1` is a nullable 32-bit or 64-bit column
+    /// packed with 0 null bits into `u32`/`u64`, routing `NULL` key rows into
+    /// a dedicated 1-slot side accumulator instead of widening to `u64`/`u128`.
+    pub(crate) single_col_null_side: bool,
+}
+
+impl FixedKeySchema {
+    /// Packs `specs` sequentially into a [`FixedKeySchema`] if all types are fixed-width
+    /// and total bit width is `<= max_bits`.
+    ///
+    /// When `allow_null_side` is `true` and `specs` is a single nullable column
+    /// whose value width equals `max_bits` (e.g. nullable `Int32` in `u32` or
+    /// nullable `Int64` in `u64`), packs the value with 0 null bits and sets
+    /// `single_col_null_side = true`.
+    pub(crate) fn try_new(
+        specs: &[(usize, DataType, bool)],
+        max_bits: u16,
+        allow_null_side: bool,
+    ) -> Option<Self> {
+        if allow_null_side && specs.len() == 1 && specs[0].2 {
+            let width = fixed_bit_width(&specs[0].1)?;
+            if u16::from(width) <= max_bits && u16::from(width) + 1 > max_bits {
+                return Some(Self {
+                    cols: vec![FixedKeyCol {
+                        proj_col: specs[0].0,
+                        data_type: specs[0].1.clone(),
+                        nullable: true,
+                        bit_offset: 0,
+                        bit_width: width,
+                        null_bit: None,
+                    }],
+                    total_bits: u16::from(width),
+                    single_col_null_side: true,
+                });
+            }
+        }
+        let mut cols = Vec::with_capacity(specs.len());
+        let mut bit_cursor: u16 = 0;
+        for (proj_col, dt, nullable) in specs {
+            let width = fixed_bit_width(dt)?;
+            let null_bit = if *nullable {
+                let nb = bit_cursor;
+                bit_cursor = bit_cursor.checked_add(1)?;
+                Some(u8::try_from(nb).ok()?)
+            } else {
+                None
+            };
+            let bit_offset = u8::try_from(bit_cursor).ok()?;
+            bit_cursor = bit_cursor.checked_add(u16::from(width))?;
+            if bit_cursor > max_bits {
+                return None;
+            }
+            cols.push(FixedKeyCol {
+                proj_col: *proj_col,
+                data_type: dt.clone(),
+                nullable: *nullable,
+                bit_offset,
+                bit_width: width,
+                null_bit,
+            });
+        }
+        Some(Self {
+            cols,
+            total_bits: bit_cursor,
+            single_col_null_side: false,
+        })
+    }
+
+    /// Packs all rows of `seg` into `out` as packed `u128` words by resolving
+    /// each key column **once per segment** (zero per-row `VortexColumn` dispatch).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
+    pub(crate) fn pack_segment_u128(
+        &self,
+        seg: &DecodedSegment,
+        dict_cache: &mut DictValuesCache,
+        ctx: &mut vortex::array::ExecutionCtx,
+        out: &mut Vec<u128>,
+    ) -> DataFusionResult<()> {
+        if self.cols.is_empty() {
+            out.clear();
+            out.resize(seg.len, 0u128);
+            return Ok(());
+        }
+        for (col_idx, col) in self.cols.iter().enumerate() {
+            pack_fixed_col_into_u128(seg, col, col_idx == 0, dict_cache, ctx, out, None)?;
+        }
+        Ok(())
+    }
+
+    /// Packs all rows of `seg` into `out`, returning `Ok(true)` and populating
+    /// `out_valid` (`1` = non-null, `0` = null) ONLY when `single_col_null_side`
+    /// is enabled and at least one `NULL` key is present in `seg`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
+    pub(crate) fn pack_segment_u128_with_nulls(
+        &self,
+        seg: &DecodedSegment,
+        dict_cache: &mut DictValuesCache,
+        ctx: &mut vortex::array::ExecutionCtx,
+        out: &mut Vec<u128>,
+        out_valid: &mut Vec<u8>,
+    ) -> DataFusionResult<bool> {
+        if !self.single_col_null_side {
+            self.pack_segment_u128(seg, dict_cache, ctx, out)?;
+            return Ok(false);
+        }
+        pack_fixed_col_into_u128(
+            seg,
+            &self.cols[0],
+            true,
+            dict_cache,
+            ctx,
+            out,
+            Some(out_valid),
+        )
+    }
+
+    /// Decodes packed `u128` keys into Arrow output arrays matching each column's type.
+    pub(crate) fn decode_u128_keys(&self, keys: &[u128]) -> Vec<ArrayRef> {
+        self.cols
+            .iter()
+            .map(|col| decode_fixed_col(col, keys))
+            .collect()
+    }
+
+    /// Decodes `Option<u128>` keys (`None` = single-column `NULL` side group)
+    /// into Arrow output arrays matching each column's type.
+    pub(crate) fn decode_u128_keys_opt(&self, keys: &[Option<u128>]) -> Vec<ArrayRef> {
+        if !self.single_col_null_side || keys.iter().all(Option::is_some) {
+            let dense: Vec<u128> = keys.iter().map(|k| k.unwrap_or(0)).collect();
+            return self.decode_u128_keys(&dense);
+        }
+        vec![decode_fixed_col_opt(&self.cols[0], keys)]
+    }
+
+    /// Decodes `Option<u64>` keys (`None` = single-column `NULL` side group).
+    pub(crate) fn decode_u64_keys_opt(&self, keys: &[Option<u64>]) -> Vec<ArrayRef> {
+        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
+        self.decode_u128_keys_opt(&widened)
+    }
+
+    /// Decodes `Option<u32>` keys (`None` = single-column `NULL` side group).
+    pub(crate) fn decode_u32_keys_opt(&self, keys: &[Option<u32>]) -> Vec<ArrayRef> {
+        let widened: Vec<Option<u128>> = keys.iter().map(|&k| k.map(u128::from)).collect();
+        self.decode_u128_keys_opt(&widened)
+    }
+}
+
+/// Describes one UTF-8 or binary string key column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StrKeySchema {
+    /// Column index inside the scan's needed-column projection.
+    pub(crate) proj_col: usize,
+    /// Arrow output data type (`Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary`, `BinaryView`).
+    pub(crate) data_type: DataType,
+    /// Whether this column may contain SQL `NULL`.
+    pub(crate) nullable: bool,
+}
+
+impl StrKeySchema {
+    /// Decodes a slice of [`GermanStr`] values into an Arrow array matching `self.data_type`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if a UTF-8 column contains invalid UTF-8 bytes.
+    pub(crate) fn decode_keys(
+        &self,
+        keys: &[GermanStr],
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<ArrayRef> {
+        decode_german_str_array(&self.data_type, keys, store)
+    }
+}
+
+/// Output slot selector normalizing column order for [`KeyLayout::FixedPlusStr`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FixedPlusStrOutputSlot {
+    /// Emit fixed column at index `i` in `fixed_schema.cols`.
+    Fixed(usize),
+    /// Emit the single string column.
+    Str,
+}
+
+/// Normalized schema for 1–2 fixed-width columns (fitting in `u128`) plus 1 string column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedPlusStrSchema {
+    /// Packed fixed-width columns (total bits `<= 128`, accommodating nullable `Int64` + narrow keys).
+    pub(crate) fixed_schema: FixedKeySchema,
+    /// The single variable-length string column.
+    pub(crate) str_col: StrKeySchema,
+    /// Output column order mapping back to the original SQL `GROUP BY` order.
+    pub(crate) output_order: Vec<FixedPlusStrOutputSlot>,
+}
+
+impl FixedPlusStrSchema {
+    /// Decodes `(fixed_u128, GermanStr)` keys back into Arrow arrays in original
+    /// SQL `GROUP BY` column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if UTF-8 decoding fails.
+    pub(crate) fn decode_keys(
+        &self,
+        fixed_keys: &[u128],
+        str_keys: &[GermanStr],
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let fixed_arrays = self.fixed_schema.decode_u128_keys(fixed_keys);
+        let str_array = self.str_col.decode_keys(str_keys, store)?;
+        let mut out = Vec::with_capacity(self.output_order.len());
+        for slot in &self.output_order {
+            match *slot {
+                FixedPlusStrOutputSlot::Fixed(i) => out.push(Arc::clone(&fixed_arrays[i])),
+                FixedPlusStrOutputSlot::Str => out.push(Arc::clone(&str_array)),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Fallback schema encoding arbitrary multi-column keys via Arrow [`RowConverter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RowBytesKeySchema {
+    /// Column indices inside the scan's needed-column projection.
+    pub(crate) proj_cols: Vec<usize>,
+    /// Output fields in SQL `GROUP BY` order.
+    pub(crate) fields: Vec<FieldRef>,
+}
+
+impl RowBytesKeySchema {
+    /// Builds an Arrow [`RowConverter`] matching `self.fields`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ArrowError`] if Arrow rejects a field type.
+    pub(crate) fn converter(&self) -> DataFusionResult<RowConverter> {
+        let sort_fields: Vec<SortField> = self
+            .fields
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect();
+        RowConverter::new(sort_fields).map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+
+    /// Encodes all rows of `seg` into [`GermanStr`] row-byte handles in `arena`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if column conversion or row encoding fails.
+    pub(crate) fn encode_segment(
+        &self,
+        seg: &DecodedSegment,
+        converter: &RowConverter,
+        arena: &mut StrArena,
+        ctx: &mut vortex::array::ExecutionCtx,
+    ) -> DataFusionResult<Vec<GermanStr>> {
+        let mut arrays = Vec::with_capacity(self.proj_cols.len());
+        for (&proj_col, field) in self.proj_cols.iter().zip(&self.fields) {
+            arrays.push(vortex_col_to_arrow_slice(
+                &seg.columns[proj_col],
+                field.data_type(),
+                ctx,
+            )?);
+        }
+        let rows = converter
+            .convert_columns(&arrays)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+        let mut out = Vec::with_capacity(seg.len);
+        for row_idx in 0..seg.len {
+            let row = rows.row(row_idx);
+            out.push(GermanStr::from_bytes_in_arena(row.as_ref(), arena));
+        }
+        Ok(out)
+    }
+
+    /// Decodes a slice of row-encoded [`GermanStr`] keys back into Arrow arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Arrow row decoding fails.
+    pub(crate) fn decode_keys(
+        &self,
+        keys: &[GermanStr],
+        store: &StrStore<'_>,
+    ) -> DataFusionResult<Vec<ArrayRef>> {
+        let converter = self.converter()?;
+        let parser = converter.parser();
+        let mut owned_bytes: Vec<Vec<u8>> = Vec::with_capacity(keys.len());
+        for &k in keys {
+            store.with_bytes(k, |opt| {
+                owned_bytes.push(opt.unwrap_or_default().to_vec());
+            });
+        }
+        let rows: Vec<_> = owned_bytes
+            .iter()
+            .map(|b| parser.parse(b.as_slice()))
+            .collect();
+        converter
+            .convert_rows(rows)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}
+
+/// Seven orthogonal width-driven physical key layouts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyLayout {
+    /// Global aggregation (0 GROUP BY keys).
+    Empty,
+    /// Packed fixed-width keys fitting in `u32` (`<= 32` bits).
+    FixedU32(FixedKeySchema),
+    /// Packed fixed-width keys fitting in `u64` (`33..=64` bits).
+    FixedU64(FixedKeySchema),
+    /// Packed fixed-width keys fitting in `u128` (`65..=128` bits).
+    FixedU128(FixedKeySchema),
+    /// Single string/binary key stored as 16-byte [`GermanStr`].
+    GermanStr(StrKeySchema),
+    /// Fixed-width key(s) fitting in `u128` plus one [`GermanStr`] key.
+    FixedPlusStr(FixedPlusStrSchema),
+    /// Arbitrary multi-column or wide fallback via Arrow [`RowConverter`].
+    RowBytes(RowBytesKeySchema),
+}
+
+impl KeyLayout {
+    /// Selects the narrowest orthogonal [`KeyLayout`] strictly from the key
+    /// columns' types, nullability, and total bit width.
+    #[must_use]
+    pub(crate) fn choose(key_cols: &[(usize, FieldRef)]) -> Self {
+        if key_cols.is_empty() {
+            return Self::Empty;
+        }
+        if key_cols.len() == 1 && is_str_or_bin_type(key_cols[0].1.data_type()) {
+            return Self::GermanStr(StrKeySchema {
+                proj_col: key_cols[0].0,
+                data_type: key_cols[0].1.data_type().clone(),
+                nullable: key_cols[0].1.is_nullable(),
+            });
+        }
+
+        let fixed_specs: Vec<(usize, DataType, bool)> = key_cols
+            .iter()
+            .map(|(col, f)| (*col, f.data_type().clone(), f.is_nullable()))
+            .collect();
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 32, true) {
+            return Self::FixedU32(schema);
+        }
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 64, true) {
+            return Self::FixedU64(schema);
+        }
+        if let Some(schema) = FixedKeySchema::try_new(&fixed_specs, 128, false) {
+            return Self::FixedU128(schema);
+        }
+
+        let str_positions: Vec<usize> = key_cols
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, f))| is_str_or_bin_type(f.data_type()))
+            .map(|(idx, _)| idx)
+            .collect();
+        if str_positions.len() == 1 && key_cols.len() >= 2 {
+            let str_pos = str_positions[0];
+            let mut fixed_only = Vec::with_capacity(key_cols.len() - 1);
+            let mut output_order = Vec::with_capacity(key_cols.len());
+            for (idx, (proj_col, f)) in key_cols.iter().enumerate() {
+                if idx == str_pos {
+                    output_order.push(FixedPlusStrOutputSlot::Str);
+                } else {
+                    output_order.push(FixedPlusStrOutputSlot::Fixed(fixed_only.len()));
+                    fixed_only.push((*proj_col, f.data_type().clone(), f.is_nullable()));
+                }
+            }
+            if let Some(fixed_schema) = FixedKeySchema::try_new(&fixed_only, 128, false) {
+                let (str_proj_col, str_field) = &key_cols[str_pos];
+                return Self::FixedPlusStr(FixedPlusStrSchema {
+                    fixed_schema,
+                    str_col: StrKeySchema {
+                        proj_col: *str_proj_col,
+                        data_type: str_field.data_type().clone(),
+                        nullable: str_field.is_nullable(),
+                    },
+                    output_order,
+                });
+            }
+        }
+
+        Self::RowBytes(RowBytesKeySchema {
+            proj_cols: key_cols.iter().map(|(c, _)| *c).collect(),
+            fields: key_cols.iter().map(|(_, f)| Arc::clone(f)).collect(),
+        })
+    }
+
+    /// Returns the number of output GROUP BY key columns.
+    #[inline]
+    pub(crate) fn num_key_cols(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::FixedU32(s) | Self::FixedU64(s) | Self::FixedU128(s) => s.cols.len(),
+            Self::GermanStr(_) => 1,
+            Self::FixedPlusStr(s) => s.output_order.len(),
+            Self::RowBytes(s) => s.fields.len(),
+        }
+    }
+
+    /// Returns a concise display name for EXPLAIN output.
+    #[inline]
+    pub(crate) const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Empty => "Empty",
+            Self::FixedU32(_) => "FixedU32",
+            Self::FixedU64(_) => "FixedU64",
+            Self::FixedU128(_) => "FixedU128",
+            Self::GermanStr(_) => "GermanStr",
+            Self::FixedPlusStr(_) => "FixedPlusStr",
+            Self::RowBytes(_) => "RowBytes",
+        }
+    }
+}
+
+/// Returns `true` for Arrow string or binary data types handled by [`GermanStr`].
+#[inline]
+pub(crate) const fn is_str_or_bin_type(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+/// Generic helper building a primitive Arrow array of type `T` from an index
+/// closure `value_at(i) -> Option<T::Native>`.
+pub(crate) fn emit_prim_array<T: ArrowPrimitiveType>(
+    len: usize,
+    value_at: impl Fn(usize) -> Option<T::Native>,
+) -> ArrayRef {
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        builder.append_option(value_at(i));
+    }
+    Arc::new(builder.finish())
+}
+
+/// Generic helper building a timestamp Arrow array with optional timezone.
+pub(crate) fn emit_timestamp_array<T: ArrowPrimitiveType<Native = i64>>(
+    len: usize,
+    tz: Option<Arc<str>>,
+    value_at: impl Fn(usize) -> Option<i64>,
+) -> ArrayRef {
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+    for i in 0..len {
+        builder.append_option(value_at(i));
+    }
+    let arr = builder.finish();
+    let unit = match arr.data_type() {
+        DataType::Timestamp(u, _) => *u,
+        _ => TimeUnit::Microsecond,
+    };
+    let arr = match tz {
+        Some(tz) => arr.with_data_type(DataType::Timestamp(unit, Some(tz))),
+        None => arr,
+    };
+    Arc::new(arr)
+}
+
+/// Returns the fixed bit width of `dt`, or `None` if not a supported fixed-width key type.
+#[inline]
+const fn fixed_bit_width(dt: &DataType) -> Option<u8> {
+    match dt {
+        DataType::Boolean => Some(1),
+        DataType::Int8 | DataType::UInt8 => Some(8),
+        DataType::Int16 | DataType::UInt16 => Some(16),
+        DataType::Int32 | DataType::UInt32 | DataType::Date32 | DataType::Float32 => Some(32),
+        DataType::Int64
+        | DataType::UInt64
+        | DataType::Date64
+        | DataType::Float64
+        | DataType::Timestamp(_, _) => Some(64),
+        _ => None,
+    }
+}
+
+/// Decodes one packed [`FixedKeyCol`] from a slice of `u128` words into an Arrow array.
+fn decode_fixed_col(col: &FixedKeyCol, keys: &[u128]) -> ArrayRef {
+    let val_mask: u128 = if col.bit_width == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << col.bit_width) - 1
+    };
+    decode_fixed_col_with(col, keys.len(), |i| {
+        let word = keys[i];
+        if let Some(nb) = col.null_bit
+            && ((word >> nb) & 1) == 0
+        {
+            return None;
+        }
+        Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
+    })
+}
+
+/// Decodes one single-column [`FixedKeyCol`] from `Option<u128>` words (`None` = SQL `NULL`).
+fn decode_fixed_col_opt(col: &FixedKeyCol, keys: &[Option<u128>]) -> ArrayRef {
+    let val_mask: u128 = if col.bit_width == 64 {
+        u128::from(u64::MAX)
+    } else {
+        (1u128 << col.bit_width) - 1
+    };
+    decode_fixed_col_with(col, keys.len(), |i| {
+        let word = keys[i]?;
+        Some(u64::try_from((word >> col.bit_offset) & val_mask).expect("masked value fits in u64"))
+    })
+}
+
+/// Shared decoder turning per-row `Option<u64>` extracted bits into a typed Arrow array.
+fn decode_fixed_col_with(
+    col: &FixedKeyCol,
+    len: usize,
+    extract: impl Fn(usize) -> Option<u64>,
+) -> ArrayRef {
+    let u16_of = |v: u64| {
+        let bs = v.to_le_bytes();
+        u16::from_le_bytes([bs[0], bs[1]])
+    };
+    let u32_of = |v: u64| {
+        let bs = v.to_le_bytes();
+        u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])
+    };
+
+    match &col.data_type {
+        DataType::Boolean => {
+            let mut b = BooleanBuilder::with_capacity(len);
+            for i in 0..len {
+                b.append_option(extract(i).map(|v| v != 0));
+            }
+            Arc::new(b.finish())
+        }
+        DataType::Int8 => emit_prim_array::<Int8Type>(len, |i| {
+            extract(i).map(|v| v.to_le_bytes()[0].cast_signed())
+        }),
+        DataType::Int16 => {
+            emit_prim_array::<Int16Type>(len, |i| extract(i).map(|v| u16_of(v).cast_signed()))
+        }
+        DataType::Int32 => {
+            emit_prim_array::<Int32Type>(len, |i| extract(i).map(|v| u32_of(v).cast_signed()))
+        }
+        DataType::Int64 => emit_prim_array::<Int64Type>(len, |i| extract(i).map(u64::cast_signed)),
+        DataType::UInt8 => {
+            emit_prim_array::<UInt8Type>(len, |i| extract(i).map(|v| v.to_le_bytes()[0]))
+        }
+        DataType::UInt16 => emit_prim_array::<UInt16Type>(len, |i| extract(i).map(u16_of)),
+        DataType::UInt32 => emit_prim_array::<UInt32Type>(len, |i| extract(i).map(u32_of)),
+        DataType::UInt64 => emit_prim_array::<UInt64Type>(len, extract),
+        DataType::Date32 => {
+            emit_prim_array::<Date32Type>(len, |i| extract(i).map(|v| u32_of(v).cast_signed()))
+        }
+        DataType::Date64 => {
+            emit_prim_array::<Date64Type>(len, |i| extract(i).map(u64::cast_signed))
+        }
+        DataType::Float32 => {
+            emit_prim_array::<Float32Type>(len, |i| extract(i).map(|v| f32::from_bits(u32_of(v))))
+        }
+        DataType::Float64 => {
+            emit_prim_array::<Float64Type>(len, |i| extract(i).map(f64::from_bits))
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            emit_timestamp_array::<TimestampSecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            emit_timestamp_array::<TimestampMillisecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            emit_timestamp_array::<TimestampMicrosecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            emit_timestamp_array::<TimestampNanosecondType>(len, tz.clone(), |i| {
+                extract(i).map(u64::cast_signed)
+            })
+        }
+        other => unreachable!("unsupported fixed key column type: {other:?}"),
+    }
+}
+
+/// Decodes a slice of [`GermanStr`] values into an Arrow string or binary array
+/// matching `dt`.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] if a UTF-8 column contains invalid UTF-8 bytes.
+pub(crate) fn decode_german_str_array(
+    dt: &DataType,
+    keys: &[GermanStr],
+    store: &StrStore<'_>,
+) -> DataFusionResult<ArrayRef> {
+    let mut decoder = StrOutputDecoder::new(store.num_dicts());
+    macro_rules! build_utf8 {
+        ($builder:expr) => {{
+            let mut b = $builder;
+            for &k in keys {
+                decoder.with_decoded_bytes(store, k, |opt| {
+                    if let Some(bytes) = opt {
+                        let s = std::str::from_utf8(bytes).map_err(|e| {
+                            DataFusionError::Execution(format!("invalid UTF-8 string key: {e}"))
+                        })?;
+                        b.append_value(s);
+                    } else {
+                        b.append_null();
+                    }
+                    Ok::<(), DataFusionError>(())
+                })??;
+            }
+            Ok(Arc::new(b.finish()))
+        }};
+    }
+    match dt {
+        DataType::Utf8View => build_utf8!(StringViewBuilder::with_capacity(keys.len())),
+        DataType::Utf8 => build_utf8!(StringBuilder::with_capacity(keys.len(), keys.len() * 16)),
+        DataType::LargeUtf8 => {
+            build_utf8!(LargeStringBuilder::with_capacity(
+                keys.len(),
+                keys.len() * 16
+            ))
+        }
+        DataType::Binary => {
+            let mut b = BinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            for &k in keys {
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::LargeBinary => {
+            let mut b = LargeBinaryBuilder::with_capacity(keys.len(), keys.len() * 16);
+            for &k in keys {
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::BinaryView => {
+            let mut b = BinaryViewBuilder::with_capacity(keys.len());
+            for &k in keys {
+                decoder.with_decoded_bytes(store, k, |opt| b.append_option(opt))?;
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported string/binary output type: {other:?}"
+        ))),
+    }
+}
+
+impl FixedKeySchema {
+    /// Extracts a [`BorrowedSortVal`] from a packed fixed-width `u128` word for
+    /// key column `col_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col_idx >= self.cols.len()`.
+    #[inline]
+    pub(crate) fn borrowed_sort_val(&self, word: u128, col_idx: usize) -> BorrowedSortVal<'static> {
+        let col = &self.cols[col_idx];
+        if let Some(nb) = col.null_bit
+            && ((word >> nb) & 1) == 0
+        {
+            return match col.data_type {
+                DataType::Float32 | DataType::Float64 => BorrowedSortVal::F64(None),
+                DataType::UInt64 => BorrowedSortVal::U64(None),
+                _ => BorrowedSortVal::I64(None),
+            };
+        }
+        let mask = if col.bit_width == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << col.bit_width) - 1
+        };
+        let raw = u64::try_from((word >> col.bit_offset) & mask).expect("masked value fits in u64");
+        let bs = raw.to_le_bytes();
+        match col.data_type {
+            DataType::Float32 => {
+                BorrowedSortVal::F64(Some(f64::from(f32::from_bits(u32::from_le_bytes([
+                    bs[0], bs[1], bs[2], bs[3],
+                ])))))
+            }
+            DataType::Float64 => BorrowedSortVal::F64(Some(f64::from_bits(raw))),
+            DataType::UInt64 => BorrowedSortVal::U64(Some(raw)),
+            DataType::Int8 => BorrowedSortVal::I64(Some(i64::from(bs[0].cast_signed()))),
+            DataType::Int16 => BorrowedSortVal::I64(Some(i64::from(
+                u16::from_le_bytes([bs[0], bs[1]]).cast_signed(),
+            ))),
+            DataType::Int32 | DataType::Date32 => BorrowedSortVal::I64(Some(i64::from(
+                u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]).cast_signed(),
+            ))),
+            _ => BorrowedSortVal::I64(Some(raw.cast_signed())),
+        }
+    }
+}
+
+/// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] cast to
+/// `target_type` for the `RowBytes` fallback path.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if Arrow conversion or casting fails.
+pub(crate) fn vortex_col_to_arrow_slice(
+    col: &VortexColumn,
+    target_type: &DataType,
+    ctx: &mut vortex::array::ExecutionCtx,
+) -> DataFusionResult<ArrayRef> {
+    let raw: ArrayRef = match col {
+        VortexColumn::ArrowFallback { array, offset, len } => array.slice(*offset, *len),
+        VortexColumn::OnPair { array, offset, len } => {
+            let arr = array
+                .clone()
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            arr.slice(*offset, *len)
+        }
+        VortexColumn::Primitive {
+            array, offset, len, ..
+        } => {
+            let arr = array
+                .clone()
+                .into_array()
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            arr.slice(*offset, *len)
+        }
+        VortexColumn::RunEnd {
+            source,
+            source_offset,
+            len,
+            ..
+        } => {
+            let arr = source
+                .clone()
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            arr.slice(*source_offset, *len)
+        }
+        VortexColumn::Constant { scalar, len } => {
+            let c = ConstantArray::new(scalar.clone(), *len).into_array();
+            c.execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        }
+        VortexColumn::Dict {
+            codes,
+            codes_validity,
+            values,
+            compacted,
+            offset,
+            len,
+        } => {
+            if let Some(comp) = compacted {
+                let remap = comp.remap.as_slice();
+                let mut remapped_codes = Vec::with_capacity(*len);
+                let mut valid_bits = Vec::with_capacity(*len);
+                let mut any_null = false;
+                let off = *offset;
+                super::vector::visit_dict_codes(codes, off, *len, ctx, |r, code| {
+                    if codes_validity.value(off + r) {
+                        let cid = remap[code];
+                        if cid == super::dict_eval::COMPACT_NULL_ID {
+                            remapped_codes.push(0u32);
+                            valid_bits.push(false);
+                            any_null = true;
+                        } else {
+                            remapped_codes.push(cid);
+                            valid_bits.push(true);
+                        }
+                    } else {
+                        remapped_codes.push(0u32);
+                        valid_bits.push(false);
+                        any_null = true;
+                    }
+                })?;
+                let validity = if any_null {
+                    vortex::array::validity::Validity::from_iter(valid_bits)
+                } else {
+                    vortex::array::validity::Validity::NonNullable
+                };
+                let codes_arr = vortex::array::arrays::PrimitiveArray::new(
+                    vortex::buffer::Buffer::from(remapped_codes),
+                    validity,
+                )
+                .into_array();
+                let dict = vortex::array::arrays::DictArray::try_new(
+                    codes_arr,
+                    comp.unique_values.clone(),
+                )
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                dict.into_array()
+                    .execute_arrow(None, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            } else {
+                let dict =
+                    vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let arr = dict
+                    .into_array()
+                    .execute_arrow(None, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                arr.slice(*offset, *len)
+            }
+        }
+    };
+    if raw.data_type() == target_type {
+        Ok(raw)
+    } else {
+        arrow::compute::cast(&raw, target_type)
+            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    }
+}

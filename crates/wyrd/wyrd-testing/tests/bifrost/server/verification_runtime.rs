@@ -21,7 +21,6 @@ use arrow::ipc::writer::StreamWriter;
 use arrow::json::writer::{JsonArray, WriterBuilder};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Datelike as _, Utc};
-use parquet::file::reader::{FileReader, SerializedFileReader};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +28,7 @@ use vala_bifrost_redux::catalog::{TableRef, TableUid};
 use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
 use vala_bifrost_redux::oracle::AuthorizedQueryContext;
 use vala_bifrost_redux::scribe::ScribeImpl;
+use vala_bifrost_redux::vortex::{SealedRun, VORTEX_EXTENSION};
 use wyrd_client::bifrost::TableConfig;
 use wyrd_client::{Bifrost, Principals};
 use wyrd_queue::variant::{EncodedVariant, WyrdJsonEncoderFactory};
@@ -860,12 +860,12 @@ impl<'a> ResultLayoutJourney<'a> {
     /// result table's own layout, in every published file of the two tables.
     ///
     /// Files are found under the cluster's storage root and classified by a
-    /// column, by leaf name or dotted path, only their table carries; each
-    /// table must have at least one.
+    /// top-level column only their table carries; each table must have at least
+    /// one.
     ///
     /// # Errors
-    /// Returns a filesystem or Parquet error, or names the first table with
-    /// no file or the first column chunk without a Bloom filter.
+    /// Returns a filesystem or Vortex error, or names the first table with
+    /// no file or the first declared column without a Bloom filter.
     fn assert_blooms(&self) -> Result<(), ServerJourneyError> {
         use vala_bifrost_redux::tables::DomainTable;
         use vala_bifrost_redux::tables::verification::{ExecutionOutputsTable, ResultsTable};
@@ -878,7 +878,7 @@ impl<'a> ResultLayoutJourney<'a> {
             ),
             (
                 "bifrost.verification.execution_outputs",
-                "output.metadata",
+                "output",
                 ExecutionOutputsTable::physical_layout().bloom_columns,
             ),
         ];
@@ -893,44 +893,36 @@ impl<'a> ResultLayoutJourney<'a> {
                 }
                 if path
                     .extension()
-                    .is_none_or(|extension| extension != "parquet")
+                    .is_none_or(|extension| extension != VORTEX_EXTENSION)
                 {
                     continue;
                 }
-                let reader = SerializedFileReader::new(std::fs::File::open(&path)?)?;
-                let metadata = reader.metadata();
-                let columns = metadata.file_metadata().schema_descr().columns().to_vec();
-                let has = |name: &str| {
-                    columns
-                        .iter()
-                        .any(|column| column.name() == name || column.path().string() == name)
-                };
+                let run = SealedRun::open_recovered(&path)?;
+                let schema = run.seal().schema();
+                let has = |name: &str| schema.field_with_name(name).is_ok();
                 let Some(index) = tables.iter().position(|(_, marker, _)| has(marker)) else {
                     continue;
                 };
                 found[index] += 1;
                 let (table, _, declared) = &tables[index];
-                for group in metadata.row_groups() {
-                    for name in declared {
-                        let chunk = group
-                            .columns()
-                            .iter()
-                            .find(|chunk| chunk.column_descr().name() == *name)
-                            .ok_or_else(|| format!("{table} file lacks column {name}"))?;
-                        if chunk.bloom_filter_offset().is_none() {
-                            return Err(format!(
-                                "{table} file {} has no Bloom filter on {name}",
-                                path.display()
-                            )
-                            .into());
-                        }
+                let blooms = vala_bifrost_redux::vortex::evidence::bloom_columns(run.footer());
+                for name in declared {
+                    schema
+                        .field_with_name(name)
+                        .map_err(|_| format!("{table} file lacks column {name}"))?;
+                    if !blooms.contains(name.as_str()) {
+                        return Err(format!(
+                            "{table} file {} has no Bloom filter on {name}",
+                            path.display()
+                        )
+                        .into());
                     }
                 }
             }
         }
         for ((table, _, _), count) in tables.iter().zip(found) {
             if count == 0 {
-                return Err(format!("no published Parquet file found for {table}").into());
+                return Err(format!("no published Vortex file found for {table}").into());
             }
         }
         Ok(())
@@ -7037,7 +7029,7 @@ struct StoredBlooms {
 
 impl StoredBlooms {
     /// Walk `root` and total the Bloom filters of the [`EXPLORED`] tables'
-    /// Parquet files, apart for the audit log, whose writes follow reads
+    /// Vortex files, apart for the audit log, whose writes follow reads
     /// rather than the writers. Every other table is skipped: background
     /// owners such as the usage projector publish their own tables, with
     /// their own Bloom declarations, while a round is measured.
@@ -7045,7 +7037,7 @@ impl StoredBlooms {
     /// Returns the eight writer tables' total, then the audit log's.
     ///
     /// # Errors
-    /// Returns a filesystem or Parquet footer error.
+    /// Returns a filesystem or Vortex footer error.
     fn read(root: &std::path::Path) -> Result<(Self, Self), ServerJourneyError> {
         let (mut tables, mut audit) = (Self::default(), Self::default());
         let mut pending = vec![root.to_path_buf()];
@@ -7059,7 +7051,7 @@ impl StoredBlooms {
                 let shown = path.to_string_lossy();
                 if path
                     .extension()
-                    .is_none_or(|extension| extension != "parquet")
+                    .is_none_or(|extension| extension != VORTEX_EXTENSION)
                     || !EXPLORED.iter().any(|explored| {
                         let table = explored.table.trim_start_matches("bifrost.");
                         shown.contains(&format!("/{}/", table.replace('.', "/")))
@@ -7067,29 +7059,23 @@ impl StoredBlooms {
                 {
                     continue;
                 }
-                let file = std::fs::File::open(&path)?;
-                let length = file.metadata()?.len();
-                let reader = SerializedFileReader::new(file)?;
-                let metadata = reader.metadata();
-                let stored = if metadata
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .any(|column| column.name() == "sub_principal_kind")
+                let length = std::fs::metadata(&path)?.len();
+                let run = SealedRun::open_recovered(&path)?;
+                let stored = if run
+                    .seal()
+                    .schema()
+                    .field_with_name("sub_principal_kind")
+                    .is_ok()
                 {
                     &mut audit
                 } else {
                     &mut tables
                 };
                 stored.file_bytes += length;
-                let bytes: i64 = metadata
-                    .row_groups()
-                    .iter()
-                    .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
-                    .filter_map(parquet::file::metadata::ColumnChunkMetaData::bloom_filter_length)
-                    .map(i64::from)
-                    .sum();
+                let bytes = i64::try_from(vala_bifrost_redux::vortex::evidence::bloom_bytes(
+                    run.footer(),
+                ))
+                .unwrap_or(i64::MAX);
                 stored.filter_bytes += bytes;
                 if bytes > 0 {
                     stored.filtered += 1;
@@ -7783,7 +7769,9 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
     let partial = declared("with half the default blooms").await?;
     relayout(|_| 0).await?;
     let empty = declared("without blooms").await?;
-    if full.0.bare != 0
+    if full.0.filtered == 0
+        || full.0.bare != 0
+        || partial.0.filtered == 0
         || partial.0.bare != 0
         || partial.0.filter_bytes >= full.0.filter_bytes
         || empty.0.filtered != 0

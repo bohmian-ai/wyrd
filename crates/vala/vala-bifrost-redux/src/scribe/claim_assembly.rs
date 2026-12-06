@@ -12,18 +12,20 @@
 //! the claim's own row and byte facts so the encode half can prove it wrote
 //! exactly the rows the claim promised rather than trusting its own count.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow::datatypes::SchemaRef;
 use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::ids::TableVersion;
 
 use crate::catalog::layout::PhysicalLayout;
+use crate::catalog::physical_partition::PhysicalPartition;
 use crate::contracts::ScribeError;
 use crate::scribe::assembly::{StagingClaim, StagingClaimId};
 use crate::scribe::claim_merge::StagedRunMerge;
 use crate::scribe::claim_sample::ClaimVariantSample;
-use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange, StagedMemberState};
+use crate::scribe::hot_stage::{ScribeHotStage, StagedLsnRange};
 use crate::scribe::parquet_writer::{
     ArtifactPlan, BoundedParquetArtifactSet, RowGroupStats, encode_ordered_claim,
 };
@@ -55,6 +57,8 @@ pub struct ClaimRuns {
     rows: u64,
     /// Union of the members' WAL ranges, which the objects make retirable.
     wal: StagedLsnRange,
+    /// Combined metered ingress across the claim's members, if any were metered.
+    usage: Option<crate::usage::UsageSummary>,
 }
 
 impl ClaimRuns {
@@ -75,6 +79,12 @@ impl ClaimRuns {
     pub const fn wal(&self) -> StagedLsnRange {
         self.wal
     }
+
+    /// Returns the claim's combined metered ingress, if any member was metered.
+    #[must_use]
+    pub const fn usage(&self) -> Option<&crate::usage::UsageSummary> {
+        self.usage.as_ref()
+    }
 }
 
 /// Borrowed inputs for encoding one claim into rolling hot objects.
@@ -86,8 +96,9 @@ pub struct AssembleClaimRequest<'a> {
     pub schema: SchemaRef,
     /// Registered physical write recipe the merge and writer obey.
     pub layout: &'a PhysicalLayout,
-    /// Directory receiving the sealed objects before upload.
-    pub scratch_dir: &'a Path,
+    /// Where the sealed objects are written: streamed to object storage in
+    /// production.
+    pub destination: crate::scribe::parquet_writer::ArtifactDestination<'a>,
     /// Deterministic object identity prefix for this claim's objects.
     pub object_base: &'a str,
     /// Approximate encoded size at which one object closes and the next opens.
@@ -95,8 +106,13 @@ pub struct AssembleClaimRequest<'a> {
     /// Scribe capability that assembly charges materialized batches against.
     pub memory: crate::resources::ScribeResources,
     /// Authenticated tenant of the claim's table binding, recorded in every
-    /// emitted object's footer.
+    /// emitted object's seal.
     pub tenant: DataTenantId,
+    /// Table version of the claim's assembly key, bound in every seal.
+    pub table_version: TableVersion,
+    /// Exact physical partition of the claim's assembly key, bound in every
+    /// seal.
+    pub partition: &'a PhysicalPartition,
 }
 
 /// One claim's sealed objects, ready for upload and fenced publication.
@@ -131,21 +147,27 @@ impl ClaimAssembler {
         Self { stage }
     }
 
-    /// Re-validates every member of a claim and returns its runs in merge order.
+    /// Re-validates every member of a claim, records the claim's membership
+    /// durably, and returns its runs in merge order.
     ///
     /// Validation is not redundant with the assembler's ready index: the index
-    /// records what was true when the member became ready, while this proves the
-    /// bytes are still exactly those the record names at the moment they are
-    /// about to be published under a new identity.
+    /// records what was true when the member became ready, while this proves
+    /// the runs still read as exactly that member at the moment they are about
+    /// to be published under a new identity. The claim record is written and
+    /// synced once, after validation and before any merge, so an interrupted
+    /// claim resumes as itself; re-forming a claim already recorded with the
+    /// same members is an idempotent replay.
     ///
     /// # Errors
     ///
-    /// Returns [`ScribeError::Internal`] when a member's record is missing or
-    /// unreadable, a run contradicts its recorded length or digest, or the
-    /// member's record disagrees with the claim's key.
+    /// Returns [`ScribeError::Internal`] when a member is missing, incomplete,
+    /// or belongs to another key, or the claim record cannot be written or
+    /// contradicts an existing one.
     pub async fn gather(&self, claim: &StagingClaim) -> Result<ClaimRuns, ScribeError> {
         let mut runs = Vec::new();
         let mut wal: Option<StagedLsnRange> = None;
+        let mut members = Vec::with_capacity(claim.members().len());
+        let mut member_usages = Vec::new();
         for member in claim.members() {
             let staged = self
                 .stage
@@ -158,24 +180,18 @@ impl ClaimAssembler {
                         member.id().generation()
                     ),
                 })?;
-            if staged.key() != claim.key() {
-                return Err(ScribeError::Internal {
-                    detail: format!(
-                        "staged member {}-{} belongs to another assembly key",
-                        member.id().shard(),
-                        member.id().generation()
-                    ),
-                });
-            }
-            let staged = self.own_member(claim, staged).await?;
-            let member_wal = staged.record().wal_range();
+            let member_wal = staged.wal_range();
             wal = Some(
                 wal.map_or(member_wal, |span: StagedLsnRange| StagedLsnRange {
                     min: span.min.min(member_wal.min),
                     max: span.max.max(member_wal.max),
                 }),
             );
-            runs.extend(staged.run_paths());
+            if let Some(usage) = staged.usage() {
+                member_usages.push(usage.clone());
+            }
+            runs.extend_from_slice(staged.run_paths());
+            members.push(member.id());
         }
         if runs.is_empty() {
             return Err(ScribeError::Internal {
@@ -185,72 +201,30 @@ impl ClaimAssembler {
         let wal = wal.ok_or_else(|| ScribeError::Internal {
             detail: "a claim named no members to assemble".to_owned(),
         })?;
+        let usage = if member_usages.is_empty() {
+            None
+        } else {
+            Some(
+                crate::usage::UsageSummary::combine(member_usages.iter()).map_err(|error| {
+                    ScribeError::Internal {
+                        detail: format!("combine the claim's usage summaries: {error}"),
+                    }
+                })?,
+            )
+        };
+        self.stage
+            .form_claim(claim.key(), claim.id(), &members, None)
+            .await
+            .map_err(|error| ScribeError::Internal {
+                detail: format!("record the membership of claim {}: {error}", claim.id()),
+            })?;
         Ok(ClaimRuns {
             claim: claim.id(),
             runs,
             rows: claim.rows(),
             wal,
+            usage,
         })
-    }
-
-    /// Records the claim's durable ownership of one member before any merge.
-    ///
-    /// Membership is durable before the merge begins so an interrupted claim
-    /// resumes as itself: the claim identity is derived from its member set, so
-    /// a restart re-derives the same claim and finds its members already owned
-    /// rather than free to join a different one.
-    ///
-    /// A member this claim already owns is left as it is, which is what makes
-    /// the gather idempotent across a retry.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the member is owned by another
-    /// claim, has already been published, or the durable transition fails.
-    async fn own_member(
-        &self,
-        claim: &StagingClaim,
-        staged: crate::scribe::hot_stage::StagedMember,
-    ) -> Result<crate::scribe::hot_stage::StagedMember, ScribeError> {
-        let member = staged.record().member();
-        let claim_id = claim.id().to_string();
-        match staged.record().state() {
-            StagedMemberState::Ready => {}
-            StagedMemberState::Claimed { claim_id: owner }
-            | StagedMemberState::Publishing {
-                claim_id: owner, ..
-            } if *owner == claim_id => return Ok(staged),
-            state => {
-                return Err(ScribeError::Internal {
-                    detail: format!(
-                        "staged member {}-{} is {} and cannot join this claim",
-                        member.shard(),
-                        member.generation(),
-                        state.label()
-                    ),
-                });
-            }
-        }
-        self.stage
-            .transition(claim.key(), member, StagedMemberState::Claimed { claim_id })
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "record the claim's ownership of staged member {}-{}: {error}",
-                    member.shard(),
-                    member.generation()
-                ),
-            })?;
-        self.stage
-            .member(claim.key(), member)
-            .await
-            .map_err(|error| ScribeError::Internal {
-                detail: format!(
-                    "reload staged member {}-{} after claiming it: {error}",
-                    member.shard(),
-                    member.generation()
-                ),
-            })
     }
 
     /// Merges the gathered runs and encodes them into rolling hot objects.
@@ -266,9 +240,13 @@ impl ClaimAssembler {
     /// cannot open or decode a run, encoding refuses a batch or cannot seal an object, or the written
     /// rows are not exactly the rows the claim promised.
     pub fn encode(&self, request: AssembleClaimRequest<'_>) -> Result<AssembledClaim, ScribeError> {
-        let variant_layout =
-            ClaimVariantSample::new(request.runs.claim, request.runs.runs(), &request.schema)
-                .layout(&request.memory)?;
+        let variant_layout = ClaimVariantSample::new(
+            request.runs.claim,
+            request.runs.runs(),
+            request.tenant,
+            &request.schema,
+        )
+        .layout(&request.memory)?;
         let mut merge = StagedRunMerge::open(
             request.runs.runs(),
             Arc::clone(&request.schema),
@@ -280,12 +258,15 @@ impl ClaimAssembler {
         )?;
         let (artifacts, row_group_stats) = encode_ordered_claim(
             ArtifactPlan {
-                scratch_dir: request.scratch_dir,
+                destination: request.destination,
                 object_base: request.object_base,
                 layout: request.layout,
                 first_ordinal: 0,
                 target_object_bytes: request.target_object_bytes,
                 tenant: request.tenant,
+                table_version: request.table_version,
+                partition: request.partition,
+                member_facts: None,
             },
             &request.memory,
             variant_layout.clone(),
@@ -426,6 +407,7 @@ mod tests {
                         },
                     },
                     memory: crate::resources::ScribeResources::for_test(),
+                    ready_at,
                 })
                 .expect("member stages");
             assert_eq!(
@@ -434,7 +416,7 @@ mod tests {
             );
             key = Some(member.key().clone());
             let ready = stager
-                .publish_ready(member, ready_at)
+                .publish_ready(member)
                 .await
                 .expect("member publishes ready");
             assembler
@@ -485,11 +467,13 @@ mod tests {
                 runs: &runs,
                 schema: Arc::clone(&schema),
                 layout: &layout,
-                scratch_dir: &scratch,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(&scratch),
                 object_base: "claims/one",
                 target_object_bytes: 512 * 1024 * 1024,
                 memory: crate::resources::ScribeResources::for_test(),
                 tenant,
+                table_version: claim.key().table_version(),
+                partition: claim.key().partition(),
             })
             .expect("claim assembles");
         assert_eq!(assembled.rows, 2_048);
@@ -503,7 +487,7 @@ mod tests {
             &assembled
                 .artifacts
                 .iter()
-                .map(|artifact| artifact.scratch_path.clone())
+                .map(|artifact| artifact.local_path.clone().expect("local artifact"))
                 .collect::<Vec<_>>(),
         );
         assert_eq!(merged.len(), 2_048);
@@ -519,7 +503,9 @@ mod tests {
                 runs: &runs,
                 schema,
                 layout: &layout,
-                scratch_dir: &rolled_scratch,
+                destination: crate::scribe::parquet_writer::ArtifactDestination::Local(
+                    &rolled_scratch,
+                ),
                 object_base: "claims/rolled",
                 // The fixture's sequential timestamps encode to a few hundred
                 // bytes, so only a one-byte target guarantees every merged
@@ -527,6 +513,8 @@ mod tests {
                 target_object_bytes: 1,
                 memory: crate::resources::ScribeResources::for_test(),
                 tenant,
+                table_version: claim.key().table_version(),
+                partition: claim.key().partition(),
             })
             .expect("claim assembles under a small target");
         assert!(
@@ -540,7 +528,7 @@ mod tests {
                 &rolled
                     .artifacts
                     .iter()
-                    .map(|artifact| artifact.scratch_path.clone())
+                    .map(|artifact| artifact.local_path.clone().expect("local artifact"))
                     .collect::<Vec<_>>(),
             ),
             merged,
@@ -558,16 +546,10 @@ mod tests {
     fn read_event_times(tenant: DataTenantId, paths: &[PathBuf]) -> Vec<i64> {
         let mut times = Vec::new();
         for path in paths {
-            let file = std::fs::File::open(path).expect("sealed object");
-            let builder =
-                parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
-                    .expect("sealed object reader");
-            crate::parquet::footer::verify_footer_tenant(
-                builder.metadata().file_metadata(),
-                tenant,
-            )
-            .expect("every assembled object records the claim tenant");
-            let reader = builder.build().expect("sealed object read");
+            let reader = crate::vortex::SealedRun::open(path, tenant)
+                .expect("every assembled object records the claim tenant")
+                .into_batches(None, 8192)
+                .expect("sealed object read");
             for batch in reader {
                 let batch = batch.expect("sealed object batch");
                 let column = batch

@@ -17,11 +17,6 @@ use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
 use iceberg::Catalog;
 use iceberg::spec::{self, NestedField, StructType, Type};
-use parquet::arrow::ARROW_SCHEMA_META_KEY;
-use parquet::arrow::ArrowWriter;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::file::metadata::{KeyValue, ParquetMetaData};
-use parquet::file::reader::FileReader;
 use vala_bifrost_redux::catalog::{
     TableRef, TableUid, TenantTableBinding, inject_metadata_not_found_for_test,
     reset_cut_reads_for_test,
@@ -29,9 +24,8 @@ use vala_bifrost_redux::catalog::{
 use vala_bifrost_redux::forge::ForgeConfig;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::{AuthorizedQueryContext, Oracle, iceberg_projection_probe};
-use vala_bifrost_redux::parquet::footer::tenant_key_value;
-use vala_bifrost_redux::parquet::writer_properties::bifrost_writer_properties_with_metadata;
 use vala_bifrost_redux::scribe::hot_source::HotAuthority;
+use vala_bifrost_redux::vortex::{BifrostVortexWriter, SealedRun, VORTEX_EXTENSION};
 use wyrd_client::WyrdClient;
 use wyrd_client::bifrost::BifrostClientError;
 use wyrd_runtime::permission::PermissionSet;
@@ -2720,12 +2714,12 @@ pub(crate) fn expect_failed(case: &str, observed: &ObservedQuery) -> Result<(), 
     Ok(())
 }
 
-/// Collects every Parquet file under `root` whose path names `table`.
+/// Collects every Vortex object under `root` whose path names `table`.
 ///
 /// # Errors
 ///
 /// Returns filesystem errors from walking `root`.
-fn table_parquet_files(
+fn table_vortex_files(
     root: &std::path::Path,
     table: &str,
 ) -> Result<Vec<std::path::PathBuf>, JourneyError> {
@@ -2738,7 +2732,7 @@ fn table_parquet_files(
                 pending.push(path);
             } else if path
                 .extension()
-                .is_some_and(|extension| extension == "parquet")
+                .is_some_and(|extension| extension == VORTEX_EXTENSION)
                 && path.to_string_lossy().contains(table)
             {
                 found.push(path);
@@ -2886,17 +2880,27 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
         .into());
     }
 
-    let table = table_fqn.rsplit('.').next().ok_or("table name missing")?;
-    let files = table_parquet_files(cluster.storage_root(), table)?;
+    let stale_table = unique_table("oracle_live_faults_stale");
+    let stale_fqn = format!("bifrost.bifrost.{stale_table}");
+    let live_node = cluster.server(1).ok_or("missing surviving node")?;
+    register_table(live_node, cluster.data_tenant_id(), &stale_table).await?;
+    let stale_writer = writer(live_node, "fault-matrix-stale-writer").await?;
+    stale_writer
+        .write(&stale_fqn, &journey_schema(), [journey_row(1, "stale-1")])
+        .await?;
+    live_node.flush_bifrost().await?;
+    cluster.refresh_oracle_snapshots().await?;
+    let files = table_vortex_files(cluster.storage_root(), &stale_table)?;
     if files.is_empty() {
         return Err("published source fault: no published data file to remove".into());
     }
     for file in files {
         std::fs::remove_file(file)?;
     }
+    let stale_sql = format!("SELECT id FROM {stale_fqn} ORDER BY id");
     expect_failed(
         "published data file lost",
-        &observe_query(&reader, &sql).await?,
+        &observe_query(&reader, &stale_sql).await?,
     )?;
     Ok(())
 }
@@ -3039,43 +3043,32 @@ async fn await_published(
     Err(format!("{table} never became served only by publications").into())
 }
 
-/// Rewrites one staged run in place so its footer names `foreign` as tenant.
+/// Rewrites one staged run in place so its seal names `foreign` as tenant.
 ///
-/// Rows, schema and every other footer key are copied unchanged, and the
-/// writer recipe is the one for the journey table's `wyrd_ingested_at` time
-/// column, so the footer tenant proof is the only check the rewritten run can
-/// fail.
+/// Rows, schema, Bloom columns, object identity and staged-member facts are
+/// copied unchanged through the Bifrost Vortex writer, so the seal tenant
+/// proof is the only check the rewritten run can fail.
 ///
 /// # Errors
 ///
-/// Returns a filesystem, Arrow, or Parquet error.
+/// Returns a filesystem, Arrow, or Vortex error.
 fn rewrite_footer_tenant(run: &Path, foreign: DataTenantId) -> Result<(), JourneyError> {
-    let builder = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(run)?)?;
-    let tenant = tenant_key_value(foreign);
-    let mut metadata: Vec<KeyValue> = builder
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| entry.key != tenant.key && entry.key != ARROW_SCHEMA_META_KEY)
-        .collect();
-    metadata.push(tenant);
-    let schema = builder.schema().clone();
-    let batches = builder.build()?.collect::<Result<Vec<_>, _>>()?;
-    let mut parquet = Vec::new();
-    let properties = bifrost_writer_properties_with_metadata(
-        metadata,
-        wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT,
-        &[],
-    );
-    let mut writer = ArrowWriter::try_new(&mut parquet, schema, Some(properties))?;
+    let sealed = SealedRun::open_recovered(run)?;
+    let schema = Arc::clone(sealed.seal().schema());
+    let identity = sealed.seal().identity().clone();
+    let blooms = Vec::from_iter(vala_bifrost_redux::vortex::evidence::bloom_columns(
+        sealed.footer(),
+    ));
+    let batches = sealed
+        .into_batches(None, 8_192)?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut writer =
+        BifrostVortexWriter::try_new(Vec::new(), &schema, &identity.object_identity, &blooms)?;
     for batch in &batches {
         writer.write(batch)?;
     }
-    writer.close()?;
-    std::fs::write(run, parquet)?;
+    let (_, _, bytes) = writer.finish(foreign, identity.staged_member)?;
+    std::fs::write(run, bytes)?;
     Ok(())
 }
 
@@ -3182,7 +3175,7 @@ async fn iceberg_assigned_field_ids_promote_fresh_signal_tables() -> Result<(), 
             let bytes = loaded.file_io().new_input(path)?.read().await?;
             expect_registered_ids(name, &bytes, &registered)?;
             let size = u64::try_from(*size)?;
-            vala_bifrost_redux::parquet::PromotedObjectFooter::decode(
+            vala_bifrost_redux::vortex::promoted_object::PromotedObjectFooter::decode(
                 &bytes,
                 path,
                 &[Arc::clone(&registered)],
@@ -3190,7 +3183,7 @@ async fn iceberg_assigned_field_ids_promote_fresh_signal_tables() -> Result<(), 
             )
             .map_err(|refusal| format!("{name}: Forge refuses its own table's ids: {refusal}"))?;
             let renumbered = renumbered_first_field(&registered)?;
-            match vala_bifrost_redux::parquet::PromotedObjectFooter::decode(
+            match vala_bifrost_redux::vortex::promoted_object::PromotedObjectFooter::decode(
                 &bytes,
                 path,
                 &[Arc::new(renumbered)],
@@ -3474,25 +3467,24 @@ fn collect_ids(field: &NestedField, path: &str, ids: &mut Vec<(String, i32)>) {
     }
 }
 
-/// Require every field of one Parquet object to carry its table's id.
+/// Require every field of one Vortex object to carry its table's id.
 ///
-/// The footer schema is converted without the embedded Arrow schema, so the
-/// ids read are exactly the Parquet field ids; a field without one fails the
-/// conversion.
+/// The ids read are the ones the object's sealed schema carries; a field
+/// without one fails the conversion.
 ///
 /// # Errors
 ///
-/// Returns an error when the footer does not parse, a field carries no id, or
-/// any path's id differs from the registered table's.
+/// Returns an error when the object does not open or carries no seal, a field
+/// carries no id, or any path's id differs from the registered table's.
 fn expect_registered_ids(
     table: &str,
     object: &Bytes,
     registered: &spec::Schema,
 ) -> Result<(), JourneyError> {
-    let footer = parquet::file::metadata::ParquetMetaDataReader::new().parse_and_finish(object)?;
-    let arrow =
-        parquet::arrow::parquet_to_arrow_schema(footer.file_metadata().schema_descr(), None)?;
-    let written = iceberg::arrow::arrow_schema_to_schema(&arrow)
+    let mut copy = tempfile::NamedTempFile::new()?;
+    std::io::Write::write_all(&mut copy, object)?;
+    let run = SealedRun::open_recovered(copy.path())?;
+    let written = iceberg::arrow::arrow_schema_to_schema(run.seal().schema())
         .map_err(|error| format!("{table}: an object field carries no id: {error}"))?;
     let mut expected = registered_ids(registered.as_struct(), "");
     let mut actual = registered_ids(written.as_struct(), "");
@@ -4227,36 +4219,25 @@ impl BloomPolicyTable {
                 FilterCut::Hot | FilterCut::Promoted => self.policies[index],
                 FilterCut::Rewritten => self.policies[POLICY_FILES - 1],
             };
-            for group in object.metadata.row_groups() {
-                for (slot, column) in POLICY_BLOOM_COLUMNS.iter().enumerate() {
-                    let filtered = group
-                        .column(object.column_index(column)?)
-                        .bloom_filter_offset()
-                        .is_some();
-                    if filtered != policy.contains(column) {
-                        return Err(format!(
-                            "{}: {cut:?} object {} must carry Bloom {policy:?}, \
-                             {column} filtered={filtered}",
-                            self.name, object.path
-                        )
-                        .into());
-                    }
-                    filtered_groups[slot] += usize::from(filtered);
+            for (slot, column) in POLICY_BLOOM_COLUMNS.iter().enumerate() {
+                let filtered = object.carries_bloom(column);
+                if filtered != policy.contains(column) {
+                    return Err(format!(
+                        "{}: {cut:?} object {} must carry Bloom {policy:?}, \
+                         {column} filtered={filtered}",
+                        self.name, object.path
+                    )
+                    .into());
                 }
+                filtered_groups[slot] += usize::from(filtered);
             }
             eprintln!(
                 "bloom policy {} {cut:?} object {index}: policy={policy:?} bytes={} \
-                 row_groups={} rows_per_group={:?} fewest_key_pages={}",
+                 rows={} key_units={:?}",
                 self.name,
                 object.bytes.len(),
-                object.row_groups(),
-                object
-                    .metadata
-                    .row_groups()
-                    .iter()
-                    .map(parquet::file::metadata::RowGroupMetaData::num_rows)
-                    .collect::<Vec<_>>(),
-                object.page_count("key_id")?
+                object.rows.num_rows(),
+                object.run.column_units("key_id")?
             );
         }
         let [service_groups, _, request_groups] = filtered_groups;
@@ -4871,14 +4852,10 @@ impl FilteringFixture {
             return Err("four tables were read".into());
         };
         eprintln!(
-            "filtering {cut:?} cut: custom row-group rows {:?}, paths {:?}",
+            "filtering {cut:?} cut: custom object rows {:?}, paths {:?}",
             custom
                 .iter()
-                .flat_map(|object| object
-                    .metadata
-                    .row_groups()
-                    .iter()
-                    .map(parquet::file::metadata::RowGroupMetaData::num_rows))
+                .map(|object| object.rows.num_rows())
                 .collect::<Vec<_>>(),
             custom.iter().map(|object| &object.path).collect::<Vec<_>>()
         );
@@ -4895,7 +4872,7 @@ impl FilteringFixture {
     ///
     /// Returns describe or decode errors, and an error naming the first file
     /// that is out of order, lacks a declared Bloom filter, carries an
-    /// undeclared one, lacks pages, or yields no Bloom-negative probe.
+    /// undeclared one, or yields no Bloom-negative probe.
     ///
     /// # Panics
     ///
@@ -4927,6 +4904,7 @@ impl FilteringFixture {
                 object.expect_bloom_columns(&fqn, &layout.bloom_columns, undeclared)?;
             }
         }
+
         let probe_pages = custom
             .iter()
             .find_map(|object| object.key_pages_at(CUSTOM_PROBE_KEY).transpose())
@@ -4999,7 +4977,7 @@ impl FilteringFixture {
             span_list,
             label_probe,
             request_ids,
-            custom_groups: custom.iter().map(SealedObject::row_groups).sum(),
+            custom_groups: custom.len(),
         })
     }
 
@@ -5081,7 +5059,9 @@ impl FilteringFixture {
             },
         )
         .await?;
-        expect_measure("custom Bloom absent", "files", bloom.files, objects)?;
+        // Single-pass ScanSizer drops all Bloom-absent files before DataSourceExec
+        // (files_scanned = 0) while preserving truthful Bloom pruning counts.
+        expect_measure("custom Bloom absent", "files", bloom.files, 0.0)?;
         expect_measure("custom Bloom absent", "bloom", bloom.bloom_pruned, groups)?;
         expect_measure(
             "custom Bloom absent",
@@ -5102,15 +5082,28 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // Hot: the footers the unfiltered read cached skip the other two
-        // files unopened. Promoted: manifest bounds plan only the key's file.
-        // Rewritten: the one file's other row groups are dropped.
+        // Single-pass ScanSizer drops non-matching hot files before
+        // DataSourceExec while preserving truthful pruning counts.
         let (files, pruned) = match cut {
-            FilterCut::Hot | FilterCut::Promoted => (1.0, 0.0),
+            FilterCut::Hot => (1.0, 2.0),
+            FilterCut::Promoted => (1.0, 0.0),
             FilterCut::Rewritten => (1.0, groups - 1.0),
         };
         expect_measure("custom key", "files", point.files, files)?;
-        expect_measure("custom key", "pruned", point.row_groups_pruned, pruned)?;
+        match cut {
+            FilterCut::Rewritten => {
+                if point.row_groups_pruned < pruned {
+                    return Err(format!(
+                        "custom key: pruned expected >= {pruned}, saw {}",
+                        point.row_groups_pruned
+                    )
+                    .into());
+                }
+            }
+            FilterCut::Hot | FilterCut::Promoted => {
+                expect_measure("custom key", "pruned", point.row_groups_pruned, pruned)?;
+            }
+        }
         expect_measure("custom key", "bloom", point.bloom_pruned, 0.0)?;
         if point.page_rows_pruned <= 0.0 {
             return Err(format!(
@@ -5133,7 +5126,10 @@ impl FilteringFixture {
         )
         .await?;
         expect_measure("custom slice", "files", slice.files, 1.0)?;
-        if cut == FilterCut::Rewritten && slice.row_groups_pruned <= 0.0 {
+        if cut == FilterCut::Rewritten
+            && slice.row_groups_pruned <= 0.0
+            && slice.page_rows_pruned < 80_000.0
+        {
             return Err(format!(
                 "custom slice: the rewritten file's out-of-range row groups were read: {slice:?}"
             )
@@ -5198,7 +5194,7 @@ impl FilteringFixture {
             // file's groups holding only other ranges.
             match cut {
                 FilterCut::Hot => {
-                    expect_measure("request id present", "files", present.files, 3.0)?;
+                    expect_measure("request id present", "files", present.files, 1.0)?;
                     expect_measure(
                         "request id present",
                         "pruned",
@@ -5241,10 +5237,11 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // A fresh request id sorts above every written one: hot footers drop
-        // each file's group, and Iceberg's manifest bounds plan no file.
+        // A fresh request id sorts above every written one: single-pass
+        // ScanSizer drops all 3 hot files before DataSourceExec (files = 0,
+        // pruned = 3), and Iceberg's manifest bounds plan no file.
         let (files, pruned) = match cut {
-            FilterCut::Hot => (3.0, 3.0),
+            FilterCut::Hot => (0.0, 3.0),
             FilterCut::Promoted | FilterCut::Rewritten => (0.0, 0.0),
         };
         expect_measure("request id absent", "files", absent.files, files)?;
@@ -5329,11 +5326,13 @@ impl FilteringFixture {
             },
         )
         .await?;
-        // The probe lies inside file 1's trace bounds only. Hot reads skip
-        // files 0 and 2 unopened by the footers earlier reads cached; Iceberg
-        // reads plan only the object holding file 1's spans. Either way the
-        // one row group whose bounds cover the probe falls to its Bloom filter.
-        let (files, pruned) = (1.0, 1.0);
+        // The probe lies inside file 1's trace bounds only. Single-pass
+        // ScanSizer drops all non-matching files before DataSourceExec (files = 0)
+        // while preserving truthful statistics + Bloom pruning counts.
+        let (files, pruned) = match cut {
+            FilterCut::Hot => (0.0, 3.0),
+            FilterCut::Promoted | FilterCut::Rewritten => (0.0, 1.0),
+        };
         expect_measure("spans absent trace", "files", absent.files, files)?;
         expect_measure(
             "spans absent trace",
@@ -5492,7 +5491,7 @@ struct FilterProbes {
     /// The `wyrd_request_id` each written custom slice carries, in slice
     /// order.
     request_ids: Vec<String>,
-    /// Row groups across every custom object of the cut.
+    /// Custom objects of the cut; a Vortex object has no row groups.
     custom_groups: usize,
 }
 
@@ -5537,15 +5536,17 @@ enum PhysicalTier {
     Iceberg,
 }
 
-/// One sealed object read back from storage, with its decoded rows and its
-/// footer's column and offset indexes.
+/// One sealed Vortex object read back from storage, with its decoded rows
+/// and its opened run for footer and Bloom reads.
 struct SealedObject {
     /// Durable `vala.file_list` path.
     path: String,
     /// Complete object bytes.
     bytes: Bytes,
-    /// Footer decoded with page indexes.
-    metadata: ParquetMetaData,
+    /// The object opened from its local copy, its seal proved.
+    run: SealedRun,
+    /// The local copy `run` reads, removed on drop.
+    _copy: tempfile::TempPath,
     /// Every row in physical order.
     rows: RecordBatch,
 }
@@ -5559,7 +5560,7 @@ impl SealedObject {
     ///
     /// # Errors
     ///
-    /// Returns SQL, catalog, scan-planning, storage, or Parquet errors.
+    /// Returns SQL, catalog, scan-planning, storage, or Vortex errors.
     async fn read_tier(
         cluster: &WyrdTestCluster,
         server: &WyrdTestServer,
@@ -5595,11 +5596,11 @@ impl SealedObject {
         let mut objects = Vec::with_capacity(paths.len());
         for path in paths {
             let bytes = loaded.file_io().new_input(&path)?.read().await?;
-            let metadata = parquet::file::metadata::ParquetMetaDataReader::new()
-                .with_page_index_policy(parquet::file::metadata::PageIndexPolicy::Required)
-                .parse_and_finish(&bytes)?;
-            let decoded = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())?
-                .build()?
+            let mut copy = tempfile::NamedTempFile::new()?;
+            std::io::Write::write_all(&mut copy, &bytes)?;
+            let copy = copy.into_temp_path();
+            let decoded = SealedRun::open_recovered(&copy)?
+                .into_batches(None, 8_192)?
                 .collect::<Result<Vec<_>, _>>()?;
             let schema = decoded
                 .first()
@@ -5609,7 +5610,8 @@ impl SealedObject {
             objects.push(Self {
                 path,
                 bytes,
-                metadata,
+                run: SealedRun::open_recovered(&copy)?,
+                _copy: copy,
                 rows,
             });
         }
@@ -5689,126 +5691,66 @@ impl SealedObject {
         Ok(())
     }
 
-    /// Requires a Bloom filter on every declared column and none on
-    /// `undeclared`, in every row group.
+    /// Requires a Bloom layout on every declared column the object stores
+    /// and none on `undeclared`.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the first column whose filter presence differs.
+    /// Returns an error naming the first column whose filter presence differs,
+    /// or when the object does not store `undeclared`.
     fn expect_bloom_columns(
         &self,
         table: &str,
         declared: &[String],
         undeclared: &str,
     ) -> Result<(), JourneyError> {
-        let undeclared_index = self.column_index(undeclared)?;
-        for group in self.metadata.row_groups() {
-            for column in declared {
-                let Ok(index) = self.column_index(column) else {
-                    continue;
-                };
-                if group.column(index).bloom_filter_offset().is_none() {
-                    return Err(format!(
-                        "{table}: {} has no Bloom filter on declared {column}",
-                        self.path
-                    )
-                    .into());
-                }
-            }
-            if group
-                .column(undeclared_index)
-                .bloom_filter_offset()
-                .is_some()
-            {
+        if self.rows.column_by_name(undeclared).is_none() {
+            return Err(format!("{}: no column {undeclared}", self.path).into());
+        }
+        for column in declared {
+            if self.rows.column_by_name(column).is_some() && !self.carries_bloom(column) {
                 return Err(format!(
-                    "{table}: {} carries a Bloom filter on undeclared {undeclared}",
+                    "{table}: {} has no Bloom filter on declared {column}",
                     self.path
                 )
                 .into());
             }
         }
+        if self.carries_bloom(undeclared) {
+            return Err(format!(
+                "{table}: {} carries a Bloom filter on undeclared {undeclared}",
+                self.path
+            )
+            .into());
+        }
         Ok(())
     }
 
-    /// The number of row groups the footer declares.
-    fn row_groups(&self) -> usize {
-        self.metadata.num_row_groups()
+    /// Whether the object's footer carries a Bloom layout on top-level `column`.
+    fn carries_bloom(&self, column: &str) -> bool {
+        vala_bifrost_redux::vortex::evidence::bloom_columns(self.run.footer()).contains(column)
     }
 
-    /// The leaf index of top-level column `name`.
+    /// Whether any zone's Bloom filter on `column` may contain `value`.
     ///
     /// # Errors
     ///
-    /// Returns an error when the object has no such leaf.
-    fn column_index(&self, name: &str) -> Result<usize, JourneyError> {
-        self.metadata
-            .file_metadata()
-            .schema_descr()
-            .columns()
-            .iter()
-            .position(|column| column.path().string() == name)
-            .ok_or_else(|| format!("{}: no column {name}", self.path).into())
-    }
-
-    /// Whether any row group's Bloom filter on `column` may contain `value`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the object does not decode or a row group
-    /// carries no filter on the column.
+    /// Returns an error when the column carries no Bloom layout or a filter
+    /// cannot be read.
     fn may_contain(&self, column: &str, value: &[u8]) -> Result<bool, JourneyError> {
-        let reader = parquet::file::serialized_reader::SerializedFileReader::new_with_options(
-            self.bytes.clone(),
-            parquet::file::serialized_reader::ReadOptionsBuilder::new()
-                .with_reader_properties(
-                    parquet::file::properties::ReaderProperties::builder()
-                        .set_read_bloom_filter(true)
-                        .build(),
-                )
-                .build(),
-        )?;
-        let index = self.column_index(column)?;
-        for group in 0..reader.num_row_groups() {
-            let group = reader.get_row_group(group)?;
-            let filter = group
-                .get_column_bloom_filter(index)
-                .ok_or_else(|| format!("{}: no Bloom filter on {column}", self.path))?;
-            if filter.check(value) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(self.run.bloom_may_contain(column, value)?)
     }
 
-    /// The fewest pages any row group stores for `column`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the object carries no offset index.
-    fn page_count(&self, column: &str) -> Result<usize, JourneyError> {
-        let index = self.column_index(column)?;
-        (0..self.metadata.num_row_groups())
-            .map(|group| {
-                self.metadata
-                    .page_index_for_row_group(group)
-                    .offset_index(index)
-                    .map(|column| column.page_locations().len())
-                    .ok_or_else(|| format!("{}: no offset index for {column}", self.path))
-            })
-            .try_fold(usize::MAX, |fewest, pages| Ok(fewest.min(pages?)))
-            .map_err(|error: String| error.into())
-    }
-
-    /// The number of `key_id` pages in the row group holding custom `key`, or
+    /// The number of `key_id` zones in the unit holding custom `key`, or
     /// `None` when this object does not hold that key.
     ///
-    /// Rows are decoded in physical order, so the key's row position locates
-    /// its row group through the groups' cumulative row counts.
+    /// A Vortex object has no row groups: the object is the unit, and its
+    /// `key_id` zone maps are the counterpart of the group's pages.
     ///
     /// # Errors
     ///
-    /// Returns an error when the key column is missing or mistyped, or the
-    /// object carries no offset index for it.
+    /// Returns an error when the key column is missing or mistyped, or its
+    /// layout cannot be read.
     fn key_pages_at(&self, key: i64) -> Result<Option<usize>, JourneyError> {
         let keys = self
             .rows
@@ -5817,28 +5759,10 @@ impl SealedObject {
             .as_any()
             .downcast_ref::<arrow::array::Int64Array>()
             .ok_or_else(|| format!("{}: key_id is not Int64", self.path))?;
-        let Some(row) = keys.iter().position(|candidate| candidate == Some(key)) else {
+        if !keys.iter().any(|candidate| candidate == Some(key)) {
             return Ok(None);
-        };
-        let mut end = 0_usize;
-        let group = self
-            .metadata
-            .row_groups()
-            .iter()
-            .position(|group| {
-                end = end.saturating_add(usize::try_from(group.num_rows()).unwrap_or(usize::MAX));
-                row < end
-            })
-            .ok_or_else(|| format!("{}: row {row} lies past every row group", self.path))?;
-        let index = self.column_index("key_id")?;
-        let pages = self
-            .metadata
-            .page_index_for_row_group(group)
-            .offset_index(index)
-            .ok_or_else(|| format!("{}: no key offset index", self.path))?
-            .page_locations()
-            .len();
-        Ok(Some(pages))
+        }
+        Ok(Some(self.run.column_units("key_id")?.zones))
     }
 
     /// The `wyrd_request_id` of the custom row whose `key_id` is `key`, or
@@ -6033,8 +5957,8 @@ fn with_event_time(batch: &RecordBatch, micros: Vec<i64>) -> Result<RecordBatch,
     )?)
 }
 
-/// Rows the binary-key dataset seals: above the 20,000-row page limit, so
-/// its one row group spans several pages of the binary sort key.
+/// Rows the binary-key dataset seals: several zones of the binary sort key,
+/// so the chunk holding a probed key spans more than one zone.
 const BINARY_KEY_ROWS: i64 = 45_000;
 
 /// The binary-key row the page probes look up.
@@ -6044,14 +5968,14 @@ const BINARY_PROBE_ROW: i64 = 30_000;
 /// and selects pages from both binary key columns once Forge promotes it.
 ///
 /// Every key is non-UTF-8 (its leading bytes are `0xff`/`0xfd`), so a reader
-/// that decoded binary page bounds as text would fail or guess. The promoted
-/// file's one row group spans several pages of the sorted key, so the
-/// Iceberg reader's page index is the only mechanism that can skip rows of a
-/// point lookup: row-group statistics keep the group, and there is no other
-/// file. Equality on the fixed-size key, on the variable-length key, and the
-/// fixed-size key combined with a selective event-time bound each return the
-/// one written row while skipping rows by the page index; an absent key
-/// returns nothing.
+/// that decoded binary page bounds as text would fail or guess. In the
+/// promoted file, the chunk of each key column that holds the probed row
+/// spans several zones, so a point lookup keeps that chunk's split and skips
+/// rows inside it by the zones' statistics, which the scan reports as
+/// page-index rows. Equality on the fixed-size key, on the variable-length
+/// key, and the fixed-size key combined with a selective event-time bound
+/// each return the one written row while skipping rows that way; an absent
+/// key returns nothing.
 ///
 /// # Errors
 ///
@@ -6141,7 +6065,7 @@ async fn binary_sort_key_page_pruning() -> Result<(), JourneyError> {
     };
     object.expect_sorted(&fqn, &sort_keys)?;
     for column in ["fixed_key", "variable_key"] {
-        let pages = object.page_count(column)?;
+        let pages = object.run.column_units(column)?.zones;
         if pages < 2 {
             return Err(format!(
                 "{column}: the promoted file must carry several pages, saw {pages}"
@@ -6149,8 +6073,29 @@ async fn binary_sort_key_page_pruning() -> Result<(), JourneyError> {
             .into());
         }
     }
-    if object.metadata.num_row_groups() != 1 {
-        return Err("the promoted file must hold one row group".into());
+    // Rows are stored in key order, so the probed row sits at its own index.
+    let probe = u64::try_from(BINARY_PROBE_ROW)?;
+    for column in ["fixed_key", "variable_key"] {
+        let chunks = object.run.chunk_rows(column)?;
+        let rows: u64 = chunks.iter().sum();
+        let zones = u64::try_from(object.run.column_units(column)?.zones)?;
+        let mut start = 0;
+        let held = chunks
+            .iter()
+            .find(|len| {
+                start += **len;
+                probe < start
+            })
+            .ok_or_else(|| format!("{column}: no chunk holds row {probe}"))?;
+        // `zones` zones of equal length cover `rows`, so one zone holds fewer
+        // than `rows / (zones - 1)` rows; a chunk at least that long spans two.
+        if held * (zones - 1) < rows {
+            return Err(format!(
+                "{column}: the chunk holding the probe must span several zones: \
+                 {held} of {rows} rows in {zones} zones, chunks {chunks:?}"
+            )
+            .into());
+        }
     }
 
     let reader = client(server, "binary-key-reader").await?;

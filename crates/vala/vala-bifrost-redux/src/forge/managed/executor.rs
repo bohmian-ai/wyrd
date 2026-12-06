@@ -191,13 +191,39 @@ impl ForgeManagedRewrite {
         &self,
         compaction_type: ForgeCompactionType,
     ) -> Result<ForgePlannedAttempt, ForgeError> {
+        self.plan_with_max_parallelism(compaction_type, None).await
+    }
+
+    /// Loads the table once and enumerates every real plan for
+    /// `compaction_type`, optionally capping each plan's parallelism to
+    /// `worker_max_parallelism`.
+    ///
+    /// Passing a worker's `max_task_parallelism` enforces the admission
+    /// invariant: no planned group can request more parallelism than the
+    /// worker's admission queue can ever admit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidConfig`] when the table's declared
+    /// geometry is unusable, [`ForgeError::Catalog`] when the table or its
+    /// manifests cannot be read or the core refuses its configuration, and
+    /// [`ForgeError::Invariant`] when the branch has no snapshot or a plan
+    /// recommends an execution parallelism outside `u32`.
+    pub(crate) async fn plan_with_max_parallelism(
+        &self,
+        compaction_type: ForgeCompactionType,
+        worker_max_parallelism: Option<usize>,
+    ) -> Result<ForgePlannedAttempt, ForgeError> {
         let table = self
             .core
             .catalog
             .load_table(&self.binding.table_ident())
             .await
             .map_err(ForgeError::Catalog)?;
-        let policy = ForgeTablePolicy::extract(table.metadata(), &self.core.config)?;
+        let mut policy = ForgeTablePolicy::extract(table.metadata(), &self.core.config)?;
+        if let Some(worker_cap) = worker_max_parallelism {
+            policy = policy.with_max_plan_parallelism(worker_cap);
+        }
         let copy_on_write = is_copy_on_write(table.metadata().properties());
         let (plans, report) = policy
             .planning(compaction_type, copy_on_write)
@@ -328,17 +354,65 @@ impl ForgeManagedRewrite {
                 detail: "process memory pressure pauses new Forge rewrites".to_owned(),
             }));
         };
-        let rewrite = workloads.lanes().laned(
-            operation.context(),
-            compaction.rewrite(planned.plan, &output_view),
-        );
-        let result = match rewrite.await {
-            Ok(result) => result,
-            Err(error) => return Err(self.classify_core_failure(&error)),
+        let output_data_files_raw = if super::vortex_rewrite::is_vortex_plan(&planned.plan) {
+            let table_key = self.binding.table_ident().to_string();
+            let rewrite = workloads.lanes().laned(operation.context(), async {
+                let shared_onpair_parsers = if let Some(existing) = self
+                    .core
+                    .get_table_onpair_parsers(self.binding.tenant, &table_key)
+                {
+                    existing
+                } else {
+                    let trained = super::vortex_rewrite::pretrain_table_onpair_parsers(
+                        table,
+                        &planned.plan.file_group.data_files,
+                        self.binding.tenant,
+                        planned.plan.recommended_executor_parallelism().clamp(1, 8),
+                        self.context.cancellation(),
+                    )
+                    .await;
+                    if self.context.is_cancelled() || trained.is_empty() {
+                        trained
+                    } else {
+                        self.core.insert_table_onpair_parsers(
+                            self.binding.tenant,
+                            table_key,
+                            trained,
+                        )
+                    }
+                };
+                super::vortex_rewrite::rewrite_vortex_plan(
+                    super::vortex_rewrite::VortexRewriteParams {
+                        plan: &planned.plan,
+                        table,
+                        policy,
+                        tenant: self.binding.tenant,
+                        attempt_id: self.attempt_id,
+                        context: &self.context,
+                        time_column: time_axis.column(),
+                        bloom_columns: &bloom_columns,
+                        shared_onpair_parsers: Some(shared_onpair_parsers),
+                    },
+                )
+                .await
+            });
+            match rewrite.await {
+                Ok(files) => files,
+                Err(error) => return Err(self.attach_possible_outputs(error)),
+            }
+        } else {
+            let rewrite = workloads.lanes().laned(
+                operation.context(),
+                compaction.rewrite(planned.plan, &output_view),
+            );
+            match rewrite.await {
+                Ok(result) => result.output_data_files,
+                Err(error) => return Err(self.classify_core_failure(&error)),
+            }
         };
         let mut output_data_files = Vec::new();
         let mut writer_keys = std::collections::HashSet::new();
-        for file in result.output_data_files {
+        for file in output_data_files_raw {
             let identity = ForgeOutputIdentity::validate(
                 file.file_path(),
                 &crate::catalog::layout::forge_data_root(table.metadata().location()),
@@ -476,6 +550,9 @@ async fn record_variant_residual_shares(table: &Table, outputs: &[iceberg::spec:
         return;
     }
     for file in outputs {
+        if file.file_format() == iceberg::spec::DataFileFormat::Vortex {
+            continue;
+        }
         let footer = async {
             let input = table
                 .file_io()

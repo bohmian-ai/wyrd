@@ -54,6 +54,9 @@ pub struct BifrostStorage {
     /// warehouse objects; absent on a node that serves no Oracle or has a zero
     /// budget.
     data_cache: Option<Arc<RangeCache>>,
+    /// Shared Oracle metadata-memory issuer bound when Oracle caches are
+    /// attached, reused by catalog snapshot caching.
+    metadata_resources: Option<OracleMetadataResources>,
 }
 
 impl BifrostStorage {
@@ -91,6 +94,7 @@ impl BifrostStorage {
             policy,
             metadata_cache: None,
             data_cache: None,
+            metadata_resources: None,
         })
     }
 
@@ -172,7 +176,15 @@ impl BifrostStorage {
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
         }
+        self.metadata_resources = Some(resources.clone());
         Ok(self)
+    }
+
+    /// Returns the shared Oracle metadata-memory issuer when Oracle caches are
+    /// enabled on this storage owner.
+    #[must_use]
+    pub(crate) const fn metadata_resources(&self) -> Option<&OracleMetadataResources> {
+        self.metadata_resources.as_ref()
     }
 
     /// Returns the store every Bifrost read and write goes through.
@@ -204,6 +216,15 @@ impl BifrostStorage {
     #[must_use]
     pub(crate) fn data_cache(&self) -> Option<&Arc<RangeCache>> {
         self.data_cache.as_ref()
+    }
+
+    /// Drops every cached range/segment entry so a test read barrier observes
+    /// a real object-store ranged read instead of a warm-cache hit.
+    #[cfg(feature = "test-support")]
+    pub fn clear_data_cache_for_test(&self) {
+        if let Some(cache) = &self.data_cache {
+            cache.clear_for_test();
+        }
     }
 
     /// Returns the validated policy this owner applies.

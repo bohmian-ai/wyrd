@@ -931,6 +931,13 @@ impl Scribe {
         &self.ingest
     }
 
+    /// Borrows the Bifrost Iceberg catalog owned by this Scribe runtime.
+    #[cfg(feature = "bench")]
+    #[must_use]
+    pub(crate) fn catalog(&self) -> &Arc<BifrostCatalog> {
+        &self.catalog
+    }
+
     /// Borrows the request-local governed Scribe fragment follower.
     #[must_use]
     pub const fn fragment_follower(&self) -> &Arc<PhysicalPlanFollower<ScribeTailResolver>> {
@@ -1687,6 +1694,15 @@ pub(crate) struct BifrostComposition {
 }
 
 impl Bifrost {
+    /// Drops every cached range/segment entry on this node's Bifrost storage so
+    /// a test read barrier observes a real object-store ranged read.
+    #[cfg(feature = "test-support")]
+    pub fn clear_data_cache_for_test(&self) {
+        if let Some(storage) = &self.storage {
+            storage.clear_data_cache_for_test();
+        }
+    }
+
     /// Assembles the complete immutable process composition before publication.
     pub(crate) fn assembled(composition: BifrostComposition) -> Arc<Self> {
         let BifrostComposition {

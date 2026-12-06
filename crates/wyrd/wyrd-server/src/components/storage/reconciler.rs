@@ -73,7 +73,7 @@ impl StorageReconciler {
 
     /// Runs [`Self::tick`] every [`INTERVAL`] until `shutdown`.
     pub(crate) async fn run(self, shutdown: CancellationToken) {
-        let mut ticks = tokio::time::interval(INTERVAL);
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {

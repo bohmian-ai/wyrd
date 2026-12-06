@@ -185,7 +185,7 @@ def test_unknown_column_carries_the_planners_suggestion(
     [
         (
             f"SELECT value + 1 AS n FROM {LIVE_ROWS}",
-            "Cannot coerce arithmetic expression Utf8 + Int64",
+            "Cannot coerce arithmetic expression Utf8View + Int64",
         ),
         (
             f"SELECT id FROM {LIVE_ROWS} a JOIN {LIVE_ROWS} b ON a.id = b.id",

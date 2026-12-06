@@ -1031,7 +1031,9 @@ impl WyrdTestServer {
                 .await;
             self.bifrost_settled = true;
         }
-        self.inner.state.postgres.close().await;
+        if !budget.is_zero() {
+            let _ = tokio::time::timeout_at(deadline, self.inner.state.postgres.close()).await;
+        }
         outcome
     }
 
@@ -2129,6 +2131,33 @@ impl WyrdTestServer {
         namespace: BifrostNamespace,
         table_name: &str,
     ) -> Result<BTreeSet<String>, WyrdTestServerError> {
+        fn collect_leaf_paths(
+            prefix: &str,
+            data_type: &arrow::datatypes::DataType,
+            paths: &mut BTreeSet<String>,
+        ) {
+            match data_type {
+                arrow::datatypes::DataType::Struct(fields) => {
+                    for field in fields {
+                        let next = format!("{prefix}.{}", field.name());
+                        collect_leaf_paths(&next, field.data_type(), paths);
+                    }
+                }
+                arrow::datatypes::DataType::List(item)
+                | arrow::datatypes::DataType::LargeList(item)
+                | arrow::datatypes::DataType::FixedSizeList(item, _) => {
+                    let next = format!("{prefix}.list.{}", item.name());
+                    collect_leaf_paths(&next, item.data_type(), paths);
+                }
+                arrow::datatypes::DataType::Map(entries, _) => {
+                    let next = format!("{prefix}.{}", entries.name());
+                    collect_leaf_paths(&next, entries.data_type(), paths);
+                }
+                _ => {
+                    paths.insert(prefix.to_owned());
+                }
+            }
+        }
         let start = |error: &dyn std::fmt::Display| WyrdTestServerError::Start(error.to_string());
         let binding = TenantTableBinding::resolve((tenant, TableRef::new(namespace, table_name)))
             .map_err(|error| start(&error))?;
@@ -2150,17 +2179,14 @@ impl WyrdTestServer {
                 .read()
                 .await
                 .map_err(|error| start(&error))?;
-            let footer = parquet::file::metadata::ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes)
+            let copy = tempfile::NamedTempFile::new().map_err(|error| start(&error))?;
+            std::fs::write(copy.path(), &bytes).map_err(|error| start(&error))?;
+            let run = vala_bifrost_redux::vortex::SealedRun::open(copy.path(), tenant)
                 .map_err(|error| start(&error))?;
-            paths.extend(
-                footer
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .map(|column| column.path().string()),
-            );
+            let schema = run.stored_schema().map_err(|error| start(&error))?;
+            for field in schema.fields() {
+                collect_leaf_paths(field.name(), field.data_type(), &mut paths);
+            }
         }
         Ok(paths)
     }
@@ -2624,28 +2650,6 @@ impl WyrdTestServer {
             &format!("operation = '{READ_DECISION}' AND wyrd_request_id = '{request_id}'"),
         )
         .await
-    }
-
-    /// Return every claim this pod's Scribe has published, in commit order.
-    ///
-    /// Each entry names the objects one committed claim produced and the
-    /// distinct shard lanes its contributing members were frozen on. Neither
-    /// the `file_list` row nor its promotion record carries that binding, so
-    /// this is how a harness proves a published object is the product of a real
-    /// cross-shard merge rather than inferring it from object counts.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when this server owns no Scribe.
-    pub fn published_scribe_claims_for_test(
-        &self,
-    ) -> Result<
-        Vec<vala_bifrost_redux::scribe::staging_runtime::PublishedClaimObservation>,
-        WyrdTestServerError,
-    > {
-        self.bifrost_scribe()
-            .map(|scribe| scribe.published_claims_for_test())
-            .ok_or_else(|| WyrdTestServerError::Start("server owns no Scribe".to_owned()))
     }
 
     /// Report the staged backlog of one logical table, or of the whole pod

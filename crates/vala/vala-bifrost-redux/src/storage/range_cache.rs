@@ -1,8 +1,9 @@
 //! The node's warehouse byte cache: Parquet byte ranges and Vortex segments.
 
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
-use std::hash::Hash as _;
+use std::hash::{Hash as _, Hasher as _};
 #[cfg(test)]
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -43,6 +44,28 @@ use crate::resources::{MetadataReservation, OracleMetadataResources};
 /// on larger caches so one segment never evicts the entire cache.
 pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Number of independent LRU shards in [`RangeCache`] for production-sized
+/// caches to eliminate lock contention across parallel scan workers.
+const RANGE_CACHE_SHARDS: usize = 32;
+
+/// Minimum cache byte ceiling (`2 MiB`) at which [`RangeCache`] fans out across
+/// all [`RANGE_CACHE_SHARDS`] shards; smaller ceilings route all keys to shard
+/// `0` so small caps behave deterministically as a single LRU.
+const RANGE_CACHE_SHARDING_THRESHOLD_BYTES: usize = RANGE_CACHE_SHARDS * 64 * 1024;
+
+/// Cache key identifying one cached byte range or Vortex segment by object path
+/// and span.
+type RangeKey = (Arc<str>, Span);
+
+/// One lock-independent LRU shard of [`RangeCache`] with its own retained-byte
+/// accounting.
+struct RangeShard {
+    /// Per-shard unbounded LRU table bounded by byte ceilings.
+    lru: LruCache<RangeKey, Entry>,
+    /// Retained backing bytes currently resident in this shard.
+    used_bytes: usize,
+}
+
 /// Bytes Oracle scans read from warehouse objects, served again without a
 /// store read.
 ///
@@ -56,13 +79,21 @@ pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 32 * 1024 * 1024;
 /// limit, a ceiling rather than a reservation. Each entry's allocation carries
 /// its own charge on the Oracle memory root, so the cache withholds nothing
 /// while empty and an evicted range a scan still holds stays charged until its
-/// last reference drops. Lookups read a sharded map, so concurrent scans never
-/// serialize on the cache.
+/// last reference drops. Lookups and inserts use independent per-shard LRU
+/// tables, so concurrent scans scale across shards and newly scanned columns
+/// are always admitted by evicting the least-recently-used entries synchronously.
 pub(crate) struct RangeCache {
-    /// Bytes by object path and span, weighed by actual retained bytes.
-    entries: mini_moka::sync::Cache<(Arc<str>, Span), Entry>,
+    /// Independent LRU shards indexed by [`Self::shard_index`].
+    shards: Box<[Mutex<RangeShard>; RANGE_CACHE_SHARDS]>,
+    /// Bitmask applied to key hashes (`0` for single-shard small caps,
+    /// `RANGE_CACHE_SHARDS - 1` for 32-way sharded caches).
+    shard_mask: usize,
+    /// Independent per-shard byte ceiling enforced under each shard's mutex.
+    shard_limit: usize,
     /// Configured byte ceiling for this cache.
     limit: u64,
+    /// Current total retained backing bytes across all shards.
+    total_bytes: AtomicUsize,
     /// The Oracle memory root every cached allocation is charged to.
     resources: OracleMetadataResources,
     /// In-flight Vortex read buffers already wrapped in a shared charged
@@ -153,17 +184,28 @@ impl RangeCache {
     /// Builds an empty cache holding at most `limit` bytes of ranges, each
     /// charged to `resources` while it is retained.
     ///
-    /// A range larger than `u32::MAX` bytes weighs `u32::MAX`, the most the
-    /// cache can weigh one entry.
+    /// Caches below [`RANGE_CACHE_SHARDING_THRESHOLD_BYTES`] (`2 MiB`) route
+    /// all keys to a single LRU shard so small caps evict deterministically;
+    /// larger caches fan out across [`RANGE_CACHE_SHARDS`] (`32`) independent
+    /// LRU shards.
     pub(crate) fn new(limit: usize, resources: OracleMetadataResources) -> Self {
-        let limit = u64::try_from(limit).unwrap_or(u64::MAX);
-        let entries = mini_moka::sync::Cache::builder()
-            .max_capacity(limit)
-            .weigher(|_, entry: &Entry| u32::try_from(entry.charged_bytes).unwrap_or(u32::MAX))
-            .build();
+        let (shard_mask, shard_limit) = if limit < RANGE_CACHE_SHARDING_THRESHOLD_BYTES {
+            (0, limit)
+        } else {
+            (RANGE_CACHE_SHARDS - 1, limit / RANGE_CACHE_SHARDS)
+        };
+        let shards = Box::new(std::array::from_fn(|_| {
+            Mutex::new(RangeShard {
+                lru: LruCache::unbounded(),
+                used_bytes: 0,
+            })
+        }));
         Self {
-            entries,
-            limit,
+            shards,
+            shard_mask,
+            shard_limit,
+            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            total_bytes: AtomicUsize::new(0),
             resources,
             staged_segments: Mutex::new(HashMap::new()),
         }
@@ -175,14 +217,156 @@ impl RangeCache {
         self.limit
     }
 
-    /// Drops every cached range/segment entry so a test read barrier observes
-    /// a real object-store ranged read instead of a warm-cache hit.
+    /// Drops every cached range/segment entry synchronously so a test read
+    /// barrier observes a real object-store ranged read instead of a warm-cache
+    /// hit.
     #[cfg(any(test, feature = "test-support"))]
     pub fn clear_for_test(&self) {
-        use mini_moka::sync::ConcurrentCacheExt as _;
+        let active_shards = self.shard_mask + 1;
+        for shard in &self.shards[..active_shards] {
+            if let Ok(mut guard) = shard.lock() {
+                while let Some((_, entry)) = guard.lru.pop_lru() {
+                    guard.used_bytes = guard.used_bytes.saturating_sub(entry.charged_bytes);
+                    self.total_bytes
+                        .fetch_sub(entry.charged_bytes, AtomicOrdering::AcqRel);
+                }
+                guard.used_bytes = 0;
+            }
+        }
+    }
 
-        self.entries.invalidate_all();
-        self.entries.sync();
+    /// Computes the owning shard index for `(path, span)`.
+    #[inline]
+    fn shard_index(&self, path: &str, span: &Span) -> usize {
+        if self.shard_mask == 0 {
+            return 0;
+        }
+        let mut hasher = DefaultHasher::new();
+        path.hash(&mut hasher);
+        span.hash(&mut hasher);
+        let mask = u64::try_from(self.shard_mask).unwrap_or(0);
+        usize::try_from(hasher.finish() & mask).unwrap_or(0)
+    }
+
+    /// Looks up `(path, span)` in its owning shard, promoting its LRU recency
+    /// on hit.
+    fn get_entry(&self, path: &Arc<str>, span: Span) -> Option<Entry> {
+        let idx = self.shard_index(path, &span);
+        let mut guard = self.shards[idx].lock().ok()?;
+        guard.lru.get(&(Arc::clone(path), span)).cloned()
+    }
+
+    /// Looks up `(path, span)` in its owning shard without altering LRU
+    /// recency.
+    fn peek_entry(&self, path: &Arc<str>, span: Span) -> Option<Entry> {
+        let idx = self.shard_index(path, &span);
+        let guard = self.shards[idx].lock().ok()?;
+        guard.lru.peek(&(Arc::clone(path), span)).cloned()
+    }
+
+    /// Inserts `(path, span) -> entry` into its owning shard, synchronously
+    /// evicting least-recently-used entries to stay within the shard and global
+    /// byte ceilings.
+    fn insert_entry(&self, path: Arc<str>, span: Span, entry: Entry) {
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let charged_bytes = entry.charged_bytes;
+        if limit == 0 || charged_bytes > self.max_entry_bytes() || charged_bytes > limit {
+            return;
+        }
+        let idx = self.shard_index(&path, &span);
+        let key = (path, span);
+        {
+            let Ok(mut guard) = self.shards[idx].lock() else {
+                return;
+            };
+            if let Some(previous) = guard.lru.pop(&key) {
+                guard.used_bytes = guard.used_bytes.saturating_sub(previous.charged_bytes);
+                self.total_bytes
+                    .fetch_sub(previous.charged_bytes, AtomicOrdering::AcqRel);
+            }
+            while guard.used_bytes.saturating_add(charged_bytes) > self.shard_limit {
+                let Some((_, evicted)) = guard.lru.pop_lru() else {
+                    break;
+                };
+                guard.used_bytes = guard.used_bytes.saturating_sub(evicted.charged_bytes);
+                self.total_bytes
+                    .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+            }
+            guard.lru.put(key, entry);
+            guard.used_bytes = guard.used_bytes.saturating_add(charged_bytes);
+            self.total_bytes
+                .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+        }
+        if self.shard_mask != 0 && self.total_bytes.load(AtomicOrdering::Acquire) > limit {
+            self.evict_other_shards_to_limit(idx, limit);
+        }
+    }
+
+    /// Evicts least-recently-used entries from shards other than `skip_idx`
+    /// (locking one shard at a time) until total retained bytes fit within
+    /// `limit` or no other shard has entries left.
+    fn evict_other_shards_to_limit(&self, skip_idx: usize, limit: usize) {
+        let mut offset = 1usize;
+        while self.total_bytes.load(AtomicOrdering::Acquire) > limit {
+            let mut evicted_any = false;
+            for step in 0..RANGE_CACHE_SHARDS - 1 {
+                if self.total_bytes.load(AtomicOrdering::Acquire) <= limit {
+                    return;
+                }
+                let idx = (skip_idx + offset + step) & self.shard_mask;
+                if idx == skip_idx {
+                    continue;
+                }
+                if let Ok(mut guard) = self.shards[idx].lock()
+                    && let Some((_, evicted)) = guard.lru.pop_lru()
+                {
+                    guard.used_bytes = guard.used_bytes.saturating_sub(evicted.charged_bytes);
+                    self.total_bytes
+                        .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+                    evicted_any = true;
+                }
+            }
+            if !evicted_any {
+                break;
+            }
+            offset = (offset + 1) & self.shard_mask;
+            if offset == 0 {
+                offset = 1;
+            }
+        }
+    }
+
+    /// Returns the total number of cached entries across all active shards.
+    #[cfg(test)]
+    #[must_use]
+    fn entry_count(&self) -> usize {
+        let active_shards = self.shard_mask + 1;
+        self.shards[..active_shards]
+            .iter()
+            .map(|shard| shard.lock().map_or(0, |guard| guard.lru.len()))
+            .sum()
+    }
+
+    /// Returns the total retained backing bytes currently cached across all
+    /// shards.
+    #[cfg(test)]
+    #[must_use]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes.load(AtomicOrdering::Acquire)
+    }
+
+    /// Synchronously evicts one specific `(path, span)` entry for tests.
+    #[cfg(test)]
+    fn invalidate_for_test(&self, path: &Path, span: Span) {
+        let key: Arc<str> = Arc::from(path.as_ref());
+        let idx = self.shard_index(&key, &span);
+        if let Ok(mut guard) = self.shards[idx].lock()
+            && let Some(evicted) = guard.lru.pop(&(key, span))
+        {
+            guard.used_bytes = guard.used_bytes.saturating_sub(evicted.charged_bytes);
+            self.total_bytes
+                .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+        }
     }
 
     /// Returns the cached bytes of `range` in `path`.
@@ -202,8 +386,7 @@ impl RangeCache {
     #[must_use]
     pub(crate) fn peek(&self, path: &Path, range: &Range<u64>) -> Option<Bytes> {
         let key: Arc<str> = Arc::from(path.as_ref());
-        self.entries
-            .get(&(key, Span::Range(range.clone())))
+        self.peek_entry(&key, Span::Range(range.clone()))
             .map(|entry| entry.bytes)
     }
 
@@ -244,8 +427,7 @@ impl RangeCache {
     /// `String`.
     #[must_use]
     pub(crate) fn peek_segment_arc(&self, path: &Arc<str>, segment: u32) -> Option<(Bytes, usize)> {
-        self.entries
-            .get(&(Arc::clone(path), Span::Segment(segment)))
+        self.peek_entry(path, Span::Segment(segment))
             .map(|entry| (entry.bytes, entry.alignment))
     }
 
@@ -354,8 +536,9 @@ impl RangeCache {
         {
             let charged_bytes = owner.charged_bytes;
             let cached = Bytes::from_owner(SharedChargedSegment(owner));
-            self.entries.insert(
-                (Arc::clone(path), Span::Segment(segment)),
+            self.insert_entry(
+                Arc::clone(path),
+                Span::Segment(segment),
                 Entry {
                     bytes: cached,
                     alignment,
@@ -382,8 +565,9 @@ impl RangeCache {
                     _reservation: reservation,
                 });
                 let cached = Bytes::from_owner(SharedChargedSegment(owner));
-                self.entries.insert(
-                    (Arc::clone(path), Span::Segment(segment)),
+                self.insert_entry(
+                    Arc::clone(path),
+                    Span::Segment(segment),
                     Entry {
                         bytes: cached,
                         alignment,
@@ -416,8 +600,9 @@ impl RangeCache {
                             bytes: mut_bytes,
                             _reservation: reservation,
                         });
-                        self.entries.insert(
-                            (Arc::clone(path), Span::Segment(segment)),
+                        self.insert_entry(
+                            Arc::clone(path),
+                            Span::Segment(segment),
                             Entry {
                                 bytes: cached,
                                 alignment,
@@ -457,7 +642,7 @@ impl RangeCache {
 
     /// Looks up one entry, counting the hit or miss.
     fn lookup(&self, path: &Arc<str>, span: Span) -> Option<Entry> {
-        let entry = self.entries.get(&(Arc::clone(path), span));
+        let entry = self.get_entry(path, span);
         let counter = if entry.is_some() {
             "bifrost_range_cache_hits_total"
         } else {
@@ -509,8 +694,9 @@ impl RangeCache {
             _reservation: reservation,
         };
         let cached = Bytes::from_owner(charged);
-        self.entries.insert(
-            (Arc::from(path.as_ref()), Span::Range(range)),
+        self.insert_entry(
+            Arc::from(path.as_ref()),
+            Span::Range(range),
             Entry {
                 bytes: cached.clone(),
                 alignment: 1,
@@ -546,8 +732,9 @@ impl RangeCache {
             _reservation: reservation,
         };
         let bytes = Bytes::from_owner(charged).slice(start..start + bytes.len());
-        self.entries.insert(
-            (Arc::clone(path), span),
+        self.insert_entry(
+            Arc::clone(path),
+            span,
             Entry {
                 bytes,
                 alignment,
@@ -558,12 +745,18 @@ impl RangeCache {
 }
 
 impl std::fmt::Debug for RangeCache {
-    /// Shows the cache's size, never its bytes.
+    /// Shows the cache's size and byte ceiling, never its bytes.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active_shards = self.shard_mask + 1;
+        let entries: usize = self.shards[..active_shards]
+            .iter()
+            .map(|shard| shard.lock().map_or(0, |guard| guard.lru.len()))
+            .sum();
         formatter
             .debug_struct("RangeCache")
-            .field("entries", &self.entries.entry_count())
-            .field("bytes", &self.entries.weighted_size())
+            .field("entries", &entries)
+            .field("bytes", &self.total_bytes.load(AtomicOrdering::Relaxed))
+            .field("limit", &self.limit)
             .finish_non_exhaustive()
     }
 }
@@ -1379,7 +1572,6 @@ mod tests {
     /// cache, or `peek_segment` alters cache state.
     #[test]
     fn range_cache_segment_zero_copy_cap_and_peek() {
-        use mini_moka::sync::ConcurrentCacheExt as _;
         use vortex::buffer::{Alignment, BufferMut};
 
         let cache = RangeCache::new(
@@ -1407,13 +1599,11 @@ mod tests {
 
         // Peek on missing segment returns None and does not insert.
         assert!(cache.peek_segment(&path, 99).is_none());
-        cache.entries.sync();
-        assert_eq!(cache.entries.entry_count(), 1);
+        assert_eq!(cache.entry_count(), 1);
 
         // Oversized segment (> MAX_CACHED_RANGE_BYTES) is not admitted and does not evict hot segment 1.
         let oversized = ByteBuffer::copy_from(vec![8_u8; MAX_CACHED_RANGE_BYTES + 1]);
         cache.put_segment_buffer(&path, 2, oversized);
-        cache.entries.sync();
         assert!(
             cache.peek_segment(&path, 2).is_none(),
             "segments above MAX_CACHED_RANGE_BYTES must not be admitted"
@@ -1431,8 +1621,6 @@ mod tests {
     /// Panics when the cached bytes exceed the limit after eviction runs.
     #[test]
     fn range_cache_evicts_past_its_byte_limit() {
-        use mini_moka::sync::ConcurrentCacheExt as _;
-
         let cache = RangeCache::new(
             1_024,
             crate::resources::OracleResources::for_test().metadata(),
@@ -1445,8 +1633,7 @@ mod tests {
                 Bytes::from(vec![0; 512]),
             );
         }
-        cache.entries.sync();
-        assert!(cache.entries.weighted_size() <= 1_024);
+        assert!(cache.total_bytes() <= 1_024);
     }
 
     /// An evicted range a scan still holds stays charged until its last
@@ -1458,8 +1645,6 @@ mod tests {
     /// keeps them, or an uncovered range is cached.
     #[test]
     fn range_cache_charges_retained_bytes_until_released() {
-        use mini_moka::sync::ConcurrentCacheExt as _;
-
         let oracle = crate::resources::OracleResources::for_test();
         let used = || {
             oracle
@@ -1473,10 +1658,7 @@ mod tests {
         let _ = cache.put(&path, 0..4_096, Bytes::from(vec![1; 4_096]));
         assert_eq!(used(), idle + 4_096);
         let held = cache.get(&path, &(0..4_096)).expect("the range is cached");
-        cache
-            .entries
-            .invalidate(&(Arc::from(path.as_ref()), Span::Range(0..4_096)));
-        cache.entries.sync();
+        cache.invalidate_for_test(&path, Span::Range(0..4_096));
         assert_eq!(used(), idle + 4_096, "a held evicted range stays charged");
         drop(held);
         assert_eq!(used(), idle, "the last reference returns the bytes");
@@ -1499,8 +1681,6 @@ mod tests {
     /// over-budget refusal fails.
     #[test]
     fn range_cache_charges_full_backing_capacity_for_unique_spare_capacity_buffer() {
-        use mini_moka::sync::ConcurrentCacheExt as _;
-
         let oracle = crate::resources::OracleResources::for_test();
         let used = || {
             oracle
@@ -1526,17 +1706,13 @@ mod tests {
             idle + spare_cap,
             "ledger must charge full retained backing capacity, not just len"
         );
-        cache.entries.sync();
         assert_eq!(
-            cache.entries.weighted_size(),
-            spare_cap as u64,
+            cache.total_bytes(),
+            spare_cap,
             "cache weight must match retained backing capacity"
         );
 
-        cache
-            .entries
-            .invalidate(&(Arc::from(path.as_ref()), Span::Range(0..2_048)));
-        cache.entries.sync();
+        cache.invalidate_for_test(&path, Span::Range(0..2_048));
         assert_eq!(
             used(),
             idle + spare_cap,
@@ -1579,7 +1755,6 @@ mod tests {
     /// retention, or coalesced sub-slice isolation fails.
     #[test]
     fn range_cache_prepare_segment_read_zero_copy_shared_lifetime_and_subslice_isolation() {
-        use mini_moka::sync::ConcurrentCacheExt as _;
         use vortex::buffer::{Alignment, BufferMut};
 
         let oracle = crate::resources::OracleResources::for_test();
@@ -1625,10 +1800,7 @@ mod tests {
         assert_eq!(alignment, 64);
 
         // Evict from cache while active scan (`held`) and borrower (`cached`) still live.
-        cache
-            .entries
-            .invalidate(&(Arc::from(path.as_ref()), Span::Segment(7)));
-        cache.entries.sync();
+        cache.invalidate_for_test(&path, Span::Segment(7));
         assert_eq!(
             used(),
             idle + cap,
@@ -1659,8 +1831,7 @@ mod tests {
         );
         drop(staged_parent);
         drop(cached_sub);
-        cache.entries.invalidate_all();
-        cache.entries.sync();
+        cache.clear_for_test();
         assert_eq!(used(), idle);
     }
 
@@ -1711,6 +1882,280 @@ mod tests {
         assert!(
             cache.peek_segment(&path, 2).is_none(),
             "7 MiB segment exceeding per-entry cap (6 MiB) must be skipped"
+        );
+    }
+
+    /// Proves that high-frequency hot entries never cause a newly inserted
+    /// entry to be rejected on admission when the cache is full: strict LRU
+    /// evicts the oldest entry and admits the new entry immediately.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the new entry is rejected, the MRU entry is evicted, or the
+    /// LRU entry is not evicted.
+    #[test]
+    fn range_cache_admits_new_entry_under_lru_despite_high_frequency_hot_keys() {
+        let cache = RangeCache::new(
+            1_024,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let path = Path::from("tenant/spans/lru-admission.vortex");
+
+        cache.put_segment(&path, 0, &[0xAA_u8; 512], 1);
+        cache.put_segment(&path, 1, &[0xBB_u8; 512], 1);
+
+        // Give both resident entries high historical hit counts, finishing on
+        // segment 0 so segment 1 is the least-recently-used victim.
+        for _ in 0..100 {
+            assert!(cache.get_segment(&path, 1).is_some());
+            assert!(cache.get_segment(&path, 0).is_some());
+        }
+
+        // Inserting a brand-new segment must admit it immediately and evict
+        // the LRU victim (segment 1) rather than rejecting admission.
+        cache.put_segment(&path, 2, &[0xCC_u8; 512], 1);
+        assert!(
+            cache.peek_segment(&path, 2).is_some(),
+            "newly inserted entry must be admitted despite high-frequency hot keys"
+        );
+        assert!(
+            cache.peek_segment(&path, 0).is_some(),
+            "most-recently-used entry must survive LRU eviction"
+        );
+        assert!(
+            cache.peek_segment(&path, 1).is_none(),
+            "least-recently-used entry must be evicted synchronously"
+        );
+        assert!(cache.total_bytes() <= 1_024);
+
+        // Also verify the 32-shard production path (>= 2 MiB) within one shard.
+        let sharded = RangeCache::new(
+            RANGE_CACHE_SHARDING_THRESHOLD_BYTES,
+            crate::resources::OracleResources::for_test().metadata(),
+        );
+        let shard_path: Arc<str> = Arc::from(path.as_ref());
+        let mut same_shard_segs = Vec::new();
+        let target_shard = sharded.shard_index(&shard_path, &Span::Segment(0));
+        for seg_id in 0..1_024_u32 {
+            if sharded.shard_index(&shard_path, &Span::Segment(seg_id)) == target_shard {
+                same_shard_segs.push(seg_id);
+                if same_shard_segs.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            same_shard_segs.len(),
+            3,
+            "must find 3 segments routing to the same shard"
+        );
+        let (seg_a, seg_b, seg_c) = (same_shard_segs[0], same_shard_segs[1], same_shard_segs[2]);
+        let half_shard = 32 * 1024;
+        sharded.put_segment(&path, seg_a, &vec![0x11_u8; half_shard], 1);
+        sharded.put_segment(&path, seg_b, &vec![0x22_u8; half_shard], 1);
+        for _ in 0..100 {
+            assert!(sharded.get_segment(&path, seg_b).is_some());
+            assert!(sharded.get_segment(&path, seg_a).is_some());
+        }
+        sharded.put_segment(&path, seg_c, &vec![0x33_u8; half_shard], 1);
+        assert!(
+            sharded.peek_segment(&path, seg_c).is_some(),
+            "new segment must be admitted into full shard despite 100-hit hot keys"
+        );
+        assert!(
+            sharded.peek_segment(&path, seg_a).is_some(),
+            "MRU segment must survive per-shard LRU eviction"
+        );
+        assert!(
+            sharded.peek_segment(&path, seg_b).is_none(),
+            "LRU segment must be evicted synchronously from full shard"
+        );
+        assert_eq!(sharded.total_bytes(), 64 * 1024);
+    }
+
+    /// Proves that a 32-shard [`RangeCache`] (`4 MiB` ceiling, `128 KiB`
+    /// per-shard ceiling) enforces its global byte ceiling via cross-shard
+    /// eviction when entries exceed `shard_limit`, maintains exact per-shard
+    /// and global byte accounting under concurrent multi-threaded inserts and
+    /// reads, and returns `OracleMetadataResources` to idle after borrowers
+    /// drop and `clear_for_test()` runs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if cross-shard eviction fails to bound global bytes, per-shard
+    /// byte sums diverge from `total_bytes`, payloads corrupt under
+    /// concurrency, or metadata ledger charges leak after clear and drop.
+    #[test]
+    fn range_cache_multi_shard_cross_shard_eviction_concurrency_and_ledger_accounting() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+
+        let limit = 4 * 1024 * 1024;
+        let cache = Arc::new(RangeCache::new(limit, oracle.metadata()));
+        let path = Path::from("tenant/spans/multi-shard.vortex");
+        let path_arc: Arc<str> = Arc::from(path.as_ref());
+
+        // Helper summing per-shard `used_bytes` directly under each shard lock.
+        let sum_shard_bytes = |c: &RangeCache| -> usize {
+            c.shards
+                .iter()
+                .map(|s| s.lock().expect("shard lock").used_bytes)
+                .sum()
+        };
+
+        // Part A: Insert 12 entries of 512 KiB (> 128 KiB shard_limit) across
+        // 12 distinct shards (6 MiB total > 4 MiB global limit) to force
+        // cross-shard global-limit eviction.
+        let mut distinct_shard_segs = Vec::new();
+        let mut seen_shards = HashSet::new();
+        for seg_id in 0..1_024_u32 {
+            let shard = cache.shard_index(&path_arc, &Span::Segment(seg_id));
+            if seen_shards.insert(shard) {
+                distinct_shard_segs.push(seg_id);
+                if distinct_shard_segs.len() == 12 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            distinct_shard_segs.len(),
+            12,
+            "must find 12 segments routing to distinct shards"
+        );
+
+        let oversized_len = 512 * 1024;
+        for (i, &seg_id) in distinct_shard_segs.iter().enumerate() {
+            let fill = u8::try_from(i + 1).expect("u8");
+            cache.put_segment(&path, seg_id, &vec![fill; oversized_len], 1);
+            assert!(
+                cache.peek_segment(&path, seg_id).is_some(),
+                "just-inserted oversized segment {seg_id} must remain resident"
+            );
+            assert!(
+                cache.total_bytes() <= limit,
+                "total_bytes {} must never exceed global limit {limit}",
+                cache.total_bytes()
+            );
+            assert_eq!(
+                sum_shard_bytes(&cache),
+                cache.total_bytes(),
+                "per-shard used_bytes sum must equal total_bytes"
+            );
+            assert_eq!(
+                used(),
+                idle + cache.total_bytes(),
+                "Oracle metadata ledger must match cache total_bytes"
+            );
+        }
+        assert!(
+            cache.entry_count() < distinct_shard_segs.len(),
+            "cross-shard eviction must have evicted older entries when 6 MiB exceeded 4 MiB limit"
+        );
+        assert_eq!(cache.total_bytes(), limit);
+
+        // Hold a borrower handle across clear_for_test() and verify the ledger
+        // returns to idle once the final borrower drops.
+        let last_seg = *distinct_shard_segs.last().expect("non-empty");
+        let held = cache
+            .get_segment(&path, last_seg)
+            .expect("last inserted segment must be resident");
+        cache.clear_for_test();
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(sum_shard_bytes(&cache), 0);
+        assert_eq!(
+            used(),
+            idle + oversized_len,
+            "held borrower must keep its reservation charged after clear_for_test"
+        );
+        drop(held);
+        assert_eq!(
+            used(),
+            idle,
+            "Oracle metadata ledger must return to idle once borrower drops"
+        );
+
+        // Part B: Concurrent multi-threaded inserts and reads mixing normal
+        // (64 KiB <= shard_limit) and oversized-for-shard (256 KiB > shard_limit)
+        // segments across all 32 shards.
+        let n_threads = 8usize;
+        let barrier = Arc::new(Barrier::new(n_threads));
+        let mut handles = Vec::with_capacity(n_threads);
+        for tid in 0..n_threads {
+            let cache = Arc::clone(&cache);
+            let bar = Arc::clone(&barrier);
+            let worker_path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                for iter in 0..24_u32 {
+                    let seg_id = u32::try_from(tid * 16).expect("u32") + iter;
+                    let fill = u8::try_from((seg_id % 251) + 1).expect("u8");
+                    let size = if seg_id.is_multiple_of(3) {
+                        256 * 1024
+                    } else {
+                        64 * 1024
+                    };
+                    cache.put_segment(&worker_path, seg_id, &vec![fill; size], 1);
+                    if let Some((bytes, align)) = cache.get_segment(&worker_path, seg_id) {
+                        assert_eq!(align, 1);
+                        assert_eq!(bytes.len(), size);
+                        assert_eq!(bytes[0], fill);
+                        assert_eq!(bytes[bytes.len() - 1], fill);
+                    }
+                    // Also probe a peer thread's segment range concurrently.
+                    let peer_seg = iter;
+                    let peer_fill = u8::try_from((peer_seg % 251) + 1).expect("u8");
+                    let peer_size = if peer_seg.is_multiple_of(3) {
+                        256 * 1024
+                    } else {
+                        64 * 1024
+                    };
+                    if let Some((bytes, align)) = cache.peek_segment(&worker_path, peer_seg) {
+                        assert_eq!(align, 1);
+                        assert_eq!(bytes.len(), peer_size);
+                        assert_eq!(bytes[0], peer_fill);
+                        assert_eq!(bytes[bytes.len() - 1], peer_fill);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("worker thread panicked");
+        }
+
+        assert!(
+            cache.total_bytes() <= limit,
+            "post-concurrency total_bytes {} must stay within global limit {limit}",
+            cache.total_bytes()
+        );
+        assert_eq!(
+            sum_shard_bytes(&cache),
+            cache.total_bytes(),
+            "per-shard used_bytes sum must equal total_bytes after concurrent load"
+        );
+        assert_eq!(
+            used(),
+            idle + cache.total_bytes(),
+            "Oracle metadata ledger must match cache total_bytes after concurrent load"
+        );
+
+        cache.clear_for_test();
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(sum_shard_bytes(&cache), 0);
+        assert_eq!(
+            used(),
+            idle,
+            "Oracle metadata ledger must return to idle after clear_for_test"
         );
     }
 

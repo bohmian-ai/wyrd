@@ -15,6 +15,7 @@ use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
 use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 
+use super::super::dict_eval::COMPACT_NULL_ID;
 use super::super::german_str::{
     GermanStr, hash_opt_bytes, varbinview_allocated_bytes, varbinview_bytes_at,
 };
@@ -281,6 +282,7 @@ pub(crate) fn col_is_valid_row(
             codes,
             codes_validity,
             values,
+            compacted,
             offset,
             ..
         } => {
@@ -289,6 +291,14 @@ pub(crate) fn col_is_valid_row(
                 return Ok(false);
             }
             let code = codes.read_at(idx, scratch.ctx)?;
+            if let Some(comp) = compacted {
+                let cid = comp.remap[code];
+                if cid == COMPACT_NULL_ID {
+                    return Ok(false);
+                }
+                let cached = scratch.get_or_decode_str(&comp.unique_values)?;
+                return Ok(cached.is_valid(cid as usize));
+            }
             if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
                 let cached = scratch.get_or_decode_str(values)?;
                 Ok(cached.is_valid(code))
@@ -316,6 +326,7 @@ pub(crate) fn read_str_col_row(
             codes,
             codes_validity,
             values,
+            compacted,
             offset,
             ..
         } => {
@@ -325,6 +336,14 @@ pub(crate) fn read_str_col_row(
             }
             let code = codes.read_at(idx, scratch.ctx)?;
             let hasher = scratch.hasher;
+            if let Some(comp) = compacted {
+                let cid = comp.remap[code];
+                if cid == COMPACT_NULL_ID {
+                    return Ok((GermanStr::NULL, hash_opt_bytes(hasher, None)));
+                }
+                let cached = scratch.get_or_decode_str(&comp.unique_values)?;
+                return Ok(cached.resolve(cid as usize, hasher));
+            }
             let cached = scratch.get_or_decode_str(values)?;
             Ok(cached.resolve(code, hasher))
         }
@@ -394,10 +413,41 @@ pub(crate) fn resolve_str_segment(
             codes,
             codes_validity,
             values,
+            compacted,
             offset,
             ..
         } => {
             let off = *offset;
+            if let Some(comp) = compacted {
+                let remap = comp.remap.as_slice();
+                let (cached, ctx, hasher) =
+                    scratch.get_or_decode_str_with_ctx(&comp.unique_values)?;
+                let null_h = hash_opt_bytes(hasher, None);
+                if codes_validity.all_true() {
+                    visit_dict_codes(codes, off, len, ctx, |_, code| {
+                        let cid = remap[code];
+                        if cid == COMPACT_NULL_ID {
+                            out.push((GermanStr::NULL, null_h));
+                        } else {
+                            out.push(cached.resolve(cid as usize, hasher));
+                        }
+                    })?;
+                } else {
+                    visit_dict_codes(codes, off, len, ctx, |r, code| {
+                        if codes_validity.value(off + r) {
+                            let cid = remap[code];
+                            if cid == COMPACT_NULL_ID {
+                                out.push((GermanStr::NULL, null_h));
+                            } else {
+                                out.push(cached.resolve(cid as usize, hasher));
+                            }
+                        } else {
+                            out.push((GermanStr::NULL, null_h));
+                        }
+                    })?;
+                }
+                return Ok(());
+            }
             // Sparse post-filter fast path (e.g. Q22/Q21 `WHERE Title LIKE ...`):
             // when the dictionary is not yet cached and we would otherwise
             // decompress all ~24K entries for a tiny filtered slice, `take()`
@@ -1280,11 +1330,24 @@ pub(crate) fn resolve_valid_segment(
             codes,
             codes_validity,
             values,
+            compacted,
             offset,
             ..
         } => {
             let off = *offset;
-            if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
+            if let Some(comp) = compacted {
+                let remap = comp.remap.as_slice();
+                if codes_validity.all_true() {
+                    visit_dict_codes(codes, off, len, scratch.ctx, |_, code| {
+                        out_valid.push(u8::from(remap[code] != COMPACT_NULL_ID));
+                    })?;
+                } else {
+                    visit_dict_codes(codes, off, len, scratch.ctx, |r, code| {
+                        let ok = codes_validity.value(off + r) && remap[code] != COMPACT_NULL_ID;
+                        out_valid.push(u8::from(ok));
+                    })?;
+                }
+            } else if matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
                 let (cached, ctx, _) = scratch.get_or_decode_str_with_ctx(values)?;
                 if codes_validity.all_true() && cached.validity.all_true() {
                     out_valid.resize(len, 1);

@@ -1007,19 +1007,63 @@ pub(crate) fn vortex_col_to_arrow_slice(
         }
         VortexColumn::Dict {
             codes,
+            codes_validity,
             values,
+            compacted,
             offset,
             len,
-            ..
         } => {
-            let dict =
-                vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let arr = dict
-                .into_array()
-                .execute_arrow(None, ctx)
+            if let Some(comp) = compacted {
+                let remap = comp.remap.as_slice();
+                let mut remapped_codes = Vec::with_capacity(*len);
+                let mut valid_bits = Vec::with_capacity(*len);
+                let mut any_null = false;
+                let off = *offset;
+                super::vector::visit_dict_codes(codes, off, *len, ctx, |r, code| {
+                    if codes_validity.value(off + r) {
+                        let cid = remap[code];
+                        if cid == super::dict_eval::COMPACT_NULL_ID {
+                            remapped_codes.push(0u32);
+                            valid_bits.push(false);
+                            any_null = true;
+                        } else {
+                            remapped_codes.push(cid);
+                            valid_bits.push(true);
+                        }
+                    } else {
+                        remapped_codes.push(0u32);
+                        valid_bits.push(false);
+                        any_null = true;
+                    }
+                })?;
+                let validity = if any_null {
+                    vortex::array::validity::Validity::from_iter(valid_bits)
+                } else {
+                    vortex::array::validity::Validity::NonNullable
+                };
+                let codes_arr = vortex::array::arrays::PrimitiveArray::new(
+                    vortex::buffer::Buffer::from(remapped_codes),
+                    validity,
+                )
+                .into_array();
+                let dict = vortex::array::arrays::DictArray::try_new(
+                    codes_arr,
+                    comp.unique_values.clone(),
+                )
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            arr.slice(*offset, *len)
+                dict.into_array()
+                    .execute_arrow(None, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            } else {
+                let dict =
+                    vortex::array::arrays::DictArray::try_new(codes.to_array_ref(), values.clone())
+                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let arr = dict
+                    .into_array()
+                    .execute_arrow(None, ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                arr.slice(*offset, *len)
+            }
         }
     };
     if raw.data_type() == target_type {

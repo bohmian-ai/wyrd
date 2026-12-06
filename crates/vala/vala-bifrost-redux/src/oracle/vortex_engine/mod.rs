@@ -362,6 +362,7 @@ impl VortexAggregateExec {
                         let mut scratch = WorkerScratch {
                             dict_cache: &mut dict_cache,
                             shared_dicts: &sdicts,
+                            shared_eval: Some(&seval),
                             local_dicts: &mut local_dicts,
                             arena: &mut arena,
                             hasher: &hasher,
@@ -416,6 +417,7 @@ impl VortexAggregateExec {
                             let mut scratch = WorkerScratch {
                                 dict_cache: &mut dict_cache,
                                 shared_dicts: &sdicts,
+                                shared_eval: Some(&seval),
                                 local_dicts: &mut local_dicts,
                                 arena: &mut arena,
                                 hasher: &hasher,
@@ -446,6 +448,7 @@ impl VortexAggregateExec {
                     let mut scratch = WorkerScratch {
                         dict_cache: &mut dict_cache,
                         shared_dicts: &sdicts,
+                        shared_eval: Some(&seval),
                         local_dicts: &mut local_dicts,
                         arena: &mut arena,
                         hasher: &hasher,

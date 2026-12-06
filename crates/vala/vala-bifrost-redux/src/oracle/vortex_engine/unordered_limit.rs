@@ -464,6 +464,7 @@ pub(crate) async fn run_unordered_limit_pilot(
                         let mut scratch = WorkerScratch {
                             dict_cache: &mut dict_cache,
                             shared_dicts,
+                            shared_eval: Some(shared_eval),
                             local_dicts: &mut local_dicts,
                             arena: &mut scratch_arena,
                             hasher: &hasher,
@@ -516,6 +517,7 @@ pub(crate) async fn run_unordered_limit_pilot(
                         let mut scratch = WorkerScratch {
                             dict_cache: &mut dict_cache,
                             shared_dicts,
+                            shared_eval: Some(shared_eval),
                             local_dicts: &mut local_dicts,
                             arena: &mut scratch_arena,
                             hasher: &hasher,

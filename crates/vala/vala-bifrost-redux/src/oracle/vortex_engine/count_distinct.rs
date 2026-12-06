@@ -622,6 +622,7 @@ impl DistinctStreamAny<()> {
                     codes,
                     codes_validity,
                     values,
+                    compacted: None,
                     offset,
                     ..
                 } = &seg.columns[*proj_col]

@@ -2,13 +2,16 @@
 //! reconciliation for string-keyed ingest workers.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
+use arrow::datatypes::DataType;
 use datafusion::common::hash_utils::LocalByteHasher;
-use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use vortex_onpair::{OnPair, OnPairCompressedView};
+use datafusion::error::Result as DataFusionResult;
+use vortex::dtype::PType;
+use vortex_onpair::OnPair;
 
 use super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg, TypedScatterCol};
-use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
+use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict, SharedOnPairView};
 use super::super::german_str::{
     BorrowedDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
     varbinview_bytes_at,
@@ -211,7 +214,7 @@ impl PendingDictPreAgg {
         if !(is_count_star_only || all_same_dict) {
             return Ok(false);
         }
-        let dict_len = values.len();
+        let dict_len = compacted.as_ref().map_or(values.len(), |c| c.remap.len());
         if dict_len > MAX_PREAGG_DICT_LEN {
             return Ok(false);
         }
@@ -567,57 +570,74 @@ impl PendingDictPreAgg {
             }
             if matches!(kind, AggKind::MinBytes { .. } | AggKind::MaxBytes { .. })
                 && let Some(vals) = vals_opt.as_ref()
-                && let Some(onpair_view) = vals.as_opt::<OnPair>()
+                && vals.as_opt::<OnPair>().is_some()
             {
-                let is_min = matches!(kind, AggKind::MinBytes { .. });
-                let view = OnPairCompressedView::try_new(onpair_view, scratch.ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let all_valid = view.all_valid();
-                self.best_codes.clear();
-                self.best_codes.resize(num_groups, u32::MAX);
-                let mut null_best_code = u32::MAX;
-                for &(raw_c32, _, slot) in &self.raw_entries {
-                    let raw_c = raw_c32 as usize;
-                    if !all_valid && !view.is_valid(raw_c) {
-                        continue;
-                    }
-                    let cur_best = if slot == COMPACT_NULL_ID {
-                        &mut null_best_code
-                    } else {
-                        &mut self.best_codes[slot as usize]
-                    };
-                    if *cur_best == u32::MAX {
-                        *cur_best = raw_c32;
-                    } else {
-                        let ord = view.cmp_rows_lazy(raw_c, *cur_best as usize);
-                        let better = if is_min {
-                            ord == Ordering::Less
+                let view_opt = if let Some(seval) = scratch.shared_eval {
+                    seval.get_or_build_onpair_view(vals, scratch.ctx)?
+                } else {
+                    SharedOnPairView::try_new(vals, scratch.ctx)?.map(Arc::new)
+                };
+                if let Some(view) = view_opt {
+                    let is_min = matches!(kind, AggKind::MinBytes { .. });
+                    let all_valid = view.all_valid();
+                    self.best_codes.clear();
+                    self.best_codes.resize(num_groups, u32::MAX);
+                    let mut null_best_code = u32::MAX;
+                    for &(raw_c32, _, slot) in &self.raw_entries {
+                        let raw_c = raw_c32 as usize;
+                        if !all_valid && !view.is_valid(raw_c) {
+                            continue;
+                        }
+                        let cur_best = if slot == COMPACT_NULL_ID {
+                            &mut null_best_code
                         } else {
-                            ord == Ordering::Greater
+                            &mut self.best_codes[slot as usize]
                         };
-                        if better {
+                        if *cur_best == u32::MAX {
                             *cur_best = raw_c32;
+                        } else {
+                            let ord = view.cmp_rows_lazy(raw_c, *cur_best as usize);
+                            let better = if is_min {
+                                ord == Ordering::Less
+                            } else {
+                                ord == Ordering::Greater
+                            };
+                            if better {
+                                *cur_best = raw_c32;
+                            }
                         }
                     }
-                }
-                for (slot, &winner) in self.best_codes.iter().enumerate() {
-                    if winner != u32::MAX {
+                    for (slot, &winner) in self.best_codes.iter().enumerate() {
+                        if winner != u32::MAX {
+                            self.decode_buf.clear();
+                            view.decode_row_into(winner as usize, &mut self.decode_buf);
+                            let gs =
+                                GermanStr::from_bytes_in_arena(&self.decode_buf, scratch.arena);
+                            let (lo, hi) = gs.to_u64_pair();
+                            self.compacted_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
+                        }
+                    }
+                    if null_best_code != u32::MAX {
                         self.decode_buf.clear();
-                        view.decode_row_into(winner as usize, &mut self.decode_buf)
-                            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                        view.decode_row_into(null_best_code as usize, &mut self.decode_buf);
                         let gs = GermanStr::from_bytes_in_arena(&self.decode_buf, scratch.arena);
                         let (lo, hi) = gs.to_u64_pair();
-                        self.compacted_accs[slot * num_aggs + ai] = AccSlot { lo, hi };
+                        null_key_accs[ai] = AccSlot { lo, hi };
                     }
+                    continue;
                 }
-                if null_best_code != u32::MAX {
-                    self.decode_buf.clear();
-                    view.decode_row_into(null_best_code as usize, &mut self.decode_buf)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                    let gs = GermanStr::from_bytes_in_arena(&self.decode_buf, scratch.arena);
-                    let (lo, hi) = gs.to_u64_pair();
-                    null_key_accs[ai] = AccSlot { lo, hi };
-                }
+            }
+            if let Some(vals) = vals_opt.as_ref()
+                && try_fold_compacted_prim_agg(
+                    kind,
+                    vals,
+                    &self.raw_entries,
+                    &mut self.compacted_accs,
+                    &mut null_key_accs,
+                    (num_aggs, ai),
+                    scratch,
+                )?
+            {
                 continue;
             }
             pre.refill_for_values(kind, vals_opt.as_ref(), &self.active_codes, scratch)?;
@@ -700,6 +720,217 @@ impl PendingDictPreAgg {
     }
 }
 
+/// Folds `AVG` or `SUM` over a primitive dictionary values array directly from
+/// its typed slice into `compacted_accs` (and `null_key_accs`), avoiding the
+/// intermediate `PreResolvedDictAgg` vector copy.
+///
+/// Returns `Ok(true)` when handled directly, or `Ok(false)` to fall back to
+/// [`PreResolvedDictAgg::refill_for_values`].
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if decoding the primitive dictionary values
+/// fails.
+fn try_fold_compacted_prim_agg(
+    kind: &AggKind,
+    vals: &vortex::array::ArrayRef,
+    raw_entries: &[(u32, u64, u32)],
+    compacted_accs: &mut [AccSlot],
+    null_key_accs: &mut [AccSlot],
+    (num_aggs, ai): (usize, usize),
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<bool> {
+    let is_avg = matches!(kind, AggKind::Avg { .. });
+    let sum_output_type = match kind {
+        AggKind::Sum { output_type, .. } => Some(output_type),
+        _ => None,
+    };
+    if !is_avg && sum_output_type.is_none() {
+        return Ok(false);
+    }
+    let cached = scratch.dict_cache.get_or_decode_prim(vals, scratch.ctx)?;
+    let all_valid = cached.validity.all_true();
+    let validity = &cached.validity;
+
+    if is_avg {
+        macro_rules! fold_avg {
+            ($slice:expr, $to_f64:expr) => {{
+                let slice = $slice;
+                if all_valid {
+                    for &(raw_c32, cnt, slot) in raw_entries {
+                        let v = ($to_f64)(slice[raw_c32 as usize]);
+                        let acc = if slot == COMPACT_NULL_ID {
+                            &mut null_key_accs[ai]
+                        } else {
+                            &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                        };
+                        let prev = if acc.hi == 0 {
+                            0.0
+                        } else {
+                            f64::from_bits(acc.lo)
+                        };
+                        acc.lo = (prev + v * (cnt as f64)).to_bits();
+                        acc.hi = acc.hi.wrapping_add(cnt);
+                    }
+                } else {
+                    for &(raw_c32, cnt, slot) in raw_entries {
+                        let raw_c = raw_c32 as usize;
+                        if !validity.value(raw_c) {
+                            continue;
+                        }
+                        let v = ($to_f64)(slice[raw_c]);
+                        let acc = if slot == COMPACT_NULL_ID {
+                            &mut null_key_accs[ai]
+                        } else {
+                            &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                        };
+                        let prev = if acc.hi == 0 {
+                            0.0
+                        } else {
+                            f64::from_bits(acc.lo)
+                        };
+                        acc.lo = (prev + v * (cnt as f64)).to_bits();
+                        acc.hi = acc.hi.wrapping_add(cnt);
+                    }
+                }
+                return Ok(true);
+            }};
+        }
+        match cached.values.ptype() {
+            PType::I32 => fold_avg!(cached.values.as_slice::<i32>(), f64::from),
+            PType::U32 => fold_avg!(cached.values.as_slice::<u32>(), f64::from),
+            PType::I64 => fold_avg!(cached.values.as_slice::<i64>(), |v: i64| v as f64),
+            PType::U64 => fold_avg!(cached.values.as_slice::<u64>(), |v: u64| v as f64),
+            PType::F64 => fold_avg!(cached.values.as_slice::<f64>(), |v: f64| v),
+            _ => return Ok(false),
+        }
+    }
+
+    let Some(output_type) = sum_output_type else {
+        return Ok(false);
+    };
+    match output_type {
+        DataType::Float32 | DataType::Float64 => {
+            macro_rules! fold_sum_f64 {
+                ($slice:expr, $to_f64:expr) => {{
+                    let slice = $slice;
+                    if all_valid {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let v = ($to_f64)(slice[raw_c32 as usize]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_f64(v * (cnt as f64));
+                        }
+                    } else {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let raw_c = raw_c32 as usize;
+                            if !validity.value(raw_c) {
+                                continue;
+                            }
+                            let v = ($to_f64)(slice[raw_c]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_f64(v * (cnt as f64));
+                        }
+                    }
+                    Ok(true)
+                }};
+            }
+            match cached.values.ptype() {
+                PType::I32 => fold_sum_f64!(cached.values.as_slice::<i32>(), f64::from),
+                PType::U32 => fold_sum_f64!(cached.values.as_slice::<u32>(), f64::from),
+                PType::I64 => fold_sum_f64!(cached.values.as_slice::<i64>(), |v: i64| v as f64),
+                PType::U64 => fold_sum_f64!(cached.values.as_slice::<u64>(), |v: u64| v as f64),
+                PType::F64 => fold_sum_f64!(cached.values.as_slice::<f64>(), |v: f64| v),
+                _ => Ok(false),
+            }
+        }
+        DataType::UInt64 => {
+            macro_rules! fold_sum_u64 {
+                ($slice:expr, $to_u64:expr) => {{
+                    let slice = $slice;
+                    if all_valid {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let v = ($to_u64)(slice[raw_c32 as usize]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_u64(v.wrapping_mul(cnt));
+                        }
+                    } else {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let raw_c = raw_c32 as usize;
+                            if !validity.value(raw_c) {
+                                continue;
+                            }
+                            let v = ($to_u64)(slice[raw_c]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_u64(v.wrapping_mul(cnt));
+                        }
+                    }
+                    Ok(true)
+                }};
+            }
+            match cached.values.ptype() {
+                PType::U32 => fold_sum_u64!(cached.values.as_slice::<u32>(), u64::from),
+                PType::U64 => fold_sum_u64!(cached.values.as_slice::<u64>(), |v: u64| v),
+                _ => Ok(false),
+            }
+        }
+        _ => {
+            macro_rules! fold_sum_i64 {
+                ($slice:expr, $to_i64:expr) => {{
+                    let slice = $slice;
+                    if all_valid {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let v = ($to_i64)(slice[raw_c32 as usize]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_i64(v.wrapping_mul(cnt.cast_signed()));
+                        }
+                    } else {
+                        for &(raw_c32, cnt, slot) in raw_entries {
+                            let raw_c = raw_c32 as usize;
+                            if !validity.value(raw_c) {
+                                continue;
+                            }
+                            let v = ($to_i64)(slice[raw_c]);
+                            let acc = if slot == COMPACT_NULL_ID {
+                                &mut null_key_accs[ai]
+                            } else {
+                                &mut compacted_accs[(slot as usize) * num_aggs + ai]
+                            };
+                            acc.update_sum_i64(v.wrapping_mul(cnt.cast_signed()));
+                        }
+                    }
+                    Ok(true)
+                }};
+            }
+            match cached.values.ptype() {
+                PType::I32 => fold_sum_i64!(cached.values.as_slice::<i32>(), i64::from),
+                PType::U32 => fold_sum_i64!(cached.values.as_slice::<u32>(), i64::from),
+                PType::I64 => fold_sum_i64!(cached.values.as_slice::<i64>(), |v: i64| v),
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
 /// Returns `true` when every non-`CountStar` aggregate in `aggs` reads from a
 /// [`VortexColumn::Dict`] sharing the exact same `codes` buffer, `offset`, and
 /// `codes_validity` as the group key's dictionary column.
@@ -725,6 +956,7 @@ fn aggs_share_same_dict(
         let VortexColumn::Dict {
             codes,
             codes_validity,
+            compacted: None,
             offset,
             ..
         } = &seg.columns[proj_col]

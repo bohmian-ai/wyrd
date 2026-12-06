@@ -1734,7 +1734,7 @@ impl AccSlot {
 
     /// Adds signed integer `v` into a `SUM` slot.
     #[inline]
-    fn update_sum_i64(&mut self, v: i64) {
+    pub(crate) fn update_sum_i64(&mut self, v: i64) {
         if self.hi == 0 {
             self.lo = v.cast_unsigned();
             self.hi = 1;
@@ -1745,7 +1745,7 @@ impl AccSlot {
 
     /// Adds unsigned integer `v` into a `SUM` slot.
     #[inline]
-    fn update_sum_u64(&mut self, v: u64) {
+    pub(crate) fn update_sum_u64(&mut self, v: u64) {
         if self.hi == 0 {
             self.lo = v;
             self.hi = 1;
@@ -1756,7 +1756,7 @@ impl AccSlot {
 
     /// Adds floating-point `v` into a `SUM` slot.
     #[inline]
-    fn update_sum_f64(&mut self, v: f64) {
+    pub(crate) fn update_sum_f64(&mut self, v: f64) {
         if self.hi == 0 {
             self.lo = v.to_bits();
             self.hi = 1;

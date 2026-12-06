@@ -814,6 +814,7 @@ impl WorkerState {
                         codes,
                         codes_validity,
                         values,
+                        compacted: None,
                         offset,
                         ..
                     } = &seg.columns[fps.schema.str_col.proj_col]

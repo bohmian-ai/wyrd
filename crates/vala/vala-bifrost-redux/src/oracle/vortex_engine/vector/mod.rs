@@ -32,7 +32,7 @@ use vortex::mask::Mask;
 use vortex::scalar::Scalar;
 use vortex_datafusion::VortexScanBatch;
 
-use super::dict_eval::CompactedDict;
+use super::dict_eval::{CompactedDict, SharedDictEvalRegistry};
 use super::german_str::{
     BorrowedDict, CompressedOnPairDict, SharedBorrowedDictRegistry, StrArena,
     varbinview_allocated_bytes,
@@ -253,6 +253,9 @@ pub(crate) struct WorkerScratch<'a> {
     pub(crate) dict_cache: &'a mut DictValuesCache,
     /// Shared zero-copy borrowed dictionary registry.
     pub(crate) shared_dicts: &'a SharedBorrowedDictRegistry,
+    /// Optional query-scoped dictionary evaluation registry for reusing
+    /// unpacked [`super::dict_eval::SharedOnPairView`]s across workers.
+    pub(crate) shared_eval: Option<&'a SharedDictEvalRegistry>,
     /// Worker-local cached snapshot of shared borrowed dictionaries (refreshed
     /// ONLY on `DictValuesCache` miss, never per segment or per row).
     pub(crate) local_dicts: &'a mut Vec<BorrowedDict>,

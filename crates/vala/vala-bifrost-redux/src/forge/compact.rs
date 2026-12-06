@@ -28,10 +28,10 @@ use super::error::ForgeError;
 
 /// Default cap on per-plan compaction parallelism derived from available CPUs.
 ///
-/// Caps a single `BinPack` group at 8 cores so a 16-vCPU pod runs at most two
-/// concurrent groups (`2 × 8 = 16`) with bounded per-group memory instead of
-/// oversubscribing CPUs or spill storage.
-pub const DEFAULT_MAX_PLAN_PARALLELISM_CAP: usize = 8;
+/// Caps a single `BinPack` group at 16 cores so a 16-vCPU pod can saturate all
+/// available CPUs for one large compaction plan while keeping very large hosts
+/// bounded.
+pub const DEFAULT_MAX_PLAN_PARALLELISM_CAP: usize = 16;
 
 const DEFAULT_MAX_CONCURRENT_READS: usize = 4;
 const DEFAULT_MAX_OPEN_OPERATIONS_PER_TABLE: usize = 256;
@@ -139,14 +139,13 @@ pub struct ForgeConfig {
     /// Maximum input and output parallelism a single planned compaction group
     /// may request from `iceberg-compaction-core`.
     ///
-    /// Defaults to half of the host's portable
-    /// `std::thread::available_parallelism()` clamped to
-    /// `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (8); server boot derives it from
-    /// `ResourcePlan::effective_cpu` with the same formula so at most two
-    /// concurrent `BinPack` groups share a pod without CPU or memory
-    /// oversubscription. At planning time a [`ForgeWorker`](super::ForgeWorker)
-    /// further bounds this by its own `max_task_parallelism` so no planned
-    /// group can exceed the worker's admission budget.
+    /// Defaults to the host's portable `std::thread::available_parallelism()`
+    /// clamped to `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (16); server boot
+    /// derives it from `ResourcePlan::effective_cpu` with the same formula so
+    /// one compaction group can saturate all available CPUs. At planning time
+    /// a [`ForgeWorker`](super::ForgeWorker) further bounds this by its own
+    /// `max_task_parallelism` so no planned group can exceed the worker's
+    /// admission budget.
     pub max_plan_parallelism: usize,
     /// Maximum staging hints drained by one wake-up.
     pub max_hints_per_wake: usize,
@@ -203,13 +202,13 @@ impl ForgeConfig {
     /// Derives the default per-plan compaction parallelism cap for a node with
     /// `effective_cpu` logical CPUs.
     ///
-    /// Allocates `effective_cpu / 2` clamped into
-    /// `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (8) so small pods never fall
-    /// below one and larger pods run at most two concurrent `BinPack` groups
-    /// without oversubscribing CPUs or memory.
+    /// Allocates `effective_cpu` clamped into
+    /// `1..=DEFAULT_MAX_PLAN_PARALLELISM_CAP` (16) so small pods never fall
+    /// below one and 16-vCPU pods can saturate all available CPUs during
+    /// compaction.
     #[must_use]
     pub fn default_max_plan_parallelism(effective_cpu: usize) -> usize {
-        (effective_cpu / 2).clamp(1, DEFAULT_MAX_PLAN_PARALLELISM_CAP)
+        effective_cpu.clamp(1, DEFAULT_MAX_PLAN_PARALLELISM_CAP)
     }
 
     /// Validate compaction, recovery, expiry, and garbage-collection limits.
@@ -751,9 +750,9 @@ mod tests {
         assert!(default.validate().is_ok());
         assert_eq!(ForgeConfig::default_max_plan_parallelism(0), 1);
         assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
         assert_eq!(
             ForgeConfig::default_max_plan_parallelism(64),
             DEFAULT_MAX_PLAN_PARALLELISM_CAP

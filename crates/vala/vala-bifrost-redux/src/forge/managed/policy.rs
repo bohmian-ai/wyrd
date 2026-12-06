@@ -1156,7 +1156,7 @@ mod tests {
             Err(ForgeError::InvalidConfig { .. })
         ));
 
-        for (effective_cpu, expected_parallelism) in [(16_usize, 8_usize), (4, 2), (1, 1)] {
+        for (effective_cpu, expected_parallelism) in [(16_usize, 16_usize), (4, 4), (1, 1)] {
             let max_plan_parallelism = ForgeConfig::default_max_plan_parallelism(effective_cpu);
             let worker_max_parallelism = u32::try_from(effective_cpu)
                 .expect("worker parallelism fits u32")
@@ -1194,10 +1194,12 @@ mod tests {
                     let group_bytes: u64 = group.data_files.iter().map(|t| t.length).sum();
                     let plan = CompactionPlan::new(group, "main".to_owned(), 1);
                     if group_bytes >= policy.target_file_size_bytes * 7 / 8 {
+                        let expected_for_group =
+                            expected_parallelism.min(plan.file_group.data_files.len());
                         assert_eq!(
                             plan.recommended_executor_parallelism(),
-                            expected_parallelism,
-                            "{compaction_type:?} full BinPack group on {effective_cpu}-vCPU pod must recommend {expected_parallelism}"
+                            expected_for_group,
+                            "{compaction_type:?} full BinPack group on {effective_cpu}-vCPU pod must recommend {expected_for_group}"
                         );
                     }
                     assert!(
@@ -1298,7 +1300,7 @@ mod tests {
 
         let effective_cpu = 16_usize;
         let max_plan_parallelism = ForgeConfig::default_max_plan_parallelism(effective_cpu);
-        assert_eq!(max_plan_parallelism, 8);
+        assert_eq!(max_plan_parallelism, 16);
 
         let worker_max_parallelism = 16_u32;
         let pending_budget = u32::try_from((effective_cpu * 16).max(64)).expect("fits u32");
@@ -1312,7 +1314,7 @@ mod tests {
             .expect("16-vCPU geometry is admissible")
             .with_max_plan_parallelism(worker_max_parallelism as usize);
         assert_eq!(policy.target_file_size_bytes, TWO_GIB);
-        assert_eq!(policy.min_size_per_partition(), TWO_GIB / 8);
+        assert_eq!(policy.min_size_per_partition(), TWO_GIB / 16);
 
         let ForgeTaskPlanning::Explicit(planning_config) =
             policy.planning(ForgeCompactionType::SmallFiles, false)
@@ -1351,8 +1353,8 @@ mod tests {
             if group_bytes >= TWO_GIB * 7 / 8 {
                 assert_eq!(
                     plan.recommended_executor_parallelism(),
-                    8,
-                    "each ~2 GiB BinPack plan must request 8 cores on a 16-vCPU pod"
+                    16,
+                    "each ~2 GiB BinPack plan must request 16 cores on a 16-vCPU pod"
                 );
             }
             assert_eq!(
@@ -1377,11 +1379,11 @@ mod tests {
             admitted += 1;
         }
         assert_eq!(
-            admitted, 2,
-            "16-vCPU queue with 8-core plans must admit at most 2 concurrent plans"
+            admitted, 1,
+            "16-vCPU queue with 16-core plans must admit 1 concurrent plan"
         );
         assert_eq!(queue.running_parallelism_sum(), 16);
-        assert_eq!(queue.waiting_plan_count(), plans.len() - 2);
+        assert_eq!(queue.waiting_plan_count(), plans.len() - 1);
     }
 
     /// Copy-on-write `Full` planning across multiple physical partitions and

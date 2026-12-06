@@ -2409,14 +2409,14 @@ mod tests {
             .expect("composition-derived bounds are usable");
         assert_eq!(
             ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
-            3,
-            "per-plan parallelism allocates half of effective CPU clamped to 1..=8"
+            plan.effective_cpu.clamp(1, 16),
+            "per-plan parallelism allocates effective CPU clamped to 1..=16"
         );
         assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
-        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 4);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 16);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 16);
         plan.effective_cpu = 16;
         let worker_16 = super::forge_compaction_worker_config(&plan, &forge_runtime);
         assert_eq!(worker_16.max_task_parallelism, 16);

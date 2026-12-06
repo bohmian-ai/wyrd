@@ -12,12 +12,13 @@ use vortex::buffer::ByteBuffer;
 
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 
-/// Maximum single byte range or Vortex segment admitted to [`RangeCache`].
+/// Maximum single byte range or Vortex segment admitted to [`RangeCache`] (`32 MiB`).
 ///
-/// Ranges larger than this belong to bulk scans rather than reusable point
-/// pages; skipping them keeps full scans from evicting hot point-lookup
-/// entries.
-pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 4 * 1024 * 1024;
+/// Covers large shared string dictionaries (such as `URL` `OnPair` dictionary
+/// segments > 4 MiB) so hot queries avoid repeated `pread64` syscalls, while
+/// [`RangeCache::max_entry_bytes`] also bounds single entries to `limit / 4`
+/// on larger caches so one segment never evicts the entire cache.
+pub(crate) const MAX_CACHED_RANGE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Bytes Oracle scans read from warehouse objects, served again without a
 /// store read.
@@ -225,21 +226,35 @@ impl RangeCache {
             .map(|entry| (entry.bytes, entry.alignment))
     }
 
+    /// Maximum byte size of a single entry admitted to this cache.
+    ///
+    /// Caps entries at [`MAX_CACHED_RANGE_BYTES`] (`32 MiB`) and, for caches
+    /// larger than `4 MiB`, at `limit / 4` so a single multi-megabyte segment
+    /// never evicts the entire cache.
+    #[inline]
+    fn max_entry_bytes(&self) -> usize {
+        let limit = usize::try_from(self.limit).unwrap_or(usize::MAX);
+        let proportional = if limit > 4 * 1024 * 1024 {
+            limit / 4
+        } else {
+            limit
+        };
+        MAX_CACHED_RANGE_BYTES.min(proportional)
+    }
+
     /// Wraps a newly read, uniquely owned Vortex [`ByteBuffer`] in a shared
     /// ledger-charged backing allocation so the active scan and
     /// [`Self::put_segment_buffer_arc`] can share the exact allocation zero-copy.
     ///
     /// Returns `buffer` unchanged when it is empty, exceeds
-    /// [`MAX_CACHED_RANGE_BYTES`] or [`Self::limit_bytes`], is already shared,
+    /// [`Self::max_entry_bytes`], is already shared,
     /// has oversized spare capacity (`capacity > 2 * len`), is not aligned to
     /// its declared alignment, or cannot be covered by the Oracle memory root.
     #[must_use]
     pub(crate) fn prepare_segment_read(&self, buffer: ByteBuffer) -> ByteBuffer {
         let len = buffer.len();
-        if len == 0
-            || len > MAX_CACHED_RANGE_BYTES
-            || u64::try_from(len).unwrap_or(u64::MAX) > self.limit
-        {
+        let max_entry = self.max_entry_bytes();
+        if len == 0 || len > max_entry {
             return buffer;
         }
         let alignment = buffer.alignment();
@@ -248,8 +263,7 @@ impl RangeCache {
             Ok(mut_buf)
                 if mut_buf.as_ptr().align_offset(align_bytes) == 0
                     && mut_buf.capacity() <= len.saturating_mul(2)
-                    && mut_buf.capacity() <= MAX_CACHED_RANGE_BYTES
-                    && u64::try_from(mut_buf.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+                    && mut_buf.capacity() <= max_entry =>
             {
                 let charge = mut_buf.capacity();
                 let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
@@ -304,7 +318,8 @@ impl RangeCache {
     /// segment admission avoids cloning `Path` per segment.
     pub(crate) fn put_segment_buffer_arc(&self, path: &Arc<str>, segment: u32, buffer: ByteBuffer) {
         let len = buffer.len();
-        if len > MAX_CACHED_RANGE_BYTES || u64::try_from(len).unwrap_or(u64::MAX) > self.limit {
+        let max_entry = self.max_entry_bytes();
+        if len > max_entry {
             return;
         }
         let alignment = usize::from(buffer.alignment()).max(1);
@@ -330,8 +345,7 @@ impl RangeCache {
             Ok(mut_buf)
                 if mut_buf.as_ptr().align_offset(alignment) == 0
                     && mut_buf.capacity() <= len.saturating_mul(2)
-                    && mut_buf.capacity() <= MAX_CACHED_RANGE_BYTES
-                    && u64::try_from(mut_buf.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+                    && mut_buf.capacity() <= max_entry =>
             {
                 let charge = mut_buf.capacity();
                 let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
@@ -368,9 +382,7 @@ impl RangeCache {
                     Ok(mut_bytes)
                         if mut_bytes.as_ptr().align_offset(alignment) == 0
                             && mut_bytes.capacity() <= len.saturating_mul(2)
-                            && mut_bytes.capacity() <= MAX_CACHED_RANGE_BYTES
-                            && u64::try_from(mut_bytes.capacity()).unwrap_or(u64::MAX)
-                                <= self.limit =>
+                            && mut_bytes.capacity() <= max_entry =>
                     {
                         let charge = mut_bytes.capacity();
                         let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
@@ -435,16 +447,14 @@ impl RangeCache {
     /// Caches `bytes` as `range` of `path` and returns the shared handle.
     #[cfg(test)]
     pub(crate) fn put(&self, path: &Path, range: Range<u64>, bytes: Bytes) -> Bytes {
-        if bytes.len() > MAX_CACHED_RANGE_BYTES
-            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit
-        {
+        let max_entry = self.max_entry_bytes();
+        if bytes.len() > max_entry {
             return bytes;
         }
         let (backing, reservation) = match bytes.try_into_mut() {
             Ok(mut_bytes)
                 if mut_bytes.capacity() <= mut_bytes.len().saturating_mul(2)
-                    && mut_bytes.capacity() <= MAX_CACHED_RANGE_BYTES
-                    && u64::try_from(mut_bytes.capacity()).unwrap_or(u64::MAX) <= self.limit =>
+                    && mut_bytes.capacity() <= max_entry =>
             {
                 let charge = mut_bytes.capacity();
                 let Ok(reservation) = self.resources.try_reserve_metadata(charge) else {
@@ -490,14 +500,13 @@ impl RangeCache {
     /// Caches a charged copy of `bytes` starting at an `alignment`-byte
     /// boundary; the padding that alignment needs is charged with it.
     fn insert_aligned_copy(&self, path: &Arc<str>, span: Span, bytes: &[u8], alignment: usize) {
-        if bytes.len() > MAX_CACHED_RANGE_BYTES
-            || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > self.limit
-        {
+        let max_entry = self.max_entry_bytes();
+        if bytes.len() > max_entry {
             return;
         }
         let alignment = alignment.max(1);
         let padded = bytes.len().saturating_add(alignment.saturating_sub(1));
-        if u64::try_from(padded).unwrap_or(u64::MAX) > self.limit {
+        if padded > max_entry {
             return;
         }
         let Ok(reservation) = self.resources.try_reserve_metadata(padded) else {
@@ -944,5 +953,30 @@ mod tests {
             );
             assert_eq!(cached.as_ref(), payload.as_slice());
         }
+    }
+
+    /// Verifies Wave L1: segments larger than 4 MiB (e.g. 5 MiB `URL` `OnPair`
+    /// dictionary segments) are cached when `limit / 4` permits, while entries
+    /// exceeding the per-entry cap (`limit / 4` or `MAX_CACHED_RANGE_BYTES`) are skipped.
+    #[test]
+    fn large_dictionary_segment_admitted_up_to_per_entry_cap() {
+        let oracle = crate::resources::OracleResources::for_test();
+        // 24 MiB cache -> per-entry cap = 6 MiB (> 4 MiB old cap).
+        let cache = RangeCache::new(24 * 1024 * 1024, oracle.metadata());
+        let path = Path::from("tenant/spans/large-dict.vortex");
+
+        let five_mib = 5 * 1024 * 1024;
+        let seven_mib = 7 * 1024 * 1024;
+        cache.put_segment_buffer(&path, 1, ByteBuffer::copy_from(vec![0x5A_u8; five_mib]));
+        let (hit, _) = cache
+            .peek_segment(&path, 1)
+            .expect("5 MiB segment must be cached when per-entry cap is 6 MiB");
+        assert_eq!(hit.len(), five_mib);
+
+        cache.put_segment_buffer(&path, 2, ByteBuffer::copy_from(vec![0x7B_u8; seven_mib]));
+        assert!(
+            cache.peek_segment(&path, 2).is_none(),
+            "7 MiB segment exceeding per-entry cap (6 MiB) must be skipped"
+        );
     }
 }

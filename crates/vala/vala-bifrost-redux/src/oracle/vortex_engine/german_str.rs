@@ -1524,7 +1524,9 @@ impl<'a> StrStore<'a> {
     }
 
     /// Compares two non-null [`GermanStr`] values lexicographically, checking
-    /// `prefix4` first before touching out-of-line memory.
+    /// `prefix4` first, then bytes `4..12` in registers before falling back to
+    /// full slice comparison so common-prefix URLs (`"http://"`, `"https://"`)
+    /// diverge without a `libc::memcmp` call.
     #[inline]
     pub(crate) fn cmp_non_null(&self, a: GermanStr, b: GermanStr) -> Ordering {
         debug_assert!(!a.is_null() && !b.is_null());
@@ -1533,14 +1535,35 @@ impl<'a> StrStore<'a> {
         if p_ord != Ordering::Equal {
             return p_ord;
         }
-        if a.len <= 4 && b.len <= 4 {
+        if a.len <= 4 || b.len <= 4 {
             return a.len.cmp(&b.len);
         }
         if !a.is_inline_or_null() && !b.is_inline_or_null() && a.payload == b.payload {
             return Ordering::Equal;
         }
         self.with_bytes(a, |ab| {
-            self.with_bytes(b, |bb| ab.unwrap_or_default().cmp(bb.unwrap_or_default()))
+            self.with_bytes(b, |bb| {
+                let ab = ab.unwrap_or_default();
+                let bb = bb.unwrap_or_default();
+                let b4 = ab[4].cmp(&bb[4]);
+                if b4 != Ordering::Equal {
+                    return b4;
+                }
+                if ab.len() >= 12 && bb.len() >= 12 {
+                    let w_a = u64::from_be_bytes([
+                        ab[4], ab[5], ab[6], ab[7], ab[8], ab[9], ab[10], ab[11],
+                    ]);
+                    let w_b = u64::from_be_bytes([
+                        bb[4], bb[5], bb[6], bb[7], bb[8], bb[9], bb[10], bb[11],
+                    ]);
+                    let w_ord = w_a.cmp(&w_b);
+                    if w_ord != Ordering::Equal {
+                        return w_ord;
+                    }
+                    return ab[12..].cmp(&bb[12..]);
+                }
+                ab[4..].cmp(&bb[4..])
+            })
         })
     }
 

@@ -258,6 +258,59 @@ pub(crate) struct WorkerScratch<'a> {
 }
 
 impl WorkerScratch<'_> {
+    /// Resolves `values_arr` directly through [`SharedBorrowedDictRegistry`]
+    /// without allocating a per-entry `CachedStrDict::lazy` table or scanning
+    /// for empty strings (ideal for single-pass dictionary flushes).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex decoding or memory reservation fails.
+    pub(crate) fn resolve_str_dict_direct(
+        &mut self,
+        values_arr: &VortexArrayRef,
+    ) -> DataFusionResult<(u32, BorrowedDict, Mask)> {
+        if self.shared_dicts.allow_compressed()
+            && let Some((dict_slot, comp)) = self
+                .shared_dicts
+                .get_or_try_register_compressed(values_arr, || {
+                    CompressedOnPairDict::try_new(values_arr, self.ctx)
+                })?
+        {
+            self.dict_cache.mark_saw_compressed();
+            if (dict_slot as usize) >= self.local_dicts.len() {
+                *self.local_dicts = self.shared_dicts.snapshot();
+            }
+            let validity = comp.validity().clone();
+            return Ok((dict_slot, BorrowedDict::Compressed(comp), validity));
+        }
+        let (dict_slot, values) = self.shared_dicts.get_or_register_decoded(values_arr, || {
+            let decoded = Arc::new(
+                values_arr
+                    .clone()
+                    .execute::<VarBinViewArray>(self.ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            );
+            let validity = decoded
+                .as_ref()
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(decoded.len(), self.ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
+            Ok((decoded, decoded_bytes))
+        })?;
+        if (dict_slot as usize) >= self.local_dicts.len() {
+            *self.local_dicts = self.shared_dicts.snapshot();
+        }
+        let validity = values
+            .as_ref()
+            .validity()
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+            .execute_mask(values.len(), self.ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        Ok((dict_slot, BorrowedDict::Decoded(values), validity))
+    }
+
     /// Looks up or decodes a string dictionary, refreshing `self.local_dicts`
     /// ONLY when a new dictionary slot is registered.
     ///
@@ -771,37 +824,6 @@ impl CachedStrDict {
         (entry.gstr, entry.hash)
     }
 
-    /// Returns the [`GermanStr`] handle for dictionary entry `idx` without
-    /// computing a 64-bit hash, memoizing the resolved handle in `self.lazy` so
-    /// repeated segments over the same dictionary skip `varbinview_bytes_at`.
-    #[inline]
-    pub(crate) fn get_german_str_cached(&mut self, idx: usize) -> GermanStr {
-        let entry = &mut self.lazy[idx];
-        if !entry.gstr_resolved {
-            if self.validity.value(idx) {
-                let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
-                match &self.dict {
-                    BorrowedDict::Decoded(values) => {
-                        let bytes = varbinview_bytes_at(values, idx);
-                        entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
-                    }
-                    BorrowedDict::Compressed(comp) => {
-                        let token_bytes = comp.token_bytes_at(idx);
-                        entry.gstr = GermanStr::from_compressed_dict_entry(
-                            token_bytes,
-                            self.dict_slot,
-                            idx_u32,
-                        );
-                    }
-                }
-            } else {
-                entry.gstr = GermanStr::NULL;
-            }
-            entry.gstr_resolved = true;
-        }
-        entry.gstr
-    }
-
     /// Returns the number of entries in this dictionary.
     #[inline]
     pub(crate) fn len(&self) -> usize {
@@ -897,6 +919,12 @@ pub(crate) struct DictValuesCache {
 }
 
 impl DictValuesCache {
+    /// Records that this worker observed at least one compressed `OnPair` dictionary.
+    #[inline]
+    pub(crate) fn mark_saw_compressed(&mut self) {
+        self.saw_compressed = true;
+    }
+
     /// Returns `true` if this worker ever observed a compressed `OnPair`
     /// dictionary during Phase 1.
     #[inline]

@@ -532,9 +532,13 @@ impl PreResolvedDictAgg {
                     values.dtype(),
                     vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
                 ) {
-                    let cached = scratch.get_or_decode_str(values)?;
-                    for &c in active_codes {
-                        valid.push(u8::from(cached.is_valid(c as usize)));
+                    let (_, _, validity) = scratch.resolve_str_dict_direct(values)?;
+                    if validity.all_true() {
+                        valid.resize(k, 1);
+                    } else {
+                        for &c in active_codes {
+                            valid.push(u8::from(validity.value(c as usize)));
+                        }
                     }
                 } else {
                     let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
@@ -592,10 +596,32 @@ impl PreResolvedDictAgg {
                 let Some(values) = values_opt else {
                     return Ok(());
                 };
-                let cached = scratch.get_or_decode_str(values)?;
+                let (dict_slot, dict, validity) = scratch.resolve_str_dict_direct(values)?;
                 vals.reserve(k);
-                for &c in active_codes {
-                    vals.push(cached.get_german_str_cached(c as usize));
+                let all_valid = validity.all_true();
+                match &dict {
+                    super::german_str::BorrowedDict::Decoded(vbv) => {
+                        for &c in active_codes {
+                            let idx = c as usize;
+                            if all_valid || validity.value(idx) {
+                                let bytes = super::german_str::varbinview_bytes_at(vbv, idx);
+                                vals.push(GermanStr::from_dict_entry(bytes, dict_slot, c));
+                            } else {
+                                vals.push(GermanStr::NULL);
+                            }
+                        }
+                    }
+                    super::german_str::BorrowedDict::Compressed(comp) => {
+                        for &c in active_codes {
+                            let idx = c as usize;
+                            if all_valid || validity.value(idx) {
+                                let tok = comp.token_bytes_at(idx);
+                                vals.push(GermanStr::from_compressed_dict_entry(tok, dict_slot, c));
+                            } else {
+                                vals.push(GermanStr::NULL);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1266,6 +1292,286 @@ impl AccSlot {
                     self.update_minmax_bytes(gs, store, matches!(kind, AggKind::MinBytes { .. }));
                 }
             }
+        }
+    }
+
+    /// Vectorized agg-outer, row-inner L2 accumulator update over `slot_indices`
+    /// (`l2_accs[slot * num_aggs + agg_idx]`), hoisting [`AggKind`],
+    /// [`ResolvedScatterCol`] variant, and `has_nulls` dispatch **once per
+    /// segment** instead of per row.
+    ///
+    /// When `row_indices` is `None`, `slot_indices[r]` corresponds to segment
+    /// row `r`; when `Some(rows)`, `slot_indices[i]` corresponds to segment row
+    /// `rows[i] as usize`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "columnar L2 accumulator update hoisting AggKind and ResolvedScatterCol dispatch"
+    )]
+    pub(crate) fn update_l2_column_from_resolved(
+        l2_accs: &mut [Self],
+        num_aggs: usize,
+        agg_idx: usize,
+        kind: &AggKind,
+        resolved_col: Option<&ResolvedScatterCol>,
+        slot_indices: &[u32],
+        row_indices: Option<&[u32]>,
+        store: &StrStore<'_>,
+    ) {
+        macro_rules! for_each_row {
+            ($slot:ident, $row:ident, $body:block) => {
+                if let Some(rows) = row_indices {
+                    for (&s, &r) in slot_indices.iter().zip(rows.iter()) {
+                        let $slot = (s as usize) * num_aggs + agg_idx;
+                        let $row = r as usize;
+                        $body
+                    }
+                } else {
+                    for ($row, &s) in slot_indices.iter().enumerate() {
+                        let $slot = (s as usize) * num_aggs + agg_idx;
+                        $body
+                    }
+                }
+            };
+        }
+        match kind {
+            AggKind::CountStar => {
+                for &s in slot_indices {
+                    let idx = (s as usize) * num_aggs + agg_idx;
+                    l2_accs[idx].lo = l2_accs[idx].lo.wrapping_add(1);
+                }
+            }
+            AggKind::Count { .. } => {
+                if let Some(col) = resolved_col {
+                    match col {
+                        ResolvedScatterCol::Bool(valid) => {
+                            for_each_row!(idx, r, {
+                                if valid[r] != 0 {
+                                    l2_accs[idx].lo = l2_accs[idx].lo.wrapping_add(1);
+                                }
+                            });
+                        }
+                        ResolvedScatterCol::I64 {
+                            valid, has_nulls, ..
+                        }
+                        | ResolvedScatterCol::U64 {
+                            valid, has_nulls, ..
+                        }
+                        | ResolvedScatterCol::F64 {
+                            valid, has_nulls, ..
+                        } => {
+                            if *has_nulls {
+                                for_each_row!(idx, r, {
+                                    if valid[r] != 0 {
+                                        l2_accs[idx].lo = l2_accs[idx].lo.wrapping_add(1);
+                                    }
+                                });
+                            } else {
+                                for &s in slot_indices {
+                                    let idx = (s as usize) * num_aggs + agg_idx;
+                                    l2_accs[idx].lo = l2_accs[idx].lo.wrapping_add(1);
+                                }
+                            }
+                        }
+                        ResolvedScatterCol::Str(vals) => {
+                            for_each_row!(idx, r, {
+                                if !vals[r].0.is_null() {
+                                    l2_accs[idx].lo = l2_accs[idx].lo.wrapping_add(1);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            AggKind::Sum { output_type, .. } => {
+                if let Some(col) = resolved_col {
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => match col {
+                            ResolvedScatterCol::F64 {
+                                vals,
+                                valid,
+                                has_nulls,
+                            } => {
+                                if *has_nulls {
+                                    for_each_row!(idx, r, {
+                                        if valid[r] != 0 {
+                                            l2_accs[idx].update_sum_f64(vals[r]);
+                                        }
+                                    });
+                                } else {
+                                    for_each_row!(idx, r, {
+                                        l2_accs[idx].update_sum_f64(vals[r]);
+                                    });
+                                }
+                            }
+                            _ => {
+                                for_each_row!(idx, r, {
+                                    if let Some(v) = col.get_f64(r) {
+                                        l2_accs[idx].update_sum_f64(v);
+                                    }
+                                });
+                            }
+                        },
+                        DataType::UInt64 => match col {
+                            ResolvedScatterCol::U64 {
+                                vals,
+                                valid,
+                                has_nulls,
+                            } => {
+                                if *has_nulls {
+                                    for_each_row!(idx, r, {
+                                        if valid[r] != 0 {
+                                            l2_accs[idx].update_sum_u64(vals[r]);
+                                        }
+                                    });
+                                } else {
+                                    for_each_row!(idx, r, {
+                                        l2_accs[idx].update_sum_u64(vals[r]);
+                                    });
+                                }
+                            }
+                            _ => {
+                                for_each_row!(idx, r, {
+                                    if let Some(v) = col.get_u64(r) {
+                                        l2_accs[idx].update_sum_u64(v);
+                                    }
+                                });
+                            }
+                        },
+                        _ => match col {
+                            ResolvedScatterCol::I64 {
+                                vals,
+                                valid,
+                                has_nulls,
+                            } => {
+                                if *has_nulls {
+                                    for_each_row!(idx, r, {
+                                        if valid[r] != 0 {
+                                            l2_accs[idx].update_sum_i64(vals[r]);
+                                        }
+                                    });
+                                } else {
+                                    for_each_row!(idx, r, {
+                                        l2_accs[idx].update_sum_i64(vals[r]);
+                                    });
+                                }
+                            }
+                            _ => {
+                                for_each_row!(idx, r, {
+                                    if let Some(v) = col.get_i64(r) {
+                                        l2_accs[idx].update_sum_i64(v);
+                                    }
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+            AggKind::Avg { .. } => {
+                if let Some(col) = resolved_col {
+                    match col {
+                        ResolvedScatterCol::F64 {
+                            vals,
+                            valid,
+                            has_nulls,
+                        } => {
+                            if *has_nulls {
+                                for_each_row!(idx, r, {
+                                    if valid[r] != 0 {
+                                        l2_accs[idx].update_avg_f64(vals[r]);
+                                    }
+                                });
+                            } else {
+                                for_each_row!(idx, r, {
+                                    l2_accs[idx].update_avg_f64(vals[r]);
+                                });
+                            }
+                        }
+                        ResolvedScatterCol::I64 {
+                            vals,
+                            valid,
+                            has_nulls,
+                        } => {
+                            if *has_nulls {
+                                for_each_row!(idx, r, {
+                                    if valid[r] != 0 {
+                                        l2_accs[idx].update_avg_f64(vals[r] as f64);
+                                    }
+                                });
+                            } else {
+                                for_each_row!(idx, r, {
+                                    l2_accs[idx].update_avg_f64(vals[r] as f64);
+                                });
+                            }
+                        }
+                        _ => {
+                            for_each_row!(idx, r, {
+                                if let Some(v) = col.get_f64(r) {
+                                    l2_accs[idx].update_avg_f64(v);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                if let Some(col) = resolved_col {
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            for_each_row!(idx, r, {
+                                if let Some(v) = col.get_f64(r) {
+                                    l2_accs[idx].update_minmax_f64(v, is_min);
+                                }
+                            });
+                        }
+                        DataType::UInt64 => {
+                            for_each_row!(idx, r, {
+                                if let Some(v) = col.get_u64(r) {
+                                    l2_accs[idx].update_minmax_u64(v, is_min);
+                                }
+                            });
+                        }
+                        _ => match col {
+                            ResolvedScatterCol::I64 {
+                                vals,
+                                valid,
+                                has_nulls,
+                            } => {
+                                if *has_nulls {
+                                    for_each_row!(idx, r, {
+                                        if valid[r] != 0 {
+                                            l2_accs[idx].update_minmax_i64(vals[r], is_min);
+                                        }
+                                    });
+                                } else {
+                                    for_each_row!(idx, r, {
+                                        l2_accs[idx].update_minmax_i64(vals[r], is_min);
+                                    });
+                                }
+                            }
+                            _ => {
+                                for_each_row!(idx, r, {
+                                    if let Some(v) = col.get_i64(r) {
+                                        l2_accs[idx].update_minmax_i64(v, is_min);
+                                    }
+                                });
+                            }
+                        },
+                    }
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                if let Some(ResolvedScatterCol::Str(vals)) = resolved_col {
+                    for_each_row!(idx, r, {
+                        let gs = vals[r].0;
+                        if !gs.is_null() {
+                            l2_accs[idx].update_minmax_bytes(gs, store, is_min);
+                        }
+                    });
+                }
+            }
+            AggKind::CountDistinct { .. } => {}
         }
     }
 

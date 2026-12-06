@@ -193,6 +193,8 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) fixed_str_khs: Vec<((u128, HashedGermanStr), u64)>,
     /// Reusable partition index buffer (`0..16`) for monomorphized Phase 1 column scatter.
     pub(crate) part_indices: Vec<u8>,
+    /// Reusable probed L2 group slot indices for agg-outer, row-inner L2 updates.
+    pub(crate) l2_slot_indices: Vec<u32>,
     /// Reusable validity buffer for single-column `NULL` side-accumulator key packing.
     pub(crate) key_valid_buf: Vec<u8>,
     /// Reusable selected row indices buffer A (non-null keys or `FixedPlusStr` main rows).
@@ -246,6 +248,7 @@ impl SegmentScratchBufs {
                 self.fixed_str_khs.capacity() * size_of::<((u128, HashedGermanStr), u64)>(),
             )
             .saturating_add(self.part_indices.capacity())
+            .saturating_add(self.l2_slot_indices.capacity() * size_of::<u32>())
             .saturating_add(self.key_valid_buf.capacity())
             .saturating_add(self.row_indices_a.capacity() * size_of::<u32>())
             .saturating_add(self.row_indices_b.capacity() * size_of::<u32>())
@@ -818,22 +821,57 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
                 resolved_ready = true;
             }
-            for (r, &(key, hash)) in keys_and_hashes.iter().enumerate() {
-                let slot_idx =
-                    self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
-                if self.num_aggs > 0 {
-                    let base = slot_idx * self.num_aggs;
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
-                        self.l2_accs[base + ai].update_from_resolved(kind, col, r, &store);
+            if self.num_aggs > 1 {
+                bufs.l2_slot_indices.clear();
+                bufs.l2_slot_indices.reserve(keys_and_hashes.len());
+                let mut overflowed = false;
+                for (r, &(key, hash)) in keys_and_hashes.iter().enumerate() {
+                    let slot_idx =
+                        self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+                    bufs.l2_slot_indices
+                        .push(u32::try_from(slot_idx).expect("L2 slot fits in u32"));
+                    start_row = r + 1;
+                    if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                        overflowed = true;
+                        break;
                     }
                 }
-                start_row = r + 1;
-                if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for (ai, kind) in aggs.iter().enumerate() {
+                    if kind.is_count_distinct() {
+                        continue;
+                    }
+                    let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
+                    AccSlot::update_l2_column_from_resolved(
+                        &mut self.l2_accs,
+                        self.num_aggs,
+                        ai,
+                        kind,
+                        col,
+                        &bufs.l2_slot_indices,
+                        None,
+                        &store,
+                    );
+                }
+                if overflowed {
                     self.flush_l2_to_parts(false);
                     self.scattered_mode = true;
-                    break;
+                }
+            } else {
+                for (r, &(key, hash)) in keys_and_hashes.iter().enumerate() {
+                    let slot_idx =
+                        self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+                    if self.num_aggs > 0 {
+                        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                        let col = scatter_spec.agg_to_col[0].map(|ci| &bufs.resolved_scatter[ci]);
+                        self.l2_accs[slot_idx].update_from_resolved(&aggs[0], col, r, &store);
+                    }
+                    start_row = r + 1;
+                    if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                        self.flush_l2_to_parts(false);
+                        self.scattered_mode = true;
+                        break;
+                    }
                 }
             }
             if !self.scattered_mode || start_row >= keys_and_hashes.len() {
@@ -960,24 +998,60 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 bufs.resolve_scatter_for_segment(seg, scatter_spec, scratch)?;
                 resolved_ready = true;
             }
-            for (idx, (&r, &(key, hash))) in
-                row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
-            {
-                let slot_idx =
-                    self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
-                if self.num_aggs > 0 {
-                    let base = slot_idx * self.num_aggs;
-                    let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                    for (ai, kind) in aggs.iter().enumerate() {
-                        let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
-                        self.l2_accs[base + ai].update_from_resolved(kind, col, r as usize, &store);
+            if self.num_aggs > 1 {
+                bufs.l2_slot_indices.clear();
+                bufs.l2_slot_indices.reserve(row_indices.len());
+                let mut overflowed = false;
+                for (idx, &(key, hash)) in keys_and_hashes.iter().enumerate() {
+                    let slot_idx =
+                        self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+                    bufs.l2_slot_indices
+                        .push(u32::try_from(slot_idx).expect("L2 slot fits in u32"));
+                    start_idx = idx + 1;
+                    if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                        overflowed = true;
+                        break;
                     }
                 }
-                start_idx = idx + 1;
-                if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                for (ai, kind) in aggs.iter().enumerate() {
+                    if kind.is_count_distinct() {
+                        continue;
+                    }
+                    let col = scatter_spec.agg_to_col[ai].map(|ci| &bufs.resolved_scatter[ci]);
+                    AccSlot::update_l2_column_from_resolved(
+                        &mut self.l2_accs,
+                        self.num_aggs,
+                        ai,
+                        kind,
+                        col,
+                        &bufs.l2_slot_indices,
+                        Some(&row_indices[..start_idx]),
+                        &store,
+                    );
+                }
+                if overflowed {
                     self.flush_l2_to_parts(false);
                     self.scattered_mode = true;
-                    break;
+                }
+            } else {
+                for (idx, (&r, &(key, hash))) in
+                    row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
+                {
+                    let slot_idx =
+                        self.l2_get_or_insert(key, hash, aggs, scratch.local_dicts, scratch.arena);
+                    if self.num_aggs > 0 {
+                        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                        let col = scatter_spec.agg_to_col[0].map(|ci| &bufs.resolved_scatter[ci]);
+                        self.l2_accs[slot_idx]
+                            .update_from_resolved(&aggs[0], col, r as usize, &store);
+                    }
+                    start_idx = idx + 1;
+                    if self.l2_keys.len() >= PHASE1_L2_MAX_ENTRIES {
+                        self.flush_l2_to_parts(false);
+                        self.scattered_mode = true;
+                        break;
+                    }
                 }
             }
             if !self.scattered_mode || start_idx >= row_indices.len() {
@@ -2146,7 +2220,7 @@ impl WorkerState {
                         && aggs_share_same_dict(aggs, seg, codes, *offset, codes_validity);
                     if is_count_star_only || all_same_dict {
                         let off = *offset;
-                        let dict_len = scratch.get_or_decode_str(values)?.len();
+                        let dict_len = values.len();
                         let max_dict = 262_144;
                         if dict_len <= max_dict {
                             let same_target = bufs
@@ -2425,6 +2499,11 @@ impl WorkerState {
 /// `state`, resolving each active dictionary code and aggregate value **once
 /// per dictionary** instead of once per segment.
 ///
+/// Uses sequential ascending scan over `0..dict_len` when `>= 25%` of entries
+/// are active (turning random DRAM misses into hardware-prefetched sequential
+/// streams) and resolves directly from [`BorrowedDict`] without allocating
+/// `CachedStrDict::lazy`.
+///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
@@ -2438,24 +2517,109 @@ fn flush_pending_dict_target_into(
     if bufs.active_codes.is_empty() && target.null_count == 0 {
         return Ok(());
     }
+    let dict_len = target.key_values.len();
+    let is_dense = bufs.active_codes.len().saturating_mul(4) >= dict_len;
+    let (dict_slot, dict, validity) = scratch.resolve_str_dict_direct(&target.key_values)?;
     let hasher = scratch.hasher;
+    let null_hash = hash_opt_bytes(hasher, None);
+    let all_valid = validity.all_true();
+
     bufs.resolved_dict_runs.clear();
     bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
-    {
-        let cached = scratch.get_or_decode_str(&target.key_values)?;
-        for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
-            let c = c32 as usize;
-            let cnt = bufs.dict_counts[c];
-            bufs.dict_counts[c] = 0;
-            let (gs, h) = cached.resolve(c, hasher);
-            bufs.resolved_dict_runs
-                .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+
+    if is_dense {
+        bufs.active_codes.clear();
+        match &dict {
+            BorrowedDict::Decoded(vbv) => {
+                for c in 0..dict_len {
+                    let cnt = bufs.dict_counts[c];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    bufs.dict_counts[c] = 0;
+                    let c32 = u32::try_from(c).expect("dict code fits in u32");
+                    let aidx = bufs.active_codes.len();
+                    bufs.active_codes.push(c32);
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let bytes = super::german_str::varbinview_bytes_at(vbv, c);
+                        (
+                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                            hash_opt_bytes(hasher, Some(bytes)),
+                        )
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    bufs.resolved_dict_runs
+                        .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+                }
+            }
+            BorrowedDict::Compressed(comp) => {
+                for c in 0..dict_len {
+                    let cnt = bufs.dict_counts[c];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    bufs.dict_counts[c] = 0;
+                    let c32 = u32::try_from(c).expect("dict code fits in u32");
+                    let aidx = bufs.active_codes.len();
+                    bufs.active_codes.push(c32);
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let tok = comp.token_bytes_at(c);
+                        (
+                            GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
+                            hash_opt_bytes(hasher, Some(tok)),
+                        )
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    bufs.resolved_dict_runs
+                        .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+                }
+            }
+        }
+    } else {
+        match &dict {
+            BorrowedDict::Decoded(vbv) => {
+                for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
+                    let c = c32 as usize;
+                    let cnt = bufs.dict_counts[c];
+                    bufs.dict_counts[c] = 0;
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let bytes = super::german_str::varbinview_bytes_at(vbv, c);
+                        (
+                            GermanStr::from_dict_entry(bytes, dict_slot, c32),
+                            hash_opt_bytes(hasher, Some(bytes)),
+                        )
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    bufs.resolved_dict_runs
+                        .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+                }
+            }
+            BorrowedDict::Compressed(comp) => {
+                for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
+                    let c = c32 as usize;
+                    let cnt = bufs.dict_counts[c];
+                    bufs.dict_counts[c] = 0;
+                    let (gs, h) = if all_valid || validity.value(c) {
+                        let tok = comp.token_bytes_at(c);
+                        (
+                            GermanStr::from_compressed_dict_entry(tok, dict_slot, c32),
+                            hash_opt_bytes(hasher, Some(tok)),
+                        )
+                    } else {
+                        (GermanStr::NULL, null_hash)
+                    };
+                    bufs.resolved_dict_runs
+                        .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+                }
+            }
         }
     }
     if target.null_count > 0 {
-        let nh = hash_opt_bytes(hasher, None);
         bufs.resolved_dict_runs.push((
-            HashedGermanStr::new(GermanStr::NULL, nh),
+            HashedGermanStr::new(GermanStr::NULL, null_hash),
             None,
             target.null_count,
         ));

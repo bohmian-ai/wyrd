@@ -4306,3 +4306,127 @@ fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
     assert_eq!(visited, expected_codes[1..11]);
     assert_eq!(dict_codes.read_at(4, &mut ctx).expect("read_at"), 3);
 }
+
+/// Wave L4 + L2: verifies agg-outer, row-inner L2 accumulator updates across
+/// mid-segment L2-to-scattered overflow (`> PHASE1_L2_MAX_ENTRIES = 16,384`
+/// distinct keys in a single segment) with `SUM`, `COUNT(*)`, `AVG`, `MIN(str)`
+/// (exercising `StrStore::cmp_non_null` common-prefix register fast path), and
+/// `COUNT(DISTINCT)` in both `Final` and `Partial -> Final` modes.
+#[tokio::test]
+async fn wave_l4_columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
+    use super::german_str::{GermanStr, StrArena, StrStore};
+
+    // 1. Unit-verify `StrStore::cmp_non_null` across every prefix/length boundary.
+    let mut arena = StrArena::default();
+    let samples = [
+        "",
+        "http",
+        "http:",
+        "http://a.com",
+        "http://b.com",
+        "http://www.example.org/a",
+        "http://www.example.org/b",
+        "https://a.com",
+        "https://www.example.org/a",
+    ];
+    let gstrs: Vec<GermanStr> = samples
+        .iter()
+        .map(|s| GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena))
+        .collect();
+    let store = StrStore::single(&[], arena.as_slice());
+    for (i, &sa) in samples.iter().enumerate() {
+        for (j, &sb) in samples.iter().enumerate() {
+            assert_eq!(
+                store.cmp_non_null(gstrs[i], gstrs[j]),
+                sa.as_bytes().cmp(sb.as_bytes()),
+                "cmp_non_null mismatch for `{sa}` vs `{sb}`"
+            );
+        }
+    }
+
+    // 2. Mid-segment L2-to-scattered overflow (> 16,384 distinct keys in one batch)
+    //    with SUM, COUNT(*), AVG, MIN(str), and COUNT(DISTINCT).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, true),
+        Field::new("adv", DataType::Int32, true),
+        Field::new("res", DataType::Int32, true),
+        Field::new("uid", DataType::Int64, true),
+        Field::new("url", DataType::Utf8View, true),
+    ]));
+    let n = 22_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut adv = Vec::with_capacity(cap);
+    let mut res = Vec::with_capacity(cap);
+    let mut uid = Vec::with_capacity(cap);
+    let mut url = Vec::with_capacity(cap);
+    for i in 0..n {
+        // First 18,000 rows insert 18,000 distinct keys (triggering L2 overflow at 16,384
+        // mid-segment); remaining 4,000 rows hit existing keys across both L2 and scattered!
+        let key = if i < 18_000 { i } else { i % 17_500 };
+        k.push((i % 251 != 0).then_some(key));
+        adv.push((i % 13 != 0).then_some(i % 7));
+        res.push((i % 17 != 0).then_some(640 + (i % 5) * 160));
+        uid.push((i % 19 != 0).then_some(i64::from(i % 9_000)));
+        url.push((i % 23 != 0).then(|| {
+            if i % 2 == 0 {
+                format!("http://www.host{}.example.org/p/{}", i % 11, i % 97)
+            } else {
+                format!("https://www.host{}.example.org/p/{}", i % 11, i % 97)
+            }
+        }));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(Int32Array::from(adv)),
+            Arc::new(Int32Array::from(res)),
+            Arc::new(Int64Array::from(uid)),
+            Arc::new(arrow::array::StringViewArray::from(url)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m, COUNT(DISTINCT uid) AS d \
+         FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30",
+        "layout=FixedU32",
+    )
+    .await;
+    // Also verify non-distinct Partial -> Final parity on the exact same mid-segment overflow table.
+    let partial_sql = "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m \
+                       FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30";
+    let df = ctx.sql(partial_sql).await.expect("sql");
+    let baseline_plan = df.create_physical_plan().await.expect("plan");
+    let distributed_plan = Arc::clone(&baseline_plan)
+        .transform_down(|node| {
+            if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+            {
+                return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+            }
+            Ok(Transformed::no(node))
+        })
+        .expect("transform")
+        .data;
+    let explain = displayable(distributed_plan.as_ref())
+        .indent(true)
+        .to_string();
+    assert!(
+        explain.contains("VortexAggregateExec: mode=Partial"),
+        "expected follower Partial fusion:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline");
+    let distributed = collect(distributed_plan, ctx.task_ctx())
+        .await
+        .expect("distributed");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&distributed),
+        "L4 mid-segment overflow Partial -> Final parity mismatch"
+    );
+}

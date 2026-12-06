@@ -55,11 +55,16 @@ pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 64;
 /// Sub-bucket count when `> 2` scattered input columns (bounded TLB footprint).
 pub(crate) const PHASE2_SUB_BUCKETS_WIDE: usize = 32;
 
-/// SWWC stack-staging burst width (flushes 4 keys at a time per sub-bucket).
-const SWWC_BURST: usize = 4;
+/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`:
+/// `64 × 8 × 16 B = 8 KiB` on stack, flushing 128 B = 2 cache lines per burst
+/// to halve destination DTLB touches).
+const SWWC_BURST_NARROW: usize = 8;
 
-/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging
-/// (`64 × 4 × 16 B = 4 KiB` on stack).
+/// SWWC stack-staging burst width for wide keys (`size_of::<K>() > 16 B`, e.g.
+/// `(u128, HashedGermanStr)`: `64 × 4 × 32 B = 8 KiB` on stack).
+const SWWC_BURST_WIDE: usize = 4;
+
+/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging.
 const SWWC_MAX_BUCKETS: usize = 64;
 
 /// Reusable scratch vectors owned by one Phase 2 output partition worker and
@@ -711,6 +716,101 @@ fn estimate_buckets_bytes<K: GroupKey>(buckets: &[RadixBucket<K>]) -> usize {
     buckets.iter().map(RadixBucket::allocated_bytes).sum()
 }
 
+/// Stack-staged software write-combining (SWWC) scatter for RLE `(keys, run_lens)`.
+fn scatter_rle_swwc<K: GroupKey, const BURST: usize>(
+    sp: &PartitionScatter<K>,
+    sb_scattered: &mut [PartitionScatter<K>],
+    num_buckets: usize,
+    shift: u32,
+    mask: u64,
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+) {
+    let init_k = sp.keys[0];
+    let mut stage_k = [[init_k; BURST]; SWWC_MAX_BUCKETS];
+    let mut stage_rl = [[0u16; BURST]; SWWC_MAX_BUCKETS];
+    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
+    for (i, &k) in sp.keys.iter().enumerate() {
+        let h = k.hash_key(store, hasher);
+        let sb = usize::try_from((h >> shift) & mask).expect("bucket index fits in usize");
+        let cur = usize::from(stage_len[sb]);
+        stage_k[sb][cur] = k;
+        stage_rl[sb][cur] = sp.run_lens[i];
+        if cur + 1 == BURST {
+            let dst = &mut sb_scattered[sb];
+            dst.keys.extend_from_slice(&stage_k[sb]);
+            dst.run_lens.extend_from_slice(&stage_rl[sb]);
+            stage_len[sb] = 0;
+        } else {
+            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+        let n = usize::from(cnt);
+        if n > 0 {
+            let dst = &mut sb_scattered[sb];
+            dst.keys.extend_from_slice(&stage_k[sb][..n]);
+            dst.run_lens.extend_from_slice(&stage_rl[sb][..n]);
+        }
+    }
+}
+
+/// Stack-staged SWWC scatter for non-RLE keys, recording `sb_indices` only when
+/// `record_indices` is `true` (skipped completely when `sp.cols.is_empty()`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "const-generic SWWC key scatter helper"
+)]
+fn scatter_keys_swwc<K: GroupKey, const BURST: usize>(
+    keys: &[K],
+    sb_scattered: &mut [PartitionScatter<K>],
+    sb_indices: Option<&mut Vec<u8>>,
+    num_buckets: usize,
+    shift: u32,
+    mask: u64,
+    store: &StrStore<'_>,
+    hasher: &LocalByteHasher,
+) {
+    let init_k = keys[0];
+    let mut stage_k = [[init_k; BURST]; SWWC_MAX_BUCKETS];
+    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
+    if let Some(indices) = sb_indices {
+        for &k in keys {
+            let h = k.hash_key(store, hasher);
+            let sb_u8 = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
+            indices.push(sb_u8);
+            let sb = usize::from(sb_u8);
+            let cur = usize::from(stage_len[sb]);
+            stage_k[sb][cur] = k;
+            if cur + 1 == BURST {
+                sb_scattered[sb].keys.extend_from_slice(&stage_k[sb]);
+                stage_len[sb] = 0;
+            } else {
+                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+            }
+        }
+    } else {
+        for &k in keys {
+            let h = k.hash_key(store, hasher);
+            let sb = usize::try_from((h >> shift) & mask).expect("bucket index fits in usize");
+            let cur = usize::from(stage_len[sb]);
+            stage_k[sb][cur] = k;
+            if cur + 1 == BURST {
+                sb_scattered[sb].keys.extend_from_slice(&stage_k[sb]);
+                stage_len[sb] = 0;
+            } else {
+                stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+            }
+        }
+    }
+    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+        let n = usize::from(cnt);
+        if n > 0 {
+            sb_scattered[sb].keys.extend_from_slice(&stage_k[sb][..n]);
+        }
+    }
+}
+
 /// Scatters `flushed`, `scattered`, and `distinct` chunks into pre-cleared
 /// `sb_flushed` and `sb_scattered` buffers (length `num_buckets`, power of two)
 /// by `(group_hash >> shift) & (num_buckets - 1)`, stream-freeing each input
@@ -823,35 +923,29 @@ fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         let freed = sp.allocated_bytes();
         let has_rle = !sp.run_lens.is_empty();
         if !sp.keys.is_empty() {
-            let init_k = sp.keys[0];
+            let use_narrow_burst = size_of::<K>() <= 16;
             if has_rle {
                 if num_buckets <= SWWC_MAX_BUCKETS {
-                    let mut stage_k = [[init_k; SWWC_BURST]; SWWC_MAX_BUCKETS];
-                    let mut stage_rl = [[0u16; SWWC_BURST]; SWWC_MAX_BUCKETS];
-                    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
-                    for (i, &k) in sp.keys.iter().enumerate() {
-                        let h = k.hash_key(store, hasher);
-                        let sb = usize::try_from((h >> shift) & mask)
-                            .expect("bucket index fits in usize");
-                        let cur = usize::from(stage_len[sb]);
-                        stage_k[sb][cur] = k;
-                        stage_rl[sb][cur] = sp.run_lens[i];
-                        if cur + 1 == SWWC_BURST {
-                            let dst = &mut sb_scattered[sb];
-                            dst.keys.extend_from_slice(&stage_k[sb]);
-                            dst.run_lens.extend_from_slice(&stage_rl[sb]);
-                            stage_len[sb] = 0;
-                        } else {
-                            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-                        }
-                    }
-                    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                        let n = usize::from(cnt);
-                        if n > 0 {
-                            let dst = &mut sb_scattered[sb];
-                            dst.keys.extend_from_slice(&stage_k[sb][..n]);
-                            dst.run_lens.extend_from_slice(&stage_rl[sb][..n]);
-                        }
+                    if use_narrow_burst {
+                        scatter_rle_swwc::<K, SWWC_BURST_NARROW>(
+                            &sp,
+                            sb_scattered,
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
+                    } else {
+                        scatter_rle_swwc::<K, SWWC_BURST_WIDE>(
+                            &sp,
+                            sb_scattered,
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
                     }
                 } else {
                     for (i, &k) in sp.keys.iter().enumerate() {
@@ -863,6 +957,40 @@ fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                         dst.run_lens.push(sp.run_lens[i]);
                     }
                 }
+            } else if sp.cols.is_empty() {
+                // Zero scatter columns (`COUNT(*)`): skip `sb_indices` entirely!
+                if num_buckets <= SWWC_MAX_BUCKETS {
+                    if use_narrow_burst {
+                        scatter_keys_swwc::<K, SWWC_BURST_NARROW>(
+                            &sp.keys,
+                            sb_scattered,
+                            None,
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
+                    } else {
+                        scatter_keys_swwc::<K, SWWC_BURST_WIDE>(
+                            &sp.keys,
+                            sb_scattered,
+                            None,
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
+                    }
+                } else {
+                    for &k in &sp.keys {
+                        let h = k.hash_key(store, hasher);
+                        let sb = usize::try_from((h >> shift) & mask)
+                            .expect("bucket index fits in usize");
+                        sb_scattered[sb].keys.push(k);
+                    }
+                }
             } else {
                 sb_indices.clear();
                 sb_indices.reserve(sp.keys.len());
@@ -872,27 +1000,28 @@ fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                         .saturating_add(sb_indices.capacity()),
                 )?;
                 if num_buckets <= SWWC_MAX_BUCKETS {
-                    let mut stage_k = [[init_k; SWWC_BURST]; SWWC_MAX_BUCKETS];
-                    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
-                    for &k in &sp.keys {
-                        let h = k.hash_key(store, hasher);
-                        let sb_u8 = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
-                        sb_indices.push(sb_u8);
-                        let sb = usize::from(sb_u8);
-                        let cur = usize::from(stage_len[sb]);
-                        stage_k[sb][cur] = k;
-                        if cur + 1 == SWWC_BURST {
-                            sb_scattered[sb].keys.extend_from_slice(&stage_k[sb]);
-                            stage_len[sb] = 0;
-                        } else {
-                            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
-                        }
-                    }
-                    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
-                        let n = usize::from(cnt);
-                        if n > 0 {
-                            sb_scattered[sb].keys.extend_from_slice(&stage_k[sb][..n]);
-                        }
+                    if use_narrow_burst {
+                        scatter_keys_swwc::<K, SWWC_BURST_NARROW>(
+                            &sp.keys,
+                            sb_scattered,
+                            Some(sb_indices),
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
+                    } else {
+                        scatter_keys_swwc::<K, SWWC_BURST_WIDE>(
+                            &sp.keys,
+                            sb_scattered,
+                            Some(sb_indices),
+                            num_buckets,
+                            shift,
+                            mask,
+                            store,
+                            hasher,
+                        );
                     }
                 } else {
                     for &k in &sp.keys {

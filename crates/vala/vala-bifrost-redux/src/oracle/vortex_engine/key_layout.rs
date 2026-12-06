@@ -779,6 +779,18 @@ pub(crate) fn vortex_col_to_arrow_slice(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             arr.slice(*offset, *len)
         }
+        VortexColumn::RunEnd {
+            source,
+            source_offset,
+            len,
+            ..
+        } => {
+            let arr = source
+                .clone()
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            arr.slice(*source_offset, *len)
+        }
         VortexColumn::Constant { scalar, len } => {
             let c = ConstantArray::new(scalar.clone(), *len).into_array();
             c.execute_arrow(None, ctx)

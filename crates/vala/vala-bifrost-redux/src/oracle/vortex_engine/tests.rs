@@ -445,6 +445,9 @@ async fn zero_copy_german_str_over_shared_dict_onpair_and_chunked_slice() {
             .ingest_segment(&layout, seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest");
     }
+    state
+        .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs)
+        .expect("flush pending dict");
 
     // Zero arena bytes copied for Dict(Shared(OnPair)) strings > 12 B!
     assert_eq!(
@@ -1534,6 +1537,19 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             .ingest_segment(&layout, seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest shared onpair");
     }
+    {
+        let mut scratch = super::vector::WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs)
+            .expect("flush pending dict");
+    }
     dict_cache.clear();
     let frozen_dicts = shared_dicts.freeze().expect("freeze");
     assert!(
@@ -1708,6 +1724,19 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
                 &mut bufs_m,
             )
             .expect("ingest mixed onpair");
+    }
+    {
+        let mut scratch = super::vector::WorkerScratch {
+            dict_cache: &mut dict_cache_m,
+            shared_dicts: &shared_dicts_m,
+            local_dicts: &mut local_dicts_m,
+            arena: &mut arena_m,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state_m
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs_m)
+            .expect("flush pending dict mixed");
     }
     let saw_compressed_m = dict_cache_m.saw_compressed();
     assert!(
@@ -3843,4 +3872,437 @@ async fn wave_j6_narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
         "layout=FixedPlusStr",
     )
     .await;
+}
+
+/// Wave K1: verifies cross-segment L1 same-dict pre-aggregation across multiple
+/// segments sharing a computed `Dict` key (`REGEXP_REPLACE(referer, ...)`) with
+/// `COUNT(*)`, `AVG(octet_length(referer))`, `MIN(referer)`, `HAVING`, and `NULL`s
+/// (both `Final` and `Partial` modes).
+#[tokio::test]
+async fn wave_k1_cross_segment_same_dict_pre_agg_q28_pattern_parity() {
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "referer",
+        DataType::Utf8View,
+        true,
+    )]));
+    let mut batches = Vec::new();
+    for b in 0..4i32 {
+        let mut refs = Vec::with_capacity(3_000);
+        for i in 0..3_000i32 {
+            let v = match (i + b) % 17 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => {
+                    let dom = (i + b * 3) % 12;
+                    let path = (i * 7 + b) % 80;
+                    Some(format!(
+                        "https://www.host{dom}.example.org/page/{path}?q={b}"
+                    ))
+                }
+            };
+            refs.push(v);
+        }
+        batches.push(
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::StringViewArray::from(refs))],
+            )
+            .expect("batch"),
+        );
+    }
+    let ctx = setup_vortex_table(&batches, 2, None).await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+         FROM t \
+         WHERE referer <> '' \
+         GROUP BY k \
+         HAVING COUNT(*) > 50 \
+         ORDER BY l DESC, k ASC LIMIT 20",
+        "layout=GermanStr",
+    )
+    .await;
+    // Also exercise nullable key + COUNT(*)-only cross-segment dict accumulation.
+    assert_sql_parity(
+        &ctx,
+        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+
+    // Verify distributed `Partial -> Final` parity on the same cross-segment
+    // same-dict pre-aggregation queries (simulating follower `VortexAggregateExec(Partial)`
+    // feeding leader `AggregateExec(Final)`).
+    for sql in [
+        "SELECT REGEXP_REPLACE(referer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, \
+                AVG(octet_length(referer)) AS l, COUNT(*) AS c, MIN(referer) AS m \
+         FROM t \
+         WHERE referer <> '' \
+         GROUP BY k \
+         HAVING COUNT(*) > 50 \
+         ORDER BY l DESC, k ASC LIMIT 20",
+        "SELECT referer, COUNT(*) AS c FROM t GROUP BY referer ORDER BY c DESC, referer ASC LIMIT 25",
+    ] {
+        let df = ctx.sql(sql).await.expect("sql");
+        let baseline_plan = df.create_physical_plan().await.expect("plan");
+        let distributed_plan = Arc::clone(&baseline_plan)
+            .transform_down(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                    && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
+                {
+                    return Ok(Transformed::yes(fuse_vortex_plans(Arc::clone(&node))));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("transform")
+            .data;
+        let explain = displayable(distributed_plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(
+            explain.contains("VortexAggregateExec: mode=Partial"),
+            "expected follower Partial fusion for `{sql}`:\n{explain}"
+        );
+        let baseline = collect(baseline_plan, ctx.task_ctx())
+            .await
+            .expect("baseline");
+        let distributed = collect(distributed_plan, ctx.task_ctx())
+            .await
+            .expect("distributed");
+        assert_eq!(
+            batches_to_sorted_lines(&baseline),
+            batches_to_sorted_lines(&distributed),
+            "K1 distributed Partial -> Final parity mismatch for `{sql}`"
+        );
+    }
+}
+
+/// Wave K2: verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
+/// across 8 concurrent threads simultaneously requesting both compressed `OnPair`
+/// registration and decoded `VarBinViewArray` registration on the same dictionary.
+#[test]
+fn wave_k2_shared_dict_registry_single_flight_dedup_concurrent() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use datafusion::execution::memory_pool::UnboundedMemoryPool;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+
+    use super::german_str::{
+        CompressedOnPairDict, SharedBorrowedDictRegistry, varbinview_allocated_bytes,
+    };
+
+    let strings: Vec<&str> = (0..128)
+        .map(|i| match i % 4 {
+            0 => "https://alpha.example.com/path/segment/one",
+            1 => "https://beta.example.com/path/segment/two",
+            2 => "https://gamma.example.com/path/segment/three",
+            _ => "https://delta.example.com/path/segment/four",
+        })
+        .collect();
+    let vbv = VarBinViewArray::from_iter_str(strings);
+    let mut vx_ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+    let onpair_arr = vortex_onpair::onpair_compress(
+        &vbv.into_array(),
+        vortex_onpair::Config::default(),
+        &mut vx_ctx,
+    )
+    .expect("onpair compress")
+    .into_array();
+
+    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+        Arc::new(UnboundedMemoryPool::default());
+    let registry = Arc::new(SharedBorrowedDictRegistry::new(&pool, true));
+    let n_threads = 8usize;
+
+    // 1. Single-flight compressed OnPair registration: `build` must execute exactly once.
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let comp_builds = Arc::new(AtomicUsize::new(0));
+    let comp_results: Vec<(u32, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let reg = Arc::clone(&registry);
+            let arr = onpair_arr.clone();
+            let bar = Arc::clone(&barrier);
+            let cnt = Arc::clone(&comp_builds);
+            handles.push(s.spawn(move || {
+                let mut local_ctx =
+                    vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+                bar.wait();
+                let (slot, comp) = reg
+                    .get_or_try_register_compressed(&arr, || {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        CompressedOnPairDict::try_new(&arr, &mut local_ctx)
+                    })
+                    .expect("compressed register")
+                    .expect("compressed hit");
+                (slot, Arc::as_ptr(&comp) as usize)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(
+        comp_builds.load(Ordering::SeqCst),
+        1,
+        "concurrent compressed OnPair registration must unpack at most once"
+    );
+    for r in &comp_results[1..] {
+        assert_eq!(
+            *r, comp_results[0],
+            "all threads must share identical slot & Arc"
+        );
+    }
+
+    // 2. Single-flight decoded VarBinViewArray registration: `decode` must execute exactly once.
+    let barrier2 = Arc::new(Barrier::new(n_threads));
+    let dec_builds = Arc::new(AtomicUsize::new(0));
+    let dec_results: Vec<(u32, usize)> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let reg = Arc::clone(&registry);
+            let arr = onpair_arr.clone();
+            let bar = Arc::clone(&barrier2);
+            let cnt = Arc::clone(&dec_builds);
+            handles.push(s.spawn(move || {
+                let mut local_ctx =
+                    vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+                bar.wait();
+                let (slot, dec) = reg
+                    .get_or_register_decoded(&arr, || {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        let decoded = Arc::new(
+                            arr.clone()
+                                .execute::<VarBinViewArray>(&mut local_ctx)
+                                .expect("decode"),
+                        );
+                        let validity = decoded
+                            .as_ref()
+                            .validity()
+                            .expect("validity")
+                            .execute_mask(decoded.len(), &mut local_ctx)
+                            .expect("mask");
+                        let bytes = varbinview_allocated_bytes(&decoded, &validity);
+                        Ok((decoded, bytes))
+                    })
+                    .expect("decoded register");
+                (slot, Arc::as_ptr(&dec) as usize)
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    assert_eq!(
+        dec_builds.load(Ordering::SeqCst),
+        1,
+        "concurrent decoded dictionary registration must decompress at most once"
+    );
+    for r in &dec_results[1..] {
+        assert_eq!(
+            *r, dec_results[0],
+            "all threads must share identical slot & Arc"
+        );
+    }
+}
+
+/// Wave K3: verifies direct run-aware `RunEnd` scanning across sliced windows
+/// (non-zero `ree.offset()` + segment slice offset), with and without NULL runs,
+/// and for `DictCodes::RunEnd` dictionary code iteration.
+#[test]
+fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
+    use arrow::array::Array as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::runend::RunEndArrayExt as _;
+    use vortex::array::arrays::{PrimitiveArray, RunEnd};
+    use vortex::array::validity::Validity;
+
+    use super::key_layout::vortex_col_to_arrow_slice;
+    use super::vector::{
+        DictCodes, DictValuesCache, VortexColumn, pack_fixed_col_into_u128, read_i64_col_row,
+        resolve_f64_segment, resolve_i64_segment, resolve_u64_segment, visit_dict_codes,
+    };
+
+    let mut ctx = vortex::array::ExecutionCtx::new(vortex::session::VortexSession::empty());
+
+    // Runs: [10 x 5, NULL x 3, -7 x 4, 42 x 6] -> total 18 rows.
+    let ends = PrimitiveArray::from_iter([5u32, 8, 12, 18]).into_array();
+    let vals = PrimitiveArray::new(
+        vortex::buffer::Buffer::from(vec![10i64, 0, -7, 42]),
+        Validity::from_iter([true, false, true, true]),
+    )
+    .into_array();
+    // Slice with non-zero ree.offset() = 3, length = 13 -> logical rows [3..16):
+    // [10, 10, NULL, NULL, NULL, -7, -7, -7, -7, 42, 42, 42, 42]
+    let ree =
+        RunEnd::try_new_offset_length(ends.clone(), vals.clone(), 3, 13, &mut ctx).expect("ree");
+    let expected: Vec<Option<i64>> = vec![
+        Some(10),
+        Some(10),
+        None,
+        None,
+        None,
+        Some(-7),
+        Some(-7),
+        Some(-7),
+        Some(-7),
+        Some(42),
+        Some(42),
+        Some(42),
+        Some(42),
+    ];
+
+    // Further slice window inside VortexColumn::RunEnd (source_offset = 1, len = 10 -> expected[1..11]).
+    let slice_off = 1usize;
+    let slice_len = 10usize;
+    let expected_win = &expected[slice_off..slice_off + slice_len];
+
+    let ends_prim = ends.execute::<PrimitiveArray>(&mut ctx).expect("ends");
+    let vals_prim = vals.execute::<PrimitiveArray>(&mut ctx).expect("vals");
+    let vals_validity = vals_prim
+        .as_ref()
+        .validity()
+        .expect("validity")
+        .execute_mask(vals_prim.len(), &mut ctx)
+        .expect("mask");
+    let col = VortexColumn::RunEnd {
+        ends: ends_prim.clone(),
+        values: vals_prim,
+        values_validity: vals_validity,
+        offset: ree.offset() + slice_off,
+        len: slice_len,
+        source: ree.into_array(),
+        source_offset: slice_off,
+    };
+
+    let mut dict_cache = DictValuesCache::default();
+    let mut out_i64 = Vec::new();
+    let mut out_valid = Vec::new();
+    let has_nulls = resolve_i64_segment(
+        &col,
+        slice_len,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_i64,
+        &mut out_valid,
+    )
+    .expect("resolve_i64");
+    assert!(has_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (out_valid[r] != 0).then_some(out_i64[r]);
+        assert_eq!(got, exp, "resolve_i64 mismatch at row {r}");
+        assert_eq!(
+            read_i64_col_row(&col, r, &mut dict_cache, &mut ctx).expect("row"),
+            exp,
+            "read_i64_col_row mismatch at row {r}"
+        );
+    }
+
+    // Verify pack_fixed_col_into_u128 parity against expected window.
+    let mut packed = Vec::new();
+    let mut pack_valid = Vec::new();
+    let pack_nulls = pack_fixed_col_into_u128(
+        &col,
+        &DataType::Int64,
+        slice_len,
+        u64::MAX,
+        1u128 << 64,
+        0,
+        true,
+        &mut dict_cache,
+        &mut ctx,
+        &mut packed,
+        Some(&mut pack_valid),
+    )
+    .expect("pack_fixed");
+    assert!(pack_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        assert_eq!(pack_valid[r] != 0, exp.is_some());
+        if let Some(v) = exp {
+            let expected_word = (1u128 << 64) | u128::from(v.cast_unsigned());
+            assert_eq!(packed[r], expected_word, "packed mismatch at row {r}");
+        } else {
+            assert_eq!(packed[r], 0, "null packed word must be 0 at row {r}");
+        }
+    }
+
+    // Verify resolve_f64_segment & vortex_col_to_arrow_slice parity.
+    let mut out_f64 = Vec::new();
+    let f64_nulls = resolve_f64_segment(
+        &col,
+        slice_len,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_f64,
+        &mut out_valid,
+    )
+    .expect("resolve_f64");
+    assert!(f64_nulls);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (out_valid[r] != 0).then_some(out_f64[r]);
+        assert_eq!(got, exp.map(|v| v as f64));
+    }
+    let arrow_arr = vortex_col_to_arrow_slice(&col, &DataType::Int64, &mut ctx).expect("arrow");
+    let arrow_i64 = arrow_arr
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64Array");
+    assert_eq!(arrow_i64.len(), slice_len);
+    for (r, &exp) in expected_win.iter().enumerate() {
+        let got = (!arrow_i64.is_null(r)).then(|| arrow_i64.value(r));
+        assert_eq!(got, exp);
+    }
+
+    // Verify non-null unsigned RunEnd (`resolve_u64_segment`) + `DictCodes::RunEnd`.
+    let u_vals = PrimitiveArray::from_iter([1u32, 3, 2, 0]);
+    let u_ree = RunEnd::try_new_offset_length(
+        ends_prim.clone().into_array(),
+        u_vals.clone().into_array(),
+        2,
+        14,
+        &mut ctx,
+    )
+    .expect("u_ree");
+    let u_col = VortexColumn::RunEnd {
+        ends: ends_prim.clone(),
+        values: u_vals.clone(),
+        values_validity: vortex::mask::Mask::new_true(u_vals.len()),
+        offset: u_ree.offset(),
+        len: 14,
+        source: u_ree.clone().into_array(),
+        source_offset: 0,
+    };
+    let mut out_u64 = Vec::new();
+    let u_nulls = resolve_u64_segment(
+        &u_col,
+        14,
+        &mut dict_cache,
+        &mut ctx,
+        &mut out_u64,
+        &mut out_valid,
+    )
+    .expect("resolve_u64");
+    assert!(!u_nulls);
+    let expected_codes = vec![1u64, 1, 1, 3, 3, 3, 2, 2, 2, 2, 0, 0, 0, 0];
+    assert_eq!(out_u64, expected_codes);
+
+    let dict_codes = DictCodes::RunEnd {
+        ends: ends_prim,
+        values: u_vals,
+        ree_offset: u_ree.offset(),
+        source: u_ree.into_array(),
+    };
+    let mut visited = Vec::new();
+    visit_dict_codes(&dict_codes, 1, 10, &mut ctx, |r, c| {
+        assert_eq!(r, visited.len());
+        visited.push(u64::try_from(c).expect("u64"));
+    })
+    .expect("visit_dict_codes");
+    assert_eq!(visited, expected_codes[1..11]);
+    assert_eq!(dict_codes.read_at(4, &mut ctx).expect("read_at"), 3);
 }

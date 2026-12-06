@@ -371,9 +371,7 @@ impl DictEvalCache {
         let (arrow_vals, backed_by_shared_dict) = if is_str_or_bin_type(expected_dt)
             && let Some(registry) = shared_dicts
         {
-            let vbv = if let Some(existing) = registry.get_decoded(source_values)? {
-                existing
-            } else {
+            let (_, vbv) = registry.get_or_register_decoded(source_values, || {
                 let decoded = Arc::new(
                     source_values
                         .clone()
@@ -387,9 +385,8 @@ impl DictEvalCache {
                     .execute_mask(decoded.len(), ctx)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
                 let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
-                let (_, registered) = registry.register(source_values, &decoded, decoded_bytes)?;
-                registered
-            };
+                Ok((decoded, decoded_bytes))
+            })?;
             let arr = vbv
                 .as_ref()
                 .clone()

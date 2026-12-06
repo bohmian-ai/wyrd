@@ -60,6 +60,95 @@ pub(crate) type PartitionSlot<K> = Mutex<Option<PartitionInput<K>>>;
 /// Phase 2 global `COUNT(DISTINCT)` partition slot.
 pub(crate) type GlobalDistinctSlot = Mutex<Option<Vec<(usize, DistinctPartitionChunks<()>)>>>;
 
+/// Target dictionary set for cross-segment L1 same-dict pre-aggregation.
+///
+/// While consecutive segments share the exact same `(key_values, agg_values...)`
+/// dictionaries (by [`vortex::array::ArrayRef::ptr_eq`]), `dict_counts` and
+/// `active_codes` accumulate across segments and flush into
+/// `WorkerKeyState<HashedGermanStr>` **once per dictionary** instead of once
+/// per segment (collapsing repeated L2 probes, `CachedStrDict::resolve`, and
+/// `MIN`/`MAX` byte comparisons by ~50–100× on queries like `Q28`).
+pub(crate) struct PendingDictTarget {
+    /// Group-key dictionary values array.
+    pub(crate) key_values: vortex::array::ArrayRef,
+    /// Per-aggregate dictionary values (`Some(values)` for Dict-backed aggs,
+    /// `None` for `CountStar` / `CountDistinct`).
+    pub(crate) agg_values: Vec<Option<vortex::array::ArrayRef>>,
+    /// Whether all aggregates are `CountStar`.
+    pub(crate) is_count_star_only: bool,
+    /// Cumulative null-code row count across consecutive segments of this dict.
+    pub(crate) null_count: u64,
+}
+
+impl PendingDictTarget {
+    /// Returns `true` when `seg`'s key and aggregate dictionary values are
+    /// pointer-identical to this pending target.
+    fn matches(
+        &self,
+        key_values: &vortex::array::ArrayRef,
+        is_count_star_only: bool,
+        aggs: &[AggKind],
+        seg: &DecodedSegment,
+    ) -> bool {
+        if self.is_count_star_only != is_count_star_only
+            || !vortex::array::ArrayRef::ptr_eq(&self.key_values, key_values)
+        {
+            return false;
+        }
+        if is_count_star_only {
+            return true;
+        }
+        if self.agg_values.len() != aggs.len() {
+            return false;
+        }
+        for (slot, agg) in self.agg_values.iter().zip(aggs.iter()) {
+            match (slot, agg.proj_col()) {
+                (None, None) => {}
+                (Some(prev_vals), Some(proj_col)) => {
+                    let VortexColumn::Dict { values, .. } = &seg.columns[proj_col] else {
+                        return false;
+                    };
+                    if !vortex::array::ArrayRef::ptr_eq(prev_vals, values) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Captures the dictionary value handles for a new pending target.
+    fn from_segment(
+        key_values: &vortex::array::ArrayRef,
+        is_count_star_only: bool,
+        aggs: &[AggKind],
+        seg: &DecodedSegment,
+    ) -> Self {
+        let agg_values = if is_count_star_only {
+            Vec::new()
+        } else {
+            aggs.iter()
+                .map(|agg| {
+                    agg.proj_col().and_then(|proj_col| {
+                        if let VortexColumn::Dict { values, .. } = &seg.columns[proj_col] {
+                            Some(values.clone())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect()
+        };
+        Self {
+            key_values: key_values.clone(),
+            agg_values,
+            is_count_star_only,
+            null_count: 0,
+        }
+    }
+}
+
 /// Reusable per-worker segment scratch buffers hoisted across segments to avoid
 /// per-segment `Vec` allocations.
 #[derive(Default)]
@@ -82,10 +171,12 @@ pub(crate) struct SegmentScratchBufs {
     pub(crate) seen_gen: Vec<u32>,
     /// Monotonic generation counter for [`Self::seen_gen`].
     pub(crate) gen_counter: u32,
-    /// L1 per-segment dictionary code counts for `GROUP BY dict_str, COUNT(*)`.
-    pub(crate) dict_counts: Vec<u32>,
-    /// Active dictionary codes touched in the current segment.
+    /// L1 cross-segment dictionary code counts for `GROUP BY dict_str`.
+    pub(crate) dict_counts: Vec<u64>,
+    /// Active dictionary codes touched in the current pending dictionary run.
     pub(crate) active_codes: Vec<u32>,
+    /// Active cross-segment dictionary pre-aggregation target (flushed on dict switch or worker end).
+    pub(crate) pending_dict_target: Option<PendingDictTarget>,
     /// Reusable resolved same-dict runs `(key, active_idx_opt, count)` for L1 co-pre-agg.
     pub(crate) resolved_dict_runs: Vec<(HashedGermanStr, Option<usize>, u64)>,
     /// Reusable pre-resolved per-aggregate dictionary values for L1 co-pre-agg.
@@ -141,7 +232,7 @@ impl SegmentScratchBufs {
             .saturating_add(self.f64_buf.capacity() * size_of::<f64>())
             .saturating_add(self.valid_buf.capacity())
             .saturating_add(self.seen_gen.capacity() * size_of::<u32>())
-            .saturating_add(self.dict_counts.capacity() * size_of::<u32>())
+            .saturating_add(self.dict_counts.capacity() * size_of::<u64>())
             .saturating_add(self.active_codes.capacity() * size_of::<u32>())
             .saturating_add(
                 self.resolved_dict_runs.capacity()
@@ -290,6 +381,13 @@ pub(crate) struct FlushedPart<K: GroupKey> {
 }
 
 impl<K: GroupKey> FlushedPart<K> {
+    /// Clears buffered keys and accumulators while retaining vector capacities.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.accs.clear();
+    }
+
     /// Estimates heap bytes retained by this flushed chunk.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.keys.capacity() * size_of::<K>() + self.accs.capacity() * size_of::<AccSlot>()
@@ -333,6 +431,17 @@ impl<K: GroupKey> PartitionScatter<K> {
                 Vec::new()
             },
             cols,
+        }
+    }
+
+    /// Clears buffered keys, run lengths, and columns while retaining capacities
+    /// for cross-partition reuse in Phase 2.
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.keys.clear();
+        self.run_lens.clear();
+        for c in &mut self.cols {
+            c.clear();
         }
     }
 
@@ -1579,6 +1688,35 @@ pub(crate) enum WorkerState {
 }
 
 impl WorkerState {
+    /// Flushes any pending cross-segment L1 dictionary pre-aggregation accumulated
+    /// in `bufs` into `self`.
+    ///
+    /// Must be called after the worker's final segment (before `dict_cache.clear()`
+    /// and `flush_l2()`), and is automatically called on dictionary switch or
+    /// fallback to row-wise ingestion.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    pub(crate) fn flush_pending_dict_pre_agg(
+        &mut self,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        let Some(target) = bufs.pending_dict_target.take() else {
+            return Ok(());
+        };
+        let Self::GermanStr(state) = self else {
+            for &c32 in &bufs.active_codes {
+                bufs.dict_counts[c32 as usize] = 0;
+            }
+            bufs.active_codes.clear();
+            return Ok(());
+        };
+        flush_pending_dict_target_into(state, &target, aggs, scratch, bufs)
+    }
+
     /// Flushes any remaining L2 pre-aggregation tables into partitioned `flushed_parts`
     /// and releases L2 heap buffers so `allocated_bytes()` matches the handoff state.
     pub(crate) fn flush_l2(&mut self) {
@@ -1989,8 +2127,11 @@ impl WorkerState {
                 }
             }
             (Self::GermanStr(state), KeyLayout::GermanStr(schema)) => {
-                // Fast L1 dict-code pre-aggregation (both CountStar-only and Same-Dict
-                // Co-Pre-Aggregation where all aggregate inputs share the key's Dict codes!).
+                // Cross-segment L1 dict-code pre-aggregation (both CountStar-only and
+                // Same-Dict Co-Pre-Aggregation where all aggregate inputs share the key's
+                // Dict codes). Accumulates counts across consecutive segments sharing the
+                // exact same `(key_values, agg_values...)` dictionaries and flushes ONCE
+                // per dictionary instead of once per segment.
                 if state.distinct_streams.is_empty()
                     && let VortexColumn::Dict {
                         codes,
@@ -2005,15 +2146,30 @@ impl WorkerState {
                         && aggs_share_same_dict(aggs, seg, codes, *offset, codes_validity);
                     if is_count_star_only || all_same_dict {
                         let off = *offset;
-                        let hasher = scratch.hasher;
                         let dict_len = scratch.get_or_decode_str(values)?.len();
                         let max_dict = 262_144;
                         if dict_len <= max_dict {
+                            let same_target = bufs
+                                .pending_dict_target
+                                .as_ref()
+                                .is_some_and(|t| t.matches(values, is_count_star_only, aggs, seg));
+                            if !same_target {
+                                if let Some(prev) = bufs.pending_dict_target.take() {
+                                    flush_pending_dict_target_into(
+                                        state, &prev, aggs, scratch, bufs,
+                                    )?;
+                                }
+                                bufs.pending_dict_target = Some(PendingDictTarget::from_segment(
+                                    values,
+                                    is_count_star_only,
+                                    aggs,
+                                    seg,
+                                ));
+                            }
                             if bufs.dict_counts.len() < dict_len {
                                 bufs.dict_counts.resize(dict_len, 0);
                             }
-                            bufs.active_codes.clear();
-                            let mut null_count = 0u64;
+                            let mut seg_nulls = 0u64;
                             if codes_validity.all_true() {
                                 visit_dict_codes(codes, off, seg.len, scratch.ctx, |_, code| {
                                     if bufs.dict_counts[code] == 0 {
@@ -2033,70 +2189,19 @@ impl WorkerState {
                                         }
                                         bufs.dict_counts[code] += 1;
                                     } else {
-                                        null_count += 1;
+                                        seg_nulls += 1;
                                     }
                                 })?;
                             }
-                            bufs.resolved_dict_runs.clear();
-                            bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
-                            {
-                                let cached = scratch.get_or_decode_str(values)?;
-                                for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
-                                    let c = c32 as usize;
-                                    let cnt = u64::from(bufs.dict_counts[c]);
-                                    bufs.dict_counts[c] = 0;
-                                    let (gs, h) = cached.resolve(c, hasher);
-                                    bufs.resolved_dict_runs.push((
-                                        HashedGermanStr::new(gs, h),
-                                        Some(aidx),
-                                        cnt,
-                                    ));
-                                }
-                            }
-                            if null_count > 0 {
-                                let nh = hash_opt_bytes(hasher, None);
-                                bufs.resolved_dict_runs.push((
-                                    HashedGermanStr::new(GermanStr::NULL, nh),
-                                    None,
-                                    null_count,
-                                ));
-                            }
-                            if is_count_star_only {
-                                for &(hk, _, cnt) in &bufs.resolved_dict_runs {
-                                    state.ingest_count_run(
-                                        hk,
-                                        hk.hash,
-                                        cnt,
-                                        aggs,
-                                        scratch.local_dicts,
-                                        scratch.arena,
-                                    );
-                                }
-                            } else {
-                                if bufs.pre_resolved_dict_aggs.len() != aggs.len() {
-                                    bufs.pre_resolved_dict_aggs =
-                                        aggs.iter().map(PreResolvedDictAgg::new_for_kind).collect();
-                                }
-                                for (pre, kind) in
-                                    bufs.pre_resolved_dict_aggs.iter_mut().zip(aggs.iter())
-                                {
-                                    pre.refill_for_codes(kind, seg, &bufs.active_codes, scratch)?;
-                                }
-                                for &(hk, aidx_opt, cnt) in &bufs.resolved_dict_runs {
-                                    state.ingest_pre_resolved_dict_run(
-                                        (hk, hk.hash),
-                                        aidx_opt,
-                                        cnt,
-                                        aggs,
-                                        &bufs.pre_resolved_dict_aggs,
-                                        scratch.local_dicts,
-                                        scratch.arena,
-                                    );
-                                }
+                            if let Some(t) = bufs.pending_dict_target.as_mut() {
+                                t.null_count = t.null_count.saturating_add(seg_nulls);
                             }
                             return Ok(());
                         }
                     }
+                }
+                if let Some(prev) = bufs.pending_dict_target.take() {
+                    flush_pending_dict_target_into(state, &prev, aggs, scratch, bufs)?;
                 }
                 resolve_str_segment(
                     &seg.columns[schema.proj_col],
@@ -2314,6 +2419,78 @@ impl WorkerState {
         }
         Ok(())
     }
+}
+
+/// Flushes accumulated cross-segment dictionary code counts for `target` into
+/// `state`, resolving each active dictionary code and aggregate value **once
+/// per dictionary** instead of once per segment.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+fn flush_pending_dict_target_into(
+    state: &mut WorkerKeyState<HashedGermanStr>,
+    target: &PendingDictTarget,
+    aggs: &[AggKind],
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    if bufs.active_codes.is_empty() && target.null_count == 0 {
+        return Ok(());
+    }
+    let hasher = scratch.hasher;
+    bufs.resolved_dict_runs.clear();
+    bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
+    {
+        let cached = scratch.get_or_decode_str(&target.key_values)?;
+        for (aidx, &c32) in bufs.active_codes.iter().enumerate() {
+            let c = c32 as usize;
+            let cnt = bufs.dict_counts[c];
+            bufs.dict_counts[c] = 0;
+            let (gs, h) = cached.resolve(c, hasher);
+            bufs.resolved_dict_runs
+                .push((HashedGermanStr::new(gs, h), Some(aidx), cnt));
+        }
+    }
+    if target.null_count > 0 {
+        let nh = hash_opt_bytes(hasher, None);
+        bufs.resolved_dict_runs.push((
+            HashedGermanStr::new(GermanStr::NULL, nh),
+            None,
+            target.null_count,
+        ));
+    }
+    if target.is_count_star_only {
+        for &(hk, _, cnt) in &bufs.resolved_dict_runs {
+            state.ingest_count_run(hk, hk.hash, cnt, aggs, scratch.local_dicts, scratch.arena);
+        }
+    } else {
+        if bufs.pre_resolved_dict_aggs.len() != aggs.len() {
+            bufs.pre_resolved_dict_aggs =
+                aggs.iter().map(PreResolvedDictAgg::new_for_kind).collect();
+        }
+        for ((pre, kind), vals_opt) in bufs
+            .pre_resolved_dict_aggs
+            .iter_mut()
+            .zip(aggs.iter())
+            .zip(target.agg_values.iter())
+        {
+            pre.refill_for_values(kind, vals_opt.as_ref(), &bufs.active_codes, scratch)?;
+        }
+        for &(hk, aidx_opt, cnt) in &bufs.resolved_dict_runs {
+            state.ingest_pre_resolved_dict_run(
+                (hk, hk.hash),
+                aidx_opt,
+                cnt,
+                aggs,
+                &bufs.pre_resolved_dict_aggs,
+                scratch.local_dicts,
+                scratch.arena,
+            );
+        }
+    }
+    bufs.active_codes.clear();
+    Ok(())
 }
 
 /// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over

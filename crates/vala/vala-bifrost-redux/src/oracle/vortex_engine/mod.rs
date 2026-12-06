@@ -386,6 +386,19 @@ impl VortexAggregateExec {
                     }
                 }
 
+                {
+                    let mut scratch = WorkerScratch {
+                        dict_cache: &mut dict_cache,
+                        shared_dicts: &sdicts,
+                        local_dicts: &mut local_dicts,
+                        arena: &mut arena,
+                        hasher: &hasher,
+                        ctx: &mut ctx,
+                    };
+                    state
+                        .flush_pending_dict_pre_agg(&spec_w.aggs, &mut scratch, &mut bufs)
+                        .map_err(Phase1Error::from_df)?;
+                }
                 let saw_compressed = dict_cache.saw_compressed();
                 dict_cache.clear();
                 eval_cache.clear();

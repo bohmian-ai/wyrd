@@ -863,6 +863,12 @@ pub(crate) struct SharedBorrowedDictRegistry {
 /// Interior mutable state of [`SharedBorrowedDictRegistry`].
 struct BorrowedDictRegistryState {
     dicts: Vec<(VortexArrayRef, BorrowedDict)>,
+    /// Per-key single-flight gates for compressed `OnPair` unpacking so
+    /// concurrent workers never redundantly unpack the same dictionary.
+    in_flight_compressed: Vec<(VortexArrayRef, Arc<Mutex<()>>)>,
+    /// Per-key single-flight gates for full UTF-8 dictionary decoding so
+    /// concurrent workers never redundantly decompress the same `OnPair` dict.
+    in_flight_decoded: Vec<(VortexArrayRef, Arc<Mutex<()>>)>,
     mode: CompressedDictMode,
     any_compressed: bool,
     reservation: MemoryReservation,
@@ -882,6 +888,8 @@ impl SharedBorrowedDictRegistry {
             pool: Arc::clone(pool),
             inner: Mutex::new(BorrowedDictRegistryState {
                 dicts: Vec::new(),
+                in_flight_compressed: Vec::new(),
+                in_flight_decoded: Vec::new(),
                 mode: if allow_compressed_onpair {
                     CompressedDictMode::Unset
                 } else {
@@ -978,21 +986,6 @@ impl SharedBorrowedDictRegistry {
         Ok(None)
     }
 
-    /// Looks up an already-decoded string dictionary by
-    /// [`VortexArrayRef::ptr_eq`] without re-decoding.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned.
-    pub(crate) fn get_decoded(
-        &self,
-        source_values: &VortexArrayRef,
-    ) -> DataFusionResult<Option<Arc<VarBinViewArray>>> {
-        Ok(self
-            .get_decoded_with_slot(source_values)?
-            .map(|(_, existing)| existing))
-    }
-
     /// Looks up an already-registered compressed `OnPair` dictionary by
     /// [`VortexArrayRef::ptr_eq`] without constructing a new [`CompressedOnPairDict`].
     pub(crate) fn get_compressed(
@@ -1074,10 +1067,135 @@ impl SharedBorrowedDictRegistry {
             source_values.clone(),
             BorrowedDict::Compressed(Arc::clone(comp)),
         ));
+        guard
+            .in_flight_compressed
+            .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
         Ok(Some((
             u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"),
             Arc::clone(comp),
         )))
+    }
+
+    /// Single-flight lookup-or-build for a compressed `OnPair` dictionary.
+    ///
+    /// At most one concurrent worker unpacks `source_values` while peers wait on
+    /// a per-key gate (never holding the registry mutex during `build`), then
+    /// reuse the registered `Arc<CompressedOnPairDict>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `build`, [`DataFusionError::ResourcesExhausted`]
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on lock poisoning.
+    pub(crate) fn get_or_try_register_compressed(
+        &self,
+        source_values: &VortexArrayRef,
+        build: impl FnOnce() -> DataFusionResult<Option<CompressedOnPairDict>>,
+    ) -> DataFusionResult<Option<(u32, Arc<CompressedOnPairDict>)>> {
+        if !self.allow_compressed() {
+            return Ok(None);
+        }
+        let gate = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+            })?;
+            if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
+                guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+                    matches!(d, BorrowedDict::Compressed(_))
+                        && VortexArrayRef::ptr_eq(src, source_values)
+                })
+            {
+                let slot = u32::try_from(pos).map_err(|_| {
+                    DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+                })?;
+                return Ok(Some((slot, Arc::clone(existing))));
+            }
+            if matches!(
+                guard.mode,
+                CompressedDictMode::Disabled | CompressedDictMode::Mixed
+            ) {
+                return Ok(None);
+            }
+            if let Some((_, existing_gate)) = guard
+                .in_flight_compressed
+                .iter()
+                .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+            {
+                Arc::clone(existing_gate)
+            } else {
+                let g = Arc::new(Mutex::new(()));
+                guard
+                    .in_flight_compressed
+                    .push((source_values.clone(), Arc::clone(&g)));
+                g
+            }
+        };
+        let _flight = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.get_compressed(source_values)? {
+            return Ok(Some(hit));
+        }
+        if !self.allow_compressed() {
+            return Ok(None);
+        }
+        match build()? {
+            Some(comp) => self.try_register_compressed(source_values, &Arc::new(comp)),
+            None => Ok(None),
+        }
+    }
+
+    /// Single-flight lookup-or-decode for a UTF-8 `VarBinViewArray` dictionary.
+    ///
+    /// At most one concurrent worker decompresses `source_values` while peers
+    /// wait on a per-key gate (never holding the registry mutex during `decode`),
+    /// then reuse the registered `(dict_slot, Arc<VarBinViewArray>)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced by `decode`, [`DataFusionError::ResourcesExhausted`]
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on lock poisoning.
+    pub(crate) fn get_or_register_decoded(
+        &self,
+        source_values: &VortexArrayRef,
+        decode: impl FnOnce() -> DataFusionResult<(Arc<VarBinViewArray>, usize)>,
+    ) -> DataFusionResult<(u32, Arc<VarBinViewArray>)> {
+        let gate = {
+            let mut guard = self.inner.lock().map_err(|_| {
+                DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+            })?;
+            if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
+                guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+                    matches!(d, BorrowedDict::Decoded(_))
+                        && VortexArrayRef::ptr_eq(src, source_values)
+                })
+            {
+                let slot = u32::try_from(pos).map_err(|_| {
+                    DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+                })?;
+                return Ok((slot, Arc::clone(existing)));
+            }
+            if let Some((_, existing_gate)) = guard
+                .in_flight_decoded
+                .iter()
+                .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+            {
+                Arc::clone(existing_gate)
+            } else {
+                let g = Arc::new(Mutex::new(()));
+                guard
+                    .in_flight_decoded
+                    .push((source_values.clone(), Arc::clone(&g)));
+                g
+            }
+        };
+        let _flight = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.get_decoded_with_slot(source_values)? {
+            return Ok(hit);
+        }
+        let (decoded, decoded_bytes) = decode()?;
+        self.register(source_values, &decoded, decoded_bytes)
     }
 
     /// Registers a decoded `(source_values, values)` dictionary if absent (by
@@ -1136,6 +1254,9 @@ impl SharedBorrowedDictRegistry {
             source_values.clone(),
             BorrowedDict::Decoded(Arc::clone(values)),
         ));
+        guard
+            .in_flight_decoded
+            .retain(|(src, _)| !VortexArrayRef::ptr_eq(src, source_values));
         Ok((
             u32::try_from(slot).expect("slot bounded by MAX_DICT_SLOT"),
             Arc::clone(values),

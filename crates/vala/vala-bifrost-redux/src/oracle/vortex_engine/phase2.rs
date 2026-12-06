@@ -48,9 +48,9 @@ pub(crate) const PHASE2_DIRECT_THRESHOLD: usize = 32_768;
 /// complete in a single 64-way scatter pass.
 pub(crate) const PHASE2_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
 
-/// Sub-bucket count when `<= 2` scattered input columns (32 active streams fit
-/// comfortably inside L1D-TLB while 32 partitions x 32 sub-buckets = 1,024 leaves).
-pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 32;
+/// Sub-bucket count when `<= 2` scattered input columns (64-way split keeps
+/// high-cardinality leaf tables like `Q32` at `~1.08 MiB`, L2-resident on Zen 5).
+pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 64;
 
 /// Sub-bucket count when `> 2` scattered input columns (bounded TLB footprint).
 pub(crate) const PHASE2_SUB_BUCKETS_WIDE: usize = 32;
@@ -58,46 +58,69 @@ pub(crate) const PHASE2_SUB_BUCKETS_WIDE: usize = 32;
 /// SWWC stack-staging burst width (flushes 4 keys at a time per sub-bucket).
 const SWWC_BURST: usize = 4;
 
-/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging.
-const SWWC_MAX_BUCKETS: usize = 32;
+/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging
+/// (`64 × 4 × 16 B = 4 KiB` on stack).
+const SWWC_MAX_BUCKETS: usize = 64;
 
 /// Reusable scratch vectors owned by one Phase 2 output partition worker and
 /// shared across all radix partitions it processes to avoid repeated allocator
-/// churn (`mi_page_free_list_extend`).
-struct Phase2Scratch {
+/// churn (`mi_page_free_list_extend` and `sb_scattered` alloc/drop).
+struct Phase2Scratch<K: GroupKey> {
     /// Sub-bucket index buffer for columnar scatter (`0..num_buckets`).
     sb_indices: Vec<u8>,
-    /// Pre-probed group slot indices for vectorized columnar `merge_into_table`.
-    slot_indices: Vec<u32>,
     /// Single-row unpacked [`AccSlot`] scratch for `HAVING` / `StreamingTopK`.
     row_scratch: Vec<AccSlot>,
+    /// Reusable 1-pass radix sub-bucket flushed buffers (`clear()`ed per partition).
+    sb_flushed: Vec<FlushedPart<K>>,
+    /// Reusable 1-pass radix sub-bucket scatter buffers (`clear()`ed per partition).
+    sb_scattered: Vec<PartitionScatter<K>>,
 }
 
-impl Phase2Scratch {
+impl<K: GroupKey> Phase2Scratch<K> {
     /// Creates empty reusable Phase 2 scratch buffers.
     fn new(num_aggs: usize) -> Self {
         Self {
             sb_indices: Vec::new(),
-            slot_indices: Vec::new(),
             row_scratch: Vec::with_capacity(num_aggs),
+            sb_flushed: Vec::new(),
+            sb_scattered: Vec::new(),
         }
     }
 
-    /// Returns heap bytes retained by all reusable scratch vectors.
+    /// Clears and sizes `sb_flushed` and `sb_scattered` to `num_buckets` while
+    /// preserving all inner vector capacities across partitions.
+    fn prepare_sb_buffers(&mut self, num_buckets: usize, scatter_spec: &ScatterSpec) {
+        for fl in &mut self.sb_flushed {
+            fl.clear();
+        }
+        for sp in &mut self.sb_scattered {
+            sp.clear();
+        }
+        self.sb_flushed.truncate(num_buckets);
+        self.sb_scattered.truncate(num_buckets);
+        while self.sb_flushed.len() < num_buckets {
+            self.sb_flushed.push(FlushedPart {
+                keys: Vec::new(),
+                accs: Vec::new(),
+            });
+        }
+        while self.sb_scattered.len() < num_buckets {
+            self.sb_scattered.push(PartitionScatter::new(scatter_spec));
+        }
+    }
+
+    /// Returns heap bytes retained by all reusable scratch vectors (including
+    /// retained 1-pass sub-bucket capacities).
     #[inline]
     fn allocated_bytes(&self) -> usize {
         self.sb_indices
             .capacity()
             .saturating_add(
-                self.slot_indices
-                    .capacity()
-                    .saturating_mul(size_of::<u32>()),
-            )
-            .saturating_add(
                 self.row_scratch
                     .capacity()
                     .saturating_mul(size_of::<AccSlot>()),
             )
+            .saturating_add(estimate_sb_bytes(&self.sb_flushed, &self.sb_scattered))
     }
 }
 
@@ -626,7 +649,7 @@ fn run_phase2_parts<K: GroupKey>(
     decode_keys: impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let mut all_batches = Vec::new();
-    let mut scratch = Phase2Scratch::new(p2.aggs.len());
+    let mut scratch = Phase2Scratch::<K>::new(p2.aggs.len());
     tracked.sync_exact(scratch.allocated_bytes())?;
     for &p in part_indices {
         if let Some(inp) = take_slot(&parts[p])? {
@@ -648,6 +671,9 @@ fn run_phase2_parts<K: GroupKey>(
     Ok(all_batches)
 }
 
+/// Per-bucket grouped `COUNT(DISTINCT)` chunk list: `(agg_idx, chunks, total_pairs)`.
+type DistinctBucketList<K> = Vec<(usize, DistinctPartitionChunks<K>, usize)>;
+
 /// One radix bucket holding flushed, scattered, and grouped `COUNT(DISTINCT)`
 /// chunks routed by a slice of `group_hash` bits.
 struct RadixBucket<K: GroupKey> {
@@ -656,7 +682,7 @@ struct RadixBucket<K: GroupKey> {
     /// Raw scattered rows routed to this bucket.
     scattered: PartitionScatter<K>,
     /// Grouped `COUNT(DISTINCT)` chunks routed to this bucket (`(agg_idx, chunks, total_pairs)`).
-    distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
+    distinct: DistinctBucketList<K>,
 }
 
 impl<K: GroupKey> RadixBucket<K> {
@@ -685,9 +711,13 @@ fn estimate_buckets_bytes<K: GroupKey>(buckets: &[RadixBucket<K>]) -> usize {
     buckets.iter().map(RadixBucket::allocated_bytes).sum()
 }
 
-/// Scatters `flushed`, `scattered`, and `distinct` chunks into `num_buckets`
-/// power-of-two radix buckets by `(group_hash >> shift) & (num_buckets - 1)`,
-/// stream-freeing each input chunk and charging `+6%` headroom against `tracked`.
+/// Scatters `flushed`, `scattered`, and `distinct` chunks into pre-cleared
+/// `sb_flushed` and `sb_scattered` buffers (length `num_buckets`, power of two)
+/// by `(group_hash >> shift) & (num_buckets - 1)`, stream-freeing each input
+/// chunk and charging `+6%` headroom against `tracked`.
+///
+/// Returns `(sb_distinct, total_bytes_in_buckets)` where `total_bytes_in_buckets`
+/// equals `estimate_sb_bytes(sb_flushed, sb_scattered) + distinct_bytes`.
 ///
 /// # Errors
 ///
@@ -696,22 +726,24 @@ fn estimate_buckets_bytes<K: GroupKey>(buckets: &[RadixBucket<K>]) -> usize {
     clippy::too_many_arguments,
     reason = "shared radix scatter helper used by both 1-pass 64/32 and 2-pass 16x16 Phase 2"
 )]
-fn scatter_into_radix_buckets<K: GroupKey>(
+fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     mut flushed: Vec<FlushedPart<K>>,
     mut scattered: Vec<PartitionScatter<K>>,
-    mut distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
-    num_buckets: usize,
+    mut distinct: DistinctBucketList<K>,
+    sb_flushed: &mut [FlushedPart<K>],
+    sb_scattered: &mut [PartitionScatter<K>],
+    sb_indices: &mut Vec<u8>,
     shift: u32,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
-    scratch: &mut Phase2Scratch,
     mut base_bytes: usize,
     release_phase1: bool,
-) -> DataFusionResult<(Vec<RadixBucket<K>>, usize)> {
+) -> DataFusionResult<(Vec<DistinctBucketList<K>>, usize)> {
+    let num_buckets = sb_flushed.len();
+    debug_assert_eq!(num_buckets, sb_scattered.len());
     debug_assert!(num_buckets.is_power_of_two());
     let Phase2Context {
         aggs,
-        scatter_spec,
         store,
         hasher,
         phase1_res,
@@ -736,15 +768,14 @@ fn scatter_into_radix_buckets<K: GroupKey>(
     };
     let scattered_has_rle = scattered.iter().any(|s| !s.run_lens.is_empty());
 
-    let mut sb_flushed: Vec<FlushedPart<K>> = (0..num_buckets)
-        .map(|_| FlushedPart {
-            keys: Vec::with_capacity(flushed_cap),
-            accs: Vec::with_capacity(flushed_cap * num_aggs),
-        })
-        .collect();
-    let mut sb_scattered: Vec<PartitionScatter<K>> = (0..num_buckets)
-        .map(|_| {
-            let mut sp = PartitionScatter::new(scatter_spec);
+    if flushed_cap > 0 {
+        for fl in sb_flushed.iter_mut() {
+            fl.keys.reserve(flushed_cap);
+            fl.accs.reserve(flushed_cap * num_aggs);
+        }
+    }
+    if scattered_cap > 0 {
+        for sp in sb_scattered.iter_mut() {
             sp.keys.reserve(scattered_cap);
             if scattered_has_rle {
                 sp.run_lens.reserve(scattered_cap);
@@ -752,15 +783,14 @@ fn scatter_into_radix_buckets<K: GroupKey>(
             for col in &mut sp.cols {
                 col.reserve(scattered_cap);
             }
-            sp
-        })
-        .collect();
+        }
+    }
 
-    let mut sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
+    let mut sb_bytes = estimate_sb_bytes(sb_flushed, sb_scattered);
     tracked.sync(
         base_bytes
             .saturating_add(sb_bytes)
-            .saturating_add(scratch.allocated_bytes()),
+            .saturating_add(sb_indices.capacity()),
     )?;
     for chunk in flushed.drain(..) {
         let freed = chunk.allocated_bytes();
@@ -781,11 +811,11 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         } else {
             base_bytes = base_bytes.saturating_sub(freed);
         }
-        sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
+        sb_bytes = estimate_sb_bytes(sb_flushed, sb_scattered);
         tracked.sync(
             base_bytes
                 .saturating_add(sb_bytes)
-                .saturating_add(scratch.allocated_bytes()),
+                .saturating_add(sb_indices.capacity()),
         )?;
     }
 
@@ -834,12 +864,12 @@ fn scatter_into_radix_buckets<K: GroupKey>(
                     }
                 }
             } else {
-                scratch.sb_indices.clear();
-                scratch.sb_indices.reserve(sp.keys.len());
+                sb_indices.clear();
+                sb_indices.reserve(sp.keys.len());
                 tracked.sync(
                     base_bytes
                         .saturating_add(sb_bytes)
-                        .saturating_add(scratch.allocated_bytes()),
+                        .saturating_add(sb_indices.capacity()),
                 )?;
                 if num_buckets <= SWWC_MAX_BUCKETS {
                     let mut stage_k = [[init_k; SWWC_BURST]; SWWC_MAX_BUCKETS];
@@ -847,7 +877,7 @@ fn scatter_into_radix_buckets<K: GroupKey>(
                     for &k in &sp.keys {
                         let h = k.hash_key(store, hasher);
                         let sb_u8 = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
-                        scratch.sb_indices.push(sb_u8);
+                        sb_indices.push(sb_u8);
                         let sb = usize::from(sb_u8);
                         let cur = usize::from(stage_len[sb]);
                         stage_k[sb][cur] = k;
@@ -868,12 +898,12 @@ fn scatter_into_radix_buckets<K: GroupKey>(
                     for &k in &sp.keys {
                         let h = k.hash_key(store, hasher);
                         let sb = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
-                        scratch.sb_indices.push(sb);
+                        sb_indices.push(sb);
                         sb_scattered[usize::from(sb)].keys.push(k);
                     }
                 }
                 for (ci, col) in sp.cols.iter().enumerate() {
-                    col.scatter_by_indices(&scratch.sb_indices, &mut sb_scattered, ci);
+                    col.scatter_by_indices(sb_indices, sb_scattered, ci);
                 }
             }
         }
@@ -883,17 +913,17 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         } else {
             base_bytes = base_bytes.saturating_sub(freed);
         }
-        sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
+        sb_bytes = estimate_sb_bytes(sb_flushed, sb_scattered);
         tracked.sync(
             base_bytes
                 .saturating_add(sb_bytes)
-                .saturating_add(scratch.allocated_bytes()),
+                .saturating_add(sb_indices.capacity()),
         )?;
     }
     tracked.sync(
         base_bytes
             .saturating_add(sb_bytes)
-            .saturating_add(scratch.allocated_bytes()),
+            .saturating_add(sb_indices.capacity()),
     )?;
 
     let mut sb_distinct: Vec<Vec<(usize, DistinctPartitionChunks<K>, usize)>> =
@@ -909,7 +939,7 @@ fn scatter_into_radix_buckets<K: GroupKey>(
             tracked,
             base_bytes
                 .saturating_add(sb_bytes)
-                .saturating_add(scratch.allocated_bytes()),
+                .saturating_add(sb_indices.capacity()),
             p1_opt,
         )?;
         if !release_phase1 {
@@ -923,6 +953,62 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         }
     }
 
+    tracked.sync(
+        base_bytes
+            .saturating_add(sb_bytes)
+            .saturating_add(sb_indices.capacity()),
+    )?;
+    Ok((sb_distinct, sb_bytes))
+}
+
+/// Grouped Phase 2 input chunks and radix pass parameters for owned-bucket scatter.
+struct RadixScatterInput<K: GroupKey> {
+    flushed: Vec<FlushedPart<K>>,
+    scattered: Vec<PartitionScatter<K>>,
+    distinct: DistinctBucketList<K>,
+    num_buckets: usize,
+    shift: u32,
+    base_bytes: usize,
+    release_phase1: bool,
+}
+
+/// Scatters `input` chunks into freshly owned `RadixBucket`s (used by the rare
+/// 2-pass `16 -> 16` path so mid-buckets stream-free as each mid-bucket is processed).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if memory reservation hits the task pool limit.
+fn scatter_into_owned_buckets<K: GroupKey>(
+    input: RadixScatterInput<K>,
+    p2: &Phase2Context<'_>,
+    tracked: &mut TrackedReservation,
+    scratch: &mut Phase2Scratch<K>,
+) -> DataFusionResult<(Vec<RadixBucket<K>>, usize)> {
+    let mut sb_flushed: Vec<FlushedPart<K>> = (0..input.num_buckets)
+        .map(|_| FlushedPart {
+            keys: Vec::new(),
+            accs: Vec::new(),
+        })
+        .collect();
+    let mut sb_scattered: Vec<PartitionScatter<K>> = (0..input.num_buckets)
+        .map(|_| PartitionScatter::new(p2.scatter_spec))
+        .collect();
+    let scratch_other = scratch
+        .allocated_bytes()
+        .saturating_sub(scratch.sb_indices.capacity());
+    let (sb_distinct, _) = scatter_into_radix_buckets_in_place(
+        input.flushed,
+        input.scattered,
+        input.distinct,
+        &mut sb_flushed,
+        &mut sb_scattered,
+        &mut scratch.sb_indices,
+        input.shift,
+        p2,
+        tracked,
+        input.base_bytes.saturating_add(scratch_other),
+        input.release_phase1,
+    )?;
     let buckets: Vec<RadixBucket<K>> = sb_flushed
         .into_iter()
         .zip(sb_scattered)
@@ -934,12 +1020,11 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         })
         .collect();
     let actual_bytes = estimate_buckets_bytes(&buckets);
-    tracked.sync(base_bytes.saturating_add(actual_bytes))?;
     Ok((buckets, actual_bytes))
 }
 
-/// Probes one L2-resident leaf [`RadixBucket`] into the reused `p2_table` and
-/// emits its groups into `topk_heap` or `out_batches`.
+/// Probes one L2-resident leaf bucket into the reused `p2_table` and emits its
+/// groups into `topk_heap` or `out_batches`.
 ///
 /// # Errors
 ///
@@ -950,14 +1035,16 @@ fn scatter_into_radix_buckets<K: GroupKey>(
     reason = "shared leaf bucket processor for 1-pass 64/32 and 2-pass 16x16 Phase 2"
 )]
 fn process_leaf_bucket<K: GroupKey>(
-    bucket: RadixBucket<K>,
+    flushed: &FlushedPart<K>,
+    scattered: &PartitionScatter<K>,
+    distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
     p2_table: &mut Phase2Table<K>,
     topk_heap: &mut Option<StreamingTopK<Option<K>>>,
     out_batches: &mut Vec<RecordBatch>,
-    scratch: &mut Phase2Scratch,
+    row_scratch: &mut Vec<AccSlot>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
-    outer_bytes: &mut usize,
+    retained_bytes: usize,
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<()> {
@@ -970,48 +1057,32 @@ fn process_leaf_bucket<K: GroupKey>(
         output_schema,
         ..
     } = *p2;
-    let bucket_bytes = bucket.allocated_bytes();
-    if bucket.is_empty() {
-        *outer_bytes = outer_bytes.saturating_sub(bucket_bytes);
+    if flushed.keys.is_empty() && scattered.keys.is_empty() && distinct.is_empty() {
         return Ok(());
     }
     p2_table.clear();
-    let flushed_vec = if bucket.flushed.keys.is_empty() {
-        Vec::new()
-    } else {
-        vec![bucket.flushed]
-    };
-    let scattered_vec = if bucket.scattered.keys.is_empty() {
-        Vec::new()
-    } else {
-        vec![bucket.scattered]
-    };
     let topk_bytes = topk_heap.as_ref().map_or(0, StreamingTopK::allocated_bytes);
-    let merge_base = outer_bytes.saturating_add(topk_bytes);
-    merge_into_table(
-        p2_table,
-        flushed_vec,
-        scattered_vec,
-        scratch,
-        p2,
-        tracked,
-        merge_base,
-        false,
-    )?;
-    if !bucket.distinct.is_empty() {
-        apply_distinct_into_table(
+    let merge_base = retained_bytes.saturating_add(topk_bytes);
+    let mut prev_alloc = p2_table.allocated_bytes();
+    if !flushed.keys.is_empty() {
+        merge_flushed_chunk(p2_table, flushed, p2, tracked, merge_base, &mut prev_alloc)?;
+    }
+    if !scattered.keys.is_empty() {
+        merge_scattered_chunk(
             p2_table,
-            bucket.distinct,
+            scattered,
             p2,
             tracked,
-            merge_base.saturating_add(scratch.allocated_bytes()),
-            false,
+            merge_base,
+            &mut prev_alloc,
         )?;
     }
-    *outer_bytes = outer_bytes.saturating_sub(bucket_bytes);
-    let p2_base = outer_bytes
-        .saturating_add(p2_table.allocated_bytes())
-        .saturating_add(scratch.allocated_bytes());
+    let distinct_bytes: usize = distinct.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+    if !distinct.is_empty() {
+        apply_distinct_into_table(p2_table, distinct, p2, tracked, merge_base, false)?;
+    }
+    let retained_after_distinct = retained_bytes.saturating_sub(distinct_bytes);
+    let p2_base = retained_after_distinct.saturating_add(p2_table.allocated_bytes());
     tracked.sync(p2_base.saturating_add(topk_bytes))?;
 
     let stride = p2_table.word_layout.stride;
@@ -1028,15 +1099,13 @@ fn process_leaf_bucket<K: GroupKey>(
             {
                 continue;
             }
-            p2_table
-                .word_layout
-                .unpack_group(gw, aggs, &mut scratch.row_scratch);
-            if !having.is_empty() && !matches_all_having(having, &scratch.row_scratch, aggs) {
+            p2_table.word_layout.unpack_group(gw, aggs, row_scratch);
+            if !having.is_empty() && !matches_all_having(having, row_scratch, aggs) {
                 continue;
             }
             heap.push_candidate(
                 Some(k),
-                &scratch.row_scratch,
+                row_scratch,
                 num_key_cols,
                 aggs,
                 |ci| key_sort_val(Some(k), ci),
@@ -1078,12 +1147,10 @@ fn process_leaf_bucket<K: GroupKey>(
             } else {
                 &[]
             };
-            p2_table
-                .word_layout
-                .unpack_group(gw, aggs, &mut scratch.row_scratch);
-            if matches_all_having(having, &scratch.row_scratch, aggs) {
+            p2_table.word_layout.unpack_group(gw, aggs, row_scratch);
+            if matches_all_having(having, row_scratch, aggs) {
                 kept_keys.push(Some(k));
-                kept_accs.extend_from_slice(&scratch.row_scratch);
+                kept_accs.extend_from_slice(row_scratch);
             }
         }
         let kept_bytes = kept_keys.capacity() * size_of::<Option<K>>()
@@ -1128,7 +1195,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
-    let mut scratch = Phase2Scratch::new(p2.aggs.len());
+    let mut scratch = Phase2Scratch::<K>::new(p2.aggs.len());
     tracked.sync_exact(scratch.allocated_bytes())?;
     let res = execute_phase2_partition_inner(
         inp,
@@ -1155,7 +1222,7 @@ fn execute_phase2_partition_inner<K: GroupKey>(
     mut inp: PartitionInput<K>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
-    scratch: &mut Phase2Scratch,
+    scratch: &mut Phase2Scratch<K>,
     direct_threshold: usize,
     two_level_threshold: usize,
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
@@ -1200,19 +1267,15 @@ fn execute_phase2_partition_inner<K: GroupKey>(
     // Direct path for small partitions: single L2-resident table.
     if total_rows <= direct_threshold {
         let mut p2_table = Phase2Table::with_capacity(total_rows.min(16_384), aggs);
-        tracked.sync(
-            p2_table
-                .allocated_bytes()
-                .saturating_add(scratch.allocated_bytes()),
-        )?;
+        let scratch_bytes = scratch.allocated_bytes();
+        tracked.sync(p2_table.allocated_bytes().saturating_add(scratch_bytes))?;
         merge_into_table(
             &mut p2_table,
             inp.flushed,
             inp.scattered,
-            scratch,
             p2,
             tracked,
-            0,
+            scratch_bytes,
             true,
         )?;
         apply_distinct_into_table(
@@ -1220,12 +1283,10 @@ fn execute_phase2_partition_inner<K: GroupKey>(
             inp.distinct,
             p2,
             tracked,
-            scratch.allocated_bytes(),
+            scratch_bytes,
             true,
         )?;
-        let base_bytes = p2_table
-            .allocated_bytes()
-            .saturating_add(scratch.allocated_bytes());
+        let base_bytes = p2_table.allocated_bytes().saturating_add(scratch_bytes);
         let res = emit_partition_results(
             p2_table.keys,
             p2_table.acc_words,
@@ -1270,17 +1331,19 @@ fn execute_phase2_partition_inner<K: GroupKey>(
         // Adaptive 2-pass `16 -> 16` radix split (256 leaf buckets, 16 TLB entries/pass):
         // Pass 1 scatters by `(h >> PHASE2_RADIX_SHIFT) & 15`, stream-freeing Phase 1 chunks.
         let topk_init = topk_heap.as_ref().map_or(0, StreamingTopK::allocated_bytes);
-        let (mid_buckets, mut mid_bytes) = scatter_into_radix_buckets(
-            inp.flushed,
-            inp.scattered,
-            inp.distinct,
-            PHASE2_TWO_LEVEL_FANOUT,
-            PHASE2_RADIX_SHIFT,
+        let (mid_buckets, mut mid_bytes) = scatter_into_owned_buckets(
+            RadixScatterInput {
+                flushed: inp.flushed,
+                scattered: inp.scattered,
+                distinct: inp.distinct,
+                num_buckets: PHASE2_TWO_LEVEL_FANOUT,
+                shift: PHASE2_RADIX_SHIFT,
+                base_bytes: topk_init,
+                release_phase1: true,
+            },
             p2,
             tracked,
             scratch,
-            topk_init,
-            true,
         )?;
         // Pass 2 scatters each mid-bucket by `(h >> PHASE2_PASS2_SHIFT) & 15` into
         // 16 L2-resident leaf buckets, stream-freeing each mid-bucket and leaf immediately.
@@ -1304,17 +1367,19 @@ fn execute_phase2_partition_inner<K: GroupKey>(
             } else {
                 vec![mid.scattered]
             };
-            let (leaf_buckets, leaf_bytes) = scatter_into_radix_buckets(
-                mid_flushed,
-                mid_scattered,
-                mid.distinct,
-                PHASE2_TWO_LEVEL_FANOUT,
-                PHASE2_PASS2_SHIFT,
+            let (leaf_buckets, leaf_bytes) = scatter_into_owned_buckets(
+                RadixScatterInput {
+                    flushed: mid_flushed,
+                    scattered: mid_scattered,
+                    distinct: mid.distinct,
+                    num_buckets: PHASE2_TWO_LEVEL_FANOUT,
+                    shift: PHASE2_PASS2_SHIFT,
+                    base_bytes: pass2_base,
+                    release_phase1: false,
+                },
                 p2,
                 tracked,
                 scratch,
-                pass2_base,
-                false,
             )?;
             mid_bytes = mid_bytes.saturating_sub(mid_chunk_bytes);
             let mut outer_bytes = mid_bytes.saturating_add(leaf_bytes);
@@ -1325,53 +1390,81 @@ fn execute_phase2_partition_inner<K: GroupKey>(
                     .saturating_add(topk_bytes),
             )?;
             for leaf in leaf_buckets {
+                let leaf_bytes_this = leaf.allocated_bytes();
+                let retained = outer_bytes.saturating_add(scratch.allocated_bytes());
                 process_leaf_bucket(
-                    leaf,
+                    &leaf.flushed,
+                    &leaf.scattered,
+                    leaf.distinct,
                     &mut p2_table,
                     &mut topk_heap,
                     &mut out_batches,
-                    scratch,
+                    &mut scratch.row_scratch,
                     p2,
                     tracked,
-                    &mut outer_bytes,
+                    retained,
                     key_sort_val,
                     decode_keys,
                 )?;
+                drop(leaf.flushed);
+                drop(leaf.scattered);
+                outer_bytes = outer_bytes.saturating_sub(leaf_bytes_this);
             }
         }
     } else {
-        // 1-pass TLB-safe 32-way sub-buckets (32 partitions x 32 sub-buckets = 1,024 leaves).
+        // 1-pass L2-resident 64/32-way sub-buckets reusing `scratch.sb_flushed`
+        // and `scratch.sb_scattered` across partitions (zero per-partition alloc/free).
         let num_sb = if scatter_spec.num_cols() <= 2 {
             PHASE2_SUB_BUCKETS_NARROW
         } else {
             PHASE2_SUB_BUCKETS_WIDE
         };
+        scratch.prepare_sb_buffers(num_sb, scatter_spec);
         let topk_init = topk_heap.as_ref().map_or(0, StreamingTopK::allocated_bytes);
-        let (buckets, mut sb_bytes) = scatter_into_radix_buckets(
+        let row_scratch_bytes = scratch
+            .row_scratch
+            .capacity()
+            .saturating_mul(size_of::<AccSlot>());
+        let (sb_distinct, _sb_bytes) = scatter_into_radix_buckets_in_place(
             inp.flushed,
             inp.scattered,
             inp.distinct,
-            num_sb,
+            &mut scratch.sb_flushed,
+            &mut scratch.sb_scattered,
+            &mut scratch.sb_indices,
             PHASE2_RADIX_SHIFT,
             p2,
             tracked,
-            scratch,
-            topk_init,
+            topk_init.saturating_add(row_scratch_bytes),
             true,
         )?;
-        for bucket in buckets {
+        let mut dist_bytes: usize = sb_distinct
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(|(_, d, _)| d.allocated_bytes())
+            .sum();
+        for (sb, dist) in sb_distinct.into_iter().enumerate() {
+            let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+            let retained = scratch.allocated_bytes().saturating_add(dist_bytes);
+            let fl = &scratch.sb_flushed[sb];
+            let sp = &scratch.sb_scattered[sb];
             process_leaf_bucket(
-                bucket,
+                fl,
+                sp,
+                dist,
                 &mut p2_table,
                 &mut topk_heap,
                 &mut out_batches,
-                scratch,
+                &mut scratch.row_scratch,
                 p2,
                 tracked,
-                &mut sb_bytes,
+                retained,
                 key_sort_val,
                 decode_keys,
             )?;
+            scratch.sb_flushed[sb].clear();
+            scratch.sb_scattered[sb].clear();
+            dist_bytes = dist_bytes.saturating_sub(this_dist_bytes);
         }
     }
 
@@ -1469,205 +1562,209 @@ fn apply_distinct_into_table<K: GroupKey>(
     Ok(())
 }
 
-/// Merges flushed and raw scattered chunks into `p2_table` using a zero-allocation
-/// `[u64; PREFETCH_DIST]` hash ring buffer for software prefetching.
-///
-/// Charges `p2_table` growth incrementally on group insertion and releases Phase 1
-/// chunk reservations as drained chunks drop when `release_phase1` is `true`.
+/// Merges one pre-aggregated [`FlushedPart`] into `p2_table` using a
+/// zero-allocation `[u64; PREFETCH_DIST]` hash ring buffer.
 ///
 /// # Errors
 ///
-/// Returns a [`datafusion::common::DataFusionError`] if incremental memory
-/// reservation hits the task memory pool limit.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Phase 2 table merge reusing worker slot_indices scratch for columnar updates"
-)]
-fn merge_into_table<K: GroupKey>(
+/// Returns a [`DataFusionError`] if incremental memory reservation hits the
+/// task memory pool limit.
+fn merge_flushed_chunk<K: GroupKey>(
     p2_table: &mut Phase2Table<K>,
-    mut flushed: Vec<FlushedPart<K>>,
-    mut scattered: Vec<PartitionScatter<K>>,
-    scratch: &mut Phase2Scratch,
+    chunk: &FlushedPart<K>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
     base_bytes: usize,
-    release_phase1: bool,
+    prev_alloc: &mut usize,
 ) -> DataFusionResult<()> {
     let Phase2Context {
         aggs,
-        scatter_spec,
         store,
         hasher,
-        phase1_res,
         ..
     } = *p2;
     let num_aggs = aggs.len();
     let stride = p2_table.word_layout.stride;
     let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
     let mut ring = [0u64; PREFETCH_DIST];
-    let mut prev_alloc = p2_table
-        .allocated_bytes()
-        .saturating_add(scratch.allocated_bytes());
-
-    // 1. Merge pre-aggregated flushed chunks.
-    for chunk in flushed.drain(..) {
-        let freed = chunk.allocated_bytes();
-        let len = chunk.keys.len();
-        let prime = len.min(PREFETCH_DIST);
-        for (slot_i, &k) in chunk.keys[..prime].iter().enumerate() {
-            let h = k.hash_key(store, hasher);
-            ring[slot_i] = h;
-            p2_table.table.prefetch(table_hash(h));
+    let len = chunk.keys.len();
+    let prime = len.min(PREFETCH_DIST);
+    for (slot_i, &k) in chunk.keys[..prime].iter().enumerate() {
+        let h = k.hash_key(store, hasher);
+        ring[slot_i] = h;
+        p2_table.table.prefetch(table_hash(h));
+    }
+    for i in 0..len {
+        let h = ring[i % PREFETCH_DIST];
+        let ahead = i + PREFETCH_DIST;
+        if ahead < len {
+            let ah = chunk.keys[ahead].hash_key(store, hasher);
+            ring[ahead % PREFETCH_DIST] = ah;
+            p2_table.table.prefetch(table_hash(ah));
+            prefetch_slice_element(&chunk.keys, ahead);
         }
+        let k = chunk.keys[i];
+        let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
+        if inserted && p2_table.keys.len().is_multiple_of(1024) {
+            let cur_alloc = p2_table.allocated_bytes();
+            if cur_alloc > *prev_alloc {
+                *prev_alloc = cur_alloc;
+                tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+            }
+        }
+        if is_single_count_star {
+            p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(chunk.accs[i].lo);
+        } else if num_aggs > 0 {
+            let gw = &mut p2_table.acc_words[slot * stride..(slot + 1) * stride];
+            let src_base = i * num_aggs;
+            for (ai, kind) in aggs.iter().enumerate() {
+                let off = p2_table.word_layout.offsets[ai];
+                AccWordLayout::merge_slot(gw, off, kind, chunk.accs[src_base + ai], store);
+            }
+        }
+    }
+    let cur_alloc = p2_table.allocated_bytes();
+    if cur_alloc > *prev_alloc {
+        *prev_alloc = cur_alloc;
+        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+    }
+    Ok(())
+}
+
+/// Merges one raw [`PartitionScatter`] into `p2_table` using inline 1-word
+/// updates for single-`CountStar` and inline row-wise [`AccWordLayout::update_from_scatter`]
+/// right after `probe_or_insert` (preserving L1D locality on `acc_words`).
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if incremental memory reservation hits the
+/// task memory pool limit.
+fn merge_scattered_chunk<K: GroupKey>(
+    p2_table: &mut Phase2Table<K>,
+    sp: &PartitionScatter<K>,
+    p2: &Phase2Context<'_>,
+    tracked: &mut TrackedReservation,
+    base_bytes: usize,
+    prev_alloc: &mut usize,
+) -> DataFusionResult<()> {
+    let Phase2Context {
+        aggs,
+        scatter_spec,
+        store,
+        hasher,
+        ..
+    } = *p2;
+    let num_aggs = aggs.len();
+    let stride = p2_table.word_layout.stride;
+    let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
+    let mut ring = [0u64; PREFETCH_DIST];
+    let has_rle = !sp.run_lens.is_empty();
+    let len = sp.keys.len();
+    let prime = len.min(PREFETCH_DIST);
+    for (slot_i, &k) in sp.keys[..prime].iter().enumerate() {
+        let h = k.hash_key(store, hasher);
+        ring[slot_i] = h;
+        p2_table.table.prefetch(table_hash(h));
+    }
+    if is_single_count_star {
         for i in 0..len {
             let h = ring[i % PREFETCH_DIST];
             let ahead = i + PREFETCH_DIST;
             if ahead < len {
-                let ah = chunk.keys[ahead].hash_key(store, hasher);
+                let ah = sp.keys[ahead].hash_key(store, hasher);
                 ring[ahead % PREFETCH_DIST] = ah;
                 p2_table.table.prefetch(table_hash(ah));
-                prefetch_slice_element(&chunk.keys, ahead);
+                prefetch_slice_element(&sp.keys, ahead);
             }
-            let k = chunk.keys[i];
+            let k = sp.keys[i];
             let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
             if inserted && p2_table.keys.len().is_multiple_of(1024) {
-                let cur_alloc = p2_table
-                    .allocated_bytes()
-                    .saturating_add(scratch.allocated_bytes());
-                if cur_alloc > prev_alloc {
-                    prev_alloc = cur_alloc;
+                let cur_alloc = p2_table.allocated_bytes();
+                if cur_alloc > *prev_alloc {
+                    *prev_alloc = cur_alloc;
                     tracked.sync(base_bytes.saturating_add(cur_alloc))?;
                 }
             }
-            if is_single_count_star {
-                p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(chunk.accs[i].lo);
-            } else if num_aggs > 0 {
-                let gw = &mut p2_table.acc_words[slot * stride..(slot + 1) * stride];
-                let src_base = i * num_aggs;
-                for (ai, kind) in aggs.iter().enumerate() {
-                    let off = p2_table.word_layout.offsets[ai];
-                    AccWordLayout::merge_slot(gw, off, kind, chunk.accs[src_base + ai], store);
+            let rl = if has_rle {
+                u64::from(sp.run_lens[i])
+            } else {
+                1
+            };
+            p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(rl);
+        }
+    } else {
+        for i in 0..len {
+            let h = ring[i % PREFETCH_DIST];
+            let ahead = i + PREFETCH_DIST;
+            if ahead < len {
+                let ah = sp.keys[ahead].hash_key(store, hasher);
+                ring[ahead % PREFETCH_DIST] = ah;
+                p2_table.table.prefetch(table_hash(ah));
+                prefetch_slice_element(&sp.keys, ahead);
+            }
+            let k = sp.keys[i];
+            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
+            if inserted && p2_table.keys.len().is_multiple_of(1024) {
+                let cur_alloc = p2_table.allocated_bytes();
+                if cur_alloc > *prev_alloc {
+                    *prev_alloc = cur_alloc;
+                    tracked.sync(base_bytes.saturating_add(cur_alloc))?;
                 }
             }
-        }
-        let cur_alloc = p2_table
-            .allocated_bytes()
-            .saturating_add(scratch.allocated_bytes());
-        if cur_alloc > prev_alloc {
-            prev_alloc = cur_alloc;
-            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
-        }
-        drop(chunk);
-        if release_phase1 {
-            phase1_res.release(freed);
-        }
-    }
-
-    // 2. Merge raw scattered chunks (stream-freed on drop), using inline 1-word
-    //    update for single-`CountStar` and vectorized columnar updates otherwise.
-    for sp in scattered.drain(..) {
-        let freed = sp.allocated_bytes();
-        let has_rle = !sp.run_lens.is_empty();
-        let len = sp.keys.len();
-        let prime = len.min(PREFETCH_DIST);
-        for (slot_i, &k) in sp.keys[..prime].iter().enumerate() {
-            let h = k.hash_key(store, hasher);
-            ring[slot_i] = h;
-            p2_table.table.prefetch(table_hash(h));
-        }
-        if is_single_count_star {
-            for i in 0..len {
-                let h = ring[i % PREFETCH_DIST];
-                let ahead = i + PREFETCH_DIST;
-                if ahead < len {
-                    let ah = sp.keys[ahead].hash_key(store, hasher);
-                    ring[ahead % PREFETCH_DIST] = ah;
-                    p2_table.table.prefetch(table_hash(ah));
-                    prefetch_slice_element(&sp.keys, ahead);
-                }
-                let k = sp.keys[i];
-                let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
-                if inserted && p2_table.keys.len().is_multiple_of(1024) {
-                    let cur_alloc = p2_table
-                        .allocated_bytes()
-                        .saturating_add(scratch.allocated_bytes());
-                    if cur_alloc > prev_alloc {
-                        prev_alloc = cur_alloc;
-                        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
-                    }
-                }
+            if num_aggs > 0 {
                 let rl = if has_rle {
                     u64::from(sp.run_lens[i])
                 } else {
                     1
                 };
-                p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(rl);
-            }
-        } else {
-            scratch.slot_indices.clear();
-            if num_aggs > 0 {
-                scratch.slot_indices.reserve(len);
-                let cur_alloc = p2_table
-                    .allocated_bytes()
-                    .saturating_add(scratch.allocated_bytes());
-                if cur_alloc > prev_alloc {
-                    prev_alloc = cur_alloc;
-                    tracked.sync(base_bytes.saturating_add(cur_alloc))?;
-                }
-            }
-            for i in 0..len {
-                let h = ring[i % PREFETCH_DIST];
-                let ahead = i + PREFETCH_DIST;
-                if ahead < len {
-                    let ah = sp.keys[ahead].hash_key(store, hasher);
-                    ring[ahead % PREFETCH_DIST] = ah;
-                    p2_table.table.prefetch(table_hash(ah));
-                    prefetch_slice_element(&sp.keys, ahead);
-                }
-                let k = sp.keys[i];
-                let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
-                if inserted && p2_table.keys.len().is_multiple_of(1024) {
-                    let cur_alloc = p2_table
-                        .allocated_bytes()
-                        .saturating_add(scratch.allocated_bytes());
-                    if cur_alloc > prev_alloc {
-                        prev_alloc = cur_alloc;
-                        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
-                    }
-                }
-                if num_aggs > 0 {
-                    scratch
-                        .slot_indices
-                        .push(u32::try_from(slot).expect("partition slot fits in u32"));
-                }
-            }
-            if num_aggs > 0 {
+                let gw = &mut p2_table.acc_words[slot * stride..(slot + 1) * stride];
                 for (ai, kind) in aggs.iter().enumerate() {
                     let off = p2_table.word_layout.offsets[ai];
                     let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
-                    AccWordLayout::update_column_from_scatter(
-                        &mut p2_table.acc_words,
-                        stride,
-                        off,
-                        kind,
-                        col,
-                        &scratch.slot_indices,
-                        &sp.run_lens,
-                        store,
-                    );
+                    AccWordLayout::update_from_scatter(gw, off, kind, col, i, rl, store);
                 }
             }
         }
-        let cur_alloc = p2_table
-            .allocated_bytes()
-            .saturating_add(scratch.allocated_bytes());
-        if cur_alloc > prev_alloc {
-            prev_alloc = cur_alloc;
-            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+    }
+    let cur_alloc = p2_table.allocated_bytes();
+    if cur_alloc > *prev_alloc {
+        *prev_alloc = cur_alloc;
+        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+    }
+    Ok(())
+}
+
+/// Merges flushed and raw scattered chunks into `p2_table`, stream-freeing
+/// drained chunks and releasing Phase 1 reservations when `release_phase1` is `true`.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::common::DataFusionError`] if incremental memory
+/// reservation hits the task memory pool limit.
+fn merge_into_table<K: GroupKey>(
+    p2_table: &mut Phase2Table<K>,
+    mut flushed: Vec<FlushedPart<K>>,
+    mut scattered: Vec<PartitionScatter<K>>,
+    p2: &Phase2Context<'_>,
+    tracked: &mut TrackedReservation,
+    base_bytes: usize,
+    release_phase1: bool,
+) -> DataFusionResult<()> {
+    let mut prev_alloc = p2_table.allocated_bytes();
+    for chunk in flushed.drain(..) {
+        let freed = chunk.allocated_bytes();
+        merge_flushed_chunk(p2_table, &chunk, p2, tracked, base_bytes, &mut prev_alloc)?;
+        drop(chunk);
+        if release_phase1 {
+            p2.phase1_res.release(freed);
         }
+    }
+    for sp in scattered.drain(..) {
+        let freed = sp.allocated_bytes();
+        merge_scattered_chunk(p2_table, &sp, p2, tracked, base_bytes, &mut prev_alloc)?;
         drop(sp);
         if release_phase1 {
-            phase1_res.release(freed);
+            p2.phase1_res.release(freed);
         }
     }
     Ok(())

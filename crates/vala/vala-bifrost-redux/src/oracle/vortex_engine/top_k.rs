@@ -1,26 +1,20 @@
-//! Streaming Top-K heap and output [`RecordBatch`] emission for both `Final`
-//! and `Partial` aggregate schemas.
+//! Streaming Top-K candidate ordering and bounded selection.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
 
-use arrow::array::ArrayRef;
-use arrow::datatypes::{DataType, SchemaRef};
-use arrow::record_batch::RecordBatch;
-use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use arrow::datatypes::DataType;
+use datafusion::error::Result as DataFusionResult;
 
-use super::agg_state::{AccSlot, AccWordLayout, AggKind, AggregateOutputMode, emit_agg_arrays};
+use super::agg_state::{AccSlot, AccWordLayout, AggKind};
 use super::german_str::{GermanStr, StrStore};
 use super::key_layout::KeyLayout;
-use super::phase1::TrackedReservation;
+use super::memory::TrackedReservation;
 
 /// Maximum `LIMIT K` that uses the bounded streaming heap; larger limits use
 /// `select_nth_unstable_by`.
 pub(crate) const TOP_K_HEAP_LIMIT: usize = 1024;
-
-/// Output `RecordBatch` row count when streaming un-truncated groups.
-pub(crate) const OUTPUT_BATCH_ROWS: usize = 8192;
 
 /// Sort specification for one column inside a pushed-down `SortExec(fetch = K)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,9 +197,13 @@ fn cmp_opt<T>(
 /// Entry stored inside [`StreamingTopK`], ordered so the **worst** kept entry
 /// sits at the top of the max-heap for O(1) rejection.
 struct HeapEntry<K> {
+    /// Materialized sort-column values in `sort_cols` order.
     sort_vals: Vec<SortKeyVal>,
+    /// Shared sort-column ordering specification used by `Ord`.
     sort_cols: Arc<[TopKSortCol]>,
+    /// Retained group key.
     key: K,
+    /// Retained finalized accumulator slots for this group.
     slots: Vec<AccSlot>,
 }
 
@@ -543,19 +541,29 @@ impl FastNumericGate {
 /// single register comparison via [`FastNumericGate`] when sorting on a numeric
 /// aggregate, or compared via borrowed [`BorrowedSortVal`] against `heap.peek()`
 /// before cloning `slots` or materializing owned [`SortKeyVal`]s.
-pub(crate) struct StreamingTopK<K> {
+pub(crate) struct StreamingTopK<'a, K> {
+    /// Maximum number of groups retained by this selector.
     limit: usize,
+    /// Number of leading key columns in the aggregate output schema.
+    num_key_cols: usize,
+    /// Borrowed aggregate kinds aligned with candidate `AccSlot` slices.
+    aggs: &'a [AggKind],
+    /// Ordered sort-column specifications.
     sort_cols: Arc<[TopKSortCol]>,
+    /// Zero-allocation primary-column threshold gate when sorting on a numeric aggregate.
     fast_gate: FastNumericGate,
+    /// Bounded max-heap (worst kept entry on top) used when `limit <= TOP_K_HEAP_LIMIT`.
     heap: BinaryHeap<HeapEntry<K>>,
+    /// Unbounded staging buffer used when `limit > TOP_K_HEAP_LIMIT`.
     overflow: Vec<HeapEntry<K>>,
+    /// Heap bytes owned by entries currently held in `heap` or `overflow`.
     retained_bytes: usize,
 }
 
-impl<K> StreamingTopK<K> {
+impl<'a, K> StreamingTopK<'a, K> {
     /// Creates a new [`StreamingTopK`] selector for `spec`.
     #[must_use]
-    pub(crate) fn new(spec: &TopKSpec, num_key_cols: usize, aggs: &[AggKind]) -> Self {
+    pub(crate) fn new(spec: &TopKSpec, num_key_cols: usize, aggs: &'a [AggKind]) -> Self {
         let cap = if spec.limit <= TOP_K_HEAP_LIMIT {
             spec.limit.saturating_add(1)
         } else {
@@ -563,6 +571,8 @@ impl<K> StreamingTopK<K> {
         };
         Self {
             limit: spec.limit,
+            num_key_cols,
+            aggs,
             sort_cols: Arc::from(spec.sort_cols.as_slice()),
             fast_gate: FastNumericGate::new(spec, num_key_cols, aggs),
             heap: BinaryHeap::with_capacity(cap),
@@ -626,17 +636,11 @@ impl<K> StreamingTopK<K> {
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] if `tracked` hits the pool limit.
     #[inline]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "zero-allocation Top-K admission with live memory pool accounting"
-    )]
-    pub(crate) fn push_candidate<'a>(
+    pub(crate) fn push_candidate<'b>(
         &mut self,
         key: K,
         slots: &[AccSlot],
-        num_key_cols: usize,
-        aggs: &[AggKind],
-        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'a>,
+        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'b>,
         store: &StrStore<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
@@ -651,8 +655,13 @@ impl<K> StreamingTopK<K> {
             if let Some(worst) = self.heap.peek() {
                 let mut ord = Ordering::Equal;
                 for (sc, worst_val) in self.sort_cols.iter().zip(&worst.sort_vals) {
-                    let cand =
-                        eval_borrowed_sort_col(*sc, num_key_cols, aggs, &key_sort_val, slots);
+                    let cand = eval_borrowed_sort_col(
+                        *sc,
+                        self.num_key_cols,
+                        self.aggs,
+                        &key_sort_val,
+                        slots,
+                    );
                     ord = cand.cmp_against(worst_val, store, sc.descending, sc.nulls_first);
                     if ord != Ordering::Equal {
                         break;
@@ -670,7 +679,7 @@ impl<K> StreamingTopK<K> {
             .sort_cols
             .iter()
             .map(|sc| {
-                eval_borrowed_sort_col(*sc, num_key_cols, aggs, &key_sort_val, slots)
+                eval_borrowed_sort_col(*sc, self.num_key_cols, self.aggs, &key_sort_val, slots)
                     .into_owned(store)
             })
             .collect();
@@ -695,7 +704,7 @@ impl<K> StreamingTopK<K> {
     }
 
     /// Finalizes and returns the selected `(Vec<K>, Vec<AccSlot>)` in sorted order.
-    pub(crate) fn finish(mut self, num_aggs: usize) -> (Vec<K>, Vec<AccSlot>) {
+    pub(crate) fn finish(mut self) -> (Vec<K>, Vec<AccSlot>) {
         let mut entries: Vec<HeapEntry<K>> = if self.limit <= TOP_K_HEAP_LIMIT {
             self.heap.into_sorted_vec()
         } else {
@@ -708,6 +717,7 @@ impl<K> StreamingTopK<K> {
             self.overflow
         };
         let n = entries.len();
+        let num_aggs = self.aggs.len();
         let mut keys = Vec::with_capacity(n);
         let mut flat_slots = Vec::with_capacity(n * num_aggs);
         for e in entries.drain(..) {
@@ -741,96 +751,5 @@ fn eval_borrowed_sort_col<'a>(
             _ if kind.is_unsigned_u64() => BorrowedSortVal::U64(slot.final_u64_opt(kind)),
             _ => BorrowedSortVal::I64(slot.final_i64_opt(kind)),
         }
-    }
-}
-
-/// Builds one or more [`RecordBatch`]es (chunked at [`OUTPUT_BATCH_ROWS`]) from
-/// decoded key arrays and flat row-major accumulator `slots`.
-///
-/// Supports both [`AggregateOutputMode::Final`] and [`AggregateOutputMode::Partial`].
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if array decoding or `RecordBatch` construction fails.
-pub(crate) fn build_output_batches(
-    schema: &SchemaRef,
-    key_arrays: Vec<ArrayRef>,
-    aggs: &[AggKind],
-    mode: AggregateOutputMode,
-    slots: &[AccSlot],
-    num_groups: usize,
-    store: &StrStore<'_>,
-) -> DataFusionResult<Vec<RecordBatch>> {
-    if num_groups == 0 {
-        return Ok(Vec::new());
-    }
-    let num_aggs = aggs.len();
-    let mut all_cols = Vec::with_capacity(schema.fields().len());
-    all_cols.extend(key_arrays);
-    for (agg_idx, kind) in aggs.iter().enumerate() {
-        let emitted = emit_agg_arrays(kind, mode, slots, num_groups, num_aggs, agg_idx, store)?;
-        all_cols.extend(emitted);
-    }
-
-    let full = RecordBatch::try_new(Arc::clone(schema), all_cols)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
-    if num_groups <= OUTPUT_BATCH_ROWS {
-        return Ok(vec![full]);
-    }
-    let mut out = Vec::with_capacity(num_groups.div_ceil(OUTPUT_BATCH_ROWS));
-    let mut offset = 0;
-    while offset < num_groups {
-        let len = (num_groups - offset).min(OUTPUT_BATCH_ROWS);
-        out.push(full.slice(offset, len));
-        offset += len;
-    }
-    Ok(out)
-}
-
-/// Extracts a [`BorrowedSortVal`] from a packed fixed-width `u128` word for key column `col_idx`.
-#[inline]
-pub(crate) fn fixed_key_borrowed_sort_val(
-    layout: &KeyLayout,
-    word: u128,
-    col_idx: usize,
-) -> BorrowedSortVal<'static> {
-    let (KeyLayout::FixedU32(schema) | KeyLayout::FixedU64(schema) | KeyLayout::FixedU128(schema)) =
-        layout
-    else {
-        return BorrowedSortVal::I64(None);
-    };
-    let col = &schema.cols[col_idx];
-    if let Some(nb) = col.null_bit
-        && ((word >> nb) & 1) == 0
-    {
-        return match col.data_type {
-            DataType::Float32 | DataType::Float64 => BorrowedSortVal::F64(None),
-            DataType::UInt64 => BorrowedSortVal::U64(None),
-            _ => BorrowedSortVal::I64(None),
-        };
-    }
-    let mask = if col.bit_width == 64 {
-        u128::from(u64::MAX)
-    } else {
-        (1u128 << col.bit_width) - 1
-    };
-    let raw = u64::try_from((word >> col.bit_offset) & mask).expect("masked value fits in u64");
-    let bs = raw.to_le_bytes();
-    match col.data_type {
-        DataType::Float32 => {
-            BorrowedSortVal::F64(Some(f64::from(f32::from_bits(u32::from_le_bytes([
-                bs[0], bs[1], bs[2], bs[3],
-            ])))))
-        }
-        DataType::Float64 => BorrowedSortVal::F64(Some(f64::from_bits(raw))),
-        DataType::UInt64 => BorrowedSortVal::U64(Some(raw)),
-        DataType::Int8 => BorrowedSortVal::I64(Some(i64::from(bs[0].cast_signed()))),
-        DataType::Int16 => BorrowedSortVal::I64(Some(i64::from(
-            u16::from_le_bytes([bs[0], bs[1]]).cast_signed(),
-        ))),
-        DataType::Int32 | DataType::Date32 => BorrowedSortVal::I64(Some(i64::from(
-            u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]).cast_signed(),
-        ))),
-        _ => BorrowedSortVal::I64(Some(raw.cast_signed())),
     }
 }

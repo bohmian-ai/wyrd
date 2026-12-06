@@ -9,7 +9,8 @@
 //!     with `SUM`/`COUNT`/`AVG`.
 //!   - 2-level nested `AggregateExec` emitted by DataFusion's `SingleDistinctToGroupBy`
 //!     optimizer rule.
-//!   - Optional `ProjectionExec` for column selection/reordering (`dict_eval` arrives in Wave B).
+//!   - Optional `ProjectionExec` for column selection, reordering, and
+//!     dictionary-lifted computed expressions via [`super::dict_eval`].
 //!   - Optional `SortExec(fetch = Some(K))` directly above the aggregate (strictly
 //!     never crossing `FilterExec` / `HAVING`).
 //!   - Optional unordered `GlobalLimitExec(skip = 0, fetch = Some(K))` /

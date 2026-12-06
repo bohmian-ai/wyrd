@@ -31,17 +31,16 @@ use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use super::agg_state::AccSlot;
-use super::count_distinct::GroupKey;
 use super::dict_eval::{ComputedColSpec, DictEvalCache, materialize_computed_cols};
 use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
 };
-use super::key_layout::KeyLayout;
+use super::key_layout::{GroupKey, KeyLayout};
+use super::memory::TrackedReservation;
+use super::merge::MergeContext;
 use super::morsel::MorselScheduler;
-use super::phase1::TrackedReservation;
-use super::phase2::Phase2Context;
-use super::top_k::build_output_batches;
+use super::output::build_output_batches;
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment};
 
 /// Maximum rows scanned by the Morsel-0 pilot before falling back to full aggregation.
@@ -109,6 +108,97 @@ impl<K: GroupKey> LockedFixedTable<K> {
     }
 }
 
+/// L1-resident lookup table for locked [`GermanStr`] keys backed by an owned
+/// pilot byte arena.
+pub(crate) struct LockedStrTable {
+    /// Probe table mapping key hash -> slot index `0..keys.len()`.
+    pub(crate) table: FlatTagTable<u32>,
+    /// Locked string keys (inline or referencing `arena`).
+    pub(crate) keys: Vec<GermanStr>,
+    /// Precomputed hashes aligned with `keys`.
+    pub(crate) hashes: Vec<u64>,
+    /// Owned pilot byte arena for locked strings `> 12 B`.
+    pub(crate) arena: Vec<u8>,
+}
+
+impl LockedStrTable {
+    /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`.
+    #[inline]
+    pub(crate) fn lookup(
+        &self,
+        hash: u64,
+        key: GermanStr,
+        worker_store: &StrStore<'_>,
+    ) -> Option<usize> {
+        let locked_store = StrStore::single(&[], &self.arena);
+        let th = table_hash(hash);
+        self.table
+            .find(th, |&idx| {
+                let i = idx as usize;
+                self.hashes[i] == hash
+                    && worker_store.with_bytes(key, |wb| {
+                        locked_store.with_bytes(self.keys[i], |lb| wb == lb)
+                    })
+            })
+            .map(|&idx| idx as usize)
+    }
+}
+
+/// L1-resident lookup table for locked `(u128, GermanStr)` keys with a compact
+/// fixed-key pre-filter so non-matching rows skip string resolution.
+pub(crate) struct LockedFixedPlusStrTable {
+    /// Probe table mapping combined hash -> slot index `0..keys.len()`.
+    pub(crate) table: FlatTagTable<u32>,
+    /// Locked `(fixed, str)` keys.
+    pub(crate) keys: Vec<(u128, GermanStr)>,
+    /// Precomputed combined hashes aligned with `keys`.
+    pub(crate) hashes: Vec<u64>,
+    /// Owned pilot byte arena for locked strings `> 12 B`.
+    pub(crate) arena: Vec<u8>,
+    /// Distinct locked fixed-width key words for O(1) fixed-first short-circuit.
+    pub(crate) fixed_filter: Vec<u128>,
+    /// Hash table over `fixed_filter` used when `fixed_filter.len() > 64`.
+    pub(crate) fixed_table: Option<FlatTagTable<u32>>,
+}
+
+impl LockedFixedPlusStrTable {
+    /// Returns `true` when `fixed` matches at least one locked key's fixed-width
+    /// component, allowing workers to skip string resolution on non-matching rows.
+    #[inline]
+    pub(crate) fn contains_fixed(&self, fixed: u128) -> bool {
+        if let Some(tbl) = &self.fixed_table {
+            let th = table_hash(mix_u128(fixed));
+            tbl.find(th, |&idx| self.fixed_filter[idx as usize] == fixed)
+                .is_some()
+        } else {
+            self.fixed_filter.contains(&fixed)
+        }
+    }
+
+    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`.
+    #[inline]
+    pub(crate) fn lookup(
+        &self,
+        combined_hash: u64,
+        fixed: u128,
+        s: GermanStr,
+        worker_store: &StrStore<'_>,
+    ) -> Option<usize> {
+        let locked_store = StrStore::single(&[], &self.arena);
+        let th = table_hash(combined_hash);
+        self.table
+            .find(th, |&idx| {
+                let i = idx as usize;
+                self.hashes[i] == combined_hash
+                    && self.keys[i].0 == fixed
+                    && worker_store.with_bytes(s, |wb| {
+                        locked_store.with_bytes(self.keys[i].1, |lb| wb == lb)
+                    })
+            })
+            .map(|&idx| idx as usize)
+    }
+}
+
 /// Immutable L1-resident set of `K` locked keys broadcast to all workers.
 pub(crate) enum LockedKeys {
     /// Zero locked keys (`LIMIT 0` short-circuit).
@@ -120,32 +210,9 @@ pub(crate) enum LockedKeys {
     /// Locked `u128` fixed-width keys.
     U128(LockedFixedTable<u128>),
     /// Locked [`GermanStr`] keys backed by owned pilot byte arena.
-    Str {
-        /// Probe table mapping key hash -> slot index `0..keys.len()`.
-        table: FlatTagTable<u32>,
-        /// Locked string keys (inline or referencing `arena`).
-        keys: Vec<GermanStr>,
-        /// Precomputed hashes aligned with `keys`.
-        hashes: Vec<u64>,
-        /// Owned pilot byte arena for locked strings `> 12 B`.
-        arena: Vec<u8>,
-    },
-    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena, with a
-    /// compact fixed-key pre-filter so non-matching rows skip string resolution.
-    FixedPlusStr {
-        /// Probe table mapping combined hash -> slot index `0..keys.len()`.
-        table: FlatTagTable<u32>,
-        /// Locked `(fixed, str)` keys.
-        keys: Vec<(u128, GermanStr)>,
-        /// Precomputed combined hashes aligned with `keys`.
-        hashes: Vec<u64>,
-        /// Owned pilot byte arena for locked strings `> 12 B`.
-        arena: Vec<u8>,
-        /// Distinct locked fixed-width key words for O(1) fixed-first short-circuit.
-        fixed_filter: Vec<u128>,
-        /// Hash table over `fixed_filter` used when `fixed_filter.len() > 64`.
-        fixed_table: Option<FlatTagTable<u32>>,
-    },
+    Str(LockedStrTable),
+    /// Locked `(u128, GermanStr)` keys backed by owned pilot byte arena.
+    FixedPlusStr(LockedFixedPlusStrTable),
 }
 
 impl LockedKeys {
@@ -157,124 +224,9 @@ impl LockedKeys {
             Self::U32(t) => t.keys.len(),
             Self::U64(t) => t.keys.len(),
             Self::U128(t) => t.keys.len(),
-            Self::Str { keys, .. } => keys.len(),
-            Self::FixedPlusStr { keys, .. } => keys.len(),
+            Self::Str(t) => t.keys.len(),
+            Self::FixedPlusStr(t) => t.keys.len(),
         }
-    }
-
-    /// Looks up a `u32` key, returning its slot index `0..K` if locked.
-    #[inline]
-    pub(crate) fn lookup_u32(&self, key: u32) -> Option<usize> {
-        let Self::U32(t) = self else { return None };
-        t.lookup(key)
-    }
-
-    /// Looks up the single-column `NULL` key for `U32`/`U64` locked tables.
-    #[inline]
-    pub(crate) fn lookup_null_fixed(&self) -> Option<usize> {
-        match self {
-            Self::U32(t) => t.null_slot,
-            Self::U64(t) => t.null_slot,
-            Self::U128(t) => t.null_slot,
-            _ => None,
-        }
-    }
-
-    /// Returns `true` when `fixed` matches at least one locked key's fixed-width
-    /// component in [`Self::FixedPlusStr`], allowing workers to skip string
-    /// resolution on >99.9% of non-matching rows.
-    #[inline]
-    pub(crate) fn contains_fixed(&self, fixed: u128) -> bool {
-        let Self::FixedPlusStr {
-            fixed_filter,
-            fixed_table,
-            ..
-        } = self
-        else {
-            return false;
-        };
-        if let Some(tbl) = fixed_table {
-            let th = table_hash(mix_u128(fixed));
-            tbl.find(th, |&idx| fixed_filter[idx as usize] == fixed)
-                .is_some()
-        } else {
-            fixed_filter.contains(&fixed)
-        }
-    }
-
-    /// Looks up a `u64` key, returning its slot index `0..K` if locked.
-    #[inline]
-    pub(crate) fn lookup_u64(&self, key: u64) -> Option<usize> {
-        let Self::U64(t) = self else { return None };
-        t.lookup(key)
-    }
-
-    /// Looks up a `u128` key, returning its slot index `0..K` if locked.
-    #[inline]
-    pub(crate) fn lookup_u128(&self, key: u128) -> Option<usize> {
-        let Self::U128(t) = self else { return None };
-        t.lookup(key)
-    }
-
-    /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`.
-    #[inline]
-    pub(crate) fn lookup_str(
-        &self,
-        hash: u64,
-        key: GermanStr,
-        worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
-        let Self::Str {
-            table,
-            keys,
-            hashes,
-            arena,
-        } = self
-        else {
-            return None;
-        };
-        let locked_store = StrStore::single(&[], arena);
-        let th = table_hash(hash);
-        table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                hashes[i] == hash
-                    && worker_store
-                        .with_bytes(key, |wb| locked_store.with_bytes(keys[i], |lb| wb == lb))
-            })
-            .map(|&idx| idx as usize)
-    }
-
-    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`.
-    #[inline]
-    pub(crate) fn lookup_fixed_plus_str(
-        &self,
-        combined_hash: u64,
-        fixed: u128,
-        s: GermanStr,
-        worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
-        let Self::FixedPlusStr {
-            table,
-            keys,
-            hashes,
-            arena,
-            ..
-        } = self
-        else {
-            return None;
-        };
-        let locked_store = StrStore::single(&[], arena);
-        let th = table_hash(combined_hash);
-        table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                hashes[i] == combined_hash
-                    && keys[i].0 == fixed
-                    && worker_store
-                        .with_bytes(s, |wb| locked_store.with_bytes(keys[i].1, |lb| wb == lb))
-            })
-            .map(|&idx| idx as usize)
     }
 }
 
@@ -626,12 +578,12 @@ pub(crate) async fn run_unordered_limit_pilot(
             KeyLayout::FixedU32(_) => LockedKeys::U32(u32_tbl),
             KeyLayout::FixedU64(_) => LockedKeys::U64(u64_tbl),
             KeyLayout::FixedU128(_) => LockedKeys::U128(u128_tbl),
-            KeyLayout::GermanStr(_) => LockedKeys::Str {
+            KeyLayout::GermanStr(_) => LockedKeys::Str(LockedStrTable {
                 table: str_table,
                 keys: str_keys,
                 hashes: str_hashes,
                 arena: locked_arena.into_vec(),
-            },
+            }),
             KeyLayout::FixedPlusStr(_) => {
                 let mut fixed_filter: Vec<u128> = Vec::with_capacity(fps_keys.len());
                 for &(f, _) in &fps_keys {
@@ -655,14 +607,14 @@ pub(crate) async fn run_unordered_limit_pilot(
                 } else {
                     None
                 };
-                LockedKeys::FixedPlusStr {
+                LockedKeys::FixedPlusStr(LockedFixedPlusStrTable {
                     table: str_table,
                     keys: fps_keys,
                     hashes: str_hashes,
                     arena: locked_arena.into_vec(),
                     fixed_filter,
                     fixed_table,
-                }
+                })
             }
             KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
         }))
@@ -696,18 +648,18 @@ pub(crate) fn emit_locked_results(
     accs: &[AccSlot],
     seen: &[bool],
     layout: &KeyLayout,
-    p2: &Phase2Context<'_>,
+    ctx: &MergeContext<'_>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     if matches!(locked, LockedKeys::Empty) {
         return Ok(Vec::new());
     }
-    let Phase2Context {
+    let MergeContext {
         aggs,
         mode,
         output_schema,
         store,
         ..
-    } = *p2;
+    } = *ctx;
     let num_aggs = aggs.len();
     let active_indices: Vec<usize> = seen
         .iter()
@@ -736,15 +688,15 @@ pub(crate) fn emit_locked_results(
             let k: Vec<Option<u128>> = active_indices.iter().map(|&i| t.keys[i]).collect();
             s.decode_u128_keys_opt(&k)
         }
-        (LockedKeys::Str { keys, arena, .. }, KeyLayout::GermanStr(s)) => {
-            let k: Vec<GermanStr> = active_indices.iter().map(|&i| keys[i]).collect();
-            let locked_store = StrStore::single(&[], arena);
+        (LockedKeys::Str(t), KeyLayout::GermanStr(s)) => {
+            let k: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i]).collect();
+            let locked_store = StrStore::single(&[], &t.arena);
             vec![s.decode_keys(&k, &locked_store)?]
         }
-        (LockedKeys::FixedPlusStr { keys, arena, .. }, KeyLayout::FixedPlusStr(s)) => {
-            let fk: Vec<u128> = active_indices.iter().map(|&i| keys[i].0).collect();
-            let sk: Vec<GermanStr> = active_indices.iter().map(|&i| keys[i].1).collect();
-            let locked_store = StrStore::single(&[], arena);
+        (LockedKeys::FixedPlusStr(t), KeyLayout::FixedPlusStr(s)) => {
+            let fk: Vec<u128> = active_indices.iter().map(|&i| t.keys[i].0).collect();
+            let sk: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i].1).collect();
+            let locked_store = StrStore::single(&[], &t.arena);
             s.decode_keys(&fk, &sk, &locked_store)?
         }
         _ => unreachable!("mismatched LockedKeys and KeyLayout"),

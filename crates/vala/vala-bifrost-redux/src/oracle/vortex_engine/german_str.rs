@@ -855,13 +855,17 @@ enum CompressedDictMode {
 /// row), assigning a stable `dict_slot: u32` shared across all workers and
 /// Phase 2 partitions.
 pub(crate) struct SharedBorrowedDictRegistry {
+    /// Lock-free fast-path flag allowing compressed `OnPair` dictionary registration.
     allow_compressed_fast: AtomicBool,
+    /// Task memory pool backing the registry's shared [`MemoryReservation`].
     pool: Arc<dyn MemoryPool>,
+    /// Mutex-protected dictionary table, single-flight gates, and reservation.
     inner: Mutex<BorrowedDictRegistryState>,
 }
 
 /// Interior mutable state of [`SharedBorrowedDictRegistry`].
 struct BorrowedDictRegistryState {
+    /// Registered `(source_values, borrowed_dict)` entries indexed by `dict_slot`.
     dicts: Vec<(VortexArrayRef, BorrowedDict)>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
@@ -869,8 +873,11 @@ struct BorrowedDictRegistryState {
     /// Per-key single-flight gates for full UTF-8 dictionary decoding so
     /// concurrent workers never redundantly decompress the same `OnPair` dict.
     in_flight_decoded: Vec<(VortexArrayRef, Arc<Mutex<()>>)>,
+    /// Tracks whether compressed `OnPair` dictionaries remain uniform or mixed.
     mode: CompressedDictMode,
+    /// `true` if at least one compressed `OnPair` dictionary was registered.
     any_compressed: bool,
+    /// Single shared reservation accounting for all borrowed dictionary memory.
     reservation: MemoryReservation,
 }
 
@@ -1301,10 +1308,15 @@ impl SharedBorrowedDictRegistry {
 /// Lock-free Phase 2 holder of all zero-copy borrowed string dictionaries,
 /// backed by a single [`MemoryReservation`].
 pub(crate) struct SharedBorrowedDicts {
+    /// Frozen borrowed dictionaries indexed by `dict_slot`.
     dicts: Vec<BorrowedDict>,
+    /// `true` when ingest mixed compressed `OnPair` dictionaries with another
+    /// dictionary or non-compressed strings, requiring reconciliation before merge.
     mixed_compressed: bool,
+    /// `true` when at least one compressed `OnPair` dictionary was registered.
     #[cfg(test)]
     any_compressed: bool,
+    /// Retained memory reservation released when `SharedBorrowedDicts` drops.
     _reservation: MemoryReservation,
 }
 
@@ -1345,8 +1357,11 @@ impl SharedBorrowedDicts {
 /// single `Vec<u8>` scratch buffer so only surviving output rows are ever
 /// decompressed.
 pub(crate) struct StrOutputDecoder<'a> {
+    /// Cached compressed `OnPair` views indexed by `dict_slot`.
     views: Vec<Option<OnPairCompressedView<'a>>>,
+    /// First compressed dictionary slot encountered (fast-path lookup hint).
     first_compressed_slot: Option<usize>,
+    /// Reusable output scratch buffer for single-entry decompression.
     scratch: Vec<u8>,
 }
 
@@ -1447,7 +1462,9 @@ pub(crate) enum StrArenas<'a> {
 /// Read-only resolver for [`GermanStr`] values backed by borrowed dictionaries
 /// and one or more worker bump arenas.
 pub(crate) struct StrStore<'a> {
+    /// Frozen or snapshotted borrowed dictionaries indexed by `dict_slot`.
     dicts: &'a [BorrowedDict],
+    /// Worker string arena(s) backing arena-allocated `> 12 B` [`GermanStr`]s.
     arenas: StrArenas<'a>,
 }
 

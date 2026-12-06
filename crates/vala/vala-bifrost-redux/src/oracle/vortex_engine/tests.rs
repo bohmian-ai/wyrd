@@ -40,8 +40,8 @@ use super::agg_state::{AccSlot, AggKind, ScatterColKind, ScatterSpec, TypedScatt
 use super::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore,
 };
+use super::ingest::{INGEST_L2_MAX_ENTRIES, SegmentScratchBufs, WorkerState};
 use super::key_layout::KeyLayout;
-use super::phase1::{PHASE1_L2_MAX_ENTRIES, SegmentScratchBufs, WorkerState};
 use super::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 use super::{VortexAggregateExec, fuse_vortex_plans};
 
@@ -263,6 +263,9 @@ fn build_test_batch() -> RecordBatch {
     .expect("build batch")
 }
 
+/// Executes `sql` against both DataFusion's baseline plan and the fused
+/// [`VortexAggregateExec`] plan, asserting the expected key layout and exact
+/// row-by-row output parity.
 async fn assert_sql_parity(ctx: &SessionContext, sql: &str, expect_layout: &str) {
     let df = ctx.sql(sql).await.expect("parse sql");
     let baseline_plan = df.create_physical_plan().await.expect("create plan");
@@ -442,11 +445,11 @@ async fn zero_copy_german_str_over_shared_dict_onpair_and_chunked_slice() {
     };
     for seg in &segs {
         state
-            .ingest_segment(&layout, seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest");
     }
     state
-        .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs)
+        .flush_pending_dict_pre_agg(&aggs, &mut scratch)
         .expect("flush pending dict");
 
     // Zero arena bytes copied for Dict(Shared(OnPair)) strings > 12 B!
@@ -558,7 +561,7 @@ async fn distributed_partial_to_final_end_to_end_parity() {
 }
 
 #[tokio::test]
-async fn high_cardinality_l2_overflow_and_adaptive_phase2_sub_buckets_parity() {
+async fn high_cardinality_l2_overflow_and_adaptive_merge_sub_buckets_parity() {
     // 40,000 rows with 22,000 distinct keys -> forces Phase 1 L2 overflow (> 16,384)
     // and tests both narrow (<= 2 scatter cols -> 64 sub-buckets) and wide (> 2 scatter cols -> 32 sub-buckets).
     let n = 40_000i32;
@@ -588,7 +591,7 @@ async fn high_cardinality_l2_overflow_and_adaptive_phase2_sub_buckets_parity() {
         ],
     )
     .expect("batch");
-    const { assert!(22_000 > PHASE1_L2_MAX_ENTRIES) };
+    const { assert!(22_000 > INGEST_L2_MAX_ENTRIES) };
     let ctx = setup_vortex_table(&[batch], 2, None).await;
 
     // Narrow (0 scatter cols: COUNT(*))
@@ -822,7 +825,7 @@ async fn planner_safety_filter_where_lossy_cast_hash_join_and_rowbytes_topk() {
     );
 
     // 2. Lossy CAST (Float64 -> Int64) inside SUM MUST NOT be lossily unwrapped;
-    //    Wave B evaluates `CastExpr` faithfully as a ComputedColSpec with exact SQL parity!
+    //    `dict_eval` evaluates `CastExpr` faithfully as a ComputedColSpec with exact SQL parity!
     let cast_sql = "SELECT k_i32_nn, SUM(CAST(v_f64 AS BIGINT)) FROM t GROUP BY k_i32_nn";
     let baseline = ctx
         .sql(cast_sql)
@@ -971,7 +974,7 @@ async fn uint64_unsigned_semantics_count_bool_str_and_limit_zero() {
 }
 
 #[tokio::test]
-async fn high_cardinality_grouped_count_distinct_phase2_sub_buckets_parity() {
+async fn high_cardinality_grouped_count_distinct_merge_sub_buckets_parity() {
     // > 32,768 rows in Phase 2 partition with grouped COUNT(DISTINCT) to exercise
     // sub-bucketing of both main group streams and distinct pair streams.
     let n = 40_000i32;
@@ -1033,7 +1036,7 @@ async fn reset_state_reexecution_produces_identical_results_and_zero_reserved_me
 }
 
 #[tokio::test]
-async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() {
+async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
     let batch = build_test_batch();
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
@@ -1154,14 +1157,7 @@ async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() 
     };
     for seg in &segs {
         state
-            .ingest_segment(
-                &KeyLayout::Empty,
-                seg,
-                &aggs,
-                &scatter_spec,
-                &mut scratch,
-                &mut bufs,
-            )
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest");
     }
     if let WorkerState::Empty { distinct, .. } = state {
@@ -1184,7 +1180,7 @@ async fn wave_a2_q34_topk_q17_unordered_limit_int16_scatter_and_dict_distinct() 
 }
 
 #[tokio::test]
-async fn wave_b_q28_q18_q27_dict_lifted_expressions_and_having_guard_parity() {
+async fn dict_lifted_expressions_and_having_guard_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("user_id", DataType::Int64, true),
         Field::new("counter_id", DataType::Int32, false),
@@ -1235,7 +1231,7 @@ async fn wave_b_q28_q18_q27_dict_lifted_expressions_and_having_guard_parity() {
             Arc::new(StringArray::from(phrase)),
         ],
     )
-    .expect("wave b batch");
+    .expect("dict-lifted expr batch");
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
     // 1. Q28-style REGEXP_REPLACE + AVG(octet_length) + MIN + HAVING (TopK MUST NOT cross HAVING!)
@@ -1317,7 +1313,7 @@ async fn wave_b_q28_q18_q27_dict_lifted_expressions_and_having_guard_parity() {
 }
 
 #[tokio::test]
-async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dict() {
+async fn native_byte_length_zero_decompression_and_fallible_cast_over_dict() {
     use datafusion::physical_expr::expressions::{CastExpr, Column};
     use vortex::layout::arrays::shared::SharedArrayExt as _;
 
@@ -1449,7 +1445,7 @@ async fn wave_b_native_byte_length_zero_decompression_and_fallible_cast_over_dic
 }
 
 #[tokio::test]
-async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity() {
+async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity() {
     use arrow::array::Array as _;
     use vortex::layout::arrays::shared::SharedArrayExt as _;
 
@@ -1517,11 +1513,11 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     let aggs = vec![super::agg_state::AggKind::CountStar];
     let scatter_spec = super::agg_state::ScatterSpec::build(&aggs);
     let shared_dicts = SharedBorrowedDictRegistry::new(&pool, true);
-    let mut state = super::phase1::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut state = super::ingest::WorkerState::new(&layout, &aggs, &scatter_spec, None);
     let mut dict_cache = DictValuesCache::default();
     let mut local_dicts = shared_dicts.snapshot();
     let mut arena = StrArena::new();
-    let mut bufs = super::phase1::SegmentScratchBufs::default();
+    let mut bufs = super::ingest::SegmentScratchBufs::default();
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
 
     for seg in segs1.iter().chain(segs2.iter()) {
@@ -1534,7 +1530,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             ctx: &mut vx_ctx,
         };
         state
-            .ingest_segment(&layout, seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
             .expect("ingest shared onpair");
     }
     {
@@ -1547,7 +1543,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             ctx: &mut vx_ctx,
         };
         state
-            .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs)
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
             .expect("flush pending dict");
     }
     dict_cache.clear();
@@ -1567,26 +1563,26 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
 
     let arenas = vec![arena.into_vec()];
     let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
-    let p1_res = super::phase1::Phase1ReservationPool::new(Vec::new());
-    let data = super::assemble_phase1_data(vec![state], &layout, &aggs, &store);
+    let p1_res = super::memory::IngestReservationPool::new(Vec::new());
+    let data = super::assemble_ingest_partitions(vec![state], &layout, &aggs, &store)
+        .expect("assemble ingest");
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8View, true),
         Field::new("c", DataType::Int64, false),
     ]));
-    let phase1 = Arc::new(super::phase1::Phase1Output {
+    let ingest = Arc::new(super::partitions::IngestOutput {
         borrowed_dicts: Arc::clone(&frozen_dicts),
         worker_arenas: arenas,
         data,
         total_rows: 200,
-        phase1_reservations: p1_res,
+        ingest_reservations: p1_res,
     });
     let mut actual_counts: std::collections::BTreeMap<Option<String>, i64> =
         std::collections::BTreeMap::new();
-    let batches = super::phase2::run_phase2_for_output_partition(super::phase2::Phase2RunRequest {
+    let batches = super::merge::aggregate_output_partition(super::merge::MergeRunRequest {
         out_part: 0,
         num_out_parts: 1,
-        phase1: &phase1,
-        layout: &layout,
+        ingest: &ingest,
         aggs: &aggs,
         scatter_spec: &scatter_spec,
         mode: super::agg_state::AggregateOutputMode::Final,
@@ -1595,7 +1591,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         output_schema: &out_schema,
         memory_pool: &pool,
     })
-    .expect("phase2");
+    .expect("merge");
     for rb in batches {
         let urls = rb
             .column(0)
@@ -1631,7 +1627,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     );
 
     // 2. Mixed-dict test: two OnPair chunks trained on DIFFERENT dictionaries with
-    //    overlapping strings must detect mixed dicts, reconcile via redecode_mixed_compressed_phase1,
+    //    overlapping strings must detect mixed dicts, reconcile via `redecode_dirty_workers`,
     //    and produce 100% exact group counts!
     let mut chunk_a_strs: Vec<Option<String>> = Vec::new();
     let mut chunk_b_strs: Vec<Option<String>> = Vec::new();
@@ -1699,11 +1695,11 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
     let segs_b = peel_scan_batch(VortexScanBatch::Vortex(s_b), &[0], &mut vx_ctx).expect("sb");
 
     let shared_dicts_m = SharedBorrowedDictRegistry::new(&pool, true);
-    let mut state_m = super::phase1::WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut state_m = super::ingest::WorkerState::new(&layout, &aggs, &scatter_spec, None);
     let mut dict_cache_m = DictValuesCache::default();
     let mut local_dicts_m = shared_dicts_m.snapshot();
     let mut arena_m = StrArena::new();
-    let mut bufs_m = super::phase1::SegmentScratchBufs::default();
+    let mut bufs_m = super::ingest::SegmentScratchBufs::default();
 
     for seg in segs_a.iter().chain(segs_b.iter()) {
         let mut scratch = WorkerScratch {
@@ -1715,14 +1711,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             ctx: &mut vx_ctx,
         };
         state_m
-            .ingest_segment(
-                &layout,
-                seg,
-                &aggs,
-                &scatter_spec,
-                &mut scratch,
-                &mut bufs_m,
-            )
+            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs_m)
             .expect("ingest mixed onpair");
     }
     {
@@ -1735,7 +1724,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             ctx: &mut vx_ctx,
         };
         state_m
-            .flush_pending_dict_pre_agg(&aggs, &mut scratch, &mut bufs_m)
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
             .expect("flush pending dict mixed");
     }
     let saw_compressed_m = dict_cache_m.saw_compressed();
@@ -1753,7 +1742,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
 
     let mut worker_states_m = vec![state_m];
     let mut worker_arenas_m = vec![arena_m];
-    let mut worker_res_m = vec![super::phase1::TrackedReservation::new(
+    let mut worker_res_m = vec![super::memory::TrackedReservation::new(
         "test[redecode]".to_owned(),
         &pool,
     )];
@@ -1769,25 +1758,25 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         .into_iter()
         .map(StrArena::into_vec)
         .collect();
-    let p1_res_m = super::phase1::Phase1ReservationPool::new(Vec::new());
+    let p1_res_m = super::memory::IngestReservationPool::new(Vec::new());
     let data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
-        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m)
+        super::assemble_ingest_partitions(worker_states_m, &layout, &aggs, &store_m)
+            .expect("assemble mixed ingest")
     };
-    let phase1_m = Arc::new(super::phase1::Phase1Output {
+    let ingest_m = Arc::new(super::partitions::IngestOutput {
         borrowed_dicts: frozen_m,
         worker_arenas: arenas_m,
         data: data_m,
         total_rows: (chunk_a_strs.len() + chunk_b_strs.len()) as u64,
-        phase1_reservations: p1_res_m,
+        ingest_reservations: p1_res_m,
     });
     let mut actual_mixed: std::collections::BTreeMap<Option<String>, i64> =
         std::collections::BTreeMap::new();
-    let batches = super::phase2::run_phase2_for_output_partition(super::phase2::Phase2RunRequest {
+    let batches = super::merge::aggregate_output_partition(super::merge::MergeRunRequest {
         out_part: 0,
         num_out_parts: 1,
-        phase1: &phase1_m,
-        layout: &layout,
+        ingest: &ingest_m,
         aggs: &aggs,
         scatter_spec: &scatter_spec,
         mode: super::agg_state::AggregateOutputMode::Final,
@@ -1796,7 +1785,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
         output_schema: &out_schema,
         memory_pool: &pool,
     })
-    .expect("phase2 mixed");
+    .expect("merge mixed");
     for rb in batches {
         let urls = rb
             .column(0)
@@ -1955,7 +1944,7 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
 /// Verifies parallel global `COUNT(DISTINCT)` and parallel 64-sub-bucket skewed
 /// grouped `COUNT(DISTINCT)` parity across integer and string value types.
 #[tokio::test]
-async fn wave_d_parallel_count_distinct_global_and_skewed_grouped_parity() {
+async fn parallel_count_distinct_global_and_skewed_grouped_parity() {
     // 1. Global parallel COUNT(DISTINCT) over multiple Vortex files with NULLs and `""`.
     let schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Int32, false),
@@ -2085,11 +2074,11 @@ async fn wave_d_parallel_count_distinct_global_and_skewed_grouped_parity() {
 }
 
 /// Verifies hoisted same-dict co-pre-aggregation and L2 buffer reuse across
-/// `PHASE1_L2_MAX_ENTRIES` flush with `COUNT(*)`, `AVG`, `MIN`, and `MAX` bytes.
+/// `INGEST_L2_MAX_ENTRIES` flush with `COUNT(*)`, `AVG`, `MIN`, and `MAX` bytes.
 #[tokio::test]
-async fn wave_d_same_dict_co_pre_agg_l2_flush_reuse_parity() {
+async fn same_dict_co_pre_agg_l2_flush_reuse_parity() {
     // >16,384 distinct dictionary keys so `ingest_pre_resolved_dict_run` crosses
-    // `PHASE1_L2_MAX_ENTRIES` and exercises `flush_l2_to_parts(true)` L2 buffer reuse
+    // `INGEST_L2_MAX_ENTRIES` and exercises `flush_l2_to_parts(true)` L2 buffer reuse
     // with CountStar + Avg(octet_length) + MinBytes + MaxBytes.
     let schema = Arc::new(Schema::new(vec![Field::new(
         "referer",
@@ -2138,8 +2127,8 @@ async fn wave_d_same_dict_co_pre_agg_l2_flush_reuse_parity() {
 /// skewing >32,768 rows into one partition so Phase 2 32-way sub-bucket scatter
 /// is guaranteed to execute.
 #[tokio::test]
-async fn wave_d_monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
-    // First 20,000 rows have distinct keys (crossing PHASE1_L2_MAX_ENTRIES into
+async fn monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
+    // First 20,000 rows have distinct keys (crossing INGEST_L2_MAX_ENTRIES into
     // Phase 1 Scattered mode); remaining 38,000 rows share key 0 so its partition
     // exceeds PHASE2_DIRECT_THRESHOLD (32,768) and runs Phase 2 32-way sub-bucket
     // `TypedScatterCol::scatter_by_indices`.
@@ -2215,7 +2204,7 @@ async fn wave_d_monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
 /// `SCATTER_BLOCK_CAP` (`8,192`) with >16,384 rows in a single partition for
 /// both mixed nullable/non-nullable scatter columns and `COUNT(*)` RLE blocks.
 #[tokio::test]
-async fn wave_e_chunked_phase1_scatter_block_rolling_parity() {
+async fn chunked_ingest_scatter_block_rolling_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("v_i16", DataType::Int16, true),
@@ -2279,7 +2268,7 @@ async fn wave_e_chunked_phase1_scatter_block_rolling_parity() {
 /// and hoisted `PType` / `Dict` code dispatch) across signed/unsigned integer types,
 /// nullable columns, dictionary-encoded integers, and multi-column key packing.
 #[tokio::test]
-async fn wave_e_hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
+async fn hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("c_i8", DataType::Int8, true),
         Field::new("c_i16", DataType::Int16, false),
@@ -2368,7 +2357,7 @@ async fn wave_e_hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
 /// distinct dictionaries and plain/short strings (some workers `saw_compressed = true`,
 /// others `false`).
 #[tokio::test]
-async fn wave_e_worker_scoped_redecode_mixed_compressed_parity() {
+async fn worker_scoped_redecode_mixed_compressed_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("uid", DataType::Int64, true),
         Field::new("url", DataType::Utf8View, true),
@@ -2388,7 +2377,7 @@ async fn wave_e_worker_scoped_redecode_mixed_compressed_parity() {
                 0 => None,
                 1 => Some(String::new()),
                 _ => Some(format!(
-                    "https://{prefix}.wyrd-analytics.example.org/events/segment-{}/item-{}?src=wave_e",
+                    "https://{prefix}.wyrd-analytics.example.org/events/segment-{}/item-{}?src=redecode",
                     (i + seed) % 120,
                     (i * 7 + seed) % 35
                 )),
@@ -2445,7 +2434,7 @@ async fn wave_e_worker_scoped_redecode_mixed_compressed_parity() {
 /// (`Int32` -> `FixedU32`, `Int64` -> `FixedU64`) with real `NULL` rows,
 /// `COUNT(DISTINCT)`, `ORDER BY ... NULLS FIRST/LAST LIMIT K`, and unordered `LIMIT K`.
 #[tokio::test]
-async fn wave_f_single_col_null_side_accumulator_parity() {
+async fn single_col_null_side_accumulator_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k32", DataType::Int32, true),
         Field::new("k64", DataType::Int64, true),
@@ -2510,7 +2499,7 @@ async fn wave_f_single_col_null_side_accumulator_parity() {
 /// Verifies generic `HAVING` predicate pushdown (standalone and fused with
 /// `SortExec(fetch = K)`) plus fast numeric single-column `StreamingTopK`.
 #[tokio::test]
-async fn wave_f_having_pushdown_and_fast_numeric_topk_parity() {
+async fn having_pushdown_and_fast_numeric_topk_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Int32, false),
         Field::new("host", DataType::Utf8View, true),
@@ -2574,7 +2563,7 @@ async fn wave_f_having_pushdown_and_fast_numeric_topk_parity() {
 /// Verifies `Q17` fixed-first short-circuit on `LockedKeys::FixedPlusStr` and
 /// vectorized `FixedPlusStr` batched split across L2 and scattered modes.
 #[tokio::test]
-async fn wave_f_q17_fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
+async fn fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("uid", DataType::Int64, true),
         Field::new("phrase", DataType::Utf8View, true),
@@ -2638,7 +2627,7 @@ async fn wave_f_q17_fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
 /// Verifies skew-free `pair_hash` 2-stage grouped `COUNT(DISTINCT)` and chunked
 /// 8,192-entry `DistinctWorkerStream` blocks under heavy Moscow-style key skew.
 #[tokio::test]
-async fn wave_f_skewed_pair_hash_grouped_count_distinct_parity() {
+async fn skewed_pair_hash_grouped_count_distinct_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("region", DataType::Int32, true),
         Field::new("uid", DataType::Int64, true),
@@ -2686,7 +2675,7 @@ async fn wave_f_skewed_pair_hash_grouped_count_distinct_parity() {
 /// against DataFusion `date_part(to_timestamp_seconds(...))` across positive,
 /// zero, negative, and `NULL` epoch timestamps.
 #[tokio::test]
-async fn wave_f_native_timestamp_seconds_part_parity() {
+async fn native_timestamp_seconds_part_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("ts32", DataType::Int32, true),
         Field::new("ts64", DataType::Int64, true),
@@ -2736,18 +2725,18 @@ async fn wave_f_native_timestamp_seconds_part_parity() {
     .await;
 }
 
-/// Verifies Wave G fused single-pass `FixedPlusStr` `COUNT(*)` scatter
+/// Verifies fused single-pass `FixedPlusStr` `COUNT(*)` scatter
 /// (`scatter_spec.cols.is_empty()`) across `L2 -> Scattered` transitions with
 /// `""`, `NULL`, and non-empty strings for both Vortex `Dict` and non-`Dict` columns.
 #[tokio::test]
-async fn wave_g_fused_fixed_plus_str_count_only_parity() {
+async fn fused_fixed_plus_str_count_only_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("uid", DataType::Int64, false),
         Field::new("dict_phrase", DataType::Utf8View, true),
         Field::new("raw_phrase", DataType::Utf8View, true),
     ]));
     // Two 38,000-row batches on a single worker: batch 1 overflows BOTH `main`
-    // and `empty_str` past PHASE1_L2_MAX_ENTRIES (16,384) into `scattered_mode`,
+    // and `empty_str` past INGEST_L2_MAX_ENTRIES (16,384) into `scattered_mode`,
     // and batch 2 enters the hoisted `main.scattered_mode && es.scattered_mode` path.
     let make_batch = |offset: i32| {
         let n = 38_000i32;
@@ -2808,11 +2797,11 @@ async fn wave_g_fused_fixed_plus_str_count_only_parity() {
     .await;
 }
 
-/// Verifies Wave G `group_hash & 15` grouped `COUNT(DISTINCT)` parity across
+/// Verifies `group_hash & (DISTINCT_PARTITIONS - 1)` grouped `COUNT(DISTINCT)` parity across
 /// both uniform high-cardinality groups (`Q13` shape) and heavily skewed groups
 /// (`Q09` shape), plus global `COUNT(DISTINCT)` without thread oversubscription.
 #[tokio::test]
-async fn wave_g_skewed_and_uniform_group_hash_count_distinct_parity() {
+async fn skewed_and_uniform_group_hash_count_distinct_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("skew_key", DataType::Int32, false),
         Field::new("unif_key", DataType::Utf8View, true),
@@ -2861,12 +2850,12 @@ async fn wave_g_skewed_and_uniform_group_hash_count_distinct_parity() {
     .await;
 }
 
-/// Verifies Wave G adaptive 2-pass `16 -> 16` Phase 2 radix split parity
+/// Verifies adaptive 2-pass `16 -> 16` merge radix split parity
 /// against the direct path across `FlushedPart`, `PartitionScatter`, grouped
 /// `DistinctPartitionChunks`, `HAVING`, and `StreamingTopK`, with zero leaked
 /// memory reservation.
 #[test]
-fn wave_g_two_pass_16x16_phase2_radix_parity() {
+fn two_pass_16x16_merge_radix_parity() {
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
@@ -2874,10 +2863,9 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
     use super::count_distinct::{DistinctChunkAny, DistinctPartitionChunks};
     use super::german_str::{BYTE_HASHER_SEED, StrStore};
     use super::having::{HavingOp, HavingPredicate, HavingThreshold};
-    use super::phase1::{
-        FlushedPart, PartitionInput, PartitionScatter, Phase1ReservationPool, TrackedReservation,
-    };
-    use super::phase2::{Phase2Context, execute_phase2_partition_with_thresholds};
+    use super::memory::{IngestReservationPool, TrackedReservation};
+    use super::merge::{MergeContext, execute_merge_partition_with_thresholds};
+    use super::partitions::{FlushedPart, PartitionInput, PartitionScatter};
     use super::top_k::{BorrowedSortVal, TopKSortCol, TopKSpec};
 
     let aggs = vec![
@@ -2965,8 +2953,8 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
     let store = StrStore::new(&[], &[]);
     let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let p1_res = Phase1ReservationPool::new(Vec::new());
-    let p2 = Phase2Context {
+    let p1_res = IngestReservationPool::new(Vec::new());
+    let p2 = MergeContext {
         aggs: &aggs,
         scatter_spec: &scatter_spec,
         mode: AggregateOutputMode::Final,
@@ -2977,7 +2965,7 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
         hasher: &hasher,
         output_schema: &output_schema,
         memory_pool: &pool,
-        phase1_res: &p1_res,
+        ingest_res: &p1_res,
     };
 
     let key_sort_val = |k: Option<u32>, _: usize| BorrowedSortVal::I64(k.map(i64::from));
@@ -2991,7 +2979,7 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
         };
 
     let mut tracked_direct = TrackedReservation::new("direct".to_owned(), &pool);
-    let direct_batches = execute_phase2_partition_with_thresholds(
+    let direct_batches = execute_merge_partition_with_thresholds(
         build_input(),
         &p2,
         &mut tracked_direct,
@@ -3000,10 +2988,10 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
         &key_sort_val,
         &decode_keys,
     )
-    .expect("direct phase2");
+    .expect("direct merge");
 
     let mut tracked_two_level = TrackedReservation::new("two_level".to_owned(), &pool);
-    let two_level_batches = execute_phase2_partition_with_thresholds(
+    let two_level_batches = execute_merge_partition_with_thresholds(
         build_input(),
         &p2,
         &mut tracked_two_level,
@@ -3012,7 +3000,7 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
         &key_sort_val,
         &decode_keys,
     )
-    .expect("2-pass 16x16 phase2");
+    .expect("2-pass 16x16 merge");
 
     assert_eq!(pool.reserved(), 0, "all Phase 2 reservations must be freed");
     let direct_txt =
@@ -3026,11 +3014,11 @@ fn wave_g_two_pass_16x16_phase2_radix_parity() {
     );
 }
 
-/// Verifies Wave G compact word-packed `AccWordLayout` (`1 word = 8 B` for
+/// Verifies compact word-packed `AccWordLayout` (`1 word = 8 B` for
 /// `CountStar`/`Count`/`CountDistinct`, `2 words = 16 B` for `Sum`/`Avg`/`Min`/
 /// `Max`/`MinBytes`/`MaxBytes`) across both `Final` and `Partial -> Final` modes.
 #[tokio::test]
-async fn wave_g_compact_acc_words_all_aggs_final_and_partial_parity() {
+async fn compact_acc_words_all_aggs_final_and_partial_parity() {
     use super::agg_state::{AccWordLayout, AggKind};
 
     let sample_aggs = vec![
@@ -3127,11 +3115,11 @@ async fn wave_g_compact_acc_words_all_aggs_final_and_partial_parity() {
     .await;
 }
 
-/// Verifies Wave G streaming L1 `FastLanes` `BitPacked` dictionary code unpack
+/// Verifies streaming L1 `FastLanes` `BitPacked` dictionary code unpack
 /// (`DictCodes::Packed` + `visit_dict_codes`) across `U8`, `U16`, and `U32`
 /// codes, non-zero slice offsets, and nullable validity masks.
 #[test]
-fn wave_g_fastlanes_bitpacked_dict_codes_streaming_parity() {
+fn fastlanes_bitpacked_dict_codes_streaming_parity() {
     use vortex::VortexSessionDefault as _;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::PrimitiveArray;
@@ -3232,11 +3220,11 @@ fn wave_g_fastlanes_bitpacked_dict_codes_streaming_parity() {
     }
 }
 
-/// Verifies Wave I zero-copy [`CompressedOnPairDict`] (token bytes, offsets,
+/// Verifies zero-copy [`CompressedOnPairDict`] (token bytes, offsets,
 /// empty strings, NULLs, dictionary identity, and sliced `OnPair` arrays)
 /// against [`vortex_onpair::OnPairCompressedView`].
 #[test]
-fn wave_i_zero_copy_compressed_onpair_dict_parity() {
+fn zero_copy_compressed_onpair_dict_parity() {
     use vortex::VortexSessionDefault as _;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::VarBinViewArray;
@@ -3312,12 +3300,12 @@ fn wave_i_zero_copy_compressed_onpair_dict_parity() {
     }
 }
 
-/// Verifies Wave I sparse `Dict` active-code `take()` decompression
+/// Verifies sparse `Dict` active-code `take()` decompression
 /// (`len * 4 < values.len()`) matches full-dictionary decoding bit-for-bit
 /// across duplicate codes, `NULL` codes, empty strings, and non-zero offsets,
 /// without registering/decompressing the full dictionary.
 #[test]
-fn wave_i_sparse_dict_active_code_take_parity() {
+fn sparse_dict_active_code_take_parity() {
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use vortex::VortexSessionDefault as _;
@@ -3429,11 +3417,11 @@ fn wave_i_sparse_dict_active_code_take_parity() {
     }
 }
 
-/// Verifies Wave I `NUM_PARTITIONS = 32` + `>> 5` Phase 2 radix shift parity
+/// Verifies `NUM_PARTITIONS = 32` + `>> 5` merge radix shift parity
 /// across 16 output partitions with `COUNT(DISTINCT)`, `HAVING`, and `TopK`.
 #[tokio::test]
-async fn wave_i_num_partitions_32_and_phase2_shift5_parity() {
-    assert_eq!(super::phase1::NUM_PARTITIONS, 32);
+async fn num_partitions_32_and_merge_shift5_parity() {
+    assert_eq!(super::partitions::NUM_PARTITIONS, 32);
     assert_eq!(super::count_distinct::DISTINCT_PARTITIONS, 32);
 
     let schema = Arc::new(Schema::new(vec![
@@ -3471,18 +3459,18 @@ async fn wave_i_num_partitions_32_and_phase2_shift5_parity() {
     .await;
 }
 
-/// Verifies Wave I fused single-pass `Fixed` Phase 1 scatter (`FixedU32`,
+/// Verifies fused single-pass `Fixed` ingest scatter (`FixedU32`,
 /// `FixedU64`, `FixedU128`) in `scattered_mode` across both `COUNT(*)` and
 /// scattered-column aggregates (`SUM`, `MIN`).
 #[tokio::test]
-async fn wave_i_fused_fixed_phase1_scatter_parity() {
+async fn fused_fixed_ingest_scatter_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k32", DataType::Int32, false),
         Field::new("k64", DataType::Int64, false),
         Field::new("k64b", DataType::Int64, false),
         Field::new("v", DataType::Int64, true),
     ]));
-    // Two 22,000-row batches on 1 worker: batch 1 overflows PHASE1_L2_MAX_ENTRIES
+    // Two 22,000-row batches on 1 worker: batch 1 overflows INGEST_L2_MAX_ENTRIES
     // (16,384) into `scattered_mode`, and batch 2 enters `scatter_fixed_segment_fused`.
     let make_batch = |offset: i32| {
         let n = 22_000i32;
@@ -3536,12 +3524,12 @@ async fn wave_i_fused_fixed_phase1_scatter_parity() {
     .await;
 }
 
-/// Verifies Wave J2 `COUNT(DISTINCT)`-only Phase 1 skip fast path preserves
+/// Verifies `COUNT(DISTINCT)`-only ingest skip fast path preserves
 /// `COUNT(DISTINCT) = 0` for groups whose distinct inputs are ALL `NULL`,
 /// exact counts for mixed `NULL`/non-`NULL` groups, and exact counts for
 /// non-null groups across both integer and string distinct columns.
 #[tokio::test]
-async fn wave_j2_count_distinct_only_all_null_and_mixed_groups_parity() {
+async fn count_distinct_only_all_null_and_mixed_groups_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("g", DataType::Int32, true),
         Field::new("d_int", DataType::Int64, true),
@@ -3610,11 +3598,11 @@ async fn wave_j2_count_distinct_only_all_null_and_mixed_groups_parity() {
     .await;
 }
 
-/// Verifies Wave J3 `PrimaryWordThreshold` fast-reject preserves exact
+/// Verifies `PrimaryWordThreshold` fast-reject preserves exact
 /// multi-column `ORDER BY` tie-breaking at the Top-K cutoff boundary for both
 /// `COUNT(*)` and signed `SUM(Int64)`.
 #[tokio::test]
-async fn wave_j3_topk_primary_word_fast_reject_tie_breaking_parity() {
+async fn topk_primary_word_fast_reject_tie_breaking_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("v", DataType::Int64, true),
@@ -3665,12 +3653,12 @@ async fn wave_j3_topk_primary_word_fast_reject_tie_breaking_parity() {
     .await;
 }
 
-/// Verifies Wave J4 inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
+/// Verifies inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
 /// token bytes) and out-of-line compressed handles (`> 12` token bytes) across
 /// both `SingleCompressed` register equality/decoding AND `SingleCompressed ->
 /// Mixed` reconciliation.
 #[test]
-fn wave_j4_inline_compressed_onpair_single_and_mixed_parity() {
+fn inline_compressed_onpair_single_and_mixed_parity() {
     use datafusion::common::hash_utils::LocalByteHasher;
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use vortex::VortexSessionDefault as _;
@@ -3807,11 +3795,11 @@ fn wave_j4_inline_compressed_onpair_single_and_mixed_parity() {
     }
 }
 
-/// Verifies Wave J6 narrow `u64` (`total_bits <= 64`) AND wide `u128`
+/// Verifies narrow `u64` (`total_bits <= 64`) AND wide `u128`
 /// (`total_bits > 64`) `EmptyStrKeyState` sides in `FixedPlusStr` with empty
 /// strings `""`, `NULL`s, and non-empty strings.
 #[tokio::test]
-async fn wave_j6_narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
+async fn narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
     let schema = Arc::new(Schema::new(vec![
         Field::new("k1", DataType::Int64, false),
         Field::new("k2", DataType::Int64, false),
@@ -3874,12 +3862,12 @@ async fn wave_j6_narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
     .await;
 }
 
-/// Wave K1: verifies cross-segment L1 same-dict pre-aggregation across multiple
+/// Verifies cross-segment L1 same-dict pre-aggregation across multiple
 /// segments sharing a computed `Dict` key (`REGEXP_REPLACE(referer, ...)`) with
 /// `COUNT(*)`, `AVG(octet_length(referer))`, `MIN(referer)`, `HAVING`, and `NULL`s
 /// (both `Final` and `Partial` modes).
 #[tokio::test]
-async fn wave_k1_cross_segment_same_dict_pre_agg_q28_pattern_parity() {
+async fn cross_segment_same_dict_pre_agg_parity() {
     let schema = Arc::new(Schema::new(vec![Field::new(
         "referer",
         DataType::Utf8View,
@@ -3978,11 +3966,11 @@ async fn wave_k1_cross_segment_same_dict_pre_agg_q28_pattern_parity() {
     }
 }
 
-/// Wave K2: verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
+/// Verifies single-flight deduplication in [`SharedBorrowedDictRegistry`]
 /// across 8 concurrent threads simultaneously requesting both compressed `OnPair`
 /// registration and decoded `VarBinViewArray` registration on the same dictionary.
 #[test]
-fn wave_k2_shared_dict_registry_single_flight_dedup_concurrent() {
+fn shared_dict_registry_single_flight_dedup_concurrent() {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -4111,11 +4099,11 @@ fn wave_k2_shared_dict_registry_single_flight_dedup_concurrent() {
     }
 }
 
-/// Wave K3: verifies direct run-aware `RunEnd` scanning across sliced windows
+/// Verifies direct run-aware `RunEnd` scanning across sliced windows
 /// (non-zero `ree.offset()` + segment slice offset), with and without NULL runs,
 /// and for `DictCodes::RunEnd` dictionary code iteration.
 #[test]
-fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
+fn runend_direct_scan_sliced_with_and_without_nulls_parity() {
     use arrow::array::Array as _;
     use vortex::array::IntoArray as _;
     use vortex::array::arrays::runend::RunEndArrayExt as _;
@@ -4206,13 +4194,21 @@ fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
     // Verify pack_fixed_col_into_u128 parity against expected window.
     let mut packed = Vec::new();
     let mut pack_valid = Vec::new();
+    let pack_seg = super::vector::DecodedSegment {
+        len: slice_len,
+        columns: vec![col],
+    };
+    let pack_key_col = super::key_layout::FixedKeyCol {
+        proj_col: 0,
+        data_type: DataType::Int64,
+        nullable: true,
+        bit_offset: 0,
+        bit_width: 64,
+        null_bit: Some(64),
+    };
     let pack_nulls = pack_fixed_col_into_u128(
-        &col,
-        &DataType::Int64,
-        slice_len,
-        u64::MAX,
-        1u128 << 64,
-        0,
+        &pack_seg,
+        &pack_key_col,
         true,
         &mut dict_cache,
         &mut ctx,
@@ -4234,7 +4230,7 @@ fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
     // Verify resolve_f64_segment & vortex_col_to_arrow_slice parity.
     let mut out_f64 = Vec::new();
     let f64_nulls = resolve_f64_segment(
-        &col,
+        &pack_seg.columns[0],
         slice_len,
         &mut dict_cache,
         &mut ctx,
@@ -4247,7 +4243,8 @@ fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
         let got = (out_valid[r] != 0).then_some(out_f64[r]);
         assert_eq!(got, exp.map(|v| v as f64));
     }
-    let arrow_arr = vortex_col_to_arrow_slice(&col, &DataType::Int64, &mut ctx).expect("arrow");
+    let arrow_arr =
+        vortex_col_to_arrow_slice(&pack_seg.columns[0], &DataType::Int64, &mut ctx).expect("arrow");
     let arrow_i64 = arrow_arr
         .as_any()
         .downcast_ref::<Int64Array>()
@@ -4307,13 +4304,13 @@ fn wave_k3_runend_direct_scan_sliced_with_and_without_nulls_parity() {
     assert_eq!(dict_codes.read_at(4, &mut ctx).expect("read_at"), 3);
 }
 
-/// Wave L4 + L2: verifies agg-outer, row-inner L2 accumulator updates across
-/// mid-segment L2-to-scattered overflow (`> PHASE1_L2_MAX_ENTRIES = 16,384`
+/// Verifies agg-outer, row-inner L2 accumulator updates across
+/// mid-segment L2-to-scattered overflow (`> INGEST_L2_MAX_ENTRIES = 16,384`
 /// distinct keys in a single segment) with `SUM`, `COUNT(*)`, `AVG`, `MIN(str)`
 /// (exercising `StrStore::cmp_non_null` common-prefix register fast path), and
 /// `COUNT(DISTINCT)` in both `Final` and `Partial -> Final` modes.
 #[tokio::test]
-async fn wave_l4_columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
+async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
     use super::german_str::{GermanStr, StrArena, StrStore};
 
     // 1. Unit-verify `StrStore::cmp_non_null` across every prefix/length boundary.
@@ -4429,4 +4426,130 @@ async fn wave_l4_columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
         batches_to_sorted_lines(&distributed),
         "L4 mid-segment overflow Partial -> Final parity mismatch"
     );
+}
+
+/// Verifies that `WorkerState::flush_pending_dict_pre_agg` retires
+/// `PendingDictPreAgg` scratch capacities before final reservation
+/// synchronization so freed dictionary scratch does not remain charged against
+/// a tight [`GreedyMemoryPool`] during merge.
+#[test]
+fn pending_dict_pre_agg_retires_reservation_before_merge_under_tight_pool() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::{DictArray, PrimitiveArray, VarBinViewArray};
+    use vortex::session::VortexSession;
+
+    use super::agg_state::{AggKind, ScatterSpec};
+    use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena};
+    use super::ingest::{SegmentScratchBufs, WorkerState};
+    use super::key_layout::{KeyLayout, StrKeySchema};
+    use super::memory::TrackedReservation;
+    use super::vector::{DecodedSegment, DictCodes, DictValuesCache, VortexColumn, WorkerScratch};
+
+    // Build a large dictionary (65,536 entries => >= 512 KiB `dict_counts` vector)
+    // with only 4 distinct active codes touched so the flushed L2 output is tiny
+    // while `PendingDictPreAgg` temporarily allocates > 512 KiB.
+    let dict_len = 65_536usize;
+    let dict_strs: Vec<String> = (0..dict_len).map(|i| format!("k{i:06}")).collect();
+    let dict_refs: Vec<&str> = dict_strs.iter().map(String::as_str).collect();
+    let dict_values = VarBinViewArray::from_iter_str(dict_refs).into_array();
+    let codes_arr = PrimitiveArray::from_iter((0..1_024u32).map(|i| i % 4));
+    let _dict_check = DictArray::try_new(codes_arr.clone().into_array(), dict_values.clone())
+        .expect("valid dict");
+
+    let seg = DecodedSegment {
+        len: 1_024,
+        columns: vec![VortexColumn::Dict {
+            codes: DictCodes::Primitive(codes_arr),
+            codes_validity: vortex::mask::Mask::new_true(1_024),
+            values: dict_values,
+            offset: 0,
+            len: 1_024,
+        }],
+    };
+
+    let layout = KeyLayout::GermanStr(StrKeySchema {
+        proj_col: 0,
+        data_type: DataType::Utf8View,
+        nullable: false,
+    });
+    let aggs = vec![AggKind::CountStar];
+    let scatter_spec = ScatterSpec::build(&aggs);
+
+    let pool_limit = 4 * 1024 * 1024;
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pool_limit));
+    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
+    let mut dict_cache = DictValuesCache::default();
+    let mut local_dicts = Vec::new();
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+    let session = VortexSession::default();
+    let mut vx_ctx = session.create_execution_ctx();
+
+    let mut state = WorkerState::new(&layout, &aggs, &scatter_spec, None);
+    let mut bufs = SegmentScratchBufs::default();
+    let mut tracked = TrackedReservation::new("test::ingest_dict_retire", &pool);
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .ingest_segment(&seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
+            .expect("ingest dict segment");
+    }
+    let bytes_during_ingest = state.allocated_bytes();
+    assert!(
+        bytes_during_ingest >= dict_len * size_of::<u64>(),
+        "expected PendingDictPreAgg::dict_counts to be charged during ingest (got {bytes_during_ingest})"
+    );
+    tracked
+        .sync_exact(bytes_during_ingest)
+        .expect("reserve during ingest");
+
+    {
+        let mut scratch = WorkerScratch {
+            dict_cache: &mut dict_cache,
+            shared_dicts: &shared_dicts,
+            local_dicts: &mut local_dicts,
+            arena: &mut arena,
+            hasher: &hasher,
+            ctx: &mut vx_ctx,
+        };
+        state
+            .flush_pending_dict_pre_agg(&aggs, &mut scratch)
+            .expect("flush and retire pending dict");
+    }
+    state.flush_l2();
+    let final_bytes = state.allocated_bytes();
+    assert!(
+        final_bytes < 64 * 1024,
+        "expected retired PendingDictPreAgg scratch to be released before merge handoff (got {final_bytes})"
+    );
+    let reserved_before_sync = pool.reserved();
+    tracked
+        .sync_exact(final_bytes)
+        .expect("shrink reservation to final handoff bytes");
+
+    let reserved_after_sync = pool.reserved();
+    assert!(
+        reserved_before_sync.saturating_sub(reserved_after_sync) >= dict_len * size_of::<u64>() / 2,
+        "expected pool reservation to drop after retiring PendingDictPreAgg (before={reserved_before_sync}, after={reserved_after_sync})"
+    );
+
+    // Verify the reclaimed headroom is genuinely available in the tight pool:
+    // request strictly more than would have fit if the dict scratch had remained charged.
+    let headroom_without_reclaim = pool_limit.saturating_sub(reserved_before_sync);
+    let merge_request = headroom_without_reclaim + dict_len * size_of::<u64>() / 2;
+    let mut merge_probe = TrackedReservation::new("test::merge_headroom", &pool);
+    merge_probe
+        .sync_exact(merge_request)
+        .expect("reclaimed dict scratch headroom must be available during merge");
 }

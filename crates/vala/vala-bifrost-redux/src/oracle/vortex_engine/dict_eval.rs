@@ -272,9 +272,13 @@ enum CachedEvalResult {
 
 /// One MRU entry in [`DictEvalCache`].
 struct DictEvalEntry {
+    /// Unwrapped dictionary values array handle keyed by pointer identity.
     source_values: VortexArrayRef,
+    /// Computed-column expression index in [`VortexAggregateSpec::computed_cols`].
     expr_idx: usize,
+    /// Cached evaluated dictionary result (either array or constant scalar).
     result: CachedEvalResult,
+    /// Estimated heap bytes retained by [`Self::result`].
     allocated_bytes: usize,
 }
 
@@ -282,9 +286,13 @@ struct DictEvalEntry {
 /// multiple expressions over the same `Dict` column (e.g. `REGEXP_REPLACE(Referer)`
 /// and `length(Referer)`) decompress `Shared(OnPair)` at most once per dictionary.
 struct CachedDecodedInput {
+    /// Unwrapped dictionary values array handle keyed by pointer identity.
     source_values: VortexArrayRef,
+    /// Target Arrow [`DataType`] the dictionary values were decoded into.
     data_type: DataType,
+    /// Decoded Arrow array backing expression evaluation.
     array: ArrayRef,
+    /// Estimated heap bytes retained by [`Self::array`].
     allocated_bytes: usize,
 }
 

@@ -27,13 +27,205 @@ use arrow::datatypes::{
     UInt32Type, UInt64Type,
 };
 use arrow::row::{RowConverter, SortField};
+use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::array::IntoArray as _;
 use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
-use super::german_str::{GermanStr, StrArena, StrOutputDecoder, StrStore};
+use super::german_str::{
+    GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes, mix_u64,
+    mix_u128,
+};
+use super::top_k::BorrowedSortVal;
 use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, pack_fixed_col_into_u128};
+
+/// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
+/// engines.
+pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
+    /// Whether `MergeTable<Self>` should store a side `hashes: Vec<u64>` array.
+    ///
+    /// `false` for fixed-width integer keys (`u32`, `u64`, `u128`) whose hash is
+    /// 3 cycles (`mix_u64`/`mix_u128`), saving ~33% table memory on `u128` keys.
+    /// `true` for variable-length string keys.
+    const STORES_HASH: bool = false;
+
+    /// Computes the 64-bit hash of `self` using `store` and `hasher`.
+    fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
+
+    /// Returns `true` when `self` and `other` represent the same SQL group key.
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool;
+
+    /// Tags any ingest local arena reference inside `self` with `worker_idx`.
+    fn tag_arena_id(self, worker_idx: u16) -> Self;
+
+    /// Decodes any compressed `OnPair` [`GermanStr`] inside `self` to canonical
+    /// UTF-8 in `arena` (tagged with `arena_id`) and recomputes its 64-bit hash.
+    ///
+    /// Returns `(redecoded_key, new_hash, was_compressed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        _store: &StrStore<'a>,
+        _decoder: &mut StrOutputDecoder<'a>,
+        _arena: &mut StrArena,
+        _arena_id: u16,
+        _hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        Ok((self, 0, false))
+    }
+}
+
+/// Decodes a single [`HashedGermanStr`] to canonical UTF-8 in `arena` when it
+/// references a compressed `OnPair` dictionary entry.
+///
+/// Returns `(redecoded, was_compressed)`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if single-row `OnPair` decoding fails.
+#[inline]
+pub(crate) fn redecode_hashed_german_str<'a>(
+    v: HashedGermanStr,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+) -> DataFusionResult<(HashedGermanStr, bool)> {
+    if !v.str.is_compressed_ref() {
+        return Ok((v, false));
+    }
+    let (new_gs, new_hash) = decoder.with_decoded_bytes(store, v.str, |opt| {
+        let gs = GermanStr::from_opt_bytes_in_arena(opt, arena).with_arena_id(arena_id);
+        let h = hash_opt_bytes(hasher, opt);
+        (gs, h)
+    })?;
+    Ok((HashedGermanStr::new(new_gs, new_hash), true))
+}
+
+impl GroupKey for () {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        0
+    }
+    #[inline]
+    fn eq_key(self, _other: Self, _store: &StrStore<'_>) -> bool {
+        true
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {}
+}
+
+impl GroupKey for u32 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(u64::from(self))
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for u64 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(self)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for u128 {
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u128(self)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, _store: &StrStore<'_>) -> bool {
+        self == other
+    }
+    #[inline]
+    fn tag_arena_id(self, _worker_idx: u16) -> Self {
+        self
+    }
+}
+
+impl GroupKey for HashedGermanStr {
+    const STORES_HASH: bool = false;
+
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+        self.hash == other.hash && store.eq(self.str, other.str)
+    }
+    #[inline]
+    fn tag_arena_id(self, worker_idx: u16) -> Self {
+        self.with_arena_id(worker_idx)
+    }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_v, changed) =
+            redecode_hashed_german_str(self, store, decoder, arena, arena_id, hasher)?;
+        Ok((new_v, new_v.hash, changed))
+    }
+}
+
+impl GroupKey for (u128, HashedGermanStr) {
+    const STORES_HASH: bool = false;
+
+    #[inline]
+    fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u128(self.0) ^ self.1.hash.rotate_left(17)
+    }
+    #[inline]
+    fn eq_key(self, other: Self, store: &StrStore<'_>) -> bool {
+        self.0 == other.0 && self.1.hash == other.1.hash && store.eq(self.1.str, other.1.str)
+    }
+    #[inline]
+    fn tag_arena_id(self, worker_idx: u16) -> Self {
+        (self.0, self.1.with_arena_id(worker_idx))
+    }
+    #[inline]
+    fn redecode_compressed<'a>(
+        self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<(Self, u64, bool)> {
+        let (new_s, changed) =
+            redecode_hashed_german_str(self.1, store, decoder, arena, arena_id, hasher)?;
+        let h = mix_u128(self.0) ^ new_s.hash.rotate_left(17);
+        Ok(((self.0, new_s), h, changed))
+    }
+}
 
 /// Describes one fixed-width key column packed into a `u32`, `u64`, or `u128`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,25 +338,7 @@ impl FixedKeySchema {
             return Ok(());
         }
         for (col_idx, col) in self.cols.iter().enumerate() {
-            let mask = if col.bit_width == 64 {
-                u64::MAX
-            } else {
-                (1u64 << col.bit_width) - 1
-            };
-            let null_mask = col.null_bit.map_or(0u128, |nb| 1u128 << nb);
-            pack_fixed_col_into_u128(
-                &seg.columns[col.proj_col],
-                &col.data_type,
-                seg.len,
-                mask,
-                null_mask,
-                col.bit_offset,
-                col_idx == 0,
-                dict_cache,
-                ctx,
-                out,
-                None,
-            )?;
+            pack_fixed_col_into_u128(seg, col, col_idx == 0, dict_cache, ctx, out, None)?;
         }
         Ok(())
     }
@@ -188,19 +362,9 @@ impl FixedKeySchema {
             self.pack_segment_u128(seg, dict_cache, ctx, out)?;
             return Ok(false);
         }
-        let col = &self.cols[0];
-        let mask = if col.bit_width == 64 {
-            u64::MAX
-        } else {
-            (1u64 << col.bit_width) - 1
-        };
         pack_fixed_col_into_u128(
-            &seg.columns[col.proj_col],
-            &col.data_type,
-            seg.len,
-            mask,
-            0,
-            0,
+            seg,
+            &self.cols[0],
             true,
             dict_cache,
             ctx,
@@ -748,9 +912,54 @@ pub(crate) fn decode_german_str_array(
     }
 }
 
-/// Converts a [`VortexColumn`] segment into a sliced Arrow [`ArrayRef`] cast to
+impl FixedKeySchema {
+    /// Extracts a [`BorrowedSortVal`] from a packed fixed-width `u128` word for
+    /// key column `col_idx`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `col_idx >= self.cols.len()`.
+    #[inline]
+    pub(crate) fn borrowed_sort_val(&self, word: u128, col_idx: usize) -> BorrowedSortVal<'static> {
+        let col = &self.cols[col_idx];
+        if let Some(nb) = col.null_bit
+            && ((word >> nb) & 1) == 0
+        {
+            return match col.data_type {
+                DataType::Float32 | DataType::Float64 => BorrowedSortVal::F64(None),
+                DataType::UInt64 => BorrowedSortVal::U64(None),
+                _ => BorrowedSortVal::I64(None),
+            };
+        }
+        let mask = if col.bit_width == 64 {
+            u128::from(u64::MAX)
+        } else {
+            (1u128 << col.bit_width) - 1
+        };
+        let raw = u64::try_from((word >> col.bit_offset) & mask).expect("masked value fits in u64");
+        let bs = raw.to_le_bytes();
+        match col.data_type {
+            DataType::Float32 => {
+                BorrowedSortVal::F64(Some(f64::from(f32::from_bits(u32::from_le_bytes([
+                    bs[0], bs[1], bs[2], bs[3],
+                ])))))
+            }
+            DataType::Float64 => BorrowedSortVal::F64(Some(f64::from_bits(raw))),
+            DataType::UInt64 => BorrowedSortVal::U64(Some(raw)),
+            DataType::Int8 => BorrowedSortVal::I64(Some(i64::from(bs[0].cast_signed()))),
+            DataType::Int16 => BorrowedSortVal::I64(Some(i64::from(
+                u16::from_le_bytes([bs[0], bs[1]]).cast_signed(),
+            ))),
+            DataType::Int32 | DataType::Date32 => BorrowedSortVal::I64(Some(i64::from(
+                u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]]).cast_signed(),
+            ))),
+            _ => BorrowedSortVal::I64(Some(raw.cast_signed())),
+        }
+    }
+}
+
+/// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] cast to
 /// `target_type` for the `RowBytes` fallback path.
-/// Converts one [`VortexColumn`] segment slice into an Arrow [`ArrayRef`] of type `dt`.
 ///
 /// # Errors
 ///

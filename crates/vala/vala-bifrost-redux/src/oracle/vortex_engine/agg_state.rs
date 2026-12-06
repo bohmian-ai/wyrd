@@ -26,6 +26,7 @@ use arrow::datatypes::{
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use num_traits::ToPrimitive as _;
 
 use super::german_str::{GermanStr, StrStore};
 use super::key_layout::{decode_german_str_array, emit_prim_array, emit_timestamp_array};
@@ -34,6 +35,122 @@ use super::vector::{
     read_str_col_row, read_u64_col_row, resolve_f64_segment, resolve_i64_segment,
     resolve_str_segment, resolve_u64_segment, resolve_valid_segment,
 };
+
+/// Borrowed view over a segment's resolved scatter columns paired with the
+/// `agg_to_col` mapping from [`ScatterSpec`].
+///
+/// Obtaining a `ResolvedSegment` proves that [`ResolvedScatterCol`] buffers
+/// have already been resolved for the current [`DecodedSegment`], eliminating
+/// out-of-band `resolved_ready: bool` flags.
+#[derive(Clone, Copy)]
+pub(crate) struct ResolvedSegment<'a> {
+    /// Underlying peeled segment (used for `COUNT(DISTINCT)` column access and `len`).
+    pub(crate) seg: &'a DecodedSegment,
+    /// Segment-resolved scatter columns indexed by scatter column index.
+    pub(crate) cols: &'a [ResolvedScatterCol],
+    /// Mapping from aggregate index `0..aggs.len()` to scatter column index.
+    pub(crate) agg_to_col: &'a [Option<usize>],
+}
+
+impl<'a> ResolvedSegment<'a> {
+    /// Returns an empty [`ResolvedSegment`] for aggregate plans with no scatter
+    /// columns (`COUNT(*)` / `COUNT(DISTINCT)` only).
+    #[inline]
+    pub(crate) fn empty(seg: &'a DecodedSegment, agg_to_col: &'a [Option<usize>]) -> Self {
+        Self {
+            seg,
+            cols: &[],
+            agg_to_col,
+        }
+    }
+
+    /// Returns the resolved scatter column for aggregate index `agg_idx`, if any.
+    #[inline]
+    pub(crate) fn col_for_agg(&self, agg_idx: usize) -> Option<&'a ResolvedScatterCol> {
+        self.agg_to_col[agg_idx].map(|ci| &self.cols[ci])
+    }
+
+    /// Scatters all resolved columns for a contiguous tail `start_row..` into
+    /// `dsts` according to `part_indices`.
+    #[inline]
+    pub(crate) fn scatter_contiguous<K: super::key_layout::GroupKey>(
+        &self,
+        start_row: usize,
+        part_indices: &[u8],
+        dsts: &mut [super::partitions::PartitionScatter<K>],
+    ) {
+        for (ci, resolved) in self.cols.iter().enumerate() {
+            resolved.scatter_by_indices(start_row, part_indices, dsts, ci);
+        }
+    }
+
+    /// Scatters all resolved columns for selected `row_indices` into `dsts`
+    /// according to `part_indices`.
+    #[inline]
+    pub(crate) fn scatter_selected<K: super::key_layout::GroupKey>(
+        &self,
+        row_indices: &[u32],
+        part_indices: &[u8],
+        dsts: &mut [super::partitions::PartitionScatter<K>],
+    ) {
+        for (ci, resolved) in self.cols.iter().enumerate() {
+            resolved.scatter_by_row_indices(row_indices, part_indices, dsts, ci);
+        }
+    }
+}
+
+/// Concrete row-selection adapter unifying dense (`0..len`) and filtered
+/// (`&[u32]`) segment ingestion without virtual dispatch or per-row branching
+/// on an `Option` inside hot loops.
+#[derive(Clone, Copy)]
+pub(crate) enum RowSelection<'a> {
+    /// Dense segment rows `0..seg.len`.
+    Dense,
+    /// Explicitly selected segment row indices.
+    Selected(&'a [u32]),
+}
+
+impl<'a> RowSelection<'a> {
+    /// Returns the source segment row index at selection position `pos`.
+    #[inline]
+    pub(crate) fn row_at(self, pos: usize) -> usize {
+        match self {
+            Self::Dense => pos,
+            Self::Selected(rows) => rows[pos] as usize,
+        }
+    }
+
+    /// Returns the optional prefix slice of selected row indices for L2 column
+    /// updates (`None` for dense `0..count`, `Some(&rows[..count])` for selected).
+    #[inline]
+    pub(crate) fn prefix_slice(self, count: usize) -> Option<&'a [u32]> {
+        match self {
+            Self::Dense => None,
+            Self::Selected(rows) => Some(&rows[..count]),
+        }
+    }
+}
+
+/// Narrows a `Float32` `MIN`/`MAX` accumulator value stored as `f64` back to
+/// `f32`, preserving `NaN`, `±Inf`, and signed zero (`-0.0`).
+#[inline]
+fn narrow_f64_to_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        f32::NAN
+    } else if v.is_infinite() {
+        if v.is_sign_negative() {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        }
+    } else {
+        v.to_f32().unwrap_or(if v.is_sign_negative() {
+            f32::NEG_INFINITY
+        } else {
+            f32::INFINITY
+        })
+    }
+}
 
 /// Whether [`VortexAggregateExec`] emits final SQL aggregate values or
 /// DataFusion's intermediate `Partial` accumulator state arrays.
@@ -679,14 +796,14 @@ impl AccSlot {
         kind: &AggKind,
         seg: &DecodedSegment,
         scratch: &mut WorkerScratch<'_>,
-        bufs: &mut super::phase1::SegmentScratchBufs,
+        bufs: &mut super::ingest::SegmentScratchBufs,
     ) -> DataFusionResult<()> {
         let len = seg.len;
-        let i64_buf = &mut bufs.i64_buf;
-        let u64_buf = &mut bufs.u64_buf;
-        let f64_buf = &mut bufs.f64_buf;
-        let valid_buf = &mut bufs.valid_buf;
-        let str_buf = &mut bufs.aux_str_buf;
+        let i64_buf = &mut bufs.work.i64_buf;
+        let u64_buf = &mut bufs.work.u64_buf;
+        let f64_buf = &mut bufs.work.f64_buf;
+        let valid_buf = &mut bufs.work.valid_buf;
+        let str_buf = &mut bufs.work.aux_str_buf;
         match kind {
             AggKind::CountStar => {
                 self.lo = self.lo.wrapping_add(len as u64);
@@ -1295,28 +1412,56 @@ impl AccSlot {
         }
     }
 
-    /// Vectorized agg-outer, row-inner L2 accumulator update over `slot_indices`
-    /// (`l2_accs[slot * num_aggs + agg_idx]`), hoisting [`AggKind`],
-    /// [`ResolvedScatterCol`] variant, and `has_nulls` dispatch **once per
-    /// segment** instead of per row.
+    /// Vectorized agg-outer, row-inner L2 accumulator update over all non-distinct
+    /// aggregates in `aggs`, hoisting [`AggKind`], [`ResolvedScatterCol`] variant,
+    /// and `has_nulls` dispatch **once per segment** instead of per row.
     ///
-    /// When `row_indices` is `None`, `slot_indices[r]` corresponds to segment
-    /// row `r`; when `Some(rows)`, `slot_indices[i]` corresponds to segment row
-    /// `rows[i] as usize`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "columnar L2 accumulator update hoisting AggKind and ResolvedScatterCol dispatch"
-    )]
-    pub(crate) fn update_l2_column_from_resolved(
+    /// # Invariants
+    ///
+    /// - `l2_accs` is laid out row-major with stride `aggs.len()`: group `slot`
+    ///   owns `l2_accs[slot * aggs.len()..(slot + 1) * aggs.len()]`.
+    /// - Every `s` in `slot_indices` satisfies `(s as usize + 1) * aggs.len() <= l2_accs.len()`.
+    /// - When `row_indices` is `None`, `slot_indices[r]` maps to segment row `r`;
+    ///   when `Some(rows)`, `rows.len() == slot_indices.len()` and `slot_indices[i]`
+    ///   maps to segment row `rows[i] as usize`.
+    /// - `resolved` was populated from the same segment and [`ScatterSpec`] as `aggs`,
+    ///   so each `resolved.col_for_agg(ai)` matches `aggs[ai]`'s physical type.
+    pub(crate) fn update_l2_from_resolved(
         l2_accs: &mut [Self],
-        num_aggs: usize,
-        agg_idx: usize,
-        kind: &AggKind,
+        aggs: &[AggKind],
+        resolved: ResolvedSegment<'_>,
+        slot_indices: &[u32],
+        row_indices: Option<&[u32]>,
+        store: &StrStore<'_>,
+    ) {
+        let num_aggs = aggs.len();
+        for (agg_idx, kind) in aggs.iter().enumerate() {
+            if kind.is_count_distinct() {
+                continue;
+            }
+            let resolved_col = resolved.col_for_agg(agg_idx);
+            Self::update_l2_single_agg_from_resolved(
+                l2_accs,
+                (num_aggs, agg_idx, kind),
+                resolved_col,
+                slot_indices,
+                row_indices,
+                store,
+            );
+        }
+    }
+
+    /// Updates one aggregate column `(num_aggs, agg_idx, kind)` across all
+    /// rows in `slot_indices` from `resolved_col`.
+    fn update_l2_single_agg_from_resolved(
+        l2_accs: &mut [Self],
+        agg_layout: (usize, usize, &AggKind),
         resolved_col: Option<&ResolvedScatterCol>,
         slot_indices: &[u32],
         row_indices: Option<&[u32]>,
         store: &StrStore<'_>,
     ) {
+        let (num_aggs, agg_idx, kind) = agg_layout;
         macro_rules! for_each_row {
             ($slot:ident, $row:ident, $body:block) => {
                 if let Some(rows) = row_indices {
@@ -1860,14 +2005,7 @@ fn emit_typed_minmax(
         })),
         DataType::UInt64 => Ok(emit_prim_array::<UInt64Type>(num_groups, opt_slot)),
         DataType::Float32 => Ok(emit_prim_array::<Float32Type>(num_groups, |g| {
-            opt_slot(g).map(|lo| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "f64 MIN/MAX state narrowed back to original Float32 column type"
-                )]
-                let v = f64::from_bits(lo) as f32;
-                v
-            })
+            opt_slot(g).map(|lo| narrow_f64_to_f32(f64::from_bits(lo)))
         })),
         DataType::Float64 => Ok(emit_prim_array::<Float64Type>(num_groups, |g| {
             opt_slot(g).map(f64::from_bits)
@@ -2166,7 +2304,12 @@ impl TypedScatterCol {
         }
     }
 
-    /// Copies row `row` from `src` (of the same variant) into `self`.
+    /// Copies row `row` from `src` (constructed from the same [`ScatterSpec`]
+    /// column variant) into `self`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` and `src` have different [`TypedScatterCol`] variants.
     #[inline]
     pub(crate) fn push_row_from(&mut self, src: &Self, row: usize) {
         match (self, src) {
@@ -2183,10 +2326,10 @@ impl TypedScatterCol {
 
     /// Scatters all rows of `self` into `dsts[indices[i]].cols[col_idx]` using
     /// a single hoisted variant + nullability check outside the row loop.
-    pub(crate) fn scatter_by_indices<K: super::count_distinct::GroupKey>(
+    pub(crate) fn scatter_by_indices<K: super::key_layout::GroupKey>(
         &self,
         indices: &[u8],
-        dsts: &mut [super::phase1::PartitionScatter<K>],
+        dsts: &mut [super::partitions::PartitionScatter<K>],
         col_idx: usize,
     ) {
         if indices.is_empty() {
@@ -2506,11 +2649,11 @@ impl ResolvedScatterCol {
     /// `dsts[part_indices[i]].cols[col_idx]` using a single hoisted variant +
     /// nullability dispatch outside the row loop (used by batched `FixedPlusStr`
     /// and single-column `NULL` side-accumulator subsets).
-    pub(crate) fn scatter_by_row_indices<K: super::count_distinct::GroupKey>(
+    pub(crate) fn scatter_by_row_indices<K: super::key_layout::GroupKey>(
         &self,
         row_indices: &[u32],
         part_indices: &[u8],
-        dsts: &mut [super::phase1::PartitionScatter<K>],
+        dsts: &mut [super::partitions::PartitionScatter<K>],
         col_idx: usize,
     ) {
         if row_indices.is_empty() {
@@ -2742,11 +2885,11 @@ impl ResolvedScatterCol {
     /// Scatters rows `start_row..start_row + indices.len()` from `self` into
     /// `dsts[indices[i]].cols[col_idx]` using a single hoisted variant + null-flag
     /// dispatch outside the row loop (zero per-row enum branching).
-    pub(crate) fn scatter_by_indices<K: super::count_distinct::GroupKey>(
+    pub(crate) fn scatter_by_indices<K: super::key_layout::GroupKey>(
         &self,
         start_row: usize,
         indices: &[u8],
-        dsts: &mut [super::phase1::PartitionScatter<K>],
+        dsts: &mut [super::partitions::PartitionScatter<K>],
         col_idx: usize,
     ) {
         if indices.is_empty() {

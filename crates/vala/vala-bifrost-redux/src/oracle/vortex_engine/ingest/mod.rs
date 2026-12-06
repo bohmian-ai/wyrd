@@ -1,0 +1,1308 @@
+//! Ingest stage of the 2-level cache-aware radix aggregation engine.
+//!
+//! Each pinned worker executes on its own local [`WorkerState`]:
+//! - Maintains 1 L2-resident `FlatTagTable<u32>` (`<= INGEST_L2_MAX_ENTRIES`
+//!   entries) plus 1-register consecutive-key RLE.
+//! - On overflow, flushes the L2 table into pre-aggregated per-partition chunks
+//!   and transitions into scattering directly into `NUM_PARTITIONS`
+//!   L1/TLB-resident partition streams (`keys: Vec<K>` with NO 8 B hash —
+//!   recomputed in ~3 cycles during merge — plus deduplicated native-width SoA
+//!   [`super::agg_state::TypedScatterCol`]s; `COUNT(*)` scatters `0 B/row`).
+//! - Resolves segment-level fixed-width key slices and string dictionaries ONCE
+//!   per segment outside the row loop, and caches `local_dicts` per worker
+//!   (refreshing only on dictionary miss).
+//! - Charges DataFusion's `MemoryPool` at [`super::memory::MEMORY_SYNC_GRANULARITY`]
+//!   and transfers every worker's [`TrackedReservation`] into
+//!   [`super::partitions::IngestOutput`] so ingest buffers remain accounted until
+//!   the merge stage drains and drops them.
+
+mod dictionary;
+mod locked;
+mod worker;
+
+use std::sync::Arc;
+
+use datafusion::common::hash_utils::LocalByteHasher;
+use datafusion::error::Result as DataFusionResult;
+
+use super::agg_state::{
+    AccSlot, AggKind, ResolvedScatterCol, ResolvedSegment, RowSelection, ScatterSpec,
+};
+use super::count_distinct::{DistinctStreamAny, DistinctValKind};
+use super::german_str::{
+    BorrowedDict, GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, hash_opt_bytes,
+    mix_u128,
+};
+use super::key_layout::{
+    FixedKeySchema, FixedPlusStrSchema, KeyLayout, RowBytesKeySchema, StrKeySchema,
+};
+use super::memory::TrackedReservation;
+use super::unordered_limit::LockedKeys;
+use super::vector::{
+    DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
+};
+
+pub(crate) use self::dictionary::PendingDictPreAgg;
+use self::dictionary::RedecodeCtx;
+pub(crate) use self::locked::LockedAggState;
+use self::worker::FixedIntKey;
+pub(crate) use self::worker::WorkerKeyState;
+
+/// Maximum entries held in a worker's single L2-resident pre-aggregation table
+/// before switching to `NUM_PARTITIONS`-way L1/TLB-resident scatter.
+pub(crate) const INGEST_L2_MAX_ENTRIES: usize = 16_384;
+
+/// Generation-stamped dictionary code deduplication table for global
+/// `COUNT(DISTINCT dict)` ingestion, avoiding `O(dict_len)` zeroing per segment.
+#[derive(Default)]
+pub(crate) struct GenDedupTable {
+    /// Generation stamp per dictionary code index.
+    seen_gen: Vec<u32>,
+    /// Monotonic generation counter (`0` reserved as "unseen").
+    gen_counter: u32,
+}
+
+impl GenDedupTable {
+    /// Advances the generation counter for a dictionary of `dict_len` entries,
+    /// zeroing `seen_gen` only on `u32` wraparound.
+    #[inline]
+    pub(crate) fn next_gen(&mut self, dict_len: usize) -> u32 {
+        if self.seen_gen.len() < dict_len {
+            self.seen_gen.resize(dict_len, 0);
+        }
+        self.gen_counter = self.gen_counter.wrapping_add(1);
+        if self.gen_counter == 0 {
+            self.seen_gen.fill(0);
+            self.gen_counter = 1;
+        }
+        self.gen_counter
+    }
+
+    /// Marks `code` as seen in `cur_gen`, returning `true` only on its first
+    /// occurrence in this generation.
+    #[inline]
+    pub(crate) fn mark_if_new(&mut self, code: usize, cur_gen: u32) -> bool {
+        if self.seen_gen[code] == cur_gen {
+            false
+        } else {
+            self.seen_gen[code] = cur_gen;
+            true
+        }
+    }
+
+    /// Estimates heap bytes retained by this deduplication table.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.seen_gen.capacity() * size_of::<u32>()
+    }
+}
+
+/// Mutable per-segment work buffers disjoint from `resolved_scatter`, allowing
+/// callers to hold a borrowed [`ResolvedSegment`] while updating L2 slot
+/// indices, partition indices, and distinct scratch buffers.
+#[derive(Default)]
+pub(crate) struct SegmentWorkBufs {
+    /// Auxiliary resolved `(GermanStr, hash)` buffer for distinct/agg columns.
+    pub(crate) aux_str_buf: Vec<(GermanStr, u64)>,
+    /// Reusable `i64` segment buffer.
+    pub(crate) i64_buf: Vec<i64>,
+    /// Reusable `u64` segment buffer.
+    pub(crate) u64_buf: Vec<u64>,
+    /// Reusable `f64` segment buffer.
+    pub(crate) f64_buf: Vec<f64>,
+    /// Reusable validity flag buffer (`0`/`1`).
+    pub(crate) valid_buf: Vec<u8>,
+    /// Generation-stamped dictionary code dedup table for `COUNT(DISTINCT dict)`.
+    pub(crate) dict_dedup: GenDedupTable,
+    /// Reusable partition index buffer (`0..NUM_PARTITIONS`) for column scatter.
+    pub(crate) part_indices: Vec<u8>,
+    /// Reusable probed L2 group slot indices for agg-outer, row-inner L2 updates.
+    pub(crate) l2_slot_indices: Vec<u32>,
+}
+
+impl SegmentWorkBufs {
+    /// Estimates heap bytes currently retained by these work buffers.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        (self.aux_str_buf.capacity() * size_of::<(GermanStr, u64)>())
+            .saturating_add(self.i64_buf.capacity() * size_of::<i64>())
+            .saturating_add(self.u64_buf.capacity() * size_of::<u64>())
+            .saturating_add(self.f64_buf.capacity() * size_of::<f64>())
+            .saturating_add(self.valid_buf.capacity())
+            .saturating_add(self.dict_dedup.allocated_bytes())
+            .saturating_add(self.part_indices.capacity())
+            .saturating_add(self.l2_slot_indices.capacity() * size_of::<u32>())
+    }
+}
+
+/// Reusable per-worker segment scratch buffers hoisted across segments to avoid
+/// per-segment `Vec` allocations.
+#[derive(Default)]
+pub(crate) struct SegmentScratchBufs {
+    /// Packed `u128` fixed-width keys for the current segment.
+    pub(crate) fixed_keys: Vec<u128>,
+    /// Resolved `(GermanStr, hash)` pairs for the current segment.
+    pub(crate) str_keys: Vec<(GermanStr, u64)>,
+    /// Reusable `(u32, hash)` key buffer for `FixedU32` segments.
+    pub(crate) u32_khs: Vec<(u32, u64)>,
+    /// Reusable `(u64, hash)` key buffer for `FixedU64` segments.
+    pub(crate) u64_khs: Vec<(u64, u64)>,
+    /// Reusable `(u128, hash)` key buffer for `FixedU128` segments.
+    pub(crate) u128_khs: Vec<(u128, u64)>,
+    /// Reusable `(HashedGermanStr, hash)` key buffer for `GermanStr`/`RowBytes` segments.
+    pub(crate) str_khs: Vec<(HashedGermanStr, u64)>,
+    /// Reusable `((u128, HashedGermanStr), hash)` key buffer for `FixedPlusStr` segments.
+    pub(crate) fixed_str_khs: Vec<((u128, HashedGermanStr), u64)>,
+    /// Reusable validity buffer for single-column `NULL` side-accumulator key packing.
+    pub(crate) key_valid_buf: Vec<u8>,
+    /// Reusable selected row indices buffer A (non-null keys or `FixedPlusStr` main rows).
+    pub(crate) row_indices_a: Vec<u32>,
+    /// Reusable selected row indices buffer B (`NULL` keys or `FixedPlusStr` empty-string rows).
+    pub(crate) row_indices_b: Vec<u32>,
+    /// Pre-resolved segment scatter columns (initialized once from `ScatterSpec`).
+    pub(crate) resolved_scatter: Vec<ResolvedScatterCol>,
+    /// Lazily initialized Arrow `RowConverter` for `RowBytes` key layouts.
+    pub(crate) row_converter: Option<arrow::row::RowConverter>,
+    /// Disjoint mutable work buffers used alongside borrowed [`ResolvedSegment`] views.
+    pub(crate) work: SegmentWorkBufs,
+}
+
+impl SegmentScratchBufs {
+    /// Estimates heap bytes currently retained by all reusable scratch vectors.
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let scatter_bytes: usize = self
+            .resolved_scatter
+            .iter()
+            .map(ResolvedScatterCol::allocated_bytes)
+            .sum();
+        (self.fixed_keys.capacity() * size_of::<u128>())
+            .saturating_add(self.str_keys.capacity() * size_of::<(GermanStr, u64)>())
+            .saturating_add(self.u32_khs.capacity() * size_of::<(u32, u64)>())
+            .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
+            .saturating_add(self.u128_khs.capacity() * size_of::<(u128, u64)>())
+            .saturating_add(self.str_khs.capacity() * size_of::<(HashedGermanStr, u64)>())
+            .saturating_add(
+                self.fixed_str_khs.capacity() * size_of::<((u128, HashedGermanStr), u64)>(),
+            )
+            .saturating_add(self.key_valid_buf.capacity())
+            .saturating_add(self.row_indices_a.capacity() * size_of::<u32>())
+            .saturating_add(self.row_indices_b.capacity() * size_of::<u32>())
+            .saturating_add(scatter_bytes)
+            .saturating_add(self.work.allocated_bytes())
+    }
+
+    /// Resolves all scatter columns for `seg` in one segment-level pass and
+    /// returns the borrowed [`ResolvedSegment`] view alongside disjoint mutable
+    /// [`SegmentWorkBufs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if scatter column
+    /// resolution or dictionary decoding fails.
+    fn resolve_scatter_view<'a, 'b>(
+        &'b mut self,
+        seg: &'a DecodedSegment,
+        scatter_spec: &'a ScatterSpec,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<(ResolvedSegment<'b>, &'b mut SegmentWorkBufs)>
+    where
+        'a: 'b,
+    {
+        if scatter_spec.cols.is_empty() || aggs.is_empty() {
+            return Ok((
+                ResolvedSegment::empty(seg, &scatter_spec.agg_to_col),
+                &mut self.work,
+            ));
+        }
+        if self.resolved_scatter.len() != scatter_spec.cols.len() {
+            self.resolved_scatter = scatter_spec
+                .cols
+                .iter()
+                .map(|&(_, kind)| ResolvedScatterCol::new(kind))
+                .collect();
+        }
+        for (ci, &(proj_col, _)) in scatter_spec.cols.iter().enumerate() {
+            self.resolved_scatter[ci].resolve_from_segment(seg, proj_col, scratch)?;
+        }
+        Ok((
+            ResolvedSegment {
+                seg,
+                cols: &self.resolved_scatter,
+                agg_to_col: &scatter_spec.agg_to_col,
+            },
+            &mut self.work,
+        ))
+    }
+}
+
+/// Narrow `u64` or wide `u128` lazily-allocated worker state for `FixedPlusStr`'s
+/// empty-string (`""`) split, encoding width in the enum itself rather than a
+/// separate `narrow_empty: bool`.
+pub(crate) enum EmptyStrKeyState {
+    /// Packed fixed key fits in `<= 64` bits (allocated lazily when `""` is seen).
+    U64(Option<Box<WorkerKeyState<u64>>>),
+    /// Packed fixed key requires `65..=128` bits (allocated lazily when `""` is seen).
+    U128(Option<Box<WorkerKeyState<u128>>>),
+}
+
+impl EmptyStrKeyState {
+    /// Creates a lazy empty-string side state for `fixed_schema`.
+    fn new(fixed_schema: &FixedKeySchema) -> Self {
+        if fixed_schema.total_bits <= 64 {
+            Self::U64(None)
+        } else {
+            Self::U128(None)
+        }
+    }
+
+    /// Flushes the L2 pre-aggregation table if initialized.
+    fn flush_l2_to_parts(&mut self, keep_l2_cap: bool) {
+        match self {
+            Self::U64(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
+            Self::U128(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
+            Self::U64(None) | Self::U128(None) => {}
+        }
+    }
+
+    /// Estimates heap bytes retained by this empty-string side state.
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::U64(Some(s)) => s.allocated_bytes(),
+            Self::U128(Some(s)) => s.allocated_bytes(),
+            Self::U64(None) | Self::U128(None) => 0,
+        }
+    }
+}
+
+/// Worker-local state for `FixedPlusStr`, pairing its schema with the main
+/// `(u128, HashedGermanStr)` state and lazy [`EmptyStrKeyState`].
+pub(crate) struct FixedPlusStrWorkerState {
+    /// Schema describing fixed columns, string column, and output order.
+    schema: FixedPlusStrSchema,
+    /// Main `(u128, HashedGermanStr)` state for `NULL` and non-empty strings.
+    pub(crate) main: WorkerKeyState<(u128, HashedGermanStr)>,
+    /// Lazily allocated pure-fixed state for non-null `""` strings.
+    pub(crate) empty_str: EmptyStrKeyState,
+}
+
+impl FixedPlusStrWorkerState {
+    /// Batched `FixedPlusStr` ingestion splitting `""` rows vs non-empty/`NULL`
+    /// rows into reusable scratch buffers and driving vectorized
+    /// [`WorkerKeyState::ingest_segment_selection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if scatter column
+    /// resolution or dictionary decoding fails.
+    fn ingest_batched(
+        &mut self,
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        let mut main_khs = std::mem::take(&mut bufs.fixed_str_khs);
+        let mut main_rows = std::mem::take(&mut bufs.row_indices_a);
+        let mut empty_rows = std::mem::take(&mut bufs.row_indices_b);
+        main_khs.clear();
+        main_rows.clear();
+        empty_rows.clear();
+
+        match &mut self.empty_str {
+            EmptyStrKeyState::U64(es_opt) => {
+                let mut empty_khs = std::mem::take(&mut bufs.u64_khs);
+                empty_khs.clear();
+                for r in 0..seg.len {
+                    let fixed = bufs.fixed_keys[r];
+                    let (gs, sh) = bufs.str_keys[r];
+                    let r32 = u32::try_from(r).expect("segment row fits in u32");
+                    if gs.is_empty_non_null() {
+                        let k = u64::from_u128_word(fixed);
+                        empty_khs.push((k, k.hash_fixed()));
+                        empty_rows.push(r32);
+                    } else {
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main_khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
+                        main_rows.push(r32);
+                    }
+                }
+                let res = ingest_fixed_plus_str_split(
+                    &mut self.main,
+                    es_opt,
+                    (&main_khs, &main_rows),
+                    (&empty_khs, &empty_rows),
+                    (seg, aggs, scatter_spec),
+                    scratch,
+                    bufs,
+                );
+                bufs.u64_khs = empty_khs;
+                bufs.fixed_str_khs = main_khs;
+                bufs.row_indices_a = main_rows;
+                bufs.row_indices_b = empty_rows;
+                res
+            }
+            EmptyStrKeyState::U128(es_opt) => {
+                let mut empty_khs = std::mem::take(&mut bufs.u128_khs);
+                empty_khs.clear();
+                for r in 0..seg.len {
+                    let fixed = bufs.fixed_keys[r];
+                    let (gs, sh) = bufs.str_keys[r];
+                    let r32 = u32::try_from(r).expect("segment row fits in u32");
+                    if gs.is_empty_non_null() {
+                        empty_khs.push((fixed, fixed.hash_fixed()));
+                        empty_rows.push(r32);
+                    } else {
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main_khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
+                        main_rows.push(r32);
+                    }
+                }
+                let res = ingest_fixed_plus_str_split(
+                    &mut self.main,
+                    es_opt,
+                    (&main_khs, &main_rows),
+                    (&empty_khs, &empty_rows),
+                    (seg, aggs, scatter_spec),
+                    scratch,
+                    bufs,
+                );
+                bufs.u128_khs = empty_khs;
+                bufs.fixed_str_khs = main_khs;
+                bufs.row_indices_a = main_rows;
+                bufs.row_indices_b = empty_rows;
+                res
+            }
+        }
+    }
+}
+
+/// Unified ingest worker state across all 7 orthogonal [`KeyLayout`]s and
+/// optional [`LockedKeys`] semi-join mode.
+///
+/// Each variant owns its corresponding key schema (and string workers own
+/// [`PendingDictPreAgg`]), making layout/state mismatches unrepresentable.
+pub(crate) enum WorkerState {
+    /// Global aggregation (0 GROUP BY keys).
+    Empty {
+        /// Single global accumulator row (`len == aggs.len()`).
+        accs: Vec<AccSlot>,
+        /// Isolated global `COUNT(DISTINCT)` streams (partitioned by value hash).
+        distinct: Vec<DistinctStreamAny<()>>,
+    },
+    /// `u32` fixed-width key state.
+    FixedU32 {
+        /// Fixed-width key schema.
+        schema: FixedKeySchema,
+        /// Worker key/accumulator state.
+        state: WorkerKeyState<u32>,
+    },
+    /// `u64` fixed-width key state.
+    FixedU64 {
+        /// Fixed-width key schema.
+        schema: FixedKeySchema,
+        /// Worker key/accumulator state.
+        state: WorkerKeyState<u64>,
+    },
+    /// `u128` fixed-width key state.
+    FixedU128 {
+        /// Fixed-width key schema.
+        schema: FixedKeySchema,
+        /// Worker key/accumulator state.
+        state: WorkerKeyState<u128>,
+    },
+    /// Single [`HashedGermanStr`] key state with owned L1 dict pre-aggregation.
+    GermanStr {
+        /// String key schema.
+        schema: StrKeySchema,
+        /// Worker key/accumulator state.
+        state: WorkerKeyState<HashedGermanStr>,
+        /// Cross-segment L1 dictionary code pre-aggregation state.
+        pending_dict: PendingDictPreAgg,
+    },
+    /// Arrow `RowConverter` fallback key state.
+    RowBytes {
+        /// Multi-column `RowBytes` schema.
+        schema: RowBytesKeySchema,
+        /// Worker key/accumulator state.
+        state: WorkerKeyState<HashedGermanStr>,
+    },
+    /// `FixedPlusStr` with lazy empty-varlen (`""`) split structurally distinct from `NULL`.
+    FixedPlusStr(FixedPlusStrWorkerState),
+    /// Semi-join locked-keys mode (`K` fixed slots indexed `0..K`).
+    Locked(LockedAggState),
+}
+
+impl WorkerState {
+    /// Flushes any pending cross-segment L1 dictionary pre-aggregation into
+    /// `self` and retires its scratch buffers when this worker uses
+    /// [`Self::GermanStr`].
+    ///
+    /// Must be called after the worker's final segment (before `dict_cache.clear()`,
+    /// `flush_l2()`, and final reservation synchronization) so freed dictionary
+    /// scratch is no longer charged against the memory pool during merge.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding
+    /// or reservation fails.
+    pub(crate) fn flush_pending_dict_pre_agg(
+        &mut self,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+    ) -> DataFusionResult<()> {
+        if let Self::GermanStr {
+            state,
+            pending_dict,
+            ..
+        } = self
+        {
+            pending_dict.flush_into(state, aggs, scratch)?;
+            *pending_dict = PendingDictPreAgg::default();
+        }
+        Ok(())
+    }
+
+    /// Flushes any remaining L2 pre-aggregation tables into partitioned `flushed_parts`
+    /// and releases L2 heap buffers so `allocated_bytes()` matches the handoff state.
+    pub(crate) fn flush_l2(&mut self) {
+        match self {
+            Self::Empty { .. } | Self::Locked(_) => {}
+            Self::FixedU32 { state, .. } => state.flush_l2_to_parts(false),
+            Self::FixedU64 { state, .. } => state.flush_l2_to_parts(false),
+            Self::FixedU128 { state, .. } => state.flush_l2_to_parts(false),
+            Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
+                state.flush_l2_to_parts(false);
+            }
+            Self::FixedPlusStr(fps) => {
+                fps.main.flush_l2_to_parts(false);
+                fps.empty_str.flush_l2_to_parts(false);
+            }
+        }
+    }
+
+    /// Re-decodes any compressed `OnPair` [`GermanStr`] keys or distinct values in
+    /// this worker's state into `arena` (tagged with `arena_id`) and updates `tracked`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if `OnPair` decompression
+    /// or memory reservation fails.
+    pub(crate) fn redecode_compressed<'a>(
+        &mut self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        let mut ctx = RedecodeCtx {
+            store,
+            decoder,
+            arena,
+            arena_id,
+            hasher,
+        };
+        match self {
+            Self::Empty { accs, distinct } => {
+                let acc_bytes = accs.capacity() * size_of::<AccSlot>();
+                for di in 0..distinct.len() {
+                    distinct[di].redecode_compressed_global(
+                        ctx.store,
+                        ctx.decoder,
+                        ctx.arena,
+                        ctx.arena_id,
+                        ctx.hasher,
+                    )?;
+                    let dist_bytes: usize = distinct
+                        .iter()
+                        .map(DistinctStreamAny::allocated_bytes)
+                        .sum();
+                    tracked.sync(
+                        acc_bytes
+                            .saturating_add(dist_bytes)
+                            .saturating_add(ctx.arena.allocated_bytes()),
+                    )?;
+                }
+                tracked.sync_exact(
+                    self.allocated_bytes()
+                        .saturating_add(ctx.arena.allocated_bytes()),
+                )
+            }
+            Self::FixedU32 { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
+            Self::FixedU64 { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
+            Self::FixedU128 { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
+            Self::GermanStr {
+                state,
+                pending_dict,
+                ..
+            } => {
+                let extra = pending_dict.allocated_bytes();
+                state.redecode_compressed(&mut ctx, tracked, extra)
+            }
+            Self::RowBytes { state, .. } => state.redecode_compressed(&mut ctx, tracked, 0),
+            Self::FixedPlusStr(fps) => {
+                let empty_bytes = fps.empty_str.allocated_bytes();
+                fps.main.redecode_compressed(&mut ctx, tracked, empty_bytes)
+            }
+            Self::Locked(_) => Ok(()),
+        }
+    }
+
+    /// Creates a new worker state matching `layout`, `aggs`, `scatter_spec`, and
+    /// optional `locked_keys`.
+    pub(crate) fn new(
+        layout: &KeyLayout,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        locked_keys: Option<Arc<LockedKeys>>,
+    ) -> Self {
+        if let Some(locked) = locked_keys {
+            return Self::Locked(LockedAggState::new(locked, layout, aggs));
+        }
+        match layout {
+            KeyLayout::Empty => {
+                let mut distinct = Vec::new();
+                for (agg_idx, agg) in aggs.iter().enumerate() {
+                    if let AggKind::CountDistinct {
+                        proj_col,
+                        input_type,
+                    } = agg
+                        && let Some(val_kind) = DistinctValKind::from_data_type(input_type)
+                    {
+                        distinct.push(DistinctStreamAny::new(agg_idx, *proj_col, val_kind, true));
+                    }
+                }
+                Self::Empty {
+                    accs: aggs.iter().map(AccSlot::init).collect(),
+                    distinct,
+                }
+            }
+            KeyLayout::FixedU32(schema) => Self::FixedU32 {
+                schema: schema.clone(),
+                state: WorkerKeyState::new(aggs, scatter_spec, false),
+            },
+            KeyLayout::FixedU64(schema) => Self::FixedU64 {
+                schema: schema.clone(),
+                state: WorkerKeyState::new(aggs, scatter_spec, false),
+            },
+            KeyLayout::FixedU128(schema) => Self::FixedU128 {
+                schema: schema.clone(),
+                state: WorkerKeyState::new(aggs, scatter_spec, false),
+            },
+            KeyLayout::GermanStr(schema) => Self::GermanStr {
+                schema: schema.clone(),
+                state: WorkerKeyState::new(aggs, scatter_spec, false),
+                pending_dict: PendingDictPreAgg::default(),
+            },
+            KeyLayout::RowBytes(schema) => Self::RowBytes {
+                schema: schema.clone(),
+                state: WorkerKeyState::new(aggs, scatter_spec, false),
+            },
+            KeyLayout::FixedPlusStr(schema) => Self::FixedPlusStr(FixedPlusStrWorkerState {
+                empty_str: EmptyStrKeyState::new(&schema.fixed_schema),
+                schema: schema.clone(),
+                main: WorkerKeyState::new(aggs, scatter_spec, false),
+            }),
+        }
+    }
+
+    /// Estimates heap bytes retained by this worker state.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Empty { accs, distinct } => {
+                accs.capacity() * size_of::<AccSlot>()
+                    + distinct
+                        .iter()
+                        .map(DistinctStreamAny::allocated_bytes)
+                        .sum::<usize>()
+            }
+            Self::FixedU32 { state, .. } => state.allocated_bytes(),
+            Self::FixedU64 { state, .. } => state.allocated_bytes(),
+            Self::FixedU128 { state, .. } => state.allocated_bytes(),
+            Self::GermanStr {
+                state,
+                pending_dict,
+                ..
+            } => state
+                .allocated_bytes()
+                .saturating_add(pending_dict.allocated_bytes()),
+            Self::RowBytes { state, .. } => state.allocated_bytes(),
+            Self::FixedPlusStr(fps) => fps
+                .main
+                .allocated_bytes()
+                .saturating_add(fps.empty_str.allocated_bytes()),
+            Self::Locked(locked) => locked.allocated_bytes(),
+        }
+    }
+
+    /// Ingests an entire [`DecodedSegment`] into this worker state, resolving
+    /// segment-level key views once outside the row loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if decoding, row
+    /// conversion, or reservation fails.
+    pub(crate) fn ingest_segment(
+        &mut self,
+        seg: &DecodedSegment,
+        aggs: &[AggKind],
+        scatter_spec: &ScatterSpec,
+        scratch: &mut WorkerScratch<'_>,
+        bufs: &mut SegmentScratchBufs,
+    ) -> DataFusionResult<()> {
+        if seg.len == 0 {
+            return Ok(());
+        }
+        match self {
+            Self::Empty { accs, distinct } => {
+                for (ai, kind) in aggs.iter().enumerate() {
+                    accs[ai].update_from_segment_batch(kind, seg, scratch, bufs)?;
+                }
+                for ds in distinct.iter_mut() {
+                    ds.ingest_segment_global(seg, scratch, &mut bufs.work)?;
+                }
+            }
+            Self::FixedU32 { schema, state } => {
+                let mut khs = std::mem::take(&mut bufs.u32_khs);
+                let res = ingest_fixed_int_segment(
+                    state,
+                    schema,
+                    &mut khs,
+                    (seg, aggs, scatter_spec),
+                    scratch,
+                    bufs,
+                );
+                bufs.u32_khs = khs;
+                res?;
+            }
+            Self::FixedU64 { schema, state } => {
+                let mut khs = std::mem::take(&mut bufs.u64_khs);
+                let res = ingest_fixed_int_segment(
+                    state,
+                    schema,
+                    &mut khs,
+                    (seg, aggs, scatter_spec),
+                    scratch,
+                    bufs,
+                );
+                bufs.u64_khs = khs;
+                res?;
+            }
+            Self::FixedU128 { schema, state } => {
+                schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+                if state.is_scattered() && state.has_no_distinct_streams() {
+                    let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                    let res: DataFusionResult<()> = (|| {
+                        let (resolved, work) =
+                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                        state.scatter_fixed_segment_fused(&fixed_keys, resolved, scratch, work);
+                        Ok(())
+                    })();
+                    bufs.fixed_keys = fixed_keys;
+                    res?;
+                } else {
+                    let mut khs = std::mem::take(&mut bufs.u128_khs);
+                    khs.clear();
+                    khs.reserve(bufs.fixed_keys.len());
+                    for &k in &bufs.fixed_keys {
+                        khs.push((k, k.hash_fixed()));
+                    }
+                    let res = (|| {
+                        let (resolved, work) =
+                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                        state.ingest_segment_selection(
+                            &khs,
+                            RowSelection::Dense,
+                            resolved,
+                            aggs,
+                            scratch,
+                            work,
+                        )
+                    })();
+                    bufs.u128_khs = khs;
+                    res?;
+                }
+            }
+            Self::GermanStr {
+                schema,
+                state,
+                pending_dict,
+            } => {
+                if pending_dict.try_ingest_segment(state, schema.proj_col, seg, aggs, scratch)? {
+                    return Ok(());
+                }
+                pending_dict.flush_into(state, aggs, scratch)?;
+                resolve_str_segment(
+                    &seg.columns[schema.proj_col],
+                    seg.len,
+                    scratch,
+                    &mut bufs.str_keys,
+                )?;
+                let mut khs = std::mem::take(&mut bufs.str_khs);
+                khs.clear();
+                khs.reserve(bufs.str_keys.len());
+                for &(gs, h) in &bufs.str_keys {
+                    khs.push((HashedGermanStr::new(gs, h), h));
+                }
+                let res = (|| {
+                    let (resolved, work) =
+                        bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                    state.ingest_segment_selection(
+                        &khs,
+                        RowSelection::Dense,
+                        resolved,
+                        aggs,
+                        scratch,
+                        work,
+                    )
+                })();
+                bufs.str_khs = khs;
+                res?;
+            }
+            Self::RowBytes { schema, state } => {
+                let converter = if let Some(c) = bufs.row_converter.as_ref() {
+                    c
+                } else {
+                    bufs.row_converter = Some(schema.converter()?);
+                    bufs.row_converter.as_ref().expect("just initialized")
+                };
+                let keys = schema.encode_segment(seg, converter, scratch.arena, scratch.ctx)?;
+                let mut khs = std::mem::take(&mut bufs.str_khs);
+                khs.clear();
+                khs.reserve(keys.len());
+                let empty_store = StrStore::single(&[], scratch.arena.as_slice());
+                for gs in keys {
+                    let h = empty_store.hash_with(gs, scratch.hasher);
+                    khs.push((HashedGermanStr::new(gs, h), h));
+                }
+                let res = (|| {
+                    let (resolved, work) =
+                        bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                    state.ingest_segment_selection(
+                        &khs,
+                        RowSelection::Dense,
+                        resolved,
+                        aggs,
+                        scratch,
+                        work,
+                    )
+                })();
+                bufs.str_khs = khs;
+                res?;
+            }
+            Self::FixedPlusStr(fps) => {
+                fps.schema.fixed_schema.pack_segment_u128(
+                    seg,
+                    scratch.dict_cache,
+                    scratch.ctx,
+                    &mut bufs.fixed_keys,
+                )?;
+                let count_only = fps.main.has_no_distinct_streams() && scatter_spec.cols.is_empty();
+                // Fast path when string column is a Dict and no CountDistinct:
+                // skip resolving/hashing `""` codes.
+                if fps.main.has_no_distinct_streams()
+                    && let VortexColumn::Dict {
+                        codes,
+                        codes_validity,
+                        values,
+                        offset,
+                        ..
+                    } = &seg.columns[fps.schema.str_col.proj_col]
+                {
+                    let off = *offset;
+                    if count_only {
+                        let dict_slice = DictSlice {
+                            codes,
+                            codes_validity,
+                            values,
+                            offset: off,
+                            len: seg.len,
+                        };
+                        match &mut fps.empty_str {
+                            EmptyStrKeyState::U64(es_opt) => {
+                                let es = es_opt.get_or_insert_with(|| {
+                                    Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                                });
+                                ingest_fixed_plus_str_dict_count_only(
+                                    &mut fps.main,
+                                    es,
+                                    dict_slice,
+                                    aggs,
+                                    scratch,
+                                    &bufs.fixed_keys,
+                                )?;
+                            }
+                            EmptyStrKeyState::U128(es_opt) => {
+                                let es = es_opt.get_or_insert_with(|| {
+                                    Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                                });
+                                ingest_fixed_plus_str_dict_count_only(
+                                    &mut fps.main,
+                                    es,
+                                    dict_slice,
+                                    aggs,
+                                    scratch,
+                                    &bufs.fixed_keys,
+                                )?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    bufs.str_keys.clear();
+                    bufs.str_keys.reserve(seg.len);
+                    {
+                        let (cached, ctx, hasher) = scratch.get_or_decode_str_with_ctx(values)?;
+                        let null_hash = hash_opt_bytes(hasher, None);
+                        let fast_empty = cached.fast_empty_str_code();
+                        if codes_validity.all_true() {
+                            if let Some(empty_code) = fast_empty {
+                                visit_dict_codes(codes, off, seg.len, ctx, |_, code| {
+                                    if code == empty_code {
+                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                    } else {
+                                        bufs.str_keys.push(cached.resolve(code, hasher));
+                                    }
+                                })?;
+                            } else {
+                                visit_dict_codes(codes, off, seg.len, ctx, |_, code| {
+                                    if cached.is_empty_str_code(code) {
+                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                    } else {
+                                        bufs.str_keys.push(cached.resolve(code, hasher));
+                                    }
+                                })?;
+                            }
+                        } else {
+                            visit_dict_codes(codes, off, seg.len, ctx, |r, code| {
+                                if codes_validity.value(off + r) {
+                                    if cached.is_empty_str_code(code) {
+                                        bufs.str_keys.push((GermanStr::EMPTY, 0));
+                                    } else {
+                                        bufs.str_keys.push(cached.resolve(code, hasher));
+                                    }
+                                } else {
+                                    bufs.str_keys.push((GermanStr::NULL, null_hash));
+                                }
+                            })?;
+                        }
+                    }
+                    return fps.ingest_batched(seg, aggs, scatter_spec, scratch, bufs);
+                }
+                resolve_str_segment(
+                    &seg.columns[fps.schema.str_col.proj_col],
+                    seg.len,
+                    scratch,
+                    &mut bufs.str_keys,
+                )?;
+                if count_only {
+                    match &mut fps.empty_str {
+                        EmptyStrKeyState::U64(es_opt) => {
+                            let es = es_opt.get_or_insert_with(|| {
+                                Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                            });
+                            ingest_fixed_plus_str_resolved_count_only(
+                                &mut fps.main,
+                                es,
+                                aggs,
+                                scratch,
+                                &bufs.fixed_keys,
+                                &bufs.str_keys,
+                            );
+                        }
+                        EmptyStrKeyState::U128(es_opt) => {
+                            let es = es_opt.get_or_insert_with(|| {
+                                Box::new(WorkerKeyState::new(aggs, scatter_spec, false))
+                            });
+                            ingest_fixed_plus_str_resolved_count_only(
+                                &mut fps.main,
+                                es,
+                                aggs,
+                                scratch,
+                                &bufs.fixed_keys,
+                                &bufs.str_keys,
+                            );
+                        }
+                    }
+                } else if fps.main.has_no_distinct_streams() {
+                    fps.ingest_batched(seg, aggs, scatter_spec, scratch, bufs)?;
+                } else {
+                    let mut khs = std::mem::take(&mut bufs.fixed_str_khs);
+                    khs.clear();
+                    khs.reserve(seg.len);
+                    for r in 0..seg.len {
+                        let fixed = bufs.fixed_keys[r];
+                        let (gs, sh) = bufs.str_keys[r];
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        khs.push(((fixed, HashedGermanStr::new(gs, sh)), h));
+                    }
+                    let res = (|| {
+                        let (resolved, work) =
+                            bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                        fps.main.ingest_segment_selection(
+                            &khs,
+                            RowSelection::Dense,
+                            resolved,
+                            aggs,
+                            scratch,
+                            work,
+                        )
+                    })();
+                    bufs.fixed_str_khs = khs;
+                    res?;
+                }
+            }
+            Self::Locked(locked) => {
+                locked.ingest_segment(seg, aggs, scratch, bufs)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared packing, single-column `NULL` splitting, fused scatter, and dense
+/// ingestion flow for `FixedU32` and `FixedU64` workers.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
+/// column resolution, or distinct stream ingestion fails.
+fn ingest_fixed_int_segment<K: FixedIntKey>(
+    state: &mut WorkerKeyState<K>,
+    schema: &FixedKeySchema,
+    khs: &mut Vec<(K, u64)>,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    let (seg, aggs, scatter_spec) = plan;
+    let has_nulls = schema.pack_segment_u128_with_nulls(
+        seg,
+        scratch.dict_cache,
+        scratch.ctx,
+        &mut bufs.fixed_keys,
+        &mut bufs.key_valid_buf,
+    )?;
+    khs.clear();
+    if has_nulls {
+        let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
+        let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
+        non_null_rows.clear();
+        null_rows.clear();
+        khs.reserve(bufs.fixed_keys.len());
+        non_null_rows.reserve(bufs.fixed_keys.len());
+        for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+            let r32 = u32::try_from(r).expect("segment row fits in u32");
+            if bufs.key_valid_buf[r] != 0 {
+                let k = K::from_u128_word(w);
+                khs.push((k, k.hash_fixed()));
+                non_null_rows.push(r32);
+            } else {
+                null_rows.push(r32);
+            }
+        }
+        let res = (|| {
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            state.ingest_segment_selection(
+                khs,
+                RowSelection::Selected(&non_null_rows),
+                resolved,
+                aggs,
+                scratch,
+                work,
+            )?;
+            state.ingest_null_rows(&null_rows, resolved, aggs, scratch, work)
+        })();
+        bufs.row_indices_a = non_null_rows;
+        bufs.row_indices_b = null_rows;
+        res
+    } else if state.is_scattered() && state.has_no_distinct_streams() {
+        let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+        let res: DataFusionResult<()> = (|| {
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            state.scatter_fixed_segment_fused(&fixed_keys, resolved, scratch, work);
+            Ok(())
+        })();
+        bufs.fixed_keys = fixed_keys;
+        res
+    } else {
+        khs.reserve(bufs.fixed_keys.len());
+        for &w in &bufs.fixed_keys {
+            let k = K::from_u128_word(w);
+            khs.push((k, k.hash_fixed()));
+        }
+        let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+        state.ingest_segment_selection(khs, RowSelection::Dense, resolved, aggs, scratch, work)
+    }
+}
+
+/// Borrowed `(key, hash)` slice paired with its selected source row indices.
+type KeyHashSplit<'a, K> = (&'a [(K, u64)], &'a [u32]);
+
+/// Shared split ingestion for `FixedPlusStr` driving both the `main` state and
+/// the lazily-initialized narrow (`u64`) or wide (`u128`) empty-string state
+/// from a single [`ResolvedSegment`].
+fn ingest_fixed_plus_str_split<E: FixedIntKey>(
+    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
+    es_opt: &mut Option<Box<WorkerKeyState<E>>>,
+    main_split: KeyHashSplit<'_, (u128, HashedGermanStr)>,
+    empty_split: KeyHashSplit<'_, E>,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    let (main_khs, main_rows) = main_split;
+    let (empty_khs, empty_rows) = empty_split;
+    let (seg, aggs, scatter_spec) = plan;
+    let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+    let main_sel = if main_rows.len() == seg.len {
+        RowSelection::Dense
+    } else {
+        RowSelection::Selected(main_rows)
+    };
+    main.ingest_segment_selection(main_khs, main_sel, resolved, aggs, scratch, work)?;
+    if !empty_rows.is_empty() {
+        let es =
+            es_opt.get_or_insert_with(|| Box::new(WorkerKeyState::new(aggs, scatter_spec, false)));
+        let empty_sel = if empty_rows.len() == seg.len {
+            RowSelection::Dense
+        } else {
+            RowSelection::Selected(empty_rows)
+        };
+        es.ingest_segment_selection(empty_khs, empty_sel, resolved, aggs, scratch, work)?;
+    }
+    Ok(())
+}
+
+/// Borrowed view over a `VortexColumn::Dict` segment slice for fused
+/// `FixedPlusStr` count-only ingestion.
+#[derive(Clone, Copy)]
+struct DictSlice<'a> {
+    /// Dictionary code buffer.
+    codes: &'a DictCodes,
+    /// Code validity mask.
+    codes_validity: &'a vortex::mask::Mask,
+    /// Dictionary values array.
+    values: &'a vortex::array::ArrayRef,
+    /// Starting row offset inside `codes`.
+    offset: usize,
+    /// Number of rows in the segment.
+    len: usize,
+}
+
+/// Fused single-pass `FixedPlusStr` `COUNT(*)` Dict ingestion generic over
+/// `EmptyStrKeyState`'s narrow `u64` or wide `u128` key type, hoisting both
+/// `scattered_mode` and [`super::vector::CachedStrDict::fast_empty_str_code`]
+/// outside [`visit_dict_codes`].
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if dictionary decoding or
+/// FastLanes code unpacking fails.
+fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
+    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
+    es: &mut WorkerKeyState<E>,
+    dict: DictSlice<'_>,
+    aggs: &[AggKind],
+    scratch: &mut WorkerScratch<'_>,
+    fixed_keys: &[u128],
+) -> DataFusionResult<()> {
+    let (cached, was_hit) =
+        scratch
+            .dict_cache
+            .get_or_decode_str(dict.values, scratch.shared_dicts, scratch.ctx)?;
+    if !was_hit || (cached.dict_slot as usize) >= scratch.local_dicts.len() {
+        *scratch.local_dicts = scratch.shared_dicts.snapshot();
+    }
+    let local_dicts: &[BorrowedDict] = scratch.local_dicts.as_slice();
+    let arena: &StrArena = scratch.arena;
+    let hasher = scratch.hasher;
+    let null_hash = hash_opt_bytes(hasher, None);
+    let fast_empty = cached.fast_empty_str_code();
+    let off = dict.offset;
+    if main.is_scattered() && es.is_scattered() {
+        let store = StrStore::single(local_dicts, arena.as_slice());
+        if dict.codes_validity.all_true() {
+            if let Some(empty_code) = fast_empty {
+                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                    let fixed = fixed_keys[r];
+                    if code == empty_code {
+                        let ek = E::from_u128_word(fixed);
+                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                    } else {
+                        let (gs, sh) = cached.resolve(code, hasher);
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main.scatter_count_only_row(
+                            (fixed, HashedGermanStr::new(gs, sh)),
+                            h,
+                            &store,
+                        );
+                    }
+                })?;
+            } else {
+                visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                    let fixed = fixed_keys[r];
+                    if cached.is_empty_str_code(code) {
+                        let ek = E::from_u128_word(fixed);
+                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                    } else {
+                        let (gs, sh) = cached.resolve(code, hasher);
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main.scatter_count_only_row(
+                            (fixed, HashedGermanStr::new(gs, sh)),
+                            h,
+                            &store,
+                        );
+                    }
+                })?;
+            }
+        } else {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if dict.codes_validity.value(off + r) {
+                    if cached.is_empty_str_code(code) {
+                        let ek = E::from_u128_word(fixed);
+                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                    } else {
+                        let (gs, sh) = cached.resolve(code, hasher);
+                        let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                        main.scatter_count_only_row(
+                            (fixed, HashedGermanStr::new(gs, sh)),
+                            h,
+                            &store,
+                        );
+                    }
+                } else {
+                    let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
+                    main.scatter_count_only_row(
+                        (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
+                        h,
+                        &store,
+                    );
+                }
+            })?;
+        }
+    } else if dict.codes_validity.all_true() {
+        if let Some(empty_code) = fast_empty {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if code == empty_code {
+                    let ek = E::from_u128_word(fixed);
+                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                } else {
+                    let (gs, sh) = cached.resolve(code, hasher);
+                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                    main.ingest_count_only_row(
+                        (fixed, HashedGermanStr::new(gs, sh)),
+                        h,
+                        aggs,
+                        local_dicts,
+                        arena,
+                    );
+                }
+            })?;
+        } else {
+            visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+                let fixed = fixed_keys[r];
+                if cached.is_empty_str_code(code) {
+                    let ek = E::from_u128_word(fixed);
+                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                } else {
+                    let (gs, sh) = cached.resolve(code, hasher);
+                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                    main.ingest_count_only_row(
+                        (fixed, HashedGermanStr::new(gs, sh)),
+                        h,
+                        aggs,
+                        local_dicts,
+                        arena,
+                    );
+                }
+            })?;
+        }
+    } else {
+        visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
+            let fixed = fixed_keys[r];
+            if dict.codes_validity.value(off + r) {
+                if cached.is_empty_str_code(code) {
+                    let ek = E::from_u128_word(fixed);
+                    es.ingest_count_only_row(ek, ek.hash_fixed(), aggs, local_dicts, arena);
+                } else {
+                    let (gs, sh) = cached.resolve(code, hasher);
+                    let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                    main.ingest_count_only_row(
+                        (fixed, HashedGermanStr::new(gs, sh)),
+                        h,
+                        aggs,
+                        local_dicts,
+                        arena,
+                    );
+                }
+            } else {
+                let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
+                main.ingest_count_only_row(
+                    (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
+                    h,
+                    aggs,
+                    local_dicts,
+                    arena,
+                );
+            }
+        })?;
+    }
+    Ok(())
+}
+
+/// Direct single-pass `FixedPlusStr` `COUNT(*)` ingestion over pre-resolved
+/// `(fixed_keys, str_keys)` generic over `u64` / `u128` empty-string side state.
+fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
+    main: &mut WorkerKeyState<(u128, HashedGermanStr)>,
+    es: &mut WorkerKeyState<E>,
+    aggs: &[AggKind],
+    scratch: &WorkerScratch<'_>,
+    fixed_keys: &[u128],
+    str_keys: &[(GermanStr, u64)],
+) {
+    if main.is_scattered() && es.is_scattered() {
+        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+        for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
+            if gs.is_empty_non_null() {
+                let ek = E::from_u128_word(fixed);
+                es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+            } else {
+                let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                main.scatter_count_only_row((fixed, HashedGermanStr::new(gs, sh)), h, &store);
+            }
+        }
+    } else {
+        for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
+            if gs.is_empty_non_null() {
+                let ek = E::from_u128_word(fixed);
+                es.ingest_count_only_row(
+                    ek,
+                    ek.hash_fixed(),
+                    aggs,
+                    scratch.local_dicts,
+                    scratch.arena,
+                );
+            } else {
+                let h = mix_u128(fixed) ^ sh.rotate_left(17);
+                main.ingest_count_only_row(
+                    (fixed, HashedGermanStr::new(gs, sh)),
+                    h,
+                    aggs,
+                    scratch.local_dicts,
+                    scratch.arena,
+                );
+            }
+        }
+    }
+}

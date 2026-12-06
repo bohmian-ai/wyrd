@@ -16,7 +16,7 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, VortexSessionExecute as _};
-use vortex::buffer::ByteBuffer;
+use vortex::buffer::{Buffer, ByteBuffer};
 use vortex::dtype::PType;
 use vortex::mask::Mask;
 use vortex::session::VortexSession;
@@ -103,10 +103,11 @@ impl GermanStr {
         self.len == 0
     }
 
-    /// Returns `true` when this value is stored inline (or is `NULL`).
+    /// Returns `true` when this value is stored inline (plain UTF-8/binary OR
+    /// inline compressed `OnPair` tokens of length `<= 12`) or is `NULL`.
     #[inline]
     pub(crate) const fn is_inline_or_null(self) -> bool {
-        self.len == NULL_LEN || (self.len as usize) <= INLINE_STR_MAX
+        self.len == NULL_LEN || ((self.len & !COMPRESSED_LEN_TAG) as usize) <= INLINE_STR_MAX
     }
 
     /// Returns `true` when this value is a zero-copy borrowed dictionary reference.
@@ -116,10 +117,17 @@ impl GermanStr {
     }
 
     /// Returns `true` when this value references compressed `OnPair` tokens
-    /// inside a [`BorrowedDict::Compressed`] dictionary.
+    /// (either inline `<= 12` bytes or out-of-line in a [`BorrowedDict::Compressed`]).
     #[inline]
     pub(crate) const fn is_compressed_ref(self) -> bool {
         self.len != NULL_LEN && (self.len & COMPRESSED_LEN_TAG) != 0
+    }
+
+    /// Returns `true` when this value stores compressed `OnPair` tokens inline
+    /// (`1..=12` bytes) inside `(prefix4, payload)`.
+    #[inline]
+    pub(crate) const fn is_compressed_inline(self) -> bool {
+        self.is_compressed_ref() && ((self.len & !COMPRESSED_LEN_TAG) as usize) <= INLINE_STR_MAX
     }
 
     /// Encodes a string slice `bytes` inline when `bytes.len() <= 12`, or copies
@@ -179,12 +187,13 @@ impl GermanStr {
         }
     }
 
-    /// Encodes a compressed `OnPair` token byte slice as a zero-copy borrowed
-    /// dictionary reference `(dict_slot, value_idx)` tagged with [`COMPRESSED_LEN_TAG`].
-    ///
-    /// Empty token sequences (`token_bytes.is_empty()`) return [`Self::EMPTY`]
-    /// because 0 OnPair tokens uniquely represent `""` in both compressed and
-    /// decoded UTF-8 spaces.
+    /// Encodes a compressed `OnPair` token byte slice tagged with [`COMPRESSED_LEN_TAG`]:
+    /// - Empty token sequences (`token_bytes.is_empty()`) return [`Self::EMPTY`].
+    /// - Short token sequences (`1..=12` bytes) are stored **inline** inside
+    ///   `(prefix4, payload)` so `StrStore::eq` is a 2-instruction register compare
+    ///   with zero DRAM dereference.
+    /// - Longer token sequences (`> 12` bytes) are stored as a zero-copy borrowed
+    ///   dictionary reference `(dict_slot, value_idx)`.
     ///
     /// # Panics
     ///
@@ -199,6 +208,20 @@ impl GermanStr {
         if len == 0 {
             return Self::EMPTY;
         }
+        if len <= INLINE_STR_MAX {
+            let mut buf = [0u8; INLINE_STR_MAX];
+            buf[..len].copy_from_slice(token_bytes);
+            let prefix4 = [buf[0], buf[1], buf[2], buf[3]];
+            let payload = u64::from_le_bytes([
+                buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+            ]);
+            let len_u32 = u32::try_from(len).expect("inline compressed length fits in u32");
+            return Self {
+                len: len_u32 | COMPRESSED_LEN_TAG,
+                prefix4,
+                payload,
+            };
+        }
         assert!(
             (dict_slot as usize) <= MAX_DICT_SLOT,
             "shared dictionary slot exceeds 31-bit GermanStr capacity"
@@ -208,9 +231,12 @@ impl GermanStr {
             (len_u32 & COMPRESSED_LEN_TAG) == 0 && (len_u32 | COMPRESSED_LEN_TAG) != NULL_LEN,
             "compressed token length exceeds 31-bit GermanStr capacity"
         );
-        let mut prefix4 = [0u8; 4];
-        let copy_len = len.min(4);
-        prefix4[..copy_len].copy_from_slice(&token_bytes[..copy_len]);
+        let prefix4 = [
+            token_bytes[0],
+            token_bytes[1],
+            token_bytes[2],
+            token_bytes[3],
+        ];
         let payload = DICT_PAYLOAD_TAG | ((u64::from(dict_slot)) << 32) | u64::from(value_idx);
         Self {
             len: len_u32 | COMPRESSED_LEN_TAG,
@@ -289,10 +315,12 @@ impl GermanStr {
     }
 
     /// Copies the inline bytes into a 12-byte stack buffer and returns the
-    /// active length. Only valid when `!self.is_null() && self.len <= 12`.
+    /// active length. Valid for both plain inline and inline compressed `OnPair`
+    /// handles (`!self.is_null() && (self.len & !COMPRESSED_LEN_TAG) <= 12`).
     #[inline]
     pub(crate) fn inline_bytes(self) -> ([u8; INLINE_STR_MAX], usize) {
-        debug_assert!(!self.is_null() && (self.len as usize) <= INLINE_STR_MAX);
+        let byte_len = (self.len & !COMPRESSED_LEN_TAG) as usize;
+        debug_assert!(!self.is_null() && byte_len <= INLINE_STR_MAX);
         let tail = self.payload.to_le_bytes();
         let buf = [
             self.prefix4[0],
@@ -308,7 +336,7 @@ impl GermanStr {
             tail[6],
             tail[7],
         ];
-        (buf, self.len as usize)
+        (buf, byte_len)
     }
 
     /// Packs this 16-byte [`GermanStr`] into two `u64` words for storage in
@@ -481,8 +509,9 @@ pub(crate) struct CompressedOnPairDict {
     dict_fingerprint: u64,
     /// Zero-copy little-endian encoding of all rows' `u16` token codes.
     token_bytes: ByteBuffer,
-    /// Zero-copy per-row token code offsets (`len + 1` entries into `codes`).
-    codes_offsets: PrimitiveArray,
+    /// Flat `u32` per-row token code offsets (`len + 1` entries into `codes`),
+    /// zero-copy when the source `OnPair` stores `PType::U32` offsets.
+    codes_offsets: Buffer<u32>,
     /// Row validity mask aligned with `0..len`.
     validity: Mask,
 }
@@ -545,20 +574,20 @@ impl CompressedOnPairDict {
             }
             ByteBuffer::from(bytes)
         };
-        let codes_offsets = onpair_view
+        let codes_offsets_prim = onpair_view
             .codes_offsets()
             .clone()
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        if codes_offsets.len() != onpair_view.len().saturating_add(1) {
+        if codes_offsets_prim.len() != onpair_view.len().saturating_add(1) {
             return Err(DataFusionError::Execution(format!(
                 "OnPair codes_offsets length {} != rows + 1 ({})",
-                codes_offsets.len(),
+                codes_offsets_prim.len(),
                 onpair_view.len().saturating_add(1),
             )));
         }
         let num_tokens = token_bytes.len() / 2;
-        validate_monotonic_offsets(&codes_offsets, num_tokens)?;
+        let codes_offsets = validate_and_flatten_offsets(codes_offsets_prim, num_tokens)?;
         let validity = onpair_view
             .array()
             .validity()
@@ -581,8 +610,9 @@ impl CompressedOnPairDict {
     /// Returns the compressed token byte slice for dictionary entry `idx`.
     #[inline]
     pub(crate) fn token_bytes_at(&self, idx: usize) -> &[u8] {
-        let start = prim_usize_at(&self.codes_offsets, idx) * 2;
-        let end = prim_usize_at(&self.codes_offsets, idx + 1) * 2;
+        let offs = self.codes_offsets.as_slice();
+        let start = (offs[idx] as usize) * 2;
+        let end = (offs[idx + 1] as usize) * 2;
         &self.token_bytes.as_slice()[start..end]
     }
 
@@ -601,9 +631,8 @@ impl CompressedOnPairDict {
     /// Returns `true` when entry `idx` is a valid empty string `""` (0 tokens).
     #[inline]
     pub(crate) fn is_empty_str(&self, idx: usize) -> bool {
-        self.validity.value(idx)
-            && prim_usize_at(&self.codes_offsets, idx)
-                == prim_usize_at(&self.codes_offsets, idx + 1)
+        let offs = self.codes_offsets.as_slice();
+        self.validity.value(idx) && offs[idx] == offs[idx + 1]
     }
 
     /// Returns `true` when `self` and `other` share the exact same `OnPair`
@@ -638,12 +667,51 @@ impl CompressedOnPairDict {
         &self.session
     }
 
+    /// Decodes an inline compressed little-endian `u16` token byte slice directly
+    /// from `(dict_bytes, dict_offsets)` into `out`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `token_bytes` has odd length or
+    /// any token code or dictionary slice is out of bounds.
+    pub(crate) fn decode_token_bytes_into(
+        &self,
+        token_bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) -> DataFusionResult<()> {
+        if !token_bytes.len().is_multiple_of(2) {
+            return Err(DataFusionError::Execution(
+                "inline compressed OnPair token bytes must have even length".to_owned(),
+            ));
+        }
+        let dict_bytes = self.dict_bytes.as_slice();
+        let num_entries = self.dict_offsets.len().saturating_sub(1);
+        for &pair in token_bytes.as_chunks::<2>().0 {
+            let code = usize::from(u16::from_le_bytes(pair));
+            if code >= num_entries {
+                return Err(DataFusionError::Execution(format!(
+                    "inline compressed OnPair token code {code} >= dict entries {num_entries}"
+                )));
+            }
+            let start = prim_usize_at_checked(&self.dict_offsets, code)?;
+            let end = prim_usize_at_checked(&self.dict_offsets, code + 1)?;
+            let tok = dict_bytes.get(start..end).ok_or_else(|| {
+                DataFusionError::Execution(format!(
+                    "OnPair dict token slice {start}..{end} out of bounds ({})",
+                    dict_bytes.len()
+                ))
+            })?;
+            out.extend_from_slice(tok);
+        }
+        Ok(())
+    }
+
     /// Estimates heap bytes retained by this compressed dictionary view,
     /// using full backing allocation sizes so sliced arrays are never under-charged.
     pub(crate) fn allocated_bytes(&self) -> usize {
         self.token_bytes
             .len()
-            .saturating_add(usize::try_from(self.codes_offsets.nbytes()).unwrap_or(usize::MAX))
+            .saturating_add(self.codes_offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(usize::try_from(self.dict_offsets.nbytes()).unwrap_or(usize::MAX))
             .saturating_add(self.dict_bytes.len())
             .max(usize::try_from(self.source.nbytes()).unwrap_or(usize::MAX))
@@ -651,15 +719,19 @@ impl CompressedOnPairDict {
 }
 
 /// Validates that `offsets` contains monotonically non-decreasing integer
-/// token offsets bounded by `max_tokens`.
+/// token offsets bounded by `max_tokens` and returns a flat [`Buffer<u32>`]
+/// (zero-copy when `offsets.ptype() == PType::U32`).
 ///
 /// # Errors
 ///
 /// Returns [`DataFusionError::Execution`] if any offset is negative, non-monotonic,
-/// unsupported, or exceeds `max_tokens`.
-fn validate_monotonic_offsets(offsets: &PrimitiveArray, max_tokens: usize) -> DataFusionResult<()> {
+/// unsupported, exceeds `u32::MAX`, or exceeds `max_tokens`.
+fn validate_and_flatten_offsets(
+    offsets: PrimitiveArray,
+    max_tokens: usize,
+) -> DataFusionResult<Buffer<u32>> {
     if offsets.is_empty() {
-        return Ok(());
+        return Ok(Buffer::empty());
     }
     if offsets.ptype() == PType::U32 {
         let slice = offsets.as_slice::<u32>();
@@ -680,16 +752,21 @@ fn validate_monotonic_offsets(offsets: &PrimitiveArray, max_tokens: usize) -> Da
                 "OnPair end token offset {last} exceeds token count {max_tokens}"
             )));
         }
-        return Ok(());
+        return Ok(offsets.into_buffer::<u32>());
     }
+    let mut flat = Vec::with_capacity(offsets.len());
     let mut prev = 0usize;
     for i in 0..offsets.len() {
-        let cur = prim_usize_at_checked(offsets, i)?;
+        let cur = prim_usize_at_checked(&offsets, i)?;
         if cur < prev {
             return Err(DataFusionError::Execution(format!(
                 "OnPair codes_offsets not monotonic: {cur} < {prev}"
             )));
         }
+        let cur32 = u32::try_from(cur).map_err(|_| {
+            DataFusionError::Execution("OnPair codes_offsets element exceeds u32::MAX".to_owned())
+        })?;
+        flat.push(cur32);
         prev = cur;
     }
     if prev > max_tokens {
@@ -697,7 +774,7 @@ fn validate_monotonic_offsets(offsets: &PrimitiveArray, max_tokens: usize) -> Da
             "OnPair end token offset {prev} exceeds token count {max_tokens}"
         )));
     }
-    Ok(())
+    Ok(Buffer::from(flat))
 }
 
 /// Reads an integer element at `idx` from a canonical [`PrimitiveArray`] as
@@ -1148,6 +1225,7 @@ impl SharedBorrowedDicts {
 /// decompressed.
 pub(crate) struct StrOutputDecoder<'a> {
     views: Vec<Option<OnPairCompressedView<'a>>>,
+    first_compressed_slot: Option<usize>,
     scratch: Vec<u8>,
 }
 
@@ -1156,14 +1234,17 @@ impl<'a> StrOutputDecoder<'a> {
     pub(crate) fn new(num_dicts: usize) -> Self {
         Self {
             views: (0..num_dicts).map(|_| None).collect(),
+            first_compressed_slot: None,
             scratch: Vec::new(),
         }
     }
 
     /// Resolves `s` to its canonical UTF-8/binary byte slice and passes it to `f`.
     ///
-    /// Decoded and inline strings incur zero extra work; compressed `OnPair`
-    /// references decode only the single referenced dictionary entry.
+    /// Decoded and inline strings incur zero extra work; inline compressed `OnPair`
+    /// handles decode directly from the shared dictionary's `(dict_bytes, dict_offsets)`;
+    /// out-of-line compressed `OnPair` references decode only the single referenced
+    /// dictionary entry.
     ///
     /// # Errors
     ///
@@ -1178,6 +1259,31 @@ impl<'a> StrOutputDecoder<'a> {
     ) -> DataFusionResult<R> {
         if !s.is_compressed_ref() {
             return Ok(store.with_bytes(s, f));
+        }
+        if s.is_compressed_inline() {
+            let slot = if let Some(slot) = self.first_compressed_slot {
+                slot
+            } else {
+                let found = store
+                    .dicts
+                    .iter()
+                    .position(|d| matches!(d, BorrowedDict::Compressed(_)))
+                    .ok_or_else(|| {
+                        DataFusionError::Execution(
+                            "inline compressed GermanStr without any compressed dict in store"
+                                .to_owned(),
+                        )
+                    })?;
+                self.first_compressed_slot = Some(found);
+                found
+            };
+            let BorrowedDict::Compressed(comp) = &store.dicts[slot] else {
+                unreachable!("first_compressed_slot always points to BorrowedDict::Compressed");
+            };
+            let (buf, len) = s.inline_bytes();
+            self.scratch.clear();
+            comp.decode_token_bytes_into(&buf[..len], &mut self.scratch)?;
+            return Ok(f(Some(&self.scratch)));
         }
         let (slot, idx) = s.dict_coords();
         if slot >= self.views.len() {
@@ -1272,7 +1378,7 @@ impl<'a> StrStore<'a> {
     pub(crate) fn with_bytes<R>(&self, s: GermanStr, f: impl FnOnce(Option<&[u8]>) -> R) -> R {
         if s.is_null() {
             f(None)
-        } else if (s.len as usize) <= INLINE_STR_MAX {
+        } else if s.is_inline_or_null() {
             let (buf, len) = s.inline_bytes();
             f(Some(&buf[..len]))
         } else {

@@ -68,8 +68,9 @@ use self::having::HavingPredicate;
 use self::key_layout::KeyLayout;
 use self::morsel::MorselScheduler;
 use self::phase1::{
-    NUM_PARTITIONS, PartitionInput, PartitionSlot, Phase1Data, Phase1Output, Phase1ReservationPool,
-    SegmentScratchBufs, TrackedReservation, WorkerKeyState, WorkerState,
+    EmptyStrKeyState, EmptyStrPhase1Parts, NUM_PARTITIONS, PartitionInput, PartitionSlot,
+    Phase1Data, Phase1Output, Phase1ReservationPool, SegmentScratchBufs, TrackedReservation,
+    WorkerKeyState, WorkerState,
 };
 use self::phase2::{Phase2RunRequest, run_phase2_for_output_partition};
 use self::top_k::TopKSpec;
@@ -691,25 +692,64 @@ fn assemble_phase1_data(
                 _ => None,
             }))
         }
-        KeyLayout::FixedPlusStr(_) => {
+        KeyLayout::FixedPlusStr(schema) => {
             let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
                 NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
-            let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
-                std::array::from_fn(|_| PartitionInput::default());
-            for (w_idx, st) in worker_states.into_iter().enumerate() {
-                if let WorkerState::FixedPlusStr { main, empty_str } = st {
-                    let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                    finish_into_parts(main, w16, aggs, store, &mut main_parts);
-                    if let Some(es) = empty_str {
-                        finish_into_parts(*es, w16, aggs, store, &mut empty_parts);
+            let narrow_empty = schema.fixed_schema.total_bits <= 64;
+            if narrow_empty {
+                let mut empty_parts: [PartitionInput<u64>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| PartitionInput::default());
+                for (w_idx, st) in worker_states.into_iter().enumerate() {
+                    if let WorkerState::FixedPlusStr { main, empty_str } = st {
+                        let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+                        finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                        if let Some(es) = empty_str {
+                            match *es {
+                                EmptyStrKeyState::U64(s) => {
+                                    finish_into_parts(s, w16, aggs, store, &mut empty_parts);
+                                }
+                                EmptyStrKeyState::U128(_) => {
+                                    unreachable!("narrow FixedPlusStr always uses U64 empty_str")
+                                }
+                            }
+                        }
                     }
                 }
-            }
-            attach_distinct_totals(&mut main_parts, aggs.len());
-            attach_distinct_totals(&mut empty_parts, aggs.len());
-            Phase1Data::FixedPlusStr {
-                main: main_parts.map(|p| Mutex::new(Some(p))),
-                empty_str: Box::new(empty_parts.map(|p| Mutex::new(Some(p)))),
+                attach_distinct_totals(&mut main_parts, aggs.len());
+                attach_distinct_totals(&mut empty_parts, aggs.len());
+                Phase1Data::FixedPlusStr {
+                    main: main_parts.map(|p| Mutex::new(Some(p))),
+                    empty_str: EmptyStrPhase1Parts::U64(Box::new(
+                        empty_parts.map(|p| Mutex::new(Some(p))),
+                    )),
+                }
+            } else {
+                let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| PartitionInput::default());
+                for (w_idx, st) in worker_states.into_iter().enumerate() {
+                    if let WorkerState::FixedPlusStr { main, empty_str } = st {
+                        let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
+                        finish_into_parts(main, w16, aggs, store, &mut main_parts);
+                        if let Some(es) = empty_str {
+                            match *es {
+                                EmptyStrKeyState::U128(s) => {
+                                    finish_into_parts(s, w16, aggs, store, &mut empty_parts);
+                                }
+                                EmptyStrKeyState::U64(_) => {
+                                    unreachable!("wide FixedPlusStr always uses U128 empty_str")
+                                }
+                            }
+                        }
+                    }
+                }
+                attach_distinct_totals(&mut main_parts, aggs.len());
+                attach_distinct_totals(&mut empty_parts, aggs.len());
+                Phase1Data::FixedPlusStr {
+                    main: main_parts.map(|p| Mutex::new(Some(p))),
+                    empty_str: EmptyStrPhase1Parts::U128(Box::new(
+                        empty_parts.map(|p| Mutex::new(Some(p))),
+                    )),
+                }
             }
         }
     }

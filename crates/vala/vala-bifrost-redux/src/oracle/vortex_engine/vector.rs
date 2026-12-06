@@ -524,7 +524,8 @@ fn build_vortex_column(
 struct ResolvedDictStr {
     gstr: GermanStr,
     hash: u64,
-    resolved: bool,
+    gstr_resolved: bool,
+    hash_resolved: bool,
 }
 
 impl Default for ResolvedDictStr {
@@ -532,7 +533,81 @@ impl Default for ResolvedDictStr {
         Self {
             gstr: GermanStr::NULL,
             hash: 0,
-            resolved: false,
+            gstr_resolved: false,
+            hash_resolved: false,
+        }
+    }
+}
+
+/// Precomputed location of non-null empty string `""` entries in a
+/// [`CachedStrDict`], computed once per dictionary on cache miss so hot
+/// `FixedPlusStr` loops reduce `is_empty_str_code(code)` to a single register
+/// compare (`code == empty_code`).
+pub(crate) enum EmptyStrCode {
+    /// No entry in this dictionary is `""`.
+    None,
+    /// Exactly one entry (`code`) is `""` (common case).
+    Single(usize),
+    /// Multiple entries are `""` (`1` = empty string, `0` = otherwise).
+    Multi(Vec<u8>),
+}
+
+impl EmptyStrCode {
+    /// Scans `0..len` once using `is_empty(idx)` to classify empty-string codes.
+    fn scan(len: usize, is_empty: impl Fn(usize) -> bool) -> Self {
+        let mut first: Option<usize> = None;
+        let mut multi: Option<Vec<u8>> = None;
+        for i in 0..len {
+            if is_empty(i) {
+                if let Some(m) = multi.as_mut() {
+                    m[i] = 1;
+                } else if let Some(prev) = first {
+                    let mut m = vec![0u8; len];
+                    m[prev] = 1;
+                    m[i] = 1;
+                    multi = Some(m);
+                } else {
+                    first = Some(i);
+                }
+            }
+        }
+        if let Some(m) = multi {
+            Self::Multi(m)
+        } else if let Some(c) = first {
+            Self::Single(c)
+        } else {
+            Self::None
+        }
+    }
+
+    /// Returns heap bytes owned by this classifier.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        match self {
+            Self::Multi(v) => v.capacity(),
+            Self::None | Self::Single(_) => 0,
+        }
+    }
+
+    /// Returns `true` when `idx` is a non-null empty string `""`.
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::Single(c) => idx == *c,
+            Self::Multi(v) => v[idx] != 0,
+        }
+    }
+
+    /// Returns `Some(empty_code)` when `is_empty(code)` reduces to a single
+    /// register compare `code == empty_code` (`usize::MAX` when no empty entry
+    /// exists), or `None` when multiple entries are `""`.
+    #[inline]
+    pub(crate) const fn fast_single_code(&self) -> Option<usize> {
+        match self {
+            Self::None => Some(usize::MAX),
+            Self::Single(c) => Some(*c),
+            Self::Multi(_) => None,
         }
     }
 }
@@ -549,28 +624,74 @@ pub(crate) struct CachedStrDict {
     pub(crate) validity: Mask,
     /// Slot index inside [`SharedBorrowedDictRegistry`].
     pub(crate) dict_slot: u32,
+    /// Precomputed empty-string `""` code classifier.
+    empty_str_code: EmptyStrCode,
     /// Lazily populated per-code `(GermanStr, hash)` table.
     lazy: Vec<ResolvedDictStr>,
 }
 
 impl CachedStrDict {
-    /// Returns heap bytes owned by this worker's lazy resolution table.
+    /// Returns heap bytes owned by this worker's lazy resolution table and
+    /// empty-string classifier.
     pub(crate) fn worker_allocated_bytes(&self) -> usize {
-        self.lazy.capacity() * size_of::<ResolvedDictStr>()
+        self.lazy
+            .capacity()
+            .saturating_mul(size_of::<ResolvedDictStr>())
+            .saturating_add(self.empty_str_code.allocated_bytes())
     }
 
     /// Resolves dictionary value `idx` lazily to `(GermanStr, hash)`.
     #[inline]
     pub(crate) fn resolve(&mut self, idx: usize, hasher: &LocalByteHasher) -> (GermanStr, u64) {
         let entry = &mut self.lazy[idx];
-        if !entry.resolved {
+        if !entry.hash_resolved {
+            if self.validity.value(idx) {
+                let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
+                match &self.dict {
+                    BorrowedDict::Decoded(values) => {
+                        let bytes = varbinview_bytes_at(values, idx);
+                        if !entry.gstr_resolved {
+                            entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
+                            entry.gstr_resolved = true;
+                        }
+                        entry.hash = hash_opt_bytes(hasher, Some(bytes));
+                    }
+                    BorrowedDict::Compressed(comp) => {
+                        let token_bytes = comp.token_bytes_at(idx);
+                        if !entry.gstr_resolved {
+                            entry.gstr = GermanStr::from_compressed_dict_entry(
+                                token_bytes,
+                                self.dict_slot,
+                                idx_u32,
+                            );
+                            entry.gstr_resolved = true;
+                        }
+                        entry.hash = hash_opt_bytes(hasher, Some(token_bytes));
+                    }
+                }
+            } else {
+                entry.gstr = GermanStr::NULL;
+                entry.hash = hash_opt_bytes(hasher, None);
+                entry.gstr_resolved = true;
+            }
+            entry.hash_resolved = true;
+        }
+        (entry.gstr, entry.hash)
+    }
+
+    /// Returns the [`GermanStr`] handle for dictionary entry `idx` without
+    /// computing a 64-bit hash, memoizing the resolved handle in `self.lazy` so
+    /// repeated segments over the same dictionary skip `varbinview_bytes_at`.
+    #[inline]
+    pub(crate) fn get_german_str_cached(&mut self, idx: usize) -> GermanStr {
+        let entry = &mut self.lazy[idx];
+        if !entry.gstr_resolved {
             if self.validity.value(idx) {
                 let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
                 match &self.dict {
                     BorrowedDict::Decoded(values) => {
                         let bytes = varbinview_bytes_at(values, idx);
                         entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
-                        entry.hash = hash_opt_bytes(hasher, Some(bytes));
                     }
                     BorrowedDict::Compressed(comp) => {
                         let token_bytes = comp.token_bytes_at(idx);
@@ -579,41 +700,14 @@ impl CachedStrDict {
                             self.dict_slot,
                             idx_u32,
                         );
-                        entry.hash = hash_opt_bytes(hasher, Some(token_bytes));
                     }
                 }
             } else {
                 entry.gstr = GermanStr::NULL;
-                entry.hash = hash_opt_bytes(hasher, None);
             }
-            entry.resolved = true;
+            entry.gstr_resolved = true;
         }
-        (entry.gstr, entry.hash)
-    }
-
-    /// Returns the [`GermanStr`] handle for dictionary entry `idx` without
-    /// computing a 64-bit hash (used by `MIN`/`MAX` byte accumulators and other
-    /// callers that never hash the value).
-    #[inline]
-    pub(crate) fn get_german_str(&self, idx: usize) -> GermanStr {
-        let entry = &self.lazy[idx];
-        if entry.resolved {
-            return entry.gstr;
-        }
-        if !self.validity.value(idx) {
-            return GermanStr::NULL;
-        }
-        let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
-        match &self.dict {
-            BorrowedDict::Decoded(values) => {
-                let bytes = varbinview_bytes_at(values, idx);
-                GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32)
-            }
-            BorrowedDict::Compressed(comp) => {
-                let token_bytes = comp.token_bytes_at(idx);
-                GermanStr::from_compressed_dict_entry(token_bytes, self.dict_slot, idx_u32)
-            }
-        }
+        entry.gstr
     }
 
     /// Returns the number of entries in this dictionary.
@@ -631,12 +725,15 @@ impl CachedStrDict {
     /// Returns `true` when dictionary entry `idx` is a non-null empty string `""`.
     #[inline]
     pub(crate) fn is_empty_str_code(&self, idx: usize) -> bool {
-        match &self.dict {
-            BorrowedDict::Decoded(values) => {
-                self.validity.value(idx) && varbinview_bytes_at(values, idx).is_empty()
-            }
-            BorrowedDict::Compressed(comp) => comp.is_empty_str(idx),
-        }
+        self.empty_str_code.contains(idx)
+    }
+
+    /// Returns `Some(empty_code)` when `is_empty_str_code(code)` reduces to a
+    /// single register compare `code == empty_code`, or `None` when multiple
+    /// entries in this dictionary are `""`.
+    #[inline]
+    pub(crate) const fn fast_empty_str_code(&self) -> Option<usize> {
+        self.empty_str_code.fast_single_code()
     }
 }
 
@@ -778,12 +875,14 @@ impl DictValuesCache {
                 self.saw_compressed = true;
                 let validity = comp.validity().clone();
                 let len = comp.len();
+                let empty_str_code = EmptyStrCode::scan(len, |i| comp.is_empty_str(i));
                 let entry = CachedStrDict {
                     source_values: values_arr.clone(),
                     lazy: vec![ResolvedDictStr::default(); len],
                     dict: BorrowedDict::Compressed(comp),
                     validity,
                     dict_slot,
+                    empty_str_code,
                 };
                 if self.str_entries.len() >= DICT_CACHE_CAPACITY {
                     self.str_entries.pop();
@@ -821,12 +920,16 @@ impl DictValuesCache {
             (dict_slot, values, validity)
         };
 
+        let empty_str_code = EmptyStrCode::scan(values.len(), |i| {
+            validity.value(i) && varbinview_bytes_at(&values, i).is_empty()
+        });
         let entry = CachedStrDict {
             source_values: values_arr.clone(),
             lazy: vec![ResolvedDictStr::default(); values.len()],
             dict: BorrowedDict::Decoded(values),
             validity,
             dict_slot,
+            empty_str_code,
         };
         if self.str_entries.len() >= DICT_CACHE_CAPACITY {
             self.str_entries.pop();

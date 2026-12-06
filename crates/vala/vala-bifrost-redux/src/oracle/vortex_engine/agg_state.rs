@@ -297,37 +297,203 @@ impl AccWordLayout {
         }
     }
 
-    /// Updates `group_words` at `offset` from a scattered SoA value at `row`.
-    #[inline]
-    pub(crate) fn update_from_scatter(
-        group_words: &mut [u64],
+    /// Vectorized columnar scatter update for one aggregate across an entire
+    /// Phase 2 chunk's resolved `slot_indices`, hoisting [`AggKind`] and
+    /// [`TypedScatterCol`] dispatch once per chunk instead of per row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "columnar Phase 2 aggregate update over pre-probed group slot indices"
+    )]
+    pub(crate) fn update_column_from_scatter(
+        acc_words: &mut [u64],
+        stride: usize,
         offset: usize,
         kind: &AggKind,
         scatter_col: Option<&TypedScatterCol>,
-        row: usize,
-        run_len: u64,
+        slot_indices: &[u32],
+        run_lens: &[u16],
         store: &StrStore<'_>,
     ) {
+        let has_rle = !run_lens.is_empty();
         match kind {
             AggKind::CountStar => {
-                group_words[offset] = group_words[offset].wrapping_add(run_len);
+                if has_rle {
+                    for (&slot, &rl) in slot_indices.iter().zip(run_lens.iter()) {
+                        let idx = (slot as usize) * stride + offset;
+                        acc_words[idx] = acc_words[idx].wrapping_add(u64::from(rl));
+                    }
+                } else {
+                    for &slot in slot_indices {
+                        let idx = (slot as usize) * stride + offset;
+                        acc_words[idx] = acc_words[idx].wrapping_add(1);
+                    }
+                }
             }
             AggKind::Count { .. } => {
-                if let Some(col) = scatter_col
-                    && col.is_valid(row)
-                {
-                    group_words[offset] = group_words[offset].wrapping_add(run_len);
+                if let Some(col) = scatter_col {
+                    if let TypedScatterCol::Bool(valid) = col {
+                        if has_rle {
+                            for (i, (&slot, &rl)) in
+                                slot_indices.iter().zip(run_lens.iter()).enumerate()
+                            {
+                                if valid[i] != 0 {
+                                    let idx = (slot as usize) * stride + offset;
+                                    acc_words[idx] = acc_words[idx].wrapping_add(u64::from(rl));
+                                }
+                            }
+                        } else {
+                            for (&slot, &v) in slot_indices.iter().zip(valid.iter()) {
+                                if v != 0 {
+                                    let idx = (slot as usize) * stride + offset;
+                                    acc_words[idx] = acc_words[idx].wrapping_add(1);
+                                }
+                            }
+                        }
+                    } else {
+                        for (i, &slot) in slot_indices.iter().enumerate() {
+                            if col.is_valid(i) {
+                                let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
+                                let idx = (slot as usize) * stride + offset;
+                                acc_words[idx] = acc_words[idx].wrapping_add(rl);
+                            }
+                        }
+                    }
                 }
             }
             AggKind::CountDistinct { .. } => {}
-            _ => {
-                let mut slot = AccSlot {
-                    lo: group_words[offset],
-                    hi: group_words[offset + 1],
-                };
-                slot.update_from_scatter(kind, scatter_col, row, run_len, store);
-                group_words[offset] = slot.lo;
-                group_words[offset + 1] = slot.hi;
+            AggKind::Sum { output_type, .. } => {
+                if let Some(col) = scatter_col {
+                    match output_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_f64(i) {
+                                    let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_sum_f64(v * (rl as f64));
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                        DataType::UInt64 => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_u64(i) {
+                                    let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_sum_u64(v.wrapping_mul(rl));
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                        _ => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_i64(i) {
+                                    let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_sum_i64(v.wrapping_mul(rl.cast_signed()));
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::Avg { .. } => {
+                if let Some(col) = scatter_col {
+                    for (i, &slot) in slot_indices.iter().enumerate() {
+                        if let Some(v) = col.get_f64(i) {
+                            let rl = if has_rle { u64::from(run_lens[i]) } else { 1 };
+                            let idx = (slot as usize) * stride + offset;
+                            let prev_sum = if acc_words[idx + 1] == 0 {
+                                0.0
+                            } else {
+                                f64::from_bits(acc_words[idx])
+                            };
+                            acc_words[idx] = (prev_sum + v * (rl as f64)).to_bits();
+                            acc_words[idx + 1] = acc_words[idx + 1].wrapping_add(rl);
+                        }
+                    }
+                }
+            }
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                if let Some(col) = scatter_col {
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_f64(i) {
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_minmax_f64(v, is_min);
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                        DataType::UInt64 => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_u64(i) {
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_minmax_u64(v, is_min);
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                        _ => {
+                            for (i, &slot) in slot_indices.iter().enumerate() {
+                                if let Some(v) = col.get_i64(i) {
+                                    let idx = (slot as usize) * stride + offset;
+                                    let mut s = AccSlot {
+                                        lo: acc_words[idx],
+                                        hi: acc_words[idx + 1],
+                                    };
+                                    s.update_minmax_i64(v, is_min);
+                                    acc_words[idx] = s.lo;
+                                    acc_words[idx + 1] = s.hi;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
+                let is_min = matches!(kind, AggKind::MinBytes { .. });
+                if let Some(col) = scatter_col {
+                    for (i, &slot) in slot_indices.iter().enumerate() {
+                        if let Some(gs) = col.get_str(i) {
+                            let idx = (slot as usize) * stride + offset;
+                            let mut s = AccSlot {
+                                lo: acc_words[idx],
+                                hi: acc_words[idx + 1],
+                            };
+                            s.update_minmax_bytes(gs, store, is_min);
+                            acc_words[idx] = s.lo;
+                            acc_words[idx + 1] = s.hi;
+                        }
+                    }
+                }
             }
         }
     }
@@ -448,27 +614,70 @@ impl PreResolvedDictAgg {
         }
     }
 
-    /// Resolves `kind`'s dictionary column ONCE for all `active_codes` in `seg`.
+    /// Creates an empty reusable [`PreResolvedDictAgg`] matching `kind` so its
+    /// backing `Vec` allocation can be reused across segments via [`Self::refill_for_codes`].
+    #[must_use]
+    pub(crate) fn new_for_kind(kind: &AggKind) -> Self {
+        match kind {
+            AggKind::CountStar => Self::CountStar,
+            AggKind::CountDistinct { .. } => Self::NoOp,
+            AggKind::Count { .. } => Self::CountValid(Vec::new()),
+            AggKind::Sum { output_type, .. } => match output_type {
+                DataType::Float32 | DataType::Float64 => Self::SumF64(Vec::new()),
+                DataType::UInt64 => Self::SumU64(Vec::new()),
+                _ => Self::SumI64(Vec::new()),
+            },
+            AggKind::Avg { .. } => Self::AvgF64(Vec::new()),
+            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                let is_min = matches!(kind, AggKind::Min { .. });
+                match data_type {
+                    DataType::Float32 | DataType::Float64 => Self::MinMaxF64 {
+                        is_min,
+                        vals: Vec::new(),
+                    },
+                    DataType::UInt64 => Self::MinMaxU64 {
+                        is_min,
+                        vals: Vec::new(),
+                    },
+                    _ => Self::MinMaxI64 {
+                        is_min,
+                        vals: Vec::new(),
+                    },
+                }
+            }
+            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => Self::MinMaxBytes {
+                is_min: matches!(kind, AggKind::MinBytes { .. }),
+                vals: Vec::new(),
+            },
+        }
+    }
+
+    /// Resolves `kind`'s dictionary column once for all `active_codes` in `seg`,
+    /// refilling `self` in place to reuse existing `Vec` allocations across segments
+    /// (zero per-segment heap alloc/free).
     ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
-    pub(crate) fn resolve_for_codes(
+    pub(crate) fn refill_for_codes(
+        &mut self,
         kind: &AggKind,
         seg: &DecodedSegment,
         active_codes: &[u32],
         scratch: &mut WorkerScratch<'_>,
-    ) -> DataFusionResult<Self> {
+    ) -> DataFusionResult<()> {
         let k = active_codes.len();
-        match kind {
-            AggKind::CountStar => Ok(Self::CountStar),
-            AggKind::CountDistinct { .. } => Ok(Self::NoOp),
-            AggKind::Count { proj_col, .. } => {
+        match (self, kind) {
+            (Self::CountStar, AggKind::CountStar) | (Self::NoOp, AggKind::CountDistinct { .. }) => {
+                Ok(())
+            }
+            (Self::CountValid(valid), AggKind::Count { proj_col, .. }) => {
+                valid.clear();
                 let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
                 else {
-                    return Ok(Self::NoOp);
+                    return Ok(());
                 };
-                let mut valid = Vec::with_capacity(k);
+                valid.reserve(k);
                 if matches!(
                     values.dtype(),
                     vortex::dtype::DType::Utf8(_) | vortex::dtype::DType::Binary(_)
@@ -483,105 +692,77 @@ impl PreResolvedDictAgg {
                         valid.push(u8::from(cached.is_valid(c as usize)));
                     }
                 }
-                Ok(Self::CountValid(valid))
+                Ok(())
             }
-            AggKind::Sum {
-                proj_col,
-                output_type,
-                ..
-            } => {
+            (Self::SumF64(vals), AggKind::Sum { proj_col, .. })
+            | (Self::AvgF64(vals), AggKind::Avg { proj_col, .. })
+            | (
+                Self::MinMaxF64 { vals, .. },
+                AggKind::Min { proj_col, .. } | AggKind::Max { proj_col, .. },
+            ) => {
+                vals.clear();
                 let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
                 else {
-                    return Ok(Self::NoOp);
+                    return Ok(());
                 };
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                match output_type {
-                    DataType::Float32 | DataType::Float64 => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_f64(c as usize));
-                        }
-                        Ok(Self::SumF64(vals))
-                    }
-                    DataType::UInt64 => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_u64(c as usize));
-                        }
-                        Ok(Self::SumU64(vals))
-                    }
-                    _ => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_i64(c as usize));
-                        }
-                        Ok(Self::SumI64(vals))
-                    }
-                }
-            }
-            AggKind::Avg { proj_col, .. } => {
-                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
-                else {
-                    return Ok(Self::NoOp);
-                };
-                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                let mut vals = Vec::with_capacity(k);
+                vals.reserve(k);
                 for &c in active_codes {
                     vals.push(cached.get_f64(c as usize));
                 }
-                Ok(Self::AvgF64(vals))
+                Ok(())
             }
-            AggKind::Min {
-                proj_col,
-                data_type,
-            }
-            | AggKind::Max {
-                proj_col,
-                data_type,
-            } => {
-                let is_min = matches!(kind, AggKind::Min { .. });
+            (Self::SumU64(vals), AggKind::Sum { proj_col, .. })
+            | (
+                Self::MinMaxU64 { vals, .. },
+                AggKind::Min { proj_col, .. } | AggKind::Max { proj_col, .. },
+            ) => {
+                vals.clear();
                 let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
                 else {
-                    return Ok(Self::NoOp);
+                    return Ok(());
                 };
                 let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
-                match data_type {
-                    DataType::Float32 | DataType::Float64 => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_f64(c as usize));
-                        }
-                        Ok(Self::MinMaxF64 { is_min, vals })
-                    }
-                    DataType::UInt64 => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_u64(c as usize));
-                        }
-                        Ok(Self::MinMaxU64 { is_min, vals })
-                    }
-                    _ => {
-                        let mut vals = Vec::with_capacity(k);
-                        for &c in active_codes {
-                            vals.push(cached.get_i64(c as usize));
-                        }
-                        Ok(Self::MinMaxI64 { is_min, vals })
-                    }
+                vals.reserve(k);
+                for &c in active_codes {
+                    vals.push(cached.get_u64(c as usize));
                 }
+                Ok(())
             }
-            AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. } => {
-                let is_min = matches!(kind, AggKind::MinBytes { .. });
+            (Self::SumI64(vals), AggKind::Sum { proj_col, .. })
+            | (
+                Self::MinMaxI64 { vals, .. },
+                AggKind::Min { proj_col, .. } | AggKind::Max { proj_col, .. },
+            ) => {
+                vals.clear();
                 let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
                 else {
-                    return Ok(Self::NoOp);
+                    return Ok(());
+                };
+                let cached = scratch.dict_cache.get_or_decode_prim(values, scratch.ctx)?;
+                vals.reserve(k);
+                for &c in active_codes {
+                    vals.push(cached.get_i64(c as usize));
+                }
+                Ok(())
+            }
+            (
+                Self::MinMaxBytes { vals, .. },
+                AggKind::MinBytes { proj_col, .. } | AggKind::MaxBytes { proj_col, .. },
+            ) => {
+                vals.clear();
+                let super::vector::VortexColumn::Dict { values, .. } = &seg.columns[*proj_col]
+                else {
+                    return Ok(());
                 };
                 let cached = scratch.get_or_decode_str(values)?;
-                let mut vals = Vec::with_capacity(k);
+                vals.reserve(k);
                 for &c in active_codes {
-                    vals.push(cached.get_german_str(c as usize));
+                    vals.push(cached.get_german_str_cached(c as usize));
                 }
-                Ok(Self::MinMaxBytes { is_min, vals })
+                Ok(())
             }
+            _ => unreachable!("PreResolvedDictAgg variant always matches AggKind"),
         }
     }
 }
@@ -1024,95 +1205,6 @@ impl AccSlot {
             AggKind::CountDistinct { .. } => {}
         }
         Ok(())
-    }
-
-    /// Updates this slot from a scattered SoA value at `row`.
-    #[inline]
-    pub(crate) fn update_from_scatter(
-        &mut self,
-        kind: &AggKind,
-        scatter_col: Option<&TypedScatterCol>,
-        row: usize,
-        run_len: u64,
-        store: &StrStore<'_>,
-    ) {
-        match kind {
-            AggKind::CountStar => {
-                self.lo = self.lo.wrapping_add(run_len);
-            }
-            AggKind::Count { .. } => {
-                if let Some(col) = scatter_col
-                    && col.is_valid(row)
-                {
-                    self.lo = self.lo.wrapping_add(run_len);
-                }
-            }
-            AggKind::Sum { output_type, .. } => {
-                if let Some(col) = scatter_col {
-                    match output_type {
-                        DataType::Float32 | DataType::Float64 => {
-                            if let Some(v) = col.get_f64(row) {
-                                self.update_sum_f64(v * (run_len as f64));
-                            }
-                        }
-                        DataType::UInt64 => {
-                            if let Some(v) = col.get_u64(row) {
-                                self.update_sum_u64(v.wrapping_mul(run_len));
-                            }
-                        }
-                        _ => {
-                            if let Some(v) = col.get_i64(row) {
-                                self.update_sum_i64(v.wrapping_mul(run_len.cast_signed()));
-                            }
-                        }
-                    }
-                }
-            }
-            AggKind::Avg { .. } => {
-                if let Some(col) = scatter_col
-                    && let Some(v) = col.get_f64(row)
-                {
-                    let prev_sum = if self.hi == 0 {
-                        0.0
-                    } else {
-                        f64::from_bits(self.lo)
-                    };
-                    self.lo = (prev_sum + v * (run_len as f64)).to_bits();
-                    self.hi = self.hi.wrapping_add(run_len);
-                }
-            }
-            AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
-                let is_min = matches!(kind, AggKind::Min { .. });
-                if let Some(col) = scatter_col {
-                    match data_type {
-                        DataType::Float32 | DataType::Float64 => {
-                            if let Some(v) = col.get_f64(row) {
-                                self.update_minmax_f64(v, is_min);
-                            }
-                        }
-                        DataType::UInt64 => {
-                            if let Some(v) = col.get_u64(row) {
-                                self.update_minmax_u64(v, is_min);
-                            }
-                        }
-                        _ => {
-                            if let Some(v) = col.get_i64(row) {
-                                self.update_minmax_i64(v, is_min);
-                            }
-                        }
-                    }
-                }
-            }
-            AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {
-                let is_min = matches!(kind, AggKind::MinBytes { .. });
-                if let Some(col) = scatter_col
-                    && let Some(gs) = col.get_str(row)
-                {
-                    self.update_minmax_bytes(gs, store, is_min);
-                }
-            }
-            AggKind::CountDistinct { .. } => {}
-        }
     }
 
     /// Updates this slot from a segment-resolved [`ResolvedScatterCol`] at `row`

@@ -504,9 +504,10 @@ impl RangeCache {
             metrics::counter!("bifrost_range_cache_refusals_total").increment(1);
             return;
         };
-        let mut copy = vec![0_u8; padded];
+        let mut copy: Vec<u8> = Vec::with_capacity(padded);
         let start = copy.as_ptr().align_offset(alignment);
-        copy[start..start + bytes.len()].copy_from_slice(bytes);
+        copy.resize(start, 0);
+        copy.extend_from_slice(bytes);
         let charged_bytes = copy.capacity();
         let charged = ChargedAlignedVec {
             bytes: copy,
@@ -918,5 +919,30 @@ mod tests {
         cache.entries.invalidate_all();
         cache.entries.sync();
         assert_eq!(used(), idle);
+    }
+
+    /// Verifies that [`RangeCache::put_segment`] preserves exact byte payloads
+    /// and requested power-of-two alignments without zero-filling the body.
+    #[test]
+    fn insert_aligned_copy_preserves_alignment_and_bytes_without_zero_fill() {
+        let oracle = crate::resources::OracleResources::for_test();
+        let cache = RangeCache::new(1 << 20, oracle.metadata());
+        let path = Path::from("tenant/spans/aligned-copy-test.vortex");
+
+        for (seg_idx, alignment) in [1usize, 8, 16, 64, 256].into_iter().enumerate() {
+            let payload: Vec<u8> = (0..1_037)
+                .map(|i| u8::try_from((i * 13 + seg_idx) & 0xFF).expect("u8"))
+                .collect();
+            let seg_id = u32::try_from(seg_idx).expect("u32");
+            cache.put_segment(&path, seg_id, &payload, alignment);
+            let (cached, cached_align) = cache.peek_segment(&path, seg_id).expect("cached");
+            assert_eq!(cached_align, alignment);
+            assert_eq!(
+                (cached.as_ptr() as usize) % alignment,
+                0,
+                "cached slice must be {alignment}-byte aligned"
+            );
+            assert_eq!(cached.as_ref(), payload.as_slice());
+        }
     }
 }

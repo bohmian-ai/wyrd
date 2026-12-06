@@ -3506,3 +3506,341 @@ async fn wave_i_fused_fixed_phase1_scatter_parity() {
     )
     .await;
 }
+
+/// Verifies Wave J2 `COUNT(DISTINCT)`-only Phase 1 skip fast path preserves
+/// `COUNT(DISTINCT) = 0` for groups whose distinct inputs are ALL `NULL`,
+/// exact counts for mixed `NULL`/non-`NULL` groups, and exact counts for
+/// non-null groups across both integer and string distinct columns.
+#[tokio::test]
+async fn wave_j2_count_distinct_only_all_null_and_mixed_groups_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("d_int", DataType::Int64, true),
+        Field::new("d_str", DataType::Utf8View, true),
+    ]));
+    let mut g = Vec::new();
+    let mut d_int = Vec::new();
+    let mut d_str = Vec::new();
+    for i in 0..12_000i32 {
+        match i % 4 {
+            0 => {
+                // Group 100..110: ALL distinct inputs are NULL -> MUST emit 0!
+                g.push(Some(100 + (i % 10)));
+                d_int.push(None);
+                d_str.push(None);
+            }
+            1 => {
+                // Group 200..210: mixed NULL and non-NULL distinct inputs.
+                g.push(Some(200 + (i % 10)));
+                d_int.push((i % 3 != 0).then_some(i64::from(i % 40)));
+                d_str.push((i % 5 != 0).then(|| format!("s_{}", i % 25)));
+            }
+            2 => {
+                // Group 300..310: zero NULLs (hits pure skip fast path).
+                g.push(Some(300 + (i % 10)));
+                d_int.push(Some(i64::from(i % 60)));
+                d_str.push(Some(format!("p_{}", i % 35)));
+            }
+            _ => {
+                // NULL group key with mixed NULL / non-NULL distinct inputs.
+                g.push(None);
+                d_int.push((i % 7 != 0).then_some(i64::from(i % 20)));
+                d_str.push((i % 7 != 0).then(|| format!("n_{}", i % 15)));
+            }
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(g)),
+            Arc::new(Int64Array::from(d_int)),
+            Arc::new(arrow::array::StringViewArray::from(d_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_int) AS c FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_str) AS c FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT g, COUNT(DISTINCT d_int) AS ci, COUNT(DISTINCT d_str) AS cs \
+         FROM t GROUP BY g ORDER BY g ASC NULLS FIRST",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies Wave J3 `PrimaryWordThreshold` fast-reject preserves exact
+/// multi-column `ORDER BY` tie-breaking at the Top-K cutoff boundary for both
+/// `COUNT(*)` and signed `SUM(Int64)`.
+#[tokio::test]
+async fn wave_j3_topk_primary_word_fast_reject_tie_breaking_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let mut k = Vec::new();
+    let mut v = Vec::new();
+    // 5 winners with count=10 (sum=100), 200 tied groups at count=5 (sum=50),
+    // and 500 losers with count=1..3 (rejected by PrimaryWordThreshold).
+    for g in 0..5i32 {
+        for _ in 0..10 {
+            k.push(1_000 + g);
+            v.push(Some(10));
+        }
+    }
+    for g in 0..200i32 {
+        for _ in 0..5 {
+            k.push(2_000 + g);
+            v.push(Some(10));
+        }
+    }
+    for g in 0..500i32 {
+        let reps = (g % 3) + 1;
+        for _ in 0..reps {
+            k.push(3_000 + g);
+            v.push(Some(10));
+        }
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int32Array::from(k)), Arc::new(Int64Array::from(v))],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Limit 12 crosses the 200-way tie at count=5; secondary `k ASC` must pick 2000..2006.
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 12",
+        "top_k=12",
+    )
+    .await;
+    // Same tie-breaking test on signed SUM(Int64).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, SUM(v) AS sv FROM t GROUP BY k ORDER BY sv DESC, k ASC LIMIT 12",
+        "top_k=12",
+    )
+    .await;
+}
+
+/// Verifies Wave J4 inline compressed `OnPair` [`GermanStr`] handles (`<= 12`
+/// token bytes) and out-of-line compressed handles (`> 12` token bytes) across
+/// both `SingleCompressed` register equality/decoding AND `SingleCompressed ->
+/// Mixed` reconciliation.
+#[test]
+fn wave_j4_inline_compressed_onpair_single_and_mixed_parity() {
+    use datafusion::common::hash_utils::LocalByteHasher;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use vortex::VortexSessionDefault as _;
+    use vortex::array::IntoArray as _;
+    use vortex::array::arrays::VarBinViewArray;
+    use vortex::session::VortexSession;
+    use vortex_onpair::{Config as OnPairConfig, onpair_compress};
+
+    use super::german_str::{
+        BYTE_HASHER_SEED, CompressedOnPairDict, GermanStr, SharedBorrowedDictRegistry, StrArena,
+        StrOutputDecoder, StrStore, hash_opt_bytes,
+    };
+
+    let session = VortexSession::default();
+    let mut ctx = session.create_execution_ctx();
+    // Mix of short strings (compress to <= 12 token bytes -> inline!) and long
+    // strings (compress to > 12 token bytes -> out-of-line dict ref!).
+    let dict1_rows: Vec<Option<String>> = (0..300)
+        .map(|i| match i % 5 {
+            0 => Some(String::new()),
+            1 => None,
+            2 => Some(format!("short-{i}")),
+            3 => Some(format!("https://a.io/{i}")),
+            _ => Some(format!(
+                "https://very-long-domain.example.com/section-{i}/subpath/alpha/beta/gamma/delta/epsilon/zeta/eta/theta/{i}"
+            )),
+        })
+        .collect();
+    let vbv1 = VarBinViewArray::from_iter_nullable_str(dict1_rows.iter().map(|s| s.as_deref()));
+    let onpair1 = onpair_compress(&vbv1.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair1")
+        .into_array();
+
+    // Second distinct OnPair dict to trigger `SingleCompressed -> Mixed`.
+    let dict2_rows: Vec<Option<String>> = (0..200)
+        .map(|i| Some(format!("completely-different-vocab-{i}-zzzz-qqqq-xxxx")))
+        .collect();
+    let vbv2 = VarBinViewArray::from_iter_nullable_str(dict2_rows.iter().map(|s| s.as_deref()));
+    let onpair2 = onpair_compress(&vbv2.into_array(), OnPairConfig::default(), &mut ctx)
+        .expect("onpair2")
+        .into_array();
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(32 * 1024 * 1024));
+    let reg = SharedBorrowedDictRegistry::new(&pool, true);
+    let comp1 = Arc::new(
+        CompressedOnPairDict::try_new(&onpair1, &mut ctx)
+            .expect("try_new 1")
+            .expect("is OnPair"),
+    );
+    let (slot1, _) = reg
+        .try_register_compressed(&onpair1, &comp1)
+        .expect("reg1")
+        .expect("single compressed");
+
+    let mut handles = Vec::with_capacity(dict1_rows.len());
+    let mut saw_inline_compressed = false;
+    let mut saw_out_of_line_compressed = false;
+    for (idx, row_opt) in dict1_rows.iter().enumerate() {
+        let gs = if row_opt.is_none() {
+            GermanStr::NULL
+        } else {
+            let tok = comp1.token_bytes_at(idx);
+            let h =
+                GermanStr::from_compressed_dict_entry(tok, slot1, u32::try_from(idx).expect("u32"));
+            if h.is_compressed_inline() {
+                saw_inline_compressed = true;
+            } else if h.is_compressed_ref() {
+                saw_out_of_line_compressed = true;
+            }
+            h
+        };
+        handles.push(gs);
+    }
+    assert!(
+        saw_inline_compressed,
+        "must exercise inline compressed OnPair"
+    );
+    assert!(
+        saw_out_of_line_compressed,
+        "must exercise out-of-line compressed OnPair"
+    );
+
+    // Trigger SingleCompressed -> Mixed by registering incompatible dict2.
+    let comp2 = Arc::new(
+        CompressedOnPairDict::try_new(&onpair2, &mut ctx)
+            .expect("try_new 2")
+            .expect("is OnPair"),
+    );
+    assert!(
+        reg.try_register_compressed(&onpair2, &comp2)
+            .expect("reg2")
+            .is_none(),
+        "incompatible dict must trigger Mixed mode"
+    );
+    let frozen = reg.freeze().expect("freeze");
+    assert!(frozen.has_mixed_compressed());
+
+    let arenas: Vec<Vec<u8>> = Vec::new();
+    let store = StrStore::new(frozen.as_slice(), &arenas);
+    let mut decoder = StrOutputDecoder::new(store.num_dicts());
+    let mut redecode_arena = StrArena::new();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    for (idx, (&gs, expected_opt)) in handles.iter().zip(dict1_rows.iter()).enumerate() {
+        // Reflexive equality (2-instruction inline register compare for inline compressed!).
+        assert!(store.eq(gs, gs), "reflexive eq failed at {idx}");
+        let decoded: Option<String> = decoder
+            .with_decoded_bytes(&store, gs, |opt| {
+                opt.map(|b| String::from_utf8(b.to_vec()).expect("utf8"))
+            })
+            .expect("decode");
+        assert_eq!(
+            &decoded,
+            expected_opt,
+            "decoded mismatch at idx={idx} (inline={})",
+            gs.is_compressed_inline()
+        );
+        // Simulate Mixed reconciliation into `redecode_arena`.
+        if gs.is_compressed_ref() {
+            let (redec_gs, redec_h) = decoder
+                .with_decoded_bytes(&store, gs, |opt| {
+                    (
+                        GermanStr::from_opt_bytes_in_arena(opt, &mut redecode_arena),
+                        hash_opt_bytes(&hasher, opt),
+                    )
+                })
+                .expect("redecode");
+            assert!(!redec_gs.is_compressed_ref());
+            assert_eq!(
+                redec_h,
+                hash_opt_bytes(&hasher, expected_opt.as_deref().map(str::as_bytes))
+            );
+        }
+    }
+}
+
+/// Verifies Wave J6 narrow `u64` (`total_bits <= 64`) AND wide `u128`
+/// (`total_bits > 64`) `EmptyStrKeyState` sides in `FixedPlusStr` with empty
+/// strings `""`, `NULL`s, and non-empty strings.
+#[tokio::test]
+async fn wave_j6_narrow_u64_and_wide_u128_empty_str_fixed_plus_str_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k1", DataType::Int64, false),
+        Field::new("k2", DataType::Int64, false),
+        Field::new("phrase", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let n = 10_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k1 = Vec::with_capacity(cap);
+    let mut k2 = Vec::with_capacity(cap);
+    let mut phrase = Vec::with_capacity(cap);
+    let mut v = Vec::with_capacity(cap);
+    for i in 0..n {
+        k1.push(i64::from(i % 2_000));
+        k2.push(i64::from((i * 7) % 1_500));
+        phrase.push(match i % 4 {
+            0 => Some(String::new()),
+            1 => None,
+            _ => Some(format!("p_{}", i % 40)),
+        });
+        v.push((i % 9 != 0).then_some(i64::from(i % 23)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(k1)),
+            Arc::new(Int64Array::from(k2)),
+            Arc::new(arrow::array::StringViewArray::from(phrase)),
+            Arc::new(Int64Array::from(v)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 4, None).await;
+
+    // Narrow u64 empty_str (k1: Int64 -> 64 bits <= 64) with COUNT(*) and SUM(v).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, phrase, COUNT(*) AS c FROM t GROUP BY k1, phrase ORDER BY c DESC, k1 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, phrase, COUNT(*) AS c, SUM(v) FROM t GROUP BY k1, phrase ORDER BY c DESC, k1 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    // Wide u128 empty_str (k1 + k2: 128 bits > 64) with COUNT(*) and SUM(v).
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, k2, phrase, COUNT(*) AS c FROM t GROUP BY k1, k2, phrase ORDER BY c DESC, k1 ASC, k2 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k1, k2, phrase, COUNT(*) AS c, SUM(v) FROM t GROUP BY k1, k2, phrase ORDER BY c DESC, k1 ASC, k2 ASC, phrase ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+}

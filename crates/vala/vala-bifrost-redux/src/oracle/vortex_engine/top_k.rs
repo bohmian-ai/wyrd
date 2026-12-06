@@ -10,7 +10,7 @@ use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 
-use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, emit_agg_arrays};
+use super::agg_state::{AccSlot, AccWordLayout, AggKind, AggregateOutputMode, emit_agg_arrays};
 use super::german_str::{GermanStr, StrStore};
 use super::key_layout::KeyLayout;
 use super::phase1::TrackedReservation;
@@ -259,6 +259,79 @@ impl<K> Ord for HeapEntry<K> {
     }
 }
 
+/// Snapshot of an active integer primary-word rejection threshold exported by
+/// [`StreamingTopK::primary_word_threshold`] so Phase 2 can reject strictly
+/// worse groups directly on compact word-packed accumulators before unpacking
+/// [`AccSlot`]s or entering [`StreamingTopK::push_candidate`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PrimaryWordThreshold {
+    /// 1-word count aggregate (`CountStar`/`Count`/`CountDistinct`).
+    Count {
+        /// Aggregate index in `VortexAggregateExec::aggs`.
+        agg_idx: usize,
+        /// `true` for `DESC`, `false` for `ASC`.
+        descending: bool,
+        /// `true` when secondary sort columns exist (ties fall through).
+        has_tiebreaker: bool,
+        /// Worst kept `u64` count in the full heap.
+        threshold: u64,
+    },
+    /// 2-word signed `SUM(Int*)` aggregate (`lo = i64 bits`, `hi = has_val`).
+    SumI64 {
+        /// Aggregate index in `VortexAggregateExec::aggs`.
+        agg_idx: usize,
+        /// `true` for `DESC`, `false` for `ASC`.
+        descending: bool,
+        /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
+        nulls_first: bool,
+        /// `true` when secondary sort columns exist (ties fall through).
+        has_tiebreaker: bool,
+        /// Worst kept `Option<i64>` sum in the full heap.
+        threshold: Option<i64>,
+    },
+}
+
+impl PrimaryWordThreshold {
+    /// Returns `true` when a group's compact word-packed accumulator slice `gw`
+    /// is strictly worse than (or equal without a tiebreaker to) the heap's
+    /// current worst entry and can be skipped without unpacking [`AccSlot`]s.
+    #[inline]
+    pub(crate) fn rejects_words(self, gw: &[u64], word_layout: &AccWordLayout) -> bool {
+        match self {
+            Self::Count {
+                agg_idx,
+                descending,
+                has_tiebreaker,
+                threshold,
+            } => {
+                let val = gw[word_layout.offsets[agg_idx]];
+                match (descending, has_tiebreaker) {
+                    (true, false) => val <= threshold,
+                    (true, true) => val < threshold,
+                    (false, false) => val >= threshold,
+                    (false, true) => val > threshold,
+                }
+            }
+            Self::SumI64 {
+                agg_idx,
+                descending,
+                nulls_first,
+                has_tiebreaker,
+                threshold,
+            } => {
+                let off = word_layout.offsets[agg_idx];
+                let cand = (gw[off + 1] != 0).then(|| gw[off].cast_signed());
+                let ord = cmp_opt(cand, threshold, descending, nulls_first, Ord::cmp);
+                if has_tiebreaker {
+                    ord == Ordering::Greater
+                } else {
+                    ord != Ordering::Less
+                }
+            }
+        }
+    }
+}
+
 /// Fast single-register rejection gate on the primary numeric aggregate sort
 /// column once [`StreamingTopK`]'s heap is full, rejecting >99.99% of groups
 /// before constructing [`BorrowedSortVal`] or calling `cmp_against`.
@@ -504,6 +577,42 @@ impl<K> StreamingTopK<K> {
         self.retained_bytes
             .saturating_add(self.heap.capacity() * size_of::<HeapEntry<K>>())
             .saturating_add(self.overflow.capacity() * size_of::<HeapEntry<K>>())
+    }
+
+    /// Returns an active [`PrimaryWordThreshold`] when this Top-K heap is at
+    /// capacity (`len == limit`) and its primary sort key is an exact integer
+    /// aggregate word (`Count*` or signed `Sum(Int*)`).
+    #[inline]
+    pub(crate) fn primary_word_threshold(&self) -> Option<PrimaryWordThreshold> {
+        match self.fast_gate {
+            FastNumericGate::Count {
+                agg_idx,
+                descending,
+                has_tiebreaker,
+                threshold,
+                active: true,
+            } => Some(PrimaryWordThreshold::Count {
+                agg_idx,
+                descending,
+                has_tiebreaker,
+                threshold,
+            }),
+            FastNumericGate::SumI64 {
+                agg_idx,
+                descending,
+                nulls_first,
+                has_tiebreaker,
+                threshold,
+                active: true,
+            } => Some(PrimaryWordThreshold::SumI64 {
+                agg_idx,
+                descending,
+                nulls_first,
+                has_tiebreaker,
+                threshold,
+            }),
+            _ => None,
+        }
     }
 
     /// Considers one finalized group `(key, slots)` with zero heap allocations

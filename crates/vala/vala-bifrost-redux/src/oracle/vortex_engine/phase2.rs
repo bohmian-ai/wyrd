@@ -29,8 +29,8 @@ use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore, table_hash};
 use super::having::{HavingPredicate, matches_all_having};
 use super::key_layout::{FixedPlusStrOutputSlot, KeyLayout};
 use super::phase1::{
-    FlushedPart, NUM_PARTITIONS, PartitionInput, PartitionScatter, PartitionSlot, Phase1Data,
-    Phase1Output, Phase1ReservationPool, TrackedReservation,
+    EmptyStrPhase1Parts, FlushedPart, NUM_PARTITIONS, PartitionInput, PartitionScatter,
+    PartitionSlot, Phase1Data, Phase1Output, Phase1ReservationPool, TrackedReservation,
 };
 use super::top_k::{
     BorrowedSortVal, StreamingTopK, TopKSpec, build_output_batches, fixed_key_borrowed_sort_val,
@@ -48,11 +48,58 @@ pub(crate) const PHASE2_DIRECT_THRESHOLD: usize = 32_768;
 /// complete in a single 64-way scatter pass.
 pub(crate) const PHASE2_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
 
-/// Sub-bucket count when `<= 2` scattered input columns (L2-resident ~1-2 MiB).
-pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 64;
+/// Sub-bucket count when `<= 2` scattered input columns (32 active streams fit
+/// comfortably inside L1D-TLB while 32 partitions x 32 sub-buckets = 1,024 leaves).
+pub(crate) const PHASE2_SUB_BUCKETS_NARROW: usize = 32;
 
 /// Sub-bucket count when `> 2` scattered input columns (bounded TLB footprint).
 pub(crate) const PHASE2_SUB_BUCKETS_WIDE: usize = 32;
+
+/// SWWC stack-staging burst width (flushes 4 keys at a time per sub-bucket).
+const SWWC_BURST: usize = 4;
+
+/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging.
+const SWWC_MAX_BUCKETS: usize = 32;
+
+/// Reusable scratch vectors owned by one Phase 2 output partition worker and
+/// shared across all radix partitions it processes to avoid repeated allocator
+/// churn (`mi_page_free_list_extend`).
+struct Phase2Scratch {
+    /// Sub-bucket index buffer for columnar scatter (`0..num_buckets`).
+    sb_indices: Vec<u8>,
+    /// Pre-probed group slot indices for vectorized columnar `merge_into_table`.
+    slot_indices: Vec<u32>,
+    /// Single-row unpacked [`AccSlot`] scratch for `HAVING` / `StreamingTopK`.
+    row_scratch: Vec<AccSlot>,
+}
+
+impl Phase2Scratch {
+    /// Creates empty reusable Phase 2 scratch buffers.
+    fn new(num_aggs: usize) -> Self {
+        Self {
+            sb_indices: Vec::new(),
+            slot_indices: Vec::new(),
+            row_scratch: Vec::with_capacity(num_aggs),
+        }
+    }
+
+    /// Returns heap bytes retained by all reusable scratch vectors.
+    #[inline]
+    fn allocated_bytes(&self) -> usize {
+        self.sb_indices
+            .capacity()
+            .saturating_add(
+                self.slot_indices
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                self.row_scratch
+                    .capacity()
+                    .saturating_mul(size_of::<AccSlot>()),
+            )
+    }
+}
 
 /// Radix fanout per level in the 2-pass `16 -> 16` L2-resident split.
 const PHASE2_TWO_LEVEL_FANOUT: usize = 16;
@@ -497,26 +544,52 @@ pub(crate) fn run_phase2_for_output_partition(
                     schema.decode_keys(&fk, &sk, &store)
                 },
             )?;
-            let mut empty_batches = run_phase2_parts(
-                empty_str,
-                &part_indices,
-                &p2,
-                &mut tracked,
-                |k_opt, ci| {
-                    let fixed = k_opt.expect("FixedPlusStr empty_str never uses null side");
-                    match schema.output_order[ci] {
-                        FixedPlusStrOutputSlot::Fixed(fi) => {
-                            fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+            let mut empty_batches = match empty_str {
+                EmptyStrPhase1Parts::U64(parts_u64) => run_phase2_parts(
+                    parts_u64,
+                    &part_indices,
+                    &p2,
+                    &mut tracked,
+                    |k_opt, ci| {
+                        let fixed =
+                            u128::from(k_opt.expect("FixedPlusStr empty_str never uses null side"));
+                        match schema.output_order[ci] {
+                            FixedPlusStrOutputSlot::Fixed(fi) => {
+                                fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                            }
+                            FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
                         }
-                        FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
-                    }
-                },
-                |ks| {
-                    let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null")).collect();
-                    let sk = vec![GermanStr::EMPTY; fk.len()];
-                    schema.decode_keys(&fk, &sk, &store)
-                },
-            )?;
+                    },
+                    |ks| {
+                        let fk: Vec<u128> = ks
+                            .iter()
+                            .map(|k| u128::from(k.expect("non-null")))
+                            .collect();
+                        let sk = vec![GermanStr::EMPTY; fk.len()];
+                        schema.decode_keys(&fk, &sk, &store)
+                    },
+                )?,
+                EmptyStrPhase1Parts::U128(parts_u128) => run_phase2_parts(
+                    parts_u128,
+                    &part_indices,
+                    &p2,
+                    &mut tracked,
+                    |k_opt, ci| {
+                        let fixed = k_opt.expect("FixedPlusStr empty_str never uses null side");
+                        match schema.output_order[ci] {
+                            FixedPlusStrOutputSlot::Fixed(fi) => {
+                                fixed_key_borrowed_sort_val(&fixed_layout_proxy, fixed, fi)
+                            }
+                            FixedPlusStrOutputSlot::Str => BorrowedSortVal::Slice(Some(b"")),
+                        }
+                    },
+                    |ks| {
+                        let fk: Vec<u128> = ks.iter().map(|k| k.expect("non-null")).collect();
+                        let sk = vec![GermanStr::EMPTY; fk.len()];
+                        schema.decode_keys(&fk, &sk, &store)
+                    },
+                )?,
+            };
             all_batches.append(&mut empty_batches);
             Ok(all_batches)
         }
@@ -553,12 +626,25 @@ fn run_phase2_parts<K: GroupKey>(
     decode_keys: impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
     let mut all_batches = Vec::new();
+    let mut scratch = Phase2Scratch::new(p2.aggs.len());
+    tracked.sync_exact(scratch.allocated_bytes())?;
     for &p in part_indices {
         if let Some(inp) = take_slot(&parts[p])? {
-            let mut b = execute_phase2_partition(inp, p2, tracked, &key_sort_val, &decode_keys)?;
+            let mut b = execute_phase2_partition_inner(
+                inp,
+                p2,
+                tracked,
+                &mut scratch,
+                PHASE2_DIRECT_THRESHOLD,
+                PHASE2_TWO_LEVEL_THRESHOLD,
+                &key_sort_val,
+                &decode_keys,
+            )?;
             all_batches.append(&mut b);
         }
     }
+    drop(scratch);
+    tracked.sync_exact(0)?;
     Ok(all_batches)
 }
 
@@ -618,6 +704,7 @@ fn scatter_into_radix_buckets<K: GroupKey>(
     shift: u32,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
+    scratch: &mut Phase2Scratch,
     mut base_bytes: usize,
     release_phase1: bool,
 ) -> DataFusionResult<(Vec<RadixBucket<K>>, usize)> {
@@ -670,7 +757,11 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         .collect();
 
     let mut sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
-    tracked.sync(base_bytes.saturating_add(sb_bytes))?;
+    tracked.sync(
+        base_bytes
+            .saturating_add(sb_bytes)
+            .saturating_add(scratch.allocated_bytes()),
+    )?;
     for chunk in flushed.drain(..) {
         let freed = chunk.allocated_bytes();
         for (i, &k) in chunk.keys.iter().enumerate() {
@@ -691,32 +782,99 @@ fn scatter_into_radix_buckets<K: GroupKey>(
             base_bytes = base_bytes.saturating_sub(freed);
         }
         sb_bytes = estimate_sb_bytes(&sb_flushed, &sb_scattered);
-        tracked.sync(base_bytes.saturating_add(sb_bytes))?;
+        tracked.sync(
+            base_bytes
+                .saturating_add(sb_bytes)
+                .saturating_add(scratch.allocated_bytes()),
+        )?;
     }
 
-    let mut sb_indices: Vec<u8> = Vec::new();
     for sp in scattered.drain(..) {
         let freed = sp.allocated_bytes();
         let has_rle = !sp.run_lens.is_empty();
-        if has_rle {
-            for (i, &k) in sp.keys.iter().enumerate() {
-                let h = k.hash_key(store, hasher);
-                let sb = usize::try_from((h >> shift) & mask).expect("bucket index fits in usize");
-                let dst = &mut sb_scattered[sb];
-                dst.keys.push(k);
-                dst.run_lens.push(sp.run_lens[i]);
-            }
-        } else {
-            sb_indices.clear();
-            sb_indices.reserve(sp.keys.len());
-            for &k in &sp.keys {
-                let h = k.hash_key(store, hasher);
-                let sb = u8::try_from((h >> shift) & mask).expect("bucket index fits in u8");
-                sb_indices.push(sb);
-                sb_scattered[usize::from(sb)].keys.push(k);
-            }
-            for (ci, col) in sp.cols.iter().enumerate() {
-                col.scatter_by_indices(&sb_indices, &mut sb_scattered, ci);
+        if !sp.keys.is_empty() {
+            let init_k = sp.keys[0];
+            if has_rle {
+                if num_buckets <= SWWC_MAX_BUCKETS {
+                    let mut stage_k = [[init_k; SWWC_BURST]; SWWC_MAX_BUCKETS];
+                    let mut stage_rl = [[0u16; SWWC_BURST]; SWWC_MAX_BUCKETS];
+                    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
+                    for (i, &k) in sp.keys.iter().enumerate() {
+                        let h = k.hash_key(store, hasher);
+                        let sb = usize::try_from((h >> shift) & mask)
+                            .expect("bucket index fits in usize");
+                        let cur = usize::from(stage_len[sb]);
+                        stage_k[sb][cur] = k;
+                        stage_rl[sb][cur] = sp.run_lens[i];
+                        if cur + 1 == SWWC_BURST {
+                            let dst = &mut sb_scattered[sb];
+                            dst.keys.extend_from_slice(&stage_k[sb]);
+                            dst.run_lens.extend_from_slice(&stage_rl[sb]);
+                            stage_len[sb] = 0;
+                        } else {
+                            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+                        }
+                    }
+                    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                        let n = usize::from(cnt);
+                        if n > 0 {
+                            let dst = &mut sb_scattered[sb];
+                            dst.keys.extend_from_slice(&stage_k[sb][..n]);
+                            dst.run_lens.extend_from_slice(&stage_rl[sb][..n]);
+                        }
+                    }
+                } else {
+                    for (i, &k) in sp.keys.iter().enumerate() {
+                        let h = k.hash_key(store, hasher);
+                        let sb = usize::try_from((h >> shift) & mask)
+                            .expect("bucket index fits in usize");
+                        let dst = &mut sb_scattered[sb];
+                        dst.keys.push(k);
+                        dst.run_lens.push(sp.run_lens[i]);
+                    }
+                }
+            } else {
+                scratch.sb_indices.clear();
+                scratch.sb_indices.reserve(sp.keys.len());
+                tracked.sync(
+                    base_bytes
+                        .saturating_add(sb_bytes)
+                        .saturating_add(scratch.allocated_bytes()),
+                )?;
+                if num_buckets <= SWWC_MAX_BUCKETS {
+                    let mut stage_k = [[init_k; SWWC_BURST]; SWWC_MAX_BUCKETS];
+                    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
+                    for &k in &sp.keys {
+                        let h = k.hash_key(store, hasher);
+                        let sb_u8 = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
+                        scratch.sb_indices.push(sb_u8);
+                        let sb = usize::from(sb_u8);
+                        let cur = usize::from(stage_len[sb]);
+                        stage_k[sb][cur] = k;
+                        if cur + 1 == SWWC_BURST {
+                            sb_scattered[sb].keys.extend_from_slice(&stage_k[sb]);
+                            stage_len[sb] = 0;
+                        } else {
+                            stage_len[sb] = u8::try_from(cur + 1).expect("burst fits in u8");
+                        }
+                    }
+                    for (sb, &cnt) in stage_len.iter().enumerate().take(num_buckets) {
+                        let n = usize::from(cnt);
+                        if n > 0 {
+                            sb_scattered[sb].keys.extend_from_slice(&stage_k[sb][..n]);
+                        }
+                    }
+                } else {
+                    for &k in &sp.keys {
+                        let h = k.hash_key(store, hasher);
+                        let sb = u8::try_from((h >> shift) & mask).expect("bucket fits in u8");
+                        scratch.sb_indices.push(sb);
+                        sb_scattered[usize::from(sb)].keys.push(k);
+                    }
+                }
+                for (ci, col) in sp.cols.iter().enumerate() {
+                    col.scatter_by_indices(&scratch.sb_indices, &mut sb_scattered, ci);
+                }
             }
         }
         drop(sp);
@@ -729,11 +887,14 @@ fn scatter_into_radix_buckets<K: GroupKey>(
         tracked.sync(
             base_bytes
                 .saturating_add(sb_bytes)
-                .saturating_add(sb_indices.capacity()),
+                .saturating_add(scratch.allocated_bytes()),
         )?;
     }
-    drop(sb_indices);
-    tracked.sync(base_bytes.saturating_add(sb_bytes))?;
+    tracked.sync(
+        base_bytes
+            .saturating_add(sb_bytes)
+            .saturating_add(scratch.allocated_bytes()),
+    )?;
 
     let mut sb_distinct: Vec<Vec<(usize, DistinctPartitionChunks<K>, usize)>> =
         (0..num_buckets).map(|_| Vec::new()).collect();
@@ -746,7 +907,9 @@ fn scatter_into_radix_buckets<K: GroupKey>(
             store,
             hasher,
             tracked,
-            base_bytes.saturating_add(sb_bytes),
+            base_bytes
+                .saturating_add(sb_bytes)
+                .saturating_add(scratch.allocated_bytes()),
             p1_opt,
         )?;
         if !release_phase1 {
@@ -791,7 +954,7 @@ fn process_leaf_bucket<K: GroupKey>(
     p2_table: &mut Phase2Table<K>,
     topk_heap: &mut Option<StreamingTopK<Option<K>>>,
     out_batches: &mut Vec<RecordBatch>,
-    row_scratch: &mut Vec<AccSlot>,
+    scratch: &mut Phase2Scratch,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
     outer_bytes: &mut usize,
@@ -829,33 +992,51 @@ fn process_leaf_bucket<K: GroupKey>(
         p2_table,
         flushed_vec,
         scattered_vec,
+        scratch,
         p2,
         tracked,
         merge_base,
         false,
     )?;
     if !bucket.distinct.is_empty() {
-        apply_distinct_into_table(p2_table, bucket.distinct, p2, tracked, merge_base, false)?;
+        apply_distinct_into_table(
+            p2_table,
+            bucket.distinct,
+            p2,
+            tracked,
+            merge_base.saturating_add(scratch.allocated_bytes()),
+            false,
+        )?;
     }
     *outer_bytes = outer_bytes.saturating_sub(bucket_bytes);
-    let p2_base = outer_bytes.saturating_add(p2_table.allocated_bytes());
+    let p2_base = outer_bytes
+        .saturating_add(p2_table.allocated_bytes())
+        .saturating_add(scratch.allocated_bytes());
     tracked.sync(p2_base.saturating_add(topk_bytes))?;
 
     let stride = p2_table.word_layout.stride;
     if let Some(heap) = topk_heap.as_mut() {
+        let mut primary_gate = heap.primary_word_threshold();
         for (gi, &k) in p2_table.keys.iter().enumerate() {
             let gw = if stride > 0 {
                 &p2_table.acc_words[gi * stride..(gi + 1) * stride]
             } else {
                 &[]
             };
-            p2_table.word_layout.unpack_group(gw, aggs, row_scratch);
-            if !having.is_empty() && !matches_all_having(having, row_scratch, aggs) {
+            if let Some(gate) = primary_gate
+                && gate.rejects_words(gw, &p2_table.word_layout)
+            {
+                continue;
+            }
+            p2_table
+                .word_layout
+                .unpack_group(gw, aggs, &mut scratch.row_scratch);
+            if !having.is_empty() && !matches_all_having(having, &scratch.row_scratch, aggs) {
                 continue;
             }
             heap.push_candidate(
                 Some(k),
-                row_scratch,
+                &scratch.row_scratch,
                 num_key_cols,
                 aggs,
                 |ci| key_sort_val(Some(k), ci),
@@ -863,6 +1044,7 @@ fn process_leaf_bucket<K: GroupKey>(
                 tracked,
                 p2_base,
             )?;
+            primary_gate = heap.primary_word_threshold();
         }
     } else if having.is_empty() {
         let opt_keys: Vec<Option<K>> = p2_table.keys.iter().copied().map(Some).collect();
@@ -896,10 +1078,12 @@ fn process_leaf_bucket<K: GroupKey>(
             } else {
                 &[]
             };
-            p2_table.word_layout.unpack_group(gw, aggs, row_scratch);
-            if matches_all_having(having, row_scratch, aggs) {
+            p2_table
+                .word_layout
+                .unpack_group(gw, aggs, &mut scratch.row_scratch);
+            if matches_all_having(having, &scratch.row_scratch, aggs) {
                 kept_keys.push(Some(k));
-                kept_accs.extend_from_slice(row_scratch);
+                kept_accs.extend_from_slice(&scratch.row_scratch);
             }
         }
         let kept_bytes = kept_keys.capacity() * size_of::<Option<K>>()
@@ -926,38 +1110,52 @@ fn process_leaf_bucket<K: GroupKey>(
     Ok(())
 }
 
-/// Executes Phase 2 over one partition `p ∈ 0..16` for key type `K` using the
-/// production direct / 1-pass / 2-pass thresholds.
-fn execute_phase2_partition<K: GroupKey>(
-    inp: PartitionInput<K>,
-    p2: &Phase2Context<'_>,
-    tracked: &mut TrackedReservation,
-    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
-    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
-) -> DataFusionResult<Vec<RecordBatch>> {
-    execute_phase2_partition_with_thresholds(
-        inp,
-        p2,
-        tracked,
-        PHASE2_DIRECT_THRESHOLD,
-        PHASE2_TWO_LEVEL_THRESHOLD,
-        key_sort_val,
-        decode_keys,
-    )
-}
-
-/// Executes Phase 2 over one partition `p ∈ 0..16` with explicit direct and
-/// 2-pass `16 -> 16` row thresholds (allowing deterministic unit tests of the
-/// 2-pass `16 -> 16` radix path).
+/// Executes Phase 2 over one partition `p ∈ 0..NUM_PARTITIONS` with explicit
+/// direct and 2-pass `16 -> 16` row thresholds (allowing deterministic unit
+/// tests of the 2-pass `16 -> 16` radix path).
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if memory reservation, distinct dedup, key
 /// decoding, or batch construction fails.
+#[cfg(test)]
 pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
+    inp: PartitionInput<K>,
+    p2: &Phase2Context<'_>,
+    tracked: &mut TrackedReservation,
+    direct_threshold: usize,
+    two_level_threshold: usize,
+    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let mut scratch = Phase2Scratch::new(p2.aggs.len());
+    tracked.sync_exact(scratch.allocated_bytes())?;
+    let res = execute_phase2_partition_inner(
+        inp,
+        p2,
+        tracked,
+        &mut scratch,
+        direct_threshold,
+        two_level_threshold,
+        key_sort_val,
+        decode_keys,
+    );
+    drop(scratch);
+    tracked.sync_exact(0)?;
+    res
+}
+
+/// Core Phase 2 partition execution sharing `scratch` across all partitions
+/// owned by a single output-partition worker.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal Phase 2 partition executor with reusable worker scratch"
+)]
+fn execute_phase2_partition_inner<K: GroupKey>(
     mut inp: PartitionInput<K>,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
+    scratch: &mut Phase2Scratch,
     direct_threshold: usize,
     two_level_threshold: usize,
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
@@ -1002,18 +1200,32 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
     // Direct path for small partitions: single L2-resident table.
     if total_rows <= direct_threshold {
         let mut p2_table = Phase2Table::with_capacity(total_rows.min(16_384), aggs);
-        tracked.sync(p2_table.allocated_bytes())?;
+        tracked.sync(
+            p2_table
+                .allocated_bytes()
+                .saturating_add(scratch.allocated_bytes()),
+        )?;
         merge_into_table(
             &mut p2_table,
             inp.flushed,
             inp.scattered,
+            scratch,
             p2,
             tracked,
             0,
             true,
         )?;
-        apply_distinct_into_table(&mut p2_table, inp.distinct, p2, tracked, 0, true)?;
-        let base_bytes = p2_table.allocated_bytes();
+        apply_distinct_into_table(
+            &mut p2_table,
+            inp.distinct,
+            p2,
+            tracked,
+            scratch.allocated_bytes(),
+            true,
+        )?;
+        let base_bytes = p2_table
+            .allocated_bytes()
+            .saturating_add(scratch.allocated_bytes());
         let res = emit_partition_results(
             p2_table.keys,
             p2_table.acc_words,
@@ -1025,15 +1237,14 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             key_sort_val,
             decode_keys,
         );
-        tracked.sync_exact(0)?;
+        tracked.sync_exact(scratch.allocated_bytes())?;
         return res;
     }
 
-    // Shared state for 1-pass (64/32) and 2-pass (16 -> 16) radix paths.
+    // Shared state for 1-pass (32) and 2-pass (16 -> 16) radix paths.
     let mut p2_table = Phase2Table::new(aggs);
     let mut topk_heap = top_k.map(|spec| StreamingTopK::<Option<K>>::new(spec, num_key_cols, aggs));
     let mut out_batches = Vec::new();
-    let mut row_scratch = Vec::with_capacity(num_aggs);
 
     if let Some(null_accs) = null_group {
         if let Some(heap) = topk_heap.as_mut() {
@@ -1045,7 +1256,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
                 |ci| key_sort_val(None, ci),
                 store,
                 tracked,
-                0,
+                scratch.allocated_bytes(),
             )?;
         } else {
             let key_arrays = decode_keys(&[None])?;
@@ -1067,6 +1278,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             PHASE2_RADIX_SHIFT,
             p2,
             tracked,
+            scratch,
             topk_init,
             true,
         )?;
@@ -1100,6 +1312,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
                 PHASE2_PASS2_SHIFT,
                 p2,
                 tracked,
+                scratch,
                 pass2_base,
                 false,
             )?;
@@ -1108,6 +1321,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             tracked.sync(
                 outer_bytes
                     .saturating_add(p2_table.allocated_bytes())
+                    .saturating_add(scratch.allocated_bytes())
                     .saturating_add(topk_bytes),
             )?;
             for leaf in leaf_buckets {
@@ -1116,7 +1330,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
                     &mut p2_table,
                     &mut topk_heap,
                     &mut out_batches,
-                    &mut row_scratch,
+                    scratch,
                     p2,
                     tracked,
                     &mut outer_bytes,
@@ -1126,7 +1340,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             }
         }
     } else {
-        // 1-pass adaptive 64 (<= 2 scatter cols) or 32 (> 2 scatter cols) sub-buckets.
+        // 1-pass TLB-safe 32-way sub-buckets (32 partitions x 32 sub-buckets = 1,024 leaves).
         let num_sb = if scatter_spec.num_cols() <= 2 {
             PHASE2_SUB_BUCKETS_NARROW
         } else {
@@ -1141,6 +1355,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             PHASE2_RADIX_SHIFT,
             p2,
             tracked,
+            scratch,
             topk_init,
             true,
         )?;
@@ -1150,7 +1365,7 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
                 &mut p2_table,
                 &mut topk_heap,
                 &mut out_batches,
-                &mut row_scratch,
+                scratch,
                 p2,
                 tracked,
                 &mut sb_bytes,
@@ -1161,9 +1376,13 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
     }
 
     if let Some(heap) = topk_heap {
-        // Keep retained Top-K heap memory accounted until `heap.finish` and output
-        // materialization complete, then release before returning.
-        tracked.sync_exact(heap.allocated_bytes())?;
+        // Keep retained Top-K heap and worker scratch memory accounted until
+        // `heap.finish` and output materialization complete, then retain only
+        // `scratch` for the remaining partitions owned by this worker.
+        tracked.sync_exact(
+            heap.allocated_bytes()
+                .saturating_add(scratch.allocated_bytes()),
+        )?;
         let (top_keys, top_accs) = heap.finish(num_aggs);
         let num_groups = top_keys.len();
         let key_arrays = decode_keys(&top_keys)?;
@@ -1176,10 +1395,10 @@ pub(crate) fn execute_phase2_partition_with_thresholds<K: GroupKey>(
             num_groups,
             store,
         )?;
-        tracked.sync_exact(0)?;
+        tracked.sync_exact(scratch.allocated_bytes())?;
         return Ok(batches);
     }
-    tracked.sync_exact(0)?;
+    tracked.sync_exact(scratch.allocated_bytes())?;
     Ok(out_batches)
 }
 
@@ -1260,10 +1479,15 @@ fn apply_distinct_into_table<K: GroupKey>(
 ///
 /// Returns a [`datafusion::common::DataFusionError`] if incremental memory
 /// reservation hits the task memory pool limit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase 2 table merge reusing worker slot_indices scratch for columnar updates"
+)]
 fn merge_into_table<K: GroupKey>(
     p2_table: &mut Phase2Table<K>,
     mut flushed: Vec<FlushedPart<K>>,
     mut scattered: Vec<PartitionScatter<K>>,
+    scratch: &mut Phase2Scratch,
     p2: &Phase2Context<'_>,
     tracked: &mut TrackedReservation,
     base_bytes: usize,
@@ -1279,8 +1503,11 @@ fn merge_into_table<K: GroupKey>(
     } = *p2;
     let num_aggs = aggs.len();
     let stride = p2_table.word_layout.stride;
+    let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
     let mut ring = [0u64; PREFETCH_DIST];
-    let mut prev_alloc = p2_table.allocated_bytes();
+    let mut prev_alloc = p2_table
+        .allocated_bytes()
+        .saturating_add(scratch.allocated_bytes());
 
     // 1. Merge pre-aggregated flushed chunks.
     for chunk in flushed.drain(..) {
@@ -1303,14 +1530,18 @@ fn merge_into_table<K: GroupKey>(
             }
             let k = chunk.keys[i];
             let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
-            if inserted {
-                let cur_alloc = p2_table.allocated_bytes();
+            if inserted && p2_table.keys.len().is_multiple_of(1024) {
+                let cur_alloc = p2_table
+                    .allocated_bytes()
+                    .saturating_add(scratch.allocated_bytes());
                 if cur_alloc > prev_alloc {
                     prev_alloc = cur_alloc;
                     tracked.sync(base_bytes.saturating_add(cur_alloc))?;
                 }
             }
-            if num_aggs > 0 {
+            if is_single_count_star {
+                p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(chunk.accs[i].lo);
+            } else if num_aggs > 0 {
                 let gw = &mut p2_table.acc_words[slot * stride..(slot + 1) * stride];
                 let src_base = i * num_aggs;
                 for (ai, kind) in aggs.iter().enumerate() {
@@ -1319,13 +1550,21 @@ fn merge_into_table<K: GroupKey>(
                 }
             }
         }
+        let cur_alloc = p2_table
+            .allocated_bytes()
+            .saturating_add(scratch.allocated_bytes());
+        if cur_alloc > prev_alloc {
+            prev_alloc = cur_alloc;
+            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+        }
         drop(chunk);
         if release_phase1 {
             phase1_res.release(freed);
         }
     }
 
-    // 2. Merge raw scattered chunks (stream-freed on drop).
+    // 2. Merge raw scattered chunks (stream-freed on drop), using inline 1-word
+    //    update for single-`CountStar` and vectorized columnar updates otherwise.
     for sp in scattered.drain(..) {
         let freed = sp.allocated_bytes();
         let has_rle = !sp.run_lens.is_empty();
@@ -1336,37 +1575,95 @@ fn merge_into_table<K: GroupKey>(
             ring[slot_i] = h;
             p2_table.table.prefetch(table_hash(h));
         }
-        for i in 0..len {
-            let h = ring[i % PREFETCH_DIST];
-            let ahead = i + PREFETCH_DIST;
-            if ahead < len {
-                let ah = sp.keys[ahead].hash_key(store, hasher);
-                ring[ahead % PREFETCH_DIST] = ah;
-                p2_table.table.prefetch(table_hash(ah));
-                prefetch_slice_element(&sp.keys, ahead);
+        if is_single_count_star {
+            for i in 0..len {
+                let h = ring[i % PREFETCH_DIST];
+                let ahead = i + PREFETCH_DIST;
+                if ahead < len {
+                    let ah = sp.keys[ahead].hash_key(store, hasher);
+                    ring[ahead % PREFETCH_DIST] = ah;
+                    p2_table.table.prefetch(table_hash(ah));
+                    prefetch_slice_element(&sp.keys, ahead);
+                }
+                let k = sp.keys[i];
+                let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
+                if inserted && p2_table.keys.len().is_multiple_of(1024) {
+                    let cur_alloc = p2_table
+                        .allocated_bytes()
+                        .saturating_add(scratch.allocated_bytes());
+                    if cur_alloc > prev_alloc {
+                        prev_alloc = cur_alloc;
+                        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+                    }
+                }
+                let rl = if has_rle {
+                    u64::from(sp.run_lens[i])
+                } else {
+                    1
+                };
+                p2_table.acc_words[slot] = p2_table.acc_words[slot].wrapping_add(rl);
             }
-            let k = sp.keys[i];
-            let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
-            if inserted {
-                let cur_alloc = p2_table.allocated_bytes();
+        } else {
+            scratch.slot_indices.clear();
+            if num_aggs > 0 {
+                scratch.slot_indices.reserve(len);
+                let cur_alloc = p2_table
+                    .allocated_bytes()
+                    .saturating_add(scratch.allocated_bytes());
                 if cur_alloc > prev_alloc {
                     prev_alloc = cur_alloc;
                     tracked.sync(base_bytes.saturating_add(cur_alloc))?;
                 }
             }
+            for i in 0..len {
+                let h = ring[i % PREFETCH_DIST];
+                let ahead = i + PREFETCH_DIST;
+                if ahead < len {
+                    let ah = sp.keys[ahead].hash_key(store, hasher);
+                    ring[ahead % PREFETCH_DIST] = ah;
+                    p2_table.table.prefetch(table_hash(ah));
+                    prefetch_slice_element(&sp.keys, ahead);
+                }
+                let k = sp.keys[i];
+                let (slot, inserted) = p2_table.probe_or_insert(k, h, aggs, store, hasher);
+                if inserted && p2_table.keys.len().is_multiple_of(1024) {
+                    let cur_alloc = p2_table
+                        .allocated_bytes()
+                        .saturating_add(scratch.allocated_bytes());
+                    if cur_alloc > prev_alloc {
+                        prev_alloc = cur_alloc;
+                        tracked.sync(base_bytes.saturating_add(cur_alloc))?;
+                    }
+                }
+                if num_aggs > 0 {
+                    scratch
+                        .slot_indices
+                        .push(u32::try_from(slot).expect("partition slot fits in u32"));
+                }
+            }
             if num_aggs > 0 {
-                let run_len = if has_rle {
-                    u64::from(sp.run_lens[i])
-                } else {
-                    1
-                };
-                let gw = &mut p2_table.acc_words[slot * stride..(slot + 1) * stride];
                 for (ai, kind) in aggs.iter().enumerate() {
                     let off = p2_table.word_layout.offsets[ai];
                     let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
-                    AccWordLayout::update_from_scatter(gw, off, kind, col, i, run_len, store);
+                    AccWordLayout::update_column_from_scatter(
+                        &mut p2_table.acc_words,
+                        stride,
+                        off,
+                        kind,
+                        col,
+                        &scratch.slot_indices,
+                        &sp.run_lens,
+                        store,
+                    );
                 }
             }
+        }
+        let cur_alloc = p2_table
+            .allocated_bytes()
+            .saturating_add(scratch.allocated_bytes());
+        if cur_alloc > prev_alloc {
+            prev_alloc = cur_alloc;
+            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
         }
         drop(sp);
         if release_phase1 {
@@ -1420,12 +1717,18 @@ fn emit_partition_results<K: GroupKey>(
                 base_bytes,
             )?;
         }
+        let mut primary_gate = heap.primary_word_threshold();
         for (gi, &k) in keys.iter().enumerate() {
             let gw = if stride > 0 {
                 &acc_words[gi * stride..(gi + 1) * stride]
             } else {
                 &[]
             };
+            if let Some(gate) = primary_gate
+                && gate.rejects_words(gw, word_layout)
+            {
+                continue;
+            }
             word_layout.unpack_group(gw, aggs, &mut row_scratch);
             if !having.is_empty() && !matches_all_having(having, &row_scratch, aggs) {
                 continue;
@@ -1440,6 +1743,7 @@ fn emit_partition_results<K: GroupKey>(
                 tracked,
                 base_bytes,
             )?;
+            primary_gate = heap.primary_word_threshold();
         }
         let (top_keys, top_accs) = heap.finish(num_aggs);
         if top_keys.is_empty() {

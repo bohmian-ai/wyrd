@@ -563,9 +563,18 @@ impl<K: GroupKey> DistinctStreamAny<K> {
     /// pre-resolved per-row `(group_key, group_hash)` pairs, hoisting
     /// `VortexColumn` and `DictValuesCache` lookup outside the row loop.
     ///
+    /// When `null_positions` is `Some(out)`, records the index `pos` in
+    /// `keys_and_hashes` of every row whose distinct input is SQL `NULL` so
+    /// `COUNT(DISTINCT)`-only queries can skip the Phase 1 L2/scatter loop for
+    /// all non-null rows while preserving `COUNT(DISTINCT) = 0` for all-NULL groups.
+    ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if dictionary decoding or reservation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "segment-level grouped distinct ingestion reusing worker scratch buffers"
+    )]
     pub(crate) fn ingest_segment_grouped(
         &mut self,
         keys_and_hashes: &[(K, u64)],
@@ -574,6 +583,7 @@ impl<K: GroupKey> DistinctStreamAny<K> {
         i64_buf: &mut Vec<i64>,
         valid_buf: &mut Vec<u8>,
         str_buf: &mut Vec<(GermanStr, u64)>,
+        mut null_positions: Option<&mut Vec<usize>>,
     ) -> DataFusionResult<()> {
         let len = seg.len;
         match self {
@@ -594,6 +604,8 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                         if valid_buf[r] != 0 {
                             let i = i32::try_from(i64_buf[r]).unwrap_or(0);
                             stream.push(gk, gh, i, 0, &store);
+                        } else if let Some(out) = null_positions.as_deref_mut() {
+                            out.push(r);
                         }
                     }
                 } else {
@@ -620,6 +632,8 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                         if valid_buf[r] != 0 {
                             let v = i64_buf[r];
                             stream.push(gk, gh, v, 0, &store);
+                        } else if let Some(out) = null_positions.as_deref_mut() {
+                            out.push(r);
                         }
                     }
                 } else {
@@ -633,9 +647,13 @@ impl<K: GroupKey> DistinctStreamAny<K> {
             } => {
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                for (&(gk, gh), &(gs, vh)) in keys_and_hashes.iter().zip(str_buf.iter()) {
+                for (r, (&(gk, gh), &(gs, vh))) in
+                    keys_and_hashes.iter().zip(str_buf.iter()).enumerate()
+                {
                     if !gs.is_null() {
                         stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
+                    } else if let Some(out) = null_positions.as_deref_mut() {
+                        out.push(r);
                     }
                 }
             }
@@ -645,6 +663,9 @@ impl<K: GroupKey> DistinctStreamAny<K> {
 
     /// Ingests a selected subset of segment rows `row_indices` with aligned
     /// `keys_and_hashes` for grouped `COUNT(DISTINCT)`.
+    ///
+    /// When `null_positions` is `Some(out)`, records the position `pos` in
+    /// `keys_and_hashes` of every row whose distinct input is SQL `NULL`.
     ///
     /// # Errors
     ///
@@ -662,6 +683,7 @@ impl<K: GroupKey> DistinctStreamAny<K> {
         i64_buf: &mut Vec<i64>,
         valid_buf: &mut Vec<u8>,
         str_buf: &mut Vec<(GermanStr, u64)>,
+        mut null_positions: Option<&mut Vec<usize>>,
     ) -> DataFusionResult<()> {
         if row_indices.is_empty() {
             return Ok(());
@@ -681,11 +703,15 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 )?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                 if has_nulls {
-                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                    for (pos, (&r, &(gk, gh))) in
+                        row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
+                    {
                         let r = r as usize;
                         if valid_buf[r] != 0 {
                             let i = i32::try_from(i64_buf[r]).unwrap_or(0);
                             stream.push(gk, gh, i, 0, &store);
+                        } else if let Some(out) = null_positions.as_deref_mut() {
+                            out.push(pos);
                         }
                     }
                 } else {
@@ -708,11 +734,15 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 )?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                 if has_nulls {
-                    for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                    for (pos, (&r, &(gk, gh))) in
+                        row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
+                    {
                         let r = r as usize;
                         if valid_buf[r] != 0 {
                             let v = i64_buf[r];
                             stream.push(gk, gh, v, 0, &store);
+                        } else if let Some(out) = null_positions.as_deref_mut() {
+                            out.push(pos);
                         }
                     }
                 } else {
@@ -727,10 +757,14 @@ impl<K: GroupKey> DistinctStreamAny<K> {
             } => {
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-                for (&r, &(gk, gh)) in row_indices.iter().zip(keys_and_hashes.iter()) {
+                for (pos, (&r, &(gk, gh))) in
+                    row_indices.iter().zip(keys_and_hashes.iter()).enumerate()
+                {
                     let (gs, vh) = str_buf[r as usize];
                     if !gs.is_null() {
                         stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
+                    } else if let Some(out) = null_positions.as_deref_mut() {
+                        out.push(pos);
                     }
                 }
             }

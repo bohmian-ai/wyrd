@@ -2405,6 +2405,161 @@ pub(crate) struct InlinePayloadCol {
     pub(crate) val_kind: InlineValKind,
 }
 
+/// Pre-compiled register-only execution plan for [`InlinePayloadSpec`],
+/// hoisted outside the hot merge loop to eliminate per-row `AggKind`,
+/// `DataType`, and `Vec` indexing dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineFastPlan {
+    /// `COUNT(*)` + signed-`i64` `SUM(col_a)` + non-null `AVG(col_b)`
+    /// (sharing `COUNT(*)`'s count word), in any aggregate order.
+    CountStarSumI64Avg {
+        /// Word offset of `COUNT(*)` (also shared by `AVG`).
+        count_off: usize,
+        /// Word offset of `SUM` (`gw[sum_off]` = sum, `gw[sum_off + 1]` = 1).
+        sum_off: usize,
+        /// Bit offset of `SUM`'s inline payload inside the `u128` key.
+        sum_shift: u8,
+        /// Native value kind of `SUM`'s inline payload.
+        sum_kind: InlineValKind,
+        /// Word offset of `AVG`'s `f64` sum word.
+        avg_sum_off: usize,
+        /// Bit offset of `AVG`'s inline payload inside the `u128` key.
+        avg_shift: u8,
+        /// Native value kind of `AVG`'s inline payload.
+        avg_kind: InlineValKind,
+    },
+    /// `COUNT(*)` + signed-`i64` `SUM(col)` in any aggregate order.
+    CountStarSumI64 {
+        /// Word offset of `COUNT(*)`.
+        count_off: usize,
+        /// Word offset of `SUM` (`gw[sum_off]` = sum, `gw[sum_off + 1]` = 1).
+        sum_off: usize,
+        /// Bit offset of `SUM`'s inline payload inside the `u128` key.
+        sum_shift: u8,
+        /// Native value kind of `SUM`'s inline payload.
+        sum_kind: InlineValKind,
+    },
+    /// `COUNT(*)` + non-null `AVG(col)` (sharing `COUNT(*)`'s count word) in
+    /// any aggregate order.
+    CountStarAvg {
+        /// Word offset of `COUNT(*)` (also shared by `AVG`).
+        count_off: usize,
+        /// Word offset of `AVG`'s `f64` sum word.
+        avg_sum_off: usize,
+        /// Bit offset of `AVG`'s inline payload inside the `u128` key.
+        avg_shift: u8,
+        /// Native value kind of `AVG`'s inline payload.
+        avg_kind: InlineValKind,
+    },
+    /// Single signed-`i64` `SUM(col)` with no other aggregates.
+    SumI64Only {
+        /// Word offset of `SUM` (`gw[sum_off]` = sum, `gw[sum_off + 1]` = 1).
+        sum_off: usize,
+        /// Bit offset of `SUM`'s inline payload inside the `u128` key.
+        sum_shift: u8,
+        /// Native value kind of `SUM`'s inline payload.
+        sum_kind: InlineValKind,
+    },
+    /// General fallback supporting arbitrary combinations of `COUNT(*)`,
+    /// `SUM` (`i64`/`u64`/`f64`), `AVG`, `MIN`, and `MAX`.
+    Generic,
+}
+
+impl InlineFastPlan {
+    /// Compiles `aggs` and their inline payload columns into the tightest
+    /// specialized [`InlineFastPlan`] matching [`AccWordLayout::new(aggs)`].
+    #[must_use]
+    pub(crate) fn compile(
+        aggs: &[AggKind],
+        agg_to_col: &[Option<usize>],
+        cols: &[InlinePayloadCol],
+        word_layout: &AccWordLayout,
+    ) -> Self {
+        let mut count_off: Option<usize> = None;
+        let mut sum_i64: Option<(usize, u8, InlineValKind)> = None;
+        let mut avg_shared: Option<(usize, usize, u8, InlineValKind)> = None;
+
+        for (ai, kind) in aggs.iter().enumerate() {
+            let off = word_layout.offsets[ai];
+            match kind {
+                AggKind::CountStar => {
+                    if count_off.is_some() {
+                        return Self::Generic;
+                    }
+                    count_off = Some(off);
+                }
+                AggKind::Sum { output_type, .. } => {
+                    if sum_i64.is_some()
+                        || matches!(
+                            output_type,
+                            DataType::Float64 | DataType::Float32 | DataType::UInt64
+                        )
+                    {
+                        return Self::Generic;
+                    }
+                    let Some(ci) = agg_to_col[ai] else {
+                        return Self::Generic;
+                    };
+                    let col = &cols[ci];
+                    sum_i64 = Some((off, col.fixed_col.bit_offset, col.val_kind));
+                }
+                AggKind::Avg { .. } => {
+                    if avg_shared.is_some() {
+                        return Self::Generic;
+                    }
+                    let Some(shared_off) = word_layout.shared_count_offsets[ai] else {
+                        return Self::Generic;
+                    };
+                    let Some(ci) = agg_to_col[ai] else {
+                        return Self::Generic;
+                    };
+                    let col = &cols[ci];
+                    avg_shared = Some((shared_off, off, col.fixed_col.bit_offset, col.val_kind));
+                }
+                _ => return Self::Generic,
+            }
+        }
+
+        match (count_off, sum_i64, avg_shared) {
+            (
+                Some(c_off),
+                Some((s_off, s_shift, s_kind)),
+                Some((shared_off, a_off, a_shift, a_kind)),
+            ) if shared_off == c_off => Self::CountStarSumI64Avg {
+                count_off: c_off,
+                sum_off: s_off,
+                sum_shift: s_shift,
+                sum_kind: s_kind,
+                avg_sum_off: a_off,
+                avg_shift: a_shift,
+                avg_kind: a_kind,
+            },
+            (Some(c_off), Some((s_off, s_shift, s_kind)), None) => Self::CountStarSumI64 {
+                count_off: c_off,
+                sum_off: s_off,
+                sum_shift: s_shift,
+                sum_kind: s_kind,
+            },
+            (Some(c_off), None, Some((shared_off, a_off, a_shift, a_kind)))
+                if shared_off == c_off =>
+            {
+                Self::CountStarAvg {
+                    count_off: c_off,
+                    avg_sum_off: a_off,
+                    avg_shift: a_shift,
+                    avg_kind: a_kind,
+                }
+            }
+            (None, Some((s_off, s_shift, s_kind)), None) => Self::SumI64Only {
+                sum_off: s_off,
+                sum_shift: s_shift,
+                sum_kind: s_kind,
+            },
+            _ => Self::Generic,
+        }
+    }
+}
+
 /// Specification for packing all non-null fixed-width aggregate inputs directly
 /// into the unused high bits of a `u128` scatter key, eliminating separate
 /// SoA scatter columns and `sb_indices` allocations.
@@ -2417,6 +2572,8 @@ pub(crate) struct InlinePayloadSpec {
     /// L2-only `(proj_col, ScatterColKind)` descriptors used only while a
     /// worker is still in L2 pre-aggregation mode (`!scattered_mode`).
     pub(crate) l2_cols: Vec<(usize, ScatterColKind)>,
+    /// Pre-compiled register-only execution plan hoisted outside the hot merge loop.
+    pub(crate) fast_plan: InlineFastPlan,
 }
 
 impl InlinePayloadSpec {
@@ -2451,9 +2608,75 @@ impl InlinePayloadSpec {
     }
 
     /// Updates a group's compact accumulator words `gw` directly from the
-    /// inline payload bits inside `raw_word`.
+    /// inline payload bits inside `raw_word`, dispatching through
+    /// [`Self::fast_plan`] before falling back to [`Self::update_group_words_generic`].
+    #[cfg(test)]
     #[inline]
     pub(crate) fn update_group_words(
+        &self,
+        gw: &mut [u64],
+        raw_word: u128,
+        aggs: &[AggKind],
+        agg_to_col: &[Option<usize>],
+        word_layout: &AccWordLayout,
+    ) {
+        match self.fast_plan {
+            InlineFastPlan::CountStarSumI64Avg {
+                count_off,
+                sum_off,
+                sum_shift,
+                sum_kind,
+                avg_sum_off,
+                avg_shift,
+                avg_kind,
+            } => {
+                gw[count_off] = gw[count_off].wrapping_add(1);
+                let sv = sum_kind.extract_i64(raw_word, sum_shift);
+                gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                gw[sum_off + 1] = 1;
+                let av = avg_kind.extract_f64(raw_word, avg_shift);
+                gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
+            }
+            InlineFastPlan::CountStarSumI64 {
+                count_off,
+                sum_off,
+                sum_shift,
+                sum_kind,
+            } => {
+                gw[count_off] = gw[count_off].wrapping_add(1);
+                let sv = sum_kind.extract_i64(raw_word, sum_shift);
+                gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                gw[sum_off + 1] = 1;
+            }
+            InlineFastPlan::CountStarAvg {
+                count_off,
+                avg_sum_off,
+                avg_shift,
+                avg_kind,
+            } => {
+                gw[count_off] = gw[count_off].wrapping_add(1);
+                let av = avg_kind.extract_f64(raw_word, avg_shift);
+                gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
+            }
+            InlineFastPlan::SumI64Only {
+                sum_off,
+                sum_shift,
+                sum_kind,
+            } => {
+                let sv = sum_kind.extract_i64(raw_word, sum_shift);
+                gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                gw[sum_off + 1] = 1;
+            }
+            InlineFastPlan::Generic => {
+                self.update_group_words_generic(gw, raw_word, aggs, agg_to_col, word_layout);
+            }
+        }
+    }
+
+    /// Generic per-aggregate fallback updating `gw` from the inline payload
+    /// bits inside `raw_word`.
+    #[inline]
+    pub(crate) fn update_group_words_generic(
         &self,
         gw: &mut [u64],
         raw_word: u128,
@@ -2687,6 +2910,8 @@ impl ScatterSpec {
         }
 
         let key_mask = (1u128 << key_bits) - 1;
+        let word_layout = AccWordLayout::new(aggs);
+        let fast_plan = InlineFastPlan::compile(aggs, &agg_to_col, &inline_cols, &word_layout);
         *layout = KeyLayout::FixedU128(u128_schema);
         Self {
             cols: Vec::new(),
@@ -2695,6 +2920,7 @@ impl ScatterSpec {
                 key_mask,
                 cols: inline_cols,
                 l2_cols,
+                fast_plan,
             }),
         }
     }
@@ -3635,5 +3861,248 @@ impl ResolvedScatterCol {
             }
             _ => unreachable!("mismatched ResolvedScatterCol and TypedScatterCol"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::Field;
+
+    use super::*;
+
+    /// Verifies that [`InlinePayloadSpec::update_group_words`] matches
+    /// [`InlinePayloadSpec::update_group_words_generic`] bit-for-bit across all
+    /// `raw_words` and compiles to the expected [`InlineFastPlan`].
+    fn verify_fast_vs_generic(
+        aggs: &[AggKind],
+        agg_bounds: &[Option<(i64, i64)>],
+        raw_words: &[u128],
+        expected_plan_check: impl Fn(InlineFastPlan),
+    ) {
+        let key_field = Arc::new(Field::new("k", DataType::Int32, false));
+        let key_cols = vec![(0usize, key_field)];
+        let mut layout = KeyLayout::FixedU64(
+            FixedKeySchema::try_new(&[(0, DataType::Int32, false)], 64, false)
+                .expect("FixedU64 schema"),
+        );
+        let scatter_spec = ScatterSpec::build_with_inline(aggs, agg_bounds, &key_cols, &mut layout);
+        let inline = scatter_spec
+            .inline_payload
+            .as_ref()
+            .expect("inline payload must activate");
+        expected_plan_check(inline.fast_plan);
+
+        let word_layout = AccWordLayout::new(aggs);
+        let mut fast_words = Vec::new();
+        let mut generic_words = Vec::new();
+        word_layout.init_group(&mut fast_words, aggs);
+        word_layout.init_group(&mut generic_words, aggs);
+
+        for &raw in raw_words {
+            inline.update_group_words(
+                &mut fast_words,
+                raw,
+                aggs,
+                &scatter_spec.agg_to_col,
+                &word_layout,
+            );
+            inline.update_group_words_generic(
+                &mut generic_words,
+                raw,
+                aggs,
+                &scatter_spec.agg_to_col,
+                &word_layout,
+            );
+        }
+        assert_eq!(
+            fast_words, generic_words,
+            "fast plan words must match generic words bit-for-bit"
+        );
+    }
+
+    /// Verifies `CountStarSumI64Avg` fast-plan bit-for-bit parity with the
+    /// generic path for narrowed signed negatives, reversed aggregate order,
+    /// and IEEE `f32` payloads.
+    #[test]
+    fn inline_fast_plan_count_star_sum_avg_parity_with_signed_negatives() {
+        let aggs = vec![
+            AggKind::CountStar,
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int32,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+            AggKind::Avg {
+                proj_col: 2,
+                input_type: DataType::Int32,
+                input_nullable: false,
+            },
+        ];
+        // Narrow Sum to I8 (at bit 32) and Avg to I16 (at bit 40).
+        let bounds = vec![None, Some((-128, 127)), Some((-32_768, 32_767))];
+        let samples: &[(i8, i16)] = &[
+            (i8::MIN, i16::MIN),
+            (-42, -1000),
+            (0, 0),
+            (17, 1920),
+            (i8::MAX, i16::MAX),
+        ];
+        let words: Vec<u128> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, a))| {
+                (i as u128)
+                    | (u128::from(s.cast_unsigned()) << 32)
+                    | (u128::from(a.cast_unsigned()) << 40)
+            })
+            .collect();
+        verify_fast_vs_generic(&aggs, &bounds, &words, |plan| {
+            assert!(matches!(
+                plan,
+                InlineFastPlan::CountStarSumI64Avg {
+                    sum_kind: InlineValKind::I8,
+                    avg_kind: InlineValKind::I16,
+                    ..
+                }
+            ));
+        });
+
+        // Reversed aggregate order (`Avg, Sum, CountStar`) with I32 + F32 IEEE bits.
+        let aggs_rev = vec![
+            AggKind::Avg {
+                proj_col: 2,
+                input_type: DataType::Float32,
+                input_nullable: false,
+            },
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int32,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+            AggKind::CountStar,
+        ];
+        let float_samples: &[(f32, i32)] = &[(-0.5, -100_000), (0.0, 0), (3.25, 250_000)];
+        let words_rev: Vec<u128> = float_samples
+            .iter()
+            .enumerate()
+            .map(|(i, &(f, s))| {
+                (i as u128)
+                    | (u128::from(f.to_bits()) << 32)
+                    | (u128::from(s.cast_unsigned()) << 64)
+            })
+            .collect();
+        verify_fast_vs_generic(&aggs_rev, &[None, None, None], &words_rev, |plan| {
+            assert!(matches!(
+                plan,
+                InlineFastPlan::CountStarSumI64Avg {
+                    sum_kind: InlineValKind::I32,
+                    avg_kind: InlineValKind::F32,
+                    ..
+                }
+            ));
+        });
+    }
+
+    /// Verifies `CountStarSumI64`, `CountStarAvg`, `SumI64Only`, and `Generic`
+    /// fallback parity against the generic inline update path.
+    #[test]
+    fn inline_fast_plan_count_sum_count_avg_sum_only_and_generic_parity() {
+        // 1. CountStarSumI64
+        let aggs_cs = vec![
+            AggKind::CountStar,
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::Int64,
+                output_type: DataType::Int64,
+                input_nullable: false,
+            },
+        ];
+        let words_i64: Vec<u128> = [-9_000_000_000i64, 0, 123_456_789]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u128) | (u128::from(v.cast_unsigned()) << 32))
+            .collect();
+        verify_fast_vs_generic(&aggs_cs, &[None, None], &words_i64, |plan| {
+            assert!(matches!(
+                plan,
+                InlineFastPlan::CountStarSumI64 {
+                    sum_kind: InlineValKind::I64,
+                    ..
+                }
+            ));
+        });
+
+        // 2. CountStarAvg
+        let aggs_ca = vec![
+            AggKind::CountStar,
+            AggKind::Avg {
+                proj_col: 1,
+                input_type: DataType::Float64,
+                input_nullable: false,
+            },
+        ];
+        let words_f64: Vec<u128> = [-12.5f64, 0.25, 999.75]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u128) | (u128::from(v.to_bits()) << 32))
+            .collect();
+        verify_fast_vs_generic(&aggs_ca, &[None, None], &words_f64, |plan| {
+            assert!(matches!(
+                plan,
+                InlineFastPlan::CountStarAvg {
+                    avg_kind: InlineValKind::F64,
+                    ..
+                }
+            ));
+        });
+
+        // 3. SumI64Only
+        let aggs_s = vec![AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int16,
+            output_type: DataType::Int64,
+            input_nullable: false,
+        }];
+        let words_i16: Vec<u128> = [i16::MIN, -1, 0, 42, i16::MAX]
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as u128) | (u128::from(v.cast_unsigned()) << 32))
+            .collect();
+        verify_fast_vs_generic(&aggs_s, &[None], &words_i16, |plan| {
+            assert!(matches!(
+                plan,
+                InlineFastPlan::SumI64Only {
+                    sum_kind: InlineValKind::I16,
+                    ..
+                }
+            ));
+        });
+
+        // 4. Generic fallback (UInt64 SUM + MIN)
+        let aggs_gen = vec![
+            AggKind::Sum {
+                proj_col: 1,
+                input_type: DataType::UInt32,
+                output_type: DataType::UInt64,
+                input_nullable: false,
+            },
+            AggKind::Min {
+                proj_col: 2,
+                data_type: DataType::Int32,
+                input_nullable: false,
+            },
+        ];
+        let words_gen: Vec<u128> = [(10u32, -50i32), (u32::MAX, -100), (0, 25)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(u, m))| {
+                (i as u128) | (u128::from(u) << 32) | (u128::from(m.cast_unsigned()) << 64)
+            })
+            .collect();
+        verify_fast_vs_generic(&aggs_gen, &[None, None], &words_gen, |plan| {
+            assert_eq!(plan, InlineFastPlan::Generic);
+        });
     }
 }

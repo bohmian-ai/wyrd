@@ -29,8 +29,8 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use self::radix::{
-    DistinctBucketList, RadixScatterDst, RadixScatterInput, scatter_into_owned_buckets,
-    scatter_into_radix_buckets_in_place,
+    DistinctBucketList, RadixScatterDst, RadixScatterInput, ScatteredSlice, scatter_into_flat_slab,
+    scatter_into_owned_buckets, scatter_into_radix_buckets_in_place, scatter_slice_into_flat_slab,
 };
 use self::table::{MergeScratch, MergeTable};
 use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
@@ -42,7 +42,7 @@ use super::memory::{IngestReservationPool, TrackedReservation};
 use super::output::build_output_batches;
 use super::partitions::{
     EmptyStrPartitions, FlushedPart, IngestOutput, IngestPartitions, NUM_PARTITIONS,
-    PartitionInput, PartitionScatter, PartitionSlot, RadixSplitSpec,
+    PartitionInput, PartitionSlot, RadixSplitSpec,
 };
 use super::top_k::{BorrowedSortVal, StreamingTopK, TopKSpec};
 use super::unordered_limit::emit_locked_results;
@@ -52,22 +52,22 @@ use super::unordered_limit::emit_locked_results;
 pub(crate) const MERGE_DIRECT_THRESHOLD: usize = 32_768;
 
 /// Row threshold above which a zero-column (`cols.is_empty()`) merge partition
-/// splits into `128` L2-resident leaves instead of `64`.
+/// uses a 2-level `16 -> 8` (128-leaf, 16-TLB-entry) flat-slab radix split
+/// instead of 1-pass `64`-way.
 pub(crate) const MERGE_LEAF_128_THRESHOLD: usize = 1_500_000;
 
 /// Row threshold above which a merge partition uses an adaptive 2-pass
-/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `128/64/32`
+/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `64/32`
 /// so extreme-cardinality single partitions stay L2-resident and never suffer
-/// 64-stream DTLB thrash.
+/// DTLB thrash.
 pub(crate) const MERGE_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
 
-/// Adaptive 1-pass sub-bucket fanout for high-volume zero-column scatter specs
-/// (`cols.is_empty()` and `total_rows > MERGE_LEAF_128_THRESHOLD`): `128`
-/// L2-resident leaves.
-pub(crate) const MERGE_SUB_BUCKETS_KEY_ONLY_LARGE: usize = 128;
+/// Pass-2 radix fanout for the 2-level `16 -> 8` (128-leaf) zero-column split
+/// (`total_rows > MERGE_LEAF_128_THRESHOLD` and `<= MERGE_TWO_LEVEL_THRESHOLD`).
+const MERGE_TWO_LEVEL_128_PASS2_FANOUT: usize = 8;
 
 /// Adaptive 1-pass sub-bucket fanout for narrow scatter specs (`<= 2` cols):
-/// `64` L2-resident sub-buckets.
+/// `64` L2-resident sub-buckets (strictly within L1 DTLB capacity).
 pub(crate) const MERGE_SUB_BUCKETS_NARROW: usize = 64;
 
 /// Adaptive 1-pass sub-bucket fanout for wide scatter specs (`> 2` cols).
@@ -557,7 +557,11 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
     /// decoding, or batch construction fails.
     fn process_leaf(
         &mut self,
-        bucket: (&FlushedPart<K>, &PartitionScatter<K>, DistinctBucketList<K>),
+        bucket: (
+            &FlushedPart<K>,
+            ScatteredSlice<'_, K>,
+            DistinctBucketList<K>,
+        ),
         row_scratch: &mut Vec<AccSlot>,
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
@@ -577,7 +581,7 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
             output_schema,
             ..
         } = *ctx;
-        if flushed.keys.is_empty() && scattered.keys.is_empty() && distinct.is_empty() {
+        if flushed.keys.is_empty() && scattered.is_empty() && distinct.is_empty() {
             return Ok(());
         }
         self.table.clear();
@@ -588,8 +592,8 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
             self.table
                 .merge_flushed_chunk(flushed, ctx, tracked, merge_base, &mut prev_alloc)?;
         }
-        if !scattered.keys.is_empty() {
-            self.table.merge_scattered_chunk(
+        if !scattered.is_empty() {
+            self.table.merge_scattered_slice(
                 scattered,
                 ctx,
                 tracked,
@@ -865,8 +869,99 @@ fn execute_merge_partition_inner<K: GroupKey>(
         }
     }
 
-    if total_rows > thresholds.two_level {
-        // Adaptive 2-pass `16 -> 16` radix split (256 leaf buckets, 16 TLB entries/pass):
+    let use_two_level = total_rows > thresholds.two_level
+        || (scatter_spec.cols.is_empty() && total_rows > thresholds.leaf_128);
+    if use_two_level && scatter_spec.cols.is_empty() {
+        // 2-level zero-column flat-slab radix split (`16 -> 8` = 128 leaves above
+        // `thresholds.leaf_128`, or `16 -> 16` = 256 leaves above `thresholds.two_level`):
+        // each pass touches <= 16 streams (100% L1 DTLB resident) with 1 contiguous slab.
+        let pass2_fanout = if total_rows > thresholds.two_level {
+            MERGE_TWO_LEVEL_FANOUT
+        } else {
+            MERGE_TWO_LEVEL_128_PASS2_FANOUT
+        };
+        let topk_init = executor.topk_bytes();
+        let mut mid = scatter_into_flat_slab(
+            RadixScatterInput {
+                flushed: inp.flushed,
+                scattered: inp.scattered,
+                distinct: inp.distinct,
+                spec: RadixSplitSpec {
+                    num_buckets: MERGE_TWO_LEVEL_FANOUT,
+                    shift: MERGE_RADIX_SHIFT,
+                },
+                base_bytes: topk_init.saturating_add(scratch.allocated_bytes()),
+                release_ingest: true,
+            },
+            ctx,
+            tracked,
+        )?;
+        let mut mid_retained = mid.total_bytes;
+        for m in 0..MERGE_TWO_LEVEL_FANOUT {
+            let mid_fl = std::mem::replace(
+                &mut mid.flushed[m],
+                FlushedPart {
+                    keys: Vec::new(),
+                    accs: Vec::new(),
+                },
+            );
+            let mid_dist = std::mem::take(&mut mid.distinct[m]);
+            let mid_sc = mid.slab.bucket(m);
+            let mid_fl_bytes = mid_fl.allocated_bytes();
+            let mid_dist_bytes: usize = mid_dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+            if mid_fl.keys.is_empty() && mid_sc.is_empty() && mid_dist.is_empty() {
+                mid_retained =
+                    mid_retained.saturating_sub(mid_fl_bytes.saturating_add(mid_dist_bytes));
+                continue;
+            }
+            let topk_bytes = executor.topk_bytes();
+            let pass2_base = mid_retained
+                .saturating_add(executor.table.allocated_bytes())
+                .saturating_add(scratch.allocated_bytes())
+                .saturating_add(topk_bytes);
+            let mut leaf = scatter_slice_into_flat_slab(
+                Some(mid_fl),
+                mid_sc,
+                mid_dist,
+                RadixSplitSpec {
+                    num_buckets: pass2_fanout,
+                    shift: MERGE_PASS2_SHIFT,
+                },
+                pass2_base,
+                ctx,
+                tracked,
+            )?;
+            mid_retained = mid_retained.saturating_sub(mid_fl_bytes.saturating_add(mid_dist_bytes));
+            let mut leaf_retained = leaf.total_bytes;
+            tracked.sync(
+                mid_retained
+                    .saturating_add(leaf_retained)
+                    .saturating_add(executor.table.allocated_bytes())
+                    .saturating_add(scratch.allocated_bytes())
+                    .saturating_add(topk_bytes),
+            )?;
+            for (b, dist) in leaf.distinct.into_iter().enumerate() {
+                let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+                let retained = mid_retained
+                    .saturating_add(leaf_retained)
+                    .saturating_add(scratch.allocated_bytes());
+                executor.process_leaf(
+                    (&leaf.flushed[b], leaf.slab.bucket(b), dist),
+                    &mut scratch.row_scratch,
+                    ctx,
+                    tracked,
+                    retained,
+                    (key_sort_val, decode_keys),
+                )?;
+                leaf.flushed[b].clear();
+                leaf_retained = leaf_retained.saturating_sub(this_dist_bytes);
+            }
+            drop(leaf.flushed);
+            drop(leaf.slab);
+        }
+        drop(mid);
+    } else if use_two_level {
+        // Adaptive 2-pass `16 -> 16` columnar radix split (256 leaf buckets, 16 TLB entries/pass):
         // Pass 1 scatters by `(h >> MERGE_RADIX_SHIFT) & 15`, stream-freeing ingest chunks.
         let topk_init = executor.topk_bytes();
         let (mid_buckets, mut mid_bytes) = scatter_into_owned_buckets(
@@ -935,7 +1030,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 let leaf_bytes_this = leaf.allocated_bytes();
                 let retained = outer_bytes.saturating_add(scratch.allocated_bytes());
                 executor.process_leaf(
-                    (&leaf.flushed, &leaf.scattered, leaf.distinct),
+                    (
+                        &leaf.flushed,
+                        ScatteredSlice::from_scatter(&leaf.scattered),
+                        leaf.distinct,
+                    ),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -947,12 +1046,45 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 outer_bytes = outer_bytes.saturating_sub(leaf_bytes_this);
             }
         }
+    } else if scatter_spec.cols.is_empty() {
+        // 1-pass L2-resident 64-way contiguous flat-slab scatter (1 allocation, zero reallocs).
+        let topk_init = executor.topk_bytes();
+        let mut flat = scatter_into_flat_slab(
+            RadixScatterInput {
+                flushed: inp.flushed,
+                scattered: inp.scattered,
+                distinct: inp.distinct,
+                spec: RadixSplitSpec {
+                    num_buckets: MERGE_SUB_BUCKETS_NARROW,
+                    shift: MERGE_RADIX_SHIFT,
+                },
+                base_bytes: topk_init.saturating_add(scratch.allocated_bytes()),
+                release_ingest: true,
+            },
+            ctx,
+            tracked,
+        )?;
+        let mut flat_retained = flat.total_bytes;
+        for (sb, dist) in flat.distinct.into_iter().enumerate() {
+            let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+            let retained = flat_retained.saturating_add(scratch.allocated_bytes());
+            executor.process_leaf(
+                (&flat.flushed[sb], flat.slab.bucket(sb), dist),
+                &mut scratch.row_scratch,
+                ctx,
+                tracked,
+                retained,
+                (key_sort_val, decode_keys),
+            )?;
+            flat.flushed[sb].clear();
+            flat_retained = flat_retained.saturating_sub(this_dist_bytes);
+        }
+        drop(flat.flushed);
+        drop(flat.slab);
     } else {
-        // 1-pass L2-resident 128/64/32-way sub-buckets reusing `scratch.sb_flushed`
-        // and `scratch.sb_scattered` across partitions (zero per-partition alloc/free).
-        let num_sb = if scatter_spec.cols.is_empty() && total_rows > thresholds.leaf_128 {
-            MERGE_SUB_BUCKETS_KEY_ONLY_LARGE
-        } else if scatter_spec.num_cols() <= 2 {
+        // 1-pass L2-resident 64/32-way columnar sub-buckets reusing `scratch.sb_flushed`
+        // and `scratch.sb_scattered` across partitions (capped at 64 for L1 DTLB residency).
+        let num_sb = if scatter_spec.num_cols() <= 2 {
             MERGE_SUB_BUCKETS_NARROW
         } else {
             MERGE_SUB_BUCKETS_WIDE
@@ -992,7 +1124,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
             let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
             let retained = scratch.allocated_bytes().saturating_add(dist_bytes);
             let fl = &scratch.sb_flushed[sb];
-            let sp = &scratch.sb_scattered[sb];
+            let sp = ScatteredSlice::from_scatter(&scratch.sb_scattered[sb]);
             executor.process_leaf(
                 (fl, sp, dist),
                 &mut scratch.row_scratch,

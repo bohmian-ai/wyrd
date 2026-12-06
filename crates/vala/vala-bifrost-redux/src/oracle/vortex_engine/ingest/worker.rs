@@ -345,7 +345,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 return;
             }
         }
-        if part.keys.len() == part.keys.capacity() {
+        if part.keys.len() == part.keys.capacity()
+            || (!part.keys.is_empty() && part.run_lens.is_empty())
+        {
             self.roll_scatter_block(p, 1, true);
         }
         let part = &mut self.scatter_parts[p];
@@ -354,11 +356,13 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Appends a non-RLE burst of `keys` to partition `p`, rolling the active
-    /// scatter block if needed without allocating `run_lens`.
+    /// scatter block if needed (or if the active block holds RLE `run_lens`)
+    /// without allocating `run_lens`.
     #[inline]
     pub(crate) fn push_scatter_keys_burst(&mut self, p: usize, keys: &[K]) {
-        if self.scatter_parts[p].keys.len().saturating_add(keys.len())
-            > self.scatter_parts[p].keys.capacity()
+        let cur = &self.scatter_parts[p];
+        if !cur.run_lens.is_empty()
+            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity()
         {
             self.roll_scatter_block(p, keys.len(), false);
         }
@@ -366,11 +370,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Appends an RLE burst of `(keys, run_lens)` to partition `p`, rolling
-    /// the active scatter block if needed.
+    /// the active scatter block if needed (or if the active block is non-RLE).
     #[inline]
     pub(crate) fn push_scatter_rle_burst(&mut self, p: usize, keys: &[K], run_lens: &[u16]) {
-        if self.scatter_parts[p].keys.len().saturating_add(keys.len())
-            > self.scatter_parts[p].keys.capacity()
+        let cur = &self.scatter_parts[p];
+        if (!cur.keys.is_empty() && cur.run_lens.is_empty())
+            || cur.keys.len().saturating_add(keys.len()) > cur.keys.capacity()
         {
             self.roll_scatter_block(p, keys.len(), true);
         }
@@ -408,12 +413,14 @@ impl<K: GroupKey> WorkerKeyState<K> {
     }
 
     /// Ensures partition `p`'s active scatter block has room for at least `needed`
-    /// additional rows without reallocating, archiving the previous block into
-    /// `completed_scatter_parts[p]` when full.
+    /// additional rows without reallocating and matches `with_rle` mode, archiving
+    /// the previous block into `completed_scatter_parts[p]` when full or switching
+    /// between RLE and non-RLE scatter.
     #[inline]
     fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) {
         let cur = &mut self.scatter_parts[p];
-        if cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
+        let mode_mismatch = !cur.keys.is_empty() && (cur.run_lens.is_empty() == with_rle);
+        if mode_mismatch || cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
             let cap = SCATTER_BLOCK_CAP.max(needed);
             let fresh = PartitionScatter::with_capacity_like(cur, cap, with_rle);
             let prev = std::mem::replace(cur, fresh);

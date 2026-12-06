@@ -7,7 +7,9 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 
-use super::super::agg_state::{AccSlot, AccWordLayout, AggKind, ScatterSpec};
+use super::super::agg_state::{
+    AccSlot, AccWordLayout, AggKind, InlineFastPlan, InlinePayloadSpec, ScatterSpec,
+};
 use super::super::count_distinct::{DISTINCT_PARALLEL_THRESHOLD, DistinctPartitionChunks};
 use super::super::german_str::{StrStore, table_hash};
 use super::super::having::matches_all_having;
@@ -17,7 +19,7 @@ use super::super::output::build_output_batches;
 use super::super::partitions::{FlushedPart, NUM_PARTITIONS, PartitionScatter};
 use super::super::top_k::{BorrowedSortVal, StreamingTopK};
 use super::MergeContext;
-use super::radix::estimate_sb_bytes;
+use super::radix::{ScatteredSlice, estimate_sb_bytes};
 
 /// Software prefetch lookahead distance for merge hash probes.
 const PREFETCH_DIST: usize = 8;
@@ -296,10 +298,8 @@ impl<K: GroupKey> MergeTable<K> {
         }
     }
 
-    /// Merges one raw [`PartitionScatter`] into `self` using inline-payload
-    /// register extraction (when `scatter_spec.inline_payload` is active),
-    /// inline 1-word updates for single-`CountStar`, or inline row-wise
-    /// [`AccWordLayout::update_from_scatter`] right after `probe_or_insert`.
+    /// Merges one raw [`PartitionScatter`] into `self` by borrowing it as a
+    /// [`ScatteredSlice`].
     ///
     /// # Errors
     ///
@@ -313,38 +313,175 @@ impl<K: GroupKey> MergeTable<K> {
         base_bytes: usize,
         prev_alloc: &mut usize,
     ) -> DataFusionResult<()> {
+        self.merge_scattered_slice(
+            ScatteredSlice::from_scatter(sp),
+            ctx,
+            tracked,
+            base_bytes,
+            prev_alloc,
+        )
+    }
+
+    /// Merges inline-payload keys into `self` with [`InlineFastPlan`] dispatch
+    /// hoisted strictly outside the hot row loop so specialized plans execute
+    /// straight-line register bit-extracts and adds with zero per-row `AggKind`
+    /// or `DataType` branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
+    /// reservation hits the task memory pool limit.
+    fn merge_scattered_inline(
+        &mut self,
+        keys: &[K],
+        inline: &InlinePayloadSpec,
+        ctx: &MergeContext<'_>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        prev_alloc: &mut usize,
+    ) -> DataFusionResult<()> {
+        let stride = self.word_layout.stride;
+        match inline.fast_plan {
+            InlineFastPlan::CountStarSumI64Avg {
+                count_off,
+                sum_off,
+                sum_shift,
+                sum_kind,
+                avg_sum_off,
+                avg_shift,
+                avg_kind,
+            } => self.probe_and_update_stream(
+                (keys, inline.key_mask),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, _, slot, i| {
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    let raw = keys[i].as_u128_raw();
+                    gw[count_off] = gw[count_off].wrapping_add(1);
+                    let sv = sum_kind.extract_i64(raw, sum_shift);
+                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                    gw[sum_off + 1] = 1;
+                    let av = avg_kind.extract_f64(raw, avg_shift);
+                    gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
+                },
+            ),
+            InlineFastPlan::CountStarSumI64 {
+                count_off,
+                sum_off,
+                sum_shift,
+                sum_kind,
+            } => self.probe_and_update_stream(
+                (keys, inline.key_mask),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, _, slot, i| {
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    let raw = keys[i].as_u128_raw();
+                    gw[count_off] = gw[count_off].wrapping_add(1);
+                    let sv = sum_kind.extract_i64(raw, sum_shift);
+                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                    gw[sum_off + 1] = 1;
+                },
+            ),
+            InlineFastPlan::CountStarAvg {
+                count_off,
+                avg_sum_off,
+                avg_shift,
+                avg_kind,
+            } => self.probe_and_update_stream(
+                (keys, inline.key_mask),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, _, slot, i| {
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    let raw = keys[i].as_u128_raw();
+                    gw[count_off] = gw[count_off].wrapping_add(1);
+                    let av = avg_kind.extract_f64(raw, avg_shift);
+                    gw[avg_sum_off] = (f64::from_bits(gw[avg_sum_off]) + av).to_bits();
+                },
+            ),
+            InlineFastPlan::SumI64Only {
+                sum_off,
+                sum_shift,
+                sum_kind,
+            } => self.probe_and_update_stream(
+                (keys, inline.key_mask),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, _, slot, i| {
+                    let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                    let raw = keys[i].as_u128_raw();
+                    let sv = sum_kind.extract_i64(raw, sum_shift);
+                    gw[sum_off] = gw[sum_off].cast_signed().wrapping_add(sv).cast_unsigned();
+                    gw[sum_off + 1] = 1;
+                },
+            ),
+            InlineFastPlan::Generic => {
+                let aggs = ctx.aggs;
+                let agg_to_col = &ctx.scatter_spec.agg_to_col;
+                let num_aggs = aggs.len();
+                self.probe_and_update_stream(
+                    (keys, inline.key_mask),
+                    ctx,
+                    tracked,
+                    base_bytes,
+                    prev_alloc,
+                    |acc_words, word_layout, slot, i| {
+                        if num_aggs > 0 {
+                            let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                            let raw = keys[i].as_u128_raw();
+                            inline.update_group_words_generic(
+                                gw,
+                                raw,
+                                aggs,
+                                agg_to_col,
+                                word_layout,
+                            );
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    /// Merges one borrowed [`ScatteredSlice`] into `self` using inline-payload
+    /// register extraction (when `scatter_spec.inline_payload` is active),
+    /// inline 1-word updates for single-`CountStar`, or inline row-wise
+    /// [`AccWordLayout::update_from_scatter`] right after `probe_or_insert`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if incremental memory
+    /// reservation hits the task memory pool limit.
+    pub(crate) fn merge_scattered_slice(
+        &mut self,
+        sp: ScatteredSlice<'_, K>,
+        ctx: &MergeContext<'_>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        prev_alloc: &mut usize,
+    ) -> DataFusionResult<()> {
         let aggs = ctx.aggs;
         let scatter_spec = ctx.scatter_spec;
         let store = ctx.store;
         let num_aggs = aggs.len();
         if let Some(inline) = &scatter_spec.inline_payload {
-            return self.probe_and_update_stream(
-                (&sp.keys, inline.key_mask),
-                ctx,
-                tracked,
-                base_bytes,
-                prev_alloc,
-                |acc_words, word_layout, slot, i| {
-                    if num_aggs > 0 {
-                        let stride = word_layout.stride;
-                        let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
-                        let raw = sp.keys[i].as_u128_raw();
-                        inline.update_group_words(
-                            gw,
-                            raw,
-                            aggs,
-                            &scatter_spec.agg_to_col,
-                            word_layout,
-                        );
-                    }
-                },
-            );
+            return self
+                .merge_scattered_inline(sp.keys, inline, ctx, tracked, base_bytes, prev_alloc);
         }
         let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         let has_rle = !sp.run_lens.is_empty();
         if is_single_count_star {
             self.probe_and_update_stream(
-                (&sp.keys, u128::MAX),
+                (sp.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -360,7 +497,7 @@ impl<K: GroupKey> MergeTable<K> {
             )
         } else {
             self.probe_and_update_stream(
-                (&sp.keys, u128::MAX),
+                (sp.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,

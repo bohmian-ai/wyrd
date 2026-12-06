@@ -48,8 +48,8 @@ pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 pub(crate) use self::locked::LockedAggState;
 use self::worker::FixedIntKey;
-pub(crate) use self::worker::IngestRleSwwcStage;
 #[cfg(test)]
+pub(crate) use self::worker::IngestRleSwwcStage;
 pub(crate) use self::worker::IngestSwwcStage;
 pub(crate) use self::worker::WorkerKeyState;
 
@@ -1479,20 +1479,19 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
     let fast_empty = cached.fast_empty_str_code();
     let off = dict.offset;
     if main.is_scattered() && es.is_scattered() {
-        let store = StrStore::single(local_dicts, arena.as_slice());
-        let mut main_stage = IngestRleSwwcStage::<(u128, HashedGermanStr)>::new();
-        let mut es_stage = IngestRleSwwcStage::<E>::new();
+        let mut main_stage = IngestSwwcStage::<(u128, HashedGermanStr)>::new();
+        let mut es_stage = IngestSwwcStage::<E>::new();
         if dict.codes_validity.all_true() {
             if let Some(empty_code) = fast_empty {
                 visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                     let fixed = fixed_keys[r];
                     if code == empty_code {
                         let ek = E::from_u128_word(fixed);
-                        es_stage.push(ek, ek.hash_fixed(), &store, es);
+                        es_stage.push(ek, ek.hash_fixed(), es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, main);
                     }
                 })?;
             } else {
@@ -1500,11 +1499,11 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                     let fixed = fixed_keys[r];
                     if cached.is_empty_str_code(code) {
                         let ek = E::from_u128_word(fixed);
-                        es_stage.push(ek, ek.hash_fixed(), &store, es);
+                        es_stage.push(ek, ek.hash_fixed(), es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, main);
                     }
                 })?;
             }
@@ -1514,18 +1513,17 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 if dict.codes_validity.value(off + r) {
                     if cached.is_empty_str_code(code) {
                         let ek = E::from_u128_word(fixed);
-                        es_stage.push(ek, ek.hash_fixed(), &store, es);
+                        es_stage.push(ek, ek.hash_fixed(), es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, main);
                     }
                 } else {
                     let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
                     main_stage.push(
                         (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
                         h,
-                        &store,
                         main,
                     );
                 }
@@ -1615,16 +1613,15 @@ fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
     str_keys: &[(GermanStr, u64)],
 ) {
     if main.is_scattered() && es.is_scattered() {
-        let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
-        let mut main_stage = IngestRleSwwcStage::<(u128, HashedGermanStr)>::new();
-        let mut es_stage = IngestRleSwwcStage::<E>::new();
+        let mut main_stage = IngestSwwcStage::<(u128, HashedGermanStr)>::new();
+        let mut es_stage = IngestSwwcStage::<E>::new();
         for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
             if gs.is_empty_non_null() {
                 let ek = E::from_u128_word(fixed);
-                es_stage.push(ek, ek.hash_fixed(), &store, es);
+                es_stage.push(ek, ek.hash_fixed(), es);
             } else {
                 let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
+                main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, main);
             }
         }
         main_stage.flush(main);

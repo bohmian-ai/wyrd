@@ -92,7 +92,8 @@ use crate::oracle::telemetry::laned_vortex_runtime;
 use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session, storage_schema,
+    BifrostVortexWriter, SHARED_ONPAIR_TRAINING_BYTES, SharedOnPairParsers, VortexSeal,
+    VortexWriterOptions, bifrost_session, storage_schema,
 };
 
 use super::identity::ForgeOutputIdentity;
@@ -119,6 +120,18 @@ const MEDIUM_TARGET_SUB_BATCH_ROWS: usize = 4_096;
 /// matching `DataFusion`'s default 8,192-row batch size and Vortex's default
 /// row block size to avoid redundant slicing overhead.
 const LARGE_TARGET_SUB_BATCH_ROWS: usize = 8_192;
+
+/// Maximum evenly-strided input files sampled across a compaction plan when
+/// pre-training shared [`SharedOnPairParsers`] dictionaries.
+const ONPAIR_STRATIFIED_MAX_FILES: usize = 64;
+
+/// Maximum leading rows projected from each sampled input file during
+/// stratified OnPair dictionary pre-training.
+const ONPAIR_STRATIFIED_ROWS_PER_FILE: u64 = 256;
+
+/// Floor on per-column bytes collected from each sampled input file (`4 KiB`)
+/// so a 64-file sample yields up to `256 KiB` total per UTF-8 column.
+const ONPAIR_STRATIFIED_MIN_BYTES_PER_FILE: usize = 4 * 1024;
 
 /// Small-target threshold (`1 MiB`) below which compact row blocks and small
 /// sub-batch slicing are used.
@@ -504,6 +517,16 @@ async fn rewrite_vortex_plan_inner(
         .then_some(SMALL_TARGET_SUB_BATCH_ROWS);
     let upload_concurrency = if writer_parallelism == 1 { 4 } else { 2 };
 
+    let shared_onpair_parsers = pretrain_shared_onpair_parsers(
+        params.table.file_io(),
+        &params.plan.file_group.data_files,
+        &physical_schema,
+        params.tenant,
+        admitted_parallelism.clamp(1, 8),
+        &local_cancel,
+    )
+    .await;
+
     let bridge = ledger.writer_bridge();
     let mut worker_futs = Vec::with_capacity(streams.len());
     for stream in streams {
@@ -541,6 +564,7 @@ async fn rewrite_vortex_plan_inner(
             tenant: params.tenant,
             cancel: local_cancel.clone(),
             variant_layout: Arc::clone(&variant_layout),
+            shared_onpair_parsers: Arc::clone(&shared_onpair_parsers),
             #[cfg(test)]
             test_metrics: test_metrics.clone(),
         };
@@ -640,6 +664,9 @@ struct VortexWriterWorkerConfig {
     cancel: CancellationToken,
     /// Combined Variant shredding layout derived from all source Vortex footers.
     variant_layout: Arc<CombinedVariantLayout>,
+    /// Stratified pre-trained OnPair parsers shared across every UTF-8 column
+    /// chunk and output file emitted by this compaction job.
+    shared_onpair_parsers: Arc<SharedOnPairParsers>,
     /// Optional test-owned per-rewrite metrics for active/peak open writers.
     #[cfg(test)]
     test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
@@ -893,7 +920,7 @@ async fn run_vortex_writer_worker(
                                 bloom_columns: &cfg.bloom_columns,
                                 row_block_size: cfg.row_block_size,
                                 compression_preset: None,
-                                shared_onpair_parsers: None,
+                                shared_onpair_parsers: Some(Arc::clone(&cfg.shared_onpair_parsers)),
                             },
                         ) {
                             Ok(opened) => opened,
@@ -2190,6 +2217,413 @@ fn vortex_array_to_batch(
     let struct_array = arrow_array.as_struct();
     RecordBatch::try_new(Arc::clone(sealed_schema), struct_array.columns().to_vec())
         .map_err(Into::into)
+}
+
+/// One top-level UTF-8 column in the compaction target schema eligible for
+/// stratified [`SharedOnPairParsers`] pre-training.
+struct Utf8SampleTarget {
+    /// Target column name used as the key in [`SharedOnPairParsers`].
+    target_name: String,
+    /// Optional Iceberg `PARQUET:field_id` used to match renamed source fields.
+    field_id: Option<String>,
+}
+
+/// Returns up to `max_files` evenly-strided indices spanning `0..total`
+/// (inclusive of the first and last file when `total > max_files >= 2`).
+fn stratified_file_indices(total: usize, max_files: usize) -> Vec<usize> {
+    if total == 0 || max_files == 0 {
+        return Vec::new();
+    }
+    if total <= max_files {
+        return (0..total).collect();
+    }
+    if max_files == 1 {
+        return vec![0];
+    }
+    (0..max_files)
+        .map(|i| i * (total - 1) / (max_files - 1))
+        .collect()
+}
+
+/// Appends non-empty string values from `column` into `out` while strictly
+/// enforcing `total_bytes <= byte_cap` before allocating each copy so
+/// oversized strings can never bypass the budget.
+fn collect_utf8_samples(
+    column: &arrow::array::ArrayRef,
+    data_type: &DataType,
+    out: &mut Vec<String>,
+    total_bytes: &mut usize,
+    byte_cap: usize,
+) {
+    use arrow::array::{Array as _, GenericStringArray, StringViewArray};
+
+    if *total_bytes >= byte_cap {
+        return;
+    }
+    match data_type {
+        DataType::Utf8 => {
+            if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i32>>() {
+                for row in 0..arr.len() {
+                    if !arr.is_null(row) {
+                        let val = arr.value(row);
+                        let remaining = byte_cap.saturating_sub(*total_bytes);
+                        if val.is_empty() || val.len() > remaining {
+                            continue;
+                        }
+                        *total_bytes = total_bytes.saturating_add(val.len());
+                        out.push(val.to_owned());
+                        if *total_bytes >= byte_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        DataType::LargeUtf8 => {
+            if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i64>>() {
+                for row in 0..arr.len() {
+                    if !arr.is_null(row) {
+                        let val = arr.value(row);
+                        let remaining = byte_cap.saturating_sub(*total_bytes);
+                        if val.is_empty() || val.len() > remaining {
+                            continue;
+                        }
+                        *total_bytes = total_bytes.saturating_add(val.len());
+                        out.push(val.to_owned());
+                        if *total_bytes >= byte_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        DataType::Utf8View => {
+            if let Some(arr) = column.as_any().downcast_ref::<StringViewArray>() {
+                for row in 0..arr.len() {
+                    if !arr.is_null(row) {
+                        let val = arr.value(row);
+                        let remaining = byte_cap.saturating_sub(*total_bytes);
+                        if val.is_empty() || val.len() > remaining {
+                            continue;
+                        }
+                        *total_bytes = total_bytes.saturating_add(val.len());
+                        out.push(val.to_owned());
+                        if *total_bytes >= byte_cap {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Coordinates and byte cap for one file's stratified OnPair sample window.
+#[derive(Clone, Copy)]
+struct SampleWindow {
+    /// Zero-based index of this file within the stratified sample set.
+    sample_pos: usize,
+    /// Total number of files in the stratified sample set.
+    sample_count: usize,
+    /// Hard per-column byte budget for this file.
+    per_file_byte_cap: usize,
+}
+
+/// Projects a deterministic strided window of up to
+/// [`ONPAIR_STRATIFIED_ROWS_PER_FILE`] rows of the target UTF-8 columns from
+/// one input Vortex file, returning per-target-column non-empty string samples
+/// strictly capped at `window.per_file_byte_cap` bytes per column.
+///
+/// Errors are logged at `debug` level and skipped so best-effort pre-training
+/// never interferes with the main scan's strict seal and error handling.
+async fn sample_one_vortex_file(
+    file_io: &iceberg::io::FileIO,
+    task: &iceberg::scan::FileScanTask,
+    targets: &[Utf8SampleTarget],
+    tenant: DataTenantId,
+    window: SampleWindow,
+    cancel: &CancellationToken,
+) -> Vec<(String, Vec<String>)> {
+    if cancel.is_cancelled() {
+        return Vec::new();
+    }
+    let Ok(input) = file_io.new_input(&task.data_file_path) else {
+        return Vec::new();
+    };
+    let file_size = if task.length > 0 {
+        task.length
+    } else {
+        match cancel.run_until_cancelled(input.metadata()).await {
+            Some(Ok(meta)) => meta.size,
+            Some(Err(error)) => {
+                tracing::debug!(
+                    path = %task.data_file_path,
+                    %error,
+                    "skipping OnPair stratified sample after metadata failure"
+                );
+                return Vec::new();
+            }
+            None => return Vec::new(),
+        }
+    };
+    let reader: Arc<dyn FileRead> = match cancel.run_until_cancelled(input.reader()).await {
+        Some(Ok(reader)) => Arc::from(reader),
+        Some(Err(error)) => {
+            tracing::debug!(
+                path = %task.data_file_path,
+                %error,
+                "skipping OnPair stratified sample after reader open failure"
+            );
+            return Vec::new();
+        }
+        None => return Vec::new(),
+    };
+    let read_at: Arc<dyn VortexReadAt> = Arc::new(FileIoReadAt {
+        reader,
+        size: file_size,
+        uri: Arc::from(task.data_file_path.as_str()),
+    });
+
+    let session = bifrost_session(laned_vortex_runtime());
+    let vxf = match cancel
+        .run_until_cancelled(
+            session
+                .open_options()
+                .with_file_size(file_size)
+                .include_metadata()
+                .open_read(read_at),
+        )
+        .await
+    {
+        Some(Ok(vxf)) => vxf,
+        Some(Err(error)) => {
+            tracing::debug!(
+                path = %task.data_file_path,
+                %error,
+                "skipping OnPair stratified sample after Vortex open failure"
+            );
+            return Vec::new();
+        }
+        None => return Vec::new(),
+    };
+
+    let Ok(sealed_schema) = VortexSeal::read_schema(&vxf, tenant) else {
+        return Vec::new();
+    };
+    let row_count = vxf.row_count();
+    let window_len = row_count.min(ONPAIR_STRATIFIED_ROWS_PER_FILE);
+    if window_len == 0 {
+        return Vec::new();
+    }
+    let start = if row_count > window_len && window.sample_count > 1 {
+        (window.sample_pos as u64 * (row_count - window_len)) / (window.sample_count as u64 - 1)
+    } else {
+        0
+    };
+    let end = start + window_len;
+
+    let sealed_physical = storage_schema(&sealed_schema);
+    let mut matched_targets: Vec<(&str, arrow::datatypes::FieldRef)> = Vec::new();
+    for target in targets {
+        let matched = target
+            .field_id
+            .as_deref()
+            .and_then(|id| {
+                sealed_physical.fields().iter().find(|field| {
+                    field.metadata().get(PARQUET_FIELD_ID).map(String::as_str) == Some(id)
+                })
+            })
+            .or_else(|| {
+                sealed_physical
+                    .fields()
+                    .iter()
+                    .find(|field| field.name() == &target.target_name)
+            });
+        if let Some(field) = matched
+            && matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        {
+            matched_targets.push((target.target_name.as_str(), Arc::clone(field)));
+        }
+    }
+    if matched_targets.is_empty() {
+        return Vec::new();
+    }
+
+    let source_names: Vec<&str> = matched_targets
+        .iter()
+        .map(|(_, field)| field.name().as_str())
+        .collect();
+    let Ok(projection) = vortex::expr::select(source_names, vortex::expr::root())
+        .bind(vxf.dtype())
+        .and_then(|expr| expr.optimize_recursive())
+    else {
+        return Vec::new();
+    };
+    let Ok(layout_reader) = vxf.layout_reader() else {
+        return Vec::new();
+    };
+    let projected_schema = Arc::new(Schema::new(
+        matched_targets
+            .iter()
+            .map(|(_, field)| Arc::clone(field))
+            .collect::<Vec<_>>(),
+    ));
+    let arrow_session = session.clone();
+    let Ok(mut stream) = ScanBuilder::new(session, layout_reader)
+        .with_projection(projection)
+        .with_row_range(start..end)
+        .into_array_stream()
+    else {
+        return Vec::new();
+    };
+
+    let mut per_col: Vec<(String, Vec<String>, usize)> = matched_targets
+        .iter()
+        .map(|(target_name, _)| ((*target_name).to_owned(), Vec::new(), 0usize))
+        .collect();
+
+    while let Some(Some(chunk_res)) = cancel.run_until_cancelled(stream.next()).await {
+        let Ok(array) = chunk_res else {
+            break;
+        };
+        let Ok(batch) = vortex_array_to_batch(array, &projected_schema, &arrow_session) else {
+            break;
+        };
+        let mut all_full = true;
+        for (idx, (_, samples, bytes)) in per_col.iter_mut().enumerate() {
+            collect_utf8_samples(
+                batch.column(idx),
+                projected_schema.field(idx).data_type(),
+                samples,
+                bytes,
+                window.per_file_byte_cap,
+            );
+            if *bytes < window.per_file_byte_cap {
+                all_full = false;
+            }
+        }
+        if all_full {
+            break;
+        }
+    }
+
+    per_col
+        .into_iter()
+        .filter(|(_, samples, _)| !samples.is_empty())
+        .map(|(name, samples, _)| (name, samples))
+        .collect()
+}
+
+/// Runs a stratified reservoir sample across up to [`ONPAIR_STRATIFIED_MAX_FILES`]
+/// evenly-strided input Vortex files to pre-train one shared
+/// [`vortex_onpair::Parser`] per top-level UTF-8 column before any writer
+/// worker starts.
+///
+/// Sampling uniformly across the entire plan prevents single-domain/single-key
+/// dictionary overfit while ensuring every output file in the compaction job
+/// shares byte-identical OnPair dictionaries and token codes.
+async fn pretrain_shared_onpair_parsers(
+    file_io: &iceberg::io::FileIO,
+    data_files: &[iceberg::scan::FileScanTask],
+    physical_schema: &Schema,
+    tenant: DataTenantId,
+    sample_concurrency: usize,
+    cancel: &CancellationToken,
+) -> Arc<SharedOnPairParsers> {
+    let shared = Arc::new(SharedOnPairParsers::new());
+    if data_files.is_empty() || cancel.is_cancelled() {
+        return shared;
+    }
+
+    let targets: Vec<Utf8SampleTarget> = physical_schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+            )
+        })
+        .map(|field| Utf8SampleTarget {
+            target_name: field.name().clone(),
+            field_id: field.metadata().get(PARQUET_FIELD_ID).cloned(),
+        })
+        .collect();
+    if targets.is_empty() {
+        return shared;
+    }
+
+    let indices = stratified_file_indices(data_files.len(), ONPAIR_STRATIFIED_MAX_FILES);
+    let sample_count = indices.len();
+    let per_file_byte_cap = (SHARED_ONPAIR_TRAINING_BYTES / sample_count.max(1))
+        .max(ONPAIR_STRATIFIED_MIN_BYTES_PER_FILE);
+    let concurrency = sample_concurrency.clamp(1, 8);
+
+    // `buffered` runs up to `concurrency` file reads in parallel while yielding
+    // samples in deterministic file order.
+    let per_file_results: Vec<Vec<(String, Vec<String>)>> =
+        futures_util::stream::iter(indices.into_iter().enumerate())
+            .map(|(sample_pos, idx)| {
+                sample_one_vortex_file(
+                    file_io,
+                    &data_files[idx],
+                    &targets,
+                    tenant,
+                    SampleWindow {
+                        sample_pos,
+                        sample_count,
+                        per_file_byte_cap,
+                    },
+                    cancel,
+                )
+            })
+            .buffered(concurrency)
+            .collect()
+            .await;
+
+    if cancel.is_cancelled() {
+        return shared;
+    }
+
+    let mut combined: HashMap<String, (Vec<String>, usize)> = HashMap::with_capacity(targets.len());
+    for file_samples in per_file_results {
+        for (col_name, col_values) in file_samples {
+            let (dest, total_bytes) = combined.entry(col_name).or_default();
+            for val in col_values {
+                let remaining = SHARED_ONPAIR_TRAINING_BYTES.saturating_sub(*total_bytes);
+                if val.is_empty() || val.len() > remaining {
+                    continue;
+                }
+                *total_bytes = total_bytes.saturating_add(val.len());
+                dest.push(val);
+                if *total_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                    break;
+                }
+            }
+        }
+    }
+
+    if combined.is_empty() {
+        return shared;
+    }
+
+    let shared_for_train = Arc::clone(&shared);
+    let cancel_for_train = cancel.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for (col_name, (samples, _)) in combined {
+            if cancel_for_train.is_cancelled() {
+                break;
+            }
+            shared_for_train.pretrain_column(&col_name, &samples);
+        }
+    })
+    .await;
+
+    shared
 }
 
 /// Precomputed recursive value-alignment plan matching nested Iceberg fields
@@ -6410,5 +6844,141 @@ mod tests {
         let total_rows: u64 = outputs_expand.iter().map(DataFile::record_count).sum();
         assert_eq!(total_rows, (file_count * expand_rows_per_file) as u64);
         assert_eq!(forge_expand.scratch().used(), 0);
+    }
+
+    /// Verifies that stratified sampling across multi-domain Vortex input files
+    /// spans the full file range uniformly, enforces the hard per-column byte
+    /// budget against oversized strings, and produces better compression than
+    /// first-file-only training.
+    #[tokio::test]
+    async fn vortex_rewrite_stratified_onpair_pretrain_beats_first_file_only() {
+        // Verify hard byte cap rejects oversized strings before allocating copies.
+        let oversized = "x".repeat(2 * 1024 * 1024);
+        let arr: arrow::array::ArrayRef = Arc::new(arrow::array::StringArray::from(vec![
+            Some("small-a"),
+            Some(oversized.as_str()),
+            Some("small-b"),
+        ]));
+        let mut collected = Vec::new();
+        let mut total_bytes = 0usize;
+        let cap = 16usize;
+        collect_utf8_samples(&arr, &DataType::Utf8, &mut collected, &mut total_bytes, cap);
+        assert_eq!(collected, vec!["small-a", "small-b"]);
+        assert!(
+            total_bytes <= cap,
+            "collected bytes ({total_bytes}) must never exceed hard cap ({cap})"
+        );
+
+        // Verify striding spans the full input range uniformly.
+        let strided = stratified_file_indices(200, ONPAIR_STRATIFIED_MAX_FILES);
+        assert_eq!(strided.len(), ONPAIR_STRATIFIED_MAX_FILES);
+        assert_eq!(strided.first().copied(), Some(0));
+        assert_eq!(strided.last().copied(), Some(199));
+        assert!(strided.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(stratified_file_indices(5, 64), vec![0, 1, 2, 3, 4]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tenant = DataTenantId::new_v7();
+        let file_io = FileIOBuilder::new(Arc::new(LocalFsStorageFactory)).build();
+        let iceberg_schema = Arc::new(
+            iceberg::spec::Schema::builder()
+                .with_fields(vec![Arc::new(iceberg::spec::NestedField::required(
+                    1,
+                    "url",
+                    iceberg::spec::Type::Primitive(iceberg::spec::PrimitiveType::String),
+                ))])
+                .build()
+                .expect("iceberg schema"),
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("url", DataType::Utf8, false).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                "1".to_owned(),
+            )])),
+        ]));
+
+        let rows_per_file = 2_048;
+        let mut batches = Vec::with_capacity(4);
+        let mut tasks = Vec::with_capacity(4);
+        for domain in 0..4usize {
+            let urls: Vec<String> = (0..rows_per_file)
+                .map(|i| match domain {
+                    0 => format!(
+                        "https://alpha-commerce.example.com/checkout/cart/session-{i:06}/payment?currency=USD&gateway=stripe"
+                    ),
+                    1 => format!(
+                        "https://beta-observability.internal.net/telemetry/traces/kubernetes-pod-{i:06}/opentelemetry-span?cluster=eu-central"
+                    ),
+                    2 => format!(
+                        "https://gamma-media-cdn.cloudfront.org/streaming/hls/manifest/transcode-{i:06}/bitrate-4k-hevc.m3u8?token=sig"
+                    ),
+                    _ => format!(
+                        "https://delta-genomics.research.edu/sequencing/alignment/chromosome-bam-{i:06}/variant-call?pipeline=gatk-v4"
+                    ),
+                })
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(arrow::array::StringArray::from(urls))],
+            )
+            .expect("domain batch");
+            let path = dir.path().join(format!("domain_{domain:02}.vortex"));
+            let uri = format!("file://{}", path.display());
+            let len = write_vortex_fixture(&path, &batch, tenant, &uri);
+            tasks.push(vortex_scan_task(
+                uri,
+                len,
+                Arc::clone(&iceberg_schema),
+                None,
+                None,
+                None,
+                Some(1),
+            ));
+            batches.push(batch);
+        }
+
+        let cancel = CancellationToken::new();
+        let stratified =
+            pretrain_shared_onpair_parsers(&file_io, &tasks, &schema, tenant, 4, &cancel).await;
+        assert!(
+            stratified.get("url").is_some(),
+            "stratified sampler must pretrain url column"
+        );
+
+        let first_only =
+            pretrain_shared_onpair_parsers(&file_io, &tasks[..1], &schema, tenant, 1, &cancel)
+                .await;
+        assert!(
+            first_only.get("url").is_some(),
+            "single-file sampler must pretrain url column"
+        );
+
+        let total_encoded_bytes = |parsers: &Arc<SharedOnPairParsers>| -> usize {
+            batches
+                .iter()
+                .enumerate()
+                .map(|(idx, batch)| {
+                    let mut writer = BifrostVortexWriter::try_new_with_options(
+                        Vec::new(),
+                        batch.schema_ref(),
+                        &format!("out-{idx}.vortex"),
+                        VortexWriterOptions {
+                            shared_onpair_parsers: Some(Arc::clone(parsers)),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("writer opens");
+                    writer.write(batch).expect("write batch");
+                    writer.finish(tenant, None).expect("finish").2.len()
+                })
+                .sum()
+        };
+
+        let stratified_bytes = total_encoded_bytes(&stratified);
+        let first_only_bytes = total_encoded_bytes(&first_only);
+        assert!(
+            stratified_bytes < first_only_bytes,
+            "stratified multi-file pretraining ({stratified_bytes} B) must beat first-file-only training ({first_only_bytes} B)"
+        );
     }
 }

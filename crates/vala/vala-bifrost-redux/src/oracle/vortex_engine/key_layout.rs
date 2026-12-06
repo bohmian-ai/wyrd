@@ -33,7 +33,7 @@ use vortex::array::arrays::ConstantArray;
 use vortex::arrow::ExecuteArrowExt as _;
 
 use super::german_str::{GermanStr, StrArena, StrOutputDecoder, StrStore};
-use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, resolve_fixed_bits_segment};
+use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, pack_fixed_col_into_u128};
 
 /// Describes one fixed-width key column packed into a `u32`, `u64`, or `u128`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,30 +109,30 @@ impl FixedKeySchema {
         ctx: &mut vortex::array::ExecutionCtx,
         out: &mut Vec<u128>,
     ) -> DataFusionResult<()> {
-        out.clear();
-        out.resize(seg.len, 0u128);
-        let mut col_bits: Vec<Option<u64>> = Vec::with_capacity(seg.len);
-        for col in &self.cols {
-            resolve_fixed_bits_segment(
-                &seg.columns[col.proj_col],
-                &col.data_type,
-                seg.len,
-                dict_cache,
-                ctx,
-                &mut col_bits,
-            )?;
+        if self.cols.is_empty() {
+            out.clear();
+            out.resize(seg.len, 0u128);
+            return Ok(());
+        }
+        for (col_idx, col) in self.cols.iter().enumerate() {
             let mask = if col.bit_width == 64 {
                 u64::MAX
             } else {
                 (1u64 << col.bit_width) - 1
             };
             let null_mask = col.null_bit.map_or(0u128, |nb| 1u128 << nb);
-            let shift = col.bit_offset;
-            for (word, opt) in out.iter_mut().zip(col_bits.iter()) {
-                if let Some(bits) = *opt {
-                    *word |= null_mask | (u128::from(bits & mask) << shift);
-                }
-            }
+            pack_fixed_col_into_u128(
+                &seg.columns[col.proj_col],
+                &col.data_type,
+                seg.len,
+                mask,
+                null_mask,
+                col.bit_offset,
+                col_idx == 0,
+                dict_cache,
+                ctx,
+                out,
+            )?;
         }
         Ok(())
     }

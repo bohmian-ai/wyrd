@@ -33,8 +33,8 @@ use super::german_str::{
 use super::key_layout::is_str_or_bin_type;
 use super::phase1::{Phase1ReservationPool, TrackedReservation};
 use super::vector::{
-    DecodedSegment, VortexColumn, WorkerScratch, read_dict_code, resolve_i64_segment,
-    resolve_str_segment,
+    DecodedSegment, VortexColumn, WorkerScratch, resolve_i64_segment, resolve_str_segment,
+    visit_dict_codes,
 };
 
 /// Number of Phase 1 radix partitions (matching `phase1::NUM_PARTITIONS`).
@@ -405,6 +405,61 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
     }
 }
 
+/// Re-decodes compressed `OnPair` [`GermanStr`] group keys inside a numeric
+/// [`DistinctWorkerStream`], lazily allocating `kept` only when a key changes
+/// radix partition.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if `OnPair` decompression fails.
+fn redecode_grouped_stream<'a, K: GroupKey, V: DistinctValue>(
+    stream: &mut DistinctWorkerStream<K, V>,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+) -> DataFusionResult<()> {
+    let mut moved: [Vec<(K, V)>; DISTINCT_PARTITIONS] = std::array::from_fn(|_| Vec::new());
+    for (p, part) in stream.parts.iter_mut().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        let mut any_moved = false;
+        let mut kept: Vec<(K, V)> = Vec::new();
+        for i in 0..part.len() {
+            let (k, v) = part[i];
+            let (new_k, new_h, changed) =
+                k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+            let dst_p = if changed {
+                usize::try_from(new_h & ((DISTINCT_PARTITIONS - 1) as u64))
+                    .expect("partition index fits in usize")
+            } else {
+                p
+            };
+            if dst_p != p {
+                if !any_moved {
+                    kept.reserve(part.len());
+                    kept.extend_from_slice(&part[..i]);
+                    any_moved = true;
+                }
+                moved[dst_p].push((new_k, v));
+            } else if any_moved {
+                kept.push((new_k, v));
+            } else if changed {
+                part[i] = (new_k, v);
+            }
+        }
+        if any_moved {
+            *part = kept;
+        }
+    }
+    for (dst_p, vec) in moved.into_iter().enumerate() {
+        stream.parts[dst_p].extend(vec);
+    }
+    Ok(())
+}
+
 /// Typed wrapper over [`DistinctWorkerStream`] for one `COUNT(DISTINCT)` aggregate.
 pub(crate) enum DistinctStreamAny<K: GroupKey> {
     /// 32-bit integer distinct stream.
@@ -556,6 +611,74 @@ impl<K: GroupKey> DistinctStreamAny<K> {
         }
     }
 
+    /// Decodes any compressed `OnPair` [`GermanStr`] keys or values inside this
+    /// worker stream into `arena` (tagged with `arena_id`) and re-routes moved
+    /// entries to their true UTF-8 radix partition `0..16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if `OnPair` decompression fails.
+    pub(crate) fn redecode_compressed<'a>(
+        &mut self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::I32 { stream, .. } => {
+                redecode_grouped_stream(stream, store, decoder, arena, arena_id, hasher)
+            }
+            Self::I64 { stream, .. } => {
+                redecode_grouped_stream(stream, store, decoder, arena, arena_id, hasher)
+            }
+            Self::Str { stream, .. } => {
+                let mut moved: [Vec<(K, HashedGermanStr)>; DISTINCT_PARTITIONS] =
+                    std::array::from_fn(|_| Vec::new());
+                for (p, part) in stream.parts.iter_mut().enumerate() {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let mut any_moved = false;
+                    let mut kept: Vec<(K, HashedGermanStr)> = Vec::new();
+                    for i in 0..part.len() {
+                        let (k, v) = part[i];
+                        let (new_k, new_h, k_changed) =
+                            k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                        let (new_v, v_changed) =
+                            redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
+                        let dst_p = if k_changed {
+                            usize::try_from(new_h & ((DISTINCT_PARTITIONS - 1) as u64))
+                                .expect("partition index fits in usize")
+                        } else {
+                            p
+                        };
+                        if dst_p != p {
+                            if !any_moved {
+                                kept.reserve(part.len());
+                                kept.extend_from_slice(&part[..i]);
+                                any_moved = true;
+                            }
+                            moved[dst_p].push((new_k, new_v));
+                        } else if any_moved {
+                            kept.push((new_k, new_v));
+                        } else if k_changed || v_changed {
+                            part[i] = (new_k, new_v);
+                        }
+                    }
+                    if any_moved {
+                        *part = kept;
+                    }
+                }
+                for (dst_p, vec) in moved.into_iter().enumerate() {
+                    stream.parts[dst_p].extend(vec);
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Tags all arena-backed [`GermanStr`]s and returns `(agg_idx, [chunk; 16])`.
     pub(crate) fn finish(
         self,
@@ -630,8 +753,7 @@ impl DistinctStreamAny<()> {
                         let dict_len = cached.len();
                         let cur_gen = next_seen_gen(seen_gen, gen_counter, dict_len);
                         if codes_validity.all_true() {
-                            for r in 0..len {
-                                let code = read_dict_code(codes, off + r);
+                            visit_dict_codes(codes, off, len, |_, code| {
                                 if seen_gen[code] != cur_gen {
                                     seen_gen[code] = cur_gen;
                                     let (gs, vh) = cached.resolve(code, hasher);
@@ -639,21 +761,17 @@ impl DistinctStreamAny<()> {
                                         str_buf.push((gs, vh));
                                     }
                                 }
-                            }
+                            });
                         } else {
-                            for r in 0..len {
-                                let idx = off + r;
-                                if codes_validity.value(idx) {
-                                    let code = read_dict_code(codes, idx);
-                                    if seen_gen[code] != cur_gen {
-                                        seen_gen[code] = cur_gen;
-                                        let (gs, vh) = cached.resolve(code, hasher);
-                                        if !gs.is_null() {
-                                            str_buf.push((gs, vh));
-                                        }
+                            visit_dict_codes(codes, off, len, |r, code| {
+                                if codes_validity.value(off + r) && seen_gen[code] != cur_gen {
+                                    seen_gen[code] = cur_gen;
+                                    let (gs, vh) = cached.resolve(code, hasher);
+                                    if !gs.is_null() {
+                                        str_buf.push((gs, vh));
                                     }
                                 }
-                            }
+                            });
                         }
                     }
                     let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
@@ -731,6 +849,54 @@ impl DistinctStreamAny<()> {
                         stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes any compressed `OnPair` [`GermanStr`] values inside this global
+    /// `COUNT(DISTINCT)` stream into `arena` (tagged with `arena_id`) and
+    /// re-routes moved entries to their true UTF-8 value-hash partition `0..16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if `OnPair` decompression fails.
+    pub(crate) fn redecode_compressed_global<'a>(
+        &mut self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<()> {
+        if let Self::Str { stream, .. } = self {
+            let mut moved: [Vec<((), HashedGermanStr)>; DISTINCT_PARTITIONS] =
+                std::array::from_fn(|_| Vec::new());
+            for (p, part) in stream.parts.iter_mut().enumerate() {
+                if !part.iter().any(|((), v)| v.str.is_compressed_ref()) {
+                    continue;
+                }
+                let mut kept = Vec::with_capacity(part.len());
+                for &((), v) in part.iter() {
+                    let (new_v, changed) =
+                        redecode_hashed_german_str(v, store, decoder, arena, arena_id, hasher)?;
+                    if changed {
+                        let dst_p =
+                            usize::try_from(new_v.hash & ((DISTINCT_PARTITIONS - 1) as u64))
+                                .expect("partition index fits in usize");
+                        if dst_p == p {
+                            kept.push(((), new_v));
+                        } else {
+                            moved[dst_p].push(((), new_v));
+                        }
+                    } else {
+                        kept.push(((), v));
+                    }
+                }
+                *part = kept;
+            }
+            for (dst_p, vec) in moved.into_iter().enumerate() {
+                stream.parts[dst_p].extend(vec);
             }
         }
         Ok(())

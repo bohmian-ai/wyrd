@@ -1688,32 +1688,40 @@ async fn wave_c2a_compressed_onpair_shared_dict_zero_decompression_and_mixed_dic
             )
             .expect("ingest mixed onpair");
     }
+    let saw_compressed_m = dict_cache_m.saw_compressed();
+    assert!(
+        saw_compressed_m,
+        "worker observing compressed OnPair dict must set saw_compressed"
+    );
     dict_cache_m.clear();
+    state_m.flush_l2();
     let frozen_m = shared_dicts_m.freeze().expect("freeze mixed");
     assert!(
         frozen_m.has_mixed_compressed(),
         "two different OnPair dictionaries must be detected as mixed"
     );
 
-    let mut arenas_m = vec![arena_m.into_vec()];
+    let mut worker_states_m = vec![state_m];
+    let mut worker_arenas_m = vec![arena_m];
+    let mut worker_res_m = vec![super::phase1::TrackedReservation::new(
+        "test[redecode]".to_owned(),
+        &pool,
+    )];
+    super::redecode_dirty_workers(
+        &mut worker_states_m,
+        &mut worker_arenas_m,
+        &mut worker_res_m,
+        &[saw_compressed_m],
+        &frozen_m,
+    )
+    .expect("redecode mixed");
+    let arenas_m: Vec<Vec<u8>> = worker_arenas_m
+        .into_iter()
+        .map(StrArena::into_vec)
+        .collect();
     let data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
-        let mut d = super::assemble_phase1_data(vec![state_m], &layout, &aggs, &store_m);
-        let redecoded_id = u16::try_from(arenas_m.len()).expect("u16");
-        let mut redecoded_arena = StrArena::new();
-        let mut redecode_res =
-            super::phase1::TrackedReservation::new("test[redecode]".to_owned(), &pool);
-        super::redecode_mixed_compressed_phase1(
-            &mut d,
-            aggs.len(),
-            &store_m,
-            &mut redecoded_arena,
-            redecoded_id,
-            &mut redecode_res,
-        )
-        .expect("redecode mixed");
-        arenas_m.push(redecoded_arena.into_vec());
-        d
+        super::assemble_phase1_data(worker_states_m, &layout, &aggs, &store_m)
     };
     let phase1_m = Arc::new(super::phase1::Phase1Output {
         borrowed_dicts: frozen_m,
@@ -2147,6 +2155,236 @@ async fn wave_d_monomorphized_scatter_mixed_nullable_and_non_nullable_parity() {
          ORDER BY k ASC \
          LIMIT 30",
         "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies chunked Phase 1 `PartitionScatter` block rolling across
+/// `SCATTER_BLOCK_CAP` (`8,192`) with >16,384 rows in a single partition for
+/// both mixed nullable/non-nullable scatter columns and `COUNT(*)` RLE blocks.
+#[tokio::test]
+async fn wave_e_chunked_phase1_scatter_block_rolling_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v_i16", DataType::Int16, true),
+        Field::new("v_i64", DataType::Int64, false),
+        Field::new("v_f64", DataType::Float64, true),
+        Field::new("v_str", DataType::Utf8View, true),
+    ]));
+    // First 20,000 rows overflow L2 into Scattered mode; next 25,000 rows alternate
+    // between two keys in the same partition (breaking RLE) to roll multiple 8,192-row
+    // scatter blocks in one partition.
+    let n = 45_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut k = Vec::with_capacity(cap);
+    let mut v_i16 = Vec::with_capacity(cap);
+    let mut v_i64 = Vec::with_capacity(cap);
+    let mut v_f64 = Vec::with_capacity(cap);
+    let mut v_str = Vec::with_capacity(cap);
+    for i in 0..n {
+        let key = if i < 20_000 {
+            i
+        } else if i % 2 == 0 {
+            0
+        } else {
+            16
+        };
+        k.push(key);
+        v_i16.push((i % 5 != 0).then(|| i16::try_from(i % 200).expect("fits i16")));
+        v_i64.push(i64::from(i % 1000) * 7);
+        v_f64.push((i % 7 != 0).then(|| f64::from(i % 300) * 0.25));
+        v_str.push((i % 11 != 0).then(|| format!("blk_{:04}", i % 500)));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(k)),
+            Arc::new(arrow::array::Int16Array::from(v_i16)),
+            Arc::new(Int64Array::from(v_i64)),
+            Arc::new(arrow::array::Float64Array::from(v_f64)),
+            Arc::new(arrow::array::StringViewArray::from(v_str)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c, SUM(v_i16), SUM(v_i64), AVG(v_f64), MIN(v_str), MAX(v_str) \
+         FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "layout=FixedU32",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 20",
+        "layout=FixedU32",
+    )
+    .await;
+}
+
+/// Verifies hoisted `FixedKeySchema::pack_segment_u128` (zero-`memset` first column
+/// and hoisted `PType` / `Dict` code dispatch) across signed/unsigned integer types,
+/// nullable columns, dictionary-encoded integers, and multi-column key packing.
+#[tokio::test]
+async fn wave_e_hoisted_pack_segment_u128_all_ptypes_and_dict_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("c_i8", DataType::Int8, true),
+        Field::new("c_i16", DataType::Int16, false),
+        Field::new("c_i32", DataType::Int32, true),
+        Field::new("c_i64", DataType::Int64, true),
+        Field::new("c_u8", DataType::UInt8, false),
+        Field::new("c_u16", DataType::UInt16, true),
+        Field::new("c_u32", DataType::UInt32, false),
+        Field::new("c_u64", DataType::UInt64, true),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let n = 8_000i32;
+    let cap = usize::try_from(n).expect("positive");
+    let mut c_i8 = Vec::with_capacity(cap);
+    let mut c_i16 = Vec::with_capacity(cap);
+    let mut c_i32 = Vec::with_capacity(cap);
+    let mut c_i64 = Vec::with_capacity(cap);
+    let mut c_u8 = Vec::with_capacity(cap);
+    let mut c_u16 = Vec::with_capacity(cap);
+    let mut c_u32 = Vec::with_capacity(cap);
+    let mut c_u64 = Vec::with_capacity(cap);
+    let mut val = Vec::with_capacity(cap);
+    for i in 0..n {
+        c_i8.push((i % 9 != 0).then(|| i8::try_from((i % 11) - 5).expect("fits i8")));
+        c_i16.push(i16::try_from((i % 23) - 10).expect("fits i16"));
+        c_i32.push((i % 7 != 0).then_some((i % 31) - 15));
+        c_i64.push((i % 13 != 0).then_some(i64::from((i % 19) - 9) * 1_000_000_000));
+        c_u8.push(u8::try_from(i % 7).expect("fits u8"));
+        c_u16.push((i % 5 != 0).then(|| u16::try_from(i % 13).expect("fits u16")));
+        c_u32.push(u32::try_from(i % 17).expect("fits u32"));
+        c_u64.push((i % 11 != 0).then(|| u64::try_from(i % 29).expect("fits u64") + (1u64 << 62)));
+        val.push(i64::from(i));
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(arrow::array::Int8Array::from(c_i8)),
+            Arc::new(arrow::array::Int16Array::from(c_i16)),
+            Arc::new(Int32Array::from(c_i32)),
+            Arc::new(Int64Array::from(c_i64)),
+            Arc::new(arrow::array::UInt8Array::from(c_u8)),
+            Arc::new(arrow::array::UInt16Array::from(c_u16)),
+            Arc::new(arrow::array::UInt32Array::from(c_u32)),
+            Arc::new(arrow::array::UInt64Array::from(c_u64)),
+            Arc::new(Int64Array::from(val)),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 2, None).await;
+
+    // FixedU32 multi-column: nullable i8 + non-null i16 (9 + 16 = 25 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i8, c_i16, SUM(val), COUNT(*) FROM t GROUP BY c_i8, c_i16 ORDER BY c_i8, c_i16",
+        "layout=FixedU32",
+    )
+    .await;
+    // FixedU64 multi-column: nullable i32 + non-null u8 + nullable u16 (33 + 8 + 17 = 58 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i32, c_u8, c_u16, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_i32, c_u8, c_u16 ORDER BY c_i32, c_u8, c_u16 LIMIT 50",
+        "layout=FixedU64",
+    )
+    .await;
+    // FixedU128 multi-column: nullable i64 + non-null u32 (65 + 32 = 97 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_i64, c_u32, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_i64, c_u32 ORDER BY c_i64, c_u32 LIMIT 50",
+        "layout=FixedU128",
+    )
+    .await;
+    // FixedU128: nullable u64 + non-null u8 (65 + 8 = 73 bits).
+    assert_sql_parity(
+        &ctx,
+        "SELECT c_u64, c_u8, SUM(val), COUNT(*) \
+         FROM t GROUP BY c_u64, c_u8 ORDER BY c_u64, c_u8 LIMIT 50",
+        "layout=FixedU128",
+    )
+    .await;
+}
+
+/// Verifies worker-scoped `redecode_dirty_workers` parity when multiple Vortex
+/// files across multiple workers mix compressed `OnPair` dictionaries with
+/// distinct dictionaries and plain/short strings (some workers `saw_compressed = true`,
+/// others `false`).
+#[tokio::test]
+async fn wave_e_worker_scoped_redecode_mixed_compressed_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("uid", DataType::Int64, true),
+        Field::new("url", DataType::Utf8View, true),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    // Build 4 distinct files with different string distributions so Vortex produces
+    // distinct OnPair dictionaries across files while parallel workers process them.
+    let make_file_batch = |prefix: &str, seed: i32| -> RecordBatch {
+        let n = 6_000i32;
+        let cap = usize::try_from(n).expect("positive");
+        let mut uid = Vec::with_capacity(cap);
+        let mut url = Vec::with_capacity(cap);
+        let mut v = Vec::with_capacity(cap);
+        for i in 0..n {
+            uid.push((i % 19 != 0).then_some(i64::from((i + seed) % 40)));
+            let u = match i % 23 {
+                0 => None,
+                1 => Some(String::new()),
+                _ => Some(format!(
+                    "https://{prefix}.wyrd-analytics.example.org/events/segment-{}/item-{}?src=wave_e",
+                    (i + seed) % 120,
+                    (i * 7 + seed) % 35
+                )),
+            };
+            url.push(u);
+            v.push(i64::from(i % 100));
+        }
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(uid)),
+                Arc::new(arrow::array::StringViewArray::from(url)),
+                Arc::new(Int64Array::from(v)),
+            ],
+        )
+        .expect("batch")
+    };
+    let batches = vec![
+        make_file_batch("alpha-region-east", 0),
+        make_file_batch("beta-region-west", 13),
+        make_file_batch("gamma-region-north", 29),
+        make_file_batch("delta-region-south", 47),
+    ];
+    let ctx = setup_vortex_table(&batches, 4, None).await;
+
+    assert_sql_parity(
+        &ctx,
+        "SELECT url, COUNT(*) AS c, SUM(v) FROM t GROUP BY url ORDER BY c DESC, url ASC LIMIT 25",
+        "layout=GermanStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, url, COUNT(*) AS c, SUM(v) \
+         FROM t GROUP BY uid, url ORDER BY c DESC, uid ASC, url ASC LIMIT 25",
+        "layout=FixedPlusStr",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT COUNT(DISTINCT url), COUNT(*) FROM t",
+        "layout=Empty",
+    )
+    .await;
+    assert_sql_parity(
+        &ctx,
+        "SELECT uid, COUNT(DISTINCT url), COUNT(*) FROM t GROUP BY uid ORDER BY uid ASC",
+        "layout=FixedU128",
     )
     .await;
 }

@@ -560,8 +560,20 @@ fn execute_phase2_partition<K: GroupKey>(
 
     let total_flushed: usize = inp.flushed.iter().map(|f| f.keys.len()).sum();
     let total_scattered: usize = inp.scattered.iter().map(|s| s.keys.len()).sum();
-    let flushed_cap = total_flushed.div_ceil(num_sb);
-    let scattered_cap = total_scattered.div_ceil(num_sb);
+    // Add ~6% headroom (+32/+64 slack) over the uniform mean so sub-buckets
+    // slightly above average do not trigger 2x realloc + memcpy at 99% full.
+    let flushed_cap = if total_flushed > 0 {
+        let base = total_flushed.div_ceil(num_sb);
+        base + base / 16 + 32
+    } else {
+        0
+    };
+    let scattered_cap = if total_scattered > 0 {
+        let base = total_scattered.div_ceil(num_sb);
+        base + base / 16 + 64
+    } else {
+        0
+    };
     let scattered_has_rle = inp.scattered.iter().any(|s| !s.run_lens.is_empty());
 
     let mut sb_flushed: Vec<FlushedPart<K>> = (0..num_sb)

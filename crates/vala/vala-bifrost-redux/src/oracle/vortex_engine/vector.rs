@@ -573,15 +573,6 @@ impl CachedPrimDict {
             .then(|| read_prim_f64(&self.values, idx))
             .flatten()
     }
-
-    /// Reads dictionary entry `idx` as `Option<u64>` raw bits for key packing.
-    #[inline]
-    pub(crate) fn get_fixed_bits(&self, idx: usize) -> Option<u64> {
-        self.validity
-            .value(idx)
-            .then(|| read_prim_bits(&self.values, idx))
-            .flatten()
-    }
 }
 
 /// Moves entry `pos` to the front of `entries` (MRU policy).
@@ -599,9 +590,19 @@ fn mru_touch<T>(entries: &mut Vec<T>, pos: usize) {
 pub(crate) struct DictValuesCache {
     str_entries: Vec<CachedStrDict>,
     prim_entries: Vec<CachedPrimDict>,
+    /// Set to `true` whenever this worker observes at least one
+    /// [`BorrowedDict::Compressed`] dictionary during Phase 1.
+    saw_compressed: bool,
 }
 
 impl DictValuesCache {
+    /// Returns `true` if this worker ever observed a compressed `OnPair`
+    /// dictionary during Phase 1.
+    #[inline]
+    pub(crate) fn saw_compressed(&self) -> bool {
+        self.saw_compressed
+    }
+
     /// Returns total worker-local heap bytes retained by this cache.
     pub(crate) fn allocated_bytes(&self) -> usize {
         let str_bytes: usize = self
@@ -637,6 +638,9 @@ impl DictValuesCache {
             .position(|e| VortexArrayRef::ptr_eq(&e.source_values, values_arr))
         {
             mru_touch(&mut self.str_entries, pos);
+            if matches!(self.str_entries[0].dict, BorrowedDict::Compressed(_)) {
+                self.saw_compressed = true;
+            }
             return Ok((&mut self.str_entries[0], true));
         }
 
@@ -650,6 +654,7 @@ impl DictValuesCache {
                 None
             };
             if let Some((dict_slot, comp)) = compressed_hit {
+                self.saw_compressed = true;
                 let validity = comp.validity().clone();
                 let len = comp.len();
                 let entry = CachedStrDict {
@@ -737,6 +742,45 @@ impl DictValuesCache {
         }
         self.prim_entries.insert(0, entry);
         Ok(&self.prim_entries[0])
+    }
+}
+
+/// Visits dictionary codes `codes[offset..offset + len]` as `(row_idx, code)`,
+/// hoisting `match codes.ptype()` outside the row loop.
+#[inline]
+pub(crate) fn visit_dict_codes(
+    codes: &PrimitiveArray,
+    offset: usize,
+    len: usize,
+    mut f: impl FnMut(usize, usize),
+) {
+    let end = offset + len;
+    match codes.ptype() {
+        PType::U8 => {
+            for (r, &c) in codes.as_slice::<u8>()[offset..end].iter().enumerate() {
+                f(r, usize::from(c));
+            }
+        }
+        PType::U16 => {
+            for (r, &c) in codes.as_slice::<u16>()[offset..end].iter().enumerate() {
+                f(r, usize::from(c));
+            }
+        }
+        PType::U32 => {
+            for (r, &c) in codes.as_slice::<u32>()[offset..end].iter().enumerate() {
+                f(r, usize::try_from(c).unwrap_or(0));
+            }
+        }
+        PType::U64 => {
+            for (r, &c) in codes.as_slice::<u64>()[offset..end].iter().enumerate() {
+                f(r, usize::try_from(c).unwrap_or(0));
+            }
+        }
+        _ => {
+            for r in 0..len {
+                f(r, read_dict_code(codes, offset + r));
+            }
+        }
     }
 }
 
@@ -1115,23 +1159,104 @@ pub(crate) fn read_f64_col_row(
     }
 }
 
-/// Resolves an entire fixed-width key [`VortexColumn`] segment into canonical
-/// `Option<u64>` bits once per segment (hoisting `VortexColumn` & dict lookup
-/// out of the row loop).
+/// Packs one fixed-width key [`VortexColumn`] directly into `out` (`u128` words),
+/// hoisting `VortexColumn`, `PType`, `Dict` code `PType`, and nullability checks
+/// outside the row loop and avoiding zero-`memset` when `is_first == true`.
 ///
 /// # Errors
 ///
 /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
-pub(crate) fn resolve_fixed_bits_segment(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal hot-path fixed-key bit-packer avoiding intermediate allocations"
+)]
+pub(crate) fn pack_fixed_col_into_u128(
     col: &VortexColumn,
     dt: &DataType,
     len: usize,
+    mask: u64,
+    null_mask: u128,
+    shift: u8,
+    is_first: bool,
     dict_cache: &mut DictValuesCache,
     ctx: &mut ExecutionCtx,
-    out: &mut Vec<Option<u64>>,
+    out: &mut Vec<u128>,
 ) -> DataFusionResult<()> {
-    out.clear();
-    out.reserve(len);
+    if is_first {
+        out.clear();
+        out.reserve(len);
+    }
+
+    macro_rules! pack_slice {
+        ($slice:expr, $validity:expr, $off:expr, $to_bits:expr) => {{
+            let vals = &$slice[$off..$off + len];
+            if $validity.all_true() {
+                if is_first {
+                    for &v in vals {
+                        let bits: u64 = ($to_bits)(v);
+                        out.push(null_mask | (u128::from(bits & mask) << shift));
+                    }
+                } else {
+                    for (word, &v) in out.iter_mut().zip(vals.iter()) {
+                        let bits: u64 = ($to_bits)(v);
+                        *word |= null_mask | (u128::from(bits & mask) << shift);
+                    }
+                }
+            } else if is_first {
+                for (r, &v) in vals.iter().enumerate() {
+                    if $validity.value($off + r) {
+                        let bits: u64 = ($to_bits)(v);
+                        out.push(null_mask | (u128::from(bits & mask) << shift));
+                    } else {
+                        out.push(0);
+                    }
+                }
+            } else {
+                for (r, &v) in vals.iter().enumerate() {
+                    if $validity.value($off + r) {
+                        let bits: u64 = ($to_bits)(v);
+                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                    }
+                }
+            }
+        }};
+    }
+
+    macro_rules! pack_dict_with_vals {
+        ($codes:expr, $codes_val:expr, $off:expr, $dict_val:expr, $dvals:expr, $to_bits:expr) => {{
+            let both_valid = $codes_val.all_true() && $dict_val.all_true();
+            if both_valid {
+                if is_first {
+                    visit_dict_codes($codes, $off, len, |_, code| {
+                        let bits: u64 = ($to_bits)($dvals[code]);
+                        out.push(null_mask | (u128::from(bits & mask) << shift));
+                    });
+                } else {
+                    visit_dict_codes($codes, $off, len, |r, code| {
+                        let bits: u64 = ($to_bits)($dvals[code]);
+                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                    });
+                }
+            } else if is_first {
+                visit_dict_codes($codes, $off, len, |r, code| {
+                    if $codes_val.value($off + r) && $dict_val.value(code) {
+                        let bits: u64 = ($to_bits)($dvals[code]);
+                        out.push(null_mask | (u128::from(bits & mask) << shift));
+                    } else {
+                        out.push(0);
+                    }
+                });
+            } else {
+                visit_dict_codes($codes, $off, len, |r, code| {
+                    if $codes_val.value($off + r) && $dict_val.value(code) {
+                        let bits: u64 = ($to_bits)($dvals[code]);
+                        out[r] |= null_mask | (u128::from(bits & mask) << shift);
+                    }
+                });
+            }
+        }};
+    }
+
     match col {
         VortexColumn::Primitive {
             array,
@@ -1139,24 +1264,63 @@ pub(crate) fn resolve_fixed_bits_segment(
             offset,
             ..
         } => {
-            if validity.all_true() {
-                for r in 0..len {
-                    out.push(read_prim_bits(array, *offset + r));
+            let off = *offset;
+            match array.ptype() {
+                PType::I8 => {
+                    pack_slice!(array.as_slice::<i8>(), validity, off, |v: i8| u64::from(
+                        v.cast_unsigned()
+                    ));
                 }
-            } else {
-                for r in 0..len {
-                    let idx = *offset + r;
-                    out.push(
-                        validity
-                            .value(idx)
-                            .then(|| read_prim_bits(array, idx))
-                            .flatten(),
-                    );
+                PType::I16 => {
+                    pack_slice!(array.as_slice::<i16>(), validity, off, |v: i16| u64::from(
+                        v.cast_unsigned()
+                    ));
+                }
+                PType::I32 => {
+                    pack_slice!(array.as_slice::<i32>(), validity, off, |v: i32| u64::from(
+                        v.cast_unsigned()
+                    ));
+                }
+                PType::I64 => {
+                    pack_slice!(array.as_slice::<i64>(), validity, off, i64::cast_unsigned);
+                }
+                PType::U8 => {
+                    pack_slice!(array.as_slice::<u8>(), validity, off, u64::from);
+                }
+                PType::U16 => {
+                    pack_slice!(array.as_slice::<u16>(), validity, off, u64::from);
+                }
+                PType::U32 => {
+                    pack_slice!(array.as_slice::<u32>(), validity, off, u64::from);
+                }
+                PType::U64 => {
+                    pack_slice!(array.as_slice::<u64>(), validity, off, |v: u64| v);
+                }
+                PType::F32 => {
+                    pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
+                        canonical_f32_bits(v)
+                    ));
+                }
+                PType::F64 => {
+                    pack_slice!(array.as_slice::<f64>(), validity, off, canonical_f64_bits);
+                }
+                PType::F16 => {
+                    if is_first {
+                        out.resize(len, 0);
+                    }
                 }
             }
         }
         VortexColumn::Constant { scalar, .. } => {
-            out.resize(len, scalar_as_fixed_bits(scalar, dt));
+            let word = scalar_as_fixed_bits(scalar, dt)
+                .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
+            if is_first {
+                out.resize(len, word);
+            } else if word != 0 {
+                for w in out.iter_mut() {
+                    *w |= word;
+                }
+            }
         }
         VortexColumn::Dict {
             codes,
@@ -1165,31 +1329,146 @@ pub(crate) fn resolve_fixed_bits_segment(
             offset,
             ..
         } => {
+            let off = *offset;
             let cached = dict_cache.get_or_decode_prim(values, ctx)?;
-            if codes_validity.all_true() {
-                for r in 0..len {
-                    let code = read_dict_code(codes, *offset + r);
-                    out.push(cached.get_fixed_bits(code));
-                }
-            } else {
-                for r in 0..len {
-                    let idx = *offset + r;
-                    out.push(
-                        codes_validity
-                            .value(idx)
-                            .then(|| cached.get_fixed_bits(read_dict_code(codes, idx)))
-                            .flatten(),
+            match cached.values.ptype() {
+                PType::I8 => {
+                    let dvals = cached.values.as_slice::<i8>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        |v: i8| u64::from(v.cast_unsigned())
                     );
+                }
+                PType::I16 => {
+                    let dvals = cached.values.as_slice::<i16>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        |v: i16| u64::from(v.cast_unsigned())
+                    );
+                }
+                PType::I32 => {
+                    let dvals = cached.values.as_slice::<i32>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        |v: i32| u64::from(v.cast_unsigned())
+                    );
+                }
+                PType::I64 => {
+                    let dvals = cached.values.as_slice::<i64>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        i64::cast_unsigned
+                    );
+                }
+                PType::U8 => {
+                    let dvals = cached.values.as_slice::<u8>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        u64::from
+                    );
+                }
+                PType::U16 => {
+                    let dvals = cached.values.as_slice::<u16>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        u64::from
+                    );
+                }
+                PType::U32 => {
+                    let dvals = cached.values.as_slice::<u32>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        u64::from
+                    );
+                }
+                PType::U64 => {
+                    let dvals = cached.values.as_slice::<u64>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        |v: u64| v
+                    );
+                }
+                PType::F32 => {
+                    let dvals = cached.values.as_slice::<f32>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        |v: f32| u64::from(canonical_f32_bits(v))
+                    );
+                }
+                PType::F64 => {
+                    let dvals = cached.values.as_slice::<f64>();
+                    pack_dict_with_vals!(
+                        codes,
+                        codes_validity,
+                        off,
+                        cached.validity,
+                        dvals,
+                        canonical_f64_bits
+                    );
+                }
+                PType::F16 => {
+                    if is_first {
+                        out.resize(len, 0);
+                    }
                 }
             }
         }
         VortexColumn::OnPair { .. } => {
-            out.resize(len, None);
+            if is_first {
+                out.resize(len, 0);
+            }
         }
         VortexColumn::ArrowFallback { array, offset, .. } => {
             let arr = array.as_ref();
-            for r in 0..len {
-                out.push(read_arrow_fixed_bits(arr, *offset + r, dt));
+            let off = *offset;
+            if is_first {
+                for r in 0..len {
+                    let word = read_arrow_fixed_bits(arr, off + r, dt)
+                        .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
+                    out.push(word);
+                }
+            } else {
+                for (r, word) in out.iter_mut().enumerate().take(len) {
+                    if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                        *word |= null_mask | (u128::from(bits & mask) << shift);
+                    }
+                }
             }
         }
     }
@@ -1259,25 +1538,55 @@ pub(crate) fn resolve_i64_segment(
             ..
         } => {
             let off = *offset;
-            if validity.all_true() {
-                for r in 0..len {
-                    out_vals.push(read_prim_i64(array, off + r).unwrap_or(0));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    if validity.value(off + r) {
-                        out_vals.push(read_prim_i64(array, off + r).unwrap_or(0));
-                        out_valid.push(1);
+            macro_rules! resolve_prim_i64 {
+                ($slice:expr, $conv:expr) => {{
+                    let vals = &$slice[off..off + len];
+                    if validity.all_true() {
+                        for &v in vals {
+                            out_vals.push(($conv)(v));
+                        }
+                        Ok(false)
                     } else {
-                        out_vals.push(0);
-                        out_valid.push(0);
-                        any_null = true;
+                        out_valid.reserve(len);
+                        let mut any_null = false;
+                        for (r, &v) in vals.iter().enumerate() {
+                            if validity.value(off + r) {
+                                out_vals.push(($conv)(v));
+                                out_valid.push(1);
+                            } else {
+                                out_vals.push(0);
+                                out_valid.push(0);
+                                any_null = true;
+                            }
+                        }
+                        Ok(any_null)
+                    }
+                }};
+            }
+            match array.ptype() {
+                PType::I8 => resolve_prim_i64!(array.as_slice::<i8>(), i64::from),
+                PType::I16 => resolve_prim_i64!(array.as_slice::<i16>(), i64::from),
+                PType::I32 => resolve_prim_i64!(array.as_slice::<i32>(), i64::from),
+                PType::I64 => resolve_prim_i64!(array.as_slice::<i64>(), |v: i64| v),
+                PType::U8 => resolve_prim_i64!(array.as_slice::<u8>(), i64::from),
+                PType::U16 => resolve_prim_i64!(array.as_slice::<u16>(), i64::from),
+                PType::U32 => resolve_prim_i64!(array.as_slice::<u32>(), i64::from),
+                PType::U64 => resolve_prim_i64!(array.as_slice::<u64>(), u64::cast_signed),
+                _ => {
+                    out_vals.resize(len, 0);
+                    if validity.all_true() {
+                        Ok(false)
+                    } else {
+                        out_valid.reserve(len);
+                        let mut any_null = false;
+                        for r in 0..len {
+                            let valid = validity.value(off + r);
+                            out_valid.push(u8::from(valid));
+                            any_null |= !valid;
+                        }
+                        Ok(any_null)
                     }
                 }
-                Ok(any_null)
             }
         }
         VortexColumn::Dict {
@@ -1289,29 +1598,44 @@ pub(crate) fn resolve_i64_segment(
         } => {
             let off = *offset;
             let cached = dict_cache.get_or_decode_prim(values, ctx)?;
-            if codes_validity.all_true() && cached.validity.all_true() {
-                for r in 0..len {
-                    let code = read_dict_code(codes, off + r);
-                    out_vals.push(read_prim_i64(&cached.values, code).unwrap_or(0));
-                }
-                Ok(false)
-            } else {
-                out_valid.reserve(len);
-                let mut any_null = false;
-                for r in 0..len {
-                    let idx = off + r;
-                    if codes_validity.value(idx)
-                        && let Some(v) = cached.get_i64(read_dict_code(codes, idx))
-                    {
-                        out_vals.push(v);
-                        out_valid.push(1);
+            macro_rules! resolve_dict_i64 {
+                ($dvals:expr, $conv:expr) => {{
+                    if codes_validity.all_true() && cached.validity.all_true() {
+                        visit_dict_codes(codes, off, len, |_, code| {
+                            out_vals.push(($conv)($dvals[code]));
+                        });
+                        Ok(false)
                     } else {
-                        out_vals.push(0);
-                        out_valid.push(0);
-                        any_null = true;
+                        out_valid.reserve(len);
+                        let mut any_null = false;
+                        visit_dict_codes(codes, off, len, |r, code| {
+                            if codes_validity.value(off + r) && cached.validity.value(code) {
+                                out_vals.push(($conv)($dvals[code]));
+                                out_valid.push(1);
+                            } else {
+                                out_vals.push(0);
+                                out_valid.push(0);
+                                any_null = true;
+                            }
+                        });
+                        Ok(any_null)
                     }
+                }};
+            }
+            match cached.values.ptype() {
+                PType::I8 => resolve_dict_i64!(cached.values.as_slice::<i8>(), i64::from),
+                PType::I16 => resolve_dict_i64!(cached.values.as_slice::<i16>(), i64::from),
+                PType::I32 => resolve_dict_i64!(cached.values.as_slice::<i32>(), i64::from),
+                PType::I64 => resolve_dict_i64!(cached.values.as_slice::<i64>(), |v: i64| v),
+                PType::U8 => resolve_dict_i64!(cached.values.as_slice::<u8>(), i64::from),
+                PType::U16 => resolve_dict_i64!(cached.values.as_slice::<u16>(), i64::from),
+                PType::U32 => resolve_dict_i64!(cached.values.as_slice::<u32>(), i64::from),
+                PType::U64 => resolve_dict_i64!(cached.values.as_slice::<u64>(), u64::cast_signed),
+                _ => {
+                    out_vals.resize(len, 0);
+                    out_valid.resize(len, 0);
+                    Ok(len > 0)
                 }
-                Ok(any_null)
             }
         }
         VortexColumn::Constant { scalar, .. } => {
@@ -1730,24 +2054,6 @@ fn read_prim_f64(array: &PrimitiveArray, idx: usize) -> Option<f64> {
         PType::U64 => Some(array.as_slice::<u64>()[idx] as f64),
         PType::F32 => Some(f64::from(array.as_slice::<f32>()[idx])),
         PType::F64 => Some(array.as_slice::<f64>()[idx]),
-        PType::F16 => None,
-    }
-}
-
-/// Reads raw fixed-width key bits from element `idx` of a Vortex [`PrimitiveArray`].
-#[inline]
-fn read_prim_bits(array: &PrimitiveArray, idx: usize) -> Option<u64> {
-    match array.ptype() {
-        PType::I8 => Some(u64::from(array.as_slice::<i8>()[idx].cast_unsigned())),
-        PType::I16 => Some(u64::from(array.as_slice::<i16>()[idx].cast_unsigned())),
-        PType::I32 => Some(u64::from(array.as_slice::<i32>()[idx].cast_unsigned())),
-        PType::I64 => Some(array.as_slice::<i64>()[idx].cast_unsigned()),
-        PType::U8 => Some(u64::from(array.as_slice::<u8>()[idx])),
-        PType::U16 => Some(u64::from(array.as_slice::<u16>()[idx])),
-        PType::U32 => Some(u64::from(array.as_slice::<u32>()[idx])),
-        PType::U64 => Some(array.as_slice::<u64>()[idx]),
-        PType::F32 => Some(u64::from(canonical_f32_bits(array.as_slice::<f32>()[idx]))),
-        PType::F64 => Some(canonical_f64_bits(array.as_slice::<f64>()[idx])),
         PType::F16 => None,
     }
 }

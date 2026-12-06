@@ -17,6 +17,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
@@ -29,17 +30,20 @@ use super::count_distinct::{
     DistinctValKind, GroupKey,
 };
 use super::german_str::{
-    BorrowedDict, GermanStr, HashedGermanStr, SharedBorrowedDicts, StrArena, StrStore,
-    hash_opt_bytes, mix_u64, mix_u128, table_hash,
+    BorrowedDict, GermanStr, HashedGermanStr, SharedBorrowedDicts, StrArena, StrOutputDecoder,
+    StrStore, hash_opt_bytes, mix_u64, mix_u128, table_hash,
 };
 use super::key_layout::KeyLayout;
 use super::unordered_limit::LockedKeys;
 use super::vector::{
-    DecodedSegment, VortexColumn, WorkerScratch, read_dict_code, resolve_str_segment,
+    DecodedSegment, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
 
 /// Number of Phase 1 L1/TLB-resident radix partitions.
 pub(crate) const NUM_PARTITIONS: usize = DISTINCT_PARTITIONS;
+
+/// Fixed block capacity for zero-realloc Phase 1 chunked scatter buffers.
+pub(crate) const SCATTER_BLOCK_CAP: usize = 8_192;
 
 /// Maximum entries held in a worker's single L2-resident pre-aggregation table
 /// before switching to 16-way L1/TLB-resident scatter.
@@ -307,6 +311,26 @@ impl<K: GroupKey> PartitionScatter<K> {
         }
     }
 
+    /// Creates a pre-allocated [`PartitionScatter`] with capacity `cap` matching
+    /// `template`'s column schema (zero doubling reallocations during Phase 1).
+    pub(crate) fn with_capacity_like(template: &Self, cap: usize) -> Self {
+        let mut cols = Vec::with_capacity(template.cols.len());
+        for col in &template.cols {
+            let mut c = col.new_empty_like();
+            c.reserve(cap);
+            cols.push(c);
+        }
+        Self {
+            keys: Vec::with_capacity(cap),
+            run_lens: if template.cols.is_empty() {
+                Vec::with_capacity(cap)
+            } else {
+                Vec::new()
+            },
+            cols,
+        }
+    }
+
     /// Estimates heap bytes retained by this scatter buffer.
     pub(crate) fn allocated_bytes(&self) -> usize {
         let col_bytes: usize = self.cols.iter().map(TypedScatterCol::allocated_bytes).sum();
@@ -359,7 +383,9 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     scattered_mode: bool,
     /// Pre-aggregated flushed chunks per partition (populated when L2 overflows or finishes).
     flushed_parts: [Vec<FlushedPart<K>>; NUM_PARTITIONS],
-    /// 16 L1/TLB-resident raw scatter streams.
+    /// Completed fixed-capacity raw scatter blocks per partition (zero-realloc).
+    completed_scatter_parts: [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
+    /// Active L1/TLB-resident raw scatter block per partition.
     scatter_parts: [PartitionScatter<K>; NUM_PARTITIONS],
     /// Isolated `COUNT(DISTINCT)` streams (one per `AggKind::CountDistinct`).
     distinct_streams: Vec<DistinctStreamAny<K>>,
@@ -370,7 +396,7 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
 /// Finished Phase 1 partition chunks for one worker and key type `K`.
 pub(crate) type FinishedWorkerParts<K> = (
     [Vec<FlushedPart<K>>; NUM_PARTITIONS],
-    [PartitionScatter<K>; NUM_PARTITIONS],
+    [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
     Vec<(usize, [DistinctChunkAny<K>; NUM_PARTITIONS])>,
 );
 
@@ -398,9 +424,26 @@ impl<K: GroupKey> WorkerKeyState<K> {
             rle_last: None,
             scattered_mode: false,
             flushed_parts: std::array::from_fn(|_| Vec::new()),
+            completed_scatter_parts: std::array::from_fn(|_| Vec::new()),
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
             distinct_streams,
             num_aggs: aggs.len(),
+        }
+    }
+
+    /// Ensures partition `p`'s active scatter block has room for at least `needed`
+    /// additional rows without reallocating, archiving the previous block into
+    /// `completed_scatter_parts[p]` when full.
+    #[inline]
+    fn roll_scatter_block(&mut self, p: usize, needed: usize) {
+        let cur = &mut self.scatter_parts[p];
+        if cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
+            let cap = SCATTER_BLOCK_CAP.max(needed);
+            let fresh = PartitionScatter::with_capacity_like(cur, cap);
+            let prev = std::mem::replace(cur, fresh);
+            if !prev.keys.is_empty() {
+                self.completed_scatter_parts[p].push(prev);
+            }
         }
     }
 
@@ -416,7 +459,13 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .flat_map(|v| v.iter())
             .map(FlushedPart::allocated_bytes)
             .sum();
-        let scatter: usize = self
+        let completed_scatter: usize = self
+            .completed_scatter_parts
+            .iter()
+            .flat_map(|v| v.iter())
+            .map(PartitionScatter::allocated_bytes)
+            .sum();
+        let active_scatter: usize = self
             .scatter_parts
             .iter()
             .map(PartitionScatter::allocated_bytes)
@@ -427,7 +476,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .map(DistinctStreamAny::allocated_bytes)
             .sum();
         l2.saturating_add(flushed)
-            .saturating_add(scatter)
+            .saturating_add(completed_scatter)
+            .saturating_add(active_scatter)
             .saturating_add(distinct)
     }
 
@@ -500,6 +550,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
                         continue;
                     }
                 }
+                if part.keys.len() == part.keys.capacity() {
+                    self.roll_scatter_block(p, 1);
+                }
+                let part = &mut self.scatter_parts[p];
                 part.keys.push(key);
                 part.run_lens.push(1);
             }
@@ -508,10 +562,19 @@ impl<K: GroupKey> WorkerKeyState<K> {
             let tail = &keys_and_hashes[start_row..];
             bufs.part_indices.clear();
             bufs.part_indices.reserve(tail.len());
-            for &(key, hash) in tail {
+            let mut part_counts = [0usize; NUM_PARTITIONS];
+            for &(_, hash) in tail {
                 let p = u8::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
                     .expect("partition index fits in u8");
                 bufs.part_indices.push(p);
+                part_counts[usize::from(p)] += 1;
+            }
+            for (p, &cnt) in part_counts.iter().enumerate() {
+                if cnt > 0 {
+                    self.roll_scatter_block(p, cnt);
+                }
+            }
+            for (&(key, _), &p) in tail.iter().zip(bufs.part_indices.iter()) {
                 self.scatter_parts[usize::from(p)].keys.push(key);
             }
             for (ci, resolved) in bufs.resolved_scatter.iter().enumerate() {
@@ -600,9 +663,12 @@ impl<K: GroupKey> WorkerKeyState<K> {
         }
         let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
             .expect("partition index fits in usize");
-        let part = &mut self.scatter_parts[p];
         while count > 0 {
             let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
+            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
+                self.roll_scatter_block(p, 1);
+            }
+            let part = &mut self.scatter_parts[p];
             part.keys.push(key);
             part.run_lens.push(chunk);
             count -= u64::from(chunk);
@@ -645,8 +711,8 @@ impl<K: GroupKey> WorkerKeyState<K> {
 
         let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
             .expect("partition index fits in usize");
-        let part = &mut self.scatter_parts[p];
         if scatter_spec.cols.is_empty() {
+            let part = &mut self.scatter_parts[p];
             if let Some(&last_k) = part.keys.last()
                 && !part.run_lens.is_empty()
             {
@@ -659,9 +725,17 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     }
                 }
             }
+            if part.keys.len() == part.keys.capacity() {
+                self.roll_scatter_block(p, 1);
+            }
+            let part = &mut self.scatter_parts[p];
             part.keys.push(key);
             part.run_lens.push(1);
         } else {
+            if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
+                self.roll_scatter_block(p, 1);
+            }
+            let part = &mut self.scatter_parts[p];
             part.keys.push(key);
             for (ci, &(proj_col, _)) in scatter_spec.cols.iter().enumerate() {
                 part.cols[ci].push_from_segment(seg, proj_col, row, scratch)?;
@@ -754,6 +828,170 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.rle_last = None;
     }
 
+    /// Decodes any compressed `OnPair` [`GermanStr`] keys or distinct values inside
+    /// this worker's already-flushed state into `arena` (tagged with `arena_id`) and
+    /// re-routes moved rows to their true UTF-8 radix partition `0..16`, adding
+    /// `extra_base_bytes` (e.g. `FixedPlusStr::empty_str`) to every reservation sync.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if `OnPair` decompression or memory reservation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal mixed-dict reconciliation helper tracking exact worker reservation"
+    )]
+    pub(crate) fn redecode_compressed<'a>(
+        &mut self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+        extra_base_bytes: usize,
+    ) -> DataFusionResult<()> {
+        let num_aggs = self.num_aggs;
+        let mut moved_flushed: [Vec<FlushedPart<K>>; NUM_PARTITIONS] =
+            std::array::from_fn(|_| Vec::new());
+        let mut moved_scattered: [Vec<PartitionScatter<K>>; NUM_PARTITIONS] =
+            std::array::from_fn(|_| Vec::new());
+
+        // 1. Flushed L2 chunks.
+        for (p, chunks) in self.flushed_parts.iter_mut().enumerate() {
+            for chunk in chunks.iter_mut() {
+                let mut by_part: [FlushedPart<K>; NUM_PARTITIONS] =
+                    std::array::from_fn(|_| FlushedPart {
+                        keys: Vec::new(),
+                        accs: Vec::new(),
+                    });
+                let mut any_moved = false;
+                let mut kept_keys = Vec::new();
+                let mut kept_accs = Vec::new();
+                for i in 0..chunk.keys.len() {
+                    let k = chunk.keys[i];
+                    let (new_k, new_h, changed) =
+                        k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+                    let dst_p = if changed {
+                        usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                            .expect("partition index fits in usize")
+                    } else {
+                        p
+                    };
+                    if dst_p != p {
+                        if !any_moved {
+                            kept_keys.extend_from_slice(&chunk.keys[..i]);
+                            if num_aggs > 0 {
+                                kept_accs.extend_from_slice(&chunk.accs[..i * num_aggs]);
+                            }
+                            any_moved = true;
+                        }
+                        by_part[dst_p].keys.push(new_k);
+                        if num_aggs > 0 {
+                            let base = i * num_aggs;
+                            by_part[dst_p]
+                                .accs
+                                .extend_from_slice(&chunk.accs[base..base + num_aggs]);
+                        }
+                    } else if any_moved {
+                        kept_keys.push(new_k);
+                        if num_aggs > 0 {
+                            let base = i * num_aggs;
+                            kept_accs.extend_from_slice(&chunk.accs[base..base + num_aggs]);
+                        }
+                    } else if changed {
+                        chunk.keys[i] = new_k;
+                    }
+                }
+                if any_moved {
+                    chunk.keys = kept_keys;
+                    chunk.accs = kept_accs;
+                    for (dst_p, fp) in by_part.into_iter().enumerate() {
+                        if !fp.keys.is_empty() {
+                            moved_flushed[dst_p].push(fp);
+                        }
+                    }
+                }
+            }
+        }
+        for (dst_p, chunks) in moved_flushed.into_iter().enumerate() {
+            self.flushed_parts[dst_p].extend(chunks);
+        }
+        tracked.sync(
+            self.allocated_bytes()
+                .saturating_add(arena.allocated_bytes())
+                .saturating_add(extra_base_bytes),
+        )?;
+
+        // 2. Completed + active scatter blocks (syncing incrementally per block).
+        let mut moved_scattered_bytes = 0usize;
+        for p in 0..NUM_PARTITIONS {
+            let block_count = self.completed_scatter_parts[p].len();
+            for bi in 0..block_count {
+                redecode_scatter_block(
+                    p,
+                    &mut self.completed_scatter_parts[p][bi],
+                    &mut moved_scattered,
+                    &mut moved_scattered_bytes,
+                    store,
+                    decoder,
+                    arena,
+                    arena_id,
+                    hasher,
+                )?;
+                tracked.sync(
+                    self.allocated_bytes()
+                        .saturating_add(moved_scattered_bytes)
+                        .saturating_add(arena.allocated_bytes())
+                        .saturating_add(extra_base_bytes),
+                )?;
+            }
+        }
+        for p in 0..NUM_PARTITIONS {
+            redecode_scatter_block(
+                p,
+                &mut self.scatter_parts[p],
+                &mut moved_scattered,
+                &mut moved_scattered_bytes,
+                store,
+                decoder,
+                arena,
+                arena_id,
+                hasher,
+            )?;
+            tracked.sync(
+                self.allocated_bytes()
+                    .saturating_add(moved_scattered_bytes)
+                    .saturating_add(arena.allocated_bytes())
+                    .saturating_add(extra_base_bytes),
+            )?;
+        }
+        for (dst_p, blocks) in moved_scattered.into_iter().enumerate() {
+            self.completed_scatter_parts[dst_p].extend(blocks);
+        }
+        tracked.sync(
+            self.allocated_bytes()
+                .saturating_add(arena.allocated_bytes())
+                .saturating_add(extra_base_bytes),
+        )?;
+
+        // 3. Grouped COUNT(DISTINCT) streams (syncing incrementally per stream).
+        let ds_count = self.distinct_streams.len();
+        for di in 0..ds_count {
+            self.distinct_streams[di]
+                .redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+            tracked.sync(
+                self.allocated_bytes()
+                    .saturating_add(arena.allocated_bytes())
+                    .saturating_add(extra_base_bytes),
+            )?;
+        }
+        tracked.sync_exact(
+            self.allocated_bytes()
+                .saturating_add(arena.allocated_bytes())
+                .saturating_add(extra_base_bytes),
+        )
+    }
+
     /// Flushes any remaining L2 entries, tags all arena-backed [`GermanStr`]s with
     /// `worker_idx`, and returns the 16-partition chunks for Phase 2 handoff.
     pub(crate) fn finish(mut self, worker_idx: u16, aggs: &[AggKind]) -> FinishedWorkerParts<K> {
@@ -773,16 +1011,128 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
-        for sp in &mut self.scatter_parts {
-            sp.tag_arena_id(worker_idx);
+        for (p, mut active) in self.scatter_parts.into_iter().enumerate() {
+            for sp in &mut self.completed_scatter_parts[p] {
+                sp.tag_arena_id(worker_idx);
+            }
+            if !active.keys.is_empty() {
+                active.tag_arena_id(worker_idx);
+                self.completed_scatter_parts[p].push(active);
+            }
         }
         let distinct_out = self
             .distinct_streams
             .into_iter()
             .map(|ds| ds.finish(worker_idx))
             .collect();
-        (self.flushed_parts, self.scatter_parts, distinct_out)
+        (
+            self.flushed_parts,
+            self.completed_scatter_parts,
+            distinct_out,
+        )
     }
+}
+
+/// Re-decodes compressed `OnPair` keys inside one [`PartitionScatter`] block
+/// belonging to partition `p`, appending any moved rows into `moved_scattered`
+/// and adding their heap bytes to `moved_scattered_bytes`.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if `OnPair` decompression fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal per-block scatter redecode helper"
+)]
+fn redecode_scatter_block<'a, K: GroupKey>(
+    p: usize,
+    sp: &mut PartitionScatter<K>,
+    moved_scattered: &mut [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
+    moved_scattered_bytes: &mut usize,
+    store: &StrStore<'a>,
+    decoder: &mut StrOutputDecoder<'a>,
+    arena: &mut StrArena,
+    arena_id: u16,
+    hasher: &LocalByteHasher,
+) -> DataFusionResult<()> {
+    if sp.keys.is_empty() {
+        return Ok(());
+    }
+    let mut by_part: [PartitionScatter<K>; NUM_PARTITIONS] =
+        std::array::from_fn(|_| PartitionScatter {
+            keys: Vec::new(),
+            run_lens: Vec::new(),
+            cols: sp
+                .cols
+                .iter()
+                .map(TypedScatterCol::new_empty_like)
+                .collect(),
+        });
+    let mut any_moved = false;
+    let mut kept_keys = Vec::new();
+    let mut kept_run_lens = Vec::new();
+    let mut kept_cols: Vec<TypedScatterCol> = Vec::new();
+    let has_rle = !sp.run_lens.is_empty();
+    for i in 0..sp.keys.len() {
+        let k = sp.keys[i];
+        let (new_k, new_h, changed) =
+            k.redecode_compressed(store, decoder, arena, arena_id, hasher)?;
+        let dst_p = if changed {
+            usize::try_from(new_h & ((NUM_PARTITIONS - 1) as u64))
+                .expect("partition index fits in usize")
+        } else {
+            p
+        };
+        if dst_p != p {
+            if !any_moved {
+                kept_keys.extend_from_slice(&sp.keys[..i]);
+                if has_rle {
+                    kept_run_lens.extend_from_slice(&sp.run_lens[..i]);
+                }
+                kept_cols = sp
+                    .cols
+                    .iter()
+                    .map(TypedScatterCol::new_empty_like)
+                    .collect();
+                for r in 0..i {
+                    for (ci, col) in kept_cols.iter_mut().enumerate() {
+                        col.push_row_from(&sp.cols[ci], r);
+                    }
+                }
+                any_moved = true;
+            }
+            by_part[dst_p].keys.push(new_k);
+            if has_rle {
+                by_part[dst_p].run_lens.push(sp.run_lens[i]);
+            }
+            for (ci, col) in by_part[dst_p].cols.iter_mut().enumerate() {
+                col.push_row_from(&sp.cols[ci], i);
+            }
+        } else if any_moved {
+            kept_keys.push(new_k);
+            if has_rle {
+                kept_run_lens.push(sp.run_lens[i]);
+            }
+            for (ci, col) in kept_cols.iter_mut().enumerate() {
+                col.push_row_from(&sp.cols[ci], i);
+            }
+        } else if changed {
+            sp.keys[i] = new_k;
+        }
+    }
+    if any_moved {
+        sp.keys = kept_keys;
+        sp.run_lens = kept_run_lens;
+        sp.cols = kept_cols;
+        for (dst_p, msp) in by_part.into_iter().enumerate() {
+            if !msp.keys.is_empty() {
+                *moved_scattered_bytes =
+                    moved_scattered_bytes.saturating_add(msp.allocated_bytes());
+                moved_scattered[dst_p].push(msp);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Unified Phase 1 worker state across all 7 orthogonal [`KeyLayout`]s and
@@ -837,6 +1187,72 @@ impl WorkerState {
                     es.flush_l2_to_parts(false);
                 }
             }
+        }
+    }
+
+    /// Re-decodes any compressed `OnPair` [`GermanStr`] keys or distinct values in
+    /// this worker's state into `arena` (tagged with `arena_id`) and updates `tracked`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if `OnPair` decompression or memory reservation fails.
+    pub(crate) fn redecode_compressed<'a>(
+        &mut self,
+        store: &StrStore<'a>,
+        decoder: &mut StrOutputDecoder<'a>,
+        arena: &mut StrArena,
+        arena_id: u16,
+        hasher: &LocalByteHasher,
+        tracked: &mut TrackedReservation,
+    ) -> DataFusionResult<()> {
+        match self {
+            Self::Empty { accs, distinct } => {
+                let acc_bytes = accs.capacity() * size_of::<AccSlot>();
+                for di in 0..distinct.len() {
+                    distinct[di]
+                        .redecode_compressed_global(store, decoder, arena, arena_id, hasher)?;
+                    let dist_bytes: usize = distinct
+                        .iter()
+                        .map(DistinctStreamAny::allocated_bytes)
+                        .sum();
+                    tracked.sync(
+                        acc_bytes
+                            .saturating_add(dist_bytes)
+                            .saturating_add(arena.allocated_bytes()),
+                    )?;
+                }
+                tracked.sync_exact(
+                    self.allocated_bytes()
+                        .saturating_add(arena.allocated_bytes()),
+                )
+            }
+            Self::FixedU32(s) => {
+                s.redecode_compressed(store, decoder, arena, arena_id, hasher, tracked, 0)
+            }
+            Self::FixedU64(s) => {
+                s.redecode_compressed(store, decoder, arena, arena_id, hasher, tracked, 0)
+            }
+            Self::FixedU128(s) => {
+                s.redecode_compressed(store, decoder, arena, arena_id, hasher, tracked, 0)
+            }
+            Self::GermanStr(s) => {
+                s.redecode_compressed(store, decoder, arena, arena_id, hasher, tracked, 0)
+            }
+            Self::FixedPlusStr { main, empty_str } => {
+                let empty_bytes = empty_str
+                    .as_deref()
+                    .map_or(0, WorkerKeyState::allocated_bytes);
+                main.redecode_compressed(
+                    store,
+                    decoder,
+                    arena,
+                    arena_id,
+                    hasher,
+                    tracked,
+                    empty_bytes,
+                )
+            }
+            Self::Locked { .. } => Ok(()),
         }
     }
 
@@ -1040,20 +1456,17 @@ impl WorkerState {
                             bufs.active_codes.clear();
                             let mut null_count = 0u64;
                             if codes_validity.all_true() {
-                                for r in 0..seg.len {
-                                    let code = read_dict_code(codes, off + r);
+                                visit_dict_codes(codes, off, seg.len, |_, code| {
                                     if bufs.dict_counts[code] == 0 {
                                         bufs.active_codes.push(
                                             u32::try_from(code).expect("dict code fits in u32"),
                                         );
                                     }
                                     bufs.dict_counts[code] += 1;
-                                }
+                                });
                             } else {
-                                for r in 0..seg.len {
-                                    let idx = off + r;
-                                    if codes_validity.value(idx) {
-                                        let code = read_dict_code(codes, idx);
+                                visit_dict_codes(codes, off, seg.len, |r, code| {
+                                    if codes_validity.value(off + r) {
                                         if bufs.dict_counts[code] == 0 {
                                             bufs.active_codes.push(
                                                 u32::try_from(code).expect("dict code fits in u32"),
@@ -1063,7 +1476,7 @@ impl WorkerState {
                                     } else {
                                         null_count += 1;
                                     }
-                                }
+                                });
                             }
                             bufs.resolved_dict_runs.clear();
                             bufs.resolved_dict_runs.reserve(bufs.active_codes.len() + 1);
@@ -1190,19 +1603,16 @@ impl WorkerState {
                     {
                         let cached = scratch.get_or_decode_str(values)?;
                         if codes_validity.all_true() {
-                            for r in 0..seg.len {
-                                let code = read_dict_code(codes, off + r);
+                            visit_dict_codes(codes, off, seg.len, |_, code| {
                                 if cached.is_empty_str_code(code) {
                                     bufs.str_keys.push((GermanStr::EMPTY, 0));
                                 } else {
                                     bufs.str_keys.push(cached.resolve(code, hasher));
                                 }
-                            }
+                            });
                         } else {
-                            for r in 0..seg.len {
-                                let idx = off + r;
-                                if codes_validity.value(idx) {
-                                    let code = read_dict_code(codes, idx);
+                            visit_dict_codes(codes, off, seg.len, |r, code| {
+                                if codes_validity.value(off + r) {
                                     if cached.is_empty_str_code(code) {
                                         bufs.str_keys.push((GermanStr::EMPTY, 0));
                                     } else {
@@ -1211,7 +1621,7 @@ impl WorkerState {
                                 } else {
                                     bufs.str_keys.push((GermanStr::NULL, null_hash));
                                 }
-                            }
+                            });
                         }
                     }
                     for r in 0..seg.len {

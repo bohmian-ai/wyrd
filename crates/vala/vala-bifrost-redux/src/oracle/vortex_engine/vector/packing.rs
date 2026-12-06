@@ -24,10 +24,24 @@ macro_rules! downcast_prim {
     };
 }
 
-/// Packs one fixed-width key column from `seg` (described by `key_col`)
+/// Packing mode controlling buffer initialization and IEEE-754 float bit
+/// handling in [`pack_fixed_col_into_u128`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackColMode {
+    /// When `true`, clears and populates `out`; when `false`, ORs bits into
+    /// existing words of `out`.
+    pub(crate) is_first: bool,
+    /// When `true` (GROUP BY keys), canonicalizes `-0.0` to `+0.0` and all
+    /// `NaN` bit patterns to a single canonical `NaN`. When `false` (inline
+    /// aggregate payloads), preserves raw IEEE-754 bits so `MIN`/`MAX`
+    /// `total_cmp` distinguishes `-0.0` and negative `NaN`s.
+    pub(crate) canonicalize_floats: bool,
+}
+
+/// Packs one fixed-width column from `seg` (described by `key_col`)
 /// directly into `out` (`u128` words), hoisting `VortexColumn`, `PType`, `Dict`
 /// code `PType`, and nullability checks outside the row loop and avoiding
-/// zero-`memset` when `is_first == true`.
+/// zero-`memset` when `mode.is_first == true`.
 ///
 /// When `out_valid` is `Some(v)`, records per-row validity (`1` = non-null,
 /// `0` = null) ONLY if at least one `NULL` is observed, returning `Ok(has_nulls)`.
@@ -38,12 +52,14 @@ macro_rules! downcast_prim {
 pub(crate) fn pack_fixed_col_into_u128(
     seg: &DecodedSegment,
     key_col: &FixedKeyCol,
-    is_first: bool,
+    mode: PackColMode,
     dict_cache: &mut DictValuesCache,
     ctx: &mut ExecutionCtx,
     out: &mut Vec<u128>,
     mut out_valid: Option<&mut Vec<u8>>,
 ) -> DataFusionResult<bool> {
+    let is_first = mode.is_first;
+    let canonicalize_floats = mode.canonicalize_floats;
     let col = &seg.columns[key_col.proj_col];
     let dt = &key_col.data_type;
     let len = seg.len;
@@ -225,12 +241,22 @@ pub(crate) fn pack_fixed_col_into_u128(
                     pack_slice!(array.as_slice::<u64>(), validity, off, |v: u64| v);
                 }
                 PType::F32 => {
-                    pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
-                        canonical_f32_bits(v)
-                    ));
+                    if canonicalize_floats {
+                        pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
+                            canonical_f32_bits(v)
+                        ));
+                    } else {
+                        pack_slice!(array.as_slice::<f32>(), validity, off, |v: f32| u64::from(
+                            v.to_bits()
+                        ));
+                    }
                 }
                 PType::F64 => {
-                    pack_slice!(array.as_slice::<f64>(), validity, off, canonical_f64_bits);
+                    if canonicalize_floats {
+                        pack_slice!(array.as_slice::<f64>(), validity, off, canonical_f64_bits);
+                    } else {
+                        pack_slice!(array.as_slice::<f64>(), validity, off, f64::to_bits);
+                    }
                 }
                 PType::F16 => {
                     if is_first {
@@ -324,12 +350,20 @@ pub(crate) fn pack_fixed_col_into_u128(
                     pack_runend!(values.as_slice::<u64>(), |v: u64| v);
                 }
                 PType::F32 => {
-                    pack_runend!(values.as_slice::<f32>(), |v: f32| u64::from(
-                        canonical_f32_bits(v)
-                    ));
+                    if canonicalize_floats {
+                        pack_runend!(values.as_slice::<f32>(), |v: f32| u64::from(
+                            canonical_f32_bits(v)
+                        ));
+                    } else {
+                        pack_runend!(values.as_slice::<f32>(), |v: f32| u64::from(v.to_bits()));
+                    }
                 }
                 PType::F64 => {
-                    pack_runend!(values.as_slice::<f64>(), canonical_f64_bits);
+                    if canonicalize_floats {
+                        pack_runend!(values.as_slice::<f64>(), canonical_f64_bits);
+                    } else {
+                        pack_runend!(values.as_slice::<f64>(), f64::to_bits);
+                    }
                 }
                 PType::F16 => {
                     if is_first {
@@ -339,7 +373,7 @@ pub(crate) fn pack_fixed_col_into_u128(
             }
         }
         VortexColumn::Constant { scalar, .. } => {
-            let opt_bits = scalar_as_fixed_bits(scalar, dt);
+            let opt_bits = scalar_as_fixed_bits(scalar, dt, canonicalize_floats);
             let word =
                 opt_bits.map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
             if is_first {
@@ -456,25 +490,47 @@ pub(crate) fn pack_fixed_col_into_u128(
                 }
                 PType::F32 => {
                     let dvals = cached.values.as_slice::<f32>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        |v: f32| u64::from(canonical_f32_bits(v))
-                    );
+                    if canonicalize_floats {
+                        pack_dict_with_vals!(
+                            codes,
+                            codes_validity,
+                            off,
+                            cached.validity,
+                            dvals,
+                            |v: f32| u64::from(canonical_f32_bits(v))
+                        );
+                    } else {
+                        pack_dict_with_vals!(
+                            codes,
+                            codes_validity,
+                            off,
+                            cached.validity,
+                            dvals,
+                            |v: f32| u64::from(v.to_bits())
+                        );
+                    }
                 }
                 PType::F64 => {
                     let dvals = cached.values.as_slice::<f64>();
-                    pack_dict_with_vals!(
-                        codes,
-                        codes_validity,
-                        off,
-                        cached.validity,
-                        dvals,
-                        canonical_f64_bits
-                    );
+                    if canonicalize_floats {
+                        pack_dict_with_vals!(
+                            codes,
+                            codes_validity,
+                            off,
+                            cached.validity,
+                            dvals,
+                            canonical_f64_bits
+                        );
+                    } else {
+                        pack_dict_with_vals!(
+                            codes,
+                            codes_validity,
+                            off,
+                            cached.validity,
+                            dvals,
+                            f64::to_bits
+                        );
+                    }
                 }
                 PType::F16 => {
                     if is_first {
@@ -501,7 +557,9 @@ pub(crate) fn pack_fixed_col_into_u128(
                 valid_out.reserve(len);
                 if is_first {
                     for r in 0..len {
-                        if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                        if let Some(bits) =
+                            read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
+                        {
                             out.push(null_mask | (u128::from(bits & mask) << shift));
                             valid_out.push(1);
                         } else {
@@ -512,7 +570,9 @@ pub(crate) fn pack_fixed_col_into_u128(
                     }
                 } else {
                     for (r, word) in out.iter_mut().enumerate().take(len) {
-                        if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                        if let Some(bits) =
+                            read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
+                        {
                             *word |= null_mask | (u128::from(bits & mask) << shift);
                             valid_out.push(1);
                         } else {
@@ -523,13 +583,14 @@ pub(crate) fn pack_fixed_col_into_u128(
                 }
             } else if is_first {
                 for r in 0..len {
-                    let word = read_arrow_fixed_bits(arr, off + r, dt)
+                    let word = read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
                         .map_or(0u128, |bits| null_mask | (u128::from(bits & mask) << shift));
                     out.push(word);
                 }
             } else {
                 for (r, word) in out.iter_mut().enumerate().take(len) {
-                    if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt) {
+                    if let Some(bits) = read_arrow_fixed_bits(arr, off + r, dt, canonicalize_floats)
+                    {
                         *word |= null_mask | (u128::from(bits & mask) << shift);
                     }
                 }
@@ -565,7 +626,7 @@ pub(crate) fn canonical_f64_bits(v: f64) -> u64 {
 
 /// Extracts fixed-width bit representation of a [`Scalar`] matching `dt`.
 #[inline]
-fn scalar_as_fixed_bits(scalar: &Scalar, dt: &DataType) -> Option<u64> {
+fn scalar_as_fixed_bits(scalar: &Scalar, dt: &DataType, canonicalize_floats: bool) -> Option<u64> {
     if scalar.is_null() {
         return None;
     }
@@ -584,8 +645,20 @@ fn scalar_as_fixed_bits(scalar: &Scalar, dt: &DataType) -> Option<u64> {
         DataType::UInt16 => p.as_::<u16>().map(u64::from),
         DataType::UInt32 => p.as_::<u32>().map(u64::from),
         DataType::UInt64 => p.as_::<u64>(),
-        DataType::Float32 => p.as_::<f32>().map(|v| u64::from(canonical_f32_bits(v))),
-        DataType::Float64 => p.as_::<f64>().map(canonical_f64_bits),
+        DataType::Float32 => p.as_::<f32>().map(|v| {
+            u64::from(if canonicalize_floats {
+                canonical_f32_bits(v)
+            } else {
+                v.to_bits()
+            })
+        }),
+        DataType::Float64 => p.as_::<f64>().map(|v| {
+            if canonicalize_floats {
+                canonical_f64_bits(v)
+            } else {
+                v.to_bits()
+            }
+        }),
         _ => None,
     }
 }
@@ -596,6 +669,7 @@ fn read_arrow_fixed_bits(
     array: &dyn arrow::array::Array,
     idx: usize,
     dt: &DataType,
+    canonicalize_floats: bool,
 ) -> Option<u64> {
     if array.is_null(idx) {
         return None;
@@ -627,11 +701,23 @@ fn read_arrow_fixed_bits(
         }
         DataType::Date64 => downcast_prim!(array, idx, Date64Array, i64::cast_unsigned),
         DataType::Float32 => {
-            downcast_prim!(array, idx, Float32Array, |v| u64::from(canonical_f32_bits(
-                v
-            )))
+            downcast_prim!(array, idx, Float32Array, |v: f32| {
+                u64::from(if canonicalize_floats {
+                    canonical_f32_bits(v)
+                } else {
+                    v.to_bits()
+                })
+            })
         }
-        DataType::Float64 => downcast_prim!(array, idx, Float64Array, canonical_f64_bits),
+        DataType::Float64 => {
+            downcast_prim!(array, idx, Float64Array, |v: f64| {
+                if canonicalize_floats {
+                    canonical_f64_bits(v)
+                } else {
+                    v.to_bits()
+                }
+            })
+        }
         DataType::Timestamp(_, _) => read_arrow_i64(array, idx).map(i64::cast_unsigned),
         _ => None,
     }

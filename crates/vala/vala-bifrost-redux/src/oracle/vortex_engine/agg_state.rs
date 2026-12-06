@@ -21,19 +21,23 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Builder, Int64Builder, NullBufferBuilder, UInt64Builder};
 use arrow::datatypes::{
-    DataType, Date32Type, Date64Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
+    DataType, Date32Type, Date64Type, FieldRef, Float32Type, Float64Type, Int8Type, Int16Type,
+    Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType, TimestampMillisecondType,
     TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
 };
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use num_traits::ToPrimitive as _;
 
 use super::german_str::{GermanStr, StrStore};
-use super::key_layout::{decode_german_str_array, emit_prim_array, emit_timestamp_array};
+use super::key_layout::{
+    FixedKeyCol, FixedKeySchema, KeyLayout, decode_german_str_array, emit_prim_array,
+    emit_timestamp_array,
+};
 use super::vector::{
-    DecodedSegment, WorkerScratch, col_is_valid_row, read_f64_col_row, read_i64_col_row,
-    read_str_col_row, read_u64_col_row, resolve_f64_segment, resolve_i64_segment,
-    resolve_str_segment, resolve_u64_segment, resolve_valid_segment,
+    DecodedSegment, DictValuesCache, PackColMode, WorkerScratch, col_is_valid_row,
+    pack_fixed_col_into_u128, read_f64_col_row, read_i64_col_row, read_str_col_row,
+    read_u64_col_row, resolve_f64_segment, resolve_i64_segment, resolve_str_segment,
+    resolve_u64_segment, resolve_valid_segment,
 };
 
 /// Borrowed view over a segment's resolved scatter columns paired with the
@@ -136,7 +140,11 @@ impl<'a> RowSelection<'a> {
 #[inline]
 fn narrow_f64_to_f32(v: f64) -> f32 {
     if v.is_nan() {
-        f32::NAN
+        if v.is_sign_negative() {
+            -f32::NAN
+        } else {
+            f32::NAN
+        }
     } else if v.is_infinite() {
         if v.is_sign_negative() {
             f32::NEG_INFINITY
@@ -182,6 +190,8 @@ pub(crate) enum AggKind {
         input_type: DataType,
         /// Final/partial sum output data type (`Int64`, `UInt64`, or `Float64`).
         output_type: DataType,
+        /// Whether the input column may contain SQL `NULL`.
+        input_nullable: bool,
     },
     /// `AVG(col)` accumulating `(count: u64, sum: f64)`.
     Avg {
@@ -189,6 +199,8 @@ pub(crate) enum AggKind {
         proj_col: usize,
         /// Input column data type.
         input_type: DataType,
+        /// Whether the input column may contain SQL `NULL`.
+        input_nullable: bool,
     },
     /// `MIN(col)` over numeric, date, or timestamp types.
     Min {
@@ -196,6 +208,8 @@ pub(crate) enum AggKind {
         proj_col: usize,
         /// Input/output column data type.
         data_type: DataType,
+        /// Whether the input column may contain SQL `NULL`.
+        input_nullable: bool,
     },
     /// `MAX(col)` over numeric, date, or timestamp types.
     Max {
@@ -203,6 +217,8 @@ pub(crate) enum AggKind {
         proj_col: usize,
         /// Input/output column data type.
         data_type: DataType,
+        /// Whether the input column may contain SQL `NULL`.
+        input_nullable: bool,
     },
     /// `MIN(col)` over UTF-8 or binary string types.
     MinBytes {
@@ -333,14 +349,17 @@ impl AggKind {
             | Self::Avg {
                 proj_col,
                 input_type,
+                ..
             } => Some((*proj_col, ScatterColKind::from_data_type(input_type))),
             Self::Min {
                 proj_col,
                 data_type,
+                ..
             }
             | Self::Max {
                 proj_col,
                 data_type,
+                ..
             }
             | Self::MinBytes {
                 proj_col,
@@ -352,38 +371,130 @@ impl AggKind {
             } => Some((*proj_col, ScatterColKind::from_data_type(data_type))),
         }
     }
+
+    /// Returns `(proj_col, data_type, input_nullable)` for aggregates that
+    /// consume a scattered input column, or `None` for `CountStar`/`CountDistinct`.
+    pub(crate) fn inline_payload_input(&self) -> Option<(usize, &DataType, bool)> {
+        match self {
+            Self::CountStar | Self::CountDistinct { .. } => None,
+            Self::Count {
+                proj_col,
+                input_type,
+            } => Some((*proj_col, input_type, true)),
+            Self::Sum {
+                proj_col,
+                input_type,
+                input_nullable,
+                ..
+            }
+            | Self::Avg {
+                proj_col,
+                input_type,
+                input_nullable,
+            } => Some((*proj_col, input_type, *input_nullable)),
+            Self::Min {
+                proj_col,
+                data_type,
+                input_nullable,
+            }
+            | Self::Max {
+                proj_col,
+                data_type,
+                input_nullable,
+            } => Some((*proj_col, data_type, *input_nullable)),
+            Self::MinBytes {
+                proj_col,
+                data_type,
+            }
+            | Self::MaxBytes {
+                proj_col,
+                data_type,
+            } => Some((*proj_col, data_type, true)),
+        }
+    }
 }
 
 /// Compact word-packed accumulator layout for Phase 2 hash tables.
 ///
 /// `CountStar`, `Count`, and `CountDistinct` occupy **1 `u64` word (8 B)**
 /// instead of a 16-byte [`AccSlot`]; `Sum`, `Avg`, `Min`, `Max`, `MinBytes`,
-/// and `MaxBytes` occupy **2 `u64` words (16 B)**.
+/// and `MaxBytes` occupy **2 `u64` words (16 B)**, except that any non-null
+/// `Avg` reuses an existing `CountStar` (or earlier non-null `Avg`) count word
+/// and occupies **1 `u64` word (8 B)** for its sum alone.
 pub(crate) struct AccWordLayout {
     /// Total `u64` words per group.
     pub(crate) stride: usize,
     /// Word offset of each aggregate within a group's `stride`-word slice.
     pub(crate) offsets: Vec<usize>,
+    /// Optional shared `u64` count-word offset for non-null `AVG` aggregates
+    /// that reuse an existing `COUNT(*)` or non-null `AVG` count word.
+    pub(crate) shared_count_offsets: Vec<Option<usize>>,
 }
 
 impl AccWordLayout {
-    /// Builds a compact word-packed layout for `aggs`.
+    /// Builds a compact word-packed layout for `aggs`, deduplicating count
+    /// words across `COUNT(*)` and non-null `AVG` aggregates.
     #[must_use]
     pub(crate) fn new(aggs: &[AggKind]) -> Self {
         let mut offsets = Vec::with_capacity(aggs.len());
+        let mut shared_count_offsets = vec![None; aggs.len()];
+        let has_count_star = aggs.iter().any(|k| matches!(k, AggKind::CountStar));
+
         let mut stride = 0usize;
-        for kind in aggs {
+        let mut count_word_offset: Option<usize> = None;
+        for (ai, kind) in aggs.iter().enumerate() {
             offsets.push(stride);
-            stride += kind.word_count();
+            match kind {
+                AggKind::CountStar => {
+                    if count_word_offset.is_none() {
+                        count_word_offset = Some(stride);
+                    }
+                    stride += 1;
+                }
+                AggKind::Avg {
+                    input_nullable: false,
+                    ..
+                } => {
+                    if has_count_star {
+                        stride += 1;
+                    } else if let Some(c_off) = count_word_offset {
+                        shared_count_offsets[ai] = Some(c_off);
+                        stride += 1;
+                    } else {
+                        count_word_offset = Some(stride + 1);
+                        stride += 2;
+                    }
+                }
+                _ => {
+                    stride += kind.word_count();
+                }
+            }
         }
-        Self { stride, offsets }
+        if has_count_star {
+            for (ai, kind) in aggs.iter().enumerate() {
+                if matches!(
+                    kind,
+                    AggKind::Avg {
+                        input_nullable: false,
+                        ..
+                    }
+                ) {
+                    shared_count_offsets[ai] = count_word_offset;
+                }
+            }
+        }
+        Self {
+            stride,
+            offsets,
+            shared_count_offsets,
+        }
     }
 
     /// Appends one group's initial identity accumulator words to `dst`.
     #[inline]
     pub(crate) fn init_group(&self, dst: &mut Vec<u64>, aggs: &[AggKind]) {
-        for kind in aggs {
-            if kind.word_count() == 1 {
+        for (ai, kind) in aggs.iter().enumerate() {
+            if kind.word_count() == 1 || self.shared_count_offsets[ai].is_some() {
                 dst.push(0);
             } else {
                 let slot = AccSlot::init(kind);
@@ -393,10 +504,16 @@ impl AccWordLayout {
         }
     }
 
-    /// Reads aggregate `kind` at `offset` from `group_words` as an [`AccSlot`].
+    /// Reads aggregate `agg_idx` (`kind`) from `group_words` as an [`AccSlot`].
     #[inline]
-    pub(crate) fn read_slot(group_words: &[u64], offset: usize, kind: &AggKind) -> AccSlot {
-        if kind.word_count() == 1 {
+    pub(crate) fn read_slot(&self, group_words: &[u64], agg_idx: usize, kind: &AggKind) -> AccSlot {
+        let offset = self.offsets[agg_idx];
+        if let Some(count_off) = self.shared_count_offsets[agg_idx] {
+            AccSlot {
+                lo: group_words[offset],
+                hi: group_words[count_off],
+            }
+        } else if kind.word_count() == 1 {
             AccSlot {
                 lo: group_words[offset],
                 hi: 0,
@@ -409,16 +526,21 @@ impl AccWordLayout {
         }
     }
 
-    /// Merges a pre-aggregated [`AccSlot`] into `group_words` at `offset`.
+    /// Merges a pre-aggregated [`AccSlot`] for `agg_idx` into `group_words`.
     #[inline]
     pub(crate) fn merge_slot(
+        &self,
         group_words: &mut [u64],
-        offset: usize,
+        agg_idx: usize,
         kind: &AggKind,
         other: AccSlot,
         store: &StrStore<'_>,
     ) {
-        if kind.word_count() == 1 {
+        let offset = self.offsets[agg_idx];
+        if self.shared_count_offsets[agg_idx].is_some() {
+            let sum = f64::from_bits(group_words[offset]) + f64::from_bits(other.lo);
+            group_words[offset] = sum.to_bits();
+        } else if kind.word_count() == 1 {
             group_words[offset] = group_words[offset].wrapping_add(other.lo);
         } else {
             let mut slot = AccSlot {
@@ -431,17 +553,28 @@ impl AccWordLayout {
         }
     }
 
-    /// Updates `group_words` at `offset` from a scattered SoA value at `row`.
+    /// Updates `group_words` for `agg_idx` from a scattered SoA value at `row_and_len`.
     #[inline]
     pub(crate) fn update_from_scatter(
+        &self,
         group_words: &mut [u64],
-        offset: usize,
+        agg_idx: usize,
         kind: &AggKind,
         scatter_col: Option<&TypedScatterCol>,
-        row: usize,
-        run_len: u64,
+        row_and_len: (usize, u64),
         store: &StrStore<'_>,
     ) {
+        let (row, run_len) = row_and_len;
+        let offset = self.offsets[agg_idx];
+        if self.shared_count_offsets[agg_idx].is_some() {
+            if let Some(col) = scatter_col
+                && let Some(v) = col.get_f64(row)
+            {
+                let sum = f64::from_bits(group_words[offset]) + v * run_len.to_f64().unwrap_or(0.0);
+                group_words[offset] = sum.to_bits();
+            }
+            return;
+        }
         match kind {
             AggKind::CountStar => {
                 group_words[offset] = group_words[offset].wrapping_add(run_len);
@@ -482,7 +615,7 @@ impl AccWordLayout {
     ) {
         dst.clear();
         for (ai, kind) in aggs.iter().enumerate() {
-            dst.push(Self::read_slot(group_words, self.offsets[ai], kind));
+            dst.push(self.read_slot(group_words, ai, kind));
         }
     }
 
@@ -501,7 +634,7 @@ impl AccWordLayout {
         for gi in 0..num_groups {
             let gw = &acc_words[gi * self.stride..(gi + 1) * self.stride];
             for (ai, kind) in aggs.iter().enumerate() {
-                out.push(Self::read_slot(gw, self.offsets[ai], kind));
+                out.push(self.read_slot(gw, ai, kind));
             }
         }
         out
@@ -906,10 +1039,12 @@ impl AccSlot {
             AggKind::Min {
                 proj_col,
                 data_type,
+                ..
             }
             | AggKind::Max {
                 proj_col,
                 data_type,
+                ..
             } => {
                 let is_min = matches!(kind, AggKind::Min { .. });
                 match data_type {
@@ -1135,10 +1270,12 @@ impl AccSlot {
             AggKind::Min {
                 proj_col,
                 data_type,
+                ..
             }
             | AggKind::Max {
                 proj_col,
                 data_type,
+                ..
             } => {
                 let is_min = matches!(kind, AggKind::Min { .. });
                 match data_type {
@@ -2088,17 +2225,330 @@ impl ScatterColKind {
     }
 }
 
+/// Native fixed-width value representation packed inline into the unused high
+/// bits of a `u128` scatter key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineValKind {
+    /// 8-bit signed integer.
+    I8,
+    /// 16-bit signed integer.
+    I16,
+    /// 32-bit signed integer (`Int32`, `Date32`).
+    I32,
+    /// 64-bit signed integer (`Int64`, `Date64`, `Timestamp`).
+    I64,
+    /// 8-bit unsigned integer.
+    U8,
+    /// 16-bit unsigned integer.
+    U16,
+    /// 32-bit unsigned integer.
+    U32,
+    /// 64-bit unsigned integer.
+    U64,
+    /// 32-bit IEEE-754 floating-point.
+    F32,
+    /// 64-bit IEEE-754 floating-point.
+    F64,
+}
+
+impl InlineValKind {
+    /// Maps a fixed-width Arrow [`DataType`] to its [`InlineValKind`], or
+    /// returns `None` when the type is not eligible for inline-in-key packing.
+    #[inline]
+    pub(crate) const fn from_data_type(dt: &DataType) -> Option<Self> {
+        match dt {
+            DataType::Int8 => Some(Self::I8),
+            DataType::Int16 => Some(Self::I16),
+            DataType::Int32 | DataType::Date32 => Some(Self::I32),
+            DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => Some(Self::I64),
+            DataType::UInt8 => Some(Self::U8),
+            DataType::UInt16 => Some(Self::U16),
+            DataType::UInt32 => Some(Self::U32),
+            DataType::UInt64 => Some(Self::U64),
+            DataType::Float32 => Some(Self::F32),
+            DataType::Float64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    /// Selects the narrowest exact [`InlineValKind`] for `dt`, narrowing
+    /// integer columns when exact `[min, max]` bounds are statically proven by
+    /// file/footer statistics.
+    #[inline]
+    pub(crate) fn narrow_for_bounds(dt: &DataType, bounds: Option<(i64, i64)>) -> Option<Self> {
+        let native = Self::from_data_type(dt)?;
+        let Some((min_v, max_v)) = bounds else {
+            return Some(native);
+        };
+        if min_v > max_v
+            || !matches!(
+                dt,
+                DataType::Int8
+                    | DataType::Int16
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::UInt8
+                    | DataType::UInt16
+                    | DataType::UInt32
+            )
+        {
+            return Some(native);
+        }
+        let narrowed = if min_v >= i64::from(i8::MIN) && max_v <= i64::from(i8::MAX) {
+            Self::I8
+        } else if min_v >= 0 && max_v <= i64::from(u8::MAX) {
+            Self::U8
+        } else if min_v >= i64::from(i16::MIN) && max_v <= i64::from(i16::MAX) {
+            Self::I16
+        } else if min_v >= 0 && max_v <= i64::from(u16::MAX) {
+            Self::U16
+        } else if min_v >= i64::from(i32::MIN) && max_v <= i64::from(i32::MAX) {
+            Self::I32
+        } else {
+            native
+        };
+        if narrowed.bit_width() < native.bit_width() {
+            Some(narrowed)
+        } else {
+            Some(native)
+        }
+    }
+
+    /// Returns the bit width occupied by this value inside the packed `u128`.
+    #[inline]
+    pub(crate) const fn bit_width(self) -> u8 {
+        match self {
+            Self::I8 | Self::U8 => 8,
+            Self::I16 | Self::U16 => 16,
+            Self::I32 | Self::U32 | Self::F32 => 32,
+            Self::I64 | Self::U64 | Self::F64 => 64,
+        }
+    }
+
+    /// Extracts this inline value from `word` at `bit_offset` as a signed `i64`
+    /// with full two's-complement sign extension for signed narrow types.
+    #[inline]
+    pub(crate) fn extract_i64(self, word: u128, bit_offset: u8) -> i64 {
+        let bs = (word >> bit_offset).to_le_bytes();
+        match self {
+            Self::I8 => i64::from(bs[0].cast_signed()),
+            Self::I16 => i64::from(i16::from_le_bytes([bs[0], bs[1]])),
+            Self::I32 => i64::from(i32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::I64 => {
+                i64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+            }
+            Self::U8 => i64::from(bs[0]),
+            Self::U16 => i64::from(u16::from_le_bytes([bs[0], bs[1]])),
+            Self::U32 => i64::from(u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::U64 => {
+                u64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+                    .cast_signed()
+            }
+            Self::F32 | Self::F64 => 0,
+        }
+    }
+
+    /// Extracts this inline value from `word` at `bit_offset` as an unsigned `u64`.
+    #[inline]
+    pub(crate) fn extract_u64(self, word: u128, bit_offset: u8) -> u64 {
+        let bs = (word >> bit_offset).to_le_bytes();
+        match self {
+            Self::U8 => u64::from(bs[0]),
+            Self::U16 => u64::from(u16::from_le_bytes([bs[0], bs[1]])),
+            Self::U32 => u64::from(u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::U64 => {
+                u64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+            }
+            Self::I8 | Self::I16 | Self::I32 | Self::I64 => {
+                self.extract_i64(word, bit_offset).cast_unsigned()
+            }
+            Self::F32 | Self::F64 => 0,
+        }
+    }
+
+    /// Extracts this inline value from `word` at `bit_offset` as `f64`.
+    #[inline]
+    pub(crate) fn extract_f64(self, word: u128, bit_offset: u8) -> f64 {
+        let bs = (word >> bit_offset).to_le_bytes();
+        match self {
+            Self::I8 => f64::from(bs[0].cast_signed()),
+            Self::I16 => f64::from(i16::from_le_bytes([bs[0], bs[1]])),
+            Self::I32 => f64::from(i32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::I64 => {
+                i64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+                    .to_f64()
+                    .unwrap_or(0.0)
+            }
+            Self::U8 => f64::from(bs[0]),
+            Self::U16 => f64::from(u16::from_le_bytes([bs[0], bs[1]])),
+            Self::U32 => f64::from(u32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::U64 => {
+                u64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+                    .to_f64()
+                    .unwrap_or(0.0)
+            }
+            Self::F32 => f64::from(f32::from_le_bytes([bs[0], bs[1], bs[2], bs[3]])),
+            Self::F64 => {
+                f64::from_le_bytes([bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]])
+            }
+        }
+    }
+}
+
+/// One non-null fixed-width aggregate input column packed inline into the
+/// unused high bits of a `u128` scatter key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlinePayloadCol {
+    /// Bit-packing descriptor reused by [`pack_fixed_col_into_u128`].
+    pub(crate) fixed_col: FixedKeyCol,
+    /// Native value kind for register-only extraction during merge.
+    pub(crate) val_kind: InlineValKind,
+}
+
+/// Specification for packing all non-null fixed-width aggregate inputs directly
+/// into the unused high bits of a `u128` scatter key, eliminating separate
+/// SoA scatter columns and `sb_indices` allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlinePayloadSpec {
+    /// Bitmask isolating the pure group-key bits (`(1u128 << key_bits) - 1`).
+    pub(crate) key_mask: u128,
+    /// Deduplicated inline payload columns packed above `key_bits`.
+    pub(crate) cols: Vec<InlinePayloadCol>,
+    /// L2-only `(proj_col, ScatterColKind)` descriptors used only while a
+    /// worker is still in L2 pre-aggregation mode (`!scattered_mode`).
+    pub(crate) l2_cols: Vec<(usize, ScatterColKind)>,
+}
+
+impl InlinePayloadSpec {
+    /// Packs all inline payload columns of `seg` into the unused high bits of
+    /// `out` (which must already contain the packed group key bits in `0..key_bits`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if primitive dictionary decoding fails.
+    pub(crate) fn pack_segment_into_u128(
+        &self,
+        seg: &DecodedSegment,
+        dict_cache: &mut DictValuesCache,
+        ctx: &mut vortex::array::ExecutionCtx,
+        out: &mut Vec<u128>,
+    ) -> DataFusionResult<()> {
+        for col in &self.cols {
+            pack_fixed_col_into_u128(
+                seg,
+                &col.fixed_col,
+                PackColMode {
+                    is_first: false,
+                    canonicalize_floats: false,
+                },
+                dict_cache,
+                ctx,
+                out,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Updates a group's compact accumulator words `gw` directly from the
+    /// inline payload bits inside `raw_word`.
+    #[inline]
+    pub(crate) fn update_group_words(
+        &self,
+        gw: &mut [u64],
+        raw_word: u128,
+        aggs: &[AggKind],
+        agg_to_col: &[Option<usize>],
+        word_layout: &AccWordLayout,
+    ) {
+        for (ai, kind) in aggs.iter().enumerate() {
+            let off = word_layout.offsets[ai];
+            match kind {
+                AggKind::CountStar => {
+                    gw[off] = gw[off].wrapping_add(1);
+                }
+                AggKind::Sum { output_type, .. } => {
+                    let ci = agg_to_col[ai].expect("Sum has inline payload col");
+                    let col = &self.cols[ci];
+                    match output_type {
+                        DataType::Float64 | DataType::Float32 => {
+                            let v = col.val_kind.extract_f64(raw_word, col.fixed_col.bit_offset);
+                            let sum = f64::from_bits(gw[off]) + v;
+                            gw[off] = sum.to_bits();
+                            gw[off + 1] = 1;
+                        }
+                        DataType::UInt64 => {
+                            let v = col.val_kind.extract_u64(raw_word, col.fixed_col.bit_offset);
+                            gw[off] = gw[off].wrapping_add(v);
+                            gw[off + 1] = 1;
+                        }
+                        _ => {
+                            let v = col.val_kind.extract_i64(raw_word, col.fixed_col.bit_offset);
+                            gw[off] = gw[off].cast_signed().wrapping_add(v).cast_unsigned();
+                            gw[off + 1] = 1;
+                        }
+                    }
+                }
+                AggKind::Avg { .. } => {
+                    let ci = agg_to_col[ai].expect("Avg has inline payload col");
+                    let col = &self.cols[ci];
+                    let v = col.val_kind.extract_f64(raw_word, col.fixed_col.bit_offset);
+                    let sum = f64::from_bits(gw[off]) + v;
+                    gw[off] = sum.to_bits();
+                    if word_layout.shared_count_offsets[ai].is_none() {
+                        gw[off + 1] = gw[off + 1].wrapping_add(1);
+                    }
+                }
+                AggKind::Min { data_type, .. } | AggKind::Max { data_type, .. } => {
+                    let ci = agg_to_col[ai].expect("Min/Max has inline payload col");
+                    let col = &self.cols[ci];
+                    let is_min = matches!(kind, AggKind::Min { .. });
+                    let mut slot = AccSlot {
+                        lo: gw[off],
+                        hi: gw[off + 1],
+                    };
+                    match data_type {
+                        DataType::Float32 | DataType::Float64 => {
+                            let v = col.val_kind.extract_f64(raw_word, col.fixed_col.bit_offset);
+                            slot.update_minmax_f64(v, is_min);
+                        }
+                        DataType::UInt64 => {
+                            let v = col.val_kind.extract_u64(raw_word, col.fixed_col.bit_offset);
+                            slot.update_minmax_u64(v, is_min);
+                        }
+                        _ => {
+                            let v = col.val_kind.extract_i64(raw_word, col.fixed_col.bit_offset);
+                            slot.update_minmax_i64(v, is_min);
+                        }
+                    }
+                    gw[off] = slot.lo;
+                    gw[off + 1] = slot.hi;
+                }
+                AggKind::Count { .. }
+                | AggKind::MinBytes { .. }
+                | AggKind::MaxBytes { .. }
+                | AggKind::CountDistinct { .. } => {}
+            }
+        }
+    }
+}
+
 /// Deduplicated SoA scatter column descriptor shared by Phase 1 and Phase 2.
 #[derive(Debug, Clone)]
 pub(crate) struct ScatterSpec {
-    /// Unique `(proj_col, ScatterColKind)` columns to scatter (`empty` for `COUNT(*)`).
+    /// Unique `(proj_col, ScatterColKind)` columns to scatter (`empty` for
+    /// `COUNT(*)` or when [`Self::inline_payload`] packs all inputs into `u128`).
     pub(crate) cols: Vec<(usize, ScatterColKind)>,
-    /// For each `AggKind` in `aggs`, the index in `self.cols` (or `None` for `CountStar`/`CountDistinct`).
+    /// For each `AggKind` in `aggs`, the index in `self.cols` (or in
+    /// `inline_payload.cols` when inline packing is active), or `None` for
+    /// `CountStar`/`CountDistinct`.
     pub(crate) agg_to_col: Vec<Option<usize>>,
+    /// Optional inline-in-`u128`-key payload packing specification.
+    pub(crate) inline_payload: Option<InlinePayloadSpec>,
 }
 
 impl ScatterSpec {
-    /// Builds a deduplicated [`ScatterSpec`] from `aggs`.
+    /// Builds a deduplicated [`ScatterSpec`] from `aggs` without inline-in-key packing.
     ///
     /// A validity-only `COUNT(col)` ([`ScatterColKind::Bool`]) shares any richer
     /// scatter column already present for the same `proj_col`, and is upgraded
@@ -2134,13 +2584,144 @@ impl ScatterSpec {
                 agg_to_col.push(None);
             }
         }
-        Self { cols, agg_to_col }
+        Self {
+            cols,
+            agg_to_col,
+            inline_payload: None,
+        }
     }
 
-    /// Returns the number of scattered input columns (`0` for `COUNT(*)` / `DISTINCT`).
+    /// Builds a [`ScatterSpec`] that packs all non-null fixed-width aggregate
+    /// inputs inline into the unused high bits of a `u128` scatter key whenever
+    /// `layout` is `FixedU64` or `FixedU128`, at least one scatter column
+    /// exists, every scatter input is non-null and fixed-width, and
+    /// `key_bits + sum(payload_bits) <= 128`.
+    ///
+    /// Optional per-aggregate exact integer bounds (`agg_bounds`, parallel to
+    /// `aggs`) narrow widened integer columns (e.g. Iceberg `Int32` with exact
+    /// bounds `0..=1` → `I8` or `0..=65535` → `U16`) to their tightest exact
+    /// bit width without runtime guards.
+    ///
+    /// Promotes `layout` from [`KeyLayout::FixedU64`] to
+    /// [`KeyLayout::FixedU128`] when inline packing activates; otherwise leaves
+    /// `layout` untouched and falls back to [`Self::build`].
+    #[must_use]
+    pub(crate) fn build_with_inline(
+        aggs: &[AggKind],
+        agg_bounds: &[Option<(i64, i64)>],
+        key_cols: &[(usize, FieldRef)],
+        layout: &mut KeyLayout,
+    ) -> Self {
+        let u128_schema = match layout {
+            KeyLayout::FixedU128(s) => s.clone(),
+            KeyLayout::FixedU64(_) => {
+                let fixed_specs: Vec<(usize, DataType, bool)> = key_cols
+                    .iter()
+                    .map(|(col, f)| (*col, f.data_type().clone(), f.is_nullable()))
+                    .collect();
+                let Some(s) = FixedKeySchema::try_new(&fixed_specs, 128, false) else {
+                    return Self::build(aggs);
+                };
+                s
+            }
+            _ => return Self::build(aggs),
+        };
+        let key_bits = u128_schema.total_bits;
+        if key_bits >= 128 {
+            return Self::build(aggs);
+        }
+
+        let mut inline_cols: Vec<InlinePayloadCol> = Vec::new();
+        let mut l2_cols: Vec<(usize, ScatterColKind)> = Vec::new();
+        let mut agg_to_col = Vec::with_capacity(aggs.len());
+        let mut bit_cursor = key_bits;
+
+        for (ai, agg) in aggs.iter().enumerate() {
+            let Some((proj_col, dt, input_nullable)) = agg.inline_payload_input() else {
+                agg_to_col.push(None);
+                continue;
+            };
+            if input_nullable {
+                return Self::build(aggs);
+            }
+            let bounds = agg_bounds.get(ai).copied().flatten();
+            let Some(val_kind) = InlineValKind::narrow_for_bounds(dt, bounds) else {
+                return Self::build(aggs);
+            };
+            if let Some(pos) = inline_cols
+                .iter()
+                .position(|c| c.fixed_col.proj_col == proj_col && c.val_kind == val_kind)
+            {
+                agg_to_col.push(Some(pos));
+            } else {
+                let width = val_kind.bit_width();
+                let Some(next_cursor) = bit_cursor.checked_add(u16::from(width)) else {
+                    return Self::build(aggs);
+                };
+                if next_cursor > 128 {
+                    return Self::build(aggs);
+                }
+                let Ok(bit_offset) = u8::try_from(bit_cursor) else {
+                    return Self::build(aggs);
+                };
+                let pos = inline_cols.len();
+                inline_cols.push(InlinePayloadCol {
+                    fixed_col: FixedKeyCol {
+                        proj_col,
+                        data_type: dt.clone(),
+                        nullable: false,
+                        bit_offset,
+                        bit_width: width,
+                        null_bit: None,
+                    },
+                    val_kind,
+                });
+                l2_cols.push((proj_col, ScatterColKind::from_data_type(dt)));
+                agg_to_col.push(Some(pos));
+                bit_cursor = next_cursor;
+            }
+        }
+
+        if inline_cols.is_empty() {
+            return Self::build(aggs);
+        }
+
+        let key_mask = (1u128 << key_bits) - 1;
+        *layout = KeyLayout::FixedU128(u128_schema);
+        Self {
+            cols: Vec::new(),
+            agg_to_col,
+            inline_payload: Some(InlinePayloadSpec {
+                key_mask,
+                cols: inline_cols,
+                l2_cols,
+            }),
+        }
+    }
+
+    /// Returns the number of scattered input columns (`0` for `COUNT(*)` /
+    /// `DISTINCT` or when all inputs are packed inline into `u128`).
     #[inline]
     pub(crate) fn num_cols(&self) -> usize {
         self.cols.len()
+    }
+
+    /// Returns the bitmask isolating pure group-key bits (`u128::MAX` when
+    /// inline payload packing is inactive).
+    #[inline]
+    pub(crate) fn key_mask(&self) -> u128 {
+        self.inline_payload
+            .as_ref()
+            .map_or(u128::MAX, |p| p.key_mask)
+    }
+
+    /// Returns the column descriptors needed to resolve scatter inputs while a
+    /// worker is still in L2 pre-aggregation mode (`!scattered_mode`).
+    #[inline]
+    pub(crate) fn l2_scatter_cols(&self) -> &[(usize, ScatterColKind)] {
+        self.inline_payload
+            .as_ref()
+            .map_or(self.cols.as_slice(), |p| p.l2_cols.as_slice())
     }
 
     /// Allocates empty [`TypedScatterCol`] vectors matching `self.cols`.

@@ -62,6 +62,123 @@ impl FixedIntKey for u128 {
     }
 }
 
+/// Burst width for ingest stack-resident SWWC staging (`32 × 4 × 16 B = 2 KiB`
+/// for `u128`, flushing one full 64 B cache line per radix partition).
+pub(crate) const INGEST_SWWC_BURST: usize = 4;
+
+/// Stack-resident 32-way software write-combining (SWWC) staging buffer for
+/// non-RLE key scatter (such as inline-payload `u128` scatter), flushing
+/// 4-key (64 B for `u128`) cache-line bursts into [`WorkerKeyState`].
+pub(crate) struct IngestSwwcStage<K: GroupKey> {
+    /// Per-partition staged keys (`32 × 4`).
+    buf: [[K; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+    /// Number of staged keys in each partition (`0..INGEST_SWWC_BURST`).
+    lens: [u8; NUM_PARTITIONS],
+}
+
+impl<K: GroupKey> IngestSwwcStage<K> {
+    /// Creates an empty stack-resident [`IngestSwwcStage`].
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [[K::ZERO; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+            lens: [0; NUM_PARTITIONS],
+        }
+    }
+
+    /// Stages one key routed by `hash` into its partition slot, flushing a
+    /// full [`INGEST_SWWC_BURST`]-key burst to `state` when the slot fills.
+    #[inline]
+    pub(crate) fn push(&mut self, key: K, hash: u64, state: &mut WorkerKeyState<K>) {
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let cur = usize::from(self.lens[p]);
+        self.buf[p][cur] = key;
+        if cur + 1 == INGEST_SWWC_BURST {
+            state.push_scatter_keys_burst(p, &self.buf[p]);
+            self.lens[p] = 0;
+        } else {
+            self.lens[p] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+
+    /// Flushes all partial-burst remainders into `state`.
+    #[inline]
+    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
+        for (p, &cnt) in self.lens.iter().enumerate() {
+            let n = usize::from(cnt);
+            if n > 0 {
+                state.push_scatter_keys_burst(p, &self.buf[p][..n]);
+            }
+        }
+    }
+}
+
+/// Stack-resident 32-way SWWC staging buffer with L1 consecutive-key RLE
+/// collapsing for count-only (`cols.is_empty()`) ingest scatter.
+pub(crate) struct IngestRleSwwcStage<K: GroupKey> {
+    /// Per-partition staged keys (`32 × 4`).
+    buf: [[K; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+    /// Per-partition staged RLE run lengths (`32 × 4`).
+    rle_lens: [[u16; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+    /// Number of staged entries in each partition (`0..INGEST_SWWC_BURST`).
+    lens: [u8; NUM_PARTITIONS],
+}
+
+impl<K: GroupKey> IngestRleSwwcStage<K> {
+    /// Creates an empty stack-resident [`IngestRleSwwcStage`].
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [[K::ZERO; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+            rle_lens: [[0; INGEST_SWWC_BURST]; NUM_PARTITIONS],
+            lens: [0; NUM_PARTITIONS],
+        }
+    }
+
+    /// Stages one count-only row routed by `hash`, collapsing consecutive
+    /// identical keys in L1 and flushing [`INGEST_SWWC_BURST`]-entry bursts
+    /// into `state`.
+    #[inline]
+    pub(crate) fn push(
+        &mut self,
+        key: K,
+        hash: u64,
+        store: &StrStore<'_>,
+        state: &mut WorkerKeyState<K>,
+    ) {
+        let p = usize::try_from(hash & ((NUM_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let cur = usize::from(self.lens[p]);
+        if cur > 0
+            && self.buf[p][cur - 1].eq_key(key, store)
+            && self.rle_lens[p][cur - 1] < u16::MAX
+        {
+            self.rle_lens[p][cur - 1] += 1;
+            return;
+        }
+        self.buf[p][cur] = key;
+        self.rle_lens[p][cur] = 1;
+        if cur + 1 == INGEST_SWWC_BURST {
+            state.push_scatter_rle_burst(p, &self.buf[p], &self.rle_lens[p]);
+            self.lens[p] = 0;
+        } else {
+            self.lens[p] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+
+    /// Flushes all partial-burst remainders into `state`.
+    #[inline]
+    pub(crate) fn flush(self, state: &mut WorkerKeyState<K>) {
+        for (p, &cnt) in self.lens.iter().enumerate() {
+            let n = usize::from(cnt);
+            if n > 0 {
+                state.push_scatter_rle_burst(p, &self.buf[p][..n], &self.rle_lens[p][..n]);
+            }
+        }
+    }
+}
+
 /// Completed ingest chunks extracted from one worker for handoff to the merge stage.
 pub(crate) struct FinishedWorkerParts<K: GroupKey> {
     /// Pre-aggregated L2-flushed chunks per radix partition.
@@ -187,11 +304,37 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
         }
         if part.keys.len() == part.keys.capacity() {
-            self.roll_scatter_block(p, 1);
+            self.roll_scatter_block(p, 1, true);
         }
         let part = &mut self.scatter_parts[p];
         part.keys.push(key);
         part.run_lens.push(1);
+    }
+
+    /// Appends a non-RLE burst of `keys` to partition `p`, rolling the active
+    /// scatter block if needed without allocating `run_lens`.
+    #[inline]
+    pub(crate) fn push_scatter_keys_burst(&mut self, p: usize, keys: &[K]) {
+        if self.scatter_parts[p].keys.len().saturating_add(keys.len())
+            > self.scatter_parts[p].keys.capacity()
+        {
+            self.roll_scatter_block(p, keys.len(), false);
+        }
+        self.scatter_parts[p].keys.extend_from_slice(keys);
+    }
+
+    /// Appends an RLE burst of `(keys, run_lens)` to partition `p`, rolling
+    /// the active scatter block if needed.
+    #[inline]
+    pub(crate) fn push_scatter_rle_burst(&mut self, p: usize, keys: &[K], run_lens: &[u16]) {
+        if self.scatter_parts[p].keys.len().saturating_add(keys.len())
+            > self.scatter_parts[p].keys.capacity()
+        {
+            self.roll_scatter_block(p, keys.len(), true);
+        }
+        let part = &mut self.scatter_parts[p];
+        part.keys.extend_from_slice(keys);
+        part.run_lens.extend_from_slice(run_lens);
     }
 
     /// Ingests one count-only row (`scatter_spec.cols.is_empty()`, no `COUNT(DISTINCT)`)
@@ -226,11 +369,11 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// additional rows without reallocating, archiving the previous block into
     /// `completed_scatter_parts[p]` when full.
     #[inline]
-    fn roll_scatter_block(&mut self, p: usize, needed: usize) {
+    fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) {
         let cur = &mut self.scatter_parts[p];
         if cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
             let cap = SCATTER_BLOCK_CAP.max(needed);
-            let fresh = PartitionScatter::with_capacity_like(cur, cap);
+            let fresh = PartitionScatter::with_capacity_like(cur, cap, with_rle);
             let prev = std::mem::replace(cur, fresh);
             if !prev.keys.is_empty() {
                 self.completed_scatter_parts[p].push(prev);
@@ -306,18 +449,16 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.scatter_count_only_row(key, hash, &store);
     }
 
-    /// Unified segment ingestion core parameterized by [`RowSelection`] (dense
-    /// `0..len` or filtered `&[u32]`), receiving an already-borrowed
-    /// [`ResolvedSegment`] view.
-    ///
-    /// Preserves specialized contiguous vs selected scatter column operations
-    /// and reuses [`Self::scatter_count_only_row`] for count-only RLE scatter.
+    /// Runs Phase 1 distinct-stream ingestion and L2 pre-aggregation over
+    /// `keys_and_hashes`, returning the first row index `start_pos` that must
+    /// be scattered (or `keys_and_hashes.len()` when all rows were consumed in
+    /// L2 or `distinct_only` mode).
     ///
     /// # Errors
     ///
     /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
     /// ingestion or dictionary decoding fails.
-    pub(crate) fn ingest_segment_selection(
+    pub(crate) fn ingest_segment_l2_and_distinct(
         &mut self,
         keys_and_hashes: &[(K, u64)],
         selection: RowSelection<'_>,
@@ -325,9 +466,9 @@ impl<K: GroupKey> WorkerKeyState<K> {
         aggs: &[AggKind],
         scratch: &mut WorkerScratch<'_>,
         work: &mut SegmentWorkBufs,
-    ) -> DataFusionResult<()> {
+    ) -> DataFusionResult<usize> {
         if keys_and_hashes.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let distinct_only = !aggs.is_empty() && aggs.iter().all(AggKind::is_count_distinct);
         let mut null_positions: Vec<usize> = Vec::new();
@@ -354,7 +495,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
                     scratch.arena,
                 );
             }
-            return Ok(());
+            return Ok(keys_and_hashes.len());
         }
 
         // 2. Process rows in L2 mode until selection ends or L2 overflows.
@@ -409,17 +550,53 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
             if !self.scattered_mode || start_pos >= keys_and_hashes.len() {
-                return Ok(());
+                return Ok(keys_and_hashes.len());
             }
         }
+        Ok(start_pos)
+    }
 
-        // 3. Scattered mode: count-only RLE or hoisted SoA column scatter.
+    /// Unified segment ingestion core parameterized by [`RowSelection`] (dense
+    /// `0..len` or filtered `&[u32]`), receiving an already-borrowed
+    /// [`ResolvedSegment`] view.
+    ///
+    /// Preserves specialized contiguous vs selected scatter column operations
+    /// and uses stack-resident [`IngestRleSwwcStage`] for count-only RLE scatter.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
+    /// ingestion or dictionary decoding fails.
+    pub(crate) fn ingest_segment_selection(
+        &mut self,
+        keys_and_hashes: &[(K, u64)],
+        selection: RowSelection<'_>,
+        resolved: ResolvedSegment<'_>,
+        aggs: &[AggKind],
+        scratch: &mut WorkerScratch<'_>,
+        work: &mut SegmentWorkBufs,
+    ) -> DataFusionResult<()> {
+        let start_pos = self.ingest_segment_l2_and_distinct(
+            keys_and_hashes,
+            selection,
+            resolved,
+            aggs,
+            scratch,
+            work,
+        )?;
+        if start_pos >= keys_and_hashes.len() {
+            return Ok(());
+        }
+
+        // 3. Scattered mode: stack-staged count-only RLE or hoisted SoA column scatter.
         let tail_khs = &keys_and_hashes[start_pos..];
         if resolved.cols.is_empty() {
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            let mut stage = IngestRleSwwcStage::<K>::new();
             for &(key, hash) in tail_khs {
-                self.scatter_count_only_row(key, hash, &store);
+                stage.push(key, hash, &store, self);
             }
+            stage.flush(self);
         } else {
             work.part_indices.clear();
             work.part_indices.reserve(tail_khs.len());
@@ -432,7 +609,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             }
             for (p, &cnt) in part_counts.iter().enumerate() {
                 if cnt > 0 {
-                    self.roll_scatter_block(p, cnt);
+                    self.roll_scatter_block(p, cnt, false);
                 }
             }
             for (&(key, _), &p) in tail_khs.iter().zip(work.part_indices.iter()) {
@@ -604,7 +781,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
         while count > 0 {
             let chunk = u16::try_from(count.min(u64::from(u16::MAX))).expect("clamped to u16");
             if self.scatter_parts[p].keys.len() == self.scatter_parts[p].keys.capacity() {
-                self.roll_scatter_block(p, 1);
+                self.roll_scatter_block(p, 1, true);
             }
             let part = &mut self.scatter_parts[p];
             part.keys.push(key);
@@ -939,10 +1116,12 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
     ) {
         if resolved.cols.is_empty() {
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            let mut stage = IngestRleSwwcStage::<K>::new();
             for &w in raw_keys {
                 let key = K::from_u128_word(w);
-                self.scatter_count_only_row(key, key.hash_fixed(), &store);
+                stage.push(key, key.hash_fixed(), &store, self);
             }
+            stage.flush(self);
             return;
         }
         work.part_indices.clear();
@@ -958,7 +1137,7 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
         }
         for (p, &cnt) in part_counts.iter().enumerate() {
             if cnt > 0 {
-                self.roll_scatter_block(p, cnt);
+                self.roll_scatter_block(p, cnt, false);
             }
         }
         for (&w, &p) in raw_keys.iter().zip(work.part_indices.iter()) {
@@ -967,5 +1146,20 @@ impl<K: FixedIntKey> WorkerKeyState<K> {
                 .push(K::from_u128_word(w));
         }
         resolved.scatter_contiguous(0, &work.part_indices, &mut self.scatter_parts);
+    }
+}
+
+impl WorkerKeyState<u128> {
+    /// Single-pass stack-SWWC scatter for `FixedU128` with inline-packed
+    /// aggregate payload in the high bits: hashes `w & key_mask` to choose the
+    /// radix partition and flushes 64 B (4 × `u128`) cache-line bursts into
+    /// `scatter_parts[p].keys` with zero `part_indices` or `run_lens`.
+    pub(crate) fn scatter_inline_u128_segment(&mut self, packed_keys: &[u128], key_mask: u128) {
+        let mut stage = IngestSwwcStage::<u128>::new();
+        for &w in packed_keys {
+            let h = mix_u128(w & key_mask);
+            stage.push(w, h, self);
+        }
+        stage.flush(self);
     }
 }

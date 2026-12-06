@@ -12,17 +12,27 @@ use super::super::partitions::{FlushedPart, PartitionScatter, RadixSplitSpec};
 use super::MergeContext;
 use super::table::MergeScratch;
 
-/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`:
-/// `64 × 8 × 16 B = 8 KiB` on stack, flushing 8 keys per bucket at once to
-/// halve destination DTLB touches).
+/// SWWC stack-staging burst width for narrow keys (`size_of::<K>() <= 16 B`)
+/// at `<= 64` buckets: `64 × 8 × 16 B = 8 KiB` on stack.
 const SWWC_BURST_NARROW: usize = 8;
 
 /// SWWC stack-staging burst width for wide keys (`size_of::<K>() > 16 B`, e.g.
-/// `(u128, HashedGermanStr)`: `64 × 4 × 32 B = 8 KiB` on stack).
+/// `(u128, HashedGermanStr)`) at `<= 64` buckets: `64 × 4 × 32 B = 8 KiB` on stack.
 const SWWC_BURST_WIDE: usize = 4;
 
-/// Maximum sub-bucket fanout supported by stack-allocated SWWC staging.
+/// Standard sub-bucket fanout supported by 8/4-burst stack-allocated SWWC staging.
 const SWWC_MAX_BUCKETS: usize = 64;
+
+/// High-fanout 128-leaf sub-bucket count supported by 4/2-burst stack-allocated
+/// SWWC staging (`128 × 4 × 16 B = 8 KiB` or `128 × 2 × 32 B = 8 KiB` on stack,
+/// flushing one full 64 B cache line per bucket).
+const SWWC_128_MAX_BUCKETS: usize = 128;
+
+/// SWWC burst width for 128-leaf narrow keys (`size_of::<K>() <= 16 B`: 64 B/burst).
+const SWWC_128_BURST_NARROW: usize = 4;
+
+/// SWWC burst width for 128-leaf wide keys (`size_of::<K>() > 16 B`: 64 B/burst).
+const SWWC_128_BURST_WIDE: usize = 2;
 
 /// Per-bucket grouped `COUNT(DISTINCT)` chunks `(agg_idx, chunks, total_pairs)`.
 pub(crate) type DistinctBucketList<K> = Vec<(usize, DistinctPartitionChunks<K>, usize)>;
@@ -81,25 +91,28 @@ pub(crate) fn estimate_sb_bytes<K: GroupKey>(
 /// payload `P` (`u16` for RLE run lengths, `()` for non-RLE keys).
 ///
 /// Optional `sb_indices` recording is dispatched strictly outside the row loop.
+/// `key_mask` masks off inline payload bits before hashing while preserving the
+/// full unmasked key in the destination bucket.
 #[inline]
-fn scatter_swwc_staged<K: GroupKey, P: Copy, const BURST: usize>(
+fn scatter_swwc_staged<K: GroupKey, P: Copy, const MAX_BUCKETS: usize, const BURST: usize>(
     keys: &[K],
+    key_mask: u128,
     spec: RadixSplitSpec,
-    store: &StrStore<'_>,
-    hasher: &LocalByteHasher,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
     sb_indices: Option<&mut Vec<u8>>,
     payload_at: impl Fn(usize) -> P,
     mut flush_bucket: impl FnMut(usize, &[K], &[P]),
 ) {
+    let (store, hasher) = hash_ctx;
     let init_k = keys[0];
     let init_p = payload_at(0);
-    let mut stage_k = [[init_k; BURST]; SWWC_MAX_BUCKETS];
-    let mut stage_p = [[init_p; BURST]; SWWC_MAX_BUCKETS];
-    let mut stage_len = [0u8; SWWC_MAX_BUCKETS];
+    let mut stage_k = [[init_k; BURST]; MAX_BUCKETS];
+    let mut stage_p = [[init_p; BURST]; MAX_BUCKETS];
+    let mut stage_len = [0u8; MAX_BUCKETS];
     if let Some(indices) = sb_indices {
         let mask = (spec.num_buckets - 1) as u64;
         for (i, &k) in keys.iter().enumerate() {
-            let h = k.hash_key(store, hasher);
+            let h = k.mask_key(key_mask).hash_key(store, hasher);
             let sb_u8 = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
             indices.push(sb_u8);
             let sb = usize::from(sb_u8);
@@ -115,7 +128,7 @@ fn scatter_swwc_staged<K: GroupKey, P: Copy, const BURST: usize>(
         }
     } else {
         for (i, &k) in keys.iter().enumerate() {
-            let h = k.hash_key(store, hasher);
+            let h = k.mask_key(key_mask).hash_key(store, hasher);
             let sb = spec.bucket_for_hash(h);
             let cur = usize::from(stage_len[sb]);
             stage_k[sb][cur] = k;
@@ -136,10 +149,12 @@ fn scatter_swwc_staged<K: GroupKey, P: Copy, const BURST: usize>(
     }
 }
 
-/// Dispatches narrow vs wide SWWC burst width for RLE `(keys, run_lens)` scatter.
+/// Dispatches narrow vs wide and 64- vs 128-bucket SWWC burst width for RLE
+/// `(keys, run_lens)` scatter.
 fn scatter_rle_swwc<K: GroupKey>(
     sp: &PartitionScatter<K>,
     sb_scattered: &mut [PartitionScatter<K>],
+    key_mask: u128,
     spec: RadixSplitSpec,
     store: &StrStore<'_>,
     hasher: &LocalByteHasher,
@@ -149,22 +164,45 @@ fn scatter_rle_swwc<K: GroupKey>(
         dst.keys.extend_from_slice(ks);
         dst.run_lens.extend_from_slice(rls);
     };
-    if size_of::<K>() <= 16 {
-        scatter_swwc_staged::<K, u16, SWWC_BURST_NARROW>(
+    let hash_ctx = (store, hasher);
+    if spec.num_buckets <= SWWC_MAX_BUCKETS {
+        if size_of::<K>() <= 16 {
+            scatter_swwc_staged::<K, u16, SWWC_MAX_BUCKETS, SWWC_BURST_NARROW>(
+                &sp.keys,
+                key_mask,
+                spec,
+                hash_ctx,
+                None,
+                |i| sp.run_lens[i],
+                flush,
+            );
+        } else {
+            scatter_swwc_staged::<K, u16, SWWC_MAX_BUCKETS, SWWC_BURST_WIDE>(
+                &sp.keys,
+                key_mask,
+                spec,
+                hash_ctx,
+                None,
+                |i| sp.run_lens[i],
+                flush,
+            );
+        }
+    } else if size_of::<K>() <= 16 {
+        scatter_swwc_staged::<K, u16, SWWC_128_MAX_BUCKETS, SWWC_128_BURST_NARROW>(
             &sp.keys,
+            key_mask,
             spec,
-            store,
-            hasher,
+            hash_ctx,
             None,
             |i| sp.run_lens[i],
             flush,
         );
     } else {
-        scatter_swwc_staged::<K, u16, SWWC_BURST_WIDE>(
+        scatter_swwc_staged::<K, u16, SWWC_128_MAX_BUCKETS, SWWC_128_BURST_WIDE>(
             &sp.keys,
+            key_mask,
             spec,
-            store,
-            hasher,
+            hash_ctx,
             None,
             |i| sp.run_lens[i],
             flush,
@@ -172,35 +210,57 @@ fn scatter_rle_swwc<K: GroupKey>(
     }
 }
 
-/// Dispatches narrow vs wide SWWC burst width for non-RLE key scatter,
-/// recording `sb_indices` only when `Some`.
+/// Dispatches narrow vs wide and 64- vs 128-bucket SWWC burst width for
+/// non-RLE key scatter, recording `sb_indices` only when `Some`.
 fn scatter_keys_swwc<K: GroupKey>(
     keys: &[K],
     sb_scattered: &mut [PartitionScatter<K>],
     sb_indices: Option<&mut Vec<u8>>,
+    key_mask: u128,
     spec: RadixSplitSpec,
-    store: &StrStore<'_>,
-    hasher: &LocalByteHasher,
+    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
 ) {
     let flush = |sb: usize, ks: &[K], _: &[()]| {
         sb_scattered[sb].keys.extend_from_slice(ks);
     };
-    if size_of::<K>() <= 16 {
-        scatter_swwc_staged::<K, (), SWWC_BURST_NARROW>(
+    if spec.num_buckets <= SWWC_MAX_BUCKETS {
+        if size_of::<K>() <= 16 {
+            scatter_swwc_staged::<K, (), SWWC_MAX_BUCKETS, SWWC_BURST_NARROW>(
+                keys,
+                key_mask,
+                spec,
+                hash_ctx,
+                sb_indices,
+                |_| (),
+                flush,
+            );
+        } else {
+            scatter_swwc_staged::<K, (), SWWC_MAX_BUCKETS, SWWC_BURST_WIDE>(
+                keys,
+                key_mask,
+                spec,
+                hash_ctx,
+                sb_indices,
+                |_| (),
+                flush,
+            );
+        }
+    } else if size_of::<K>() <= 16 {
+        scatter_swwc_staged::<K, (), SWWC_128_MAX_BUCKETS, SWWC_128_BURST_NARROW>(
             keys,
+            key_mask,
             spec,
-            store,
-            hasher,
+            hash_ctx,
             sb_indices,
             |_| (),
             flush,
         );
     } else {
-        scatter_swwc_staged::<K, (), SWWC_BURST_WIDE>(
+        scatter_swwc_staged::<K, (), SWWC_128_MAX_BUCKETS, SWWC_128_BURST_WIDE>(
             keys,
+            key_mask,
             spec,
-            store,
-            hasher,
+            hash_ctx,
             sb_indices,
             |_| (),
             flush,
@@ -259,12 +319,14 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     debug_assert!(num_buckets.is_power_of_two());
     let MergeContext {
         aggs,
+        scatter_spec,
         store,
         hasher,
         ingest_res,
         ..
     } = *ctx;
     let num_aggs = aggs.len();
+    let key_mask = scatter_spec.key_mask();
     let mask = (num_buckets - 1) as u64;
 
     let mut accounting = ScatterAccounting {
@@ -312,7 +374,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     for chunk in input.flushed.drain(..) {
         let freed = chunk.allocated_bytes();
         for (i, &k) in chunk.keys.iter().enumerate() {
-            let h = k.hash_key(store, hasher);
+            let h = k.mask_key(key_mask).hash_key(store, hasher);
             let sb = spec.bucket_for_hash(h);
             dst.flushed[sb].keys.push(k);
             if num_aggs > 0 {
@@ -333,11 +395,11 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         let has_rle = !sp.run_lens.is_empty();
         if !sp.keys.is_empty() {
             if has_rle {
-                if num_buckets <= SWWC_MAX_BUCKETS {
-                    scatter_rle_swwc(&sp, dst.scattered, spec, store, hasher);
+                if num_buckets <= SWWC_128_MAX_BUCKETS {
+                    scatter_rle_swwc(&sp, dst.scattered, key_mask, spec, store, hasher);
                 } else {
                     for (i, &k) in sp.keys.iter().enumerate() {
-                        let h = k.hash_key(store, hasher);
+                        let h = k.mask_key(key_mask).hash_key(store, hasher);
                         let sb = spec.bucket_for_hash(h);
                         let d = &mut dst.scattered[sb];
                         d.keys.push(k);
@@ -345,12 +407,19 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                     }
                 }
             } else if sp.cols.is_empty() {
-                // Zero scatter columns (`COUNT(*)`): skip `dst.indices` entirely.
-                if num_buckets <= SWWC_MAX_BUCKETS {
-                    scatter_keys_swwc(&sp.keys, dst.scattered, None, spec, store, hasher);
+                // Zero scatter columns (`COUNT(*)` or inline-in-key `u128`): skip `dst.indices` entirely.
+                if num_buckets <= SWWC_128_MAX_BUCKETS {
+                    scatter_keys_swwc(
+                        &sp.keys,
+                        dst.scattered,
+                        None,
+                        key_mask,
+                        spec,
+                        (store, hasher),
+                    );
                 } else {
                     for &k in &sp.keys {
-                        let h = k.hash_key(store, hasher);
+                        let h = k.mask_key(key_mask).hash_key(store, hasher);
                         let sb = spec.bucket_for_hash(h);
                         dst.scattered[sb].keys.push(k);
                     }
@@ -359,18 +428,18 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
                 dst.indices.clear();
                 dst.indices.reserve(sp.keys.len());
                 accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
-                if num_buckets <= SWWC_MAX_BUCKETS {
+                if num_buckets <= SWWC_128_MAX_BUCKETS {
                     scatter_keys_swwc(
                         &sp.keys,
                         dst.scattered,
                         Some(dst.indices),
+                        key_mask,
                         spec,
-                        store,
-                        hasher,
+                        (store, hasher),
                     );
                 } else {
                     for &k in &sp.keys {
-                        let h = k.hash_key(store, hasher);
+                        let h = k.mask_key(key_mask).hash_key(store, hasher);
                         let sb = u8::try_from((h >> spec.shift) & mask).expect("bucket fits in u8");
                         dst.indices.push(sb);
                         dst.scattered[usize::from(sb)].keys.push(k);

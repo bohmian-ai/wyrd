@@ -38,7 +38,9 @@ use super::german_str::{
     mix_u128,
 };
 use super::top_k::BorrowedSortVal;
-use super::vector::{DecodedSegment, DictValuesCache, VortexColumn, pack_fixed_col_into_u128};
+use super::vector::{
+    DecodedSegment, DictValuesCache, PackColMode, VortexColumn, pack_fixed_col_into_u128,
+};
 
 /// Orthogonal group-key trait shared by ingest, merge, and `COUNT(DISTINCT)`
 /// engines.
@@ -50,6 +52,10 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
     /// `true` for variable-length string keys.
     const STORES_HASH: bool = false;
 
+    /// Zero/placeholder key value used to initialize fixed-size stack SWWC
+    /// staging buffers without `unsafe`.
+    const ZERO: Self;
+
     /// Computes the 64-bit hash of `self` using `store` and `hasher`.
     fn hash_key(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
 
@@ -58,6 +64,23 @@ pub(crate) trait GroupKey: Copy + Send + Sync + 'static {
 
     /// Tags any ingest local arena reference inside `self` with `worker_idx`.
     fn tag_arena_id(self, worker_idx: u16) -> Self;
+
+    /// Masks off any inline aggregate payload bits packed into the unused high
+    /// bits of `self`.
+    ///
+    /// Identity for all key types except `u128` when inline payload packing is
+    /// active (`key_mask != u128::MAX`).
+    #[inline]
+    fn mask_key(self, _key_mask: u128) -> Self {
+        self
+    }
+
+    /// Returns the raw 128-bit representation of `self` for extracting inline
+    /// aggregate payload bits when `Self = u128`, or `0` for all other key types.
+    #[inline]
+    fn as_u128_raw(self) -> u128 {
+        0
+    }
 
     /// Decodes any compressed `OnPair` [`GermanStr`] inside `self` to canonical
     /// UTF-8 in `arena` (tagged with `arena_id`) and recomputes its 64-bit hash.
@@ -109,6 +132,7 @@ pub(crate) fn redecode_hashed_german_str(
 }
 
 impl GroupKey for () {
+    const ZERO: Self = ();
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         0
@@ -122,6 +146,7 @@ impl GroupKey for () {
 }
 
 impl GroupKey for u32 {
+    const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(u64::from(self))
@@ -137,6 +162,7 @@ impl GroupKey for u32 {
 }
 
 impl GroupKey for u64 {
+    const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u64(self)
@@ -152,6 +178,7 @@ impl GroupKey for u64 {
 }
 
 impl GroupKey for u128 {
+    const ZERO: Self = 0;
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
         mix_u128(self)
@@ -164,10 +191,22 @@ impl GroupKey for u128 {
     fn tag_arena_id(self, _worker_idx: u16) -> Self {
         self
     }
+    #[inline]
+    fn mask_key(self, key_mask: u128) -> Self {
+        self & key_mask
+    }
+    #[inline]
+    fn as_u128_raw(self) -> u128 {
+        self
+    }
 }
 
 impl GroupKey for HashedGermanStr {
     const STORES_HASH: bool = false;
+    const ZERO: Self = Self {
+        str: GermanStr::NULL,
+        hash: 0,
+    };
 
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -198,6 +237,13 @@ impl GroupKey for HashedGermanStr {
 
 impl GroupKey for (u128, HashedGermanStr) {
     const STORES_HASH: bool = false;
+    const ZERO: Self = (
+        0,
+        HashedGermanStr {
+            str: GermanStr::NULL,
+            hash: 0,
+        },
+    );
 
     #[inline]
     fn hash_key(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
@@ -338,7 +384,18 @@ impl FixedKeySchema {
             return Ok(());
         }
         for (col_idx, col) in self.cols.iter().enumerate() {
-            pack_fixed_col_into_u128(seg, col, col_idx == 0, dict_cache, ctx, out, None)?;
+            pack_fixed_col_into_u128(
+                seg,
+                col,
+                PackColMode {
+                    is_first: col_idx == 0,
+                    canonicalize_floats: true,
+                },
+                dict_cache,
+                ctx,
+                out,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -365,7 +422,10 @@ impl FixedKeySchema {
         pack_fixed_col_into_u128(
             seg,
             &self.cols[0],
-            true,
+            PackColMode {
+                is_first: true,
+                canonicalize_floats: true,
+            },
             dict_cache,
             ctx,
             out,

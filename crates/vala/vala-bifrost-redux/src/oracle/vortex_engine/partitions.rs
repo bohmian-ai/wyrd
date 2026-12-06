@@ -87,7 +87,10 @@ impl<K: GroupKey> PartitionScatter<K> {
 
     /// Creates a pre-allocated [`PartitionScatter`] with capacity `cap` matching
     /// `template`'s column schema (zero doubling reallocations during ingest).
-    pub(crate) fn with_capacity_like(template: &Self, cap: usize) -> Self {
+    ///
+    /// Allocates `run_lens` only when `with_rle && template.cols.is_empty()` so
+    /// inline-payload `u128` scatter blocks pay zero `run_lens` overhead.
+    pub(crate) fn with_capacity_like(template: &Self, cap: usize, with_rle: bool) -> Self {
         let mut cols = Vec::with_capacity(template.cols.len());
         for col in &template.cols {
             let mut c = col.new_empty_like();
@@ -96,7 +99,7 @@ impl<K: GroupKey> PartitionScatter<K> {
         }
         Self {
             keys: Vec::with_capacity(cap),
-            run_lens: if template.cols.is_empty() {
+            run_lens: if with_rle && template.cols.is_empty() {
                 Vec::with_capacity(cap)
             } else {
                 Vec::new()

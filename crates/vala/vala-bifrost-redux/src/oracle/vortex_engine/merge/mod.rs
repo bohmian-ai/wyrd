@@ -51,11 +51,20 @@ use super::unordered_limit::emit_locked_results;
 /// into adaptive 64/32 L2-resident sub-buckets.
 pub(crate) const MERGE_DIRECT_THRESHOLD: usize = 32_768;
 
+/// Row threshold above which a zero-column (`cols.is_empty()`) merge partition
+/// splits into `128` L2-resident leaves instead of `64`.
+pub(crate) const MERGE_LEAF_128_THRESHOLD: usize = 1_500_000;
+
 /// Row threshold above which a merge partition uses an adaptive 2-pass
-/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `64/32`
+/// `16 -> 16` (256-leaf, 16-TLB-entry) radix split instead of 1-pass `128/64/32`
 /// so extreme-cardinality single partitions stay L2-resident and never suffer
 /// 64-stream DTLB thrash.
 pub(crate) const MERGE_TWO_LEVEL_THRESHOLD: usize = 8_000_000;
+
+/// Adaptive 1-pass sub-bucket fanout for high-volume zero-column scatter specs
+/// (`cols.is_empty()` and `total_rows > MERGE_LEAF_128_THRESHOLD`): `128`
+/// L2-resident leaves.
+pub(crate) const MERGE_SUB_BUCKETS_KEY_ONLY_LARGE: usize = 128;
 
 /// Adaptive 1-pass sub-bucket fanout for narrow scatter specs (`<= 2` cols):
 /// `64` L2-resident sub-buckets.
@@ -73,11 +82,14 @@ const MERGE_RADIX_SHIFT: u32 = NUM_PARTITIONS.trailing_zeros();
 /// Bit shift for Pass 2 of the 2-pass `16 -> 16` split (`5 + 4 = 9`).
 const MERGE_PASS2_SHIFT: u32 = MERGE_RADIX_SHIFT + MERGE_TWO_LEVEL_FANOUT.trailing_zeros();
 
-/// Adaptive row-count thresholds controlling direct vs 1-pass vs 2-pass radix merge.
+/// Adaptive row-count thresholds controlling direct vs 1-pass (128/64/32) vs
+/// 2-pass radix merge.
 #[derive(Clone, Copy)]
 struct MergeThresholds {
     /// Maximum rows handled directly in a single [`MergeTable`].
     direct: usize,
+    /// Row count above which zero-column partitions use 128-leaf 1-pass radix split.
+    leaf_128: usize,
     /// Row count above which 2-pass `16 -> 16` radix splitting activates.
     two_level: usize,
 }
@@ -482,6 +494,7 @@ fn run_merge_parts<K: GroupKey>(
     let mut scratch = MergeScratch::<K>::new(ctx.aggs.len());
     let thresholds = MergeThresholds {
         direct: MERGE_DIRECT_THRESHOLD,
+        leaf_128: MERGE_LEAF_128_THRESHOLD,
         two_level: MERGE_TWO_LEVEL_THRESHOLD,
     };
     tracked.sync_exact(scratch.allocated_bytes())?;
@@ -703,11 +716,43 @@ pub(crate) fn execute_merge_partition_with_thresholds<K: GroupKey>(
     key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
     decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
 ) -> DataFusionResult<Vec<RecordBatch>> {
+    execute_merge_partition_with_all_thresholds(
+        inp,
+        ctx,
+        tracked,
+        (
+            direct_threshold,
+            MERGE_LEAF_128_THRESHOLD,
+            two_level_threshold,
+        ),
+        key_sort_val,
+        decode_keys,
+    )
+}
+
+/// Executes the merge stage over one partition with explicit `(direct, leaf_128,
+/// two_level)` row thresholds for deterministic unit tests of the 128-leaf and
+/// 2-pass `16 -> 16` radix paths.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if memory reservation, distinct dedup, key
+/// decoding, or batch construction fails.
+#[cfg(test)]
+pub(crate) fn execute_merge_partition_with_all_thresholds<K: GroupKey>(
+    inp: PartitionInput<K>,
+    ctx: &MergeContext<'_>,
+    tracked: &mut TrackedReservation,
+    thresholds_tuple: (usize, usize, usize),
+    key_sort_val: &impl Fn(Option<K>, usize) -> BorrowedSortVal<'static>,
+    decode_keys: &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
+) -> DataFusionResult<Vec<RecordBatch>> {
     let mut scratch = MergeScratch::<K>::new(ctx.aggs.len());
     tracked.sync_exact(scratch.allocated_bytes())?;
     let thresholds = MergeThresholds {
-        direct: direct_threshold,
-        two_level: two_level_threshold,
+        direct: thresholds_tuple.0,
+        leaf_128: thresholds_tuple.1,
+        two_level: thresholds_tuple.2,
     };
     let res = execute_merge_partition_inner(
         inp,
@@ -903,9 +948,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
             }
         }
     } else {
-        // 1-pass L2-resident 64/32-way sub-buckets reusing `scratch.sb_flushed`
+        // 1-pass L2-resident 128/64/32-way sub-buckets reusing `scratch.sb_flushed`
         // and `scratch.sb_scattered` across partitions (zero per-partition alloc/free).
-        let num_sb = if scatter_spec.num_cols() <= 2 {
+        let num_sb = if scatter_spec.cols.is_empty() && total_rows > thresholds.leaf_128 {
+            MERGE_SUB_BUCKETS_KEY_ONLY_LARGE
+        } else if scatter_spec.num_cols() <= 2 {
             MERGE_SUB_BUCKETS_NARROW
         } else {
             MERGE_SUB_BUCKETS_WIDE

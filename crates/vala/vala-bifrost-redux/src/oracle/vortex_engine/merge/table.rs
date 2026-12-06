@@ -195,13 +195,14 @@ impl<K: GroupKey> MergeTable<K> {
     #[inline]
     fn probe_and_update_stream(
         &mut self,
-        keys: &[K],
+        keys_and_mask: (&[K], u128),
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
         base_bytes: usize,
         prev_alloc: &mut usize,
         mut on_slot: impl FnMut(&mut [u64], &AccWordLayout, usize, usize),
     ) -> DataFusionResult<()> {
+        let (keys, key_mask) = keys_and_mask;
         let MergeContext {
             aggs,
             store,
@@ -212,7 +213,7 @@ impl<K: GroupKey> MergeTable<K> {
         let len = keys.len();
         let prime = len.min(PREFETCH_DIST);
         for (slot_i, &k) in keys[..prime].iter().enumerate() {
-            let h = k.hash_key(store, hasher);
+            let h = k.mask_key(key_mask).hash_key(store, hasher);
             ring[slot_i] = h;
             self.table.prefetch(table_hash(h));
         }
@@ -220,13 +221,13 @@ impl<K: GroupKey> MergeTable<K> {
             let h = ring[i % PREFETCH_DIST];
             let ahead = i + PREFETCH_DIST;
             if ahead < len {
-                let ah = keys[ahead].hash_key(store, hasher);
+                let ah = keys[ahead].mask_key(key_mask).hash_key(store, hasher);
                 ring[ahead % PREFETCH_DIST] = ah;
                 self.table.prefetch(table_hash(ah));
                 prefetch_slice_element(keys, ahead);
             }
-            let k = keys[i];
-            let (slot, inserted) = self.probe_or_insert(k, h, aggs, store, hasher);
+            let pure_k = keys[i].mask_key(key_mask);
+            let (slot, inserted) = self.probe_or_insert(pure_k, h, aggs, store, hasher);
             if inserted && self.keys.len().is_multiple_of(1024) {
                 let cur_alloc = self.allocated_bytes();
                 if cur_alloc > *prev_alloc {
@@ -265,7 +266,7 @@ impl<K: GroupKey> MergeTable<K> {
         let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         if is_single_count_star {
             self.probe_and_update_stream(
-                &chunk.keys,
+                (&chunk.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -276,7 +277,7 @@ impl<K: GroupKey> MergeTable<K> {
             )
         } else {
             self.probe_and_update_stream(
-                &chunk.keys,
+                (&chunk.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -287,14 +288,7 @@ impl<K: GroupKey> MergeTable<K> {
                         let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
                         let src_base = i * num_aggs;
                         for (ai, kind) in aggs.iter().enumerate() {
-                            let off = word_layout.offsets[ai];
-                            AccWordLayout::merge_slot(
-                                gw,
-                                off,
-                                kind,
-                                chunk.accs[src_base + ai],
-                                store,
-                            );
+                            word_layout.merge_slot(gw, ai, kind, chunk.accs[src_base + ai], store);
                         }
                     }
                 },
@@ -302,8 +296,9 @@ impl<K: GroupKey> MergeTable<K> {
         }
     }
 
-    /// Merges one raw [`PartitionScatter`] into `self` using inline 1-word
-    /// updates for single-`CountStar` and inline row-wise
+    /// Merges one raw [`PartitionScatter`] into `self` using inline-payload
+    /// register extraction (when `scatter_spec.inline_payload` is active),
+    /// inline 1-word updates for single-`CountStar`, or inline row-wise
     /// [`AccWordLayout::update_from_scatter`] right after `probe_or_insert`.
     ///
     /// # Errors
@@ -322,11 +317,34 @@ impl<K: GroupKey> MergeTable<K> {
         let scatter_spec = ctx.scatter_spec;
         let store = ctx.store;
         let num_aggs = aggs.len();
+        if let Some(inline) = &scatter_spec.inline_payload {
+            return self.probe_and_update_stream(
+                (&sp.keys, inline.key_mask),
+                ctx,
+                tracked,
+                base_bytes,
+                prev_alloc,
+                |acc_words, word_layout, slot, i| {
+                    if num_aggs > 0 {
+                        let stride = word_layout.stride;
+                        let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
+                        let raw = sp.keys[i].as_u128_raw();
+                        inline.update_group_words(
+                            gw,
+                            raw,
+                            aggs,
+                            &scatter_spec.agg_to_col,
+                            word_layout,
+                        );
+                    }
+                },
+            );
+        }
         let is_single_count_star = num_aggs == 1 && matches!(aggs[0], AggKind::CountStar);
         let has_rle = !sp.run_lens.is_empty();
         if is_single_count_star {
             self.probe_and_update_stream(
-                &sp.keys,
+                (&sp.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -342,7 +360,7 @@ impl<K: GroupKey> MergeTable<K> {
             )
         } else {
             self.probe_and_update_stream(
-                &sp.keys,
+                (&sp.keys, u128::MAX),
                 ctx,
                 tracked,
                 base_bytes,
@@ -357,9 +375,8 @@ impl<K: GroupKey> MergeTable<K> {
                         let stride = word_layout.stride;
                         let gw = &mut acc_words[slot * stride..(slot + 1) * stride];
                         for (ai, kind) in aggs.iter().enumerate() {
-                            let off = word_layout.offsets[ai];
                             let col = scatter_spec.agg_to_col[ai].map(|ci| &sp.cols[ci]);
-                            AccWordLayout::update_from_scatter(gw, off, kind, col, i, rl, store);
+                            word_layout.update_from_scatter(gw, ai, kind, col, (i, rl), store);
                         }
                     }
                 },

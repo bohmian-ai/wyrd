@@ -46,6 +46,9 @@ pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 pub(crate) use self::locked::LockedAggState;
 use self::worker::FixedIntKey;
+pub(crate) use self::worker::IngestRleSwwcStage;
+#[cfg(test)]
+pub(crate) use self::worker::IngestSwwcStage;
 pub(crate) use self::worker::WorkerKeyState;
 
 /// Maximum entries held in a worker's single L2-resident pre-aggregation table
@@ -210,20 +213,20 @@ impl SegmentScratchBufs {
     where
         'a: 'b,
     {
-        if scatter_spec.cols.is_empty() || aggs.is_empty() {
+        let l2_cols = scatter_spec.l2_scatter_cols();
+        if l2_cols.is_empty() || aggs.is_empty() {
             return Ok((
                 ResolvedSegment::empty(seg, &scatter_spec.agg_to_col),
                 &mut self.work,
             ));
         }
-        if self.resolved_scatter.len() != scatter_spec.cols.len() {
-            self.resolved_scatter = scatter_spec
-                .cols
+        if self.resolved_scatter.len() != l2_cols.len() {
+            self.resolved_scatter = l2_cols
                 .iter()
                 .map(|&(_, kind)| ResolvedScatterCol::new(kind))
                 .collect();
         }
-        for (ci, &(proj_col, _)) in scatter_spec.cols.iter().enumerate() {
+        for (ci, &(proj_col, _)) in l2_cols.iter().enumerate() {
             self.resolved_scatter[ci].resolve_from_segment(seg, proj_col, scratch)?;
         }
         Ok((
@@ -699,7 +702,55 @@ impl WorkerState {
                     scratch.ctx,
                     &mut bufs.fixed_keys,
                 )?;
-                if state.is_scattered() && state.has_no_distinct_streams() {
+                if let Some(inline) = &scatter_spec.inline_payload {
+                    if state.is_scattered() && state.has_no_distinct_streams() {
+                        inline.pack_segment_into_u128(
+                            seg,
+                            scratch.dict_cache,
+                            scratch.ctx,
+                            &mut bufs.fixed_keys,
+                        )?;
+                        state.scatter_inline_u128_segment(&bufs.fixed_keys, inline.key_mask);
+                    } else {
+                        let mut fixed_keys = std::mem::take(&mut bufs.fixed_keys);
+                        let mut khs = std::mem::take(&mut bufs.u128_khs);
+                        khs.clear();
+                        khs.reserve(fixed_keys.len());
+                        for &k in &fixed_keys {
+                            khs.push((k, k.hash_fixed()));
+                        }
+                        let start_pos_res = (|| {
+                            let (resolved, work) =
+                                bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                            state.ingest_segment_l2_and_distinct(
+                                &khs,
+                                RowSelection::Dense,
+                                resolved,
+                                aggs,
+                                scratch,
+                                work,
+                            )
+                        })();
+                        let res = start_pos_res.and_then(|start_pos| {
+                            if start_pos < fixed_keys.len() {
+                                inline.pack_segment_into_u128(
+                                    seg,
+                                    scratch.dict_cache,
+                                    scratch.ctx,
+                                    &mut fixed_keys,
+                                )?;
+                                state.scatter_inline_u128_segment(
+                                    &fixed_keys[start_pos..],
+                                    inline.key_mask,
+                                );
+                            }
+                            Ok(())
+                        });
+                        bufs.fixed_keys = fixed_keys;
+                        bufs.u128_khs = khs;
+                        res?;
+                    }
+                } else if state.is_scattered() && state.has_no_distinct_streams() {
                     let fixed_keys = std::mem::take(&mut bufs.fixed_keys);
                     let res: DataFusionResult<()> = (|| {
                         let (resolved, work) =
@@ -1131,21 +1182,19 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
     let off = dict.offset;
     if main.is_scattered() && es.is_scattered() {
         let store = StrStore::single(local_dicts, arena.as_slice());
+        let mut main_stage = IngestRleSwwcStage::<(u128, HashedGermanStr)>::new();
+        let mut es_stage = IngestRleSwwcStage::<E>::new();
         if dict.codes_validity.all_true() {
             if let Some(empty_code) = fast_empty {
                 visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
                     let fixed = fixed_keys[r];
                     if code == empty_code {
                         let ek = E::from_u128_word(fixed);
-                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                        es_stage.push(ek, ek.hash_fixed(), &store, es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main.scatter_count_only_row(
-                            (fixed, HashedGermanStr::new(gs, sh)),
-                            h,
-                            &store,
-                        );
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
                     }
                 })?;
             } else {
@@ -1153,15 +1202,11 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                     let fixed = fixed_keys[r];
                     if cached.is_empty_str_code(code) {
                         let ek = E::from_u128_word(fixed);
-                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                        es_stage.push(ek, ek.hash_fixed(), &store, es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main.scatter_count_only_row(
-                            (fixed, HashedGermanStr::new(gs, sh)),
-                            h,
-                            &store,
-                        );
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
                     }
                 })?;
             }
@@ -1171,26 +1216,25 @@ fn ingest_fixed_plus_str_dict_count_only<E: FixedIntKey>(
                 if dict.codes_validity.value(off + r) {
                     if cached.is_empty_str_code(code) {
                         let ek = E::from_u128_word(fixed);
-                        es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                        es_stage.push(ek, ek.hash_fixed(), &store, es);
                     } else {
                         let (gs, sh) = cached.resolve(code, hasher);
                         let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                        main.scatter_count_only_row(
-                            (fixed, HashedGermanStr::new(gs, sh)),
-                            h,
-                            &store,
-                        );
+                        main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
                     }
                 } else {
                     let h = mix_u128(fixed) ^ null_hash.rotate_left(17);
-                    main.scatter_count_only_row(
+                    main_stage.push(
                         (fixed, HashedGermanStr::new(GermanStr::NULL, null_hash)),
                         h,
                         &store,
+                        main,
                     );
                 }
             })?;
         }
+        main_stage.flush(main);
+        es_stage.flush(es);
     } else if dict.codes_validity.all_true() {
         if let Some(empty_code) = fast_empty {
             visit_dict_codes(dict.codes, off, dict.len, scratch.ctx, |r, code| {
@@ -1274,15 +1318,19 @@ fn ingest_fixed_plus_str_resolved_count_only<E: FixedIntKey>(
 ) {
     if main.is_scattered() && es.is_scattered() {
         let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+        let mut main_stage = IngestRleSwwcStage::<(u128, HashedGermanStr)>::new();
+        let mut es_stage = IngestRleSwwcStage::<E>::new();
         for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
             if gs.is_empty_non_null() {
                 let ek = E::from_u128_word(fixed);
-                es.scatter_count_only_row(ek, ek.hash_fixed(), &store);
+                es_stage.push(ek, ek.hash_fixed(), &store, es);
             } else {
                 let h = mix_u128(fixed) ^ sh.rotate_left(17);
-                main.scatter_count_only_row((fixed, HashedGermanStr::new(gs, sh)), h, &store);
+                main_stage.push((fixed, HashedGermanStr::new(gs, sh)), h, &store, main);
             }
         }
+        main_stage.flush(main);
+        es_stage.flush(es);
     } else {
         for (&fixed, &(gs, sh)) in fixed_keys.iter().zip(str_keys.iter()) {
             if gs.is_empty_non_null() {

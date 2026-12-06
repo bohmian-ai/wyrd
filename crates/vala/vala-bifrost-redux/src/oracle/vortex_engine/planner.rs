@@ -24,6 +24,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef};
+use datafusion::common::stats::{Precision, Statistics};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
 use datafusion::datasource::physical_plan::FileScanConfig;
 use datafusion::datasource::source::DataSourceExec;
@@ -39,6 +40,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{Distribution, ExecutionPlan, Partitioning};
+use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexSource;
 
 use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
@@ -433,6 +435,8 @@ struct MatchedLeaf {
     vortex_source: Arc<VortexSource>,
     /// Raw Arrow schema emitted by `DataSourceExec(VortexSource)`.
     raw_schema: SchemaRef,
+    /// Optional projected scan-level statistics from `StatisticsContext::compute`.
+    scan_stats: Option<Arc<Statistics>>,
     /// Per-column mapping from aggregate input column index to `LeafCol`.
     cols: Vec<LeafCol>,
     /// Schema seen by the aggregate (after optional `ProjectionExec`).
@@ -489,6 +493,7 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
             file_scan_config: inner.file_scan_config,
             vortex_source: inner.vortex_source,
             raw_schema: inner.raw_schema,
+            scan_stats: inner.scan_stats,
             cols,
             input_schema: proj.schema(),
         });
@@ -497,11 +502,18 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
     let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
     let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
     let schema = ds.schema();
+    let scan_stats = datafusion::physical_plan::StatisticsContext::default()
+        .compute(
+            plan.as_ref(),
+            &datafusion::physical_plan::StatisticsArgs::default(),
+        )
+        .ok();
     let cols = (0..schema.fields().len()).map(LeafCol::Scan).collect();
     Some(MatchedLeaf {
         file_scan_config: fsc.clone(),
         vortex_source: Arc::new(vs.clone()),
         raw_schema: Arc::clone(&schema),
+        scan_stats,
         cols,
         input_schema: schema,
     })
@@ -515,6 +527,133 @@ enum ColRef {
     Scan(usize),
     /// Computed column at index `c` inside `computed_cols` (final index = `needed_scan_cols.len() + c`).
     Computed(usize),
+}
+
+/// Extracts an exact `i64` bound from a DataFusion integer [`ScalarValue`].
+#[inline]
+fn scalar_as_exact_i64(sv: &ScalarValue) -> Option<i64> {
+    match sv {
+        ScalarValue::Int8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int32(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::Int64(Some(v)) => Some(*v),
+        ScalarValue::UInt8(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt16(Some(v)) => Some(i64::from(*v)),
+        ScalarValue::UInt32(Some(v)) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+/// Resolves `scan_col_idx` (an index into the projected `DataSourceExec`
+/// `raw_schema`) to its exact physical column index in `config.file_schema()`,
+/// returning `None` if `scan_col_idx` comes from a pushed non-column
+/// expression, a partition column, or has a mismatched [`DataType`].
+fn resolve_file_schema_col_idx(
+    config: &FileScanConfig,
+    raw_schema: &SchemaRef,
+    scan_col_idx: usize,
+) -> Option<usize> {
+    let file_schema = config.file_schema();
+    let raw_field = raw_schema.fields().get(scan_col_idx)?;
+    let file_col_idx = match config.file_source().projection() {
+        None => scan_col_idx,
+        Some(proj) => {
+            let pexpr = proj.as_ref().get(scan_col_idx)?;
+            let col = (pexpr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            col.index()
+        }
+    };
+    let file_field = file_schema.fields().get(file_col_idx)?;
+    (file_field.data_type() == raw_field.data_type()).then_some(file_col_idx)
+}
+
+/// Returns `true` iff `scan_col_idx` is statically proven to contain zero
+/// `NULL`s, either via projected scan-level `Precision::Exact(0)` statistics
+/// (e.g. verified Vortex footer stats on `FileScanConfig`) or via every
+/// `PartitionedFile` in non-empty `config.file_groups` carrying
+/// `Precision::Exact(0)` for the matching `file_schema` column.
+pub(crate) fn scan_col_has_exact_zero_nulls(
+    config: &FileScanConfig,
+    raw_schema: &SchemaRef,
+    scan_stats: Option<&Statistics>,
+    scan_col_idx: usize,
+) -> bool {
+    if let Some(stats) = scan_stats
+        && stats.column_statistics.len() == raw_schema.fields().len()
+        && stats.column_statistics[scan_col_idx].null_count == Precision::Exact(0)
+    {
+        return true;
+    }
+    let Some(file_col_idx) = resolve_file_schema_col_idx(config, raw_schema, scan_col_idx) else {
+        return false;
+    };
+    let expected_cols = config.file_schema().fields().len();
+    let mut saw_file = false;
+    for group in &config.file_groups {
+        for file in group.files() {
+            saw_file = true;
+            let exact_zero = file.statistics.as_ref().is_some_and(|stats| {
+                stats.column_statistics.len() == expected_cols
+                    && stats.column_statistics[file_col_idx].null_count == Precision::Exact(0)
+            });
+            if !exact_zero {
+                return false;
+            }
+        }
+    }
+    saw_file
+}
+
+/// Returns exact `(min, max)` `i64` bounds for `scan_col_idx` when statically
+/// proven by projected scan-level `Precision::Exact` statistics or by every
+/// `PartitionedFile` in non-empty `config.file_groups` carrying
+/// `Precision::Exact` min/max values for the matching `file_schema` column.
+pub(crate) fn scan_col_exact_i64_bounds(
+    config: &FileScanConfig,
+    raw_schema: &SchemaRef,
+    scan_stats: Option<&Statistics>,
+    scan_col_idx: usize,
+) -> Option<(i64, i64)> {
+    if let Some(stats) = scan_stats
+        && stats.column_statistics.len() == raw_schema.fields().len()
+        && let (Precision::Exact(min_sv), Precision::Exact(max_sv)) = (
+            &stats.column_statistics[scan_col_idx].min_value,
+            &stats.column_statistics[scan_col_idx].max_value,
+        )
+        && let (Some(min_v), Some(max_v)) =
+            (scalar_as_exact_i64(min_sv), scalar_as_exact_i64(max_sv))
+        && min_v <= max_v
+    {
+        return Some((min_v, max_v));
+    }
+    let file_col_idx = resolve_file_schema_col_idx(config, raw_schema, scan_col_idx)?;
+    let expected_cols = config.file_schema().fields().len();
+    let mut overall_min = i64::MAX;
+    let mut overall_max = i64::MIN;
+    let mut saw_file = false;
+    for group in &config.file_groups {
+        for file in group.files() {
+            saw_file = true;
+            let stats = file.statistics.as_ref()?;
+            if stats.column_statistics.len() != expected_cols {
+                return None;
+            }
+            let cs = &stats.column_statistics[file_col_idx];
+            let (Precision::Exact(min_sv), Precision::Exact(max_sv)) =
+                (&cs.min_value, &cs.max_value)
+            else {
+                return None;
+            };
+            let min_v = scalar_as_exact_i64(min_sv)?;
+            let max_v = scalar_as_exact_i64(max_sv)?;
+            if min_v > max_v {
+                return None;
+            }
+            overall_min = overall_min.min(min_v);
+            overall_max = overall_max.max(max_v);
+        }
+    }
+    saw_file.then_some((overall_min, overall_max))
 }
 
 /// Planner accumulator collecting unique raw scan columns and deduplicated
@@ -548,6 +687,16 @@ impl ColBuilder {
             let scan_idx = col.index();
             let proj_col = intern_col(&mut self.needed_scan_cols, scan_idx);
             let mut field = leaf.raw_schema.field(scan_idx).clone();
+            if field.is_nullable()
+                && scan_col_has_exact_zero_nulls(
+                    &leaf.file_scan_config,
+                    &leaf.raw_schema,
+                    leaf.scan_stats.as_deref(),
+                    scan_idx,
+                )
+            {
+                field = field.with_nullable(false);
+            }
             if let Some(n) = out_name
                 && !n.is_empty()
             {
@@ -738,9 +887,20 @@ fn try_fuse_aggregate(
         .map(|(cr, f)| (builder.resolve(cr), f))
         .collect();
     let mut aggs = Vec::with_capacity(pending_aggs.len());
+    let mut agg_bounds = Vec::with_capacity(pending_aggs.len());
     for (mut kind, col_ref) in pending_aggs {
+        let bounds = match col_ref {
+            Some(ColRef::Scan(p)) => scan_col_exact_i64_bounds(
+                &leaf.file_scan_config,
+                &leaf.raw_schema,
+                leaf.scan_stats.as_deref(),
+                builder.needed_scan_cols[p],
+            ),
+            _ => None,
+        };
         resolve_agg_col_ref(&mut kind, col_ref, &builder);
         aggs.push(kind);
+        agg_bounds.push(bounds);
     }
 
     // Verify exact output schema column count (and exact DataTypes in Partial mode).
@@ -774,7 +934,7 @@ fn try_fuse_aggregate(
         Some(pred) => extract_having_predicates(pred, key_cols.len(), &aggs)?,
         None => Vec::new(),
     };
-    let layout = KeyLayout::choose(&key_cols);
+    let mut layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
     let has_distinct = aggs.iter().any(AggKind::is_count_distinct);
     let effective_limit = match merged_limit {
@@ -798,7 +958,11 @@ fn try_fuse_aggregate(
         _ => outer.properties().partitioning.partition_count().max(1),
     };
 
-    let scatter_spec = ScatterSpec::build(&aggs);
+    let scatter_spec = if effective_limit.is_none() {
+        ScatterSpec::build_with_inline(&aggs, &agg_bounds, &key_cols, &mut layout)
+    } else {
+        ScatterSpec::build(&aggs)
+    };
     let exec: Arc<dyn ExecutionPlan> =
         Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
             file_scan_config: leaf.file_scan_config,
@@ -950,15 +1114,26 @@ fn try_fuse_single_distinct_to_group_by(
         .map(|(cr, f)| (builder.resolve(cr), f))
         .collect();
     let mut aggs = Vec::with_capacity(pending_aggs.len());
+    let mut agg_bounds = Vec::with_capacity(pending_aggs.len());
     for (mut kind, col_ref) in pending_aggs {
+        let bounds = match col_ref {
+            Some(ColRef::Scan(p)) => scan_col_exact_i64_bounds(
+                &leaf.file_scan_config,
+                &leaf.raw_schema,
+                leaf.scan_stats.as_deref(),
+                builder.needed_scan_cols[p],
+            ),
+            _ => None,
+        };
         resolve_agg_col_ref(&mut kind, col_ref, &builder);
         aggs.push(kind);
+        agg_bounds.push(bounds);
     }
     let having = match having_expr {
         Some(pred) => extract_having_predicates(pred, key_cols.len(), &aggs)?,
         None => Vec::new(),
     };
-    let layout = KeyLayout::choose(&key_cols);
+    let mut layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
     let _ = unordered_limit;
 
@@ -967,7 +1142,7 @@ fn try_fuse_single_distinct_to_group_by(
         _ => outer.properties().partitioning.partition_count().max(1),
     };
 
-    let scatter_spec = ScatterSpec::build(&aggs);
+    let scatter_spec = ScatterSpec::build_with_inline(&aggs, &agg_bounds, &key_cols, &mut layout);
     Some(Arc::new(VortexAggregateExec::from_spec(
         VortexAggregateSpec {
             file_scan_config: leaf.file_scan_config,
@@ -1067,6 +1242,7 @@ fn match_aggr_expr(
                     proj_col: 0,
                     input_type,
                     output_type,
+                    input_nullable: field.is_nullable(),
                 },
                 Some(col_ref),
             ))
@@ -1086,6 +1262,7 @@ fn match_aggr_expr(
                 AggKind::Avg {
                     proj_col: 0,
                     input_type,
+                    input_nullable: field.is_nullable(),
                 },
                 Some(col_ref),
             ))
@@ -1114,11 +1291,13 @@ fn match_aggr_expr(
                     AggKind::Min {
                         proj_col: 0,
                         data_type: dt,
+                        input_nullable: field.is_nullable(),
                     }
                 } else {
                     AggKind::Max {
                         proj_col: 0,
                         data_type: dt,
+                        input_nullable: field.is_nullable(),
                     }
                 };
                 Some((kind, Some(col_ref)))

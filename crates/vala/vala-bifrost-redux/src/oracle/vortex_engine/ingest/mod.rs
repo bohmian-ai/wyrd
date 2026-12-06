@@ -16,6 +16,7 @@
 //!   [`super::partitions::IngestOutput`] so ingest buffers remain accounted until
 //!   the merge stage drains and drops them.
 
+mod dense_u32;
 mod dictionary;
 mod locked;
 mod worker;
@@ -42,6 +43,7 @@ use super::vector::{
     DecodedSegment, DictCodes, VortexColumn, WorkerScratch, resolve_str_segment, visit_dict_codes,
 };
 
+pub(crate) use self::dense_u32::{DenseU32Mode, DenseU32Table};
 pub(crate) use self::dictionary::PendingDictPreAgg;
 pub(crate) use self::dictionary::RedecodeCtx;
 pub(crate) use self::locked::LockedAggState;
@@ -144,6 +146,8 @@ impl SegmentWorkBufs {
 pub(crate) struct SegmentScratchBufs {
     /// Packed `u128` fixed-width keys for the current segment.
     pub(crate) fixed_keys: Vec<u128>,
+    /// Unpacked `u32` keys for `FixedU32` dense/hash ingestion.
+    pub(crate) u32_keys: Vec<u32>,
     /// Resolved `(GermanStr, hash)` pairs for the current segment.
     pub(crate) str_keys: Vec<(GermanStr, u64)>,
     /// Reusable `(u32, hash)` key buffer for `FixedU32` segments.
@@ -180,6 +184,7 @@ impl SegmentScratchBufs {
             .map(ResolvedScatterCol::allocated_bytes)
             .sum();
         (self.fixed_keys.capacity() * size_of::<u128>())
+            .saturating_add(self.u32_keys.capacity() * size_of::<u32>())
             .saturating_add(self.str_keys.capacity() * size_of::<(GermanStr, u64)>())
             .saturating_add(self.u32_khs.capacity() * size_of::<(u32, u64)>())
             .saturating_add(self.u64_khs.capacity() * size_of::<(u64, u64)>())
@@ -263,8 +268,18 @@ impl EmptyStrKeyState {
     /// Flushes the L2 pre-aggregation table if initialized.
     fn flush_l2_to_parts(&mut self, keep_l2_cap: bool) {
         match self {
-            Self::U64(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
-            Self::U128(Some(s)) => s.flush_l2_to_parts(keep_l2_cap),
+            Self::U64(Some(s)) => {
+                s.flush_l2_to_parts(keep_l2_cap);
+                if !keep_l2_cap {
+                    s.clear_distinct_dedup_caches();
+                }
+            }
+            Self::U128(Some(s)) => {
+                s.flush_l2_to_parts(keep_l2_cap);
+                if !keep_l2_cap {
+                    s.clear_distinct_dedup_caches();
+                }
+            }
             Self::U64(None) | Self::U128(None) => {}
         }
     }
@@ -395,12 +410,14 @@ pub(crate) enum WorkerState {
         /// Isolated global `COUNT(DISTINCT)` streams (partitioned by value hash).
         distinct: Vec<DistinctStreamAny<()>>,
     },
-    /// `u32` fixed-width key state.
+    /// `u32` fixed-width key state with optional direct-indexed dense L2 mode.
     FixedU32 {
         /// Fixed-width key schema.
         schema: FixedKeySchema,
         /// Worker key/accumulator state.
         state: WorkerKeyState<u32>,
+        /// Direct-indexed dense array L2 mode for small-range `u32` keys.
+        dense: DenseU32Mode,
     },
     /// `u64` fixed-width key state.
     FixedU64 {
@@ -469,18 +486,38 @@ impl WorkerState {
     }
 
     /// Flushes any remaining L2 pre-aggregation tables into partitioned `flushed_parts`
-    /// and releases L2 heap buffers so `allocated_bytes()` matches the handoff state.
+    /// and releases L2 heap buffers and worker-local distinct dedup caches so
+    /// `allocated_bytes()` matches the handoff state.
     pub(crate) fn flush_l2(&mut self) {
         match self {
-            Self::Empty { .. } | Self::Locked(_) => {}
-            Self::FixedU32 { state, .. } => state.flush_l2_to_parts(false),
-            Self::FixedU64 { state, .. } => state.flush_l2_to_parts(false),
-            Self::FixedU128 { state, .. } => state.flush_l2_to_parts(false),
+            Self::Empty { distinct, .. } => {
+                for ds in distinct {
+                    ds.clear_dedup_cache();
+                }
+            }
+            Self::Locked(_) => {}
+            Self::FixedU32 { state, dense, .. } => {
+                if let DenseU32Mode::Active(tbl) = std::mem::replace(dense, DenseU32Mode::Hash) {
+                    tbl.flush_into_parts(state);
+                }
+                state.flush_l2_to_parts(false);
+                state.clear_distinct_dedup_caches();
+            }
+            Self::FixedU64 { state, .. } => {
+                state.flush_l2_to_parts(false);
+                state.clear_distinct_dedup_caches();
+            }
+            Self::FixedU128 { state, .. } => {
+                state.flush_l2_to_parts(false);
+                state.clear_distinct_dedup_caches();
+            }
             Self::GermanStr { state, .. } | Self::RowBytes { state, .. } => {
                 state.flush_l2_to_parts(false);
+                state.clear_distinct_dedup_caches();
             }
             Self::FixedPlusStr(fps) => {
                 fps.main.flush_l2_to_parts(false);
+                fps.main.clear_distinct_dedup_caches();
                 fps.empty_str.flush_l2_to_parts(false);
             }
         }
@@ -587,6 +624,7 @@ impl WorkerState {
             KeyLayout::FixedU32(schema) => Self::FixedU32 {
                 schema: schema.clone(),
                 state: WorkerKeyState::new(aggs, scatter_spec, false),
+                dense: DenseU32Mode::Pending,
             },
             KeyLayout::FixedU64(schema) => Self::FixedU64 {
                 schema: schema.clone(),
@@ -623,7 +661,9 @@ impl WorkerState {
                         .map(DistinctStreamAny::allocated_bytes)
                         .sum::<usize>()
             }
-            Self::FixedU32 { state, .. } => state.allocated_bytes(),
+            Self::FixedU32 { state, dense, .. } => state
+                .allocated_bytes()
+                .saturating_add(dense.allocated_bytes()),
             Self::FixedU64 { state, .. } => state.allocated_bytes(),
             Self::FixedU128 { state, .. } => state.allocated_bytes(),
             Self::GermanStr {
@@ -669,18 +709,19 @@ impl WorkerState {
                     ds.ingest_segment_global(seg, scratch, &mut bufs.work)?;
                 }
             }
-            Self::FixedU32 { schema, state } => {
-                let mut khs = std::mem::take(&mut bufs.u32_khs);
-                let res = ingest_fixed_int_segment(
+            Self::FixedU32 {
+                schema,
+                state,
+                dense,
+            } => {
+                ingest_fixed_u32_segment(
                     state,
+                    dense,
                     schema,
-                    &mut khs,
                     (seg, aggs, scatter_spec),
                     scratch,
                     bufs,
-                );
-                bufs.u32_khs = khs;
-                res?;
+                )?;
             }
             Self::FixedU64 { schema, state } => {
                 let mut khs = std::mem::take(&mut bufs.u64_khs);
@@ -1018,6 +1059,263 @@ impl WorkerState {
         }
         Ok(())
     }
+}
+
+/// Attempts zero-copy extraction of single-column non-null primitive `u32`
+/// keys directly into `out`, bypassing `pack_segment_u128_with_nulls`.
+///
+/// Returns `true` when `out` was populated directly (`out.len() == seg.len`).
+fn try_extract_u32_keys_direct(
+    schema: &FixedKeySchema,
+    seg: &DecodedSegment,
+    out: &mut Vec<u32>,
+) -> bool {
+    if schema.cols.len() != 1 || schema.cols[0].null_bit.is_some() {
+        return false;
+    }
+    let VortexColumn::Primitive {
+        array,
+        validity,
+        offset,
+        ..
+    } = &seg.columns[schema.cols[0].proj_col]
+    else {
+        return false;
+    };
+    if !validity.all_true() {
+        return false;
+    }
+    let off = *offset;
+    let end = off + seg.len;
+    out.clear();
+    out.reserve(seg.len);
+    match array.ptype() {
+        vortex::dtype::PType::I32 => {
+            out.extend(
+                array.as_slice::<i32>()[off..end]
+                    .iter()
+                    .map(|&v| v.cast_unsigned()),
+            );
+            true
+        }
+        vortex::dtype::PType::U32 => {
+            out.extend_from_slice(&array.as_slice::<u32>()[off..end]);
+            true
+        }
+        vortex::dtype::PType::I16 => {
+            out.extend(
+                array.as_slice::<i16>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U16 => {
+            out.extend(
+                array.as_slice::<u16>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v)),
+            );
+            true
+        }
+        vortex::dtype::PType::I8 => {
+            out.extend(
+                array.as_slice::<i8>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v.cast_unsigned())),
+            );
+            true
+        }
+        vortex::dtype::PType::U8 => {
+            out.extend(
+                array.as_slice::<u8>()[off..end]
+                    .iter()
+                    .map(|&v| u32::from(v)),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Ingests one segment for `FixedU32`, using direct-indexed [`DenseU32Table`]
+/// L2 mode when keys fit in the bounded dense range and falling back cleanly
+/// (once, mid-segment if needed) to [`WorkerKeyState<u32>`] hash/scatter mode.
+///
+/// # Errors
+///
+/// Returns a [`datafusion::error::DataFusionError`] if key packing, scatter
+/// column resolution, or distinct stream ingestion fails.
+fn ingest_fixed_u32_segment(
+    state: &mut WorkerKeyState<u32>,
+    dense: &mut DenseU32Mode,
+    schema: &FixedKeySchema,
+    plan: (&DecodedSegment, &[AggKind], &ScatterSpec),
+    scratch: &mut WorkerScratch<'_>,
+    bufs: &mut SegmentScratchBufs,
+) -> DataFusionResult<()> {
+    let (seg, aggs, scatter_spec) = plan;
+    let distinct_only = !aggs.is_empty() && aggs.iter().all(AggKind::is_count_distinct);
+    if distinct_only {
+        *dense = DenseU32Mode::Hash;
+    }
+    if matches!(dense, DenseU32Mode::Hash) {
+        let mut khs = std::mem::take(&mut bufs.u32_khs);
+        let res = ingest_fixed_int_segment(state, schema, &mut khs, plan, scratch, bufs);
+        bufs.u32_khs = khs;
+        return res;
+    }
+
+    let mut u32_keys = std::mem::take(&mut bufs.u32_keys);
+    let mut non_null_rows = std::mem::take(&mut bufs.row_indices_a);
+    let mut null_rows = std::mem::take(&mut bufs.row_indices_b);
+    let mut khs = std::mem::take(&mut bufs.u32_khs);
+    u32_keys.clear();
+    non_null_rows.clear();
+    null_rows.clear();
+    khs.clear();
+
+    let res = (|| -> DataFusionResult<()> {
+        let has_nulls = if try_extract_u32_keys_direct(schema, seg, &mut u32_keys) {
+            false
+        } else {
+            let hn = schema.pack_segment_u128_with_nulls(
+                seg,
+                scratch.dict_cache,
+                scratch.ctx,
+                &mut bufs.fixed_keys,
+                &mut bufs.key_valid_buf,
+            )?;
+            if hn {
+                u32_keys.reserve(bufs.fixed_keys.len());
+                non_null_rows.reserve(bufs.fixed_keys.len());
+                for (r, &w) in bufs.fixed_keys.iter().enumerate() {
+                    let r32 = u32::try_from(r).expect("segment row fits in u32");
+                    if bufs.key_valid_buf[r] != 0 {
+                        u32_keys.push(u32::from_u128_word(w));
+                        non_null_rows.push(r32);
+                    } else {
+                        null_rows.push(r32);
+                    }
+                }
+            } else {
+                u32_keys.reserve(bufs.fixed_keys.len());
+                for &w in &bufs.fixed_keys {
+                    u32_keys.push(u32::from_u128_word(w));
+                }
+            }
+            hn
+        };
+
+        let selection = if has_nulls {
+            RowSelection::Selected(&non_null_rows)
+        } else {
+            RowSelection::Dense
+        };
+
+        if matches!(dense, DenseU32Mode::Pending) && !u32_keys.is_empty() {
+            if let Some(tbl) = DenseU32Table::try_init(&u32_keys, aggs) {
+                *dense = DenseU32Mode::Active(tbl);
+            } else {
+                *dense = DenseU32Mode::Hash;
+            }
+        }
+
+        let mut tail_start = u32_keys.len();
+        if let DenseU32Mode::Active(tbl) = dense {
+            if !u32_keys.is_empty() {
+                if aggs.len() == 1 && matches!(aggs[0], AggKind::CountStar) {
+                    tail_start = tbl.ingest_count_star(&u32_keys);
+                } else {
+                    tail_start = tbl.prepare_slots(&u32_keys, aggs, &mut bufs.work.l2_slot_indices);
+                    if tail_start > 0 {
+                        if !state.has_no_distinct_streams() {
+                            khs.clear();
+                            khs.reserve(tail_start);
+                            for &k in &u32_keys[..tail_start] {
+                                khs.push((k, k.hash_fixed()));
+                            }
+                            state.ingest_distinct_streams(
+                                &khs,
+                                selection,
+                                seg,
+                                scratch,
+                                &mut bufs.work,
+                            )?;
+                        }
+                        let fallback_aggs = tbl.update_direct_aggs(
+                            aggs,
+                            seg,
+                            &bufs.work.l2_slot_indices,
+                            selection,
+                            scratch,
+                        )?;
+                        if !fallback_aggs.is_empty() {
+                            let (resolved, work) =
+                                bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+                            let store =
+                                StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                            tbl.update_fallback_aggs(
+                                &fallback_aggs,
+                                aggs,
+                                resolved,
+                                &work.l2_slot_indices,
+                                selection,
+                                &store,
+                            );
+                        }
+                    }
+                }
+            }
+            if tail_start < u32_keys.len() {
+                // Out-of-range key arrived: flush dense table once and transition to Hash.
+                if let DenseU32Mode::Active(finished_tbl) =
+                    std::mem::replace(dense, DenseU32Mode::Hash)
+                {
+                    finished_tbl.flush_into_parts(state);
+                }
+            }
+        } else {
+            tail_start = 0;
+        }
+
+        // Handle either full segment (if Pending->Hash) or out-of-range tail in Hash mode.
+        if tail_start < u32_keys.len() {
+            let tail_keys = &u32_keys[tail_start..];
+            khs.clear();
+            khs.reserve(tail_keys.len());
+            for &k in tail_keys {
+                khs.push((k, k.hash_fixed()));
+            }
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            let tail_sel = if has_nulls {
+                RowSelection::Selected(&non_null_rows[tail_start..])
+            } else if tail_start == 0 {
+                RowSelection::Dense
+            } else {
+                // Reuse non_null_rows to pass `tail_start..u32_keys.len()`.
+                non_null_rows.clear();
+                non_null_rows.reserve(tail_keys.len());
+                for r in tail_start..u32_keys.len() {
+                    non_null_rows.push(u32::try_from(r).expect("segment row fits in u32"));
+                }
+                RowSelection::Selected(&non_null_rows)
+            };
+            state.ingest_segment_selection(&khs, tail_sel, resolved, aggs, scratch, work)?;
+        }
+
+        if has_nulls && !null_rows.is_empty() {
+            let (resolved, work) = bufs.resolve_scatter_view(seg, scatter_spec, aggs, scratch)?;
+            state.ingest_null_rows(&null_rows, resolved, aggs, scratch, work)?;
+        }
+        Ok(())
+    })();
+
+    bufs.u32_keys = u32_keys;
+    bufs.row_indices_a = non_null_rows;
+    bufs.row_indices_b = null_rows;
+    bufs.u32_khs = khs;
+    res
 }
 
 /// Shared packing, single-column `NULL` splitting, fused scatter, and dense

@@ -1590,7 +1590,7 @@ impl AccSlot {
 
     /// Updates one aggregate column `(num_aggs, agg_idx, kind)` across all
     /// rows in `slot_indices` from `resolved_col`.
-    fn update_l2_single_agg_from_resolved(
+    pub(crate) fn update_l2_single_agg_from_resolved(
         l2_accs: &mut [Self],
         agg_layout: (usize, usize, &AggKind),
         resolved_col: Option<&ResolvedScatterCol>,
@@ -1904,7 +1904,7 @@ impl AccSlot {
 
     /// Accumulates one floating-point sample `v` into an `AVG` `(sum, count)` slot.
     #[inline]
-    fn update_avg_f64(&mut self, v: f64) {
+    pub(crate) fn update_avg_f64(&mut self, v: f64) {
         let prev = if self.hi == 0 {
             0.0
         } else {
@@ -1916,7 +1916,7 @@ impl AccSlot {
 
     /// Updates a signed integer `MIN`/`MAX` slot with `v`.
     #[inline]
-    fn update_minmax_i64(&mut self, v: i64, is_min: bool) {
+    pub(crate) fn update_minmax_i64(&mut self, v: i64, is_min: bool) {
         let replace = if self.hi == 0 {
             true
         } else if is_min {
@@ -1932,7 +1932,7 @@ impl AccSlot {
 
     /// Updates an unsigned integer `MIN`/`MAX` slot with `v`.
     #[inline]
-    fn update_minmax_u64(&mut self, v: u64, is_min: bool) {
+    pub(crate) fn update_minmax_u64(&mut self, v: u64, is_min: bool) {
         let replace = if self.hi == 0 {
             true
         } else if is_min {
@@ -1948,7 +1948,7 @@ impl AccSlot {
 
     /// Updates a floating-point `MIN`/`MAX` slot with `v` using `f64::total_cmp`.
     #[inline]
-    fn update_minmax_f64(&mut self, v: f64, is_min: bool) {
+    pub(crate) fn update_minmax_f64(&mut self, v: f64, is_min: bool) {
         let target = if is_min {
             Ordering::Less
         } else {

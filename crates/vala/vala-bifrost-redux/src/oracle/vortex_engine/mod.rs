@@ -770,7 +770,14 @@ fn assemble_ingest_partitions(
         KeyLayout::FixedU32(schema) => Ok(IngestPartitions::FixedU32 {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
-                WorkerState::FixedU32 { state, .. } => Some(state),
+                WorkerState::FixedU32 {
+                    mut state, dense, ..
+                } => {
+                    if let ingest::DenseU32Mode::Active(tbl) = dense {
+                        tbl.flush_into_parts(&mut state);
+                    }
+                    Some(state)
+                }
                 _ => None,
             })?,
         }),

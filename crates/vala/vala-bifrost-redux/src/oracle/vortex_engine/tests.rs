@@ -7430,3 +7430,395 @@ async fn iceberg_widened_i32_exact_bounds_narrows_into_inline_in_key() {
         );
     }
 }
+
+/// Verifies `DenseU32Table` direct-indexed `FixedU32` aggregation across:
+/// - `Final` and `Partial` parity on non-null small-range keys with mixed
+///   `COUNT(*)`, `SUM`, `AVG`, `MIN`, `MAX`, `AVG(octet_length(url))`, and `COUNT(DISTINCT)`;
+/// - nullable `Int32` keys routing `NULL`s through `null_acc` / `null_distinct`;
+/// - negative `Int32` keys crossing zero (`-250..=250`);
+/// - dynamic growth (`0..200` → `40_000`) and mid-stream `Dense` → `Hash`
+///   fallback when an out-of-range key (`500_000`) arrives mid-batch.
+#[tokio::test]
+async fn dense_u32_direct_indexed_parity_nullable_negative_and_fallback() {
+    // 1. Non-null small-range + dictionary-encoded URL length + COUNT(DISTINCT)
+    //    followed by growth (40_000) and mid-segment out-of-range fallback (500_000).
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("k_null", DataType::Int32, true),
+        Field::new("k_neg", DataType::Int32, false),
+        Field::new("v_i64", DataType::Int64, false),
+        Field::new("v_f64", DataType::Float64, false),
+        Field::new("uid", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+
+    let make_batch =
+        |keys: Vec<i32>, k_null: Vec<Option<i32>>, k_neg: Vec<i32>, base_uid: i64| -> RecordBatch {
+            let n = keys.len();
+            let v_i64: Vec<i64> = (0..n)
+                .map(|i| i64::try_from(i % 97).expect("fits") - 40)
+                .collect();
+            let v_f64: Vec<f64> = (0..n)
+                .map(|i| f64::from(u32::try_from(i % 53).expect("fits")) * 0.5)
+                .collect();
+            let uid: Vec<i64> = (0..n)
+                .map(|i| base_uid + i64::try_from(i % 29).expect("fits"))
+                .collect();
+            let urls = [
+                "https://example.com/a",
+                "https://example.com/longer/path",
+                "https://wyrd.dev",
+                "https://example.com/x/y/z",
+            ];
+            let url: Vec<&str> = (0..n).map(|i| urls[i % urls.len()]).collect();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(keys)),
+                    Arc::new(Int32Array::from(k_null)),
+                    Arc::new(Int32Array::from(k_neg)),
+                    Arc::new(Int64Array::from(v_i64)),
+                    Arc::new(Float64Array::from(v_f64)),
+                    Arc::new(Int64Array::from(uid)),
+                    Arc::new(StringArray::from(url)),
+                ],
+            )
+            .expect("batch")
+        };
+
+    // Batch 0: small range [0..200] (initializes DenseU32Table anchored at 0).
+    let b0 = make_batch(
+        (0..1_200).map(|i| i % 200).collect(),
+        (0..1_200)
+            .map(|i| if i % 11 == 0 { None } else { Some(i % 150) })
+            .collect(),
+        (0..1_200).map(|i| (i % 501) - 250).collect(),
+        10_000,
+    );
+    // Batch 1: triggers DenseU32Table::grow_to (key = 40_000 < DENSE_U32_MAX_RANGE)
+    // and then mid-batch out-of-range fallback (key = 500_000 > DENSE_U32_MAX_RANGE).
+    let mut b1_keys: Vec<i32> = (0..600)
+        .map(|i| if i % 50 == 0 { 40_000 } else { i % 200 })
+        .collect();
+    b1_keys.extend((0..400).map(|i| {
+        if i % 7 == 0 {
+            500_000 + (i % 13)
+        } else {
+            i % 200
+        }
+    }));
+    let b1_null: Vec<Option<i32>> = (0..1_000)
+        .map(|i| {
+            if i % 9 == 0 {
+                None
+            } else if i > 700 && i % 5 == 0 {
+                Some(600_000 + (i % 7))
+            } else {
+                Some(i % 150)
+            }
+        })
+        .collect();
+    let b1_neg: Vec<i32> = (0..1_000).map(|i| (i % 501) - 250).collect();
+    let b1 = make_batch(b1_keys, b1_null, b1_neg, 10_010);
+
+    // Use 1 partition so a single worker observes Batch 0 -> grow -> mid-batch fallback in Batch 1.
+    let ctx = setup_vortex_table(&[b0, b1], 1, None).await;
+
+    // Mixed aggs + AVG(octet_length(url)) + COUNT(DISTINCT uid) across dense -> grow -> fallback.
+    let sql_mixed_distinct = "SELECT k, COUNT(*) AS c, SUM(v_i64) AS s, AVG(v_f64) AS af, \
+                                     MIN(v_i64) AS mn, MAX(v_f64) AS mx, \
+                                     AVG(octet_length(url)) AS al, COUNT(DISTINCT uid) AS du \
+                              FROM t GROUP BY k ORDER BY k ASC";
+    assert_sql_parity(&ctx, sql_mixed_distinct, "layout=FixedU32").await;
+
+    // Mixed non-distinct aggs + AVG(octet_length(url)) in both Final and Partial modes.
+    let sql_mixed_partial = "SELECT k, COUNT(*) AS c, SUM(v_i64) AS s, AVG(v_f64) AS af, \
+                                    MIN(v_i64) AS mn, MAX(v_f64) AS mx, \
+                                    AVG(octet_length(url)) AS al \
+                             FROM t GROUP BY k ORDER BY k ASC";
+    assert_sql_parity(&ctx, sql_mixed_partial, "layout=FixedU32").await;
+    assert_partial_sql_parity(&ctx, sql_mixed_partial).await;
+
+    // Single-pass COUNT(*)-only specialization across dense -> grow -> fallback.
+    let sql_count = "SELECT k, COUNT(*) AS c FROM t GROUP BY k ORDER BY k ASC";
+    assert_sql_parity(&ctx, sql_count, "layout=FixedU32").await;
+    assert_partial_sql_parity(&ctx, sql_count).await;
+
+    // Nullable Int32 key (NULL side accumulator + COUNT(DISTINCT) in Final, plus Partial parity).
+    let sql_null_distinct = "SELECT k_null, COUNT(*) AS c, SUM(v_i64) AS s, COUNT(DISTINCT uid) AS du \
+                             FROM t GROUP BY k_null ORDER BY k_null ASC NULLS FIRST";
+    assert_sql_parity(&ctx, sql_null_distinct, "layout=FixedU32").await;
+    let sql_null_partial = "SELECT k_null, COUNT(*) AS c, SUM(v_i64) AS s \
+                            FROM t GROUP BY k_null ORDER BY k_null ASC NULLS FIRST";
+    assert_partial_sql_parity(&ctx, sql_null_partial).await;
+
+    // Negative Int32 keys crossing zero (-250..=250).
+    let sql_neg = "SELECT k_neg, COUNT(*) AS c, SUM(v_i64) AS s, AVG(v_f64) AS a \
+                   FROM t GROUP BY k_neg ORDER BY k_neg ASC";
+    assert_sql_parity(&ctx, sql_neg, "layout=FixedU32").await;
+    assert_partial_sql_parity(&ctx, sql_neg).await;
+}
+
+/// Verifies `DenseU32Table` memory reservation accounting: `pool.reserved() == 0`
+/// after flush/drop and on OOM (`ResourcesExhausted`).
+#[tokio::test]
+async fn dense_u32_memory_accounting_drop_and_oom() {
+    use super::ingest::{DenseU32Table, WorkerKeyState};
+    use super::memory::TrackedReservation;
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let aggs = vec![
+        AggKind::CountStar,
+        AggKind::Sum {
+            proj_col: 1,
+            input_type: DataType::Int64,
+            output_type: DataType::Int64,
+            input_nullable: false,
+        },
+    ];
+    let scatter_spec = ScatterSpec::build(&aggs);
+
+    {
+        let mut tracked = TrackedReservation::new("dense_u32_test", &pool);
+        let keys_small: Vec<u32> = (0..500).collect();
+        let mut tbl = DenseU32Table::try_init(&keys_small, &aggs).expect("fits dense");
+        let initial_bytes = tbl.allocated_bytes();
+        assert!(initial_bytes > 0);
+        tracked.sync_exact(initial_bytes).expect("reserve initial");
+        assert_eq!(pool.reserved(), initial_bytes);
+
+        // Trigger grow_to via a higher in-range key (20_000 < DENSE_U32_MAX_RANGE).
+        let mut slot_indices = Vec::new();
+        let consumed = tbl.prepare_slots(&[1, 20_000], &aggs, &mut slot_indices);
+        assert_eq!(consumed, 2);
+        let grown_bytes = tbl.allocated_bytes();
+        assert!(grown_bytes > initial_bytes);
+        tracked.sync_exact(grown_bytes).expect("reserve grown");
+        assert_eq!(pool.reserved(), grown_bytes);
+
+        // Flush into WorkerKeyState<u32> and verify dense bytes are released.
+        let mut wks = WorkerKeyState::<u32>::new(&aggs, &scatter_spec, false);
+        tbl.flush_into_parts(&mut wks);
+        tracked
+            .sync_exact(wks.allocated_bytes())
+            .expect("sync post-flush");
+        assert_eq!(pool.reserved(), wks.allocated_bytes());
+    }
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "pool.reserved() must return to 0 on drop"
+    );
+
+    // End-to-end OOM check with tiny 4 KiB pool: must return ResourcesExhausted
+    // and leave pool.reserved() == 0.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int32, false),
+        Field::new("v", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(
+                (0..8_000).map(|i| i % 4_000).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                (0..8_000).map(i64::from).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .expect("batch");
+    let ctx = setup_vortex_table(&[batch], 1, Some(4_096)).await;
+    let sql = "SELECT k, COUNT(*) AS c, SUM(v) AS s FROM t GROUP BY k";
+    let df = ctx.sql(sql).await.expect("sql");
+    let plan = fuse_vortex_plans(df.create_physical_plan().await.expect("plan"));
+    let err = datafusion::physical_plan::collect(plan, ctx.task_ctx())
+        .await
+        .expect_err("tiny pool must trigger ResourcesExhausted");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got: {err:?}"
+    );
+    assert_eq!(
+        ctx.runtime_env().memory_pool.reserved(),
+        0,
+        "pool.reserved() must be 0 after OOM"
+    );
+}
+
+/// Verifies `DistinctWorkerStream` 4K direct-mapped `(K, V)` dedup filter,
+/// stack-resident `DistinctSwwcStage` partial-burst flush completeness, and
+/// `clear_dedup_cache()` memory release.
+#[test]
+fn distinct_worker_stream_dedup_filter_and_swwc_flush_completeness() {
+    use std::collections::HashSet;
+
+    use super::count_distinct::{DistinctSwwcStage, DistinctWorkerStream};
+    use super::german_str::{StrStore, mix_u64};
+
+    let empty_store = StrStore::new(&[], &[]);
+    let mut stream = DistinctWorkerStream::<u32, i64>::new(false);
+    assert_eq!(stream.allocated_bytes(), 0);
+
+    // Push 1..=5 distinct pairs per group across 64 groups, repeating each
+    // non-consecutively 6 times so both partial SWWC bursts (1, 2, 3, 4, 5)
+    // and the 4K direct-mapped dedup filter are exercised.
+    let mut expected: HashSet<(u32, i64)> = HashSet::new();
+    let mut total_pushes = 0usize;
+    {
+        let mut stage = DistinctSwwcStage::<u32, i64>::new();
+        for round in 0..6 {
+            for g in 0u32..64 {
+                let gh = mix_u64(u64::from(g));
+                let vals_for_g = (g % 5) + 1; // 1, 2, 3, 4, 5 distinct values
+                for v_off in 0..vals_for_g {
+                    let val = i64::from(g) * 100 + i64::from(v_off);
+                    // Non-consecutive order across rounds guarantees 1-register
+                    // `last` misses while the 4K direct-mapped filter hits!
+                    stage.push(g, gh, val, 0, &empty_store, &mut stream);
+                    if round == 0 {
+                        expected.insert((g, val));
+                    }
+                    total_pushes += 1;
+                }
+            }
+        }
+        stage.flush(&mut stream);
+    }
+
+    let bytes_with_filter = stream.allocated_bytes();
+    assert!(bytes_with_filter > 0);
+    stream.clear_dedup_cache();
+    let bytes_without_filter = stream.allocated_bytes();
+    assert!(
+        bytes_without_filter < bytes_with_filter,
+        "clear_dedup_cache must release the 4K dedup filter"
+    );
+
+    let finished = stream.finish(0);
+    let mut actual_pairs = Vec::new();
+    for blocks in finished {
+        for block in blocks {
+            actual_pairs.extend(block);
+        }
+    }
+    assert!(
+        actual_pairs.len() < total_pushes / 2,
+        "4K dedup filter must drop repeat pairs: emitted={} vs pushes={}",
+        actual_pairs.len(),
+        total_pushes
+    );
+    let actual_set: HashSet<(u32, i64)> = actual_pairs.into_iter().collect();
+    assert_eq!(
+        actual_set, expected,
+        "SWWC flush + dedup filter must preserve every unique (K, V) pair"
+    );
+}
+
+/// Verifies end-to-end `COUNT(DISTINCT)` `Final` parity on `i32`, `i64`, and
+/// `Utf8` (`GermanStr`, including compressed `OnPair` dictionaries exercising
+/// `redecode_compressed` invalidation of the 4K dedup filter) for both global
+/// and grouped queries, leaving `pool.reserved() == 0`.
+#[tokio::test]
+async fn distinct_dedup_filter_redecode_compressed_and_final_parity() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("region_id", DataType::Int32, false),
+        Field::new("phrase", DataType::Utf8, true),
+        Field::new("uid_i64", DataType::Int64, true),
+        Field::new("code_i32", DataType::Int32, true),
+        Field::new("tag_str", DataType::Utf8, true),
+    ]));
+
+    let phrases: Vec<String> = (0..40)
+        .map(|i| format!("search_phrase_with_common_prefix_for_onpair_compression_{i:03}"))
+        .collect();
+    let tags: Vec<String> = (0..50)
+        .map(|i| format!("distinct_tag_value_with_shared_tokens_onpair_{i:03}"))
+        .collect();
+
+    let n = 6_000usize;
+    let region_id: Vec<i32> = (0..n)
+        .map(|i| i32::try_from(i % 37).expect("fits"))
+        .collect();
+    let phrase: Vec<Option<&str>> = (0..n)
+        .map(|i| {
+            if i % 41 == 0 {
+                None
+            } else if i % 5 == 0 {
+                Some("")
+            } else {
+                Some(phrases[i % phrases.len()].as_str())
+            }
+        })
+        .collect();
+    let uid_i64: Vec<Option<i64>> = (0..n)
+        .map(|i| {
+            if i % 31 == 0 {
+                None
+            } else {
+                Some(1_000_000 + i64::try_from(i % 113).expect("fits"))
+            }
+        })
+        .collect();
+    let code_i32: Vec<Option<i32>> = (0..n)
+        .map(|i| {
+            if i % 29 == 0 {
+                None
+            } else {
+                Some(i32::try_from(i % 89).expect("fits") - 44)
+            }
+        })
+        .collect();
+    let tag_str: Vec<Option<&str>> = (0..n)
+        .map(|i| {
+            if i % 37 == 0 {
+                None
+            } else {
+                Some(tags[i % tags.len()].as_str())
+            }
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(region_id)),
+            Arc::new(StringArray::from(phrase)),
+            Arc::new(Int64Array::from(uid_i64)),
+            Arc::new(Int32Array::from(code_i32)),
+            Arc::new(StringArray::from(tag_str)),
+        ],
+    )
+    .expect("batch");
+
+    let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
+
+    // Global COUNT(DISTINCT) over i64, i32, and Utf8.
+    let sql_global = "SELECT COUNT(DISTINCT uid_i64) AS d64, \
+                             COUNT(DISTINCT code_i32) AS d32, \
+                             COUNT(DISTINCT tag_str) AS ds \
+                      FROM t";
+    assert_sql_parity(&ctx, sql_global, "layout=Empty").await;
+
+    // Grouped FixedU32 COUNT(DISTINCT) over i64, i32, and Utf8.
+    let sql_grouped_u32 = "SELECT region_id, \
+                                  COUNT(DISTINCT uid_i64) AS d64, \
+                                  COUNT(DISTINCT code_i32) AS d32, \
+                                  COUNT(DISTINCT tag_str) AS ds \
+                           FROM t GROUP BY region_id ORDER BY region_id ASC";
+    assert_sql_parity(&ctx, sql_grouped_u32, "layout=FixedU32").await;
+
+    // Grouped GermanStr (compressed OnPair dict) COUNT(DISTINCT) over i64 and Utf8.
+    let sql_grouped_str = "SELECT phrase, \
+                                  COUNT(DISTINCT uid_i64) AS d64, \
+                                  COUNT(DISTINCT tag_str) AS ds, \
+                                  COUNT(*) AS c \
+                           FROM t GROUP BY phrase ORDER BY phrase ASC NULLS FIRST";
+    assert_sql_parity(&ctx, sql_grouped_str, "layout=GermanStr").await;
+
+    assert_eq!(
+        ctx.runtime_env().memory_pool.reserved(),
+        0,
+        "pool.reserved() must be 0 after COUNT(DISTINCT) queries"
+    );
+}

@@ -27,10 +27,11 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
+use vortex::dtype::PType;
 
 use super::agg_state::RowSelection;
 use super::german_str::{
-    HashedGermanStr, StrArena, StrOutputDecoder, StrStore, mix_u64, table_hash,
+    GermanStr, HashedGermanStr, StrArena, StrOutputDecoder, StrStore, mix_u64, table_hash,
 };
 use super::ingest::SegmentWorkBufs;
 use super::key_layout::{GroupKey, is_str_or_bin_type, redecode_hashed_german_str};
@@ -46,6 +47,13 @@ pub(crate) const DISTINCT_PARTITIONS: usize = 32;
 
 /// Fixed block capacity for zero-realloc Phase 1 chunked distinct streams.
 const DISTINCT_BLOCK_CAP: usize = 8_192;
+
+/// Number of entries in each worker's L1/L2-resident direct-mapped `(K, V)`
+/// deduplication filter (power of two).
+const DISTINCT_FILTER_SIZE: usize = 4_096;
+
+/// Stack-resident SWWC burst width per distinct radix partition (`32 × 4`).
+const DISTINCT_SWWC_BURST: usize = 4;
 
 /// Direct probe threshold before splitting a partition's distinct pairs into 64
 /// L2-resident sub-buckets.
@@ -70,8 +78,16 @@ pub(crate) trait DistinctValue: Copy + Send + Sync + 'static {
     /// `mix_u64`; `true` for variable-length [`HashedGermanStr`].
     const STORES_HASH: bool = false;
 
+    /// Zero/placeholder value used to initialize stack SWWC staging and
+    /// direct-mapped dedup filter slots without `unsafe`.
+    const ZERO: Self;
+
     /// Computes the 64-bit hash of `self` consistently with `hasher`.
     fn hash_val(self, store: &StrStore<'_>, hasher: &LocalByteHasher) -> u64;
+
+    /// Computes a fast 64-bit hash of `self` for indexing the worker-local
+    /// direct-mapped dedup filter without touching string storage.
+    fn filter_hash(self, precomputed_hash: u64) -> u64;
 
     /// Returns `true` when `self` and `other` represent the same distinct value.
     fn eq_val(self, other: Self, store: &StrStore<'_>) -> bool;
@@ -81,8 +97,14 @@ pub(crate) trait DistinctValue: Copy + Send + Sync + 'static {
 }
 
 impl DistinctValue for i32 {
+    const ZERO: Self = 0;
+
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(u64::from(self.cast_unsigned()))
+    }
+    #[inline]
+    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         mix_u64(u64::from(self.cast_unsigned()))
     }
     #[inline]
@@ -96,8 +118,14 @@ impl DistinctValue for i32 {
 }
 
 impl DistinctValue for i64 {
+    const ZERO: Self = 0;
+
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        mix_u64(self.cast_unsigned())
+    }
+    #[inline]
+    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         mix_u64(self.cast_unsigned())
     }
     #[inline]
@@ -112,9 +140,17 @@ impl DistinctValue for i64 {
 
 impl DistinctValue for HashedGermanStr {
     const STORES_HASH: bool = false;
+    const ZERO: Self = Self {
+        str: GermanStr::NULL,
+        hash: 0,
+    };
 
     #[inline]
     fn hash_val(self, _store: &StrStore<'_>, _hasher: &LocalByteHasher) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn filter_hash(self, _precomputed_hash: u64) -> u64 {
         self.hash
     }
     #[inline]
@@ -161,14 +197,121 @@ impl DistinctValKind {
     }
 }
 
+/// One entry in a worker's 4,096-slot direct-mapped `(K, V)` dedup filter.
+///
+/// Overwriting a slot never requires eviction: the displaced pair was already
+/// scattered on its first insertion, so this cache only filters repeat pairs
+/// in L1/L2 before touching radix scatter buffers.
+#[derive(Clone, Copy)]
+struct DedupFilterSlot<K, V> {
+    /// `true` once this slot holds a previously scattered `(key, val)` pair.
+    occupied: bool,
+    /// Cached group key.
+    key: K,
+    /// Cached distinct value.
+    val: V,
+}
+
+/// Stack-resident 32-way software write-combining (SWWC) staging buffer for
+/// [`DistinctWorkerStream`], flushing [`DISTINCT_SWWC_BURST`]-entry bursts per
+/// radix partition to reduce write-stream TLB/cacheline thrashing.
+pub(crate) struct DistinctSwwcStage<K: GroupKey, V: DistinctValue> {
+    /// Per-partition staged `(K, V)` pairs (`32 × 4`).
+    buf: [[(K, V); DISTINCT_SWWC_BURST]; DISTINCT_PARTITIONS],
+    /// Number of staged entries in each partition (`0..DISTINCT_SWWC_BURST`).
+    lens: [u8; DISTINCT_PARTITIONS],
+}
+
+impl<K: GroupKey, V: DistinctValue> DistinctSwwcStage<K, V> {
+    /// Creates an empty stack-resident [`DistinctSwwcStage`].
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [[(K::ZERO, V::ZERO); DISTINCT_SWWC_BURST]; DISTINCT_PARTITIONS],
+            lens: [0; DISTINCT_PARTITIONS],
+        }
+    }
+
+    /// Deduplicates `(group_key, val)` against `stream`'s 1-register RLE cache
+    /// and 4,096-entry direct-mapped filter, staging surviving pairs into the
+    /// partition's SWWC slot and flushing full [`DISTINCT_SWWC_BURST`] bursts
+    /// into `stream`.
+    #[inline]
+    pub(crate) fn push(
+        &mut self,
+        group_key: K,
+        group_hash: u64,
+        val: V,
+        val_hash: u64,
+        store: &StrStore<'_>,
+        stream: &mut DistinctWorkerStream<K, V>,
+    ) {
+        if let Some((lk, lv)) = stream.last
+            && lk.eq_key(group_key, store)
+            && lv.eq_val(val, store)
+        {
+            return;
+        }
+        stream.last = Some((group_key, val));
+        let vh = val.filter_hash(val_hash);
+        let pair_hash = if stream.is_global {
+            vh
+        } else {
+            group_hash ^ vh.rotate_left(17)
+        };
+        let filter = stream.ensure_filter();
+        let fidx = usize::try_from(pair_hash & ((DISTINCT_FILTER_SIZE - 1) as u64))
+            .expect("filter index fits in usize");
+        let slot = &mut filter[fidx];
+        if slot.occupied && slot.key.eq_key(group_key, store) && slot.val.eq_val(val, store) {
+            return;
+        }
+        *slot = DedupFilterSlot {
+            occupied: true,
+            key: group_key,
+            val,
+        };
+
+        let part_hash = if stream.is_global {
+            val_hash
+        } else {
+            group_hash
+        };
+        let part_idx = usize::try_from(part_hash & ((DISTINCT_PARTITIONS - 1) as u64))
+            .expect("partition index fits in usize");
+        let cur = usize::from(self.lens[part_idx]);
+        self.buf[part_idx][cur] = (group_key, val);
+        if cur + 1 == DISTINCT_SWWC_BURST {
+            stream.push_burst(part_idx, &self.buf[part_idx]);
+            self.lens[part_idx] = 0;
+        } else {
+            self.lens[part_idx] = u8::try_from(cur + 1).expect("burst fits in u8");
+        }
+    }
+
+    /// Flushes all partial-burst remainders into `stream`.
+    #[inline]
+    pub(crate) fn flush(self, stream: &mut DistinctWorkerStream<K, V>) {
+        for (p, &cnt) in self.lens.iter().enumerate() {
+            let n = usize::from(cnt);
+            if n > 0 {
+                stream.push_burst(p, &self.buf[p][..n]);
+            }
+        }
+    }
+}
+
 /// One Phase 1 worker's isolated `COUNT(DISTINCT)` stream for a single aggregate
-/// and concrete compact value type `V`, using fixed-capacity 8,192-entry blocks
-/// for zero doubling reallocations and skew-free `pair_hash` partitioning.
+/// and concrete compact value type `V`, using a 4,096-entry direct-mapped
+/// `(K, V)` dedup filter, stack-resident SWWC staging, and fixed-capacity
+/// 8,192-entry blocks for zero doubling reallocations.
 pub(crate) struct DistinctWorkerStream<K: GroupKey, V: DistinctValue> {
     /// Whether this stream is for a global (`Empty` key) `COUNT(DISTINCT)`.
     is_global: bool,
     /// 1-register consecutive-run deduplication register.
     last: Option<(K, V)>,
+    /// Lazily allocated 4,096-entry direct-mapped `(K, V)` dedup filter.
+    dedup_filter: Vec<DedupFilterSlot<K, V>>,
     /// Completed fixed-capacity blocks per distinct partition.
     completed_parts: [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS],
     /// Active fixed-capacity block per distinct partition (lazily allocated on first push).
@@ -178,44 +321,57 @@ pub(crate) struct DistinctWorkerStream<K: GroupKey, V: DistinctValue> {
 impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
     /// Creates an empty isolated distinct stream.
     #[must_use]
-    fn new(is_global: bool) -> Self {
+    pub(crate) fn new(is_global: bool) -> Self {
         Self {
             is_global,
             last: None,
+            dedup_filter: Vec::new(),
             completed_parts: std::array::from_fn(|_| Vec::new()),
             active_parts: std::array::from_fn(|_| Vec::new()),
         }
     }
 
-    /// Pushes one non-null `(group_key, val)` pair with 1-register consecutive-run
-    /// deduplication into a fixed-capacity block partitioned by
-    /// `val_hash & (DISTINCT_PARTITIONS - 1)` (global) or
-    /// `group_hash & (DISTINCT_PARTITIONS - 1)` (grouped).
+    /// Lazily allocates and returns the 4,096-entry direct-mapped dedup filter.
     #[inline]
-    fn push(&mut self, group_key: K, group_hash: u64, val: V, val_hash: u64, store: &StrStore<'_>) {
-        if let Some((lk, lv)) = self.last
-            && lk.eq_key(group_key, store)
-            && lv.eq_val(val, store)
-        {
-            return;
+    fn ensure_filter(&mut self) -> &mut [DedupFilterSlot<K, V>] {
+        if self.dedup_filter.is_empty() {
+            self.dedup_filter.resize(
+                DISTINCT_FILTER_SIZE,
+                DedupFilterSlot {
+                    occupied: false,
+                    key: K::ZERO,
+                    val: V::ZERO,
+                },
+            );
         }
-        self.last = Some((group_key, val));
-        let part_hash = if self.is_global { val_hash } else { group_hash };
-        let part_idx = usize::try_from(part_hash & ((DISTINCT_PARTITIONS - 1) as u64))
-            .expect("partition index fits in usize");
+        &mut self.dedup_filter
+    }
+
+    /// Appends a burst of `(K, V)` pairs to partition `part_idx`, rolling a new
+    /// fixed-capacity block when the active block would overflow.
+    #[inline]
+    fn push_burst(&mut self, part_idx: usize, pairs: &[(K, V)]) {
         let active = &mut self.active_parts[part_idx];
-        if active.len() == active.capacity() {
-            let fresh = Vec::with_capacity(DISTINCT_BLOCK_CAP);
+        if active.len().saturating_add(pairs.len()) > active.capacity() {
+            let fresh = Vec::with_capacity(DISTINCT_BLOCK_CAP.max(pairs.len()));
             let prev = std::mem::replace(active, fresh);
             if !prev.is_empty() {
                 self.completed_parts[part_idx].push(prev);
             }
         }
-        active.push((group_key, val));
+        active.extend_from_slice(pairs);
     }
 
-    /// Returns total heap bytes reserved across all `DISTINCT_PARTITIONS` partition block lists.
-    fn allocated_bytes(&self) -> usize {
+    /// Releases the worker-local dedup filter and 1-register RLE cache (called
+    /// before compressed-string redecoding and at end of worker ingest).
+    pub(crate) fn clear_dedup_cache(&mut self) {
+        self.last = None;
+        self.dedup_filter = Vec::new();
+    }
+
+    /// Returns total heap bytes reserved across all `DISTINCT_PARTITIONS`
+    /// partition block lists and the worker-local dedup filter.
+    pub(crate) fn allocated_bytes(&self) -> usize {
         let completed: usize = self
             .completed_parts
             .iter()
@@ -227,13 +383,14 @@ impl<K: GroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             .iter()
             .map(|b| b.capacity() * size_of::<(K, V)>())
             .sum();
-        completed.saturating_add(active)
+        let filter = self.dedup_filter.capacity() * size_of::<DedupFilterSlot<K, V>>();
+        completed.saturating_add(active).saturating_add(filter)
     }
 
     /// Tags all arena-backed [`GermanStr`]s in all `DISTINCT_PARTITIONS`
     /// partitions with `worker_idx` and returns the partition block lists for
     /// merge handoff.
-    fn finish(mut self, worker_idx: u16) -> [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS] {
+    pub(crate) fn finish(mut self, worker_idx: u16) -> [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS] {
         for (p, mut active) in self.active_parts.into_iter().enumerate() {
             for block in &mut self.completed_parts[p] {
                 for (k, v) in block.iter_mut() {
@@ -268,6 +425,7 @@ fn redecode_grouped_stream<K: GroupKey, V: DistinctValue>(
     arena_id: u16,
     hasher: &LocalByteHasher,
 ) -> DataFusionResult<()> {
+    stream.clear_dedup_cache();
     let mut moved: [Vec<(K, V)>; DISTINCT_PARTITIONS] = std::array::from_fn(|_| Vec::new());
     let mut redecode_block = |p: usize, block: &mut Vec<(K, V)>| -> DataFusionResult<()> {
         if block.is_empty() {
@@ -407,6 +565,33 @@ impl<K: GroupKey> DistinctStreamAny<K> {
             Self::I32 {
                 proj_col, stream, ..
             } => {
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let mut stage = DistinctSwwcStage::<K, i32>::new();
+                if let VortexColumn::Primitive {
+                    array,
+                    validity,
+                    offset,
+                    ..
+                } = &seg.columns[*proj_col]
+                    && validity.all_true()
+                    && array.ptype() == PType::I32
+                {
+                    let vals = &array.as_slice::<i32>()[*offset..*offset + len];
+                    match selection {
+                        RowSelection::Dense => {
+                            for (&(gk, gh), &v) in keys_and_hashes.iter().zip(vals.iter()) {
+                                stage.push(gk, gh, v, 0, &store, stream);
+                            }
+                        }
+                        RowSelection::Selected(rows) => {
+                            for (&(gk, gh), &r) in keys_and_hashes.iter().zip(rows.iter()) {
+                                stage.push(gk, gh, vals[r as usize], 0, &store, stream);
+                            }
+                        }
+                    }
+                    stage.flush(stream);
+                    return Ok(());
+                }
                 let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
                     len,
@@ -415,13 +600,12 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                     &mut work.i64_buf,
                     &mut work.valid_buf,
                 )?;
-                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                 if has_nulls {
                     for (pos, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         let r = selection.row_at(pos);
                         if work.valid_buf[r] != 0 {
                             let i = i32::try_from(work.i64_buf[r]).unwrap_or(0);
-                            stream.push(gk, gh, i, 0, &store);
+                            stage.push(gk, gh, i, 0, &store, stream);
                         } else if let Some(out) = null_positions.as_deref_mut() {
                             out.push(pos);
                         }
@@ -429,13 +613,41 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 } else {
                     for (pos, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         let i = i32::try_from(work.i64_buf[selection.row_at(pos)]).unwrap_or(0);
-                        stream.push(gk, gh, i, 0, &store);
+                        stage.push(gk, gh, i, 0, &store, stream);
                     }
                 }
+                stage.flush(stream);
             }
             Self::I64 {
                 proj_col, stream, ..
             } => {
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let mut stage = DistinctSwwcStage::<K, i64>::new();
+                if let VortexColumn::Primitive {
+                    array,
+                    validity,
+                    offset,
+                    ..
+                } = &seg.columns[*proj_col]
+                    && validity.all_true()
+                    && array.ptype() == PType::I64
+                {
+                    let vals = &array.as_slice::<i64>()[*offset..*offset + len];
+                    match selection {
+                        RowSelection::Dense => {
+                            for (&(gk, gh), &v) in keys_and_hashes.iter().zip(vals.iter()) {
+                                stage.push(gk, gh, v, 0, &store, stream);
+                            }
+                        }
+                        RowSelection::Selected(rows) => {
+                            for (&(gk, gh), &r) in keys_and_hashes.iter().zip(rows.iter()) {
+                                stage.push(gk, gh, vals[r as usize], 0, &store, stream);
+                            }
+                        }
+                    }
+                    stage.flush(stream);
+                    return Ok(());
+                }
                 let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
                     len,
@@ -444,38 +656,56 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                     &mut work.i64_buf,
                     &mut work.valid_buf,
                 )?;
-                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
                 if has_nulls {
                     for (pos, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                         let r = selection.row_at(pos);
                         if work.valid_buf[r] != 0 {
-                            stream.push(gk, gh, work.i64_buf[r], 0, &store);
+                            stage.push(gk, gh, work.i64_buf[r], 0, &store, stream);
                         } else if let Some(out) = null_positions.as_deref_mut() {
                             out.push(pos);
                         }
                     }
                 } else {
                     for (pos, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
-                        stream.push(gk, gh, work.i64_buf[selection.row_at(pos)], 0, &store);
+                        stage.push(
+                            gk,
+                            gh,
+                            work.i64_buf[selection.row_at(pos)],
+                            0,
+                            &store,
+                            stream,
+                        );
                     }
                 }
+                stage.flush(stream);
             }
             Self::Str {
                 proj_col, stream, ..
             } => {
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, &mut work.aux_str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let mut stage = DistinctSwwcStage::<K, HashedGermanStr>::new();
                 for (pos, &(gk, gh)) in keys_and_hashes.iter().enumerate() {
                     let (gs, vh) = work.aux_str_buf[selection.row_at(pos)];
                     if !gs.is_null() {
-                        stream.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store);
+                        stage.push(gk, gh, HashedGermanStr::new(gs, vh), vh, &store, stream);
                     } else if let Some(out) = null_positions.as_deref_mut() {
                         out.push(pos);
                     }
                 }
+                stage.flush(stream);
             }
         }
         Ok(())
+    }
+
+    /// Releases the worker-local dedup filter and consecutive-run cache.
+    pub(crate) fn clear_dedup_cache(&mut self) {
+        match self {
+            Self::I32 { stream, .. } => stream.clear_dedup_cache(),
+            Self::I64 { stream, .. } => stream.clear_dedup_cache(),
+            Self::Str { stream, .. } => stream.clear_dedup_cache(),
+        }
     }
 
     /// Returns total heap bytes reserved across all `DISTINCT_PARTITIONS` partition buffers.
@@ -510,6 +740,7 @@ impl<K: GroupKey> DistinctStreamAny<K> {
                 redecode_grouped_stream(stream, store, decoder, arena, arena_id, hasher)
             }
             Self::Str { stream, .. } => {
+                stream.clear_dedup_cache();
                 let mut moved: [Vec<(K, HashedGermanStr)>; DISTINCT_PARTITIONS] =
                     std::array::from_fn(|_| Vec::new());
                 let mut redecode_block = |p: usize,
@@ -655,22 +886,44 @@ impl DistinctStreamAny<()> {
                         }
                     }
                     let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                    let mut stage = DistinctSwwcStage::<(), HashedGermanStr>::new();
                     for &(gs, vh) in &work.aux_str_buf {
-                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                        stage.push((), 0, HashedGermanStr::new(gs, vh), vh, &store, stream);
                     }
+                    stage.flush(stream);
                     return Ok(());
                 }
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, &mut work.aux_str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let mut stage = DistinctSwwcStage::<(), HashedGermanStr>::new();
                 for &(gs, vh) in &work.aux_str_buf {
                     if !gs.is_null() {
-                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                        stage.push((), 0, HashedGermanStr::new(gs, vh), vh, &store, stream);
                     }
                 }
+                stage.flush(stream);
             }
             Self::I32 {
                 proj_col, stream, ..
             } => {
+                let empty_store = StrStore::new(&[], &[]);
+                let mut stage = DistinctSwwcStage::<(), i32>::new();
+                if let VortexColumn::Primitive {
+                    array,
+                    validity,
+                    offset,
+                    ..
+                } = &seg.columns[*proj_col]
+                    && validity.all_true()
+                    && array.ptype() == PType::I32
+                {
+                    for &i in &array.as_slice::<i32>()[*offset..*offset + len] {
+                        let vh = mix_u64(u64::from(i.cast_unsigned()));
+                        stage.push((), 0, i, vh, &empty_store, stream);
+                    }
+                    stage.flush(stream);
+                    return Ok(());
+                }
                 let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
                     len,
@@ -679,36 +932,55 @@ impl DistinctStreamAny<()> {
                     &mut work.i64_buf,
                     &mut work.valid_buf,
                 )?;
-                let empty_store = StrStore::new(&[], &[]);
                 if has_nulls {
                     for (r, &v) in work.i64_buf.iter().enumerate() {
                         if work.valid_buf[r] != 0 {
                             let i = i32::try_from(v).unwrap_or(0);
-                            stream.push(
+                            stage.push(
                                 (),
                                 0,
                                 i,
                                 mix_u64(u64::from(i.cast_unsigned())),
                                 &empty_store,
+                                stream,
                             );
                         }
                     }
                 } else {
                     for &v in &work.i64_buf {
                         let i = i32::try_from(v).unwrap_or(0);
-                        stream.push(
+                        stage.push(
                             (),
                             0,
                             i,
                             mix_u64(u64::from(i.cast_unsigned())),
                             &empty_store,
+                            stream,
                         );
                     }
                 }
+                stage.flush(stream);
             }
             Self::I64 {
                 proj_col, stream, ..
             } => {
+                let empty_store = StrStore::new(&[], &[]);
+                let mut stage = DistinctSwwcStage::<(), i64>::new();
+                if let VortexColumn::Primitive {
+                    array,
+                    validity,
+                    offset,
+                    ..
+                } = &seg.columns[*proj_col]
+                    && validity.all_true()
+                    && array.ptype() == PType::I64
+                {
+                    for &v in &array.as_slice::<i64>()[*offset..*offset + len] {
+                        stage.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store, stream);
+                    }
+                    stage.flush(stream);
+                    return Ok(());
+                }
                 let has_nulls = resolve_i64_segment(
                     &seg.columns[*proj_col],
                     len,
@@ -717,18 +989,18 @@ impl DistinctStreamAny<()> {
                     &mut work.i64_buf,
                     &mut work.valid_buf,
                 )?;
-                let empty_store = StrStore::new(&[], &[]);
                 if has_nulls {
                     for (r, &v) in work.i64_buf.iter().enumerate() {
                         if work.valid_buf[r] != 0 {
-                            stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                            stage.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store, stream);
                         }
                     }
                 } else {
                     for &v in &work.i64_buf {
-                        stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                        stage.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store, stream);
                     }
                 }
+                stage.flush(stream);
             }
         }
         Ok(())
@@ -764,19 +1036,22 @@ impl DistinctStreamAny<()> {
                     &mut work.valid_buf,
                 )?;
                 let empty_store = StrStore::new(&[], &[]);
+                let mut stage = DistinctSwwcStage::<(), i32>::new();
                 for &r in row_indices {
                     let r = r as usize;
                     if !has_nulls || work.valid_buf[r] != 0 {
                         let i = i32::try_from(work.i64_buf[r]).unwrap_or(0);
-                        stream.push(
+                        stage.push(
                             (),
                             0,
                             i,
                             mix_u64(u64::from(i.cast_unsigned())),
                             &empty_store,
+                            stream,
                         );
                     }
                 }
+                stage.flush(stream);
             }
             Self::I64 {
                 proj_col, stream, ..
@@ -790,25 +1065,29 @@ impl DistinctStreamAny<()> {
                     &mut work.valid_buf,
                 )?;
                 let empty_store = StrStore::new(&[], &[]);
+                let mut stage = DistinctSwwcStage::<(), i64>::new();
                 for &r in row_indices {
                     let r = r as usize;
                     if !has_nulls || work.valid_buf[r] != 0 {
                         let v = work.i64_buf[r];
-                        stream.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store);
+                        stage.push((), 0, v, mix_u64(v.cast_unsigned()), &empty_store, stream);
                     }
                 }
+                stage.flush(stream);
             }
             Self::Str {
                 proj_col, stream, ..
             } => {
                 resolve_str_segment(&seg.columns[*proj_col], len, scratch, &mut work.aux_str_buf)?;
                 let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                let mut stage = DistinctSwwcStage::<(), HashedGermanStr>::new();
                 for &r in row_indices {
                     let (gs, vh) = work.aux_str_buf[r as usize];
                     if !gs.is_null() {
-                        stream.push((), 0, HashedGermanStr::new(gs, vh), vh, &store);
+                        stage.push((), 0, HashedGermanStr::new(gs, vh), vh, &store, stream);
                     }
                 }
+                stage.flush(stream);
             }
         }
         Ok(())
@@ -831,6 +1110,7 @@ impl DistinctStreamAny<()> {
         hasher: &LocalByteHasher,
     ) -> DataFusionResult<()> {
         if let Self::Str { stream, .. } = self {
+            stream.clear_dedup_cache();
             let mut moved: [Vec<((), HashedGermanStr)>; DISTINCT_PARTITIONS] =
                 std::array::from_fn(|_| Vec::new());
             let mut redecode_block =

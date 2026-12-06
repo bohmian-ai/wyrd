@@ -274,6 +274,48 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.distinct_streams.is_empty()
     }
 
+    /// Appends pre-partitioned [`FlushedPart`] chunks (e.g. flushed from a
+    /// `DenseU32Table`) into this worker's `flushed_parts`.
+    pub(crate) fn push_flushed_parts(&mut self, by_part: [FlushedPart<K>; NUM_PARTITIONS]) {
+        for (p, chunk) in by_part.into_iter().enumerate() {
+            if !chunk.keys.is_empty() {
+                self.flushed_parts[p].push(chunk);
+            }
+        }
+    }
+
+    /// Releases worker-local dedup caches on all grouped and `NULL`-side
+    /// `COUNT(DISTINCT)` streams so merge handoff carries zero dead cache bytes.
+    pub(crate) fn clear_distinct_dedup_caches(&mut self) {
+        for ds in &mut self.distinct_streams {
+            ds.clear_dedup_cache();
+        }
+        for ds in &mut self.null_distinct {
+            ds.clear_dedup_cache();
+        }
+    }
+
+    /// Feeds all grouped `COUNT(DISTINCT)` streams for a segment whose
+    /// non-distinct aggregates are handled externally (e.g. by `DenseU32Table`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
+    /// ingestion or dictionary decoding fails.
+    pub(crate) fn ingest_distinct_streams(
+        &mut self,
+        keys_and_hashes: &[(K, u64)],
+        selection: RowSelection<'_>,
+        seg: &super::super::vector::DecodedSegment,
+        scratch: &mut WorkerScratch<'_>,
+        work: &mut SegmentWorkBufs,
+    ) -> DataFusionResult<()> {
+        for ds in &mut self.distinct_streams {
+            ds.ingest_segment_grouped(keys_and_hashes, selection, seg, scratch, work, None)?;
+        }
+        Ok(())
+    }
+
     /// Flushes the L2 table into per-partition [`FlushedPart`] chunks and
     /// transitions this worker into partitioned scatter mode.
     ///

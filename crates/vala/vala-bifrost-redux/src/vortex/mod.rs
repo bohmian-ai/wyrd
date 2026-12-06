@@ -97,11 +97,11 @@ pub const VORTEX_COMPRESSION_ENV: &str = "WYRD_BIFROST_VORTEX_COMPRESSION";
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;
 
-/// Maximum uncompressed dictionary size in bytes (`4 MiB`), halving
-/// dictionary fragmentation across compacted files on high-cardinality string
-/// columns such as URLs, titles, and referers while keeping compressed `OnPair`
-/// dictionary values compact for point and trace reads.
-const VORTEX_DICT_MAX_BYTES: usize = 4 << 20;
+/// Maximum uncompressed dictionary size in bytes (`2 MiB`), keeping compressed
+/// `OnPair` dictionary values L2-cache friendly and under
+/// [`DATA_BLOCK_TARGET_BYTES`] (`1 MiB`) so point reads and dictionary scans
+/// stay fast.
+const VORTEX_DICT_MAX_BYTES: usize = 2 << 20;
 
 /// Default row block size for Vortex repartitioning and zoned statistics.
 const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
@@ -119,10 +119,10 @@ const BUFFERED_BYTES: u64 = 2 << 20;
 const LONG_TEXT_MIN_TOTAL_BYTES: usize = 64 * 1024;
 
 /// Minimum UTF-8 value length in bytes considered "long" by
-/// [`LongTextCompressor`] (`256 B`), keeping 65–255 B analytical strings such
-/// as URLs, titles, and referers on `OnPair` while reserving Zstd for longer
-/// text blobs.
-const LONG_TEXT_MIN_VALUE_BYTES: usize = 256;
+/// [`LongTextCompressor`] (`512 B`), keeping analytical strings such as URLs,
+/// titles, and referers (`65–511 B`) on `OnPair` while reserving Zstd for
+/// longer text blobs.
+const LONG_TEXT_MIN_VALUE_BYTES: usize = 512;
 
 /// Training byte budget per UTF-8 column for [`SharedOnPairParsers`]
 /// (`256 KiB`).
@@ -147,7 +147,7 @@ pub enum VortexCompressionPreset {
     /// Lightweight BtrBlocks everywhere (including dictionary values and zone
     /// statistics, preserving `OnPair`/`FSST` compressed-domain evaluation),
     /// plus selective Zstd level 1 on non-dictionary long non-key UTF-8 chunks
-    /// (`>= 64 KiB` total and `>= 256 B` mean or `>= 80%` long values) with
+    /// (`>= 64 KiB` total and `>= 512 B` mean or `>= 80%` long values) with
     /// `1024`-value frames.
     #[default]
     Balanced,
@@ -488,9 +488,9 @@ struct SharedOnPairCompressor {
     /// BtrBlocks leaves as `FSST` or uncompressed `VarBinView` are encoded
     /// with the shared `OnPair` parser so every `Dict(Shared(OnPair))` across
     /// files shares the exact same dictionary fingerprint. When `false`
-    /// (non-dict fallback chunks), BtrBlocks' cost-based selection (with the
-    /// shared `OnPair` parser attached) is preserved so incompressible strings
-    /// are not bloated.
+    /// (non-dict fallback chunks), `FSST` chunks are replaced with shared
+    /// `OnPair` unless `OnPair` would bloat incompressible data, while raw
+    /// incompressible `VarBinView` chunks stay untouched.
     force_onpair: bool,
     cached: OnceLock<(Arc<vortex_onpair::Parser>, BtrBlocksCompressor)>,
 }
@@ -592,6 +592,17 @@ impl CompressorPlugin for SharedOnPairCompressor {
                                 .into_array(),
                         );
                     }
+                } else if !vbv.is_empty() && compressed.encoding_id().as_ref() == "vortex.fsst" {
+                    // Replace FSST fallback chunks with the shared OnPair
+                    // parser so analytical queries never mix FSST with
+                    // CompressedOnPairDict, while avoiding bloat on
+                    // incompressible random hex/hash payloads where OnPair
+                    // expands past FSST by >25%.
+                    let onpair =
+                        vortex_onpair::onpair_compress_with_parser(&vbv, parser, ctx)?.into_array();
+                    if onpair.nbytes() <= compressed.nbytes().saturating_mul(5) / 4 {
+                        return Ok(onpair);
+                    }
                 }
                 return Ok(compressed);
             }
@@ -608,8 +619,8 @@ impl CompressorPlugin for SharedOnPairCompressor {
 ///
 /// Wraps a lightweight [`BtrBlocksCompressor`] and applies Zstd (level 1,
 /// `1024` values per frame) only to `DType::Utf8` chunks whose valid string
-/// payload is at least `64 KiB` and either averages at least `256` bytes per
-/// valid value or has at least `80%` valid values of `256` bytes or longer.
+/// payload is at least `64 KiB` and either averages at least `512` bytes per
+/// valid value or has at least `80%` valid values of `512` bytes or longer.
 /// Every other chunk (binary, short/medium analytical strings, integers,
 /// floats, booleans) uses the underlying lightweight BtrBlocks compressor.
 struct LongTextCompressor {

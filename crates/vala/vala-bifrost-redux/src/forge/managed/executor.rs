@@ -355,8 +355,32 @@ impl ForgeManagedRewrite {
             }));
         };
         let output_data_files_raw = if super::vortex_rewrite::is_vortex_plan(&planned.plan) {
-            let rewrite = workloads.lanes().laned(
-                operation.context(),
+            let table_key = self.binding.table_ident().to_string();
+            let rewrite = workloads.lanes().laned(operation.context(), async {
+                let shared_onpair_parsers = if let Some(existing) = self
+                    .core
+                    .get_table_onpair_parsers(self.binding.tenant, &table_key)
+                {
+                    existing
+                } else {
+                    let trained = super::vortex_rewrite::pretrain_table_onpair_parsers(
+                        table,
+                        &planned.plan.file_group.data_files,
+                        self.binding.tenant,
+                        planned.plan.recommended_executor_parallelism().clamp(1, 8),
+                        self.context.cancellation(),
+                    )
+                    .await;
+                    if self.context.is_cancelled() || trained.is_empty() {
+                        trained
+                    } else {
+                        self.core.insert_table_onpair_parsers(
+                            self.binding.tenant,
+                            table_key,
+                            trained,
+                        )
+                    }
+                };
                 super::vortex_rewrite::rewrite_vortex_plan(
                     super::vortex_rewrite::VortexRewriteParams {
                         plan: &planned.plan,
@@ -367,9 +391,11 @@ impl ForgeManagedRewrite {
                         context: &self.context,
                         time_column: time_axis.column(),
                         bloom_columns: &bloom_columns,
+                        shared_onpair_parsers: Some(shared_onpair_parsers),
                     },
-                ),
-            );
+                )
+                .await
+            });
             match rewrite.await {
                 Ok(files) => files,
                 Err(error) => return Err(self.attach_possible_outputs(error)),

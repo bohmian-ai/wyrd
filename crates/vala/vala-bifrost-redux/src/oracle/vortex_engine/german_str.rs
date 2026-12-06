@@ -758,6 +758,36 @@ impl SharedBorrowedDictRegistry {
     /// [`VortexArrayRef::ptr_eq`] so `DictEvalCache` and workers never
     /// decompress the same `OnPair` dictionary twice.
     ///
+    /// Looks up an already-decoded string dictionary and its registry slot by
+    /// [`VortexArrayRef::ptr_eq`] without re-decoding or re-registering.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned
+    /// or the slot index exceeds `u32::MAX`.
+    pub(crate) fn get_decoded_with_slot(
+        &self,
+        source_values: &VortexArrayRef,
+    ) -> DataFusionResult<Option<(u32, Arc<VarBinViewArray>)>> {
+        let guard = self.inner.lock().map_err(|_| {
+            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
+        })?;
+        if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
+            guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+                matches!(d, BorrowedDict::Decoded(_)) && VortexArrayRef::ptr_eq(src, source_values)
+            })
+        {
+            let slot = u32::try_from(pos).map_err(|_| {
+                DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+            })?;
+            return Ok(Some((slot, Arc::clone(existing))));
+        }
+        Ok(None)
+    }
+
+    /// Looks up an already-decoded string dictionary by
+    /// [`VortexArrayRef::ptr_eq`] without re-decoding.
+    ///
     /// # Errors
     ///
     /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned.
@@ -765,15 +795,9 @@ impl SharedBorrowedDictRegistry {
         &self,
         source_values: &VortexArrayRef,
     ) -> DataFusionResult<Option<Arc<VarBinViewArray>>> {
-        let guard = self.inner.lock().map_err(|_| {
-            DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
-        })?;
-        if let Some((_, BorrowedDict::Decoded(existing))) = guard.dicts.iter().find(|(src, d)| {
-            matches!(d, BorrowedDict::Decoded(_)) && VortexArrayRef::ptr_eq(src, source_values)
-        }) {
-            return Ok(Some(Arc::clone(existing)));
-        }
-        Ok(None)
+        Ok(self
+            .get_decoded_with_slot(source_values)?
+            .map(|(_, existing)| existing))
     }
 
     /// Looks up an already-registered compressed `OnPair` dictionary by

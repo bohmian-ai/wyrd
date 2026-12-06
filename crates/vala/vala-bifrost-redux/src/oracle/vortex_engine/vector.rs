@@ -784,20 +784,33 @@ impl DictValuesCache {
             }
         }
 
-        let values = Arc::new(
-            values_arr
-                .clone()
-                .execute::<VarBinViewArray>(ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?,
-        );
-        let validity = values
-            .as_ref()
-            .validity()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .execute_mask(values.len(), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
-        let decoded_bytes = varbinview_allocated_bytes(&values, &validity);
-        let (dict_slot, values) = shared_dicts.register(values_arr, &values, decoded_bytes)?;
+        let (dict_slot, values, validity) = if let Some((dict_slot, values)) =
+            shared_dicts.get_decoded_with_slot(values_arr)?
+        {
+            let validity = values
+                .as_ref()
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(values.len(), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            (dict_slot, values, validity)
+        } else {
+            let values = Arc::new(
+                values_arr
+                    .clone()
+                    .execute::<VarBinViewArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
+            );
+            let validity = values
+                .as_ref()
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(values.len(), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            let decoded_bytes = varbinview_allocated_bytes(&values, &validity);
+            let (dict_slot, values) = shared_dicts.register(values_arr, &values, decoded_bytes)?;
+            (dict_slot, values, validity)
+        };
 
         let entry = CachedStrDict {
             source_values: values_arr.clone(),

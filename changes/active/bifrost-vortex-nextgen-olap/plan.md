@@ -56,7 +56,7 @@
 
 ---
 
-## 3. Unified Co-Design Architecture (One System Solving All Three Targets)
+## 3. Unified Co-Design Architecture (Subsystem Reference — See Section 5 for Execution Order)
 
 All 5 pillars are **100% general-purpose**, **`tuned: no`**, **Iceberg-immutable**, **multi-tenant safe**, and **zero runtime guards**.
 
@@ -140,7 +140,9 @@ With file-scoped sorted dictionaries (100% Iceberg-immutable, zero cross-file/cr
 
 ---
 
-## 5. Controlled Ablation Ladder (`E0`–`E5`)
+## 5. Implementation Order — Controlled Ablation Ladder (`E0`–`E5`)
+
+> **This table defines the exact step-by-step implementation order.** Agent work ends after `E4` passes all 4 local goals (`ClickBench-ready scripts`, `<= 2.0 s` query, `<= 120 s` load, `<= 10 GB` data size, zero write regressions). **`E5` (AWS) is manual-only by the user — agents must never run AWS steps.**
 
 | Exp / Stage | Scope & Deliverables | Target Metric Transition | Verification Gate |
 |---|---|---|---|
@@ -150,7 +152,7 @@ With file-scoped sorted dictionaries (100% Iceberg-immutable, zero cross-file/cr
 | **`E2` (Stage 2) — Vortex `v5` File-Scoped Sorted Dicts (`E2a`) + Adaptive Trigram Bitmaps (`E2b`)** | **`E2a`:** File-scoped lexicographically sorted front-coded Zstd-3 dicts (`wyrd2026.11.0`, `CORE_2026_08_3`-safe fallback) inside `BifrostVortexWriter` (shared by Bulk Load & Forge) with forward-only arrival codes + `rank_remap: BitPacked<u32>` sidecar, `BitPacked<u16>` length sidecar (+ `u32` overflow), `is_sorted: true`, **sorted-dict binary-search pruning + `Eq`/`NotEq` → `codes == k` / `codes != k` rewrite in `vortex`**, selective `Pco`/Zstd-1, and `MemoryPool`-bounded per-writer dict RAM cap. **`E2b` (after measuring `E2a`):** Automatic trigram bitmaps with incremental `MemoryPool` charging, early build abandonment, and `2%` serialized cap. | Data Size (Live & Total): **`11.98 GiB → <= 10–11 GB`** (`~8.0–9.5 GB`) | Gates 1–5 (format compatibility + disk budget + 7/7 L1 reads + 50-tenant L1 writes) |
 | **`E3` (Stage 3) — File-Dict Native `vortex_engine` & `-8,300 LOC` Deletion Pass** | Arbitrary-`N` file-dict native execution (`rank_remap`-aware `MIN`/`MAX(u32)` & `ORDER BY LIMIT`, bounded per-file dense histograms & bitsets with hash fallback, `u16` sidecar `octet_length`, dynamically bit-packed `FixedPlusStr`, trigram `LIKE` pruning + general 2-phase late-mat `VortexTopKScanExec` covering `Q23–Q26`, 0-col `ProjectionPlanner` short-circuit for `Q01/Q20`, align `.with_batch_size` from `8_192`); delete `~8,300 LOC` of obsolete local-dict workarounds (Section 4). | Query Best-Hot: **`5.96 s → ~2.5 s`**; **`-8,300 LOC`** | Gates 1–5 (`43/43 --verify`, distributed `Partial` parity, `samply` profile) |
 | **`E4` (Stage 4) — Hardware Roofline & Optimizer Polish** | **`4a`:** Zero-alloc worker-scratch FastLanes decode (non-dict primitives) + DataFusion linear aggregate folding (`SUM(x + c)`) & functional-dependency `GROUP BY` minimization (`Q29`, `Q35`) + `samply` audit of `96× V2ScanBuilder::prepare()`. **`4b` (conditional on `samply`):** `(VortexArray, Mask)` dense selection pass-through (`Q27/Q28`), pooled slab reuse + runtime AVX-512 `vmovntdq` NT-SWWC & `vpcmpeqb` (strictly in `vortex`, scalar/NEON fallback). Final back-to-back quiet-host 100M confirmation. | Query Best-Hot: **`~2.5 s → <= 2.0 s`** (`~1.65 s`) | Full Gates 1–5 (back-to-back 100M `43/43 --verify`, `verify:bifrost`, L1 reads 7/7, L1 writes 50-tenant) |
-| **`E5` (Stage 5) — External Reference Replication (`c6a.4xlarge`)** | Run the exact same `benchmarks/clickbench/benchmark.sh` on AWS `c6a.4xlarge` (Ubuntu 24.04, 16 vCPU Zen 3, 32 GiB RAM, 500 GB `gp2` EBS, fresh load + `drop_caches`). | Official ClickBench submission (`~2.7–3.3 s` projected, #1 single-node) | Official ClickBench `results/c6a.4xlarge.json` + paper replication |
+| **`E5` (Stage 5) — External Reference Replication (`c6a.4xlarge`)** *(MANUAL — USER ONLY, OUT OF AGENT SCOPE)* | **Manual step executed by the user** (never run by an agent): run `benchmarks/clickbench/benchmark.sh` on AWS `c6a.4xlarge` (Ubuntu 24.04, 16 vCPU Zen 3, 32 GiB RAM, 500 GB `gp2` EBS, fresh load + `drop_caches`). | Official ClickBench submission (`~2.7–3.3 s` projected, #1 single-node) | User-run `results/c6a.4xlarge.json` + paper replication |
 
 ---
 

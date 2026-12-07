@@ -112,6 +112,11 @@ const host = process.env.HOST ?? '0.0.0.0';
 const port = Number(process.env.PORT ?? '3000');
 
 const server = createServer((req, res) => {
+  if (!req.url || !req.url.startsWith('/') || req.url.startsWith('//') || req.url.startsWith('/\\') || /[\x00-\x1f\x7f]/.test(req.url)) {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
   if (serveStatic(req, res)) return;
   statePublicOrigin(req);
   clientAddressStore.run(resolveClientAddress(req), () => {

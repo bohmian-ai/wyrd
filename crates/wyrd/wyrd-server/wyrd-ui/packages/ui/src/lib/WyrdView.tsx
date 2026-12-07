@@ -354,6 +354,7 @@ export default function WyrdView({ doc, executor, load, onaction, mode, onlayout
         if ('code' in valid) return { id: panel.id, component: panel.component as ComponentName, problem: valid, actions: {} };
         const controller = new AbortController();
         controllers.current.push(controller);
+        refreshing.current.set(panel.id, controller);
         run(valid.component, valid.input, { range, signal: controller.signal }).then(
           (result) => settle(panel.id, controller, 'code' in result ? failed(result) : result),
           (error: unknown) => settle(panel.id, controller, failed(wyrdProblem('internal', `The panel failed to load: ${String(error)}`)))
@@ -369,8 +370,9 @@ export default function WyrdView({ doc, executor, load, onaction, mode, onlayout
 
   /**
    * Re-read one live panel over a range re-resolved now, so a relative range
-   * slides. The previous refresh is aborted first; the panel keeps its rows
-   * until this one settles.
+   * slides. The panel's previous load, initial or refresh, is aborted first so
+   * it cannot settle over this one; the panel keeps its rows until this one
+   * settles.
    */
   function refresh(id: string, valid: ValidPanel, override: AbsoluteRange | undefined, range: Range, run: PanelLoader) {
     const tick = new AbortController();

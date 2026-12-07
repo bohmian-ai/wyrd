@@ -8,7 +8,7 @@
  * this view only slices the referenced text. Severity describes a finding and
  * is never the verdict.
  */
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { CardTypes } from 'wyrd-ai';
 import type { ActionProps } from '../contract.js';
 import type { Part } from '../execution.js';
@@ -93,8 +93,34 @@ export default function CodeReviewReport({ details, finding, feedback, actions =
     return { ref: `steps.${source.step}.output${source.pointer}`, lines, changed: source.changed };
   }
 
-  /** Open a finding card in the link; closing the open card clears it. */
-  function toggled(id: string, open: boolean) {
+  /*
+   * Which cards are expanded is this view's own state, apart from the selected
+   * finding. A new finding set starts expanded when short, and a newly selected
+   * finding expands; clearing the selection leaves every card as it is.
+   */
+  const ids = report?.findings.map((each) => each.id) ?? [];
+  const key = ids.join('\n');
+  const [disclosure, setDisclosure] = useState({ key: undefined as string | undefined, finding, open: new Set<string>() });
+  let shown = disclosure;
+  if (shown.key !== key) shown = { key, finding, open: new Set([...(ids.length <= 5 ? ids : []), ...(finding ? [finding] : [])]) };
+  else if (shown.finding !== finding) shown = { key, finding, open: finding ? new Set([...shown.open, finding]) : shown.open };
+  if (shown !== disclosure) setDisclosure(shown);
+
+  /** Record a card as open or closed; a no-op when it already is. */
+  function expand(id: string, open: boolean) {
+    setDisclosure((held) => {
+      if (held.open.has(id) === open) return held;
+      const next = new Set(held.open);
+      if (open) next.add(id);
+      else next.delete(id);
+      return { ...held, open: next };
+    });
+  }
+
+  /** The reader toggled a card: opening selects it in the link, closing the selected card clears it. */
+  function toggle(id: string) {
+    const open = !shown.open.has(id);
+    expand(id, open);
     if (open && finding !== id) onselect({ node: 'report', finding: id });
     else if (!open && finding === id) onselect({ node: 'report' });
   }
@@ -248,10 +274,16 @@ export default function CodeReviewReport({ details, finding, feedback, actions =
                   className={`${P}-finding`}
                   data-finding={each.id}
                   data-severity={each.severity}
-                  open={each.id === finding || (!finding && report.findings.length <= 5)}
-                  onToggle={(event) => toggled(each.id, event.currentTarget.open)}
+                  open={shown.open.has(each.id)}
+                  /* Keeps a browser-initiated open (find in page) in step; never selects. */
+                  onToggle={(event) => expand(each.id, event.currentTarget.open)}
                 >
-                  <summary>
+                  <summary
+                    onClick={(event) => {
+                      event.preventDefault();
+                      toggle(each.id);
+                    }}
+                  >
                     {badge(each.severity)}
                     <span className={`${P}-mono ${P}-small ${P}-muted`}>{each.id}</span>
                     <span className={`${P}-title`}>{each.title}</span>

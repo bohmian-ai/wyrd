@@ -102,11 +102,15 @@ const CORE_EDITION: EditionId = CORE_2026_08_3;
 /// stay fast.
 const VORTEX_DICT_MAX_BYTES: usize = 2 << 20;
 
-/// Default row block size for Vortex repartitioning, dictionary probing, and
-/// zoned statistics (`65_536` rows), avoiding redundant per-chunk BtrBlocks
-/// trial sampling on tiny 8 KiB row blocks while keeping fine-grained zone
-/// pruning.
-const DEFAULT_ROW_BLOCK_SIZE: usize = 65_536;
+/// Default row block size for streaming Scribe Vortex writes (`8_192` rows),
+/// keeping per-flush memory bounded when many tenant persistence workers flush
+/// concurrently.
+const DEFAULT_ROW_BLOCK_SIZE: usize = 8_192;
+
+/// Row block size for large-file bulk loads and Forge compaction (`65_536`
+/// rows), reducing per-chunk BtrBlocks trial sampling overhead on multi-GiB
+/// outputs while keeping fine-grained zone pruning.
+pub const BULK_ROW_BLOCK_SIZE: usize = 65_536;
 
 /// Target uncompressed byte size for coalesced data blocks (`1 MiB`), matching
 /// `WriteStrategyBuilder`'s default.
@@ -212,11 +216,17 @@ pub struct VortexWriterOptions<'a> {
     /// Columns carrying Bloom filters; wrapped in the Bloom layout and exempted
     /// from selective Zstd.
     pub bloom_columns: &'a [String],
-    /// Optional row block size override for test fixtures.
+    /// Optional row block size override; `None` uses [`DEFAULT_ROW_BLOCK_SIZE`].
     pub row_block_size: Option<usize>,
     /// Optional compression preset override; `None` reads
     /// [`VORTEX_COMPRESSION_ENV`].
     pub compression_preset: Option<VortexCompressionPreset>,
+    /// When `true`, drives per-column encoding on the process-wide multi-core
+    /// Vortex encode runtime (ideal for single-writer bulk loads and Forge
+    /// compaction). Defaults to `false` (per-writer `CurrentThreadRuntime`) so
+    /// concurrent Scribe persistence threads parallelize across files without
+    /// contending on a shared pool.
+    pub parallel_encode: bool,
 }
 
 /// Selective long-text compressor for the [`VortexCompressionPreset::Balanced`]
@@ -847,7 +857,11 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .compression_preset
             .unwrap_or_else(VortexCompressionPreset::from_env);
 
-        let runtime = shared_encode_runtime().clone();
+        let runtime = if options.parallel_encode {
+            shared_encode_runtime().clone()
+        } else {
+            CurrentThreadRuntime::new()
+        };
         let session = bifrost_session(runtime.handle());
         let mut no_dict_builder = BtrBlocksCompressorBuilder::from_session(&session);
         if let Some(int_dict_id) = int_dict_scheme_id(&session) {
@@ -2131,6 +2145,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Balanced),
+                ..Default::default()
             },
             tenant,
         );
@@ -2193,6 +2208,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Native),
+                ..Default::default()
             },
             tenant,
         );
@@ -2229,6 +2245,7 @@ pub(crate) mod tests {
                 bloom_columns: &bloom_columns,
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Compact),
+                ..Default::default()
             },
             tenant,
         );
@@ -2287,6 +2304,7 @@ pub(crate) mod tests {
                 bloom_columns: &[],
                 row_block_size: Some(32),
                 compression_preset: None,
+                ..Default::default()
             },
             DataTenantId::new_v7(),
         );
@@ -2348,6 +2366,7 @@ pub(crate) mod tests {
                 bloom_columns: &[],
                 row_block_size: None,
                 compression_preset: Some(VortexCompressionPreset::Balanced),
+                ..Default::default()
             },
             tenant,
         );
@@ -2595,6 +2614,8 @@ pub(crate) mod tests {
             VortexWriterOptions {
                 time_column: Some("i64_0"),
                 compression_preset: Some(VortexCompressionPreset::Balanced),
+                row_block_size: Some(BULK_ROW_BLOCK_SIZE),
+                parallel_encode: true,
                 ..Default::default()
             },
         )

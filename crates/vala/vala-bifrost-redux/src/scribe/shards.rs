@@ -1143,7 +1143,8 @@ impl ScribeShardRuntime {
             hot_sources,
         } = config;
         let wal_retained_bytes = geometry.wal_retained_bytes();
-        let key_target_bytes = geometry.per_shard_key_target_bytes();
+        let key_target_bytes =
+            usize::try_from(geometry.staging_target_file_size_bytes()).unwrap_or(usize::MAX);
         let shard_count = geometry.shard_count();
         let mut set = ScribeShardSet::<ShardCommand>::new(shard_count);
         let receivers = set.take_receivers().unwrap_or_default();

@@ -614,17 +614,11 @@ struct ParquetBatchEncoder<'a> {
 impl ParquetBatchEncoder<'_> {
     /// Executes validation, bounded materialization, and exact artifact encoding.
     ///
-    /// When the table layout declares no sort keys, stored batches stream
-    /// directly into the rolling writer without allocating sort indices or
-    /// interleaving columns.
-    ///
     /// # Errors
     ///
     /// Returns [`ScribeError::Internal`] for an invalid binding, Arrow
     /// materialization failure, or an invalid encoded artifact.
     fn encode(self) -> Result<ParquetEncoded, ScribeError> {
-        self.validate_binding()?;
-        let keys = sort_keys(&self.frozen.schema, self.plan.layout)?;
         let mut roller = RollingArtifactWriter::new(
             self.plan,
             VariantPlan::Staged {
@@ -633,27 +627,8 @@ impl ParquetBatchEncoder<'_> {
             &self.memory,
         );
         for candidate in file_candidates(&self.frozen.batches) {
-            let sources = &self.frozen.batches[candidate.start..candidate.end];
-            match classify_batch_order(sources, &keys) {
-                BatchSortOrder::Forward => {
-                    for batch in sources {
-                        if batch.num_rows() > 0 {
-                            roller.append_charged_batch(&self.memory, batch)?;
-                        }
-                    }
-                }
-                BatchSortOrder::ReverseBatches => {
-                    for batch in sources.iter().rev() {
-                        if batch.num_rows() > 0 {
-                            roller.append_charged_batch(&self.memory, batch)?;
-                        }
-                    }
-                }
-                BatchSortOrder::RequiresSort => {
-                    let sorted_batch = self.prepare_sorted_candidate(candidate)?;
-                    roller.append_charged_batch(&self.memory, &sorted_batch)?;
-                }
-            }
+            let sorted_batch = self.prepare_sorted_candidate(candidate)?;
+            roller.append_charged_batch(&self.memory, &sorted_batch)?;
             roller.seal_open_artifact()?;
         }
         let (artifacts, row_group_stats) = roller.finish()?;
@@ -694,21 +669,23 @@ impl ParquetBatchEncoder<'_> {
 
     /// Encodes the whole generation as one final object; see [`encode_single_object`].
     ///
-    /// When the table layout declares no sort keys or the generation's batches
-    /// are already in exact sort order (such as monotonic `wyrd_ingested_at`),
-    /// stored batches stream directly into the rolling writer without running
-    /// `lexsort_to_indices` or `interleave_record_batch`.
-    ///
     /// # Errors
     ///
-    /// Returns any [`Self::validate_binding`], [`Self::sort_order`],
-    /// [`Self::gather`], Variant conversion, or writer error.
+    /// Returns any [`Self::sort_order`], [`Self::gather`], Variant
+    /// conversion, or writer error.
     fn encode_single_object(
         self,
         variant_layout: VariantLayout,
     ) -> Result<(BoundedParquetArtifactSet, Vec<RowGroupStats>), ScribeError> {
-        self.validate_binding()?;
-        let keys = sort_keys(&self.frozen.schema, self.plan.layout)?;
+        let rows = self.frozen.batches.iter().map(RecordBatch::num_rows).sum();
+        let whole = FileCandidate {
+            start: 0,
+            end: self.frozen.batches.len(),
+            rows,
+        };
+        let chunk_rows = FILE_CANDIDATE_TARGET_ROWS.min(rows.max(1));
+        let chunk_bytes = self.output_bytes(whole).saturating_mul(chunk_rows) / rows.max(1);
+        let (_working, positions) = self.sort_order(whole, chunk_bytes)?;
         let logical = Arc::clone(&self.frozen.schema);
         let physical = variant_layout
             .physical_schema(&logical)
@@ -725,107 +702,22 @@ impl ParquetBatchEncoder<'_> {
             },
             &self.memory,
         );
-        match classify_batch_order(&self.frozen.batches, &keys) {
-            BatchSortOrder::Forward => {
-                for batch in self.frozen.batches.iter() {
-                    if batch.num_rows() == 0 {
-                        continue;
+        for chunk in positions.chunks(chunk_rows) {
+            let mut sorted = self.gather(whole, chunk)?;
+            if converts {
+                sorted = crate::schema::logical_batch(&sorted, &logical).map_err(|detail| {
+                    ScribeError::Internal {
+                        detail: format!("reconstruct a shredded frozen generation: {detail}"),
                     }
-                    if converts {
-                        let converted =
-                            crate::schema::logical_batch(batch, &logical).map_err(|detail| {
-                                ScribeError::Internal {
-                                    detail: format!(
-                                        "reconstruct a shredded frozen generation: {detail}"
-                                    ),
-                                }
-                            })?;
-                        roller.append_charged_batch(&self.memory, &converted)?;
-                    } else {
-                        roller.append_charged_batch(&self.memory, batch)?;
-                    }
-                }
+                })?;
             }
-            BatchSortOrder::ReverseBatches => {
-                for batch in self.frozen.batches.iter().rev() {
-                    if batch.num_rows() == 0 {
-                        continue;
-                    }
-                    if converts {
-                        let converted =
-                            crate::schema::logical_batch(batch, &logical).map_err(|detail| {
-                                ScribeError::Internal {
-                                    detail: format!(
-                                        "reconstruct a shredded frozen generation: {detail}"
-                                    ),
-                                }
-                            })?;
-                        roller.append_charged_batch(&self.memory, &converted)?;
-                    } else {
-                        roller.append_charged_batch(&self.memory, batch)?;
-                    }
-                }
-            }
-            BatchSortOrder::RequiresSort => {
-                let rows = self.frozen.batches.iter().map(RecordBatch::num_rows).sum();
-                let whole = FileCandidate {
-                    start: 0,
-                    end: self.frozen.batches.len(),
-                    rows,
-                };
-                let chunk_rows = FILE_CANDIDATE_TARGET_ROWS.min(rows.max(1));
-                let chunk_bytes = self.output_bytes(whole).saturating_mul(chunk_rows) / rows.max(1);
-                let (_working, positions) = self.sort_order(whole, chunk_bytes)?;
-                for chunk in positions.chunks(chunk_rows) {
-                    let mut sorted = self.gather(whole, chunk)?;
-                    if converts {
-                        sorted =
-                            crate::schema::logical_batch(&sorted, &logical).map_err(|detail| {
-                                ScribeError::Internal {
-                                    detail: format!(
-                                        "reconstruct a shredded frozen generation: {detail}"
-                                    ),
-                                }
-                            })?;
-                    }
-                    roller.append_charged_batch(&self.memory, &sorted)?;
-                }
-            }
+            roller.append_charged_batch(&self.memory, &sorted)?;
         }
         let (artifacts, row_group_stats) = roller.finish()?;
         Ok((
             BoundedParquetArtifactSet::encoded(artifacts)?,
             row_group_stats,
         ))
-    }
-
-    /// Validates that the physical binding, seal plan, and frozen generation
-    /// agree on tenant and logical table identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when the tenant or table identity
-    /// disagrees across the binding, plan, or frozen generation.
-    fn validate_binding(&self) -> Result<(), ScribeError> {
-        if self.binding.tenant != self.plan.tenant
-            || self.binding.tenant != self.frozen.seal_key.tenant
-        {
-            return Err(ScribeError::Internal {
-                detail: format!(
-                    "tenant-table binding mismatch before encoding: binding tenant `{}`; seal tenant `{}`; frozen tenant `{}`",
-                    self.binding.tenant, self.plan.tenant, self.frozen.seal_key.tenant
-                ),
-            });
-        }
-        if self.binding.table_ref != self.frozen.seal_key.table {
-            return Err(ScribeError::Internal {
-                detail: format!(
-                    "tenant-table binding table mismatch before encoding: binding `{}`; seal table `{}`",
-                    self.binding.table_ref, self.frozen.seal_key.table
-                ),
-            });
-        }
-        Ok(())
     }
 
     /// Validates physical identity and gathers the candidate's rows in sort order.
@@ -861,7 +753,24 @@ impl ParquetBatchEncoder<'_> {
         candidate: FileCandidate,
         output_bytes: usize,
     ) -> Result<(crate::resources::ScribeMemoryLease, Vec<(usize, usize)>), ScribeError> {
-        self.validate_binding()?;
+        if self.binding.tenant != self.plan.tenant
+            || self.binding.tenant != self.frozen.seal_key.tenant
+        {
+            return Err(ScribeError::Internal {
+                detail: format!(
+                    "tenant-table binding mismatch before encoding: binding tenant `{}`; seal tenant `{}`; frozen tenant `{}`",
+                    self.binding.tenant, self.plan.tenant, self.frozen.seal_key.tenant
+                ),
+            });
+        }
+        if self.binding.table_ref != self.frozen.seal_key.table {
+            return Err(ScribeError::Internal {
+                detail: format!(
+                    "tenant-table binding table mismatch before encoding: binding `{}`; seal table `{}`",
+                    self.binding.table_ref, self.frozen.seal_key.table
+                ),
+            });
+        }
         let sources = &self.frozen.batches[candidate.start..candidate.end];
         let keys = sort_keys(&self.frozen.schema, self.plan.layout)?;
         let key_bytes = sources
@@ -933,147 +842,6 @@ impl ParquetBatchEncoder<'_> {
         interleave_record_batch(&sources.iter().collect::<Vec<_>>(), positions)
             .map_err(gather_error)
     }
-}
-
-/// Streaming order for a generation's batches relative to the table's sort key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BatchSortOrder {
-    /// Stored batches are already in exact sort order.
-    Forward,
-    /// Iterating the stored batches in reverse yields exact sort order
-    /// (the common case when each batch carries a constant, monotonically
-    /// increasing `wyrd_ingested_at` timestamp under the default `DESC` layout).
-    ReverseBatches,
-    /// Rows require `lexsort_to_indices` and `interleave_record_batch`.
-    RequiresSort,
-}
-
-/// Classifies whether `batches` can stream directly in forward or reversed
-/// batch order without running `lexsort_to_indices` or
-/// `interleave_record_batch`.
-fn classify_batch_order(batches: &[RecordBatch], keys: &[(usize, SortOptions)]) -> BatchSortOrder {
-    if keys.is_empty() || batches_sorted_in_order(batches.iter(), keys) {
-        return BatchSortOrder::Forward;
-    }
-    if batches_sorted_in_order(batches.iter().rev(), keys) {
-        return BatchSortOrder::ReverseBatches;
-    }
-    BatchSortOrder::RequiresSort
-}
-
-/// Reports whether `batches` yielded in iterator order are already in exact
-/// `keys` sort order.
-///
-/// For a single non-null primitive integer or timestamp sort key (the default
-/// `wyrd_ingested_at DESC` layout), this scans only that column's native slice
-/// with zero allocations. Multi-key or non-primitive layouts return `false` so
-/// the full sort path handles them.
-fn batches_sorted_in_order<'a>(
-    batches: impl Iterator<Item = &'a RecordBatch>,
-    keys: &[(usize, SortOptions)],
-) -> bool {
-    if keys.is_empty() {
-        return true;
-    }
-    let [(col_idx, options)] = keys else {
-        return false;
-    };
-    let mut prev: Option<i128> = None;
-    for batch in batches {
-        if batch.num_rows() == 0 {
-            continue;
-        }
-        let col = batch.column(*col_idx);
-        if col.null_count() > 0 {
-            return false;
-        }
-        let sorted = match col.data_type() {
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Second, _) => {
-                check_primitive_sorted::<arrow::datatypes::TimestampSecondType>(
-                    col.as_ref(),
-                    options.descending,
-                    &mut prev,
-                )
-            }
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Millisecond, _) => {
-                check_primitive_sorted::<arrow::datatypes::TimestampMillisecondType>(
-                    col.as_ref(),
-                    options.descending,
-                    &mut prev,
-                )
-            }
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, _) => {
-                check_primitive_sorted::<arrow::datatypes::TimestampMicrosecondType>(
-                    col.as_ref(),
-                    options.descending,
-                    &mut prev,
-                )
-            }
-            arrow::datatypes::DataType::Timestamp(arrow::datatypes::TimeUnit::Nanosecond, _) => {
-                check_primitive_sorted::<arrow::datatypes::TimestampNanosecondType>(
-                    col.as_ref(),
-                    options.descending,
-                    &mut prev,
-                )
-            }
-            arrow::datatypes::DataType::Int64 => check_primitive_sorted::<
-                arrow::datatypes::Int64Type,
-            >(
-                col.as_ref(), options.descending, &mut prev
-            ),
-            arrow::datatypes::DataType::UInt64 => check_primitive_sorted::<
-                arrow::datatypes::UInt64Type,
-            >(
-                col.as_ref(), options.descending, &mut prev
-            ),
-            arrow::datatypes::DataType::Int32 => check_primitive_sorted::<
-                arrow::datatypes::Int32Type,
-            >(
-                col.as_ref(), options.descending, &mut prev
-            ),
-            arrow::datatypes::DataType::UInt32 => check_primitive_sorted::<
-                arrow::datatypes::UInt32Type,
-            >(
-                col.as_ref(), options.descending, &mut prev
-            ),
-            _ => false,
-        };
-        if !sorted {
-            return false;
-        }
-    }
-    true
-}
-
-/// Checks whether a non-null primitive array is monotonic with respect to
-/// `prev` and updates `prev` to the array's last element.
-fn check_primitive_sorted<T>(array: &dyn Array, descending: bool, prev: &mut Option<i128>) -> bool
-where
-    T: arrow::datatypes::ArrowPrimitiveType,
-    T::Native: Into<i128>,
-{
-    let Some(typed) = array
-        .as_any()
-        .downcast_ref::<arrow::array::PrimitiveArray<T>>()
-    else {
-        return false;
-    };
-    let mut last = *prev;
-    for &value in typed.values() {
-        let current: i128 = value.into();
-        if let Some(previous) = last {
-            if descending {
-                if current > previous {
-                    return false;
-                }
-            } else if current < previous {
-                return false;
-            }
-        }
-        last = Some(current);
-    }
-    *prev = last;
-    true
 }
 
 /// Describes an Arrow failure while ordering or gathering a frozen generation.
@@ -1428,8 +1196,7 @@ impl<'a> RollingArtifactWriter<'a> {
                 time_column: Some(self.plan.layout.time_column()),
                 sort_keys: &sort_keys,
                 bloom_columns: self.plan.layout.bloom_columns(),
-                row_block_size: None,
-                compression_preset: None,
+                ..Default::default()
             },
         )
         .map_err(vortex_error)?;
@@ -4406,147 +4173,5 @@ mod tests {
         assert_eq!(stats.row_count, 2);
         assert_eq!(stats.min_event_time, Some(1));
         assert_eq!(stats.max_event_time, Some(8));
-    }
-
-    /// Already-ordered single-object flushes stream batches directly without
-    /// running `lexsort_to_indices` or `interleave_record_batch`, preserving
-    /// exact row count and values, while out-of-order batches still sort and
-    /// mismatched tenant bindings are refused.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fixture setup, encoding, decoding, order classification, or
-    /// tenant mismatch assertions fail.
-    #[test]
-    fn unsorted_single_object_flush_preserves_order_and_values() {
-        let tenant = DataTenantId::new_v7();
-        let day = crate::test_support::day_partition(2026, 7, 14);
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "wyrd_ingested_at",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-                false,
-            ),
-            Field::new("label", DataType::Utf8, false),
-        ]));
-        let first = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![100_i64, 100]).with_timezone("+00:00"),
-                ),
-                Arc::new(StringArray::from(vec!["first-a", "first-b"])),
-            ],
-        )
-        .expect("first batch");
-        let second = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![200_i64, 200]).with_timezone("+00:00"),
-                ),
-                Arc::new(StringArray::from(vec!["second-a", "second-b"])),
-            ],
-        )
-        .expect("second batch");
-        let frozen = FrozenMemtable {
-            seal_id: 7,
-            seal_key: SealKey::new(
-                tenant,
-                TableRef::new(BifrostNamespace::Bifrost, "unsorted_hits"),
-                day,
-            ),
-            shard_id: 0,
-            schema: Arc::clone(&schema),
-            batches: vec![first, second].into(),
-            statistics: Arc::default(),
-            metas: vec![],
-            opened_at: std::time::Instant::now(),
-            closed_at: std::time::Instant::now(),
-            arrow_bytes: 0,
-            charge: Arc::default(),
-        };
-        let binding = TenantTableBinding::resolve((tenant, frozen.seal_key.table.clone()))
-            .expect("tenant binding");
-        let layout = PhysicalLayout::resolve("unsorted_hits", schema.as_ref(), None)
-            .expect("default layout");
-        let keys = sort_keys(schema.as_ref(), &layout).expect("sort keys");
-        assert_eq!(
-            classify_batch_order(&frozen.batches, &keys),
-            BatchSortOrder::ReverseBatches,
-            "monotonic ingested_at batches stream in reverse without lexsort"
-        );
-        let scratch = tempfile::tempdir().expect("unsorted scratch");
-        let (artifacts, stats) = encode_single_object(
-            &frozen,
-            &binding,
-            staged_plan(
-                tenant,
-                scratch.path(),
-                "s3://bucket/table/day=2026-07-14/unsorted-0",
-                &layout,
-            ),
-            crate::resources::ScribeResources::for_test(),
-            VariantLayout::default(),
-        )
-        .expect("already-sorted single object encodes");
-        assert_eq!(artifacts.len(), 1);
-        assert_eq!(stats.iter().map(|s| s.row_count).sum::<usize>(), 4);
-        let path = artifacts[0]
-            .local_path
-            .as_deref()
-            .expect("local artifact path");
-        let batches = read_sealed(path);
-        let combined = concat_batches(&schema, &batches).expect("concat decoded");
-        assert_eq!(combined.num_rows(), 4);
-        let times = combined
-            .column(0)
-            .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
-            .values();
-        assert_eq!(times.as_ref(), &[200, 200, 100, 100]);
-        let labels: Vec<&str> = combined
-            .column(1)
-            .as_string::<i32>()
-            .iter()
-            .flatten()
-            .collect();
-        assert_eq!(labels, vec!["second-a", "second-b", "first-a", "first-b"]);
-
-        let forward_desc = vec![frozen.batches[1].clone(), frozen.batches[0].clone()];
-        assert_eq!(
-            classify_batch_order(&forward_desc, &keys),
-            BatchSortOrder::Forward
-        );
-        let mixed = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(
-                    TimestampMicrosecondArray::from(vec![100_i64, 300, 200])
-                        .with_timezone("+00:00"),
-                ),
-                Arc::new(StringArray::from(vec!["a", "b", "c"])),
-            ],
-        )
-        .expect("mixed batch");
-        assert_eq!(
-            classify_batch_order(&[mixed], &keys),
-            BatchSortOrder::RequiresSort
-        );
-
-        let wrong_tenant = DataTenantId::new_v7();
-        let error = encode_single_object(
-            &frozen,
-            &binding,
-            staged_plan(
-                wrong_tenant,
-                scratch.path(),
-                "s3://bucket/table/day=2026-07-14/unsorted-wrong",
-                &layout,
-            ),
-            crate::resources::ScribeResources::for_test(),
-            VariantLayout::default(),
-        )
-        .expect_err("tenant mismatch must still be refused on fast path");
-        assert!(error.to_string().contains("tenant-table binding mismatch"));
     }
 }

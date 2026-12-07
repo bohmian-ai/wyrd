@@ -11,8 +11,7 @@
 
 use std::sync::Arc;
 
-use arrow::ipc::CompressionType;
-use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use uuid::Uuid;
 use wyrd_spec::vala::ids::TableVersion;
@@ -91,7 +90,7 @@ impl SealedBatchSender {
         table_version: TableVersion,
         batch: &RecordBatch,
     ) -> Result<DurableBatchAck, WyrdQueueError> {
-        let frame = encode_ipc_lz4(batch, self.config.max_message_bytes)?;
+        let frame = encode_ipc(batch, self.config.max_message_bytes)?;
         let guard = self.budget.reserve_sealed(frame.len())?;
         let rows = batch.num_rows() as u64;
         let sealed = SealedBatch {
@@ -134,26 +133,7 @@ impl SealedBatchSender {
     }
 }
 
-/// Encodes one Arrow batch as a single-batch LZ4-compressed IPC stream of at
-/// most `limit` bytes.
-///
-/// Used by [`SealedBatchSender::send`] to shrink wide caller-sealed Arrow
-/// batches on the wire before gRPC framing while enforcing `limit`.
-///
-/// # Errors
-///
-/// Returns [`WyrdQueueError::PayloadTooLarge`] as soon as the stream would
-/// exceed `limit`, and [`WyrdQueueError::SchemaParse`] when the writer cannot
-/// be built, cannot write the batch, or cannot close the stream.
-fn encode_ipc_lz4(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, WyrdQueueError> {
-    let options = IpcWriteOptions::default()
-        .try_with_compression(Some(CompressionType::LZ4_FRAME))
-        .map_err(|e| WyrdQueueError::SchemaParse(format!("IPC compression init failed: {e}")))?;
-    encode_ipc_with_options(batch, limit, Some(options))
-}
-
-/// Encodes one Arrow batch as a single-batch uncompressed IPC stream of at
-/// most `limit` bytes.
+/// Encodes one Arrow batch as a single-batch IPC stream of at most `limit` bytes.
 ///
 /// The output buffer grows exactly and never past `limit`, so a caller that
 /// reserved `limit` bytes before encoding has covered every byte the encoder
@@ -165,34 +145,14 @@ fn encode_ipc_lz4(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, WyrdQueu
 /// exceed `limit`, and [`WyrdQueueError::SchemaParse`] when the writer cannot
 /// be built, cannot write the batch, or cannot close the stream.
 pub(crate) fn encode_ipc(batch: &RecordBatch, limit: usize) -> Result<Vec<u8>, WyrdQueueError> {
-    encode_ipc_with_options(batch, limit, None)
-}
-
-/// Encodes one Arrow batch with optional IPC write options into a capped buffer.
-///
-/// # Errors
-///
-/// Returns [`WyrdQueueError::PayloadTooLarge`] as soon as the stream would
-/// exceed `limit`, and [`WyrdQueueError::SchemaParse`] when the writer cannot
-/// be built, cannot write the batch, or cannot close the stream.
-fn encode_ipc_with_options(
-    batch: &RecordBatch,
-    limit: usize,
-    options: Option<IpcWriteOptions>,
-) -> Result<Vec<u8>, WyrdQueueError> {
     let mut buffer = CappedBuffer {
         bytes: Vec::new(),
         limit,
         exceeded: false,
     };
     let encoded = (|| {
-        let mut writer = match options {
-            Some(options) => {
-                StreamWriter::try_new_with_options(&mut buffer, batch.schema_ref(), options)
-            }
-            None => StreamWriter::try_new(&mut buffer, batch.schema_ref()),
-        }
-        .map_err(|e| format!("IPC writer init failed: {e}"))?;
+        let mut writer = StreamWriter::try_new(&mut buffer, batch.schema_ref())
+            .map_err(|e| format!("IPC writer init failed: {e}"))?;
         writer
             .write(batch)
             .map_err(|e| format!("IPC write failed: {e}"))?;
@@ -245,56 +205,5 @@ impl std::io::Write for CappedBuffer {
     /// Nothing is buffered outside `bytes`.
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::Cursor;
-    use std::sync::Arc;
-
-    use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
-    use arrow::ipc::reader::StreamReader;
-    use arrow::record_batch::RecordBatch;
-
-    use super::encode_ipc_lz4;
-    use crate::error::WyrdQueueError;
-
-    /// Proves `encode_ipc_lz4` writes a valid LZ4-compressed IPC stream that
-    /// `StreamReader` decodes identically and enforces the byte ceiling.
-    ///
-    /// # Panics
-    ///
-    /// Panics if fixture construction, LZ4 IPC encoding/decoding, or ceiling
-    /// assertions fail.
-    #[test]
-    fn encode_ipc_lz4_roundtrips_and_enforces_limit() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("payload", DataType::Utf8, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int64Array::from_iter_values(0..512_i64)),
-                Arc::new(StringArray::from(vec!["repeated-payload-segment"; 512])),
-            ],
-        )
-        .expect("fixture batch");
-
-        let encoded = encode_ipc_lz4(&batch, 1024 * 1024).expect("encodes with LZ4");
-        assert!(
-            encoded.len() < batch.get_array_memory_size(),
-            "LZ4 frame should shrink repetitive batch"
-        );
-        let mut reader = StreamReader::try_new(Cursor::new(encoded.as_slice()), None)
-            .expect("StreamReader decodes LZ4 IPC");
-        let decoded = reader.next().expect("one batch").expect("valid batch");
-        assert_eq!(decoded, batch);
-        assert!(reader.next().is_none());
-
-        let too_small = encode_ipc_lz4(&batch, 32).expect_err("ceiling is enforced");
-        assert!(matches!(too_small, WyrdQueueError::PayloadTooLarge));
     }
 }

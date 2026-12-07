@@ -35,18 +35,10 @@
 
 use std::time::Duration;
 
-/// Default number of Scribe shards when no CPU count is supplied.
+/// Default number of Scribe shards, each with its own WAL and memtable.
 pub const DEFAULT_SHARD_COUNT: usize = 1;
-/// Upper bound on the CPU-derived default Scribe shard count.
-pub const DEFAULT_MAX_SHARD_COUNT: usize = 8;
 /// Largest shard count the WAL segment header's one-byte shard id can name.
 pub const MAX_SHARD_COUNT: usize = 1 << u8::BITS;
-/// Minimum per-shard uncompressed memtable rotation target (128 MiB) when
-/// multiple shards are active and the staging target is at least this size.
-pub const MULTI_SHARD_KEY_TARGET_FLOOR_BYTES: u64 = 128 * 1024 * 1024;
-/// Maximum per-shard uncompressed memtable rotation target (256 MiB) when
-/// multiple shards are active.
-pub const MULTI_SHARD_KEY_TARGET_CEILING_BYTES: u64 = 256 * 1024 * 1024;
 /// Encoded bytes in one volume WAL segment before it rolls.
 pub const DEFAULT_WAL_SEGMENT_BYTES: u64 = 512 * 1024 * 1024;
 /// Least default memtable budget: the budget a pod whose Bifrost cap is at
@@ -395,50 +387,6 @@ impl ScribeGeometry {
     #[must_use]
     pub const fn shard_count(&self) -> usize {
         self.shard_count
-    }
-
-    /// Derives the default Scribe shard count from `effective_cpu`:
-    /// `(effective_cpu / 4).clamp(1, 8)`.
-    ///
-    /// Small pods (`<= 4` vCPU) stay on a single shard; a 16-vCPU pod runs 4
-    /// shards so multi-tenant and bulk ingest scale across cores without
-    /// over-sharding small deployments.
-    #[must_use]
-    pub const fn derived_shard_count(effective_cpu: usize) -> usize {
-        let raw = effective_cpu / 4;
-        if raw < 1 {
-            1
-        } else if raw > DEFAULT_MAX_SHARD_COUNT {
-            DEFAULT_MAX_SHARD_COUNT
-        } else {
-            raw
-        }
-    }
-
-    /// Returns the per-shard uncompressed memtable key rotation target in bytes.
-    ///
-    /// A single-shard pod uses [`Self::staging_target_file_size_bytes`] directly.
-    /// When multiple shards are active and the staging target is above
-    /// [`MULTI_SHARD_KEY_TARGET_FLOOR_BYTES`], dividing the staging target
-    /// across shards and clamping to
-    /// `[MULTI_SHARD_KEY_TARGET_FLOOR_BYTES, MULTI_SHARD_KEY_TARGET_CEILING_BYTES]`
-    /// keeps per-shard memtables bounded (`128–256 MiB`) so multi-shard pods do
-    /// not multiply live memtable memory by `shard_count`. Smaller targets
-    /// (such as scaled tests) are preserved verbatim.
-    #[must_use]
-    pub fn per_shard_key_target_bytes(&self) -> usize {
-        let target = if self.shard_count <= 1
-            || self.staging_target_file_size_bytes <= MULTI_SHARD_KEY_TARGET_FLOOR_BYTES
-        {
-            self.staging_target_file_size_bytes
-        } else {
-            let shards = u64::try_from(self.shard_count).unwrap_or(u64::MAX);
-            (self.staging_target_file_size_bytes / shards).clamp(
-                MULTI_SHARD_KEY_TARGET_FLOOR_BYTES,
-                MULTI_SHARD_KEY_TARGET_CEILING_BYTES,
-            )
-        };
-        usize::try_from(target).unwrap_or(usize::MAX)
     }
 
     /// Returns the encoded WAL segment roll target.
@@ -943,57 +891,5 @@ mod tests {
                 .seal_key_max_age(),
             Some(DEFAULT_GENERATION_MAX_AGE / 2)
         );
-    }
-
-    /// CPU-derived shard count scales linearly with `effective_cpu / 4` clamped
-    /// to `[1, 8]`, and multi-shard per-shard memtable key targets stay bounded
-    /// in `[128 MiB, 256 MiB]` while preserving single-shard and small test
-    /// targets.
-    ///
-    /// # Panics
-    ///
-    /// Panics if derived shard counts, geometry construction, or per-shard key
-    /// target assertions fail.
-    #[test]
-    fn multi_shard_default_sizing_and_bounded_per_shard_memtable() {
-        const MIB: usize = 1024 * 1024;
-        assert_eq!(ScribeGeometry::derived_shard_count(1), 1);
-        assert_eq!(ScribeGeometry::derived_shard_count(4), 1);
-        assert_eq!(ScribeGeometry::derived_shard_count(8), 2);
-        assert_eq!(ScribeGeometry::derived_shard_count(16), 4);
-        assert_eq!(ScribeGeometry::derived_shard_count(32), 8);
-        assert_eq!(ScribeGeometry::derived_shard_count(64), 8);
-
-        let base = ScribeGeometry::default();
-        assert_eq!(base.per_shard_key_target_bytes(), 512 * MIB);
-        assert_eq!(
-            base.with_shard_count(2)
-                .expect("2 shards")
-                .per_shard_key_target_bytes(),
-            256 * MIB
-        );
-        assert_eq!(
-            base.with_shard_count(4)
-                .expect("4 shards")
-                .per_shard_key_target_bytes(),
-            128 * MIB
-        );
-        assert_eq!(
-            base.with_shard_count(8)
-                .expect("8 shards")
-                .per_shard_key_target_bytes(),
-            128 * MIB
-        );
-
-        let small_test = ScribeGeometry::for_memtable_budget(
-            4 * 1024 * 1024,
-            4 * 64 * 1024,
-            DEFAULT_GENERATION_MAX_AGE,
-            64 * 1024,
-        )
-        .expect("small target")
-        .with_shard_count(4)
-        .expect("4 shards on small target");
-        assert_eq!(small_test.per_shard_key_target_bytes(), 64 * 1024);
     }
 }

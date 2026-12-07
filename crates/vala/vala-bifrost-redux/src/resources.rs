@@ -628,20 +628,22 @@ impl ScribeWorkers {
     /// Applies `overrides` over the CPU-derived defaults.
     ///
     /// Coordination defaults to `max(C, 2)`, since each shard owner blocks in
-    /// memtable insertion and `COMMIT`. Ingress and persistence each default
-    /// to `max(3 * C / 4, 1)` so neither active ingest nor active persistence
-    /// flush is starved on multi-core pods while leaving headroom for
-    /// coordination and transport. An explicit override on one pool does not
-    /// change the other pool's default.
+    /// memtable insertion and `COMMIT`. Ingress and persistence split the
+    /// budget `B = max(C - 2, 2)`: ingress takes `max(B / 3, 1)` and
+    /// persistence the rest, at least one. An explicit ingress count does not
+    /// change the persistence default.
     #[must_use]
     pub fn resolve(effective_cpu: usize, overrides: ScribeWorkerOverrides) -> Self {
-        let pool_default = (effective_cpu.saturating_mul(3) / 4).max(1);
+        let budget = effective_cpu.saturating_sub(2).max(2);
+        let ingress = (budget / 3).max(1);
         Self {
             coordination_threads: overrides
                 .coordination_threads
                 .unwrap_or(effective_cpu.max(2)),
-            ingress_cpu_threads: overrides.ingress_cpu_threads.unwrap_or(pool_default),
-            persistence_cpu_threads: overrides.persistence_cpu_threads.unwrap_or(pool_default),
+            ingress_cpu_threads: overrides.ingress_cpu_threads.unwrap_or(ingress),
+            persistence_cpu_threads: overrides
+                .persistence_cpu_threads
+                .unwrap_or(budget.saturating_sub(ingress).max(1)),
         }
     }
 }

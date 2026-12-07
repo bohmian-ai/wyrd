@@ -91,7 +91,8 @@ use crate::oracle::telemetry::laned_vortex_runtime;
 use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session, storage_schema,
+    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session,
+    storage_schema,
 };
 
 use super::identity::ForgeOutputIdentity;
@@ -946,8 +947,9 @@ async fn run_vortex_writer_worker(
                                 time_column: Some(&cfg.time_column),
                                 sort_keys: &cfg.sort_keys,
                                 bloom_columns: &cfg.bloom_columns,
-                                row_block_size: cfg.row_block_size,
+                                row_block_size: cfg.row_block_size.or(Some(BULK_ROW_BLOCK_SIZE)),
                                 compression_preset: None,
+                                parallel_encode: true,
                             },
                         ) {
                             Ok(opened) => opened,

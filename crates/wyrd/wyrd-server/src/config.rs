@@ -459,10 +459,9 @@ pub struct ScribeRuntimeConfig {
     /// volume WAL.
     ///
     /// Shards supply CPU; they change no memory, disk, or object-size limit.
-    /// `WYRD_SCRIBE_SHARD_COUNT` overrides the file value. When unset, derives
-    /// `(effective_cpu / 4).clamp(1, 8)`.
-    #[serde(default)]
-    pub shard_count: Option<usize>,
+    /// `WYRD_SCRIBE_SHARD_COUNT` overrides the file value. Default 1.
+    #[serde(default = "default_scribe_shard_count")]
+    pub shard_count: usize,
     /// Megabytes of WAL one data volume retains before Scribe flushes the
     /// keys pinning its oldest segment.
     ///
@@ -1569,6 +1568,11 @@ fn default_outbox_bytes() -> usize {
 /// Bytes in one megabyte of the megabyte-valued Scribe size settings.
 const SCRIBE_MEGABYTE: u64 = 1024 * 1024;
 
+/// Returns the default for [`ScribeRuntimeConfig::shard_count`].
+fn default_scribe_shard_count() -> usize {
+    vala_bifrost_redux::scribe::geometry::DEFAULT_SHARD_COUNT
+}
+
 /// Returns the default for [`ScribeRuntimeConfig::max_file_retention_time`].
 fn default_scribe_max_file_retention_time() -> u64 {
     vala_bifrost_redux::scribe::geometry::DEFAULT_GENERATION_MAX_AGE.as_secs()
@@ -1594,7 +1598,7 @@ impl Default for ScribeRuntimeConfig {
             ingest_request_bytes: default_ingest_request_bytes(),
             outbox_capacity: default_outbox_capacity(),
             outbox_bytes: default_outbox_bytes(),
-            shard_count: None,
+            shard_count: default_scribe_shard_count(),
             max_file_size_on_disk: None,
             max_file_size_in_memory: None,
             max_file_retention_time: default_scribe_max_file_retention_time(),
@@ -1607,16 +1611,6 @@ impl Default for ScribeRuntimeConfig {
 }
 
 impl ScribeRuntimeConfig {
-    /// Effective Scribe shard count: explicit override, otherwise derived from
-    /// detected host parallelism via [`ScribeGeometry::derived_shard_count`].
-    #[must_use]
-    pub fn resolved_shard_count(&self) -> usize {
-        self.shard_count.unwrap_or_else(|| {
-            let cpu = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-            ScribeGeometry::derived_shard_count(cpu)
-        })
-    }
-
     /// WAL IO workers boot starts: `wal_io_threads`, raised to one per shard.
     ///
     /// Each shard's group commit holds a worker for its blocking append and
@@ -1624,7 +1618,7 @@ impl ScribeRuntimeConfig {
     /// behind another shard's sync.
     #[must_use]
     pub fn wal_io_workers(&self) -> usize {
-        self.wal_io_threads.max(self.resolved_shard_count())
+        self.wal_io_threads.max(self.shard_count)
     }
 
     /// The worker counts set explicitly, which the resource plan applies over
@@ -1664,8 +1658,7 @@ impl ScribeRuntimeConfig {
         let rotation_values = [
             (
                 "shard_count",
-                self.shard_count
-                    .map_or(1, |count| u64::try_from(count).unwrap_or(u64::MAX)),
+                u64::try_from(self.shard_count).unwrap_or(u64::MAX),
             ),
             (
                 "max_file_size_on_disk",
@@ -1784,7 +1777,7 @@ impl ScribeRuntimeConfig {
             |megabytes| megabytes.saturating_mul(SCRIBE_MEGABYTE),
         );
         ScribeGeometry::new(
-            self.resolved_shard_count(),
+            self.shard_count,
             retained_bytes / WAL_RETAINED_SEGMENTS,
             memtable_bytes,
             Duration::from_secs(self.max_file_retention_time),
@@ -3512,16 +3505,10 @@ impl WyrdServerConfig {
             Some(self.bifrost.oracle.max_query_deadline_ms),
         )?
         .unwrap_or(self.bifrost.oracle.max_query_deadline_ms);
-        let effective_cpu = self.bifrost.resources.effective_cpu;
         let scribe = &mut self.bifrost.scribe;
-        scribe.shard_count = parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", scribe.shard_count)?;
-        if scribe.shard_count.is_none()
-            && let Some(cpu) = effective_cpu
-        {
-            let host_cpu =
-                std::thread::available_parallelism().map_or(cpu, std::num::NonZeroUsize::get);
-            scribe.shard_count = Some(ScribeGeometry::derived_shard_count(cpu.min(host_cpu)));
-        }
+        scribe.shard_count =
+            parse_optional_env("WYRD_SCRIBE_SHARD_COUNT", Some(scribe.shard_count))?
+                .unwrap_or(scribe.shard_count);
         scribe.max_file_size_on_disk =
             parse_optional_env("WYRD_MAX_FILE_SIZE_ON_DISK", scribe.max_file_size_on_disk)?;
         scribe.max_file_size_in_memory = parse_optional_env(
@@ -4722,7 +4709,7 @@ maintenance_interval_secs = 45
                 scribe.max_file_size_in_memory,
                 scribe.max_file_retention_time,
             ),
-            (Some(2), Some(128), Some(1024), 30)
+            (2, Some(128), Some(1024), 30)
         );
         temp_env::with_vars(
             [
@@ -4747,7 +4734,7 @@ maintenance_interval_secs = 45
                         scribe.max_file_size_in_memory,
                         scribe.max_file_retention_time,
                     ),
-                    (Some(8), Some(256), Some(2048), 60)
+                    (8, Some(256), Some(2048), 60)
                 );
                 config.validate().expect("positive targets validate");
             },
@@ -5506,7 +5493,7 @@ minimum_slots = 2
             cfg.ingest_request_bytes,
             vala_bifrost_redux::gate::limits::BIFROST_INGEST_REQUEST_LIMIT_BYTES
         );
-        assert_eq!(cfg.shard_count, None);
+        assert_eq!(cfg.shard_count, 1);
         assert_eq!(cfg.max_file_size_on_disk, None);
         assert_eq!(cfg.max_file_size_in_memory, None);
         assert_eq!(cfg.max_file_retention_time, 600);
@@ -5539,7 +5526,7 @@ minimum_slots = 2
         let geometry = config
             .scribe_geometry(1024 * MIB, 3072 * MIB)
             .expect("the defaults form a coherent geometry");
-        assert_eq!(geometry.shard_count(), config.resolved_shard_count());
+        assert_eq!(geometry.shard_count(), 1);
         assert_eq!(geometry.memtable_budget_bytes(), 2048 * MIB);
         assert_eq!(geometry.wal_segment_bytes(), 128 * MIB);
         assert_eq!(geometry.generation_max_age(), Duration::from_mins(10));
@@ -5577,7 +5564,7 @@ minimum_slots = 2
 
         // Each setting moves only its own geometry field; the derived cap and
         // its segments follow the memtable budget, not the shard count.
-        config.shard_count = Some(4);
+        config.shard_count = 4;
         config.max_file_size_in_memory = Some(4096);
         let widened = config
             .scribe_geometry(1024 * MIB, 3072 * MIB)
@@ -5659,15 +5646,15 @@ minimum_slots = 2
                 persistence_cpu_threads,
             };
         let cap = "[bifrost.resources]\neffective_cpu = 8\n";
-        // C = 8: coordination max(8, 2), ingress 6, persistence 6.
+        // C = 8: coordination max(8, 2), budget 6, ingress 2, persistence 4.
         let omitted = resolve(cap);
         assert_eq!(omitted.effective_cpu, 8);
-        assert_eq!(omitted.scribe_workers, workers(8, 6, 6));
+        assert_eq!(omitted.scribe_workers, workers(8, 2, 4));
         // Uncapped, the same omission follows the observed 32 CPUs.
-        assert_eq!(resolve("").scribe_workers, workers(32, 24, 24));
+        assert_eq!(resolve("").scribe_workers, workers(32, 10, 20));
         // Explicit ingress leaves the persistence default's formula alone.
         let partial = resolve(&format!("{cap}[bifrost.scribe]\ningress_cpu_threads = 5\n"));
-        assert_eq!(partial.scribe_workers, workers(8, 5, 6));
+        assert_eq!(partial.scribe_workers, workers(8, 5, 4));
         // Explicit values equal to the derived defaults are still explicit and
         // survive a different CPU.
         let explicit = "[bifrost.scribe]\ncoordination_threads = 8\ningress_cpu_threads = 2\n\
@@ -5689,64 +5676,12 @@ minimum_slots = 2
     fn wal_io_workers_cover_every_shard() {
         let mut config = ScribeRuntimeConfig {
             wal_io_threads: 4,
-            shard_count: Some(16),
+            shard_count: 16,
             ..ScribeRuntimeConfig::default()
         };
         assert_eq!(config.wal_io_workers(), 16);
-        config.shard_count = Some(1);
+        config.shard_count = 1;
         assert_eq!(config.wal_io_workers(), 4);
-    }
-
-    /// Omitted `WYRD_SCRIBE_SHARD_COUNT` derives `(effective_cpu / 4).clamp(1, 8)`
-    /// from `WYRD_BIFROST_EFFECTIVE_CPU` while preserving explicit overrides.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the environment test lock is poisoned, config parsing/override
-    /// application fails, or resolved shard count assertions fail.
-    #[test]
-    fn scribe_shard_count_scales_with_effective_cpu_unless_explicit() {
-        let _guard = ENV_LOCK.lock().expect("environment test lock");
-        let base = from_toml_str_with_dev_oracle_opt_in("").expect("default config parses");
-        temp_env::with_vars(
-            [
-                ("WYRD_BIFROST_EFFECTIVE_CPU", Some("4")),
-                ("WYRD_SCRIBE_SHARD_COUNT", None),
-            ],
-            || {
-                let mut config = base.clone();
-                config.apply_env_overrides().expect("overrides apply");
-                assert_eq!(config.bifrost.scribe.resolved_shard_count(), 1);
-            },
-        );
-        temp_env::with_vars(
-            [
-                ("WYRD_BIFROST_EFFECTIVE_CPU", Some("16")),
-                ("WYRD_SCRIBE_SHARD_COUNT", None),
-            ],
-            || {
-                let mut config = base.clone();
-                config.apply_env_overrides().expect("overrides apply");
-                let host_cpu =
-                    std::thread::available_parallelism().map_or(16, std::num::NonZeroUsize::get);
-                let expected =
-                    vala_bifrost_redux::scribe::geometry::ScribeGeometry::derived_shard_count(
-                        16_usize.min(host_cpu),
-                    );
-                assert_eq!(config.bifrost.scribe.resolved_shard_count(), expected);
-            },
-        );
-        temp_env::with_vars(
-            [
-                ("WYRD_BIFROST_EFFECTIVE_CPU", Some("16")),
-                ("WYRD_SCRIBE_SHARD_COUNT", Some("2")),
-            ],
-            || {
-                let mut config = base.clone();
-                config.apply_env_overrides().expect("overrides apply");
-                assert_eq!(config.bifrost.scribe.resolved_shard_count(), 2);
-            },
-        );
     }
 
     /// Rejects every independently configurable Scribe bound before boot.
@@ -5771,7 +5706,7 @@ minimum_slots = 2
         assert_rejected!(ingress_cpu_threads, Some(0));
         assert_rejected!(persistence_cpu_threads, Some(0));
         assert_rejected!(wal_io_threads, 0);
-        assert_rejected!(shard_count, Some(0));
+        assert_rejected!(shard_count, 0);
         assert_rejected!(max_file_size_on_disk, Some(0));
         assert_rejected!(max_file_size_in_memory, Some(0));
         assert_rejected!(max_file_retention_time, 0);

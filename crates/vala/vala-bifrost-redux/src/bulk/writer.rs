@@ -34,7 +34,8 @@ use crate::scribe::parquet_writer::RemoteObjectSink;
 use crate::tables::managed_columns::is_reserved_column;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, VORTEX_EXTENSION, VortexWriterOptions,
+    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VORTEX_EXTENSION,
+    VortexWriterOptions,
 };
 
 use super::BulkIngestError;
@@ -216,6 +217,7 @@ pub(crate) fn run_bulk_writer(
     params: BulkWriterParams,
 ) -> Result<BulkWriteOutput, BulkIngestError> {
     let mut conform_plan: Option<(arrow::datatypes::SchemaRef, ConformPlan)> = None;
+    let shared_onpair_parsers = Arc::new(SharedOnPairParsers::new());
     let mut open_writers: BTreeMap<PhysicalPartition, OpenPartitionWriter> = BTreeMap::new();
     let mut next_ordinals: BTreeMap<PhysicalPartition, u32> = BTreeMap::new();
     let mut data_files: Vec<DataFile> = Vec::new();
@@ -288,7 +290,13 @@ pub(crate) fn run_bulk_writer(
                     });
                 }
                 let ordinal = *next_ordinals.entry(partition.clone()).or_insert(0);
-                let opened = open_partition_writer(&params, &partition, ordinal, slice.schema())?;
+                let opened = open_partition_writer(
+                    &params,
+                    &partition,
+                    ordinal,
+                    slice.schema(),
+                    &shared_onpair_parsers,
+                )?;
                 open_writers.insert(partition.clone(), opened);
             }
 
@@ -419,6 +427,7 @@ fn open_partition_writer(
     partition: &PhysicalPartition,
     ordinal: u32,
     schema: arrow::datatypes::SchemaRef,
+    shared_onpair_parsers: &Arc<SharedOnPairParsers>,
 ) -> Result<OpenPartitionWriter, BulkIngestError> {
     let file_uuid = Uuid::now_v7();
     let uri = bulk_object_uri(
@@ -456,6 +465,7 @@ fn open_partition_writer(
             row_block_size: Some(BULK_ROW_BLOCK_SIZE),
             compression_preset: None,
             parallel_encode: true,
+            shared_onpair_parsers: Some(Arc::clone(shared_onpair_parsers)),
         },
     )
     .map_err(|error| BulkIngestError::Internal {

@@ -35,6 +35,7 @@ pub(crate) mod planner;
 #[cfg(test)]
 mod tests;
 pub(crate) mod top_k;
+pub(crate) mod top_k_scan;
 pub(crate) mod unordered_limit;
 pub(crate) mod vector;
 
@@ -84,6 +85,7 @@ use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 
 pub(crate) use self::planner::fuse_vortex_plans;
+pub(crate) use self::top_k_scan::VortexTopKScanExec;
 
 /// Cloneable error wrapper for sharing ingest failures across output partitions
 /// through [`tokio::sync::OnceCell`].

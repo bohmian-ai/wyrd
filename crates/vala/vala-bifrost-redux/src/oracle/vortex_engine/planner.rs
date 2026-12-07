@@ -39,6 +39,7 @@ use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{Distribution, ExecutionPlan, Partitioning};
 use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexSource;
@@ -49,7 +50,7 @@ use super::dict_eval::ComputedColSpec;
 use super::having::extract_having_predicates;
 use super::key_layout::{KeyLayout, is_str_or_bin_type};
 use super::top_k::{TopKSortCol, TopKSpec};
-use super::{VortexAggregateExec, VortexAggregateSpec};
+use super::{VortexAggregateExec, VortexAggregateSpec, VortexTopKScanExec};
 
 /// Rewrites eligible Vortex-backed aggregation subtrees in `plan` into
 /// [`VortexAggregateExec`] (both local `Final` and distributed follower `Partial`).
@@ -104,12 +105,39 @@ fn rewrite_plan(
     }
 }
 
-/// Attempts to fuse a single physical plan root (`SortExec`, `GlobalLimitExec`,
-/// `LocalLimitExec`, `CoalescePartitionsExec(fetch=K)`, or `AggregateExec`).
+/// Attempts to fuse a single physical plan root (`ProjectionExec`,
+/// `SortPreservingMergeExec`, `SortExec`, `GlobalLimitExec`, `LocalLimitExec`,
+/// `CoalescePartitionsExec(fetch=K)`, or `AggregateExec`).
 fn try_fuse_node(
     node: &Arc<dyn ExecutionPlan>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
+    // 0a. ProjectionExec(simple Column projections) directly above
+    //     SortPreservingMergeExec(fetch = Some(K)) or SortExec(fetch = Some(K))
+    //     over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
+    //     fold the output projection into VortexTopKScanExec so Phase 2 ONLY
+    //     materializes the projected output columns (and skips Phase 2 completely
+    //     when projected_cols ⊆ sort_cols).
+    if !parent_requires_hash
+        && let Some(proj) = node.downcast_ref::<ProjectionExec>()
+        && let Some(out_col_indices) = extract_simple_column_projection(proj)
+        && let Some(top_k_scan) =
+            try_fuse_top_k_scan(proj.input(), Some((proj.schema(), out_col_indices)))
+    {
+        return Some(top_k_scan);
+    }
+
+    // 0b. SortPreservingMergeExec(fetch = Some(K)) over SortExec(fetch = Some(K2))
+    //     over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
+    //     replace the multi-partition Top-K sort + merge directly with one
+    //     2-phase late-materialization VortexTopKScanExec.
+    if !parent_requires_hash
+        && node.downcast_ref::<SortPreservingMergeExec>().is_some()
+        && let Some(top_k_scan) = try_fuse_top_k_scan(node, None)
+    {
+        return Some(top_k_scan);
+    }
+
     // 1. SortExec(fetch = Some(K)) over optional CoalescePartitionsExec / ProjectionExec
     //    and optional pushable HAVING FilterExec directly above AggregateExec.
     if let Some(sort) = node.downcast_ref::<SortExec>()
@@ -156,6 +184,11 @@ fn try_fuse_node(
                     .with_preserve_partitioning(sort.preserve_partitioning());
                 return Some(Arc::new(new_sort));
             }
+        }
+        // SortExec(fetch = K) over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
+        // fuse into 2-phase late-materialization VortexTopKScanExec.
+        if !parent_requires_hash && let Some(top_k_scan) = try_fuse_top_k_scan(node, None) {
+            return Some(top_k_scan);
         }
     }
 
@@ -233,6 +266,100 @@ fn try_fuse_node(
     }
 
     None
+}
+
+/// Extracts simple column-index projections from `proj` when every projected
+/// expression is a direct [`Column`] reference.
+fn extract_simple_column_projection(proj: &ProjectionExec) -> Option<Vec<usize>> {
+    let mut indices = Vec::with_capacity(proj.expr().len());
+    for proj_expr in proj.expr() {
+        let col = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        indices.push(col.index());
+    }
+    (!indices.is_empty()).then_some(indices)
+}
+
+/// Attempts to fuse `SortPreservingMergeExec(fetch=K) -> [ProjectionExec] -> SortExec`
+/// or `SortExec(fetch=K)` over optional `CoalescePartitionsExec` over
+/// `DataSourceExec(VortexSource)` into [`VortexTopKScanExec`], optionally
+/// folding an outer simple-column `ProjectionExec` into Phase 2.
+fn try_fuse_top_k_scan(
+    node: &Arc<dyn ExecutionPlan>,
+    output_projection: Option<(SchemaRef, Vec<usize>)>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (sort_exprs, limit, scan_input, scan_schema, composed_projection) = if let Some(spm) =
+        node.downcast_ref::<SortPreservingMergeExec>()
+    {
+        let spm_limit = spm.fetch()?;
+        let (spm_child, inner_proj_map) =
+            if let Some(inner_proj) = spm.input().downcast_ref::<ProjectionExec>() {
+                let map = extract_simple_column_projection(inner_proj)?;
+                (inner_proj.input(), Some(map))
+            } else {
+                (spm.input(), None)
+            };
+        let sort = spm_child.downcast_ref::<SortExec>()?;
+        if sort.fetch().is_some_and(|l| l < spm_limit) || spm.expr().len() != sort.expr().len() {
+            return None;
+        }
+        for (spm_se, sort_se) in spm.expr().iter().zip(sort.expr().iter()) {
+            if spm_se.options != sort_se.options {
+                return None;
+            }
+            let spm_col = (spm_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let sort_col = (sort_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let mapped_idx = match &inner_proj_map {
+                Some(map) => *map.get(spm_col.index())?,
+                None => spm_col.index(),
+            };
+            if mapped_idx != sort_col.index() {
+                return None;
+            }
+        }
+        let composed = match (output_projection, inner_proj_map) {
+            (Some((out_schema, outer_map)), Some(inner_map)) => {
+                let mut composed_indices = Vec::with_capacity(outer_map.len());
+                for idx in outer_map {
+                    composed_indices.push(*inner_map.get(idx)?);
+                }
+                Some((out_schema, composed_indices))
+            }
+            (Some((out_schema, outer_map)), None) => Some((out_schema, outer_map)),
+            (None, Some(inner_map)) => Some((spm.schema(), inner_map)),
+            (None, None) => None,
+        };
+        (
+            sort.expr().clone(),
+            spm_limit,
+            sort.input(),
+            sort.schema(),
+            composed,
+        )
+    } else {
+        let sort = node.downcast_ref::<SortExec>()?;
+        let limit = sort.fetch()?;
+        (
+            sort.expr().clone(),
+            limit,
+            sort.input(),
+            sort.schema(),
+            output_projection,
+        )
+    };
+
+    let (scan_node, _) = peel_optional_coalesce(scan_input);
+    let ds = scan_node.downcast_ref::<DataSourceExec>()?;
+    let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
+    let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
+    let top_k_scan = VortexTopKScanExec::try_new(
+        sort_exprs,
+        limit,
+        fsc.clone(),
+        vs.clone(),
+        scan_schema,
+        composed_projection,
+    )?;
+    Some(Arc::new(top_k_scan))
 }
 
 /// Pass-through wrappers allowed between `SortExec(fetch=K)` and `AggregateExec`

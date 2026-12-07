@@ -91,8 +91,8 @@ use crate::oracle::telemetry::laned_vortex_runtime;
 use crate::tables::fields::PARQUET_FIELD_ID;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, VortexSeal, VortexWriterOptions, bifrost_session,
-    storage_schema,
+    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VortexSeal, VortexWriterOptions,
+    bifrost_session, storage_schema,
 };
 
 use super::identity::ForgeOutputIdentity;
@@ -561,6 +561,7 @@ async fn rewrite_vortex_plan_inner(
     let upload_concurrency = if writer_parallelism == 1 { 4 } else { 2 };
 
     let bridge = ledger.writer_bridge();
+    let shared_onpair_parsers = Arc::new(SharedOnPairParsers::new());
     let mut worker_futs = Vec::with_capacity(streams.len());
     for stream in streams {
         let partition_splitter = if output_partition_spec.is_unpartitioned() {
@@ -597,6 +598,7 @@ async fn rewrite_vortex_plan_inner(
             tenant: params.tenant,
             cancel: local_cancel.clone(),
             variant_layout: Arc::clone(&variant_layout),
+            shared_onpair_parsers: Arc::clone(&shared_onpair_parsers),
             #[cfg(test)]
             test_metrics: test_metrics.clone(),
         };
@@ -696,6 +698,9 @@ struct VortexWriterWorkerConfig {
     cancel: CancellationToken,
     /// Combined Variant shredding layout derived from all source Vortex footers.
     variant_layout: Arc<CombinedVariantLayout>,
+    /// Per-job shared `OnPair` parser cache so `Dict(OnPair)` values across all
+    /// output files in this compaction job share identical token tables.
+    shared_onpair_parsers: Arc<SharedOnPairParsers>,
     /// Optional test-owned per-rewrite metrics for active/peak open writers.
     #[cfg(test)]
     test_metrics: Option<Arc<VortexRewriteTestMetrics>>,
@@ -950,6 +955,7 @@ async fn run_vortex_writer_worker(
                                 row_block_size: cfg.row_block_size.or(Some(BULK_ROW_BLOCK_SIZE)),
                                 compression_preset: None,
                                 parallel_encode: true,
+                                shared_onpair_parsers: Some(Arc::clone(&cfg.shared_onpair_parsers)),
                             },
                         ) {
                             Ok(opened) => opened,

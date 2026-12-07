@@ -47,7 +47,7 @@ use super::{VortexAggregateExec, fuse_vortex_plans};
 
 /// Writes `batches` into an in-memory Vortex store and returns a [`SessionContext`]
 /// with table `"t"` registered over real [`VortexSource`].
-async fn setup_vortex_table(
+pub(super) async fn setup_vortex_table(
     batches: &[RecordBatch],
     target_partitions: usize,
     memory_limit_bytes: Option<usize>,

@@ -74,7 +74,11 @@ impl MorselScheduler {
         for (group_idx, fg) in file_scan_config.file_groups.iter().enumerate() {
             let worker_idx = group_idx % workers;
             for file in fg.files() {
-                for sub_file in split_partitioned_file(file, splits_per_file) {
+                // One query-scoped ScanCache per physical file shared across all of its
+                // morsels; dropped automatically when the last morsel of that file finishes.
+                let scan_cache = vortex::layout::scan::v2::ScanCache::default();
+                for mut sub_file in split_partitioned_file(file, splits_per_file) {
+                    sub_file.extensions.insert(scan_cache.clone());
                     per_worker[worker_idx].push_back(Morsel {
                         group_idx,
                         file: sub_file,

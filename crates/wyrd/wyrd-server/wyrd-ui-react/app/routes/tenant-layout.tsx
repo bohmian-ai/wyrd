@@ -87,7 +87,7 @@ export default function TenantLayout() {
     [
       { label: 'Home', to: base, icon: Home, exact: true },
       { label: 'Cards', icon: Layers },
-      { label: 'Repositories', icon: GitBranch },
+      { label: 'Repositories', to: `${base}/repositories`, icon: GitBranch },
       { label: 'LLM Gateway', icon: Cpu },
     ],
     [

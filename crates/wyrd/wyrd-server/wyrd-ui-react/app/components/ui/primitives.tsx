@@ -291,9 +291,11 @@ const FieldContext = createContext<FieldWiring | undefined>(undefined);
 
 /**
  * Label, hint, and error around one control. The `Input`, `Textarea`, `Select`, and `RadixSelect`
- * inside pick up the id and aria wiring on their own; explicit props on the control win.
+ * inside pick up the id and aria wiring on their own. A control that needs a known id takes it
+ * from `id` here, so the label keeps pointing at it; never set `id` on the control itself.
  */
 export function Field({
+  id: explicitId,
   label,
   hint,
   error,
@@ -301,6 +303,7 @@ export function Field({
   className,
   children,
 }: {
+  id?: string;
   label: ReactNode;
   hint?: ReactNode;
   error?: ReactNode;
@@ -308,7 +311,8 @@ export function Field({
   className?: string;
   children: ReactNode;
 }) {
-  const id = useId();
+  const generatedId = useId();
+  const id = explicitId ?? generatedId;
   const hintId = hint ? `${id}-hint` : undefined;
   const errorId = error ? `${id}-error` : undefined;
   const describedBy = [hintId, errorId].filter(Boolean).join(' ') || undefined;

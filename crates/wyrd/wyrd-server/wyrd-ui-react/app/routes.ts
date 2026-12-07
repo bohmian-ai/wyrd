@@ -11,5 +11,10 @@ export default [
     route('t/:tenantKey/observe', 'routes/tenant-observe.tsx'),
     route('t/:tenantKey/verify', 'routes/tenant-verify.tsx'),
     route('t/:tenantKey/verify/executions/:executionId', 'routes/tenant-verify-execution.tsx'),
+    route('t/:tenantKey/repositories', 'routes/tenant-repositories.tsx'),
+    route('t/:tenantKey/repositories/github/:repositoryId', 'routes/tenant-repositories-github.tsx'),
+    route('t/:tenantKey/repositories/:name', 'routes/tenant-repository-detail.tsx'),
+    // The pinned review reads beside the history at the pull request's own URL, so it is the index child.
+    route('t/:tenantKey/repositories/:name/pulls/:number', 'routes/tenant-repository-pr.tsx', [index('routes/tenant-repository-pr-review.tsx')]),
   ]),
 ] satisfies RouteConfig;

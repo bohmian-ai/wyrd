@@ -40,6 +40,30 @@ pub const SERVER_URL: &str = "http://127.0.0.1:8080";
 /// The server's default metrics listener address, one port above HTTP.
 pub const METRICS_PORT: u16 = 8081;
 
+/// Resolves the benchmark server HTTP port, honoring an optional
+/// `WYRD_BENCH_PORT` override (default `8080`) so local benchmarks can run
+/// alongside another dev `wyrd-server` without port conflicts.
+#[must_use]
+pub fn bench_http_port() -> u16 {
+    std::env::var("WYRD_BENCH_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(8080)
+}
+
+/// Returns the active benchmark server HTTP base URL (`http://127.0.0.1:<port>`).
+#[must_use]
+pub fn server_url() -> String {
+    format!("http://127.0.0.1:{}", bench_http_port())
+}
+
+/// Returns the active benchmark server metrics port (`http_port + 1`).
+#[must_use]
+pub fn metrics_port() -> u16 {
+    bench_http_port().saturating_add(1)
+}
+
 /// The machine a benchmark ran on, which labels its report: results are
 /// comparable only between reports whose hosts match.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -436,6 +460,14 @@ impl LocalServer {
         );
         let mut command = operator(binary, self.root.path(), storage_url, env);
         command.env_remove("WYRD_METRICS_BENCHMARK_SNAPSHOT");
+        let port = bench_http_port();
+        if port != 8080 {
+            command.env("WYRD_SERVER_BIND", format!("127.0.0.1:{port}"));
+            command.env(
+                "WYRD_GRPC_BIND",
+                format!("127.0.0.1:{}", port.saturating_add(2)),
+            );
+        }
         if let Some(cpu) = resolved_cpu {
             command.env("WYRD_BIFROST_EFFECTIVE_CPU", cpu);
         } else {
@@ -503,7 +535,7 @@ impl LocalServer {
             ReleaseServerError::from("`wyrd-server setup` disclosed no platform credential")
         })?;
         let response = reqwest::Client::new()
-            .post(format!("{SERVER_URL}/auth/platform/token"))
+            .post(format!("{}/auth/platform/token", server_url()))
             .form(&[
                 (
                     "grant_type",
@@ -538,7 +570,7 @@ impl LocalServer {
     {
         let token = self.platform_session_token().await?;
         let mut request = reqwest::Client::new()
-            .post(format!("{SERVER_URL}{path}"))
+            .post(format!("{}{path}", server_url()))
             .header(
                 "X-Wyrd-Access-Token",
                 format!("Bearer {}", token.expose_secret()),
@@ -763,7 +795,7 @@ impl LocalServer {
     /// Returns an error when the endpoint does not answer 200 with a
     /// snapshot.
     pub async fn timings(&self) -> Result<wyrd_benchmark::BenchmarkSnapshot> {
-        let url = format!("http://127.0.0.1:{METRICS_PORT}/benchmark/snapshot");
+        let url = format!("http://127.0.0.1:{}/benchmark/snapshot", metrics_port());
         Ok(reqwest::get(url).await?.error_for_status()?.json().await?)
     }
 
@@ -771,7 +803,7 @@ impl LocalServer {
     /// [`crate::profile::HeapProfiler`] starts and reads.
     #[must_use]
     pub fn heap_profile_url(&self) -> String {
-        format!("http://127.0.0.1:{METRICS_PORT}/benchmark/heap")
+        format!("http://127.0.0.1:{}/benchmark/heap", metrics_port())
     }
 
     /// Microseconds of user plus system CPU the server process has used so
@@ -878,7 +910,7 @@ impl LocalServer {
                 )
                 .into());
             }
-            if let Ok(response) = reqwest::get(format!("{SERVER_URL}/readyz")).await {
+            if let Ok(response) = reqwest::get(format!("{}/readyz", server_url())).await {
                 if response.status().is_success() {
                     return Ok(());
                 }
@@ -1142,6 +1174,9 @@ async fn setup_tenant(
         BENCH_ADMIN_USERNAME,
         "--admin-password-stdin",
     ]);
+    if bench_http_port() != 8080 {
+        setup.args(["--server", &server_url()]);
+    }
     if let Some(credential) = &platform {
         setup.env("WYRD_PLATFORM_CREDENTIAL", credential.expose_secret());
     }

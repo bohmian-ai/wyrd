@@ -34,7 +34,7 @@ use tokio::sync::Semaphore;
 use wyrd_capacity::experiment::Role;
 use wyrd_capacity::profile::{HeapProfiler, ProfileMode, ProfileNote, Profiler, SAMPLY, SYMBOLS};
 use wyrd_capacity::release_server::{
-    Host, LocalServer, SERVER_MEMORY_BYTES, SERVER_URL, SERVER_VCPUS,
+    Host, LocalServer, SERVER_MEMORY_BYTES, SERVER_VCPUS, server_url,
 };
 use wyrd_client::bifrost::{
     Bifrost, BifrostOptions, BulkLoadOptions, CollectedQueryLimits, TableConfig,
@@ -2107,7 +2107,11 @@ fn clickbench_server_env(
 fn bench_client(server: &LocalServer) -> Result<WyrdClient, String> {
     WyrdClient::with_config(ClientConfig {
         credential: Some(server.api_key().clone()),
-        ..ClientConfig::from_global_with_overrides(&GlobalConfig::default(), Some(SERVER_URL), None)
+        ..ClientConfig::from_global_with_overrides(
+            &GlobalConfig::default(),
+            Some(&server_url()),
+            None,
+        )
     })
     .map_err(|error| format!("build bench WyrdClient: {error}"))
 }

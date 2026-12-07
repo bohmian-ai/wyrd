@@ -9,12 +9,23 @@ interface CompactChartProps {
   chart: ChartProps;
   title?: string;
   bars?: boolean;
-  colors?: Record<string, string>;
+  colors?: Readonly<Record<string, string>>;
   headline?: { value: string; detail?: string; tone?: string };
   themeMode: 'dark' | 'light';
   height?: number;
   full?: boolean;
+  /** Draw the plot alone: the caller already frames and titles it. */
+  bare?: boolean;
+  /** The series keys to draw; a hidden series keeps its colour. Unset draws every series. */
+  shown?: ReadonlySet<string>;
+  /** Set to let the reader drag across the plot: called with the absolute instants the drag spanned. */
+  onRangeSelect?: (range: { from: string; to: string }) => void;
+  /** Name each series under the plot, in its colour token, when there are several; the key takes its height from the plot. */
+  legend?: boolean;
 }
+
+/** The height one row of the series key takes from a plot, in CSS px. */
+const LEGEND_ROW = 20;
 
 /**
  * Renders a real `wyrd-ai-ui` `ChartProps` payload using Apache ECharts.
@@ -30,6 +41,10 @@ export function WyrdChart({
   themeMode,
   height = 56,
   full = false,
+  bare = false,
+  shown,
+  onRangeSelect,
+  legend = false,
 }: CompactChartProps) {
   const palette = getChartPalette(themeMode);
   const input = chart.input;
@@ -58,7 +73,8 @@ export function WyrdChart({
   }, [chart, input]);
 
   const option = useMemo<EChartsOption>(() => {
-    const series = lines.map((line, idx) => {
+    const series = lines.flatMap((line, idx) => {
+      if (shown && !shown.has(line.key)) return [];
       const token = colors[line.label] ?? SERIES_CSS_VARS[idx % SERIES_CSS_VARS.length];
       const color = resolveColorToken(token, palette);
       const data = line.points.map((p) => [p.x, p.y]);
@@ -117,14 +133,15 @@ export function WyrdChart({
       },
       series,
     };
-  }, [lines, xMin, xMax, colors, stacked, full, palette]);
+  }, [lines, xMin, xMax, colors, stacked, full, palette, shown]);
 
   const colorEntries = Object.entries(colors);
   const headingTitle = title ?? input.title ?? 'Chart';
+  const keyed = legend && lines.length > 1;
 
   return (
-    <div className="min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--card-shadow)]">
-      <div className="mb-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+    <div className={bare ? 'min-w-0' : 'min-w-0 rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--card-shadow)]'}>
+      <div className={bare ? 'hidden' : 'mb-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-1'}>
         <h3 className="m-0 font-mono text-[11px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]">
           {headingTitle}
         </h3>
@@ -159,8 +176,30 @@ export function WyrdChart({
       {chart.result.state === 'populated' && lines.length > 0 ? (
         <>
           <div className={full ? '' : 'border-b border-[var(--border)]'}>
-            <EChart option={option} height={height} themeMode={themeMode} />
+            <EChart
+              option={option}
+              height={keyed ? Math.max(40, height - LEGEND_ROW) : height}
+              themeMode={themeMode}
+              onRangeSelect={onRangeSelect && ((from, to) => onRangeSelect({ from: new Date(from).toISOString(), to: new Date(to).toISOString() }))}
+            />
           </div>
+          {keyed && (
+            <ul aria-label="Series" className="m-0 flex list-none flex-wrap gap-x-3 gap-y-0.5 p-0 font-mono text-[10.5px] leading-5 text-[var(--muted)]">
+              {lines.map((line, idx) => {
+                const token = colors[line.label] ?? SERIES_CSS_VARS[idx % SERIES_CSS_VARS.length];
+                return (
+                  <li key={line.key} className="inline-flex items-center gap-1.5">
+                    <i
+                      aria-hidden="true"
+                      className={stacked ? 'inline-block h-2 w-2' : 'inline-block h-[2px] w-2.5'}
+                      style={token === 'transparent' ? { border: '1px dashed var(--muted)', background: 'transparent' } : { background: token }}
+                    />
+                    {line.label}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           {!full && labels.length > 0 && (
             <div className="mt-1 flex justify-between font-mono text-[10px] text-[var(--muted)]">
               {labels.map((t, i) => (

@@ -130,15 +130,15 @@ export function ActionButton({
   );
 }
 
-/** Copy `text` to the clipboard and say so on the control; a refused clipboard says that instead. */
-export function CopyButton({ text, label = 'Copy' }: { text: string; label?: string }) {
+/** Copy `text` to the clipboard and say so on the control; a refused clipboard says that instead. A function is read at the click, such as the page's link. */
+export function CopyButton({ text, label = 'Copy', className = 'tool copy' }: { text: string | (() => string); label?: string; className?: string }) {
   const [said, setSaid] = useState<string>();
   async function copy() {
-    setSaid(await navigator.clipboard.writeText(text).then(() => 'Copied', () => 'Copy refused'));
+    setSaid(await navigator.clipboard.writeText(typeof text === 'string' ? text : text()).then(() => 'Copied', () => 'Copy refused'));
     setTimeout(() => setSaid(undefined), 1500);
   }
   return (
-    <button type="button" className="tool copy" onClick={copy} aria-live="polite">
+    <button type="button" className={className} onClick={copy} aria-live="polite">
       {said ?? label}
     </button>
   );

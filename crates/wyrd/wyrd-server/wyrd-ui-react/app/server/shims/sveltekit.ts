@@ -54,6 +54,7 @@ export type RequestEvent = {
   url: URL;
   params: Record<string, string>;
   cookies: Cookies;
-  locals: Record<string, unknown>;
+  locals: App.Locals;
   platform?: Record<string, unknown>;
+  setHeaders: (headers: Record<string, string>) => void;
 };

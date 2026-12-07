@@ -720,16 +720,19 @@ export function VerificationExecution({ executionId, base, result, selection, de
               );
             })
           ) : progress.length ? (
-            progress.map((each) => (
-              <div key={where(each.producer)} className="judgment" data-outcome={each.outcome} data-producer={where(each.producer)}>
-                <dl>
-                  {fact('Outcome', <StatusMark value={each.outcome} />)}
-                  {fact('Reason', each.reason)}
-                  {fact('Invocation', where(each.producer))}
-                  {fact('Disposition', each.speculation === 'none' ? undefined : each.speculation)}
-                </dl>
-              </div>
-            ))
+            progress.map((each) => {
+              const outcome = each.state === 'requirement' ? each.outcome : each.state === 'action' ? each.status : 'started';
+              return (
+                <div key={where(each.producer)} className="judgment" data-outcome={outcome} data-producer={where(each.producer)}>
+                  <dl>
+                    {fact('Outcome', <StatusMark value={outcome} />)}
+                    {fact('Reason', 'reason' in each ? each.reason : undefined)}
+                    {fact('Invocation', where(each.producer))}
+                    {fact('Disposition', each.speculation === 'none' ? undefined : each.speculation)}
+                  </dl>
+                </div>
+              );
+            })
           ) : (
             <p className="hint">{final ? 'No judgment of this requirement was recorded.' : 'Not judged yet.'}</p>
           )}

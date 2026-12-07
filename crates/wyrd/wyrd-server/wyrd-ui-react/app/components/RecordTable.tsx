@@ -14,6 +14,7 @@ import {
   signalColumns,
   sortColumns,
   type ListSort,
+  type PullRequestRef,
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
 import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
@@ -24,6 +25,7 @@ interface LiveRecordTableProps {
   table: RecordTableProps;
   labels?: Readonly<Record<string, string>>;
   onOpen?: (target: { execution_id?: string; trace_id?: string; span_id?: string }) => void;
+  onOpenPullRequest?: (ref: PullRequestRef) => void;
   onSort?: (sort: ListSort) => void;
   onColumns?: (columns: readonly string[]) => void;
   onPage?: (cursor: string | undefined) => void;
@@ -49,6 +51,7 @@ export function LiveRecordTable({
   table,
   labels = {},
   onOpen,
+  onOpenPullRequest,
   onSort,
   onColumns,
   controls,
@@ -342,6 +345,47 @@ export function LiveRecordTable({
         <span className={cn('inline-flex items-center gap-1.5 font-mono text-[12px] whitespace-nowrap', color)}>
           {glyph && <span aria-hidden="true">{glyph}</span>}
           {label}
+        </span>
+      );
+    }
+
+    if (signal === 'executions' && col === 'pull_request' && typeof val === 'string') {
+      if (!onOpenPullRequest) return <span className="font-mono text-[12px] text-[var(--declare)]">{val}</span>;
+      const at = (name: string) => {
+        const i = columnIndex(rows, name);
+        return i >= 0 ? row[i] : undefined;
+      };
+      const host = at('pr_host');
+      const repository_id = at('pr_repository_id');
+      const generation = at('review_set');
+      const repository = String(at('pr_repository') ?? '');
+      const number = Number(at('pr_number') ?? 0);
+      return (
+        <button
+          type="button"
+          title={`Open the review sets of ${val}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (repository && number) {
+              onOpenPullRequest({
+                repository,
+                number,
+                ...(typeof host === 'string' && typeof repository_id === 'string' ? { host, repository_id } : {}),
+                ...(typeof generation === 'string' ? { generation } : {}),
+              });
+            }
+          }}
+          className="border-0 bg-transparent p-0 font-mono text-[12px] text-[var(--declare)] hover:underline cursor-pointer"
+        >
+          {val}
+        </button>
+      );
+    }
+
+    if (signal === 'executions' && col === 'head' && typeof val === 'string') {
+      return (
+        <span className="font-mono text-[12px] text-[var(--muted)]" title={val}>
+          {val.slice(0, 7)}
         </span>
       );
     }

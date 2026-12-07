@@ -22,6 +22,8 @@ export const MONO = 'font-mono text-[12.5px]';
 export const SUB = 'block text-[12px] text-[var(--muted)]';
 export const NOTE = 'm-0 max-w-[80ch] text-[12.5px] text-[var(--muted)]';
 export const TD = 'px-4 py-2.5 align-top text-[13px] text-[var(--text)]';
+/** A numeric cell: right-aligned under a `right` column of `DataTable`. */
+export const NUM = cn(TD, 'text-right font-mono text-[12.5px] tabular-nums whitespace-nowrap');
 
 /**
  * One navigation: a real link where the host's `link` routes the intent, else a
@@ -98,15 +100,15 @@ export function ActionNotice({ state }: { state?: ActionState }) {
   return null;
 }
 
-/** A dense table in a labeled horizontal scroll region. */
-export function DataTable({ label, columns, children }: { label: string; columns: readonly string[]; children: ReactNode }) {
+/** A dense table in a labeled horizontal scroll region. `right` names the columns whose headers align right, over numeric cells. */
+export function DataTable({ label, columns, right = [], children }: { label: string; columns: readonly string[]; right?: readonly string[]; children: ReactNode }) {
   return (
     <div role="region" aria-label={label} tabIndex={0} className={cn('overflow-x-auto', FOCUS)}>
       <table className="w-full min-w-[640px] border-collapse text-left">
         <thead>
           <tr className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/50">
             {columns.map((column) => (
-              <th key={column} scope="col" className="px-4 py-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--muted)]">
+              <th key={column} scope="col" className={cn('px-4 py-2 text-[11.5px] font-medium whitespace-nowrap text-[var(--muted)]', right.includes(column) && 'text-right')}>
                 {column}
               </th>
             ))}

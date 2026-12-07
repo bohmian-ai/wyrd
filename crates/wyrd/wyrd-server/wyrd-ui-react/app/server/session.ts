@@ -54,10 +54,12 @@ export interface ShownProblem {
   readonly detail?: string;
   readonly remediation?: string;
   readonly status?: number;
+  /** The server's machine-readable particulars, such as a throttle's `retry_after_seconds`. */
+  readonly details?: unknown;
 }
 
 /** Answer a refused resource read with its stable problem under the problem's status. */
-export function refuse(refusal: { status?: number; [key: string]: unknown }): Response {
+export function refuse(refusal: { readonly status?: number; readonly code?: string; readonly title?: string; readonly detail?: string; readonly remediation?: string }): Response {
   return Response.json(refusal, { status: refusal.status ?? 400, headers: { 'content-type': 'application/problem+json' } });
 }
 

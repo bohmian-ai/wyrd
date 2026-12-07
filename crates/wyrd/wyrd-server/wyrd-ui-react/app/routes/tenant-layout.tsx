@@ -83,7 +83,7 @@ export default function TenantLayout() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean }>> = [
+  const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean; also?: string }>> = [
     [
       { label: 'Home', to: base, icon: Home, exact: true },
       { label: 'Cards', icon: Layers },
@@ -91,7 +91,7 @@ export default function TenantLayout() {
       { label: 'LLM Gateway', icon: Cpu },
     ],
     [
-      { label: 'Observe', to: `${base}/observe`, icon: Activity },
+      { label: 'Observe', to: `${base}/observe`, icon: Activity, also: `${base}/rum` },
       { label: 'Verify', to: `${base}/verify`, icon: ShieldCheck },
       { label: 'Query', to: `${base}/query`, icon: Database },
     ],
@@ -153,7 +153,7 @@ export default function TenantLayout() {
               {gIdx > 0 && <div className="mx-1 my-2 h-px bg-[var(--border-soft)]" aria-hidden="true" />}
               {group.map((dest) => {
                 const Icon = dest.icon;
-                const active = isCurrent(dest.to, dest.exact);
+                const active = isCurrent(dest.to, dest.exact) || isCurrent(dest.also);
                 if (dest.to) {
                   return (
                     <Link

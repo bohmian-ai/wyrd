@@ -45,6 +45,7 @@ import { LiveRecordDetail } from '~/components/RecordDetail';
 import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
+import { ObserveTop } from '~/components/observe/Console';
 import { Badge, cn } from '~/components/ui/primitives';
 import { exceptSpanSelection } from '~/lib/revalidate';
 import type { loader as spanLoader } from './tenant-observe-span';
@@ -60,14 +61,6 @@ const LEVELS = {
   error: 'var(--danger)',
   unset: 'var(--muted)',
 } as const;
-const SIGNAL_TABS = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'logs', label: 'Logs', live: true },
-  { id: 'metrics', label: 'Metrics' },
-  { id: 'traces', label: 'Traces', live: true },
-  { id: 'browser', label: 'Browser' },
-  { id: 'dashboards', label: 'Dashboards' },
-] as const;
 
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
@@ -272,18 +265,17 @@ export default function TenantObserve() {
     go(zoomed(current, centre - half, centre + half));
   };
 
-  const switchSignal = (sig: 'logs' | 'traces') =>
-    navigate(
-      `${base}/observe?${writeState({
-        ...closed(current),
-        signal: sig,
-        where: [],
-        where_sql: '',
-        group: undefined,
-        columns: undefined,
-        sort: undefined,
-      }).toString()}`
-    );
+  /** The other signal over this range, with the list choices that belong to this one cleared. */
+  const signalHref = (sig: 'logs' | 'traces') =>
+    `${base}/observe?${writeState({
+      ...closed(current),
+      signal: sig,
+      where: [],
+      where_sql: '',
+      group: undefined,
+      columns: undefined,
+      sort: undefined,
+    }).toString()}`;
 
   const openTrace = (traceId: string, spanId?: string) => {
     const next = new URLSearchParams(writeState(current));
@@ -429,43 +421,14 @@ export default function TenantObserve() {
   return (
     <div>
       {/* 58px Top Bar — 1:1 with Svelte observe/+layout.svelte */}
-      <header className="flex min-h-[58px] flex-wrap items-center gap-x-12 gap-y-2 border-b border-[var(--border)] px-6">
-        <h1 className="sr-only">Observe · {isLogs ? 'Logs' : 'Traces'}</h1>
-        <p className="m-0 text-[13px] text-[var(--muted)]">
-          <span>{data.tenantKey}</span> / <span>Observe</span> /{' '}
-          <strong className="font-semibold text-[var(--text)]">{isLogs ? 'Logs' : 'Traces'}</strong>
-        </p>
-        <nav className="flex self-stretch overflow-x-auto" aria-label="Signal">
-          {SIGNAL_TABS.map((tab) => {
-            const active = (tab.id === 'logs' && isLogs) || (tab.id === 'traces' && !isLogs);
-            if ('live' in tab && tab.live) {
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => switchSignal(tab.id)}
-                  className={cn(
-                    'flex items-center whitespace-nowrap border-0 bg-transparent px-3.5 text-[13px] font-medium cursor-pointer',
-                    active
-                      ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]'
-                      : 'text-[var(--muted)] hover:text-[var(--text)]'
-                  )}
-                >
-                  {tab.label}
-                </button>
-              );
-            }
-            return (
-              <span
-                key={tab.id}
-                className="flex items-center whitespace-nowrap px-3.5 text-[13px] font-medium text-[var(--muted)] opacity-55"
-              >
-                {tab.label}
-              </span>
-            );
-          })}
-        </nav>
-      </header>
+      <h1 className="sr-only">Observe · {isLogs ? 'Logs' : 'Traces'}</h1>
+      <ObserveTop
+        base={base}
+        tenant={data.tenantKey}
+        current={isLogs ? 'logs' : 'traces'}
+        trail={<strong>{isLogs ? 'Logs' : 'Traces'}</strong>}
+        links={{ logs: signalHref('logs'), traces: signalHref('traces') }}
+      />
 
       <div className="flex flex-col gap-4 px-6 py-4 pb-6">
         {/* Toolbar — 1:1 with Svelte observe/+layout.svelte */}

@@ -168,9 +168,13 @@ export function MetricsExplorer({
     setChoices({ for: populationKey, values: { ...offeredValues, [column]: [] } });
     const answer = await read(population(state), { facet: column });
     const counted = answer?.ok ? (answer.body as FacetRailProps).result : undefined;
-    if (counted?.state !== 'populated') return;
-    const values = counted.data.facets.find((facet) => facet.column === column)?.values.rows.map(([value]) => value) ?? [];
-    setChoices((now) => (now.for === populationKey ? { for: populationKey, values: { ...now.values, [column]: values } } : now));
+    setChoices((now) => {
+      if (now.for !== populationKey) return now;
+      // A read that did not answer values drops its pending entry, so opening the choice again retries.
+      if (counted?.state !== 'populated') return { for: populationKey, values: Object.fromEntries(Object.entries(now.values).filter(([name]) => name !== column)) };
+      const values = counted.data.facets.find((facet) => facet.column === column)?.values.rows.map(([value]) => value) ?? [];
+      return { for: populationKey, values: { ...now.values, [column]: values } };
+    });
   };
   const appliedValue = (column: string) => {
     const clause = state.where.find((each) => each.column === column && !each.not);

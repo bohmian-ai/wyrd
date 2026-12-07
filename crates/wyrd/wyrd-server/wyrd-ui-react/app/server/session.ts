@@ -97,9 +97,30 @@ export async function tenantAction<T>(tenantKey: string | undefined, request: Re
     const { session, url, jar } = await readSession(tenantKey ?? '', request);
     return await run(await request.formData(), session, url, jar);
   } catch (cause) {
-    if (!isHttpError(cause)) throw cause;
-    const refusal: WyrdProblem = safeProblem(cause);
-    const wait = retryAfter(refusal);
-    return data({ problem: refusal }, { status: refusal.status, headers: wait ? { 'retry-after': String(wait) } : undefined });
+    return refusedAction(cause);
+  }
+}
+
+/** A refused form action's answer: its safe problem under its status, naming a throttle's wait. Anything else rethrows. */
+function refusedAction(cause: unknown) {
+  if (!isHttpError(cause)) throw cause;
+  const refusal: WyrdProblem = safeProblem(cause);
+  const wait = retryAfter(refusal);
+  return data({ problem: refusal }, { status: refusal.status, headers: wait ? { 'retry-after': String(wait) } : undefined });
+}
+
+/**
+ * Run one signed-out page's form action: invitation signup, password reset.
+ * A post from another origin is refused before the form is read, and a
+ * refusal `run` throws is returned as `{ problem }` under its status, as
+ * `tenantAction` does. `jar` holds the cookies an auth operation answers,
+ * for the redirect that relays them.
+ */
+export async function publicAction<T>(request: Request, run: (form: FormData, url: URL, jar: CookieJar) => Promise<T>) {
+  if (!sameOrigin(request)) return data({ problem: problem('originRefused') }, { status: 403 });
+  try {
+    return await run(await request.formData(), new URL(request.url), createCookieJar(request));
+  } catch (cause) {
+    return refusedAction(cause);
   }
 }

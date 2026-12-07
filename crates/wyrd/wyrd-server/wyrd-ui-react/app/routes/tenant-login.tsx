@@ -3,8 +3,10 @@ import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { safeProblem } from '$lib/server/problem';
 import { createCookieJar } from '~/server/cookies';
+import { publicAction } from '~/server/session';
 import { isHttpError } from '~/server/shims/sveltekit';
-import { Button, WyrdLogo } from '~/components/ui/primitives';
+import { EntryLink, Links } from '~/components/onboarding';
+import { Button, Notice, WyrdLogo } from '~/components/ui/primitives';
 
 /**
  * Where `?next=` asks to return after sign-in: a path inside this tenant on
@@ -27,10 +29,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     // A `next` path asks a signed-in session to sign in again; without one there is nothing to do here.
     if (existing && !nextPath(url, tenantKey)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
     const methods = await browserSessions.methods(tenantKey, url);
-    return { tenantKey, password: methods.password, problem: null as { title: string; detail?: string } | null };
+    return { tenantKey, password: methods.password, reset: url.searchParams.get('reset') === 'done', problem: null as { title: string; detail?: string } | null };
   } catch (cause) {
     if (isHttpError(cause)) {
-      return { tenantKey, password: true, problem: safeProblem(cause) };
+      return { tenantKey, password: true, reset: false, problem: safeProblem(cause) };
     }
     throw cause;
   }
@@ -38,27 +40,20 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 
 export async function action({ params, request }: ActionFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
-  const url = new URL(request.url);
-  const jar = createCookieJar(request);
-  const form = await request.formData();
-  const username = String(form.get('username') ?? '').trim();
-  const password = String(form.get('password') ?? '');
-  try {
+  // A post from another origin is refused before the form is read or the password is tried.
+  return publicAction(request, async (form, url, jar) => {
+    const username = String(form.get('username') ?? '').trim();
+    const password = String(form.get('password') ?? '');
     const target = await browserSessions.password('login', tenantKey, { username, password }, url, jar.cookies);
     const headers = new Headers();
     jar.applyTo(headers);
     return redirect(nextPath(url, tenantKey) ?? target, { headers });
-  } catch (cause) {
-    if (isHttpError(cause)) {
-      return { problem: safeProblem(cause), username };
-    }
-    throw cause;
-  }
+  });
 }
 
 export default function TenantLogin() {
-  const { tenantKey, problem: loadProblem } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>();
+  const { tenantKey, password, reset, problem: loadProblem } = useLoaderData<typeof loader>();
+  const actionData = useActionData<typeof action>() as { problem?: { title: string; detail?: string } } | undefined;
   const nav = useNavigation();
   const busy = nav.state === 'submitting';
   const err = actionData?.problem ?? loadProblem;
@@ -73,6 +68,8 @@ export default function TenantLogin() {
             <p className="m-0 font-mono text-[11.5px] text-[var(--muted)]">tenant · {tenantKey}</p>
           </div>
         </div>
+
+        {reset && !err && <Notice tone="ok" title="Password set" detail="Sign in with your new password." className="mb-4" />}
 
         {err && (
           <div className="mb-4 rounded-[2px] border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 text-[12.5px] text-[var(--text)]">
@@ -92,7 +89,7 @@ export default function TenantLogin() {
               type="text"
               required
               autoFocus
-              defaultValue={actionData?.username ?? 'development'}
+              defaultValue="development"
               className="h-9 w-full rounded-[2px] border border-[var(--border)] bg-[var(--bg)] px-3 font-mono text-[13px] text-[var(--text)] focus:border-[var(--declare)] focus:outline-none"
             />
           </div>
@@ -115,6 +112,13 @@ export default function TenantLogin() {
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
         </Form>
+
+        <div className="mt-4">
+          <Links label="Other sign-in">
+            <EntryLink href={`/t/${encodeURIComponent(tenantKey)}/signup`}>Sign up with an invitation</EntryLink>
+            {password && <EntryLink href={`/t/${encodeURIComponent(tenantKey)}/reset`}>Reset your password</EntryLink>}
+          </Links>
+        </div>
 
         <p className="mt-4 m-0 font-mono text-[11px] text-[var(--muted)]">
           dev:full default: development / development-local

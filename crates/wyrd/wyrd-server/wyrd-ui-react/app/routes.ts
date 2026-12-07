@@ -3,7 +3,16 @@ import { type RouteConfig, index, layout, route } from '@react-router/dev/routes
 export default [
   index('routes/index.tsx'),
   route('auth/*', 'routes/auth-proxy.tsx'),
+  // Signed-out pages: workspace creation, discovery by email, and a tenant's sign-in, invitation, reset and contact proof.
+  route('signup', 'routes/signup.tsx'),
+  route('signup/verify', 'routes/signup-verify.tsx'),
+  route('signup/workspace', 'routes/signup-workspace.tsx'),
+  route('workspaces', 'routes/workspaces.tsx'),
+  route('workspaces/verify', 'routes/workspaces-verify.tsx'),
   route('t/:tenantKey/login', 'routes/tenant-login.tsx'),
+  route('t/:tenantKey/signup', 'routes/tenant-signup.tsx'),
+  route('t/:tenantKey/reset', 'routes/tenant-reset.tsx'),
+  route('t/:tenantKey/contact/verify', 'routes/tenant-contact-verify.tsx'),
   route('t/:tenantKey/observe/span', 'routes/tenant-observe-span.tsx'),
   route('t/:tenantKey/verify/executions/:executionId/:operation/:approvalId?', 'routes/tenant-verify-execution-api.tsx'),
   layout('routes/tenant-layout.tsx', [

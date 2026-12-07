@@ -1,0 +1,62 @@
+.wyrd-action-button {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.wyrd-action-button-control {
+  display: inline-flex;
+  align-items: center;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 0 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: 13px var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wyrd-action-button-secondary:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+.wyrd-action-button-primary {
+  border-color: var(--declare);
+  background: var(--declare);
+  color: var(--declare-ink);
+  font-weight: 600;
+}
+.wyrd-action-button-primary:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--declare) 82%, var(--text));
+  background: color-mix(in srgb, var(--declare) 82%, var(--text));
+}
+.wyrd-action-button-lead {
+  margin-right: 8px;
+}
+.wyrd-action-button-icon {
+  margin-left: 6px;
+}
+.wyrd-action-button-link .wyrd-action-button-icon {
+  margin-left: 4px;
+}
+.wyrd-action-button-link {
+  height: auto;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--declare);
+  font: 11px var(--font-mono);
+}
+.wyrd-action-button-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.wyrd-action-button-control:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.wyrd-action-button-control:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}

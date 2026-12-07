@@ -1,0 +1,102 @@
+.wyrd-facet-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-facet-rail-heading {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-facet-rail-hint {
+  margin: 0;
+  color: var(--muted);
+  font: 11px var(--font-sans);
+}
+.wyrd-facet-rail-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wyrd-facet-rail-button {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  border-radius: var(--r);
+  padding: 4px 0;
+  background: none;
+  color: inherit;
+  font: 12px var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+.wyrd-facet-rail-button:enabled:hover {
+  background: var(--surface-hover);
+}
+.wyrd-facet-rail-button[aria-pressed='true'] {
+  color: var(--declare);
+}
+.wyrd-facet-rail-button[aria-pressed='true'] .wyrd-facet-rail-value::before {
+  content: '✓ ';
+}
+.wyrd-facet-rail-button:disabled {
+  cursor: default;
+}
+.wyrd-facet-rail-button:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 1px;
+}
+.wyrd-facet-rail-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-facet-rail-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.wyrd-facet-rail-item .wyrd-facet-rail-button {
+  flex: 1;
+  min-width: 0;
+}
+.wyrd-facet-rail-def {
+  padding: 0 3px;
+  color: var(--declare);
+  font: 12px var(--font-mono);
+  text-decoration: none;
+}
+.wyrd-facet-rail-more {
+  width: auto;
+  color: var(--declare);
+  font-size: 11px;
+}
+.wyrd-facet-rail-error {
+  color: var(--danger);
+}
+.wyrd-facet-rail-warn {
+  color: var(--warn);
+}
+.wyrd-facet-rail-unset {
+  padding-right: 2px;
+  color: var(--muted);
+}
+.wyrd-facet-rail-count {
+  color: var(--muted);
+  font: 12px var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.wyrd-facet-rail-none {
+  margin: 0;
+  color: var(--muted);
+  font: 12px var(--font-sans);
+}

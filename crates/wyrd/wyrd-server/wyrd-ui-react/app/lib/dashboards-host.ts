@@ -228,10 +228,10 @@ export function urlRange(search: URLSearchParams): { from: string; to: string } 
 /** The body of one dashboard execution of `range` under `selections`; no range runs the dashboard's default. */
 export const executeBody = (range: ReturnType<typeof urlRange>, selections: Selections) => ({ selections: { ...selections, ...(range ? { range } : {}) } });
 
-/** The range and selection parameters of `search`, in one canonical order: which execution a URL asks for. */
+/** The range and selection parameters of `search`, encoded in one canonical order: which execution a URL asks for. */
 export const ranWith = (search: URLSearchParams) =>
-  [...search]
-    .filter(([name]) => ['last', 'from', 'to', 'env', 'service'].includes(name) || name.startsWith('var.'))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([name, value]) => `${name}=${value}`)
-    .join('&');
+  new URLSearchParams(
+    [...search]
+      .filter(([name]) => ['last', 'from', 'to', 'env', 'service'].includes(name) || name.startsWith('var.'))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  ).toString();

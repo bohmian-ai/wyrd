@@ -5,7 +5,8 @@
  * those measurements support. Every figure is a value the profile carries;
  * a metric no operator reported is unknown, never zero.
  */
-import { fmtBytes, fmtNumber, type QueryExecutionProfile } from 'wyrd-ai-ui';
+import type { QueryExecutionProfile } from 'wyrd-ai-ui/contract';
+import { fmtBytes, fmtNumber } from 'wyrd-ai-ui/format';
 
 type QueryProfileNode = QueryExecutionProfile['nodes'][number];
 type QueryProfileMetric = QueryProfileNode['metrics'][number];

@@ -1,0 +1,12 @@
+.wyrd-stacked-bars { margin: 0; min-width: 0; }
+.wyrd-stacked-bars-svg { display: block; overflow: visible; }
+.wyrd-stacked-bars-grid { stroke: var(--border-soft); }
+.wyrd-stacked-bars-tick { fill: var(--muted); font: 10px var(--font-mono); }
+.wyrd-stacked-bars-seg { stroke: var(--surface); stroke-width: 1; }
+.wyrd-stacked-bars-ink { stroke: var(--surface); stroke-width: 1.4; }
+.wyrd-stacked-bars-dot { fill: var(--surface); }
+.wyrd-stacked-bars-partial { fill: none; stroke: var(--text); stroke-width: 1; stroke-dasharray: 3 2; }
+.wyrd-stacked-bars-legend { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; align-items: center; }
+.wyrd-stacked-bars-legendbtn { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); color: var(--text); font: 12px var(--font-sans); cursor: pointer; }
+.wyrd-stacked-bars-legendbtn[aria-pressed='false'] { color: var(--muted); background: var(--surface-2); text-decoration: line-through; }
+.wyrd-stacked-bars-partialkey { display: inline-flex; align-items: center; gap: 6px; font: 12px var(--font-sans); color: var(--muted); }

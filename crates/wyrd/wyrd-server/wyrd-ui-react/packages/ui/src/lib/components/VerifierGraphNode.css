@@ -1,0 +1,139 @@
+.wyrd-verifier-graph-node-stage {
+  color: var(--muted);
+  font: 11px/20px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.wyrd-verifier-graph-node {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+.wyrd-verifier-graph-node.wyrd-verifier-graph-node-sel {
+  border-color: var(--declare);
+  background: var(--declare-soft);
+}
+.wyrd-verifier-graph-node-button {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+}
+.wyrd-verifier-graph-node-button:hover {
+  background: var(--surface-hover);
+}
+.wyrd-verifier-graph-node-button:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: -2px;
+}
+.wyrd-verifier-graph-node-main {
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 10px;
+}
+.wyrd-verifier-graph-node-row {
+  display: flex;
+  min-width: 0;
+  height: 20px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+.wyrd-verifier-graph-node-id {
+  overflow: hidden;
+  font: 13px var(--font-mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-verifier-graph-node-id.wyrd-verifier-graph-node-small {
+  font-size: 12px;
+}
+.wyrd-verifier-graph-node.wyrd-verifier-graph-node-dim {
+  border-style: dashed;
+}
+.wyrd-verifier-graph-node.wyrd-verifier-graph-node-wait {
+  border-color: var(--warn);
+  border-style: dashed;
+}
+.wyrd-verifier-graph-node-sub.wyrd-verifier-graph-node-warn {
+  color: var(--warn);
+}
+.wyrd-verifier-graph-node.wyrd-verifier-graph-node-dim .wyrd-verifier-graph-node-main {
+  color: var(--muted);
+}
+.wyrd-verifier-graph-node-state {
+  flex: none;
+  margin-left: auto;
+}
+.wyrd-verifier-graph-node-row > .wyrd-verifier-graph-node-state:only-child {
+  margin-left: 0;
+  font: 11px var(--font-mono);
+}
+.wyrd-verifier-graph-node-state + .wyrd-verifier-graph-node-kind {
+  margin-left: 0;
+}
+.wyrd-verifier-graph-node-kind {
+  margin-left: auto;
+  border: 1px solid var(--selected-border);
+  border-radius: var(--r);
+  padding: 0 6px;
+  background: var(--declare-soft);
+  font: 10px/16px var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.wyrd-verifier-graph-node-sub {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-verifier-graph-node-sub.wyrd-verifier-graph-node-mono {
+  font: 11px var(--font-mono);
+}
+.wyrd-verifier-graph-node-needs {
+  flex: none;
+  line-height: 20px;
+}
+.wyrd-verifier-graph-node-chip {
+  border: 1px dashed var(--border);
+  border-radius: var(--r);
+  padding: 0 6px;
+  color: var(--muted);
+  font: 10px/15px var(--font-mono);
+  white-space: nowrap;
+}
+.wyrd-verifier-graph-node-glyph {
+  width: 12px;
+  flex: none;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+  text-align: center;
+}
+.wyrd-verifier-graph-node-attached {
+  height: 28px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--border-soft);
+  padding: 0 10px;
+}
+.wyrd-verifier-graph-node-attached.wyrd-verifier-graph-node-sel {
+  outline: 1px solid var(--declare);
+  outline-offset: -1px;
+  background: var(--declare-soft);
+}

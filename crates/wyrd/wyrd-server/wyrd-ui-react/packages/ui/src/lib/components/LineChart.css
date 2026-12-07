@@ -1,0 +1,45 @@
+.wyrd-line-chart {
+  margin: 0;
+  min-width: 0;
+}
+.wyrd-line-chart-svg {
+  display: block;
+  overflow: visible;
+}
+.wyrd-line-chart-grid {
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+.wyrd-line-chart-tick,
+.wyrd-line-chart-unit {
+  fill: var(--muted);
+  font: 10px var(--font-mono);
+}
+.wyrd-line-chart-threshold {
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+.wyrd-line-chart-thresholdtick {
+  stroke: var(--muted);
+  stroke-width: 1;
+}
+.wyrd-line-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font: 12px var(--font-sans);
+  color: var(--text);
+}
+.wyrd-line-chart-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.wyrd-line-chart-legend .wyrd-line-chart-v {
+  font: 11px var(--font-mono);
+  color: var(--muted);
+}

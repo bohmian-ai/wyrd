@@ -30,7 +30,7 @@ export type RangeKey = keyof typeof RANGES;
 export const DEFAULT_RANGE: RangeKey = '7d';
 
 /** The range `value` names, or the default. */
-export const rangeOf = (value: string | null): RangeKey => (value && value in RANGES ? (value as RangeKey) : DEFAULT_RANGE);
+export const rangeOf = (value: string | null): RangeKey => (value && Object.hasOwn(RANGES, value) ?(value as RangeKey) : DEFAULT_RANGE);
 
 /** Most rows a per-currency aggregate may return; past it the read fails rather than drop a currency. */
 const MAX_ROWS = 5_000;

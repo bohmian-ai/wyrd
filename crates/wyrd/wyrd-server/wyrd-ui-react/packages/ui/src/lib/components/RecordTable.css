@@ -1,0 +1,440 @@
+.wyrd-record-table-pull {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--declare);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-record-table-pull:hover {
+  text-decoration: underline;
+}
+.wyrd-record-table-query {
+  align-self: flex-end;
+}
+.wyrd-record-table {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-record-table-frame {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.wyrd-record-table-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  font: 12px var(--font-mono);
+}
+/* The tools may sit in a host element outside this list, so their rules name no ancestor. */
+.wyrd-record-table-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.wyrd-record-table-tool,
+.wyrd-record-table-csv,
+.wyrd-record-table-summary {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 0 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--font-sans);
+  cursor: pointer;
+}
+.wyrd-record-table-tool:hover,
+.wyrd-record-table-summary:hover {
+  background: var(--surface-hover);
+}
+.wyrd-record-table-tool[aria-pressed='true'] {
+  border-color: var(--declare);
+  color: var(--declare);
+}
+.wyrd-record-table-summary {
+  list-style: none;
+}
+.wyrd-record-table-summary::-webkit-details-marker {
+  display: none;
+}
+.wyrd-record-table-columns {
+  position: relative;
+}
+.wyrd-record-table-fieldset {
+  position: absolute;
+  right: 0;
+  z-index: 2;
+  display: grid;
+  gap: 4px;
+  min-width: 180px;
+  margin: 4px 0 0;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 8px 10px;
+  background: var(--surface);
+  font: 12px var(--font-mono);
+}
+.wyrd-record-table-legend {
+  float: left;
+  margin-bottom: 4px;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-record-table-option {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  white-space: nowrap;
+}
+.wyrd-record-table-scroll {
+  max-height: 560px;
+  overflow: auto;
+}
+.wyrd-record-table-grid {
+  width: 100%;
+  border-collapse: collapse;
+  font: 12px var(--font-mono);
+}
+.wyrd-record-table-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  height: 30px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface);
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-align: left;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.wyrd-record-table-group .wyrd-record-table-head {
+  position: static;
+  color: var(--text);
+  text-transform: none;
+}
+.wyrd-record-table-cell {
+  max-width: 360px;
+  height: 40px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-record-table[data-signal='spans'] .wyrd-record-table-cell {
+  height: 34px;
+}
+.wyrd-record-table[data-signal='logs'] .wyrd-record-table-head,
+.wyrd-record-table[data-signal='logs'] .wyrd-record-table-cell {
+  padding: 0 10px;
+}
+.wyrd-record-table[data-signal='logs'] .wyrd-record-table-cell,
+.wyrd-record-table[data-signal='metrics'] .wyrd-record-table-cell,
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-cell {
+  height: 30px;
+}
+.wyrd-record-table-wrap .wyrd-record-table-cell {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.wyrd-record-table-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.wyrd-record-table-cell .wyrd-duration-bar {
+  min-width: 140px;
+}
+.wyrd-record-table-error .wyrd-record-table-name,
+.wyrd-record-table-error .wyrd-duration-bar-value {
+  color: var(--danger);
+}
+/* Ordinary, p95-or-slower and error durations, as in the Duration chart's key. */
+.wyrd-record-table-row .wyrd-duration-bar-bar {
+  background: var(--series-3);
+}
+.wyrd-record-table-slow .wyrd-duration-bar-bar {
+  background: var(--observe);
+}
+.wyrd-record-table-error .wyrd-duration-bar-bar {
+  background: var(--danger);
+}
+.wyrd-record-table-chip {
+  display: inline-block;
+  max-width: 100%;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--declare) 40%, var(--border));
+  border-radius: var(--r);
+  padding: 1px 8px;
+  background: var(--declare-soft);
+  color: var(--declare);
+  font: 11px var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+.wyrd-record-table-openable {
+  cursor: pointer;
+}
+.wyrd-record-table-openable:hover {
+  background: var(--surface-hover);
+}
+.wyrd-record-table-openable:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: -2px;
+}
+.wyrd-record-table-null {
+  color: var(--muted);
+}
+/* The executions table fits a wide region: columns share the width and long values end in an ellipsis. Narrower, it keeps its columns readable and scrolls inside its region. */
+.wyrd-record-table[data-signal='executions'] .wyrd-record-table-grid {
+  table-layout: fixed;
+  min-width: 720px;
+}
+.wyrd-record-table-pin {
+  width: 112px;
+  box-sizing: border-box;
+}
+.wyrd-record-table-pin-verdict {
+  text-align: right;
+}
+.wyrd-record-table-ghead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wyrd-record-table-ghead .wyrd-record-table-tally {
+  margin-left: auto;
+  font-size: 11px;
+}
+.wyrd-record-table-next {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--declare);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-record-table-toggle {
+  width: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.wyrd-record-table-errors,
+.wyrd-record-table-level-error {
+  color: var(--danger);
+}
+.wyrd-record-table-level-warn {
+  color: var(--warn);
+}
+.wyrd-record-table-id {
+  color: var(--declare);
+}
+.wyrd-record-table-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 0;
+  padding: 10px 14px;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.wyrd-record-table-pager {
+  border-top: 1px solid var(--border);
+}
+.wyrd-record-table-pages {
+  display: flex;
+  gap: 12px;
+  margin-left: auto;
+}
+.wyrd-record-table-page,
+.wyrd-record-table-sort {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--declare);
+  font: inherit;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+.wyrd-record-table-sort {
+  color: inherit;
+}
+.wyrd-record-table-sort:hover {
+  color: var(--declare);
+}
+.wyrd-record-table-page:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.wyrd-record-table-live,
+.wyrd-record-table-note {
+  margin: 0;
+  color: var(--muted);
+  font: 12px var(--font-sans);
+}
+.wyrd-record-table-live {
+  display: flex;
+  justify-content: center;
+}
+.wyrd-record-table-resume {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--declare) 40%, var(--border));
+  border-radius: var(--r);
+  padding: 0 10px;
+  background: var(--declare-soft);
+  color: var(--declare);
+  font: 12px var(--font-sans);
+  cursor: pointer;
+}
+.wyrd-record-table-quiet {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.wyrd-record-table-note {
+  color: var(--warn);
+}
+.wyrd-record-table-resume:focus-visible,
+.wyrd-record-table-tool:focus-visible,
+.wyrd-record-table-sort:focus-visible,
+.wyrd-record-table-toggle:focus-visible,
+.wyrd-record-table-pull:focus-visible,
+.wyrd-record-table-next:focus-visible,
+.wyrd-record-table-page:focus-visible,
+.wyrd-record-table-summary:focus-visible,
+.wyrd-record-table-scroll:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 1px;
+}
+/* Authored SQL: the workbench grid. Headings carry the Arrow type, rows their returned position, columns 1px rules. */
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-grid {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-variant-numeric: tabular-nums;
+}
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-head {
+  height: 44px;
+  padding: 0;
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border-soft);
+  background: var(--surface-2);
+  letter-spacing: 0;
+  text-transform: none;
+}
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-cell {
+  max-width: 480px;
+  padding: 0 12px;
+  border-right: 1px solid var(--border-soft);
+}
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-head:last-child,
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-cell:last-child {
+  border-right: 0;
+}
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-row:last-child .wyrd-record-table-cell {
+  border-bottom: 0;
+}
+.wyrd-record-table[data-signal='sql'] .wyrd-record-table-row:hover .wyrd-record-table-cell {
+  background: var(--surface-hover);
+}
+.wyrd-record-table-typed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 44px;
+  padding: 0 12px;
+  color: var(--text);
+  font: 500 12px var(--font-mono);
+}
+.wyrd-record-table-typed:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.wyrd-record-table-head.wyrd-record-table-number .wyrd-record-table-typed {
+  justify-content: flex-end;
+}
+.wyrd-record-table-hn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+}
+.wyrd-record-table-head.wyrd-record-table-number .wyrd-record-table-hn {
+  text-align: right;
+}
+.wyrd-record-table-ht {
+  color: var(--muted);
+  font: 400 10.5px var(--font-mono);
+}
+.wyrd-record-table-arrow {
+  color: var(--muted);
+  visibility: hidden;
+}
+.wyrd-record-table-typed:hover .wyrd-record-table-arrow,
+.wyrd-record-table-head[aria-sort] .wyrd-record-table-arrow {
+  visibility: visible;
+}
+.wyrd-record-table-head[aria-sort] .wyrd-record-table-arrow {
+  color: var(--declare);
+}
+.wyrd-record-table-rn {
+  position: sticky;
+  left: 0;
+  width: 1%;
+  padding: 0 10px;
+  background: var(--surface-2);
+  color: var(--muted);
+  text-align: right;
+}
+.wyrd-record-table-head.wyrd-record-table-rn {
+  z-index: 2;
+}
+.wyrd-record-table-sqlnull {
+  font-style: italic;
+}
+.wyrd-record-table-sqlfoot {
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+}
+.wyrd-record-table-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+}

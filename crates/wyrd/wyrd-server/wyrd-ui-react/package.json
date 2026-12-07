@@ -5,9 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "react-router dev --host 127.0.0.1 --port 3001",
-    "build": "react-router build",
+    "build": "pnpm --filter wyrd-ai-ui build && react-router build",
     "start": "react-router-serve ./build/server/index.js",
-    "check": "react-router typegen && tsc --noEmit"
+    "check": "pnpm --filter wyrd-ai-ui build && react-router typegen && tsc --noEmit"
   },
   "dependencies": {
     "@dagrejs/dagre": "^3.1.4",
@@ -32,6 +32,7 @@
     "remark-gfm": "^4.0.1",
     "tailwind-merge": "^3.3.0",
     "wyrd-ai": "link:../../../../sdks/wyrd-sdk-ts/wyrd",
+    "wyrd-ai-ui": "workspace:*",
     "zod": "4.5.4"
   },
   "devDependencies": {

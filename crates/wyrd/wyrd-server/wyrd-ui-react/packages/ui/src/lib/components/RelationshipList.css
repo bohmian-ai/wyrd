@@ -1,0 +1,54 @@
+.wyrd-relationship-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.wyrd-relationship-list-item + .wyrd-relationship-list-item {
+  border-top: 1px solid var(--border-soft);
+}
+.wyrd-relationship-list-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  border: 0;
+  padding: 8px 16px;
+  background: none;
+  color: var(--text);
+  font: 12px var(--font-mono);
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+}
+.wyrd-relationship-list-row:hover {
+  background: var(--surface-2);
+}
+.wyrd-relationship-list-row:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: -2px;
+}
+.wyrd-relationship-list-edge {
+  flex: 0 0 96px;
+  color: var(--muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+.wyrd-relationship-list-kind {
+  border: 1px solid var(--selected-border);
+  border-radius: var(--r);
+  padding: 1px 6px;
+  background: var(--declare-soft);
+  color: color-mix(in srgb, var(--declare) 45%, var(--text));
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.wyrd-relationship-list-next {
+  margin: 9px 16px;
+}
+.wyrd-relationship-list-ref {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

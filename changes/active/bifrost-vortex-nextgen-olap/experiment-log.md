@@ -448,3 +448,23 @@
   - **Lesson (`E1.5` Arrow IPC accounting):** `RecordBatch::get_array_memory_size()` sums `buf.capacity()` per buffer without deduplicating shared zero-copy parent `Bytes` allocations. In LZ4 Arrow IPC streams, incompressible buffers (`raw_uncompressed == -1`) slice the single `wire_len` frame, causing a 4 MiB 105-column frame to report `234 MiB` (`~60×` overcount). Counting exact logical `buf.len()` (`batch_buffer_bytes`) and reserving `decoded_bytes + wire_len` bounds resident RAM soundly without false `413`s.
   - **Artifacts:** `results/E1.5/{result.json,summary.md}`, `results/ledger.jsonl`, saved state `clickbench-state-100-e15`.
 - **Next:** **`E2a`** (Vortex `v5` file-scoped lexicographically sorted front-coded Zstd-3 dicts + `rank_remap` + `lengths: BitPacked<u16>` + sorted-dict binary-search `Eq`/`NotEq` pruning/rewrite in `vortex`, targeting `<= 10–11 GB` on disk).
+
+---
+
+## `E2a` — Pre-Registration: Vortex `v5` File-Scoped Sorted Front-Coded Zstd-3 Dicts + Binary-Search `Eq`/`NotEq` Pruning
+
+- **Hypothesis:** Replacing per-block `OnPair`/`FSST` string dicts and non-compact fallback compression on `parallel_encode == true` paths (Bulk Load & Forge) with file-scoped lexicographically sorted front-coded Zstd-3 dictionaries (`vortex.sorted_dict` in `WYRD_2026_11_0`, with `rank_remap: BitPacked<u32>`, `lengths: BitPacked<u16>` + sparse `u32` overflow, probe/mid-file auto-abort, `MemoryPool` tracking, and `BtrBlocksCompressorBuilder::from_session().with_compact().exclude_schemes(...)` enabling `Pco`) plus V1/V2 binary-search `Eq`/`NotEq` pruning & code-equality rewrite will shrink 100M ClickBench live == total disk footprint from **`11.59 GiB` (`12.45 GB`) → `<= 10–11 GB` (target `~8.0–9.5 GB`)**, keep load time **`<= 120 s`**, accelerate `Eq`/`NotEq` string queries (`Q01`, `Q19`, `Q20`, `Q36–Q42`), and pass `43/43 --verify` with zero Scribe streaming changes.
+- **Base Commit:** `wyrd-vortex@a045ff9b9c` (`vortex@8a392dc0ef20`, `datafusion@2d7d592bf`)
+- **Falsification Criterion:** Total disk footprint `> 11.0 GB`, load time `> 120 s`, or any `--verify` / `verify:bifrost` failure triggers Rule #8 per-column size / `samply` diagnosis before advancing to `E2b`.
+- **Status:** **KEPT (`wyrd-vortex@9a9c1d745`, `vortex@8b3a2c9b6`, `datafusion@2d7d592bf`)**
+- **Measured 100M ClickBench (`20261207t154318357z`, `clickbench-state-100-e2a`, `tuned = false`, 43/43 `--verify` PASS, `99,997,497` post-query `COUNT(*)` verified):**
+  - **Load time:** **`114.98 s`** (`869,675 rows/s`, under `<= 120 s` target)
+  - **Live Vortex == Total Disk:** **`10.60 GiB`** (`11,382,512,508 B` live / `11,382,616,686 B` total, **6 optimal files**, `0 B` dead data — down `-0.99 GiB` from `E1.5` `11.59 GiB`, down `-13.14 GiB` from `v4b` `23.74 GiB` total)
+  - **Best-Hot (43/43):** `24.43 s` (geomean `158.7 ms`; Cold `28.86 s`). Non-string / `Eq`-pruned queries stay fast (`Q00: 0.9 ms`, `Q01: 6.3 ms`, `Q06: 0.5 ms`, `Q19: 23.5 ms`, `Q32: 599.5 ms`, `Q40–Q42: 9.4–13.4 ms`); the remaining time is concentrated in pre-`E2b` `LIKE` (`Q20–Q23 = 6.88 s`) and pre-`E3` eager `decode_all_to_varbinview` on `Q27/Q28/Q33/Q34` (`9.92 s`).
+- **Root-Cause Lessons (`E2a` Neon Audit):**
+  1. Single-flight `parking_lot::Mutex` + `OnceLock` on `SortedDictPlanCache` eliminated 16× concurrent Zstd-3 decode stampedes.
+  2. `vortex-scan::execution::filter::try_metadata_pruning_plan` needed a `Concat` branch (with lazy unselected-chunk preservation) so `SortedDictPrunePlan` fires on rolled `Chunked([SortedDict_0..N])` layouts.
+  3. Rolling `SortedDict` at `160 MiB` (flushing & dropping each rolled builder eagerly at `seq_id.descend()`) keeps high-reuse string columns 100% dictionary-encoded and avoids `vortex.string.zstd` -> `ArrowFallback` -> `StrArena` 2× doubling OOMs on `Q28`; aliasing compacted `values` in `dict_eval.rs` eliminated redundant full-dict retention.
+  4. Real `vortex-file` / `BifrostVortexWriter` integration tests (never `TestSegments`-only) and Gate 2a/2b mini-bench profile evidence attached to every Gate 3 Codex review are now mandatory.
+- **Artifacts:** `results/E2a/{result.json,summary.md}`, `results/ledger.jsonl`, saved state `clickbench-state-100-e2a`.
+- **Next:** **`E2b`** (Automatic adaptive trigram bitmaps on `Utf8` `SortedDict` with incremental `MemoryPool` charging, early abandonment, `2%` cap, and V1/V2 `LIKE`/`NOT LIKE` pruning + block-selective eval, followed by L1 Checkpoint #1 `benchmark:l1:bifrost-writes`).

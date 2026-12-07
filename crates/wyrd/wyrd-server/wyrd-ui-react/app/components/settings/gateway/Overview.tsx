@@ -1,5 +1,5 @@
-import { useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router';
+import { useEffect, useMemo, useState } from 'react';
+import { Link, useFetcher, useLocation, useNavigate } from 'react-router';
 import { DEFAULT_RANGE, RANGES, fmtClock, fmtCompact, fmtDay, fmtInt, fmtMoney, fmtPct, fmtSeconds, fmtWhen, type ModelKey, type RangeKey } from '$lib/gateway';
 import { Seg } from '~/components/observe/Console';
 import { CONTROL, DataTable, LINK, MONO, NUM, TD } from '~/components/repositories/parts';
@@ -8,9 +8,13 @@ import { Refusal } from '~/components/settings/Refusal';
 import { SeriesChart } from '~/components/settings/SeriesChart';
 import { KeyValueList, MetricCard, Notice, Section, Select, cn } from '~/components/ui/primitives';
 import type { GatewayData } from '~/routes/tenant-settings-gateway';
+import type { loader as modelsLoader } from '~/routes/tenant-settings-gateway-models';
 import { More } from './More';
 
 type Data = Extract<GatewayData, { tab: 'overview' }>;
+
+/** What one model-table page was read for: the frozen window, the deployment and the cursor, as the URL spells them. */
+export const modelsKey = (search: URLSearchParams) => ['range', 'at', 'deployment', 'after', 'before'].map((name) => search.get(name) ?? '').join('\n');
 
 const TOKENS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens'] as const;
 const seconds = (value: number) => fmtSeconds(value);
@@ -38,11 +42,26 @@ function Failed({ problem, what, testid }: { problem: { code: string; status?: n
  * and known cost per deployment and model. Token kinds stay in their own
  * columns and costs in their own currency; unpriced calls are counted, and
  * their cost is unknown rather than zero. Each panel is its own read and
- * fails on its own. Call recording health is the answering server's own,
+ * fails on its own. Previous and Next models change only the URL's cursor:
+ * the page's loader stays, and the table reads that one page from the
+ * `gateway/models` route, showing the last page dimmed until it settles.
+ * Call recording health is the answering server's own,
  * from its Overview view.
  */
 export function Overview({ data, here, to }: { data: Data; here: (change: Record<string, string | null>) => string; to: (path: string, params?: Record<string, string>) => string }) {
   const navigate = useNavigate();
+  const location = useLocation();
+  const paging = useFetcher<typeof modelsLoader>();
+  const loadPage = paging.load;
+  const urlKey = modelsKey(new URLSearchParams(location.search));
+  useEffect(() => {
+    // The key names every search param the model page reads, so the search is as current as the key.
+    if (urlKey !== data.modelsKey) void loadPage(`${to('gateway/models')}${location.search}`);
+  }, [urlKey, data.modelsKey]);
+  /** The model page the URL names: the page loader's, or the one paging read; absent while that is read. */
+  const settled = urlKey === data.modelsKey ? data.models : paging.data?.key === urlKey ? paging.data.models : undefined;
+  /** While the URL's page is read, the last one shown stays, dimmed. */
+  const table = settled ?? paging.data?.models ?? data.models;
   const listed = 'problem' in data.view ? null : data.view;
   /** The deployment names More appended to the view's first page, until the view is read again. */
   const [appended, setAppended] = useState<{ on: unknown; names: string[]; next: string | null } | null>(null);
@@ -86,7 +105,7 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
   const page = (side: 'after' | 'before', model: ModelKey) => here({ after: null, before: null, [side]: JSON.stringify(model) });
   const tiles = data.tiles.value;
   const costs = data.costs.value;
-  const models = data.models.value;
+  const models = table.value;
   const r = listed.recording;
   const names = data.deployment && !paged.names.includes(data.deployment) ? [...paged.names, data.deployment] : paged.names;
 
@@ -159,7 +178,7 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
 
       <Section padded={false} title="By deployment and model" description={RANGES[range].label}>
         {models ? (
-          <>
+          <div aria-busy={settled ? undefined : true} className={settled ? undefined : 'opacity-60'} data-testid="models">
             {(models.tokens || models.costs) && (
               <div className="p-4">
                 <Failed problem={models.tokens ?? models.costs} what={models.tokens ? 'Token totals are' : 'Model costs are'} testid="enrichment-problem" />
@@ -256,10 +275,10 @@ export function Overview({ data, here, to }: { data: Data; here: (change: Record
                 )}
               </div>
             )}
-          </>
+          </div>
         ) : (
           <div className="p-4">
-            <Failed problem={data.models.problem} what="Models are" testid="models-problem" />
+            <Failed problem={table.problem} what="Models are" testid="models-problem" />
           </div>
         )}
       </Section>

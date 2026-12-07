@@ -11,10 +11,8 @@ import {
   fallbackOf,
   frozenWindow,
   limitsOf,
-  loadModels,
   loadPanels,
   loadUnpricedMonth,
-  modelCursor,
   modelRef,
   rangeOf,
   tabOf,
@@ -23,7 +21,6 @@ import {
   type Section,
   type Tab,
 } from '$lib/gateway';
-import { readCursor } from '$lib/repositories-host';
 import { call, read, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
@@ -34,6 +31,8 @@ import { Deployments } from '~/components/settings/gateway/Deployments';
 import { Overview } from '~/components/settings/gateway/Overview';
 import { Pricing } from '~/components/settings/gateway/Pricing';
 import { PageHeader, Tabs } from '~/components/ui/primitives';
+import { exceptParams } from '~/lib/revalidate';
+import { modelsPage } from '~/server/gateway';
 import { requireTenantSession, tenantAction } from '~/server/session';
 
 const GOVERNANCE = '/admin/gateway/governance-policy';
@@ -94,7 +93,9 @@ const panel = <T,>(reading: Promise<Read<T>>): Promise<Read<T>> => reading.catch
  * page of its model table, all over the one window the URL's `at` froze;
  * without one this resolves it from the clock and redirects to it with the
  * model cursor dropped, so a range, deployment or refresh link resolves a new
- * window for every panel and the table alike. Controls adds the names its
+ * window for every panel and the table alike. Paging the table keeps `at`
+ * and reruns none of this: `shouldRevalidate` holds this loader, and Overview
+ * reads the page from the `gateway/models` route. Controls adds the names its
  * selects offer and one count of this month's unpriced calls, and reads Role
  * pages itself, through the Settings Role picker route.
  */
@@ -117,20 +118,17 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     }
     // The deployment filter is a bound parameter; a name no deployment has matches no call.
     const deployment = url.searchParams.get('deployment') || null;
-    const after = modelCursor(readCursor(url.searchParams, 'after'));
-    const before = after ? null : modelCursor(readCursor(url.searchParams, 'before'));
     const panels = loadPanels(executor(), range, window, deployment, request.signal);
-    // ponytail: every read settles before the page renders, and paging the model table re-reads the range panels.
-    // Split the panels into a layout route and stream them with <Await> if either cost shows.
-    const [overview, models, tiles, costs, outcomes, latency] = await Promise.all([
+    // ponytail: every read settles before the page renders. Stream the panels with <Await> if that cost shows.
+    const [overview, page, tiles, costs, outcomes, latency] = await Promise.all([
       settle(read<CardTypes.GatewayOverviewView>(session, '/admin/gateway/views/overview')),
-      panel(loadModels(executor(), window, deployment, after ? { after } : before ? { before } : null, request.signal)),
+      modelsPage(session, window, url, request.signal),
       panel(panels.tiles),
       panel(panels.costs),
       panel(panels.outcomes),
       panel(panels.latency),
     ]);
-    return { ...shown, tab: 'overview' as const, range, deployment, view: overview, models, tiles, costs, outcomes, latency };
+    return { ...shown, tab: 'overview' as const, range, deployment, view: overview, models: page.models, modelsKey: page.key, tiles, costs, outcomes, latency };
   }
   if (tab === 'deployments') return { ...shown, tab: 'deployments' as const, view: await view<CardTypes.GatewayDeploymentsView>(session, tab, url, ['after']) };
   if (tab === 'controls') {
@@ -172,8 +170,14 @@ export type GatewayActed = {
   more?: { list: List; items: unknown[]; next: string | null };
 };
 
-/** Every save answers what it stored and every More its page, each applied in place: no form reloads this page. */
-export const shouldRevalidate = ({ formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) => !formMethod && defaultShouldRevalidate;
+const exceptModelPage = exceptParams('after', 'before');
+/**
+ * Every save answers what it stored and every More its page, each applied in place: no form reloads this page.
+ * On Overview a navigation that changes only the model cursor reloads nothing either: the table reads its own page.
+ * The other tabs page their administration view by `after`, so they keep the default.
+ */
+export const shouldRevalidate = (args: ShouldRevalidateFunctionArgs) =>
+  !args.formMethod && (tabOf(args.nextUrl.searchParams.get('tab')) === 'overview' ? exceptModelPage(args) : args.defaultShouldRevalidate);
 
 /** The submitted draft section; a malformed form is a validation refusal. */
 function submitted<K extends keyof Draft>(form: FormData, key: K): Draft[K] {

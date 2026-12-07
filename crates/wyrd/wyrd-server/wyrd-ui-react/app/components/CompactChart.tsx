@@ -1,7 +1,8 @@
 import { useMemo } from 'react';
 import type { EChartsOption } from 'echarts';
 import type { ChartProps } from 'wyrd-ai-ui/loaders';
-import { timeSeries } from 'wyrd-ai-ui/plot';
+import { fmtNumber } from 'wyrd-ai-ui/format';
+import { recordedSeries, timeSeries } from 'wyrd-ai-ui/plot';
 import { EChart } from './EChart';
 import { getChartPalette, resolveColorToken, SERIES_CSS_VARS } from '~/lib/chartTheme';
 
@@ -22,6 +23,8 @@ interface CompactChartProps {
   onRangeSelect?: (range: { from: string; to: string }) => void;
   /** Name each series under the plot, in its colour token, when there are several; the key takes its height from the plot. */
   legend?: boolean;
+  /** Key the series by these typed identity columns, one line per recorded identity, instead of by `input.series`. */
+  identity?: readonly string[];
 }
 
 /** The height one row of the series key takes from a plot, in CSS px. */
@@ -45,6 +48,7 @@ export function WyrdChart({
   shown,
   onRangeSelect,
   legend = false,
+  identity,
 }: CompactChartProps) {
   const palette = getChartPalette(themeMode);
   const input = chart.input;
@@ -54,7 +58,7 @@ export function WyrdChart({
     if (chart.result.state !== 'populated' || input.type !== 'timeseries') {
       return { lines: [], xMin: undefined as number | undefined, xMax: undefined as number | undefined, labels: [] as string[] };
     }
-    const ts = timeSeries(chart.result.data, input.x, input.y, input.series);
+    const ts = identity ? recordedSeries(chart.result.data, input.x, input.y[0], identity) : timeSeries(chart.result.data, input.x, input.y, input.series);
     const allXs = [...new Set(ts.flatMap((l) => l.points.map((p) => p.x)))].sort((a, b) => a - b);
 
     const range = input.range && 'from' in input.range ? input.range : undefined;
@@ -70,17 +74,22 @@ export function WyrdChart({
         : allXs.slice(0, 4).map(fmt);
 
     return { lines: ts, xMin: min, xMax: max, labels: tickLabels };
-  }, [chart, input]);
+  }, [chart, input, identity]);
 
   const option = useMemo<EChartsOption>(() => {
     const series = lines.flatMap((line, idx) => {
       if (shown && !shown.has(line.key)) return [];
       const token = colors[line.label] ?? SERIES_CSS_VARS[idx % SERIES_CSS_VARS.length];
       const color = resolveColorToken(token, palette);
-      const data = line.points.map((p) => [p.x, p.y]);
+      const data = line.points.map((p) => ({ value: [p.x, p.y], text: p.text }));
+      // A point's own text, such as a histogram's `>= bound`, replaces the bare number in the tooltip; ECharts escapes it.
+      const tooltip = line.points.some((p) => p.text !== undefined)
+        ? { valueFormatter: (value: unknown, at: number) => line.points[at]?.text ?? fmtNumber(Number(value)) }
+        : undefined;
       if (stacked) {
         return {
           name: line.label,
+          tooltip,
           type: 'bar' as const,
           stack: 'total',
           barMaxWidth: 6,
@@ -94,6 +103,7 @@ export function WyrdChart({
       }
       return {
         name: line.label,
+        tooltip,
         type: 'line' as const,
         showSymbol: line.points.length <= 24,
         symbolSize: 4,

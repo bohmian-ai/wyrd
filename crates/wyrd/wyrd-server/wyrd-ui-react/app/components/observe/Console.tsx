@@ -23,7 +23,7 @@ const SIGNALS = [
 /**
  * The 58px Observe bar: the breadcrumb, then one tab per signal. `trail`
  * follows "Observe" and `current` marks the open tab. `links` replaces the
- * Logs and Traces hrefs, so a page can carry its range and selection across.
+ * Logs, Metrics and Traces hrefs, so a page can carry its range across.
  */
 export function ObserveTop({
   base,
@@ -36,11 +36,12 @@ export function ObserveTop({
   tenant: string;
   current: (typeof SIGNALS)[number][0];
   trail: ReactNode;
-  links?: { logs?: string; traces?: string };
+  links?: { logs?: string; metrics?: string; traces?: string };
 }) {
-  const hrefs: Record<string, string | undefined> = {
+  const hrefs: Record<(typeof SIGNALS)[number][0], string> = {
     overview: `${base}/observe/overview`,
     logs: `${base}/observe?signal=logs`,
+    metrics: `${base}/observe?signal=metrics`,
     traces: `${base}/observe`,
     browser: `${base}/rum`,
     dashboards: `${base}/observe/dashboards`,
@@ -52,29 +53,20 @@ export function ObserveTop({
         <span>{tenant}</span> / <Link to={`${base}/observe/overview`}>Observe</Link> / {trail}
       </p>
       <nav className="flex self-stretch overflow-x-auto" aria-label="Signal">
-        {SIGNALS.map(([id, label]) => {
-          const href = hrefs[id];
-          const tab = 'flex items-center whitespace-nowrap px-3.5 text-[13px] font-medium no-underline';
-          return href ? (
-            <Link
-              key={id}
-              to={href}
-              aria-current={id === current ? 'page' : undefined}
-              className={cn(
-                tab,
-                'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--declare)]',
-                id === current ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]' : 'text-[var(--muted)] hover:text-[var(--text)]'
-              )}
-            >
-              {label}
-            </Link>
-          ) : (
-            // Metrics has no page in this UI yet; the tab says so instead of opening Traces.
-            <span key={id} title={`${label} is not available in this UI yet`} className={cn(tab, 'text-[var(--muted)] opacity-55')}>
-              {label}
-            </span>
-          );
-        })}
+        {SIGNALS.map(([id, label]) => (
+          <Link
+            key={id}
+            to={hrefs[id]}
+            aria-current={id === current ? 'page' : undefined}
+            className={cn(
+              'flex items-center whitespace-nowrap px-3.5 text-[13px] font-medium no-underline',
+              'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--declare)]',
+              id === current ? 'text-[var(--text)] shadow-[inset_0_-2px_0_var(--declare)]' : 'text-[var(--muted)] hover:text-[var(--text)]'
+            )}
+          >
+            {label}
+          </Link>
+        ))}
       </nav>
     </header>
   );

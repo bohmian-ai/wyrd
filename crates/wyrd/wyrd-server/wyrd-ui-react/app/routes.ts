@@ -52,6 +52,8 @@ export default [
       route('integrations/github/connection', 'routes/tenant-settings-github-connection.tsx'),
       route('secrets', 'routes/tenant-settings-secrets.tsx'),
       route('gateway', 'routes/tenant-settings-gateway.tsx'),
+      // A resource route: Overview's model table reads its pages here, and only this loader answers.
+      route('gateway/models', 'routes/tenant-settings-gateway-models.tsx'),
       route('usage', 'routes/tenant-settings-usage.tsx'),
       route('expiration', 'routes/tenant-settings-expiration.tsx'),
     ]),

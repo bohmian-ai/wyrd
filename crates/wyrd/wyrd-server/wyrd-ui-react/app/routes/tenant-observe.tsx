@@ -7,6 +7,7 @@ import {
   cellText,
   columnLabel,
   inputProblem,
+  loadMetric,
   loadPanel,
   resolveRange,
   spanTree,
@@ -46,6 +47,7 @@ import { LiveRecordTable } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
 import { ObserveTop } from '~/components/observe/Console';
+import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { Badge, cn } from '~/components/ui/primitives';
 import { exceptSpanSelection } from '~/lib/revalidate';
 import type { loader as spanLoader } from './tenant-observe-span';
@@ -65,9 +67,8 @@ const LEVELS = {
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const rawState = readState(url.searchParams);
-  const signal = rawState.signal === 'logs' ? 'logs' : 'traces';
-  const listState = closed({ ...rawState, signal });
+  const listState = closed(readState(url.searchParams));
+  const signal = listState.signal;
   const applied = RangeSchema.safeParse(appliedRange(listState));
   if (!applied.success) {
     return {
@@ -76,6 +77,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       range: undefined,
       problem: inputProblem('Observe', applied.error.issues[0]),
       list: undefined,
+      series: undefined,
       support: undefined,
       facets: undefined,
       waterfall: undefined,
@@ -101,6 +103,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       range,
       problem: rail,
       list: undefined,
+      series: undefined,
       support: undefined,
       facets: undefined,
       waterfall: undefined,
@@ -118,6 +121,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       range,
       problem: listed,
       list: undefined,
+      series: undefined,
       support: undefined,
       facets: undefined,
       waterfall: undefined,
@@ -133,9 +137,11 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const allowedFacets = FACETS[listSignal(listState)] ?? [];
   // Load default top 2 facets on Logs so the filter rail is immediately useful, plus any user-opened facets.
   const defaultFacets = signal === 'logs' ? ['severity_text', 'service_name'] : [];
-  const activeFacets = [...new Set([...defaultFacets, ...openFacetsParam])].filter((c) =>
-    (allowedFacets as readonly string[]).includes(c),
-  );
+  // Metrics counts no facet here: its explorer reads a Service or Card choice when the reader opens it.
+  const metrics = signal === 'metrics';
+  const activeFacets = metrics
+    ? []
+    : [...new Set([...defaultFacets, ...openFacetsParam])].filter((c) => (allowedFacets as readonly string[]).includes(c));
 
   let parsedLog: unknown = undefined;
   if (logParam) {
@@ -146,9 +152,11 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     }
   }
 
-  const [list, support, facets, waterfall, logRecord] = await Promise.all([
-    loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>,
-    observeSupport(listState, rail.input as FacetRailInput, context),
+  // Metrics reads the selected metric's series, and its recorded points only while their inspector is open;
+  // its explorer reads the metric names itself, so choosing a calculation never reads them again.
+  const [list, support, facets, waterfall, logRecord, series] = await Promise.all([
+    !metrics || listState.points ? (loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>) : undefined,
+    metrics ? undefined : observeSupport(listState, rail.input as FacetRailInput, context),
     activeFacets.length > 0
       ? (loadPanel('FacetRail', { ...(rail.input as FacetRailInput), facets: activeFacets }, context) as Promise<FacetRailProps>)
       : undefined,
@@ -160,6 +168,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     logParam
       ? (loadPanel('RecordDetail', { log: parsedLog }, context) as Promise<RecordDetailProps | Problem>)
       : undefined,
+    inputs.series ? loadMetric(inputs.series, context) : undefined,
   ]);
 
   let spanRecord: RecordDetailProps | Problem | undefined = logRecord;
@@ -182,6 +191,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     range,
     problem: undefined,
     list,
+    series,
     support,
     facets,
     activeFacets,
@@ -226,6 +236,7 @@ export default function TenantObserve() {
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
   const isLogs = current.signal === 'logs';
+  const label = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' }[current.signal];
   const boardFacets = FACETS[listSignal(current)] ?? [];
   const activeFacets = data.activeFacets ?? [];
 
@@ -265,8 +276,8 @@ export default function TenantObserve() {
     go(zoomed(current, centre - half, centre + half));
   };
 
-  /** The other signal over this range, with the list choices that belong to this one cleared. */
-  const signalHref = (sig: 'logs' | 'traces') =>
+  /** Another signal over this range, with the list and metric choices that belong to this one cleared. */
+  const signalHref = (sig: ObserveState['signal']) =>
     `${base}/observe?${writeState({
       ...closed(current),
       signal: sig,
@@ -275,6 +286,12 @@ export default function TenantObserve() {
       group: undefined,
       columns: undefined,
       sort: undefined,
+      page: undefined,
+      agg: undefined,
+      by: undefined,
+      apart: undefined,
+      view: undefined,
+      points: false,
     }).toString()}`;
 
   const openTrace = (traceId: string, spanId?: string) => {
@@ -421,13 +438,13 @@ export default function TenantObserve() {
   return (
     <div>
       {/* 58px Top Bar — 1:1 with Svelte observe/+layout.svelte */}
-      <h1 className="sr-only">Observe · {isLogs ? 'Logs' : 'Traces'}</h1>
+      <h1 className="sr-only">Observe · {label}</h1>
       <ObserveTop
         base={base}
         tenant={data.tenantKey}
-        current={isLogs ? 'logs' : 'traces'}
-        trail={<strong>{isLogs ? 'Logs' : 'Traces'}</strong>}
-        links={{ logs: signalHref('logs'), traces: signalHref('traces') }}
+        current={current.signal}
+        trail={<strong>{label}</strong>}
+        links={{ logs: signalHref('logs'), metrics: signalHref('metrics'), traces: signalHref('traces') }}
       />
 
       <div className="flex flex-col gap-4 px-6 py-4 pb-6">
@@ -538,6 +555,8 @@ export default function TenantObserve() {
           <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger)]">
             {data.problem.title}: {data.problem.detail}
           </div>
+        ) : current.signal === 'metrics' && data.range ? (
+          <MetricsExplorer base={base} state={current} range={data.range} series={data.series} points={data.list} href={buildUrl} go={(next) => void go(next)} />
         ) : isLogs ? (
           <>
             {/* Logs Severity Timeline */}

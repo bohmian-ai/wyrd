@@ -1,8 +1,20 @@
 import type { LoaderFunctionArgs } from 'react-router';
-import { AbsoluteRangeSchema, inputProblem, loadMetric, loadMetricCadence, loadMetricKeys, loadMetricNames, validatePanel, type FacetRailInput } from 'wyrd-ai-ui/loaders';
+import {
+  AbsoluteRangeSchema,
+  inputProblem,
+  loadMetric,
+  loadMetricCadence,
+  loadMetricKeys,
+  loadMetricNames,
+  loadPanel,
+  validatePanel,
+  type FacetRailInput,
+  type FacetRailProps,
+  type Problem,
+} from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { untilDeparted } from '$lib/server/support';
-import { listInputs, readState } from '$lib/observe-host';
+import { FACETS, listInputs, readState } from '$lib/observe-host';
 import { refuse, requireApiSession } from '~/server/session';
 
 /**
@@ -11,7 +23,9 @@ import { refuse, requireApiSession } from '~/server/session';
  * with the page's resolved `from`/`to` and the search `q`, so the rail reads
  * the same range, WHERE and predicate as the view without reloading it. The
  * WHERE passes the facet rail's catalog schema first, so only the signal's
- * columns reach the SQL. With `keys`, it answers the selected metric's
+ * columns reach the SQL. With `facet=<column>`, it answers that one Service
+ * or Card choice's values over the same population, read only when the
+ * reader opens the choice. With `keys`, it answers the selected metric's
  * group-by keys instead. A cumulative timeline refines through two more
  * modes: `cadence` measures its export cadence with at most two probes, and
  * `chart=<seconds>` reads the selected chart alone at that cadence. Neither
@@ -33,6 +47,12 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const { where, where_sql } = rail.input as FacetRailInput;
   return untilDeparted({ request }, async (signal) => {
     const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range: range.data, signal };
+    const facet = search.get('facet');
+    if (facet !== null) {
+      if (!(FACETS.metrics as readonly string[]).includes(facet)) return refuse(inputProblem('Metrics', { path: ['facet'], message: `must be one of ${FACETS.metrics.join(', ')}` }));
+      const counted = (await loadPanel('FacetRail', { ...(rail.input as FacetRailInput), facets: [facet] }, context)) as FacetRailProps | Problem;
+      return 'code' in counted ? refuse(counted) : Response.json(counted);
+    }
     const mode = ['keys', 'cadence', 'chart'].find((each) => search.has(each));
     if (!mode) {
       const loaded = await loadMetricNames({ where, where_sql, search: q }, context);

@@ -249,7 +249,8 @@ pub struct VortexWriterOptions<'a> {
 /// Bulk ingest and Forge compaction create one `Arc<SharedOnPairParsers>` per
 /// job and pass it to every [`BifrostVortexWriter`] opened during that job.
 /// The first non-empty UTF-8 chunk compressed for each column (or an explicit
-/// [`Self::train_from_batch`] / [`Self::pretrain_column`] call) trains one
+/// [`Self::train_from_batches`] / [`Self::train_from_batch`] /
+/// [`Self::pretrain_column`] call) trains one
 /// parser on up to [`SHARED_ONPAIR_TRAINING_BYTES`] (`256 KiB`) of non-empty
 /// string bytes; every subsequent `Dict(OnPair)` chunk, `DictStrategy` probe,
 /// compressible fallback chunk, partition writer, and rolled output file reuses
@@ -336,29 +337,88 @@ impl SharedOnPairParsers {
     /// Columns that are already trained or that contain only nulls/empty
     /// strings in `batch` are left unchanged.
     pub fn train_from_batch(&self, batch: &RecordBatch) {
-        use arrow::array::{GenericStringArray, StringViewArray};
+        self.train_from_batches(std::slice::from_ref(batch));
+    }
 
-        /// Collects non-empty UTF-8 slices from `values` up to
-        /// [`SHARED_ONPAIR_TRAINING_BYTES`] for one-shot OnPair parser training.
-        fn collect_utf8_samples<'a>(
-            values: impl Iterator<Item = Option<&'a str>>,
-        ) -> Vec<&'a [u8]> {
-            let mut samples: Vec<&'a [u8]> = Vec::new();
-            let mut sampled_bytes: usize = 0;
-            for value in values.flatten() {
-                let bytes = value.as_bytes();
-                if !bytes.is_empty() {
-                    samples.push(bytes);
-                    sampled_bytes = sampled_bytes.saturating_add(bytes.len());
-                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
-                        break;
-                    }
-                }
+    /// Pre-trains any untrained top-level `Utf8`, `LargeUtf8`, or `Utf8View`
+    /// columns across `batches` using stratified per-batch byte quotas up to
+    /// [`SHARED_ONPAIR_TRAINING_BYTES`] of non-empty string bytes per column.
+    ///
+    /// Each batch is sampled with a stride across its row range so within-batch
+    /// skew is represented, and each sampled string is clamped on a UTF-8
+    /// character boundary to the remaining per-batch quota
+    /// `(SHARED_ONPAIR_TRAINING_BYTES / batches.len().max(1)).max(1024)` and
+    /// total [`SHARED_ONPAIR_TRAINING_BYTES`] budget so neither a skewed
+    /// leading batch nor a single oversized string can starve later batches.
+    /// Columns that are already trained or that contain only nulls/empty
+    /// strings across `batches` are left unchanged.
+    pub fn train_from_batches(&self, batches: &[RecordBatch]) {
+        use arrow::array::{Array as _, GenericStringArray, StringViewArray};
+
+        /// Target number of evenly spaced row positions visited per strided
+        /// pass within a single batch.
+        const STRIDE_TARGET_SAMPLES: usize = 128;
+
+        /// Returns the longest UTF-8 prefix of `value` whose byte length is at
+        /// most `max_bytes`.
+        fn clamp_utf8_prefix(value: &str, max_bytes: usize) -> &str {
+            if value.len() <= max_bytes {
+                return value;
             }
-            samples
+            let mut end = max_bytes;
+            while end > 0 && !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            &value[..end]
         }
 
-        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        /// Appends non-empty UTF-8 slices from a batch column of length `len`
+        /// into `samples` using strided passes across `[0..len)` until `budget`
+        /// bytes have been collected, clamping each sample on a UTF-8 character
+        /// boundary to the remaining budget. Returns the total bytes added.
+        fn collect_strided_utf8_samples_into<'a>(
+            len: usize,
+            get_value: impl Fn(usize) -> Option<&'a str>,
+            budget: usize,
+            samples: &mut Vec<&'a [u8]>,
+        ) -> usize {
+            if len == 0 || budget == 0 {
+                return 0;
+            }
+            let step = (len / STRIDE_TARGET_SAMPLES).max(1);
+            let mut collected: usize = 0;
+            for offset in 0..step {
+                let mut idx = offset;
+                while idx < len {
+                    let remaining = budget.saturating_sub(collected);
+                    if remaining == 0 {
+                        return collected;
+                    }
+                    if let Some(value) = get_value(idx)
+                        && !value.is_empty()
+                    {
+                        let clamped = clamp_utf8_prefix(value, remaining);
+                        if clamped.is_empty() {
+                            // Remaining budget is smaller than this char's
+                            // UTF-8 byte length; stop rather than scanning.
+                            return collected;
+                        }
+                        samples.push(clamped.as_bytes());
+                        collected = collected.saturating_add(clamped.len());
+                    }
+                    idx += step;
+                }
+            }
+            collected
+        }
+
+        let Some(first) = batches.first() else {
+            return;
+        };
+        let per_batch_quota = (SHARED_ONPAIR_TRAINING_BYTES / batches.len().max(1)).max(1024);
+        let schema = first.schema();
+
+        for (col_idx, field) in schema.fields().iter().enumerate() {
             if !matches!(
                 field.data_type(),
                 DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -369,23 +429,65 @@ impl SharedOnPairParsers {
                 continue;
             }
 
-            let samples = match field.data_type() {
-                DataType::Utf8 => column
-                    .as_any()
-                    .downcast_ref::<GenericStringArray<i32>>()
-                    .map(|arr| collect_utf8_samples(arr.iter())),
-                DataType::LargeUtf8 => column
-                    .as_any()
-                    .downcast_ref::<GenericStringArray<i64>>()
-                    .map(|arr| collect_utf8_samples(arr.iter())),
-                DataType::Utf8View => column
-                    .as_any()
-                    .downcast_ref::<StringViewArray>()
-                    .map(|arr| collect_utf8_samples(arr.iter())),
-                _ => None,
-            };
+            let mut samples: Vec<&[u8]> = Vec::new();
+            let mut total_bytes: usize = 0;
+            for batch in batches {
+                if total_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                    break;
+                }
+                let column = if batch.num_columns() > col_idx
+                    && batch.schema().field(col_idx).name() == field.name()
+                {
+                    Some(batch.column(col_idx))
+                } else {
+                    batch.column_by_name(field.name())
+                };
+                let Some(column) = column else {
+                    continue;
+                };
+                let batch_budget =
+                    per_batch_quota.min(SHARED_ONPAIR_TRAINING_BYTES.saturating_sub(total_bytes));
+                let added =
+                    match column.data_type() {
+                        DataType::Utf8 => column
+                            .as_any()
+                            .downcast_ref::<GenericStringArray<i32>>()
+                            .map_or(0, |arr| {
+                                collect_strided_utf8_samples_into(
+                                    arr.len(),
+                                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                                    batch_budget,
+                                    &mut samples,
+                                )
+                            }),
+                        DataType::LargeUtf8 => column
+                            .as_any()
+                            .downcast_ref::<GenericStringArray<i64>>()
+                            .map_or(0, |arr| {
+                                collect_strided_utf8_samples_into(
+                                    arr.len(),
+                                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                                    batch_budget,
+                                    &mut samples,
+                                )
+                            }),
+                        DataType::Utf8View => column
+                            .as_any()
+                            .downcast_ref::<StringViewArray>()
+                            .map_or(0, |arr| {
+                                collect_strided_utf8_samples_into(
+                                    arr.len(),
+                                    |i| arr.is_valid(i).then(|| arr.value(i)),
+                                    batch_budget,
+                                    &mut samples,
+                                )
+                            }),
+                        _ => 0,
+                    };
+                total_bytes = total_bytes.saturating_add(added);
+            }
 
-            if let Some(samples) = samples
+            if !samples.is_empty()
                 && let Some(parser) =
                     vortex_onpair::train_onpair_parser(samples, vortex_onpair::Config::default())
             {
@@ -2958,7 +3060,7 @@ pub(crate) mod tests {
     /// Collects every [`vortex_onpair::OnPairArray`] stored under top-level
     /// `column` in `file` (including inside `Dict` value segments and raw
     /// fallback segments, excluding zone-map statistics segments).
-    fn collect_column_onpair_arrays(
+    pub(crate) fn collect_column_onpair_arrays(
         run: &SealedRun,
         column: &str,
     ) -> Vec<vortex_onpair::OnPairArray> {
@@ -3446,5 +3548,225 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// Verifies that [`SharedOnPairParsers::train_from_batches`] stratifies
+    /// training bytes across all batches in a skewed multi-domain sequence so
+    /// later domains compress significantly smaller than training solely on
+    /// `batches[0]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing batches, training parsers, or compressing with
+    /// `OnPair` fails.
+    #[test]
+    fn shared_onpair_parsers_train_from_batches_stratifies_across_batches() {
+        use vortex::array::VortexSessionExecute as _;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+        let domain_templates = [
+            "https://checkout-alpha.retail-west.example.com/api/v1/carts/session-token/items/sku",
+            "https://search-bravo.discovery-eu.example.org/query/autocomplete/ranking/shard-north",
+            "https://billing-charlie.finance-us.example.net/ledger/invoices/reconcile/period-q4",
+            "https://media-delta.cdn-edge.example.io/assets/thumbnails/webp/resolution-1080p",
+            "https://auth-echo.identity-core.example.dev/oauth2/authorize/callback/pkce-verifier",
+            "https://metrics-foxtrot.observability.example.co/prometheus/remote-write/series-ingest",
+            "https://dispatch-golf.logistics-hub.example.biz/shipments/manifest/warehouse-zone-9",
+            "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc-batch",
+        ];
+
+        // Each batch carries ~350 KiB of strings (> SHARED_ONPAIR_TRAINING_BYTES)
+        // so single-batch training on batch 0 exhausts its 256 KiB budget
+        // before ever seeing domain 7.
+        let rows_per_batch = 3_500;
+        let batches: Vec<RecordBatch> = domain_templates
+            .iter()
+            .enumerate()
+            .map(|(domain_idx, prefix)| {
+                let urls: Vec<Option<String>> = (0..rows_per_batch)
+                    .map(|row| {
+                        Some(format!(
+                            "{prefix}/bucket-{:02}/record-{row:05}?tenant=dom{domain_idx}&mode=prod",
+                            row % 64
+                        ))
+                    })
+                    .collect();
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(urls))])
+                    .expect("valid skewed URL batch")
+            })
+            .collect();
+
+        let single_shared = SharedOnPairParsers::new();
+        single_shared.train_from_batch(&batches[0]);
+        let single_parser = single_shared
+            .get("url")
+            .expect("single-batch parser must be trained");
+
+        let stratified_shared = SharedOnPairParsers::new();
+        stratified_shared.train_from_batches(&batches);
+        let stratified_parser = stratified_shared
+            .get("url")
+            .expect("stratified parser must be trained");
+
+        // Build a VarBinViewArray from batch 7 and compare compressed sizes.
+        let batch7_col = batches[7]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url column is Utf8");
+        let vbv7 = VarBinViewArray::from_iter_nullable_str(batch7_col.iter());
+        let mut ctx = PROCESS.create_execution_ctx();
+        let single_compressed =
+            vortex_onpair::onpair_compress_with_parser(&vbv7, &single_parser, &mut ctx)
+                .expect("compress batch 7 with single-batch parser");
+        let stratified_compressed =
+            vortex_onpair::onpair_compress_with_parser(&vbv7, &stratified_parser, &mut ctx)
+                .expect("compress batch 7 with stratified parser");
+
+        let single_bytes = single_compressed.into_array().nbytes();
+        let stratified_bytes = stratified_compressed.into_array().nbytes();
+        assert!(
+            stratified_bytes * 100 < single_bytes * 85,
+            "stratified train_from_batches must compress batch 7 at least 15% smaller than train_from_batch(&batches[0]): stratified={stratified_bytes}B vs single={single_bytes}B"
+        );
+    }
+
+    /// Verifies that [`SharedOnPairParsers::train_from_batches`] handles both:
+    /// 1. An oversized (`300 KiB > SHARED_ONPAIR_TRAINING_BYTES`) leading
+    ///    string in batch 0 without starving later batches.
+    /// 2. Severe within-batch skew (leading half domain A > 256 KiB, trailing
+    ///    half domain B) by striding across rows within each batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing batches, training parsers, or compressing with
+    /// `OnPair` fails.
+    #[test]
+    fn shared_onpair_parsers_train_from_batches_handles_within_batch_skew_and_oversized_leading_string()
+     {
+        use vortex::array::VortexSessionExecute as _;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("url", DataType::Utf8, true)]));
+        let mut ctx = PROCESS.create_execution_ctx();
+
+        // 1. Oversized 300 KiB leading string in batch 0 must be clamped to
+        // batch 0's quota so batch 7's URL domain is still sampled.
+        let giant_urls: Vec<Option<String>> = vec![
+            Some("Z".repeat(300 * 1024)),
+            Some("https://legacy-blob.example.com/static".to_owned()),
+        ];
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(giant_urls))],
+        )
+        .expect("giant leading batch");
+
+        let domain_templates = [
+            "https://search-bravo.discovery-eu.example.org/query/autocomplete/ranking/shard-north",
+            "https://billing-charlie.finance-us.example.net/ledger/invoices/reconcile/period-q4",
+            "https://media-delta.cdn-edge.example.io/assets/thumbnails/webp/resolution-1080p",
+            "https://auth-echo.identity-core.example.dev/oauth2/authorize/callback/pkce-verifier",
+            "https://metrics-foxtrot.observability.example.co/prometheus/remote-write/series-ingest",
+            "https://dispatch-golf.logistics-hub.example.biz/shipments/manifest/warehouse-zone-9",
+            "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc-batch",
+        ];
+        let mut batches = vec![batch0];
+        for (idx, prefix) in domain_templates.iter().enumerate() {
+            let urls: Vec<Option<String>> = (0..1_024)
+                .map(|row| {
+                    Some(format!(
+                        "{prefix}/bucket-{:02}/record-{row:05}?tenant=dom{idx}&mode=prod",
+                        row % 32
+                    ))
+                })
+                .collect();
+            batches.push(
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(StringArray::from(urls))])
+                    .expect("domain batch"),
+            );
+        }
+
+        let single_giant = SharedOnPairParsers::new();
+        single_giant.train_from_batch(&batches[0]);
+        let single_giant_parser = single_giant.get("url").expect("single giant parser");
+
+        let stratified_giant = SharedOnPairParsers::new();
+        stratified_giant.train_from_batches(&batches);
+        let stratified_giant_parser = stratified_giant
+            .get("url")
+            .expect("stratified giant parser");
+
+        let batch7_col = batches[7]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("url column is Utf8");
+        let vbv7 = VarBinViewArray::from_iter_nullable_str(batch7_col.iter());
+        let single_giant_bytes =
+            vortex_onpair::onpair_compress_with_parser(&vbv7, &single_giant_parser, &mut ctx)
+                .expect("compress batch 7 with giant-only parser")
+                .into_array()
+                .nbytes();
+        let stratified_giant_bytes =
+            vortex_onpair::onpair_compress_with_parser(&vbv7, &stratified_giant_parser, &mut ctx)
+                .expect("compress batch 7 with stratified parser")
+                .into_array()
+                .nbytes();
+        assert!(
+            stratified_giant_bytes * 100 < single_giant_bytes * 75,
+            "300 KiB leading string must not starve batch 7: stratified={stratified_giant_bytes}B vs single={single_giant_bytes}B"
+        );
+
+        // 2. Within-batch skew: 4,096 rows (~400 KiB) of domain A followed by
+        // 4,096 rows (~400 KiB) of domain B in one batch. Strided sampling
+        // must see domain B and beat prefix-only training on the tail half.
+        let half = 4_096;
+        let mut skewed_urls: Vec<Option<String>> = Vec::with_capacity(half * 2);
+        for row in 0..half {
+            skewed_urls.push(Some(format!(
+                "https://checkout-alpha.retail-west.example.com/api/v1/carts/session-token/item-{row:05}?zone=usw2"
+            )));
+        }
+        for row in 0..half {
+            skewed_urls.push(Some(format!(
+                "https://telemetry-hotel.collector-ap.example.app/v9/traces/spans/exporter-grpc/span-{row:05}?region=apse2"
+            )));
+        }
+        let skewed_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(skewed_urls))],
+        )
+        .expect("skewed batch");
+        let prefix_only_batch = skewed_batch.slice(0, half);
+        let tail_batch = skewed_batch.slice(half, half);
+
+        let prefix_only = SharedOnPairParsers::new();
+        prefix_only.train_from_batch(&prefix_only_batch);
+        let prefix_parser = prefix_only.get("url").expect("prefix parser");
+
+        let strided_single = SharedOnPairParsers::new();
+        strided_single.train_from_batches(std::slice::from_ref(&skewed_batch));
+        let strided_parser = strided_single.get("url").expect("strided parser");
+
+        let tail_col = tail_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("tail url column is Utf8");
+        let tail_vbv = VarBinViewArray::from_iter_nullable_str(tail_col.iter());
+        let prefix_tail_bytes =
+            vortex_onpair::onpair_compress_with_parser(&tail_vbv, &prefix_parser, &mut ctx)
+                .expect("compress tail with prefix parser")
+                .into_array()
+                .nbytes();
+        let strided_tail_bytes =
+            vortex_onpair::onpair_compress_with_parser(&tail_vbv, &strided_parser, &mut ctx)
+                .expect("compress tail with strided parser")
+                .into_array()
+                .nbytes();
+        assert!(
+            strided_tail_bytes * 100 < prefix_tail_bytes * 85,
+            "strided within-batch sampling must compress tail half >=15% smaller than prefix-only: strided={strided_tail_bytes}B vs prefix={prefix_tail_bytes}B"
+        );
     }
 }

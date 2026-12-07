@@ -86,11 +86,20 @@ const DOWNLOAD_CONCURRENCY: usize = 8;
 /// Maximum concurrent `write_batch` RPCs in flight during `--tuned` load.
 const TUNED_INGEST_CONCURRENCY: usize = 4;
 
-/// Maximum Parquet partition files decoded concurrently into the ingest queue.
+/// Maximum Parquet partition files decoded concurrently into the `--tuned`
+/// ingest queue.
 const FILE_READ_CONCURRENCY: usize = 6;
 
-/// Bounded queue capacity between concurrent Parquet readers and RPC senders.
+/// Bounded queue capacity between concurrent `--tuned` Parquet readers and RPC
+/// senders.
 const INGEST_QUEUE_CAPACITY: usize = 16;
+
+/// Maximum concurrent Parquet file readers streaming into `Bifrost::bulk_load`.
+const BULK_FILE_READ_CONCURRENCY: usize = 8;
+
+/// Bounded queue capacity between concurrent bulk Parquet readers and
+/// `Bifrost::bulk_load`.
+const BULK_INGEST_QUEUE_CAPACITY: usize = 32;
 
 /// All 43 official DataFusion ClickBench queries, one per line.
 const QUERIES_SQL: &str =
@@ -932,32 +941,37 @@ impl ClickBenchRunner {
         } else {
             let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<
                 Result<RecordBatch, std::io::Error>,
-            >(INGEST_QUEUE_CAPACITY);
-            let read_sem = Arc::new(Semaphore::new(FILE_READ_CONCURRENCY));
+            >(BULK_INGEST_QUEUE_CAPACITY);
             let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_count = files.len().clamp(1, BULK_FILE_READ_CONCURRENCY);
+            let chunk_size = files.len().div_ceil(worker_count);
             let mut reader_tasks = tokio::task::JoinSet::new();
 
-            for path in files {
-                let path = path.clone();
-                let permit_sem = Arc::clone(&read_sem);
+            for file_chunk in files.chunks(chunk_size) {
+                let chunk_paths: Vec<PathBuf> = file_chunk.to_vec();
                 let target_schema = Arc::clone(&target_schema);
                 let batch_tx = batch_tx.clone();
                 let completed_files = Arc::clone(&completed_files);
                 let ingested_rows = Arc::clone(&ingested_rows);
+                let abort = Arc::clone(&abort);
                 reader_tasks.spawn(async move {
-                    let _permit = permit_sem
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| "file reader semaphore closed".to_owned())?;
                     let send_tx = batch_tx.clone();
+                    let worker_abort = Arc::clone(&abort);
                     let read_result = tokio::task::spawn_blocking(move || {
-                        read_and_enqueue_bulk_partition(&path, &target_schema, &send_tx)
-                    })
-                    .await
-                    .map_err(|error| format!("Parquet reader task panicked: {error}"))?;
-                    match read_result {
-                        Ok(file_rows) => {
+                        let mut worker_rows: u64 = 0;
+                        for path in &chunk_paths {
+                            if worker_abort.load(std::sync::atomic::Ordering::Acquire) {
+                                return Ok::<u64, String>(worker_rows);
+                            }
+                            let file_rows = read_and_enqueue_bulk_partition(
+                                path,
+                                &target_schema,
+                                &send_tx,
+                                &worker_abort,
+                            )?;
+                            worker_rows += file_rows;
                             let rows_so_far = ingested_rows
                                 .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
                                 + file_rows;
@@ -970,9 +984,15 @@ impl ClickBenchRunner {
                                     load_started.elapsed().as_secs_f64()
                                 );
                             }
-                            Ok::<u64, String>(file_rows)
                         }
+                        Ok::<u64, String>(worker_rows)
+                    })
+                    .await
+                    .map_err(|error| format!("Parquet reader task panicked: {error}"))?;
+                    match read_result {
+                        Ok(worker_rows) => Ok::<u64, String>(worker_rows),
                         Err(error) => {
+                            abort.store(true, std::sync::atomic::Ordering::Release);
                             let _ = batch_tx
                                 .send(Err(std::io::Error::other(error.clone())))
                                 .await;
@@ -997,6 +1017,11 @@ impl ClickBenchRunner {
                 .await
                 .map_err(|error| format!("bulk_load({HITS_TABLE}): {error}"));
 
+            if bulk_result.is_err() {
+                abort.store(true, std::sync::atomic::Ordering::Release);
+                reader_tasks.abort_all();
+            }
+
             let mut streamed_rows: u64 = 0;
             let mut first_reader_err: Option<String> = None;
             while let Some(joined) = reader_tasks.join_next().await {
@@ -1008,7 +1033,7 @@ impl ClickBenchRunner {
                         }
                     }
                     Err(error) => {
-                        if first_reader_err.is_none() {
+                        if !error.is_cancelled() && first_reader_err.is_none() {
                             first_reader_err = Some(format!("reader task panicked: {error}"));
                         }
                     }
@@ -1547,6 +1572,7 @@ fn read_and_enqueue_bulk_partition(
     path: &Path,
     target_schema: &SchemaRef,
     batch_tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, std::io::Error>>,
+    abort: &std::sync::atomic::AtomicBool,
 ) -> Result<u64, String> {
     let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1557,6 +1583,9 @@ fn read_and_enqueue_bulk_partition(
 
     let mut file_rows: u64 = 0;
     for batch_result in reader {
+        if abort.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(file_rows);
+        }
         let raw_batch = batch_result
             .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
         if raw_batch.num_rows() == 0 {
@@ -1565,9 +1594,13 @@ fn read_and_enqueue_bulk_partition(
         let batch = normalize_hits_batch(&raw_batch, target_schema)?;
         file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         for slice in split_batch_by_bytes(batch, MAX_BULK_BATCH_BYTES) {
-            batch_tx
-                .blocking_send(Ok(slice))
-                .map_err(|_| "bulk load batch channel closed".to_owned())?;
+            if abort.load(std::sync::atomic::Ordering::Acquire) {
+                return Ok(file_rows);
+            }
+            if batch_tx.blocking_send(Ok(slice)).is_err() {
+                abort.store(true, std::sync::atomic::Ordering::Release);
+                return Err("bulk load batch channel closed".to_owned());
+            }
         }
     }
     Ok(file_rows)

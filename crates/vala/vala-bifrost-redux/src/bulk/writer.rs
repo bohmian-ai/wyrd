@@ -41,6 +41,14 @@ use crate::vortex::{
 use super::BulkIngestError;
 use super::ipc::ReservedBatch;
 
+/// Maximum number of incoming non-empty batches buffered before one-shot
+/// stratified [`SharedOnPairParsers::train_from_batches`] pre-training runs.
+const PRETRAIN_WINDOW_MAX_BATCHES: usize = 32;
+
+/// Maximum cumulative reserved batch bytes buffered before one-shot stratified
+/// [`SharedOnPairParsers::train_from_batches`] pre-training runs (`64 MiB`).
+const PRETRAIN_WINDOW_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// Computes the sequential file-rolling threshold (`target * 7 / 8`), keeping
 /// full-sized bulk files safely above Forge's `75%` small-file threshold while
 /// targeting `~1.75 GiB` on Forge's `2 GiB` default.
@@ -200,11 +208,229 @@ struct OpenPartitionWriter {
     rows: u64,
 }
 
+/// Stateful bulk-load write pipeline executing on a blocking thread.
+///
+/// Owns schema conformance state, the job-wide [`SharedOnPairParsers`] cache,
+/// active per-partition Vortex writers, and accumulated output statistics.
+struct BulkWriterState {
+    /// Immutable parameters for this bulk-load invocation.
+    params: BulkWriterParams,
+    /// Cached schema conformance plan keyed by incoming batch schema.
+    conform_plan: Option<(arrow::datatypes::SchemaRef, ConformPlan)>,
+    /// Shared per-job `OnPair` parser registry reused across all partitions and
+    /// rolled output files.
+    shared_onpair_parsers: Arc<SharedOnPairParsers>,
+    /// Active per-partition streaming Vortex writers.
+    open_writers: BTreeMap<PhysicalPartition, OpenPartitionWriter>,
+    /// Next sequential file ordinal per physical partition.
+    next_ordinals: BTreeMap<PhysicalPartition, u32>,
+    /// Completed Iceberg `DataFile` entries from rolled and sealed writers.
+    data_files: Vec<DataFile>,
+    /// Total rows written across all partitions and files.
+    total_rows: u64,
+    /// Total encoded bytes written across all sealed files.
+    total_bytes: u64,
+}
+
+impl BulkWriterState {
+    /// Initializes an empty writer state for `params`.
+    fn new(params: BulkWriterParams) -> Self {
+        Self {
+            params,
+            conform_plan: None,
+            shared_onpair_parsers: Arc::new(SharedOnPairParsers::new()),
+            open_writers: BTreeMap::new(),
+            next_ordinals: BTreeMap::new(),
+            data_files: Vec::new(),
+            total_rows: 0,
+            total_bytes: 0,
+        }
+    }
+
+    /// Runs one-shot stratified `OnPair` pre-training across `pretrain_window`,
+    /// then drains and writes every buffered batch in arrival order.
+    ///
+    /// On error or cancellation, `Drain::drop` drops any remaining buffered
+    /// batches so their [`MemoryPool`] reservations are released immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on cancellation or if writing any buffered
+    /// batch fails.
+    fn flush_pretrain_window(
+        &mut self,
+        pretrain_window: &mut Vec<ReservedBatch>,
+    ) -> Result<(), BulkIngestError> {
+        let batches: Vec<RecordBatch> = pretrain_window
+            .iter()
+            .map(|reserved| reserved.batch.clone())
+            .collect();
+        self.shared_onpair_parsers.train_from_batches(&batches);
+        drop(batches);
+        for reserved in pretrain_window.drain(..) {
+            if self.params.cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            self.write_batch(reserved)?;
+        }
+        Ok(())
+    }
+
+    /// Validates, conforms, stamps, partitions, and writes one non-empty
+    /// `reserved` batch, releasing its [`MemoryPool`] reservation on return.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on reserved columns, schema mismatch,
+    /// variant contract violation, partition cap overflow, Vortex encoding or
+    /// object-store upload failure, or cancellation.
+    fn write_batch(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
+        let batch = reserved.batch;
+        reject_caller_reserved_columns(batch.schema().as_ref())?;
+
+        // Build or reuse the schema conformance plan for this batch shape.
+        let conformed = match &self.conform_plan {
+            Some((cached_schema, plan)) if cached_schema.as_ref() == batch.schema().as_ref() => {
+                plan.apply(&batch)
+                    .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?
+            }
+            _ => {
+                let plan =
+                    ConformPlan::build(batch.schema().as_ref(), &self.params.definition.schema)
+                        .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+                let applied = plan
+                    .apply(&batch)
+                    .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+                self.conform_plan = Some((batch.schema(), plan));
+                applied
+            }
+        };
+
+        enforce_dynamic_variants(&conformed, &self.params.definition.schema)
+            .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+
+        let decode_ctx = DecodeContext {
+            attribution: StampedAttribution::Frame(self.params.attribution),
+            workload: self.params.workload.as_ref(),
+            card_scope: None,
+            dimensions: None,
+            expected_schema_fingerprint: None,
+            request_id: &self.params.request_id,
+            receipt_micros: self.params.receipt_micros,
+            definition: None,
+            registered_schema: Some(&self.params.definition.schema),
+            conform: None,
+        };
+        let stamped = stamp_correlation_columns(&conformed, &decode_ctx)
+            .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+        let stamped =
+            crate::tables::stamp_registered_field_ids(&stamped, &self.params.definition.schema)
+                .map_err(|_| BulkIngestError::SchemaMismatch {
+                    table: self.params.table_fqn.clone(),
+                })?;
+
+        let slices = split_batch_by_physical_partition(&stamped, &self.params.definition)?;
+        for (partition, slice) in slices {
+            if self.params.cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            if !self.open_writers.contains_key(&partition) {
+                if self.open_writers.len() >= self.params.max_open_partitions {
+                    return Err(BulkIngestError::CapacityExceeded {
+                        detail: format!(
+                            "bulk load exceeded maximum open partition writers ({})",
+                            self.params.max_open_partitions
+                        ),
+                    });
+                }
+                let ordinal = *self.next_ordinals.entry(partition.clone()).or_insert(0);
+                let opened = open_partition_writer(
+                    &self.params,
+                    &partition,
+                    ordinal,
+                    slice.schema(),
+                    &self.shared_onpair_parsers,
+                )?;
+                self.open_writers.insert(partition.clone(), opened);
+            }
+
+            let writer_entry = self
+                .open_writers
+                .get_mut(&partition)
+                .expect("partition writer was just inserted or existed");
+            let slice_rows = u64::try_from(slice.num_rows()).unwrap_or(u64::MAX);
+            writer_entry
+                .writer
+                .write(&slice)
+                .map_err(|error| BulkIngestError::Internal {
+                    detail: format!(
+                        "Vortex encode failed for {}: {error}",
+                        self.params.table_fqn
+                    ),
+                })?;
+            writer_entry.rows = writer_entry.rows.saturating_add(slice_rows);
+            self.total_rows = self.total_rows.saturating_add(slice_rows);
+
+            if writer_entry.writer.estimated_size() >= self.params.roll_target_bytes {
+                let finished = self
+                    .open_writers
+                    .remove(&partition)
+                    .expect("open partition writer exists");
+                let next_ord = self.next_ordinals.entry(partition.clone()).or_insert(0);
+                *next_ord = next_ord.saturating_add(1);
+                let (data_file, file_size) =
+                    seal_partition_writer(&self.params, &partition, finished)?;
+                self.total_bytes = self.total_bytes.saturating_add(file_size);
+                self.data_files.push(data_file);
+            }
+        }
+        // `reserved` drops here, immediately returning batch memory to `memory_pool`.
+        Ok(())
+    }
+
+    /// Seals all remaining open partition writers at EOF and returns the
+    /// finalized [`BulkWriteOutput`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] on cancellation,
+    /// [`BulkIngestError::InvalidStream`] when zero rows were written, or
+    /// [`BulkIngestError::Internal`] when sealing fails.
+    fn finish(mut self) -> Result<BulkWriteOutput, BulkIngestError> {
+        for (partition, open_writer) in self.open_writers {
+            if self.params.cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let (data_file, file_size) =
+                seal_partition_writer(&self.params, &partition, open_writer)?;
+            self.total_bytes = self.total_bytes.saturating_add(file_size);
+            self.data_files.push(data_file);
+        }
+
+        if self.total_rows == 0 || self.data_files.is_empty() {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "Arrow IPC stream contained zero rows".to_owned(),
+            });
+        }
+
+        Ok(BulkWriteOutput {
+            data_files: self.data_files,
+            rows_loaded: self.total_rows,
+            bytes_written: self.total_bytes,
+        })
+    }
+}
+
 /// Runs the synchronous bulk-load write pipeline on a blocking thread.
 ///
-/// Consumes batches from `rx`, conforms and stamps each batch, routes rows to
-/// per-partition Vortex writers, rolls files sequentially when
-/// `writer.estimated_size() >= params.roll_target_bytes`, and seals all open
+/// Buffers the leading non-empty batches into a bounded pre-training window
+/// (capped at [`PRETRAIN_WINDOW_MAX_BATCHES`] and [`PRETRAIN_WINDOW_MAX_BYTES`]
+/// using each batch's existing [`MemoryPool`] reservation), trains
+/// [`SharedOnPairParsers`] across the window via
+/// [`SharedOnPairParsers::train_from_batches`], drains those batches in order,
+/// and streams all subsequent batches directly to per-partition Vortex writers,
+/// rolling files sequentially when
+/// `writer.estimated_size() >= params.roll_target_bytes` and sealing all open
 /// writers at EOF.
 ///
 /// # Errors
@@ -216,142 +442,71 @@ pub(crate) fn run_bulk_writer(
     mut rx: mpsc::Receiver<ReservedBatch>,
     params: BulkWriterParams,
 ) -> Result<BulkWriteOutput, BulkIngestError> {
-    let mut conform_plan: Option<(arrow::datatypes::SchemaRef, ConformPlan)> = None;
-    let shared_onpair_parsers = Arc::new(SharedOnPairParsers::new());
-    let mut open_writers: BTreeMap<PhysicalPartition, OpenPartitionWriter> = BTreeMap::new();
-    let mut next_ordinals: BTreeMap<PhysicalPartition, u32> = BTreeMap::new();
-    let mut data_files: Vec<DataFile> = Vec::new();
-    let mut total_rows: u64 = 0;
-    let mut total_bytes: u64 = 0;
+    let mut state = BulkWriterState::new(params);
+    let mut pretrain_window: Vec<ReservedBatch> = Vec::new();
+    let mut pretrain_window_bytes: usize = 0;
+    let mut pretrain_done = false;
 
     while let Some(reserved) = rx.blocking_recv() {
-        if params.cancel.is_cancelled() {
+        if state.params.cancel.is_cancelled() {
+            drop(pretrain_window);
             return Err(BulkIngestError::ShuttingDown);
         }
-        let batch = reserved.batch;
-        if batch.num_rows() == 0 {
+        if reserved.batch.num_rows() == 0 {
             continue;
         }
 
-        reject_caller_reserved_columns(batch.schema().as_ref())?;
+        if !pretrain_done {
+            let reserved_bytes = reserved.reservation.size();
+            let tracked_bytes = if reserved_bytes > 0 {
+                reserved_bytes
+            } else {
+                reserved.batch.get_array_memory_size()
+            };
 
-        // Build or reuse the schema conformance plan for this batch shape.
-        let conformed = match &conform_plan {
-            Some((cached_schema, plan)) if cached_schema.as_ref() == batch.schema().as_ref() => {
-                plan.apply(&batch)
-                    .map_err(|error| map_scribe_error(&params.table_fqn, error))?
-            }
-            _ => {
-                let plan = ConformPlan::build(batch.schema().as_ref(), &params.definition.schema)
-                    .map_err(|error| map_scribe_error(&params.table_fqn, error))?;
-                let applied = plan
-                    .apply(&batch)
-                    .map_err(|error| map_scribe_error(&params.table_fqn, error))?;
-                conform_plan = Some((batch.schema(), plan));
-                applied
-            }
-        };
-
-        enforce_dynamic_variants(&conformed, &params.definition.schema)
-            .map_err(|error| map_scribe_error(&params.table_fqn, error))?;
-
-        let decode_ctx = DecodeContext {
-            attribution: StampedAttribution::Frame(params.attribution),
-            workload: params.workload.as_ref(),
-            card_scope: None,
-            dimensions: None,
-            expected_schema_fingerprint: None,
-            request_id: &params.request_id,
-            receipt_micros: params.receipt_micros,
-            definition: None,
-            registered_schema: Some(&params.definition.schema),
-            conform: None,
-        };
-        let stamped = stamp_correlation_columns(&conformed, &decode_ctx)
-            .map_err(|error| map_scribe_error(&params.table_fqn, error))?;
-        let stamped =
-            crate::tables::stamp_registered_field_ids(&stamped, &params.definition.schema)
-                .map_err(|_| BulkIngestError::SchemaMismatch {
-                    table: params.table_fqn.clone(),
-                })?;
-
-        let slices = split_batch_by_physical_partition(&stamped, &params.definition)?;
-        for (partition, slice) in slices {
-            if params.cancel.is_cancelled() {
-                return Err(BulkIngestError::ShuttingDown);
-            }
-            if !open_writers.contains_key(&partition) {
-                if open_writers.len() >= params.max_open_partitions {
-                    return Err(BulkIngestError::CapacityExceeded {
-                        detail: format!(
-                            "bulk load exceeded maximum open partition writers ({})",
-                            params.max_open_partitions
-                        ),
-                    });
-                }
-                let ordinal = *next_ordinals.entry(partition.clone()).or_insert(0);
-                let opened = open_partition_writer(
-                    &params,
-                    &partition,
-                    ordinal,
-                    slice.schema(),
-                    &shared_onpair_parsers,
-                )?;
-                open_writers.insert(partition.clone(), opened);
+            if pretrain_window.is_empty() && tracked_bytes >= PRETRAIN_WINDOW_MAX_BYTES {
+                state
+                    .shared_onpair_parsers
+                    .train_from_batches(std::slice::from_ref(&reserved.batch));
+                pretrain_done = true;
+                state.write_batch(reserved)?;
+                continue;
             }
 
-            let writer_entry = open_writers
-                .get_mut(&partition)
-                .expect("partition writer was just inserted or existed");
-            let slice_rows = u64::try_from(slice.num_rows()).unwrap_or(u64::MAX);
-            writer_entry
-                .writer
-                .write(&slice)
-                .map_err(|error| BulkIngestError::Internal {
-                    detail: format!("Vortex encode failed for {}: {error}", params.table_fqn),
-                })?;
-            writer_entry.rows = writer_entry.rows.saturating_add(slice_rows);
-            total_rows = total_rows.saturating_add(slice_rows);
-
-            if writer_entry.writer.estimated_size() >= params.roll_target_bytes {
-                let finished = open_writers
-                    .remove(&partition)
-                    .expect("open partition writer exists");
-                let next_ord = next_ordinals.entry(partition.clone()).or_insert(0);
-                *next_ord = next_ord.saturating_add(1);
-                let (data_file, file_size) = seal_partition_writer(&params, &partition, finished)?;
-                total_bytes = total_bytes.saturating_add(file_size);
-                data_files.push(data_file);
+            if !pretrain_window.is_empty()
+                && pretrain_window_bytes.saturating_add(tracked_bytes) > PRETRAIN_WINDOW_MAX_BYTES
+            {
+                state.flush_pretrain_window(&mut pretrain_window)?;
+                pretrain_done = true;
+                state.write_batch(reserved)?;
+                continue;
             }
+
+            pretrain_window_bytes = pretrain_window_bytes.saturating_add(tracked_bytes);
+            pretrain_window.push(reserved);
+
+            if pretrain_window.len() >= PRETRAIN_WINDOW_MAX_BATCHES
+                || pretrain_window_bytes >= PRETRAIN_WINDOW_MAX_BYTES
+            {
+                state.flush_pretrain_window(&mut pretrain_window)?;
+                pretrain_done = true;
+            }
+            continue;
         }
-        // `reserved` drops here, immediately returning batch memory to `memory_pool`.
+
+        state.write_batch(reserved)?;
     }
 
-    if params.cancel.is_cancelled() {
+    if state.params.cancel.is_cancelled() {
+        drop(pretrain_window);
         return Err(BulkIngestError::ShuttingDown);
     }
 
-    // Seal all remaining open partition writers at EOF.
-    for (partition, open_writer) in open_writers {
-        if params.cancel.is_cancelled() {
-            return Err(BulkIngestError::ShuttingDown);
-        }
-        let (data_file, file_size) = seal_partition_writer(&params, &partition, open_writer)?;
-        total_bytes = total_bytes.saturating_add(file_size);
-        data_files.push(data_file);
+    if !pretrain_done && !pretrain_window.is_empty() {
+        state.flush_pretrain_window(&mut pretrain_window)?;
     }
 
-    if total_rows == 0 || data_files.is_empty() {
-        return Err(BulkIngestError::InvalidStream {
-            detail: "Arrow IPC stream contained zero rows".to_owned(),
-        });
-    }
-
-    Ok(BulkWriteOutput {
-        data_files,
-        rows_loaded: total_rows,
-        bytes_written: total_bytes,
-    })
+    state.finish()
 }
 
 /// Splits `batch` into one sub-batch per distinct [`PhysicalPartition`].
@@ -746,5 +901,414 @@ mod tests {
         ]);
         let err = reject_caller_reserved_columns(&dup).expect_err("duplicate must be rejected");
         assert!(matches!(err, BulkIngestError::InvalidStream { .. }));
+    }
+
+    /// Builds a registered user-table [`TableDefinition`] carrying `id` and
+    /// `url` plus all managed columns, partitioned by `wyrd_ingested_at` day.
+    ///
+    /// # Panics
+    ///
+    /// Panics if converting the fixture Arrow schema to Iceberg or resolving
+    /// its physical layout/partition scheme fails.
+    fn make_url_table_definition() -> Arc<TableDefinition> {
+        let user_fields = vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, true),
+        ];
+        let full_arrow = Schema::new(crate::tables::managed_columns::ensure_managed_columns(
+            user_fields,
+        ));
+        let iceberg_schema =
+            Arc::new(crate::tables::iceberg_schema_for(&full_arrow).expect("iceberg schema"));
+        let arrow_schema =
+            iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema");
+        let wire = PhysicalLayoutWire {
+            time_column: None,
+            partition_by: vec![PartitionFieldWire {
+                column: WYRD_INGESTED_AT.to_owned(),
+                transform: PartitionTransformWire::Day,
+                buckets: None,
+                width: None,
+            }],
+            sort_keys: Vec::new(),
+            bloom_columns: Vec::new(),
+        };
+        let layout = PhysicalLayout::resolve("bifrost.datasets.urls", &arrow_schema, Some(&wire))
+            .expect("layout builds");
+        let partition_scheme = PartitionScheme::of_wire(&wire, 0).expect("scheme builds");
+        Arc::new(TableDefinition {
+            table_version: TableVersion::INITIAL,
+            spec_id: 0,
+            sort_order_id: 0,
+            schema: iceberg_schema,
+            layout,
+            partition_scheme,
+        })
+    }
+
+    /// Verifies that [`run_bulk_writer`]'s bounded pre-training window works
+    /// losslessly for both small loads (`< 32` batches, EOF flush) and large
+    /// loads (`> 32` batches, window flush + streaming continuation), releases
+    /// all `MemoryPool` reservations, and produces byte-identical `OnPair`
+    /// dictionary tables across batches and rolled output files.
+    ///
+    /// # Panics
+    ///
+    /// Panics if running the writer, opening written `.vortex` files, or
+    /// decoding/verifying rows fails.
+    #[test]
+    fn pretrain_window_small_eof_and_large_window_flush_lossless_shared_onpair() {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+        use object_store::memory::InMemory;
+        use wyrd_spec::auth::PrincipalId;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let definition = make_url_table_definition();
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+
+        let run_case = |num_batches: usize, rows_per_batch: usize, roll_target: u64| {
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let memory_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
+            let tenant = DataTenantId::new_v7();
+            let warehouse = "memory://warehouse";
+            let table_location = format!("{warehouse}/bifrost/datasets/urls");
+            let (tx, rx) = mpsc::channel::<ReservedBatch>(64);
+
+            let mut expected_ids: Vec<i64> = Vec::with_capacity(num_batches * rows_per_batch);
+            let mut expected_urls: Vec<String> = Vec::with_capacity(num_batches * rows_per_batch);
+
+            for b in 0..num_batches {
+                let mut ids = Vec::with_capacity(rows_per_batch);
+                let mut urls = Vec::with_capacity(rows_per_batch);
+                for r in 0..rows_per_batch {
+                    let row_id = i64::try_from(b * rows_per_batch + r).expect("row id fits i64");
+                    let url = format!(
+                        "https://shard-{:02}.wyrd-bulk-test.example.com/v1/catalog/item-{:03}/details?env=prod&batch={b:02}",
+                        b % 8,
+                        r % 32
+                    );
+                    ids.push(row_id);
+                    urls.push(url.clone());
+                    expected_ids.push(row_id);
+                    expected_urls.push(url);
+                }
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&input_schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(StringArray::from(urls)),
+                    ],
+                )
+                .expect("valid input batch");
+                let reservation = MemoryConsumer::new("test-bulk-batch").register(&memory_pool);
+                reservation
+                    .try_grow(batch.get_array_memory_size())
+                    .expect("reserve batch");
+                tx.try_send(ReservedBatch { batch, reservation })
+                    .expect("send batch");
+            }
+            drop(tx);
+
+            let params = BulkWriterParams {
+                tenant,
+                table_fqn: "bifrost.datasets.urls".to_owned(),
+                table_location,
+                warehouse_prefix: warehouse.to_owned(),
+                definition: Arc::clone(&definition),
+                bulk_op_id: Uuid::now_v7(),
+                attribution: Attribution::direct(PrincipalId::new(Uuid::now_v7())),
+                workload: None,
+                request_id: RequestId::now_v7(),
+                receipt_micros: 1_750_000_000_000_000,
+                roll_target_bytes: roll_target,
+                max_open_partitions: 8,
+                objects: Arc::clone(&objects),
+                runtime: rt.handle().clone(),
+                memory_pool: Arc::clone(&memory_pool),
+                uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+                cancel: CancellationToken::new(),
+            };
+
+            let output = run_bulk_writer(rx, params).expect("run_bulk_writer succeeds");
+            assert_eq!(
+                output.rows_loaded,
+                u64::try_from(expected_ids.len()).expect("row count fits u64")
+            );
+            assert_eq!(
+                memory_pool.reserved(),
+                0,
+                "all batch memory reservations must be released after writer finishes"
+            );
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut decoded_ids: Vec<i64> = Vec::new();
+            let mut decoded_urls: Vec<String> = Vec::new();
+            let mut onpair_dict_bytes: Vec<Vec<u8>> = Vec::new();
+
+            for (idx, df) in output.data_files.iter().enumerate() {
+                let rel_key = relativize_uri(warehouse, df.file_path()).expect("relativize uri");
+                let bytes = rt.block_on(async {
+                    objects
+                        .get(&object_store::path::Path::from(rel_key.as_str()))
+                        .await
+                        .expect("get object")
+                        .bytes()
+                        .await
+                        .expect("read bytes")
+                });
+                let file_path = dir.path().join(format!("out_{idx}.vortex"));
+                std::fs::write(&file_path, &bytes).expect("write temp vortex");
+                let run = crate::vortex::SealedRun::open(&file_path, tenant).expect("open vortex");
+
+                for onpair in crate::vortex::tests::collect_column_onpair_arrays(&run, "url") {
+                    onpair_dict_bytes.push(onpair.dict_bytes().as_slice().to_vec());
+                }
+
+                let batches: Vec<RecordBatch> = run
+                    .into_batches(None, 4096)
+                    .expect("plan batches")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("decode batches");
+                for batch in batches {
+                    let id_col = batch
+                        .column_by_name("id")
+                        .expect("id column")
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id is Int64");
+                    let url_col = batch
+                        .column_by_name("url")
+                        .expect("url column")
+                        .as_any()
+                        .downcast_ref::<StringArray>()
+                        .expect("url is Utf8");
+                    for row in 0..batch.num_rows() {
+                        decoded_ids.push(id_col.value(row));
+                        decoded_urls.push(url_col.value(row).to_owned());
+                    }
+                }
+            }
+
+            assert_eq!(
+                decoded_ids, expected_ids,
+                "id column must round-trip losslessly"
+            );
+            assert_eq!(
+                decoded_urls, expected_urls,
+                "url column must round-trip losslessly"
+            );
+            assert!(
+                !onpair_dict_bytes.is_empty(),
+                "url column must emit OnPair-encoded chunks"
+            );
+            for dict in &onpair_dict_bytes[1..] {
+                assert_eq!(
+                    dict, &onpair_dict_bytes[0],
+                    "all OnPair chunks across batches/files must share byte-identical dict_bytes"
+                );
+            }
+            output.data_files.len()
+        };
+
+        // Case 1: Small load (< 32 batches, EOF flush).
+        let small_files = run_case(6, 256, 64 * 1024 * 1024);
+        assert_eq!(small_files, 1, "small load should produce 1 file");
+
+        // Case 2: Large load (> 32 batches, window flush at 32 + streaming remainder,
+        // rolling across >= 2 files to verify shared OnPair fingerprint across files).
+        let large_files = run_case(36, 512, 64 * 1024);
+        assert!(
+            large_files >= 2,
+            "large load with small roll target should roll across >= 2 files, got {large_files}"
+        );
+    }
+
+    /// Verifies that populated pre-training window failure paths — cancellation
+    /// (`ShuttingDown`), drain/write error (`ReservedColumn`) with remaining
+    /// buffered batches, and tight-pool OOM (`CapacityExceeded`) when opening
+    /// the partition sink — each return the expected error and release every
+    /// [`MemoryPool`] reservation (`reserved() == 0`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing test fixtures or starting the test runtime fails.
+    #[test]
+    fn pretrain_window_cancel_drain_error_and_oom_release_all_reservations() {
+        use arrow::array::{Int64Array, StringArray};
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
+        use object_store::memory::InMemory;
+        use wyrd_spec::auth::PrincipalId;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+
+        let definition = make_url_table_definition();
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("url", DataType::Utf8, true),
+        ]));
+
+        let make_valid_batch = |tag: usize, pool: &Arc<dyn MemoryPool>| -> ReservedBatch {
+            let ids: Vec<i64> = (0..64)
+                .map(|r| i64::try_from(tag * 64 + r).expect("fits i64"))
+                .collect();
+            let urls: Vec<String> = (0..64)
+                .map(|r| format!("https://wyrd.example.com/item/{tag}/{r}"))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&input_schema),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(StringArray::from(urls)),
+                ],
+            )
+            .expect("valid batch");
+            let reservation = MemoryConsumer::new("test-bulk-batch").register(pool);
+            reservation
+                .try_grow(batch.get_array_memory_size())
+                .expect("reserve batch");
+            ReservedBatch { batch, reservation }
+        };
+
+        let make_params = |pool: &Arc<dyn MemoryPool>, cancel: CancellationToken| {
+            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let warehouse = "memory://warehouse";
+            BulkWriterParams {
+                tenant: DataTenantId::new_v7(),
+                table_fqn: "bifrost.datasets.urls".to_owned(),
+                table_location: format!("{warehouse}/bifrost/datasets/urls"),
+                warehouse_prefix: warehouse.to_owned(),
+                definition: Arc::clone(&definition),
+                bulk_op_id: Uuid::now_v7(),
+                attribution: Attribution::direct(PrincipalId::new(Uuid::now_v7())),
+                workload: None,
+                request_id: RequestId::now_v7(),
+                receipt_micros: 1_750_000_000_000_000,
+                roll_target_bytes: 64 * 1024 * 1024,
+                max_open_partitions: 8,
+                objects,
+                runtime: rt.handle().clone(),
+                memory_pool: Arc::clone(pool),
+                uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+                cancel,
+            }
+        };
+
+        // 1. Populated-window cancellation: buffer 3 batches, then trigger
+        // cancel before EOF; writer must return ShuttingDown and leak 0 bytes.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let cancel = CancellationToken::new();
+            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
+            for i in 0..3 {
+                tx.try_send(make_valid_batch(i, &pool)).expect("send batch");
+            }
+            let cancel_for_sender = cancel.clone();
+            let writer_params = make_params(&pool, cancel);
+            let handle = std::thread::spawn(move || run_bulk_writer(rx, writer_params));
+            // Wait briefly for the 3 batches to be pulled into pretrain_window,
+            // then cancel and close the channel.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tx.capacity() < 16 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            cancel_for_sender.cancel();
+            drop(tx);
+            let err = handle
+                .join()
+                .expect("writer thread joined")
+                .expect_err("cancelled writer must fail");
+            assert!(
+                matches!(err, BulkIngestError::ShuttingDown),
+                "expected ShuttingDown, got {err:?}"
+            );
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "cancelled populated window must release all reservations"
+            );
+        }
+
+        // 2. Drain/write error during flush_pretrain_window: batch 0 valid,
+        // batch 1 carries a reserved column, batch 2 valid (still inside Drain).
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
+            tx.try_send(make_valid_batch(0, &pool))
+                .expect("send batch 0");
+
+            let bad_schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new(WYRD_REQUEST_ID, DataType::Utf8, true),
+            ]));
+            let bad_batch = RecordBatch::try_new(
+                bad_schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1_i64])),
+                    Arc::new(StringArray::from(vec!["spoofed"])),
+                ],
+            )
+            .expect("bad batch");
+            let bad_res = MemoryConsumer::new("test-bad-batch").register(&pool);
+            bad_res
+                .try_grow(bad_batch.get_array_memory_size())
+                .expect("reserve bad batch");
+            tx.try_send(ReservedBatch {
+                batch: bad_batch,
+                reservation: bad_res,
+            })
+            .expect("send bad batch");
+
+            tx.try_send(make_valid_batch(2, &pool))
+                .expect("send batch 2");
+            drop(tx);
+
+            let err = run_bulk_writer(rx, make_params(&pool, CancellationToken::new()))
+                .expect_err("reserved column in window must fail drain");
+            assert!(
+                matches!(err, BulkIngestError::ReservedColumn { ref column } if column == WYRD_REQUEST_ID),
+                "expected ReservedColumn({WYRD_REQUEST_ID}), got {err:?}"
+            );
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "drain error must release all remaining buffered reservations"
+            );
+        }
+
+        // 3. Tight-pool OOM: pool fits the 3 small buffered batches (< 64 KiB)
+        // but cannot satisfy RemoteObjectSink's multipart buffer reservation.
+        {
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
+            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
+            for i in 0..3 {
+                tx.try_send(make_valid_batch(i, &pool)).expect("send batch");
+            }
+            drop(tx);
+
+            let err = run_bulk_writer(rx, make_params(&pool, CancellationToken::new()))
+                .expect_err("tight pool must fail with CapacityExceeded");
+            assert!(
+                matches!(err, BulkIngestError::CapacityExceeded { .. }),
+                "expected CapacityExceeded, got {err:?}"
+            );
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "tight-pool OOM must release all buffered reservations"
+            );
+        }
     }
 }

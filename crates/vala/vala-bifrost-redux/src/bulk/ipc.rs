@@ -30,7 +30,7 @@ pub(crate) struct ReservedBatch {
     /// Decoded Arrow record batch from the caller's IPC stream.
     pub(crate) batch: RecordBatch,
     /// Shared-pool reservation covering `batch.get_array_memory_size()`.
-    pub(crate) _reservation: MemoryReservation,
+    pub(crate) reservation: MemoryReservation,
 }
 
 /// Arrow IPC stream continuation marker (`0xFFFFFFFF` in little-endian).
@@ -745,10 +745,7 @@ impl IpcStreamState<'_> {
                                 reservation
                             };
 
-                        let reserved = ReservedBatch {
-                            batch,
-                            _reservation: reservation,
-                        };
+                        let reserved = ReservedBatch { batch, reservation };
                         let send_outcome = tokio::select! {
                             biased;
                             () = self.cancel.cancelled() => Err(BulkIngestError::ShuttingDown),

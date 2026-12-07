@@ -31,6 +31,8 @@ interface LiveRecordTableProps {
   onPage?: (cursor: string | undefined) => void;
   /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
   controls?: HTMLElement | null;
+  /** A results grid: 30px rows, tabular numerals, and a header pinned over a body that scrolls both ways. */
+  dense?: boolean;
 }
 
 const NOUNS = {
@@ -55,6 +57,7 @@ export function LiveRecordTable({
   onSort,
   onColumns,
   controls,
+  dense,
 }: LiveRecordTableProps) {
   const { input, result } = table;
   const signal = 'signal' in input ? input.signal : undefined;
@@ -191,8 +194,9 @@ export function LiveRecordTable({
   };
 
   const pad = signal === 'executions' ? 'px-2' : 'px-3.5';
-  const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap');
-  const cell = cn(pad, signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
+  // Collapsed borders do not travel with a pinned cell, so a pinned header draws its rule as a shadow.
+  const head = cn(pad, 'h-[30px] py-0 font-normal whitespace-nowrap', dense && 'sticky top-0 z-10 bg-[var(--surface)] shadow-[inset_0_-1px_0_var(--border-soft)]');
+  const cell = cn(pad, dense ? 'h-[30px] tabular-nums' : signal === 'spans' ? 'h-[34px]' : 'h-10', 'py-0');
   /** Execution columns that take exactly their content's width and never wrap or clip, so a pill is never cut mid-word. */
   const tight = (col: string) => signal === 'executions' && ['recorded_at', 'run_id', 'service_name', 'status', 'verdict'].includes(col);
   const pinned = (col: string) =>
@@ -501,7 +505,7 @@ export function LiveRecordTable({
         </div>
       )}
 
-      <div className="overflow-x-auto">
+      <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')}>
         {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
         <table className="w-full text-left">
           <thead>

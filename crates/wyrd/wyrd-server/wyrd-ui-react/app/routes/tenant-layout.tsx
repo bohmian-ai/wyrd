@@ -93,7 +93,7 @@ export default function TenantLayout() {
     [
       { label: 'Observe', to: `${base}/observe`, icon: Activity },
       { label: 'Verify', to: `${base}/verify`, icon: ShieldCheck },
-      { label: 'Query', icon: Database },
+      { label: 'Query', to: `${base}/query`, icon: Database },
     ],
   ];
 
@@ -115,6 +115,7 @@ export default function TenantLayout() {
     { id: 'home', label: 'Go to Home', hint: base, run: () => navigate(base) },
     { id: 'observe', label: 'Go to Observe · Traces', hint: `${base}/observe`, run: () => navigate(`${base}/observe`) },
     { id: 'verify', label: 'Go to Verify · Executions', hint: `${base}/verify`, run: () => navigate(`${base}/verify`) },
+    { id: 'query', label: 'Go to Query', hint: `${base}/query`, run: () => navigate(`${base}/query`) },
     { id: 'theme', label: `Switch to ${themeMode === 'dark' ? 'light' : 'dark'} mode`, hint: 'Appearance', run: toggleTheme },
   ].filter((c) => c.label.toLowerCase().includes(cmdQuery.toLowerCase()));
 

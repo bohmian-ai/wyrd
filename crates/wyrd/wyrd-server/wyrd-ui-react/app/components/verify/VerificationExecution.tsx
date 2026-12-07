@@ -721,7 +721,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
             })
           ) : progress.length ? (
             progress.map((each) => {
-              const outcome = each.state === 'requirement' ? each.outcome : each.state === 'action' ? each.status : 'started';
+              const outcome: string = each.state === 'requirement' ? each.outcome : 'status' in each && typeof each.status === 'string' ? each.status : 'started';
               return (
                 <div key={where(each.producer)} className="judgment" data-outcome={outcome} data-producer={where(each.producer)}>
                   <dl>

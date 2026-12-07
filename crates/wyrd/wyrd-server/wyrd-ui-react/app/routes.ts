@@ -11,6 +11,9 @@ export default [
     route('t/:tenantKey/observe', 'routes/tenant-observe.tsx'),
     route('t/:tenantKey/verify', 'routes/tenant-verify.tsx'),
     route('t/:tenantKey/verify/executions/:executionId', 'routes/tenant-verify-execution.tsx'),
+    route('t/:tenantKey/query', 'routes/tenant-query.tsx'),
+    // A resource route: the workbench posts run, save, tables and describe here, and only this action answers.
+    route('t/:tenantKey/query/api/:operation', 'routes/tenant-query-api.tsx'),
     route('t/:tenantKey/repositories', 'routes/tenant-repositories.tsx'),
     route('t/:tenantKey/repositories/github/:repositoryId', 'routes/tenant-repositories-github.tsx'),
     route('t/:tenantKey/repositories/:name', 'routes/tenant-repository-detail.tsx'),

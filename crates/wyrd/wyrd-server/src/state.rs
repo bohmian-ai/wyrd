@@ -9,6 +9,7 @@ use tokio::sync::Mutex;
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
+use vala_bifrost_redux::bulk::BulkIngest;
 use vala_bifrost_redux::catalog::BifrostCatalog;
 use vala_bifrost_redux::cluster::{ClusterRegistry, ClusterTask, RegisteredRole};
 use vala_bifrost_redux::forge::Forge as ForgeCoordinator;
@@ -1570,6 +1571,9 @@ pub struct Bifrost {
     forge: Option<Arc<Forge>>,
     /// Selected Oracle runtime, when this process owns the role.
     oracle: Option<Arc<Oracle>>,
+    /// Process-wide streaming bulk-load capability, present whenever this
+    /// process carries a Bifrost catalog.
+    bulk_ingest: Option<Arc<BulkIngest>>,
     /// This node's one Bifrost storage owner, shared by every co-located role.
     ///
     /// `None` only for the ownerless unit-test shell, which composes no role and
@@ -1639,6 +1643,9 @@ pub(crate) struct BifrostComposition {
     pub(crate) forge: Option<Arc<Forge>>,
     /// Selected Oracle runtime, when this process owns the role.
     pub(crate) oracle: Option<Arc<Oracle>>,
+    /// Process-wide streaming bulk-load capability, present whenever this
+    /// process carries a Bifrost catalog.
+    pub(crate) bulk_ingest: Option<Arc<BulkIngest>>,
     /// This node's one Bifrost storage owner, shared by every co-located role.
     pub(crate) bifrost_storage: Arc<vala_bifrost_redux::storage::BifrostStorage>,
     /// Process-wide encoded-body admission shared by every transport edge.
@@ -1675,6 +1682,7 @@ impl Bifrost {
             scribe,
             forge,
             oracle,
+            bulk_ingest,
             bifrost_storage,
             transport,
             token_verifier,
@@ -1690,6 +1698,7 @@ impl Bifrost {
             scribe,
             forge,
             oracle,
+            bulk_ingest,
             storage: Some(bifrost_storage),
             transport,
             token_verifier,
@@ -1720,6 +1729,7 @@ impl Bifrost {
             scribe: None,
             forge: None,
             oracle: None,
+            bulk_ingest: None,
             transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
@@ -1745,6 +1755,13 @@ impl Bifrost {
         token_verifier: Arc<TokenVerifier>,
         catalog: Arc<BifrostCatalog>,
     ) -> Arc<Self> {
+        let scribe_outbox = shell_outbox();
+        let bulk_ingest = Some(Arc::new(BulkIngest::new(
+            Arc::clone(&catalog),
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default()),
+            Arc::clone(&scribe_outbox) as Arc<dyn vala_bifrost_redux::gate::GateAudit>,
+            vala_bifrost_redux::bulk::BulkIngestConfig::default(),
+        )));
         Arc::new(Self {
             storage: None,
             gate: ServerGate::without_scribe(
@@ -1756,13 +1773,14 @@ impl Bifrost {
             scribe: None,
             forge: None,
             oracle: None,
+            bulk_ingest,
             transport: vala_bifrost_redux::gate::limits::BifrostTransportAdmission::for_tests(),
             token_verifier,
             query_forwarder: None,
             query_controls: None,
             test_resources: None,
             test_catalog: Some(catalog),
-            scribe_outbox: shell_outbox(),
+            scribe_outbox,
             tenant_spans: None,
             membership_poller: None,
         })
@@ -1900,6 +1918,13 @@ impl Bifrost {
     #[must_use]
     pub const fn oracle(&self) -> Option<&Arc<Oracle>> {
         self.oracle.as_ref()
+    }
+
+    /// Borrows the process-wide Bifrost bulk-load capability, when this
+    /// process carries a Bifrost catalog.
+    #[must_use]
+    pub const fn bulk_ingest(&self) -> Option<&Arc<BulkIngest>> {
+        self.bulk_ingest.as_ref()
     }
 
     /// Borrows tenant-authorized lifecycle routing on local or forwarding-only ingress.
@@ -2047,6 +2072,9 @@ impl Bifrost {
     /// Closes public admission and synchronously removes local readiness advertisement.
     pub fn begin_shutdown(&self) {
         self.gate.close();
+        if let Some(bulk_ingest) = &self.bulk_ingest {
+            bulk_ingest.begin_shutdown();
+        }
         if let Some(oracle) = &self.oracle {
             oracle.start_draining();
         }
@@ -2111,6 +2139,14 @@ impl Bifrost {
         } else {
             false
         };
+        if let Some(bulk_ingest) = &self.bulk_ingest {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !bulk_ingest.shutdown(remaining).await {
+                return Err(wyrd_spec::vala::error::BifrostError::Internal {
+                    detail: "Bifrost bulk ingest did not drain before shutdown deadline".to_owned(),
+                });
+            }
+        }
         let oracle_drained = if let Some(oracle) = &self.oracle {
             selected_owner_completion(oracle.begin_shutdown().await.map_err(|_| {
                 wyrd_spec::vala::error::BifrostError::RunningQueryControlUnavailable
@@ -2158,6 +2194,9 @@ impl Bifrost {
     /// shutdown, so both cancel the same set of owners.
     fn abort_selected_owners(&self) {
         self.gate.close();
+        if let Some(bulk_ingest) = &self.bulk_ingest {
+            bulk_ingest.begin_shutdown();
+        }
         if let Some(query) = &self.oracle {
             query.abort_shutdown();
         }

@@ -700,6 +700,46 @@ pub struct ColumnRename {
     pub to: String,
 }
 
+// ── Bulk load wire types ────────────────────────────────────────────────────
+
+/// Query parameters for `POST /v1/bifrost/tables/{namespace}/{name}/bulk-load`.
+///
+/// When `expected_table_version` is supplied, the server refuses the load with
+/// `WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT` if the table's current
+/// definition version differs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[cfg_attr(feature = "server", into_params(parameter_in = Query))]
+#[serde(deny_unknown_fields)]
+pub struct BulkLoadQuery {
+    /// Optional expected table definition version; rejected with HTTP 409 when stale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_table_version: Option<TableVersion>,
+}
+
+/// Response receipt for a committed synchronous bulk load.
+///
+/// Returned with HTTP 200 only after the load's data files are written and
+/// atomically committed as one Iceberg snapshot carrying `wyrd.bulk_op_id`.
+/// Replaying a previously committed `Idempotency-Key` returns the original
+/// committed receipt without re-appending data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+pub struct BulkLoadReceipt {
+    /// Caller-supplied idempotency identifier bound to the committed snapshot.
+    pub bulk_op_id: Uuid,
+    /// Committed Iceberg snapshot identifier containing all files from this load.
+    pub snapshot_id: i64,
+    /// Table definition version pinned for this load.
+    pub table_version: TableVersion,
+    /// Total rows committed across all files written by this load.
+    pub rows_loaded: u64,
+    /// Number of data files written and committed by this load.
+    pub files_written: u64,
+    /// Total encoded bytes written across all committed data files.
+    pub bytes_written: u64,
+}
+
 /// Maximum number of warnings carried by a terminal frame.
 pub const MAX_QUERY_TERMINAL_WARNINGS: usize = 16;
 /// Maximum number of closed source-completion entries.
@@ -2734,13 +2774,15 @@ mod bifrost_wire_tests {
     use std::collections::BTreeMap;
 
     use crate::vala::api::{
-        AlterTableRequest, BifrostTableDescription, BifrostTableEntry, CompactionTypeWire,
-        DataTypeSpec, FieldSpec, NullOrderWire, PARQUET_FIELD_ID_KEY, PartitionFieldWire,
-        PartitionTransformWire, PhysicalLayoutEdit, PhysicalLayoutWire, RegisterOutcome,
-        RegisterTableRequest, RegisterTableResponse, SortDirectionWire, SortKeyWire, TableStatus,
-        TimeUnit,
+        AlterTableRequest, BifrostTableDescription, BifrostTableEntry, BulkLoadQuery,
+        BulkLoadReceipt, CompactionTypeWire, DataTypeSpec, FieldSpec, NullOrderWire,
+        PARQUET_FIELD_ID_KEY, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutEdit,
+        PhysicalLayoutWire, RegisterOutcome, RegisterTableRequest, RegisterTableResponse,
+        SortDirectionWire, SortKeyWire, TableStatus, TimeUnit,
     };
+    use crate::vala::ids::TableVersion;
     use schemars::schema_for;
+    use uuid::Uuid;
 
     /// Proves the removed asynchronous query-job contract family stays absent.
     #[test]
@@ -3227,10 +3269,60 @@ mod bifrost_wire_tests {
         let _ = schema_for!(AlterTableRequest);
         let _ = schema_for!(BifrostTableEntry);
         let _ = schema_for!(BifrostTableDescription);
+        let _ = schema_for!(BulkLoadQuery);
+        let _ = schema_for!(BulkLoadReceipt);
         let _ = schema_for!(DataTypeSpec);
         let _ = schema_for!(FieldSpec);
         let _ = schema_for!(RegisterTableRequest);
         let _ = schema_for!(RegisterTableResponse);
+    }
+
+    /// Proves bulk-load query and receipt wire contracts round-trip losslessly
+    /// with canonical decimal `TableVersion` encoding and UUID formatting.
+    #[test]
+    fn bulk_load_wire_contracts_round_trip() {
+        let empty_query: BulkLoadQuery =
+            serde_json::from_str("{}").expect("empty bulk-load query deserializes");
+        assert_eq!(empty_query, BulkLoadQuery::default());
+        assert_eq!(
+            serde_json::to_string(&empty_query).expect("empty query serializes"),
+            "{}"
+        );
+
+        let versioned_query = BulkLoadQuery {
+            expected_table_version: Some(TableVersion::new(42).expect("positive version")),
+        };
+        let query_json =
+            serde_json::to_value(&versioned_query).expect("versioned query serializes");
+        assert_eq!(
+            query_json,
+            serde_json::json!({"expected_table_version": "42"})
+        );
+        assert_eq!(
+            serde_json::from_value::<BulkLoadQuery>(query_json)
+                .expect("versioned query deserializes"),
+            versioned_query
+        );
+        assert!(
+            serde_json::from_value::<BulkLoadQuery>(serde_json::json!({"unknown": 1})).is_err(),
+            "unknown query field must be refused"
+        );
+
+        let receipt = BulkLoadReceipt {
+            bulk_op_id: Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0001),
+            snapshot_id: 987_654_321,
+            table_version: TableVersion::INITIAL,
+            rows_loaded: 100_000_000,
+            files_written: 6,
+            bytes_written: 11_800_000_000,
+        };
+        let receipt_json = serde_json::to_value(&receipt).expect("receipt serializes");
+        assert_eq!(receipt_json["table_version"], "1");
+        assert_eq!(receipt_json["rows_loaded"], 100_000_000);
+        assert_eq!(
+            serde_json::from_value::<BulkLoadReceipt>(receipt_json).expect("receipt deserializes"),
+            receipt
+        );
     }
 
     /// Private tail and peer DTOs remain schema-generatable pure contracts.

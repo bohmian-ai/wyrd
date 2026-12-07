@@ -1192,6 +1192,75 @@ impl BifrostCatalog {
         self.file_io.clone()
     }
 
+    /// Borrows the control-plane `PostgreSQL` pool owned by this catalog.
+    #[must_use]
+    pub(crate) fn postgres(&self) -> &ValaPostgres {
+        &self.postgres
+    }
+
+    /// Writes `staged_table`'s Iceberg metadata document and atomically swaps
+    /// the catalog pointer in a single tenant `PostgreSQL` transaction, fencing
+    /// both `pinned_table_version` (for `pinned_table_uuid`) and
+    /// `expected_location`.
+    ///
+    /// Returns `Ok(true)` when the SQL CAS committed, or `Ok(false)` when
+    /// either the table's definition version or metadata location moved
+    /// concurrently.
+    ///
+    /// # Errors
+    /// Returns [`BifrostCatalogError::Iceberg`] when deriving or writing the
+    /// staged metadata document fails, or [`BifrostCatalogError::Sql`] when
+    /// acquiring, executing, or committing the tenant `PostgreSQL` transaction
+    /// fails.
+    pub(crate) async fn publish_pinned_snapshot(
+        &self,
+        tenant: DataTenantId,
+        binding: &TenantTableBinding,
+        pinned_table_uuid: Uuid,
+        pinned_table_version: TableVersion,
+        expected_location: &str,
+        staged_table: &Table,
+    ) -> Result<bool, BifrostCatalogError> {
+        let staged_location_str = staged_table.metadata_location_result()?;
+        let staged_location: iceberg::MetadataLocation = staged_location_str.parse()?;
+        staged_table
+            .metadata()
+            .write_to(staged_table.file_io(), &staged_location)
+            .await?;
+        let published_location = staged_location.to_string();
+
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let swapped = vala_sql::queries::olap_catalog::publish_snapshot(
+            &mut conn,
+            &binding.logical_namespace,
+            &binding.table_name,
+            &pinned_table_uuid.to_string(),
+            pinned_table_version.get(),
+            expected_location,
+            &published_location,
+        )
+        .await?;
+        if !swapped {
+            return Ok(false);
+        }
+        vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority::new(
+            &mut conn,
+        )
+        .announce_cut_change(CutTableRef {
+            namespace_name: &binding.logical_namespace,
+            table_name: &binding.table_name,
+        })
+        .await?;
+        conn.commit().await?;
+        Ok(true)
+    }
+
+    /// Returns the deployment's default target data-file size in bytes.
+    #[must_use]
+    pub(crate) const fn default_target_file_size_bytes(&self) -> u64 {
+        self.default_target_file_size_bytes
+    }
+
     /// Register one logical table as a tenant-qualified physical Iceberg table.
     ///
     /// The logical FQN remains identical across organizations. The authenticated

@@ -1,0 +1,2032 @@
+//! End-to-end user journeys for atomic synchronous Bifrost bulk load.
+//!
+//! Exercises the real `WyrdTestServer` + `PostgreSQL` + `wyrd_client::Bifrost`
+//! stack across the complete bulk-load contract:
+//! 1. Happy path with LZ4 Arrow IPC streaming, immediate Oracle visibility via
+//!    `NOTIFY bifrost_cut`, and server-stamped `MANAGED_COLUMNS`.
+//! 2. RBAC denial (`403`), cross-tenant write/read isolation, and reserved
+//!    built-in table refusal (`WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE`).
+//! 3. Malformed headers/IPC rejection, oversized IPC frame cap (`413`), and
+//!    caller-supplied reserved column rejection (`400`).
+//! 4. Stale and post-`alter_table` `expected_table_version` conflict (`409`).
+//! 5. Custom `sort_keys` policy rejection (`422`) and multi-dimension
+//!    partitioned bulk load + partition-exact SQL queries.
+//! 6. Mid-stream client disconnect leaving zero committed rows and zero
+//!    uncommitted objects under `/data/bulk/`.
+//! 7. Same-key replay, concurrent same-key replay (barrier-synchronized), and
+//!    lost-response replay with exact receipt idempotency and loser cleanup.
+//! 8. Forge interoperability: small bulk-loaded files reside under `/data/bulk/`
+//!    (outside `ForgeOutputIdentity`), survive `orphan_gc`, and compact cleanly
+//!    through the real Forge scheduler and worker without row loss.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use arrow::array::{Array as _, Int64Array, StringArray, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow::ipc::CompressionType;
+use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use arrow::record_batch::RecordBatch;
+use async_trait::async_trait;
+use bytes::Bytes;
+use datafusion::execution::memory_pool::UnboundedMemoryPool;
+use futures_util::stream;
+use iceberg::table::Table;
+use iceberg::{Catalog, Namespace, NamespaceIdent, TableCommit, TableCreation, TableIdent};
+use reqwest::header::CONTENT_TYPE;
+use tokio::sync::Barrier;
+use uuid::Uuid;
+use vala_bifrost_redux::bulk::{
+    BulkCommitFaultHook, BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest,
+};
+use vala_bifrost_redux::catalog::TableRef;
+use vala_bifrost_redux::forge::ForgeWorkerCompletionObserver;
+use vala_bifrost_redux::gate::{AuthContext, GateAudit};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
+use wyrd_client::WyrdClient;
+use wyrd_client::bifrost::{Bifrost, BifrostOptions, BulkLoadOptions, TableConfig};
+use wyrd_client::config::ClientConfig;
+use wyrd_client::transport::{GrpcConfig, HttpConfig};
+use wyrd_runtime::{
+    Action, Permission, PermissionScope, PermissionSet, Principal, PrincipalId, PrincipalKind,
+    Resource,
+};
+use wyrd_server::ServerTarget;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::request_id::RequestId;
+use wyrd_spec::vala::api::{
+    AlterTableRequest, AuditOutcome, BifrostTableName, DataTypeSpec, FieldSpec, NullOrderWire,
+    PartitionFieldWire, PartitionTransformWire, PhysicalLayoutEdit, PhysicalLayoutWire,
+    SortDirectionWire, SortKeyWire,
+};
+use wyrd_spec::vala::ids::TableVersion;
+use wyrd_testing::WyrdTestServer;
+
+/// Wyrd access-token HTTP header carrying `Bearer <jwt>`.
+const ACCESS_TOKEN_HEADER: &str = "x-wyrd-access-token";
+
+/// Arrow IPC stream media type accepted by the bulk-load route.
+const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
+
+/// Bootstraps a fresh User principal with `roles` and returns its Bearer JWT.
+///
+/// # Panics
+///
+/// Panics if user bootstrap fails or returns a non-user principal.
+async fn bootstrap_user_jwt(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+    server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("bootstrap user principal")
+        .jwt()
+        .expect("user bootstrap yields JWT")
+        .to_owned()
+}
+
+/// Builds a [`WyrdClient`] authenticated as a freshly bootstrapped service
+/// principal in `tenant` (or the server's default tenant when `None`).
+///
+/// # Panics
+///
+/// Panics if service bootstrap or client construction fails.
+async fn bootstrap_service_client(
+    server: &WyrdTestServer,
+    tenant: Option<DataTenantId>,
+    name: &str,
+    roles: &[&str],
+) -> (WyrdClient, PrincipalId) {
+    let bootstrap = match tenant {
+        Some(tenant_id) => {
+            server
+                .bootstrap_service_in_tenant(tenant_id, name, roles)
+                .await
+        }
+        None => server.bootstrap_service(name, roles).await,
+    }
+    .expect("bootstrap service principal");
+    let principal_id = bootstrap.id();
+    let api_key = bootstrap
+        .api_key()
+        .expect("service bootstrap yields API key")
+        .clone();
+    let client = WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("gRPC URL"),
+            connect_retries: 0,
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: server.base_url().expect("HTTP URL").to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(api_key),
+        ..ClientConfig::default()
+    })
+    .expect("construct WyrdClient");
+    (client, principal_id)
+}
+
+/// Returns the standard `(id: Int64, label: Utf8)` schema used across bulk-load
+/// journeys.
+fn basic_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+    ]))
+}
+
+/// Builds one `(id, label)` [`RecordBatch`] covering `start_id..start_id + count`.
+///
+/// # Panics
+///
+/// Panics if Arrow batch construction fails.
+fn basic_batch(schema: &SchemaRef, start_id: i64, count: usize, prefix: &str) -> RecordBatch {
+    let ids: Vec<i64> = (0..count)
+        .map(|i| start_id + i64::try_from(i).expect("row count fits i64"))
+        .collect();
+    let labels: Vec<String> = ids.iter().map(|id| format!("{prefix}-{id}")).collect();
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(labels)),
+        ],
+    )
+    .expect("construct basic RecordBatch")
+}
+
+/// Splits a `<namespace>.<name>` table identifier at its final dot.
+///
+/// # Panics
+///
+/// Panics if `fqn` does not contain a dot separator.
+fn split_table_fqn(fqn: &str) -> (&str, &str) {
+    fqn.rsplit_once('.')
+        .expect("Bifrost FQN contains a dot separating namespace and name")
+}
+
+/// Registers a table with `config` through `client` and returns its connected
+/// [`Bifrost`] handle along with its [`BifrostTableName`].
+///
+/// # Panics
+///
+/// Panics if connecting or registering the table fails.
+async fn register_table(client: &WyrdClient, config: TableConfig) -> (Bifrost, BifrostTableName) {
+    let fqn = config.fqn();
+    let table_name = BifrostTableName::new(fqn);
+    let bifrost = Bifrost::connect_with(
+        client,
+        BifrostOptions {
+            table: Some(config),
+            ..BifrostOptions::default()
+        },
+    )
+    .await
+    .expect("connect Bifrost");
+    bifrost.register().await.expect("register Bifrost table");
+    (bifrost, table_name)
+}
+
+/// Encodes `batches` into a complete Arrow IPC stream byte buffer using optional
+/// `compression`.
+///
+/// # Panics
+///
+/// Panics if Arrow IPC encoding fails.
+fn encode_ipc_bytes(
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+    compression: Option<CompressionType>,
+) -> Vec<u8> {
+    let options = IpcWriteOptions::default()
+        .try_with_compression(compression)
+        .expect("configure IPC compression");
+    let mut writer =
+        StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), options).expect("writer");
+    for batch in batches {
+        writer.write(batch).expect("write IPC batch");
+    }
+    writer.finish().expect("finish IPC stream");
+    writer.into_inner().expect("extract IPC bytes")
+}
+
+/// Runs `SELECT COUNT(*) AS cnt FROM {fqn}` and returns the scalar row count.
+///
+/// # Panics
+///
+/// Panics if the SQL query fails or returns an unexpected shape.
+async fn query_row_count(bifrost: &Bifrost, fqn: &str) -> i64 {
+    let result = bifrost
+        .sql(&format!("SELECT COUNT(*) AS cnt FROM {fqn}"), &[])
+        .await
+        .expect("row count SQL succeeds");
+    assert_eq!(result.num_rows(), 1, "COUNT(*) returns one row");
+    let batch = &result.batches()[0];
+    let col = batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("COUNT(*) column is Int64");
+    col.value(0)
+}
+
+/// Recursively collects all file paths under `root` whose string form contains
+/// `needle`.
+///
+/// # Panics
+///
+/// Panics if reading a directory that exists fails unexpectedly.
+fn find_files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.to_string_lossy().contains(needle) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts the Wyrd catalog error code from an HTTP Problem JSON response body.
+///
+/// # Panics
+///
+/// Panics if the response body is not valid JSON containing a string `code` field.
+async fn problem_json_code(response: reqwest::Response) -> String {
+    let body: serde_json::Value = response.json().await.expect("problem JSON body");
+    body.get("code")
+        .and_then(serde_json::Value::as_str)
+        .expect("problem JSON carries code")
+        .to_owned()
+}
+
+/// No-op [`GateAudit`] sink used when exercising a tightly bounded local
+/// [`BulkIngest`] instance directly against the server's real catalog.
+struct NoopGateAudit;
+
+impl GateAudit for NoopGateAudit {
+    fn stage_write_decision(&self, _auth: &AuthContext, _resource: &str, _outcome: AuditOutcome) {}
+}
+
+/// Happy path: streaming multiple LZ4-compressed batches commits atomically,
+/// emits `NOTIFY bifrost_cut` so Oracle immediately sees all rows without
+/// restart or compaction, and stamps all managed columns accurately.
+///
+/// # Panics
+///
+/// Panics if any assertion or server operation fails.
+#[tokio::test]
+async fn bulk_load_happy_path_immediate_oracle_visibility_and_managed_columns() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, owner_principal_id) =
+        bootstrap_service_client(&server, None, "bulk-happy-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_happy_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    let (ns, name) = split_table_fqn(&fqn);
+    let described = bifrost
+        .describe_table(ns, name)
+        .await
+        .expect("describe registered table");
+
+    let bulk_op_id = Uuid::now_v7();
+    let batches = vec![
+        Ok::<RecordBatch, std::io::Error>(basic_batch(&schema, 0, 10, "b0")),
+        Ok(basic_batch(&schema, 10, 10, "b1")),
+        Ok(basic_batch(&schema, 20, 10, "b2")),
+    ];
+    let receipt = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(batches),
+            BulkLoadOptions::default()
+                .with_bulk_op_id(bulk_op_id)
+                .with_expected_table_version(described.table_version),
+        )
+        .await
+        .expect("bulk_load commits atomically");
+
+    assert_eq!(receipt.bulk_op_id, bulk_op_id);
+    assert!(receipt.snapshot_id > 0, "snapshot_id must be positive");
+    assert_eq!(receipt.table_version, described.table_version);
+    assert_eq!(receipt.rows_loaded, 30);
+    assert!(receipt.files_written >= 1);
+    assert!(receipt.bytes_written > 0);
+
+    // Immediately query through Oracle — no restart, no publish_scribe, no compaction wait.
+    let result = bifrost
+        .sql(
+            &format!(
+                "SELECT id, label, wyrd_ingested_at, sub_principal_id, act_principal_id, \
+                 wyrd_request_id FROM {fqn} ORDER BY id"
+            ),
+            &[],
+        )
+        .await
+        .expect("immediate Oracle query succeeds");
+    assert_eq!(result.num_rows(), 30);
+
+    let mut observed_ids = Vec::with_capacity(30);
+    let mut observed_labels = Vec::with_capacity(30);
+    let mut first_ingested_at: Option<i64> = None;
+    let expected_sub = owner_principal_id.to_string();
+
+    for batch in result.batches() {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column is Int64");
+        let labels = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("label column is Utf8");
+        let ingested_at = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("wyrd_ingested_at is TimestampMicrosecond");
+        let sub = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("sub_principal_id is Utf8");
+        let act = batch
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("act_principal_id is Utf8");
+        let req_id = batch
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("wyrd_request_id is Utf8");
+
+        for row in 0..batch.num_rows() {
+            observed_ids.push(ids.value(row));
+            observed_labels.push(labels.value(row).to_owned());
+            assert!(
+                !ingested_at.is_null(row),
+                "wyrd_ingested_at must be stamped non-null"
+            );
+            let ts = ingested_at.value(row);
+            match first_ingested_at {
+                None => first_ingested_at = Some(ts),
+                Some(first) => assert_eq!(
+                    ts, first,
+                    "all rows in one bulk load share one PG-anchored wyrd_ingested_at"
+                ),
+            }
+            assert!(!sub.is_null(row), "sub_principal_id must be non-null");
+            assert_eq!(sub.value(row), expected_sub);
+            assert!(
+                !act.is_null(row),
+                "direct non-delegated service call stamps act_principal_id"
+            );
+            assert_eq!(act.value(row), expected_sub);
+            assert!(!req_id.is_null(row), "wyrd_request_id must be non-null");
+            assert!(
+                !req_id.value(row).is_empty(),
+                "wyrd_request_id must be non-empty"
+            );
+        }
+    }
+
+    let expected_ids: Vec<i64> = (0..30).collect();
+    assert_eq!(observed_ids, expected_ids);
+    assert_eq!(observed_labels[0], "b0-0");
+    assert_eq!(observed_labels[10], "b1-10");
+    assert_eq!(observed_labels[29], "b2-29");
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Authorization and tenancy boundaries: a principal lacking
+/// `BifrostRecord::Write` gets 403, a cross-tenant caller cannot write to or
+/// read another tenant's bulk-loaded rows, and reserved built-in tables refuse
+/// bulk load with `WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE`.
+///
+/// # Panics
+///
+/// Panics if any authorization or isolation check fails.
+#[tokio::test]
+async fn bulk_load_rbac_cross_tenant_isolation_and_reserved_builtin_refusal() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-auth-owner", &["admin"]).await;
+    let (denied_client, _) = bootstrap_service_client(&server, None, "bulk-auth-denied", &[]).await;
+
+    let other_tenant = server
+        .seed_tenant(&format!("bulk-other-tenant-{}", Uuid::now_v7().simple()))
+        .await
+        .expect("seed second tenant");
+    let (other_client, _) =
+        bootstrap_service_client(&server, Some(other_tenant), "bulk-other-admin", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_iso_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (owner_bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    // 1. Principal without BifrostRecord Write permission is denied (403).
+    let denied_bifrost = Bifrost::query_only(&denied_client);
+    let denied_err = denied_bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 1, 5, "denied",
+            ))]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect_err("role-less principal must be denied bulk_load");
+    assert_eq!(denied_err.code(), "WYRD_PERMISSION_403_DENIED_RBAC");
+    assert_eq!(query_row_count(&owner_bifrost, &fqn).await, 0);
+
+    // 2. Cross-tenant caller cannot write into tenant A's table.
+    let other_bifrost = Bifrost::query_only(&other_client);
+    let cross_write_err = other_bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 1, 5, "cross",
+            ))]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect_err("cross-tenant bulk_load on missing table must fail");
+    assert_eq!(
+        cross_write_err.code(),
+        "WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND"
+    );
+    assert_eq!(query_row_count(&owner_bifrost, &fqn).await, 0);
+
+    // Tenant A loads 7 rows; tenant B registers the same FQN in its own tenant
+    // and must observe 0 rows (full tenant separation).
+    let receipt = owner_bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 100, 7, "tenant-a",
+            ))]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect("tenant A bulk_load succeeds");
+    assert_eq!(receipt.rows_loaded, 7);
+    assert_eq!(query_row_count(&owner_bifrost, &fqn).await, 7);
+
+    let (other_registered_bifrost, _) = register_table(
+        &other_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    assert_eq!(
+        query_row_count(&other_registered_bifrost, &fqn).await,
+        0,
+        "tenant B must never see rows bulk-loaded by tenant A"
+    );
+
+    // 3. Reserved built-in tables refuse bulk_load with WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE.
+    for reserved_fqn in ["bifrost.system.audit_log", "bifrost.gateway.calls"] {
+        let reserved_table = BifrostTableName::new(reserved_fqn);
+        let err = owner_bifrost
+            .bulk_load(
+                &reserved_table,
+                &schema,
+                stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                    &schema, 1, 2, "reserved",
+                ))]),
+                BulkLoadOptions::default(),
+            )
+            .await
+            .expect_err("reserved built-in table must refuse bulk_load");
+        assert_eq!(
+            err.code(),
+            "WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE",
+            "expected reserved-builtin refusal for {reserved_fqn}, got {err}"
+        );
+    }
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Malformed headers/IPC streams, oversized IPC frames, and caller-supplied
+/// reserved columns are rejected with exact catalog error codes and commit
+/// nothing.
+///
+/// # Panics
+///
+/// Panics if any negative-path error code or zero-commit invariant fails.
+#[tokio::test]
+async fn bulk_load_rejects_malformed_ipc_oversized_frames_and_reserved_columns() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, owner_principal_id) =
+        bootstrap_service_client(&server, None, "bulk-malformed-owner", &["admin"]).await;
+    let api_key = bootstrap_user_jwt(&server, "bulk-malformed-http", &["admin"]).await;
+
+    let fqn = format!(
+        "bifrost.datasets.bulk_malformed_{}",
+        Uuid::now_v7().simple()
+    );
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    let (ns, name) = split_table_fqn(&fqn);
+    let base_url = server.base_url().expect("HTTP base URL");
+    let endpoint = format!("{base_url}/v1/bifrost/tables/{ns}/{name}/bulk-load");
+    let http = reqwest::Client::new();
+    let valid_ipc = encode_ipc_bytes(
+        &schema,
+        &[basic_batch(&schema, 1, 3, "ok")],
+        Some(CompressionType::LZ4_FRAME),
+    );
+
+    // 1. Invalid Content-Type -> 400 WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM.
+    let resp = http
+        .post(&endpoint)
+        .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, "application/json")
+        .header("idempotency-key", Uuid::now_v7().to_string())
+        .body(valid_ipc.clone())
+        .send()
+        .await
+        .expect("send invalid content-type request");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_json_code(resp).await,
+        "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM"
+    );
+
+    // 2. Missing Idempotency-Key -> 400 WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM.
+    let resp = http
+        .post(&endpoint)
+        .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+        .body(valid_ipc.clone())
+        .send()
+        .await
+        .expect("send missing idempotency-key request");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_json_code(resp).await,
+        "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM"
+    );
+
+    // 3. Non-UUID Idempotency-Key -> 400 WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM.
+    let resp = http
+        .post(&endpoint)
+        .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+        .header("idempotency-key", "not-a-valid-uuid")
+        .body(valid_ipc.clone())
+        .send()
+        .await
+        .expect("send non-uuid idempotency-key request");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_json_code(resp).await,
+        "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM"
+    );
+
+    // 4. Truncated / corrupt Arrow IPC body -> 400 WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM.
+    let truncated = valid_ipc[..valid_ipc.len() / 2].to_vec();
+    let resp = http
+        .post(&endpoint)
+        .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+        .header("idempotency-key", Uuid::now_v7().to_string())
+        .body(truncated)
+        .send()
+        .await
+        .expect("send truncated IPC body");
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_json_code(resp).await,
+        "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM"
+    );
+
+    let corrupt_resp = http
+        .post(&endpoint)
+        .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+        .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+        .header("idempotency-key", Uuid::now_v7().to_string())
+        .body(b"definitely-not-an-arrow-ipc-stream".to_vec())
+        .send()
+        .await
+        .expect("send corrupt IPC body");
+    assert_eq!(corrupt_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        problem_json_code(corrupt_resp).await,
+        "WYRD_VALA_400_BIFROST_BULK_LOAD_INVALID_STREAM"
+    );
+
+    // 5. Oversized IPC frame exceeding configured cap -> PayloadTooLarge (HTTP 413).
+    // Uses a tightly capped BulkIngest over the server's real catalog to prove
+    // frame-cap enforcement cleanly without allocating >128 MiB in CI.
+    let catalog = Arc::clone(
+        server
+            .state()
+            .bifrost_catalog()
+            .expect("server exposes BifrostCatalog"),
+    );
+    let capped_ingest = BulkIngest::new(
+        catalog,
+        Arc::new(UnboundedMemoryPool::default()),
+        Arc::new(NoopGateAudit),
+        BulkIngestConfig {
+            max_wire_message_bytes: 512,
+            max_decoded_frame_bytes: 512,
+            ..BulkIngestConfig::default()
+        },
+    );
+    let oversized_batch = basic_batch(&schema, 0, 200, "oversized-frame-payload");
+    let oversized_ipc = encode_ipc_bytes(&schema, &[oversized_batch], None);
+    let tenant_id = server.pg_fixture().data_tenant_id();
+    let auth = AuthContext {
+        principal: Principal::new(
+            owner_principal_id,
+            PrincipalKind::Service,
+            tenant_id,
+            PermissionSet::from_iter([Permission {
+                resource: Resource::BifrostRecord,
+                action: Action::Write,
+                scope: PermissionScope::All,
+            }]),
+        ),
+        tenant: tenant_id,
+        request_id: RequestId::now_v7(),
+        delegation_chain: Vec::new(),
+        deployment_environment: None,
+    };
+    let table_ref = TableRef::new(
+        BifrostNamespace::from_wire(ns).expect("valid namespace"),
+        name,
+    );
+    let capped_err = capped_ingest
+        .ingest_stream(
+            BulkLoadRequest {
+                auth,
+                table: table_ref,
+                bulk_op_id: Uuid::now_v7(),
+                expected_table_version: None,
+            },
+            stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from(
+                oversized_ipc,
+            ))]),
+        )
+        .await
+        .expect_err("oversized IPC frame must be rejected");
+    assert!(
+        matches!(capped_err, BulkIngestError::PayloadTooLarge { .. }),
+        "expected PayloadTooLarge, got {capped_err:?}"
+    );
+    let wyrd_err = capped_err.into_wyrd_error();
+    assert_eq!(wyrd_err.status(), 413);
+    assert_eq!(wyrd_err.code(), "WYRD_VALA_413_PAYLOAD_TOO_LARGE");
+
+    // 6. Caller-supplied reserved/managed columns -> 400 WYRD_VALA_400_BIFROST_RESERVED_COLUMN.
+    let reserved_ts_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]));
+    let reserved_ts_batch = RecordBatch::try_new(
+        Arc::clone(&reserved_ts_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_700_000_000_000_000]).with_timezone("UTC"),
+            ),
+        ],
+    )
+    .expect("construct batch with wyrd_ingested_at");
+    let reserved_ts_err = bifrost
+        .bulk_load(
+            &table_name,
+            &reserved_ts_schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(reserved_ts_batch)]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect_err("caller-supplied wyrd_ingested_at must be rejected");
+    assert_eq!(
+        reserved_ts_err.code(),
+        "WYRD_VALA_400_BIFROST_RESERVED_COLUMN"
+    );
+
+    let reserved_custom_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("wyrd_custom", DataType::Utf8, false),
+    ]));
+    let reserved_custom_batch = RecordBatch::try_new(
+        Arc::clone(&reserved_custom_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec!["a"])),
+            Arc::new(StringArray::from(vec!["forbidden"])),
+        ],
+    )
+    .expect("construct batch with wyrd_custom");
+    let reserved_custom_err = bifrost
+        .bulk_load(
+            &table_name,
+            &reserved_custom_schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(
+                reserved_custom_batch,
+            )]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect_err("caller-supplied wyrd_custom must be rejected");
+    assert_eq!(
+        reserved_custom_err.code(),
+        "WYRD_VALA_400_BIFROST_RESERVED_COLUMN"
+    );
+
+    // None of the rejected requests committed any rows.
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 0);
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Stale and post-alter `expected_table_version` checks return HTTP 409
+/// (`WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT`), while pinning the new
+/// version succeeds.
+///
+/// # Panics
+///
+/// Panics if version conflict detection or post-alter loading fails.
+#[tokio::test]
+async fn bulk_load_rejects_stale_and_post_alter_table_version() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-version-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_version_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    let (ns, name) = split_table_fqn(&fqn);
+    let initial = bifrost
+        .describe_table(ns, name)
+        .await
+        .expect("describe table");
+
+    // 1. Non-matching expected_table_version returns 409.
+    let bogus_version = TableVersion::new(initial.table_version.get() + 42).expect("valid version");
+    let mismatch_err = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 1, 4, "bogus",
+            ))]),
+            BulkLoadOptions::default().with_expected_table_version(bogus_version),
+        )
+        .await
+        .expect_err("mismatched expected_table_version must return 409");
+    assert_eq!(
+        mismatch_err.code(),
+        "WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT"
+    );
+
+    // 2. Alter table to bump table_version, then bulk_load with old version -> 409.
+    let altered = bifrost
+        .alter_table(
+            ns,
+            name,
+            &AlterTableRequest {
+                expected_table_version: initial.table_version,
+                physical_layout: None,
+                add_columns: Some(vec![FieldSpec {
+                    name: "note".to_owned(),
+                    data_type: DataTypeSpec::Utf8,
+                    nullable: true,
+                    metadata: std::collections::BTreeMap::new(),
+                }]),
+                rename_columns: None,
+            },
+        )
+        .await
+        .expect("alter_table adds nullable column");
+    assert!(altered.table_version.get() > initial.table_version.get());
+
+    let stale_err = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 1, 4, "stale",
+            ))]),
+            BulkLoadOptions::default().with_expected_table_version(initial.table_version),
+        )
+        .await
+        .expect_err("stale expected_table_version after alter_table must return 409");
+    assert_eq!(
+        stale_err.code(),
+        "WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT"
+    );
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 0);
+
+    // 3. Loading with the new table_version and evolved schema succeeds.
+    let evolved_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
+    ]));
+    let evolved_batch = RecordBatch::try_new(
+        Arc::clone(&evolved_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringArray::from(vec!["f1", "f2", "f3", "f4"])),
+            Arc::new(StringArray::from(vec![
+                Some("n1"),
+                None,
+                Some("n3"),
+                Some("n4"),
+            ])),
+        ],
+    )
+    .expect("construct evolved RecordBatch");
+    let receipt = bifrost
+        .bulk_load(
+            &table_name,
+            &evolved_schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(evolved_batch)]),
+            BulkLoadOptions::default().with_expected_table_version(altered.table_version),
+        )
+        .await
+        .expect("bulk_load with current table_version succeeds");
+    assert_eq!(receipt.table_version, altered.table_version);
+    assert_eq!(receipt.rows_loaded, 4);
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 4);
+
+    // 4. Concurrent in-flight `alter_table` while a bulk-load stream is mid-upload
+    //    (before EOF/commit) must fence at the catalog commit boundary, reject
+    //    with 409 TableVersionConflict, commit 0 additional rows, and delete
+    //    its uncommitted files.
+    let in_flight_op_id = Uuid::now_v7();
+    let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<Result<RecordBatch, std::io::Error>>(4);
+    let in_flight_stream = tokio_stream::wrappers::ReceiverStream::new(batch_rx);
+    let in_flight_bifrost = Bifrost::query_only(&owner_client);
+    let in_flight_table = table_name.clone();
+    let in_flight_schema = Arc::clone(&evolved_schema);
+    let load_task = tokio::spawn(async move {
+        in_flight_bifrost
+            .bulk_load(
+                &in_flight_table,
+                &in_flight_schema,
+                in_flight_stream,
+                BulkLoadOptions::default().with_bulk_op_id(in_flight_op_id),
+            )
+            .await
+    });
+
+    let make_evolved_batch = |start_id: i64| {
+        RecordBatch::try_new(
+            Arc::clone(&evolved_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![start_id, start_id + 1])),
+                Arc::new(StringArray::from(vec!["inflight-a", "inflight-b"])),
+                Arc::new(StringArray::from(vec![Some("m1"), None])),
+            ],
+        )
+        .expect("construct in-flight evolved RecordBatch")
+    };
+
+    // Send first batch so the server admits the load and pins `altered.table_version`.
+    batch_tx
+        .send(Ok(make_evolved_batch(100)))
+        .await
+        .expect("send first in-flight batch");
+    let admit_deadline = Instant::now() + Duration::from_secs(5);
+    while server
+        .state()
+        .bifrost
+        .bulk_ingest()
+        .is_none_or(|b| b.active_loads() < 1)
+    {
+        assert!(
+            Instant::now() < admit_deadline,
+            "in-flight bulk load did not enter active_loads in time"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Alter the table definition while the bulk load is in flight (preserving
+    // the current snapshot ID!).
+    let altered_during_upload = bifrost
+        .alter_table(
+            ns,
+            name,
+            &AlterTableRequest {
+                expected_table_version: altered.table_version,
+                physical_layout: None,
+                add_columns: Some(vec![FieldSpec {
+                    name: "extra_tag".to_owned(),
+                    data_type: DataTypeSpec::Utf8,
+                    nullable: true,
+                    metadata: std::collections::BTreeMap::new(),
+                }]),
+                rename_columns: None,
+            },
+        )
+        .await
+        .expect("in-flight alter_table succeeds");
+    assert!(altered_during_upload.table_version.get() > altered.table_version.get());
+
+    // Finish streaming the in-flight bulk load and close the stream.
+    batch_tx
+        .send(Ok(make_evolved_batch(200)))
+        .await
+        .expect("send second in-flight batch");
+    drop(batch_tx);
+
+    let in_flight_err = load_task
+        .await
+        .expect("in-flight bulk_load task joins")
+        .expect_err("bulk_load across concurrent alter_table must fail with 409");
+    assert_eq!(
+        in_flight_err.code(),
+        "WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT"
+    );
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        4,
+        "rejected in-flight bulk load must commit 0 additional rows"
+    );
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let leftover = find_files_containing(&storage_root, &in_flight_op_id.to_string());
+    assert!(
+        leftover.is_empty(),
+        "rejected in-flight bulk load must delete its uncommitted files; found: {leftover:?}"
+    );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Physical policy enforcement: tables with custom non-empty `sort_keys` are
+/// rejected with HTTP 422 (`WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY`),
+/// while tables declaring a time partition plus an extra partition dimension
+/// write partitioned files and serve exact per-partition SQL queries.
+///
+/// # Panics
+///
+/// Panics if policy rejection or partitioned query verification fails.
+#[tokio::test]
+async fn bulk_load_sort_policy_rejection_and_multi_partition_writes() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-policy-owner", &["admin"]).await;
+
+    // 1. Custom non-empty sort_keys -> 422 WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY.
+    let sorted_fqn = format!("bifrost.datasets.bulk_sorted_{}", Uuid::now_v7().simple());
+    let sorted_schema = basic_schema();
+    let sorted_layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: vec![PartitionFieldWire::new(
+            "wyrd_ingested_at",
+            PartitionTransformWire::Day,
+        )],
+        sort_keys: vec![SortKeyWire {
+            column: "id".to_owned(),
+            direction: SortDirectionWire::Asc,
+            null_order: NullOrderWire::Last,
+        }],
+        bloom_columns: Vec::new(),
+    };
+    let (sorted_bifrost, sorted_table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&sorted_fqn, Arc::clone(&sorted_schema))
+            .expect("valid sorted TableConfig")
+            .with_layout(sorted_layout),
+    )
+    .await;
+
+    let policy_err = sorted_bifrost
+        .bulk_load(
+            &sorted_table,
+            &sorted_schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &sorted_schema,
+                1,
+                5,
+                "sorted",
+            ))]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect_err("custom sort_keys table must reject bulk_load with 422");
+    assert_eq!(
+        policy_err.code(),
+        "WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY"
+    );
+    assert_eq!(query_row_count(&sorted_bifrost, &sorted_fqn).await, 0);
+
+    // 2. Time partition + extra identity partition column -> writes one file per
+    //    partition and queries return exact rows for each partition.
+    let part_fqn = format!("bifrost.datasets.bulk_part_{}", Uuid::now_v7().simple());
+    let part_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+    ]));
+    let part_layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: vec![
+            PartitionFieldWire::new("wyrd_ingested_at", PartitionTransformWire::Day),
+            PartitionFieldWire::new("region", PartitionTransformWire::Identity),
+        ],
+        sort_keys: Vec::new(),
+        bloom_columns: Vec::new(),
+    };
+    let (part_bifrost, part_table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&part_fqn, Arc::clone(&part_schema))
+            .expect("valid partitioned TableConfig")
+            .with_layout(part_layout),
+    )
+    .await;
+
+    let part_batch = RecordBatch::try_new(
+        Arc::clone(&part_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+            Arc::new(StringArray::from(vec![
+                "us-east", "eu-west", "ap-south", "us-east", "eu-west", "ap-south",
+            ])),
+        ],
+    )
+    .expect("construct multi-partition RecordBatch");
+
+    let receipt = part_bifrost
+        .bulk_load(
+            &part_table,
+            &part_schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(part_batch)]),
+            BulkLoadOptions::default(),
+        )
+        .await
+        .expect("multi-partition bulk_load succeeds");
+    assert_eq!(receipt.rows_loaded, 6);
+    assert!(
+        receipt.files_written >= 3,
+        "expected at least 3 partitioned files, got {}",
+        receipt.files_written
+    );
+
+    for (region, expected_ids) in [
+        ("us-east", vec![1_i64, 4]),
+        ("eu-west", vec![2_i64, 5]),
+        ("ap-south", vec![3_i64, 6]),
+    ] {
+        let res = part_bifrost
+            .sql(
+                &format!("SELECT id FROM {part_fqn} WHERE region = '{region}' ORDER BY id"),
+                &[],
+            )
+            .await
+            .expect("partition-filtered SQL succeeds");
+        let mut actual_ids = Vec::new();
+        for batch in res.batches() {
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column");
+            for i in 0..batch.num_rows() {
+                actual_ids.push(col.value(i));
+            }
+        }
+        assert_eq!(actual_ids, expected_ids, "mismatch for region {region}");
+    }
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Client disconnect mid-stream before EOF cancels server writers, commits zero
+/// rows, and leaves zero uncommitted files under `/data/bulk/` on storage.
+///
+/// # Panics
+///
+/// Panics if rows are committed or uncommitted bulk objects remain on disk.
+#[tokio::test]
+async fn bulk_load_client_disconnect_commits_nothing_and_cleans_uncommitted_files() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-cancel-owner", &["admin"]).await;
+    let api_key = bootstrap_user_jwt(&server, "bulk-cancel-http", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_cancel_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, _table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    let (ns, name) = split_table_fqn(&fqn);
+    let base_url = server.base_url().expect("HTTP base URL");
+    let endpoint = format!("{base_url}/v1/bifrost/tables/{ns}/{name}/bulk-load");
+    let bulk_op_id = Uuid::now_v7();
+
+    // Encode schema + 1 valid batch WITHOUT writing the EOS trailer.
+    let mut ipc_writer = StreamWriter::try_new_with_options(
+        Vec::new(),
+        schema.as_ref(),
+        IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .expect("LZ4 options"),
+    )
+    .expect("create StreamWriter");
+    ipc_writer
+        .write(&basic_batch(&schema, 0, 50, "aborted"))
+        .expect("write first batch");
+    let partial_chunk = Bytes::from(std::mem::take(ipc_writer.get_mut()));
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let body = reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx));
+    let http = reqwest::Client::new();
+
+    let request_task = tokio::spawn(async move {
+        http.post(&endpoint)
+            .header(ACCESS_TOKEN_HEADER, format!("Bearer {api_key}"))
+            .header(CONTENT_TYPE, ARROW_STREAM_CONTENT_TYPE)
+            .header("idempotency-key", bulk_op_id.to_string())
+            .body(body)
+            .send()
+            .await
+    });
+
+    // Push valid schema + first batch so the server admits the stream and starts
+    // encoding, then abort the client connection before EOS.
+    tx.send(Ok(partial_chunk))
+        .await
+        .expect("send partial IPC chunk");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    request_task.abort();
+    drop(tx);
+    let _ = request_task.await;
+
+    // Wait boundedly for the server's disconnect cleanup task to finish removing
+    // any uncommitted objects under data/bulk/.
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let needle = "data/bulk/";
+    loop {
+        let bulk_files = find_files_containing(&storage_root, needle);
+        if bulk_files.is_empty()
+            && server
+                .state()
+                .bifrost
+                .bulk_ingest()
+                .is_some_and(|b| b.active_loads() == 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "uncommitted bulk files remained after client disconnect: {bulk_files:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        0,
+        "aborted bulk load must commit zero rows"
+    );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Builds a two-batch stream that pauses at `barrier` between batch 1 and
+/// batch 2 so two concurrent bulk-load callers overlap in flight.
+fn make_synced_stream(
+    schema: SchemaRef,
+    barrier: Arc<Barrier>,
+) -> impl futures_util::Stream<Item = Result<RecordBatch, std::io::Error>> + Send + 'static {
+    async_stream::try_stream! {
+        yield basic_batch(&schema, 100, 10, "conc-a");
+        barrier.wait().await;
+        yield basic_batch(&schema, 110, 10, "conc-b");
+    }
+}
+
+/// Idempotency across sequential same-key replay, barrier-synchronized
+/// concurrent same-key replay, and lost-response replay: every replay returns
+/// the exact same [`BulkLoadReceipt`], commits 1x rows with zero duplicates,
+/// and deletes the losing concurrent invocation's uncommitted objects.
+///
+/// # Panics
+///
+/// Panics if receipts diverge, rows duplicate, or losing uncommitted objects
+/// remain on storage.
+#[tokio::test]
+async fn bulk_load_same_key_concurrent_and_lost_response_replay_idempotency() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-replay-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_replay_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+
+    // 1. Sequential same-key replay.
+    let op_seq = Uuid::now_v7();
+    let receipt_1 = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 0, 12, "seq",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_seq),
+        )
+        .await
+        .expect("initial bulk_load succeeds");
+    assert_eq!(receipt_1.rows_loaded, 12);
+
+    let receipt_1_replay = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 0, 12, "seq",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_seq),
+        )
+        .await
+        .expect("sequential replay returns committed receipt");
+    assert_eq!(receipt_1_replay, receipt_1);
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 12);
+
+    // 2. Concurrent same-key replay synchronized at a barrier so both requests
+    //    pass admission and stream batches before either reaches EOF/commit.
+    let op_concurrent = Uuid::now_v7();
+    let barrier = Arc::new(Barrier::new(2));
+
+    let b1 = Bifrost::query_only(&owner_client);
+    let b2 = Bifrost::query_only(&owner_client);
+    let (res_a, res_b) = tokio::join!(
+        b1.bulk_load(
+            &table_name,
+            &schema,
+            make_synced_stream(Arc::clone(&schema), Arc::clone(&barrier)),
+            BulkLoadOptions::default().with_bulk_op_id(op_concurrent),
+        ),
+        b2.bulk_load(
+            &table_name,
+            &schema,
+            make_synced_stream(Arc::clone(&schema), Arc::clone(&barrier)),
+            BulkLoadOptions::default().with_bulk_op_id(op_concurrent),
+        ),
+    );
+    let receipt_a = res_a.expect("concurrent invocation A succeeds");
+    let receipt_b = res_b.expect("concurrent invocation B succeeds");
+    assert_eq!(
+        receipt_a, receipt_b,
+        "concurrent same-key callers must receive identical BulkLoadReceipt"
+    );
+    assert_eq!(receipt_a.bulk_op_id, op_concurrent);
+    assert_eq!(receipt_a.rows_loaded, 20);
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        32,
+        "table must contain 12 + 20 = 32 rows (no duplicates)"
+    );
+
+    // Losing invocation's uncommitted objects under this bulk_op_id must have
+    // been deleted, leaving exactly `files_written` committed files.
+    let op_files = find_files_containing(&storage_root, &op_concurrent.to_string());
+    assert_eq!(
+        u64::try_from(op_files.len()).expect("file count fits u64"),
+        receipt_a.files_written,
+        "losing concurrent bulk load must delete its uncommitted objects; found: {op_files:?}"
+    );
+
+    // 3. Lost-response replay: commit succeeds, caller loses the response and
+    //    retries with the same bulk_op_id -> reconciles to the exact committed
+    //    snapshot without duplicating rows.
+    let op_lost = Uuid::now_v7();
+    let original_lost = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 200, 8, "lost",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_lost),
+        )
+        .await
+        .expect("committed before simulated response loss");
+    let expected_snapshot_id = original_lost.snapshot_id;
+    let expected_bytes = original_lost.bytes_written;
+    let _ = original_lost;
+
+    let recovered = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 200, 8, "lost",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_lost),
+        )
+        .await
+        .expect("lost-response replay reconciles to committed receipt");
+    assert_eq!(recovered.bulk_op_id, op_lost);
+    assert_eq!(recovered.snapshot_id, expected_snapshot_id);
+    assert_eq!(recovered.rows_loaded, 8);
+    assert_eq!(recovered.bytes_written, expected_bytes);
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 40);
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Forge interoperability: five small bulk-loaded remainder files reside under
+/// `/data/bulk/` (outside `ForgeOutputIdentity`, never touched by `orphan_gc`),
+/// trigger normal Forge small-file auto-compaction cleanly, and preserve every
+/// row intact after compaction.
+///
+/// # Panics
+///
+/// Panics if Forge compaction fails, rows are lost, or bulk paths collide with
+/// Forge's managed prefix.
+#[tokio::test]
+async fn bulk_load_forge_compaction_and_orphan_gc_boundary() {
+    let observer = ForgeWorkerCompletionObserver::new();
+    let server = WyrdTestServer::builder()
+        .with_forge_interval(Duration::from_secs(1))
+        .with_forge_process_role_for_test(ServerTarget::Combined)
+        .with_forge_completion_observer_for_test(observer.clone())
+        .start_bound()
+        .await
+        .expect("bound server with Forge supervisor starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-forge-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_forge_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    // Load 5 small remainder files (< 75% of target_file_size_bytes) so Forge's
+    // small-file threshold (>= 5 small files) activates compaction.
+    let mut bulk_op_ids = Vec::with_capacity(5);
+    for idx in 0_i64..5 {
+        let op_id = Uuid::now_v7();
+        bulk_op_ids.push(op_id);
+        let receipt = bifrost
+            .bulk_load(
+                &table_name,
+                &schema,
+                stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                    &schema,
+                    idx * 10,
+                    10,
+                    &format!("small-{idx}"),
+                ))]),
+                BulkLoadOptions::default().with_bulk_op_id(op_id),
+            )
+            .await
+            .expect("small bulk_load succeeds");
+        assert_eq!(receipt.rows_loaded, 10);
+        assert_eq!(receipt.files_written, 1);
+    }
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 50);
+
+    // Every bulk-loaded file lives under `/data/bulk/`, outside Forge's
+    // `ForgeOutputIdentity` (`/data/forge/`).
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let bulk_files = find_files_containing(&storage_root, "data/bulk/");
+    assert_eq!(
+        bulk_files.len(),
+        5,
+        "expected 5 bulk-loaded files under data/bulk/; got {bulk_files:?}"
+    );
+    for path in &bulk_files {
+        let as_str = path.to_string_lossy();
+        assert!(
+            !as_str.contains("/data/forge/"),
+            "bulk-load file must live outside ForgeOutputIdentity prefix: {as_str}"
+        );
+    }
+
+    // Run a Forge maintenance pass (which includes orphan_gc) first and confirm
+    // none of the bulk-loaded files are touched.
+    let maint_before = server.completed_forge_scheduler_passes_for_test();
+    server.request_forge_maintenance_pass_for_test();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        server.wait_for_forge_scheduler_passes_for_test(maint_before + 1),
+    )
+    .await
+    .expect("Forge maintenance pass completes");
+    assert_eq!(
+        find_files_containing(&storage_root, "data/bulk/").len(),
+        5,
+        "orphan_gc must never delete bulk-loaded objects"
+    );
+
+    // Advance Forge's deterministic clock past the default 1-hour compaction
+    // interval, then wait for the pull-based Forge worker to compact the 5
+    // small bulk-loaded remainder files into `/data/forge/`.
+    server
+        .forge_clock()
+        .advance(chrono::Duration::hours(2))
+        .expect("advance Forge clock past compaction interval");
+    server.request_forge_scheduler_pass_for_test();
+    let compact_deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(
+            observer.returned_errors().is_empty(),
+            "Forge worker returned errors: {:?}",
+            observer.returned_errors()
+        );
+        let forge_files = find_files_containing(&storage_root, "data/forge/");
+        if !forge_files.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < compact_deadline,
+            "expected Forge to compact the 5 small bulk-loaded files into data/forge/"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        50,
+        "all 50 bulk-loaded rows must remain intact after Forge compaction"
+    );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Fault behavior applied by [`FaultWrappingCatalog`] around the real
+/// `BifrostAtomicCommitCatalog`.
+enum JourneyCommitFault {
+    /// Execute a real definition-only `alter_table` (changing `bloom_columns`
+    /// while preserving `snapshot_id`, `schema_id`, `spec_id`, and
+    /// `sort_order_id`) right before forwarding `update_table` into the atomic
+    /// SQL CAS boundary.
+    RaceDefinitionOnlyAlter {
+        /// Client used to execute the concurrent `alter_table`.
+        bifrost: Box<Bifrost>,
+        /// Target logical namespace.
+        namespace: String,
+        /// Target logical table name.
+        table: String,
+        /// Current table version expected by `alter_table`.
+        expected_version: TableVersion,
+        /// Physical layout edit carrying the definition-only Bloom change.
+        layout: PhysicalLayoutEdit,
+        /// Ensures the race triggers once.
+        fired: AtomicBool,
+    },
+    /// Commit the snapshot to `PostgreSQL`/Iceberg through the real inner
+    /// catalog, then return a retryable ambiguous error once (simulating a
+    /// landed-but-unacknowledged commit).
+    LandedThenUnacked {
+        /// Tracks whether the one-shot fault already fired.
+        fired: AtomicBool,
+        /// Counts `update_table` calls observed.
+        update_calls: Arc<AtomicUsize>,
+    },
+    /// Commit the snapshot to `PostgreSQL`/Iceberg through the real inner
+    /// catalog, return an ambiguous error, AND fail subsequent reconciliation
+    /// `load_table` calls until the fault is cleared.
+    LandedAndFailReconcile {
+        /// Armed after `update_table` commits so reconciliation `load_table`
+        /// fails deterministically.
+        fault_armed: AtomicBool,
+        /// Records the real committed snapshot ID for post-recovery assertion.
+        committed_snapshot_id: Arc<std::sync::Mutex<Option<i64>>>,
+    },
+}
+
+/// Test-only [`Catalog`] wrapper injecting deterministic commit-boundary
+/// faults around the real `PostgreSQL`/Iceberg commit catalog.
+struct FaultWrappingCatalog {
+    /// Real underlying atomic commit catalog.
+    inner: Arc<dyn Catalog>,
+    /// Injected fault behavior.
+    fault: Arc<JourneyCommitFault>,
+}
+
+impl std::fmt::Debug for FaultWrappingCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaultWrappingCatalog")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Catalog for FaultWrappingCatalog {
+    async fn list_namespaces(
+        &self,
+        parent: Option<&NamespaceIdent>,
+    ) -> iceberg::Result<Vec<NamespaceIdent>> {
+        self.inner.list_namespaces(parent).await
+    }
+
+    async fn create_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<Namespace> {
+        self.inner.create_namespace(namespace, properties).await
+    }
+
+    async fn get_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<Namespace> {
+        self.inner.get_namespace(namespace).await
+    }
+
+    async fn namespace_exists(&self, namespace: &NamespaceIdent) -> iceberg::Result<bool> {
+        self.inner.namespace_exists(namespace).await
+    }
+
+    async fn update_namespace(
+        &self,
+        namespace: &NamespaceIdent,
+        properties: HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        self.inner.update_namespace(namespace, properties).await
+    }
+
+    async fn drop_namespace(&self, namespace: &NamespaceIdent) -> iceberg::Result<()> {
+        self.inner.drop_namespace(namespace).await
+    }
+
+    async fn list_tables(&self, namespace: &NamespaceIdent) -> iceberg::Result<Vec<TableIdent>> {
+        self.inner.list_tables(namespace).await
+    }
+
+    async fn create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> iceberg::Result<Table> {
+        self.inner.create_table(namespace, creation).await
+    }
+
+    async fn load_table(&self, table: &TableIdent) -> iceberg::Result<Table> {
+        if let JourneyCommitFault::LandedAndFailReconcile { fault_armed, .. } = self.fault.as_ref()
+            && fault_armed.load(Ordering::SeqCst)
+        {
+            return Err(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                "simulated reconciliation load_table failure",
+            )
+            .with_retryable(true));
+        }
+        self.inner.load_table(table).await
+    }
+
+    async fn drop_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.drop_table(table).await
+    }
+
+    async fn purge_table(&self, table: &TableIdent) -> iceberg::Result<()> {
+        self.inner.purge_table(table).await
+    }
+
+    async fn table_exists(&self, table: &TableIdent) -> iceberg::Result<bool> {
+        self.inner.table_exists(table).await
+    }
+
+    async fn rename_table(&self, src: &TableIdent, dest: &TableIdent) -> iceberg::Result<()> {
+        self.inner.rename_table(src, dest).await
+    }
+
+    async fn register_table(
+        &self,
+        table: &TableIdent,
+        metadata_location: String,
+    ) -> iceberg::Result<Table> {
+        self.inner.register_table(table, metadata_location).await
+    }
+
+    async fn update_table(&self, commit: TableCommit) -> iceberg::Result<Table> {
+        match self.fault.as_ref() {
+            JourneyCommitFault::RaceDefinitionOnlyAlter {
+                bifrost,
+                namespace,
+                table,
+                expected_version,
+                layout,
+                fired,
+            } => {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    bifrost
+                        .alter_table(
+                            namespace,
+                            table,
+                            &AlterTableRequest {
+                                expected_table_version: *expected_version,
+                                physical_layout: Some(layout.clone()),
+                                add_columns: None,
+                                rename_columns: None,
+                            },
+                        )
+                        .await
+                        .map_err(|error| {
+                            iceberg::Error::new(
+                                iceberg::ErrorKind::Unexpected,
+                                format!("concurrent alter_table failed: {error}"),
+                            )
+                        })?;
+                }
+                self.inner.update_table(commit).await
+            }
+            JourneyCommitFault::LandedThenUnacked {
+                fired,
+                update_calls,
+            } => {
+                update_calls.fetch_add(1, Ordering::SeqCst);
+                let committed = self.inner.update_table(commit).await?;
+                if !fired.swap(true, Ordering::SeqCst) {
+                    return Err(iceberg::Error::new(
+                        iceberg::ErrorKind::Unexpected,
+                        "simulated lost acknowledgement after snapshot commit",
+                    )
+                    .with_retryable(true));
+                }
+                Ok(committed)
+            }
+            JourneyCommitFault::LandedAndFailReconcile {
+                fault_armed,
+                committed_snapshot_id,
+            } => {
+                let committed = self.inner.update_table(commit).await?;
+                if let Ok(mut guard) = committed_snapshot_id.lock() {
+                    *guard = committed.metadata().current_snapshot_id();
+                }
+                fault_armed.store(true, Ordering::SeqCst);
+                Err(iceberg::Error::new(
+                    iceberg::ErrorKind::Unexpected,
+                    "simulated ambiguous commit error with unavailable reconciliation",
+                )
+                .with_retryable(true))
+            }
+        }
+    }
+}
+
+/// Atomic SQL catalog commit boundary: even when a concurrent definition-only
+/// `alter_table` (changing only `bloom_columns`, preserving `snapshot_id`,
+/// `schema_id`, `spec_id`, and `sort_order_id`) commits in the exact window
+/// right before `update_table`, `vala.bifrost_publish_table_snapshot` rejects
+/// the stale commit atomically, returning HTTP 409 `TableVersionConflict`,
+/// committing zero rows, and deleting all uncommitted objects.
+///
+/// # Panics
+///
+/// Panics if the race is not rejected with 409, rows commit, or uncommitted
+/// files remain on disk.
+#[tokio::test]
+async fn bulk_load_atomic_sql_fence_rejects_definition_only_alter_at_commit_boundary() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-atomic-fence-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_fence_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    let (ns, name) = fqn.rsplit_once('.').expect("fqn has namespace and table");
+    let initial = bifrost
+        .describe_table(ns, name)
+        .await
+        .expect("describe initial table");
+
+    // Build a definition-only physical layout change (Bloom columns only) that
+    // leaves snapshot_id, schema_id, spec_id, and sort_order_id untouched.
+    let bloom_only_layout = PhysicalLayoutEdit {
+        partition_by: None,
+        sort_keys: None,
+        bloom_columns: Some(vec!["label".to_owned()]),
+    };
+
+    let fault = Arc::new(JourneyCommitFault::RaceDefinitionOnlyAlter {
+        bifrost: Box::new(Bifrost::query_only(&owner_client)),
+        namespace: ns.to_owned(),
+        table: name.to_owned(),
+        expected_version: initial.table_version,
+        layout: bloom_only_layout,
+        fired: AtomicBool::new(false),
+    });
+    let hook: BulkCommitFaultHook = Arc::new(move |inner| {
+        Arc::new(FaultWrappingCatalog {
+            inner,
+            fault: Arc::clone(&fault),
+        })
+    });
+    server
+        .state()
+        .bifrost
+        .bulk_ingest()
+        .expect("bulk_ingest enabled")
+        .set_commit_fault_for_test(Some(hook));
+
+    let op_id = Uuid::now_v7();
+    let err = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema,
+                0,
+                10,
+                "raced-def-edit",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_id),
+        )
+        .await
+        .expect_err("definition-only alter at SQL commit boundary must fail with 409");
+
+    server
+        .state()
+        .bifrost
+        .bulk_ingest()
+        .expect("bulk_ingest enabled")
+        .set_commit_fault_for_test(None);
+
+    assert_eq!(err.code(), "WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT");
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        0,
+        "rejected atomic-fence bulk load must commit zero rows"
+    );
+
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let leaked_files = find_files_containing(&storage_root, &op_id.to_string());
+    assert!(
+        leaked_files.is_empty(),
+        "rejected atomic-fence bulk load must delete uncommitted objects; found: {leaked_files:?}"
+    );
+
+    // Confirm the concurrent definition-only alter_table did advance table_version.
+    let after = bifrost
+        .describe_table(ns, name)
+        .await
+        .expect("describe table after race");
+    assert_eq!(after.table_version.get(), initial.table_version.get() + 1);
+    assert_eq!(
+        after.physical_layout.bloom_columns,
+        vec!["label".to_owned()]
+    );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// End-to-end fault-injected commit-uncertainty journeys driving
+/// `wyrd_client::Bifrost::bulk_load` -> `WyrdTestServer` -> `PostgreSQL` ->
+/// object store -> `wyrd_client::Bifrost::collect_bounded`:
+///
+/// 1. Landed-but-unacknowledged commit: `update_table` commits the snapshot to
+///    `PostgreSQL`/Iceberg and then returns a retryable error -> `bulk_load`
+///    reconciles via `wyrd.bulk_op_id`, returns the exact committed
+///    `BulkLoadReceipt`, preserves committed objects on disk, and queries see
+///    1x rows (zero duplicates).
+/// 2. Unresolved/indeterminate commit: `update_table` commits the snapshot AND
+///    reconciliation `load_table` also fails -> `bulk_load` returns HTTP 503
+///    `WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE`, preserves the
+///    uploaded objects on disk (does NOT delete them), and a subsequent retry
+///    with the same `bulk_op_id` once the fault clears reconciles to the exact
+///    committed receipt with 1x rows (zero duplicates).
+///
+/// # Panics
+///
+/// Panics if reconciliation receipts diverge, objects are prematurely deleted,
+/// or rows are missing or duplicated.
+#[tokio::test]
+async fn bulk_load_fault_injected_landed_unacked_and_indeterminate_commit_journeys() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-fault-journey-owner", &["admin"]).await;
+
+    let fqn = format!("bifrost.datasets.bulk_fault_{}", Uuid::now_v7().simple());
+    let schema = basic_schema();
+    let (bifrost, table_name) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let bulk_ingest = server
+        .state()
+        .bifrost
+        .bulk_ingest()
+        .expect("bulk_ingest enabled");
+
+    // 1. Landed-but-unacknowledged commit.
+    let update_calls = Arc::new(AtomicUsize::new(0));
+    let unacked_fault = Arc::new(JourneyCommitFault::LandedThenUnacked {
+        fired: AtomicBool::new(false),
+        update_calls: Arc::clone(&update_calls),
+    });
+    bulk_ingest.set_commit_fault_for_test(Some(Arc::new(move |inner| {
+        Arc::new(FaultWrappingCatalog {
+            inner,
+            fault: Arc::clone(&unacked_fault),
+        })
+    })));
+
+    let op_unacked = Uuid::now_v7();
+    let unacked_receipt = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 0, 15, "unacked",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_unacked),
+        )
+        .await
+        .expect("landed-but-unacknowledged commit must reconcile to committed receipt");
+    bulk_ingest.set_commit_fault_for_test(None);
+
+    assert_eq!(unacked_receipt.bulk_op_id, op_unacked);
+    assert_eq!(unacked_receipt.rows_loaded, 15);
+    assert_eq!(unacked_receipt.files_written, 1);
+    assert!(unacked_receipt.bytes_written > 0);
+    assert_eq!(
+        update_calls.load(Ordering::SeqCst),
+        1,
+        "reconciled landed commit must not re-attempt update_table"
+    );
+    let unacked_files = find_files_containing(&storage_root, &op_unacked.to_string());
+    assert_eq!(
+        u64::try_from(unacked_files.len()).expect("file count fits u64"),
+        unacked_receipt.files_written,
+        "committed objects must remain on disk; found: {unacked_files:?}"
+    );
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        15,
+        "table must contain exactly 1x rows (15) after landed-unacked reconciliation"
+    );
+
+    // 2. Unresolved/indeterminate commit -> HTTP 503, objects preserved, then
+    //    same-key retry after fault clears reconciles to exact committed receipt.
+    let committed_snapshot_id = Arc::new(std::sync::Mutex::new(None::<i64>));
+    let indeterminate_fault = Arc::new(JourneyCommitFault::LandedAndFailReconcile {
+        fault_armed: AtomicBool::new(false),
+        committed_snapshot_id: Arc::clone(&committed_snapshot_id),
+    });
+    bulk_ingest.set_commit_fault_for_test(Some(Arc::new(move |inner| {
+        Arc::new(FaultWrappingCatalog {
+            inner,
+            fault: Arc::clone(&indeterminate_fault),
+        })
+    })));
+
+    let op_indeterminate = Uuid::now_v7();
+    let indeterminate_err = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema,
+                100,
+                12,
+                "indeterminate",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_indeterminate),
+        )
+        .await
+        .expect_err("unresolvable ambiguous commit must return 503 CommitIndeterminate");
+    assert_eq!(
+        indeterminate_err.code(),
+        "WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE"
+    );
+
+    // Uploaded objects MUST remain intact on disk after CommitIndeterminate.
+    let preserved_files = find_files_containing(&storage_root, &op_indeterminate.to_string());
+    assert_eq!(
+        preserved_files.len(),
+        1,
+        "CommitIndeterminate must preserve uploaded objects on disk; found: {preserved_files:?}"
+    );
+
+    // Clear the fault and retry with the exact same `bulk_op_id`.
+    bulk_ingest.set_commit_fault_for_test(None);
+
+    let reconciled_receipt = bifrost
+        .bulk_load(
+            &table_name,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema,
+                100,
+                12,
+                "indeterminate",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_indeterminate),
+        )
+        .await
+        .expect("retry after indeterminate commit must reconcile to exact committed receipt");
+
+    let expected_snapshot_id = committed_snapshot_id
+        .lock()
+        .expect("snapshot lock")
+        .expect("snapshot landed before indeterminate error");
+    assert_eq!(reconciled_receipt.bulk_op_id, op_indeterminate);
+    assert_eq!(reconciled_receipt.snapshot_id, expected_snapshot_id);
+    assert_eq!(reconciled_receipt.rows_loaded, 12);
+    assert_eq!(reconciled_receipt.files_written, 1);
+    assert!(reconciled_receipt.bytes_written > 0);
+    assert_eq!(
+        query_row_count(&bifrost, &fqn).await,
+        27,
+        "table must contain 15 + 12 = 27 rows (zero duplicates) after indeterminate recovery"
+    );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}

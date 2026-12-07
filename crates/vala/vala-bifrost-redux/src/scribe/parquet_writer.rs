@@ -324,16 +324,30 @@ const REMOTE_PART_BYTES: usize = crate::scribe::memory::PARQUET_TRANSFER_BUFFER_
 /// Parts of one streamed object that may upload while the next one fills.
 const REMOTE_PARTS_IN_FLIGHT: usize = 2;
 
+/// Memory charge keeping one [`RemoteObjectSink`]'s part buffers governed.
+enum RemoteSinkLease {
+    /// Scribe persistence memory lease.
+    Scribe {
+        /// Held Scribe persistence lease dropped with the sink.
+        _lease: crate::resources::ScribeMemoryLease,
+    },
+    /// Shared `DataFusion` memory-pool reservation (used by bulk ingest).
+    Pool {
+        /// Held pool reservation dropped with the sink.
+        _reservation: datafusion::execution::memory_pool::MemoryReservation,
+    },
+}
+
 /// Streams one final object into a multipart upload as the encoder writes it.
 ///
 /// Bytes are hashed as they arrive and cut into [`REMOTE_PART_BYTES`] parts;
 /// at most [`REMOTE_PARTS_IN_FLIGHT`] upload while the next fills, and the
 /// encoder waits, off its CPU lane, only when the store falls behind. The
-/// part buffers are charged to Scribe persistence memory for the sink's life.
+/// part buffers are charged to governed memory for the sink's life.
 /// A sink dropped before [`Self::complete`] aborts its upload, so a failed or
 /// cancelled encode leaves no object; the key is unpublished until the
 /// fenced commit, so a retry simply writes it again.
-struct RemoteObjectSink {
+pub(crate) struct RemoteObjectSink {
     /// The open upload; taken by completion or abort.
     upload: Option<Box<dyn object_store::MultipartUpload>>,
     /// Store the completed object is confirmed against.
@@ -350,8 +364,8 @@ struct RemoteObjectSink {
     hasher: Sha256,
     /// Bytes written.
     length: u64,
-    /// Persistence charge for the filling part and the parts in flight.
-    _buffers: crate::resources::ScribeMemoryLease,
+    /// Governed memory charge for the filling part and the parts in flight.
+    _buffers: RemoteSinkLease,
 }
 
 impl RemoteObjectSink {
@@ -370,25 +384,74 @@ impl RemoteObjectSink {
             crate::scribe::memory::MemoryCategory::Persistence,
             REMOTE_PART_BYTES.saturating_mul(REMOTE_PARTS_IN_FLIGHT + 1),
         )?;
+        Self::open_with_lease(
+            Arc::clone(&remote.objects),
+            remote.runtime.clone(),
+            object_identity,
+            RemoteSinkLease::Scribe { _lease: buffers },
+        )
+    }
+
+    /// Opens a multipart upload for `object_identity` charging part buffers to
+    /// a shared `DataFusion` [`datafusion::execution::memory_pool::MemoryPool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::IngestBusy`] when `pool` cannot reserve the part
+    /// buffers and [`ScribeError::Internal`] when the upload cannot start.
+    pub(crate) fn open_with_pool(
+        objects: Arc<dyn object_store::ObjectStore>,
+        runtime: tokio::runtime::Handle,
+        object_identity: &str,
+        pool: &Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+    ) -> Result<Self, ScribeError> {
+        let reservation =
+            datafusion::execution::memory_pool::MemoryConsumer::new("bifrost-bulk-remote-sink")
+                .register(pool);
+        let charge = REMOTE_PART_BYTES.saturating_mul(REMOTE_PARTS_IN_FLIGHT + 1);
+        reservation
+            .try_grow(charge)
+            .map_err(|_| ScribeError::IngestBusy {
+                table: object_identity.to_owned(),
+            })?;
+        Self::open_with_lease(
+            objects,
+            runtime,
+            object_identity,
+            RemoteSinkLease::Pool {
+                _reservation: reservation,
+            },
+        )
+    }
+
+    /// Starts the multipart upload with an already-acquired memory lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the upload cannot start.
+    fn open_with_lease(
+        objects: Arc<dyn object_store::ObjectStore>,
+        runtime: tokio::runtime::Handle,
+        object_identity: &str,
+        lease: RemoteSinkLease,
+    ) -> Result<Self, ScribeError> {
         let location = object_store::path::Path::from(object_identity);
         let upload = wyrd_runtime::resources::CpuLanes::off_lane(|| {
-            remote
-                .runtime
-                .block_on(remote.objects.put_multipart(&location))
+            runtime.block_on(objects.put_multipart(&location))
         })
         .map_err(|error| ScribeError::Internal {
-            detail: format!("start the upload of Scribe object {object_identity}: {error}"),
+            detail: format!("start the upload of Bifrost object {object_identity}: {error}"),
         })?;
         Ok(Self {
             upload: Some(upload),
-            objects: Arc::clone(&remote.objects),
+            objects,
             location,
-            runtime: remote.runtime.clone(),
+            runtime,
             part: Vec::with_capacity(REMOTE_PART_BYTES),
             in_flight: std::collections::VecDeque::new(),
             hasher: Sha256::new(),
             length: 0,
-            _buffers: buffers,
+            _buffers: lease,
         })
     }
 
@@ -438,7 +501,7 @@ impl RemoteObjectSink {
     /// Returns [`ScribeError::Internal`] when a part, the completion, or the
     /// length check fails. A failed completion is not retried here: the
     /// claim's attempt fails and its retry writes the unpublished key again.
-    fn complete(&mut self) -> Result<(String, u64), ScribeError> {
+    pub(crate) fn complete(&mut self) -> Result<(String, u64), ScribeError> {
         let location = self.location.to_string();
         let failed = |error: &dyn std::fmt::Display| ScribeError::Internal {
             detail: format!("complete the upload of Scribe object {location}: {error}"),

@@ -7,14 +7,17 @@
 //! rendered by the single `WyrdErrorResponse`.
 
 use arrow::datatypes::Field;
+use axum::body::Body;
+use vala_bifrost_redux::bulk::BulkLoadRequest;
 use vala_bifrost_redux::catalog::{
     BifrostCatalogError, CompactionRegistration, TableAlteration, TableRef,
 };
+use vala_bifrost_redux::gate::AuthContext;
 use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::vala::api::{
-    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, RegisterTableRequest,
-    RegisterTableResponse,
+    AlterTableRequest, BifrostTableDescription, BifrostTableEntry, BulkLoadQuery, BulkLoadReceipt,
+    RegisterTableRequest, RegisterTableResponse,
 };
 use wyrd_types::spec_to_field;
 
@@ -22,6 +25,7 @@ use crate::AppState;
 use crate::audit;
 use crate::bifrost::convert;
 use crate::components::auth::Caller;
+use crate::http::middleware::edge_timeout::EdgeTimer;
 
 /// Map a Redux catalog error to the public `WyrdError` via the single delegate.
 fn map_engine_error(error: BifrostCatalogError) -> WyrdError {
@@ -240,6 +244,125 @@ pub async fn alter_table(
         )
         .await
         .map_err(map_engine_error)
+}
+
+/// Parameters for one streaming Bifrost bulk-load invocation.
+#[derive(Debug, Clone)]
+pub struct BulkLoadCall {
+    /// Target namespace segment from the route path.
+    pub namespace: String,
+    /// Target table name segment from the route path.
+    pub name: String,
+    /// Query parameters carrying optional `expected_table_version`.
+    pub query: BulkLoadQuery,
+    /// Caller-supplied idempotency key from `Idempotency-Key`.
+    pub bulk_op_id: uuid::Uuid,
+}
+
+/// Build the token-derived [`AuthContext`] for Bifrost bulk load.
+///
+/// Tenant, principal, delegation chain, and request id all come strictly from
+/// the verified [`Caller`], matching the Gate/OTLP boundary.
+fn caller_auth_context(caller: &Caller) -> AuthContext {
+    AuthContext {
+        principal: caller.principal.clone(),
+        tenant: caller.data_tenant_id,
+        request_id: caller.request_id.clone(),
+        delegation_chain: caller.delegation_chain.clone(),
+        deployment_environment: None,
+    }
+}
+
+/// Stream an Arrow IPC body into a Bifrost table as one atomic bulk load.
+///
+/// Header validation (`Content-Type` and `Idempotency-Key`) has already
+/// completed at the HTTP adapter boundary before this function runs. After
+/// resolving the namespace and verifying that the server carries a
+/// [`vala_bifrost_redux::bulk::BulkIngest`] capability, this hands off the
+/// generic [`EdgeTimer`] (when present) so `BulkIngest`'s own idle-read
+/// timeout governs the rest of the stream, and delegates authorization,
+/// non-blocking audit staging, streaming Parquet/Vortex writing, and atomic
+/// Iceberg snapshot commit to [`vala_bifrost_redux::bulk::BulkIngest::ingest_stream`].
+///
+/// # Errors
+///
+/// Returns `WYRD_SPEC_400_VALIDATION` for an unknown namespace,
+/// [`wyrd_spec::vala::BifrostError::ScribeRoleUnavailable`] when this server
+/// carries no bulk-load capability, or the mapped [`WyrdError`] produced by
+/// [`vala_bifrost_redux::bulk::BulkIngestError::into_wyrd_error`].
+#[tracing::instrument(
+    name = "bifrost.service.bulk_load",
+    level = "debug",
+    skip_all,
+    fields(
+        tenant = %caller.data_tenant_id,
+        namespace = %call.namespace,
+        table = %call.name,
+        bulk_op_id = %call.bulk_op_id,
+    )
+)]
+pub async fn bulk_load_table(
+    state: &AppState,
+    caller: Caller,
+    call: BulkLoadCall,
+    edge_timer: Option<&EdgeTimer>,
+    body: Body,
+) -> Result<BulkLoadReceipt, WyrdError> {
+    let ns = convert::namespace_from_wire(&call.namespace)?;
+    let table = TableRef::new(ns, call.name);
+    let bulk_ingest = state
+        .bifrost
+        .bulk_ingest()
+        .ok_or(wyrd_spec::vala::BifrostError::ScribeRoleUnavailable)?;
+    if let Some(timer) = edge_timer {
+        timer.hand_off();
+    }
+    let request = BulkLoadRequest {
+        auth: caller_auth_context(&caller),
+        table: table.clone(),
+        bulk_op_id: call.bulk_op_id,
+        expected_table_version: call.query.expected_table_version,
+    };
+    let receipt = bulk_ingest
+        .ingest_stream(request, body.into_data_stream())
+        .await
+        .map_err(|error| {
+            tracing::warn!(
+                %error,
+                namespace = %table.namespace.as_str(),
+                table = %table.name,
+                bulk_op_id = %call.bulk_op_id,
+                "Bifrost bulk load failed"
+            );
+            error.into_wyrd_error()
+        })?;
+
+    // Best-effort notice to the co-located Forge leader schedule so undersized
+    // bulk-load remainder files enter Forge's normal auto-compaction pull cycle
+    // once the table accumulates enough small files.
+    if let Some(coordinator) = state
+        .bifrost
+        .forge()
+        .and_then(crate::state::Forge::coordinator)
+        && let Some(term) = coordinator.held_leader_term()
+        && let Ok(table_ident) = vala_sql::row_types::forge_tasks::ForgeTaskTableIdentity::new(
+            vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME,
+            table.namespace.as_str(),
+            table.name.as_str(),
+        )
+    {
+        let notice = vala_bifrost_redux::forge::ForgeCommitNotice {
+            key: vala_bifrost_redux::forge::ForgeTableKey {
+                tenant: caller.data_tenant_id,
+                table: table_ident,
+            },
+            snapshot_id: receipt.snapshot_id,
+            settings: vala_bifrost_redux::forge::ForgeTableSettings::default(),
+        };
+        term.schedule().notify_commit(notice, chrono::Utc::now());
+    }
+
+    Ok(receipt)
 }
 
 #[cfg(test)]

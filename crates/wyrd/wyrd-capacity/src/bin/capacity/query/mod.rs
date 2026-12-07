@@ -1987,7 +1987,10 @@ async fn start(settings: &[(&str, &str)], tenants: usize) -> Result<LocalServer>
         .chain((1..tenants).map(|tenant| format!("bench-{tenant:03}")))
         .collect();
     let slugs: Vec<&str> = slugs.iter().map(String::as_str).collect();
-    Ok(LocalServer::start(&binary, &slugs, settings).await?)
+    let mut env = Vec::with_capacity(settings.len() + 1);
+    env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
+    env.extend_from_slice(settings);
+    Ok(LocalServer::start(&binary, &slugs, &env).await?)
 }
 
 /// One write path's sender and the cursor every later window continues.

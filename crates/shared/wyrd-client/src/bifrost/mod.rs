@@ -37,6 +37,7 @@
 //! [`BatchSink`]: wyrd_queue::BatchSink
 
 pub mod blocking;
+mod bulk;
 mod facade;
 mod grpc;
 mod handle;
@@ -46,6 +47,7 @@ mod scope;
 mod sink;
 mod table;
 
+pub use bulk::BulkLoadOptions;
 pub use facade::{Bifrost, BifrostOptions, QueryResult};
 /// Binding plumbing: the explicit-option client door and the shared register
 /// outcome spelling the Python and TypeScript bindings project.
@@ -69,6 +71,8 @@ pub use sink::{BifrostIngestSink, IngestTransport};
 pub use table::{Correlation, ResolvedTable, TableConfig, WriterTable};
 /// The bounded producer-queue configuration a Bifrost writer is connected with.
 pub use wyrd_queue::QueueConfig;
+/// Response receipt for a committed synchronous [`Bifrost::bulk_load`].
+pub use wyrd_spec::vala::api::BulkLoadReceipt;
 /// The physical compaction type a [`TableConfig`] declares, re-exported so SDK
 /// users name it through this public Bifrost surface.
 pub use wyrd_spec::vala::api::CompactionTypeWire;

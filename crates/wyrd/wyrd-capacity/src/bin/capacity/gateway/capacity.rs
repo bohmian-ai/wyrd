@@ -956,7 +956,12 @@ impl Capacity {
     /// Returns a server, upstream, or provisioning failure.
     async fn start(&mut self) -> Result<()> {
         let binary = release_binary()?;
-        let server = LocalServer::start(&binary, &TENANTS, &[]).await?;
+        let server = LocalServer::start(
+            &binary,
+            &TENANTS,
+            &[("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")],
+        )
+        .await?;
         let upstream = Arc::new(PacedUpstream::start(PACING, MAX_IN_FLIGHT).await?);
         let uri = upstream.uri();
         for setup in server.tenants() {

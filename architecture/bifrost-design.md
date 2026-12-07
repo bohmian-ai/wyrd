@@ -206,6 +206,16 @@ by field ID so renames retain values and a column a source predates reads null.
 The current definition and every rooted older definition remain resolvable
 under Forge's retention rules below, independently of metadata-log rollover.
 
+Synchronous bulk loads (`BulkIngest`) bind the same immutable table identity
+and `table_version` on admission, refusing a stale `expected_table_version`
+with `WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT`, and recheck both before
+every commit attempt so only unchanged-definition data commits may rebase.
+Bulk writes honor the pinned definition's field IDs, partition spec
+`(spec_id, time_partition, extra_dims)`, and Bloom settings; tables declaring
+non-empty `sort_keys` are rejected with
+`WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY` rather than silently
+writing unsorted files under a sorted table's `sort_order_id`.
+
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.
 Legacy evidence may be used only if it maps unambiguously to exact retained
@@ -758,6 +768,34 @@ It does not wait for local Parquet, object publication, Iceberg promotion, or co
 Frozen keys of at least a quarter of the hot object target publish directly
 without a local run; their WAL remains recoverable until publication commits or
 is reconciled.
+
+Synchronous bulk loads (`POST /v1/bifrost/tables/{namespace}/{name}/bulk-load`,
+owned by `BulkIngest`) provide a single-pass alternative to the streaming WAL
+for large datasets. The HTTP connection stays open end-to-end: Arrow IPC
+batches are validated, stamped with `MANAGED_COLUMNS` and one
+PostgreSQL-anchored `wyrd_ingested_at`, and streamed directly to object storage
+with one writer per active physical partition rolling sequentially at
+`target_file_size_bytes * 7 / 8`. At stream EOF, `BulkIngest` seals the final
+file(s), commits one atomic Iceberg `fast_append()` snapshot, emits
+`NOTIFY bifrost_cut` so Oracle's `CutCache` sees the snapshot immediately, and
+returns HTTP 200 with `BulkLoadReceipt`.
+
+Bulk-load idempotency and uncertain-commit reconciliation use the caller's
+UUID `Idempotency-Key` (`bulk_op_id`) with zero new PostgreSQL tables:
+`bulk_op_id` is embedded in both object paths
+(`{table}/data/bulk/{table_version}/{bulk_op_id}/...`) and the Iceberg snapshot
+summary (`wyrd.bulk_op_id`). `BulkIngest` checks snapshot lineage for an
+existing committed `wyrd.bulk_op_id` on admission (replay), on every refreshed
+CAS head before retrying a definite conflict, and after any ambiguous commit
+error, returning the original committed receipt without re-appending or
+deleting live data. A definite CAS conflict retries `fast_append()` with the
+same `DataFile`s only after confirming `bulk_op_id` is absent and
+`table_version` is unchanged; an ambiguous commit leaves uploaded objects
+intact and returns `WYRD_VALA_503_BIFROST_BULK_LOAD_COMMIT_INDETERMINATE` for
+same-key replay reconciliation. On stream error, client disconnect, or
+confirmed-uncommitted failure, `BulkIngest` deletes its tracked uploaded keys
+immediately; Forge `orphan_gc` remains strictly scoped to
+`ForgeOutputIdentity`.
 
 Deferred evidence publication and approval decisions are the verification
 producers whose caller waits. A publication's positive receipt is returned
@@ -2279,6 +2317,17 @@ The surface includes:
 - `AppendReceipt { batch_id, accepted_rows, durability }`, where `durability`
   is the closed `AppendDurability::Acknowledged` value; the synchronous append
   response never reports staged, published, promoted, or rewritten state;
+- synchronous streaming bulk load at
+  `POST /v1/bifrost/tables/{namespace}/{name}/bulk-load`
+  (`Content-Type: application/vnd.apache.arrow.stream`, required UUID
+  `Idempotency-Key` / `bulk_op_id`, optional `expected_table_version` query
+  parameter), returning
+  `BulkLoadReceipt { bulk_op_id, snapshot_id, table_version, rows_loaded, files_written, bytes_written }`
+  after one atomic Iceberg `fast_append()` commit and `NOTIFY bifrost_cut`.
+  Bulk loads enforce `BifrostRecord` write permission, system-table refusal,
+  nonblocking outbox audit, idle-read timeouts, per-frame decompressed size
+  caps, bounded queues with `MemoryPool` pre-reservation, and concurrency and
+  open-partition writer caps, projected through `wyrd_client::Bifrost::bulk_load`;
 - terminal-safe query streaming at `POST /v1/query`, with ordered typed bind
   values (`params`) for the `$1..$n` placeholders in its SQL;
 - canonical SQL observation reads through the ordinary Bifrost query contract;

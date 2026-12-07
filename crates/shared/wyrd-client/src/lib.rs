@@ -33,7 +33,7 @@ pub mod storage;
 pub mod transport;
 pub mod verify;
 
-pub use bifrost::{Bifrost, QueueConfig};
+pub use bifrost::{Bifrost, BulkLoadOptions, BulkLoadReceipt, QueueConfig};
 pub use client::WyrdClient;
 pub use gateway_admin::Gateway;
 pub use github::GithubConnection;

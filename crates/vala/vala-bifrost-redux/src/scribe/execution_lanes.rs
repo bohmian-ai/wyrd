@@ -843,7 +843,7 @@ fn decode_rows(
 /// Arrow form, or an equivalent column Arrow cannot cast, and
 /// [`ScribeError::InvalidFrame`] when Arrow refuses the conformed batch, such
 /// as a null in a column the registered schema requires.
-fn conform_to_registered(
+pub(crate) fn conform_to_registered(
     rows: &RecordBatch,
     registered: &IcebergSchema,
 ) -> Result<RecordBatch, ScribeError> {
@@ -857,7 +857,7 @@ fn conform_to_registered(
 /// [`Self::build`] and then applied to each batch of that shape by
 /// [`Self::apply`], which only moves or casts columns.
 #[derive(Debug)]
-struct ConformPlan {
+pub(crate) struct ConformPlan {
     /// The conformed schema every applied batch carries.
     schema: SchemaRef,
     /// Each output column's sent index, with the registered type it is cast
@@ -876,7 +876,7 @@ impl ConformPlan {
     /// [`ScribeError::FingerprintMismatch`] for a column the registered schema
     /// does not accept, a missing registered column, or a registered schema
     /// with no Arrow form.
-    fn build(sent: &Schema, registered: &IcebergSchema) -> Result<Self, ScribeError> {
+    pub(crate) fn build(sent: &Schema, registered: &IcebergSchema) -> Result<Self, ScribeError> {
         let mismatch = || ScribeError::FingerprintMismatch {
             table: "resolved ingress table".to_owned(),
         };
@@ -945,7 +945,7 @@ impl ConformPlan {
     /// Returns [`ScribeError::FingerprintMismatch`] when Arrow cannot cast an
     /// equivalent column and [`ScribeError::InvalidFrame`] when Arrow refuses
     /// the conformed batch, such as a null in a required registered column.
-    fn apply(&self, rows: &RecordBatch) -> Result<RecordBatch, ScribeError> {
+    pub(crate) fn apply(&self, rows: &RecordBatch) -> Result<RecordBatch, ScribeError> {
         let columns = self
             .columns
             .iter()
@@ -1072,7 +1072,7 @@ fn layout(data_type: &DataType) -> SchemaFingerprint {
 /// Returns [`ScribeError::FingerprintMismatch`] when the registered schema
 /// has no Arrow form, and [`ScribeError::ContractViolation`] carrying the
 /// Variant refusal for the first failing value in row, then field, order.
-fn enforce_dynamic_variants(
+pub(crate) fn enforce_dynamic_variants(
     rows: &RecordBatch,
     registered: &IcebergSchema,
 ) -> Result<(), ScribeError> {
@@ -1403,7 +1403,7 @@ fn caller_run_id_column(rows: &RecordBatch) -> Result<Option<ArrayRef>, ScribeEr
 /// subject or actor column is missing or malformed, and a typed Scribe error
 /// when timestamp construction, managed-array construction, or final batch
 /// validation fails.
-fn stamp_correlation_columns(
+pub(crate) fn stamp_correlation_columns(
     rows: &RecordBatch,
     context: &DecodeContext<'_>,
 ) -> Result<RecordBatch, ScribeError> {

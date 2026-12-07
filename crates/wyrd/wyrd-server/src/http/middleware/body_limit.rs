@@ -26,6 +26,7 @@ use wyrd_runtime::resources::{ByteCharge, ByteLedger};
 use wyrd_spec::error::WyrdError;
 
 use crate::http::error::WyrdErrorResponse;
+use crate::http::middleware::edge_timeout::is_bifrost_bulk_load_path;
 
 /// Tower layer that wraps a service with the Wyrd-owned body size limiter.
 #[derive(Clone)]
@@ -107,10 +108,12 @@ where
     /// unbounded to a route that owns its own bound.
     ///
     /// Audio, verification request, evidence-planning, and evidence
-    /// publication routes, and the
-    /// local upload route (`/v1/cards/upload/local/{id}`) bound their bodies
+    /// publication routes, the local upload route (`/v1/cards/upload/local/{id}`),
+    /// and the Bifrost streaming bulk-load route
+    /// (`/v1/bifrost/tables/{namespace}/{name}/bulk-load`) bound their bodies
     /// in their handlers — the local upload against its upload's declared
-    /// size — so this layer never caps them below the storage object limit.
+    /// size, and bulk load under `BulkIngest`'s incremental IPC frame and
+    /// memory-pool limits — so this layer never buffers them in RAM.
     /// Every other body is capped, with OTLP routes using their own limit
     /// and admission.
     fn call(&mut self, request: Request<Body>) -> Self::Future {
@@ -124,6 +127,7 @@ where
                 | "/v1/verification/evidence"
                 | "/v1/verification/evidence/publish"
         ) || path.starts_with("/v1/cards/upload/local/")
+            || is_bifrost_bulk_load_path(path)
         {
             let mut inner = self.inner.clone();
             return Box::pin(async move { inner.call(request).await.map_err(Into::into) });
@@ -723,6 +727,57 @@ mod tests {
             ),
         ] {
             let request = Request::builder()
+                .uri(path)
+                .header(axum::http::header::CONTENT_LENGTH, "17")
+                .body(Body::from(vec![0_u8; 17]))
+                .expect("request");
+            let response = service.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), status, "{path}");
+        }
+    }
+
+    /// Bifrost streaming bulk-load requests pass the body limit unbuffered,
+    /// while non-matching Bifrost table paths retain the general 413 floor.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a matching bulk-load path is refused or a non-matching path
+    /// bypasses the body limit.
+    #[tokio::test]
+    async fn bifrost_bulk_load_passes_the_body_limit_unbuffered() {
+        let service = ServiceBuilder::new()
+            .layer(wyrd_body_limit(16, None, None, unbounded()))
+            .service(service_fn(|_request: Request<Body>| async {
+                Ok::<_, Infallible>(Response::new(Body::empty()))
+            }));
+        for (path, status) in [
+            (
+                "/v1/bifrost/tables/datasets/hits/bulk-load",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/bifrost/tables/bifrost.datasets/hits/bulk-load",
+                axum::http::StatusCode::OK,
+            ),
+            (
+                "/v1/bifrost/tables/datasets/hits",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/bifrost/tables//hits/bulk-load",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/bifrost/tables/datasets//bulk-load",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+            (
+                "/v1/bifrost/tables/datasets/hits/bulk-load/extra",
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            ),
+        ] {
+            let request = Request::builder()
+                .method(axum::http::Method::POST)
                 .uri(path)
                 .header(axum::http::header::CONTENT_LENGTH, "17")
                 .body(Body::from(vec![0_u8; 17]))

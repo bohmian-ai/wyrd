@@ -611,14 +611,53 @@ impl HttpTransport {
         path: &str,
         body: reqwest::Body,
     ) -> Result<reqwest::Response, WyrdError> {
+        self.request_stream_with_headers(method, path, &[], body)
+            .await
+    }
+
+    /// Send an authenticated request whose body is a one-shot stream, carrying
+    /// additional request-scoped headers.
+    ///
+    /// Behaves identically to [`Self::request_stream`] — no retry because a
+    /// streaming body cannot be replayed, and only connection establishment is
+    /// bounded by `HttpConfig::timeout_ms` — while attaching `headers` verbatim
+    /// alongside the Wyrd bearer and correlation headers.
+    ///
+    /// # Arguments
+    /// * `method` - HTTP method of the request.
+    /// * `path` - Server-relative request path (leading `/`), joined to the validated
+    ///   deployment origin.
+    /// * `headers` - Additional request-scoped header name/value pairs applied verbatim.
+    /// * `body` - One-shot streaming body; it is never retried.
+    ///
+    /// # Errors
+    /// Returns a stable Wyrd error for URL, authentication, transport, or HTTP
+    /// problem responses.
+    pub async fn request_stream_with_headers(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(HeaderName, HeaderValue)],
+        body: reqwest::Body,
+    ) -> Result<reqwest::Response, WyrdError> {
         let url = self.authenticated_url(path)?;
         let credential = self.request_credential().await?;
-        let request = self
-            .authenticated(method, url, &credential, &self.auth.request_id(None))
-            .body(body);
-        let response = request.send().await.map_err(|err| WyrdError::Internal {
-            message: format!("transport error: {err}"),
-            details: serde_json::json!({"transport": "http"}),
+        let mut request = self.authenticated(method, url, &credential, &self.auth.request_id(None));
+        for (name, value) in headers {
+            request = request.header(name, value);
+        }
+        let response = request.body(body).send().await.map_err(|err| {
+            let mut detail = format!("transport error: {err}");
+            let mut source = std::error::Error::source(&err);
+            while let Some(cause) = source {
+                detail.push_str(": ");
+                detail.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            WyrdError::Internal {
+                message: detail,
+                details: serde_json::json!({"transport": "http"}),
+            }
         })?;
         if response.status().is_success() {
             Ok(response)

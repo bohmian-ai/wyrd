@@ -9,7 +9,10 @@
 
 #[cfg(feature = "bench-support")]
 pub mod bench_support;
+pub mod bulk;
 pub mod catalog;
+
+pub use bulk::{BulkIngest, BulkIngestConfig, BulkIngestError, BulkLoadRequest};
 pub mod cluster;
 pub mod contracts;
 pub mod forge;

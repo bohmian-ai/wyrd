@@ -745,9 +745,13 @@ impl Bench {
             );
         }
         let binary = release_binary().map_err(ExperimentError::workload)?;
-        let server = LocalServer::start(&binary, &["bench"], &[])
-            .await
-            .map_err(ExperimentError::workload)?;
+        let server = LocalServer::start(
+            &binary,
+            &["bench"],
+            &[("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")],
+        )
+        .await
+        .map_err(ExperimentError::workload)?;
         let [setup] = server.tenants() else {
             return Err(ExperimentError::workload("setup provisioned one tenant"));
         };

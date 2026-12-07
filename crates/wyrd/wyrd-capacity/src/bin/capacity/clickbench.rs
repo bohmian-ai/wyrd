@@ -2,12 +2,12 @@
 //!
 //! Downloads ClickBench's official partitioned Parquet dataset
 //! (`hits_{0..99}.parquet`), normalizes its 105-column schema for Apache
-//! Iceberg, ingests all rows through `Bifrost::write_batch` into
-//! `bifrost.datasets.hits`, publishes through Scribe, restarts the release
-//! `wyrd-server` (16 vCPU / 32 GiB benchmark pod shape) to clear all in-process
-//! caches, and runs the 43 official ClickBench SQL queries (3 runs per query:
-//! 1 cold + 2 hot) with optional CPU/heap profiling and DataFusion result
-//! verification.
+//! Iceberg, ingests all rows through `Bifrost::bulk_load` (or
+//! `Bifrost::write_batch` + Scribe + Forge compaction under `--tuned`) into
+//! `bifrost.datasets.hits`, restarts the release `wyrd-server` (16 vCPU / 32
+//! GiB benchmark pod shape) to clear all in-process caches, and runs the 43
+//! official ClickBench SQL queries (3 runs per query: 1 cold + 2 hot) with
+//! optional CPU/heap profiling and DataFusion result verification.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -36,12 +36,15 @@ use wyrd_capacity::profile::{HeapProfiler, ProfileMode, ProfileNote, Profiler, S
 use wyrd_capacity::release_server::{
     Host, LocalServer, SERVER_MEMORY_BYTES, SERVER_URL, SERVER_VCPUS,
 };
-use wyrd_client::bifrost::{Bifrost, BifrostOptions, CollectedQueryLimits, TableConfig};
+use wyrd_client::bifrost::{
+    Bifrost, BifrostOptions, BulkLoadOptions, CollectedQueryLimits, TableConfig,
+};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::{GlobalConfig, WyrdClient};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
-    BifrostQueryRequest, NullOrderWire, PhysicalLayoutWire, SortDirectionWire, SortKeyWire,
+    BifrostQueryRequest, BifrostTableName, NullOrderWire, PhysicalLayoutWire, SortDirectionWire,
+    SortKeyWire,
 };
 
 /// Base URL of ClickBench's official 100-file partitioned Parquet dataset.
@@ -63,19 +66,25 @@ const QUERY_DEADLINE_MS: i64 = 300_000;
 /// Target Bifrost table FQN for ClickBench's `hits` dataset.
 const HITS_TABLE: &str = "bifrost.datasets.hits";
 
-/// Rows per Arrow batch streamed from Parquet into `Bifrost::write_batch`.
-const INGEST_BATCH_ROWS: usize = 32_768;
+/// Rows per Arrow batch streamed from Parquet into `Bifrost::bulk_load` or
+/// `Bifrost::write_batch`.
+const INGEST_BATCH_ROWS: usize = 16_384;
 
-/// Target maximum Arrow in-memory bytes per `write_batch` RPC so wide 105-column
-/// ClickBench batches stay well below gRPC `max_message_bytes` after LZ4 wire
-/// compression.
+/// Target maximum decoded Arrow in-memory bytes per `Bifrost::bulk_load` IPC
+/// frame so even skewed 105-column ClickBench batches stay well below the
+/// server's 128 MiB `max_decoded_frame_bytes` cap.
+const MAX_BULK_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Target maximum Arrow in-memory bytes per `--tuned` `write_batch` RPC so
+/// wide 105-column ClickBench batches stay well below gRPC `max_message_bytes`
+/// after LZ4 wire compression.
 const MAX_INGEST_BATCH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum concurrent Parquet file downloads.
 const DOWNLOAD_CONCURRENCY: usize = 8;
 
-/// Maximum concurrent `write_batch` RPCs in flight during load.
-const INGEST_CONCURRENCY: usize = 8;
+/// Maximum concurrent `write_batch` RPCs in flight during `--tuned` load.
+const TUNED_INGEST_CONCURRENCY: usize = 4;
 
 /// Maximum Parquet partition files decoded concurrently into the ingest queue.
 const FILE_READ_CONCURRENCY: usize = 6;
@@ -237,6 +246,8 @@ pub struct WyrdMetadata {
     pub rows_loaded: u64,
     /// Average ingest throughput in rows/s.
     pub rows_per_sec: f64,
+    /// Live published data-file bytes referenced by the current Iceberg snapshot.
+    pub live_data_bytes: u64,
     /// Live published data-file count referenced by the current Iceberg snapshot.
     pub published_objects: u64,
     /// Live `.vortex` bytes referenced by the current Iceberg snapshot.
@@ -282,7 +293,7 @@ pub struct ClickBenchResultJson {
     pub tags: Vec<String>,
     /// Load time in seconds (ClickBench standard field).
     pub load_time: f64,
-    /// Published Parquet data size in bytes (ClickBench standard field).
+    /// Total on-disk storage footprint in bytes (ClickBench standard `du -sb` field).
     pub data_size: u64,
     /// ClickBench standard 43-entry result matrix: `[cold_s, hot1_s, hot2_s]`.
     pub result: Vec<Vec<Option<f64>>>,
@@ -502,19 +513,7 @@ impl ClickBenchRunner {
         let binary = wyrd_capacity::capacity::release_binary()
             .map_err(|error| format!("locate release wyrd-server binary: {error}"))?;
 
-        // Under `--tuned`, pin Vortex to the `Balanced` compression preset
-        // (which exempts sort keys and Bloom columns from Zstd and uses small
-        // 1024-row Zstd frames only on long text) so compacted working sets stay
-        // compact regardless of parent environment variables, while setting
-        // `LZ4_RAW` for Parquet runs.
-        let server_env: &[(&str, &str)] = if self.config.tuned {
-            &[
-                ("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"),
-                ("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced"),
-            ]
-        } else {
-            &[]
-        };
+        let server_env = clickbench_server_env(self.config.tuned, self.config.profile);
 
         let (parquet_files, server, load) = if let Some(state_dir) = &self.config.reuse_state {
             let mut state = read_saved_state(state_dir)?;
@@ -546,7 +545,7 @@ impl ClickBenchRunner {
                 &binary,
                 storage_dir,
                 SecretString::from(state.api_key),
-                server_env,
+                &server_env,
             )
             .await
             .map_err(|error| format!("start wyrd-server reusing storage: {error}"))?;
@@ -572,13 +571,13 @@ impl ClickBenchRunner {
                 fs::create_dir_all(&storage_dir).map_err(|error| {
                     format!("create state storage {}: {error}", storage_dir.display())
                 })?;
-                LocalServer::start_with_storage(&binary, storage_dir, &["bench"], server_env)
+                LocalServer::start_with_storage(&binary, storage_dir, &["bench"], &server_env)
                     .await
                     .map_err(|error| {
                         format!("start wyrd-server with persistent storage: {error}")
                     })?
             } else {
-                LocalServer::start(&binary, &["bench"], server_env)
+                LocalServer::start(&binary, &["bench"], &server_env)
                     .await
                     .map_err(|error| format!("start wyrd-server: {error}"))?
             };
@@ -630,7 +629,7 @@ impl ClickBenchRunner {
                 load.total_vortex_objects,
             );
 
-            if let Err(error) = server.restart(&binary, server_env).await {
+            if let Err(error) = server.restart(&binary, &server_env).await {
                 let _ = server
                     .stop(&out_dir.join("server-restart-failed.log"))
                     .await;
@@ -642,22 +641,22 @@ impl ClickBenchRunner {
         let client = bench_client(&server)?;
         let bifrost = Bifrost::query_only(&client);
 
+        let profiles_dir = out_dir.join("profiles");
+        let (timings, profile_note) = self
+            .execute_queries(&server, &bifrost, &profiles_dir)
+            .await?;
+
         let verified_rows = count_hits_rows(&bifrost).await?;
         if verified_rows != load.rows_loaded {
             let _ = server
                 .stop(&out_dir.join("server-count-mismatch.log"))
                 .await;
             return Err(format!(
-                "post-restart COUNT(*) mismatch: expected {} rows, got {verified_rows}",
+                "post-query COUNT(*) mismatch: expected {} rows, got {verified_rows}",
                 load.rows_loaded
             ));
         }
-        eprintln!("[clickbench] post-restart COUNT(*) verified: {verified_rows} rows");
-
-        let profiles_dir = out_dir.join("profiles");
-        let (timings, profile_note) = self
-            .execute_queries(&server, &bifrost, &profiles_dir)
-            .await?;
+        eprintln!("[clickbench] post-query COUNT(*) verified: {verified_rows} rows");
 
         let server_log = out_dir.join("server.log");
         if let Err(error) = server.stop(&server_log).await {
@@ -807,8 +806,16 @@ impl ClickBenchRunner {
         Ok(paths)
     }
 
-    /// Registers `bifrost.datasets.hits`, ingests all selected Parquet files,
-    /// and publishes them via Scribe.
+    /// Registers `bifrost.datasets.hits` and loads all selected Parquet files
+    /// via `Bifrost::bulk_load` (default) or `Bifrost::write_batch` + Scribe +
+    /// Forge compaction (`--tuned`).
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(String)` when `files` is empty, Parquet schema or row-group
+    /// reading fails, client construction or table registration fails, the
+    /// bulk-load or Scribe/Forge ingest pipeline fails, or a worker task
+    /// panics.
     async fn load_dataset(
         &self,
         server: &LocalServer,
@@ -821,11 +828,16 @@ impl ClickBenchRunner {
         let target_schema = Arc::new(normalize_hits_schema(&raw_schema));
 
         let client = bench_client(server)?;
-        let writer = Arc::new(
-            Bifrost::connect_with(&client, BifrostOptions::default())
-                .await
-                .map_err(|error| format!("connect Bifrost writer: {error}"))?,
-        );
+        let load_started = Instant::now();
+        let writer = if self.config.tuned {
+            Arc::new(
+                Bifrost::connect_with(&client, BifrostOptions::default())
+                    .await
+                    .map_err(|error| format!("connect Bifrost writer: {error}"))?,
+            )
+        } else {
+            Arc::new(Bifrost::query_only(&client))
+        };
         let mut table_config = TableConfig::from_arrow(HITS_TABLE, Arc::clone(&target_schema))
             .map_err(|error| format!("build TableConfig for {HITS_TABLE}: {error}"))?;
         if self.config.tuned {
@@ -837,91 +849,196 @@ impl ClickBenchRunner {
             .await
             .map_err(|error| format!("register {HITS_TABLE}: {error}"))?;
 
-        let load_started = Instant::now();
-        let send_concurrency = if self.config.tuned {
-            4
-        } else {
-            INGEST_CONCURRENCY
-        };
         let total_files = files.len();
-        let tuned = self.config.tuned;
-        let (batch_tx, mut batch_rx) =
-            tokio::sync::mpsc::channel::<RecordBatch>(INGEST_QUEUE_CAPACITY);
-        let read_sem = Arc::new(Semaphore::new(FILE_READ_CONCURRENCY));
-        let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let mut reader_tasks = tokio::task::JoinSet::new();
+        let total_rows = if self.config.tuned {
+            let (batch_tx, mut batch_rx) =
+                tokio::sync::mpsc::channel::<RecordBatch>(INGEST_QUEUE_CAPACITY);
+            let read_sem = Arc::new(Semaphore::new(FILE_READ_CONCURRENCY));
+            let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut reader_tasks = tokio::task::JoinSet::new();
 
-        for path in files {
-            let path = path.clone();
-            let permit_sem = Arc::clone(&read_sem);
-            let target_schema = Arc::clone(&target_schema);
-            let batch_tx = batch_tx.clone();
-            let completed_files = Arc::clone(&completed_files);
-            let ingested_rows = Arc::clone(&ingested_rows);
-            reader_tasks.spawn(async move {
-                let _permit = permit_sem
+            for path in files {
+                let path = path.clone();
+                let permit_sem = Arc::clone(&read_sem);
+                let target_schema = Arc::clone(&target_schema);
+                let batch_tx = batch_tx.clone();
+                let completed_files = Arc::clone(&completed_files);
+                let ingested_rows = Arc::clone(&ingested_rows);
+                reader_tasks.spawn(async move {
+                    let _permit = permit_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "file reader semaphore closed".to_owned())?;
+                    let file_rows = tokio::task::spawn_blocking(move || {
+                        read_and_enqueue_tuned_partition(&path, &target_schema, &batch_tx)
+                    })
+                    .await
+                    .map_err(|error| format!("Parquet reader task panicked: {error}"))??;
+                    let rows_so_far = ingested_rows
+                        .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
+                        + file_rows;
+                    let done =
+                        completed_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if done.is_multiple_of(10) || done == total_files {
+                        eprintln!(
+                            "[clickbench] ingested {done}/{total_files} files ({rows_so_far} rows, {:.1}s elapsed)",
+                            load_started.elapsed().as_secs_f64()
+                        );
+                    }
+                    Ok::<u64, String>(file_rows)
+                });
+            }
+            drop(batch_tx);
+
+            let sem = Arc::new(Semaphore::new(TUNED_INGEST_CONCURRENCY));
+            let mut send_tasks = tokio::task::JoinSet::new();
+            while let Some(slice) = batch_rx.recv().await {
+                while let Some(joined) = send_tasks.try_join_next() {
+                    joined.map_err(|error| format!("ingest task panicked: {error}"))??;
+                }
+                let writer = Arc::clone(&writer);
+                let permit = sem
+                    .clone()
                     .acquire_owned()
                     .await
-                    .map_err(|_| "file reader semaphore closed".to_owned())?;
-                let file_rows = tokio::task::spawn_blocking(move || {
-                    read_and_enqueue_partition(&path, &target_schema, tuned, &batch_tx)
-                })
-                .await
-                .map_err(|error| format!("Parquet reader task panicked: {error}"))??;
-                let rows_so_far = ingested_rows
-                    .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
-                    + file_rows;
-                let done = completed_files.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if done.is_multiple_of(10) || done == total_files {
-                    eprintln!(
-                        "[clickbench] ingested {done}/{total_files} files ({rows_so_far} rows, {:.1}s elapsed)",
-                        load_started.elapsed().as_secs_f64()
-                    );
-                }
-                Ok::<u64, String>(file_rows)
-            });
-        }
-        drop(batch_tx);
-
-        let sem = Arc::new(Semaphore::new(send_concurrency));
-        let mut send_tasks = tokio::task::JoinSet::new();
-        while let Some(slice) = batch_rx.recv().await {
-            while let Some(joined) = send_tasks.try_join_next() {
+                    .map_err(|_| "ingest semaphore closed".to_owned())?;
+                send_tasks.spawn(async move {
+                    let _permit = permit;
+                    write_batch_adaptive(&writer, slice).await
+                });
+            }
+            while let Some(joined) = send_tasks.join_next().await {
                 joined.map_err(|error| format!("ingest task panicked: {error}"))??;
             }
-            let writer = Arc::clone(&writer);
-            let permit = sem
-                .clone()
-                .acquire_owned()
+            let mut total_rows: u64 = 0;
+            while let Some(joined) = reader_tasks.join_next().await {
+                total_rows +=
+                    joined.map_err(|error| format!("reader task panicked: {error}"))??;
+            }
+
+            writer
+                .flush()
                 .await
-                .map_err(|_| "ingest semaphore closed".to_owned())?;
-            send_tasks.spawn(async move {
-                let _permit = permit;
-                write_batch_adaptive(&writer, slice).await
-            });
-        }
-        while let Some(joined) = send_tasks.join_next().await {
-            joined.map_err(|error| format!("ingest task panicked: {error}"))??;
-        }
-        let mut total_rows: u64 = 0;
-        while let Some(joined) = reader_tasks.join_next().await {
-            total_rows += joined.map_err(|error| format!("reader task panicked: {error}"))??;
-        }
+                .map_err(|error| format!("flush Bifrost writer: {error}"))?;
 
-        writer
-            .flush()
-            .await
-            .map_err(|error| format!("flush Bifrost writer: {error}"))?;
+            server
+                .publish_scribe()
+                .await
+                .map_err(|error| format!("publish_scribe: {error}"))?;
 
-        server
-            .publish_scribe()
-            .await
-            .map_err(|error| format!("publish_scribe: {error}"))?;
-
-        if self.config.tuned {
             trigger_global_forge_compaction(server, total_rows).await?;
-        }
+            total_rows
+        } else {
+            let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<
+                Result<RecordBatch, std::io::Error>,
+            >(INGEST_QUEUE_CAPACITY);
+            let read_sem = Arc::new(Semaphore::new(FILE_READ_CONCURRENCY));
+            let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut reader_tasks = tokio::task::JoinSet::new();
+
+            for path in files {
+                let path = path.clone();
+                let permit_sem = Arc::clone(&read_sem);
+                let target_schema = Arc::clone(&target_schema);
+                let batch_tx = batch_tx.clone();
+                let completed_files = Arc::clone(&completed_files);
+                let ingested_rows = Arc::clone(&ingested_rows);
+                reader_tasks.spawn(async move {
+                    let _permit = permit_sem
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "file reader semaphore closed".to_owned())?;
+                    let send_tx = batch_tx.clone();
+                    let read_result = tokio::task::spawn_blocking(move || {
+                        read_and_enqueue_bulk_partition(&path, &target_schema, &send_tx)
+                    })
+                    .await
+                    .map_err(|error| format!("Parquet reader task panicked: {error}"))?;
+                    match read_result {
+                        Ok(file_rows) => {
+                            let rows_so_far = ingested_rows
+                                .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
+                                + file_rows;
+                            let done = completed_files
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                + 1;
+                            if done.is_multiple_of(10) || done == total_files {
+                                eprintln!(
+                                    "[clickbench] streamed {done}/{total_files} files ({rows_so_far} rows, {:.1}s elapsed)",
+                                    load_started.elapsed().as_secs_f64()
+                                );
+                            }
+                            Ok::<u64, String>(file_rows)
+                        }
+                        Err(error) => {
+                            let _ = batch_tx
+                                .send(Err(std::io::Error::other(error.clone())))
+                                .await;
+                            Err(error)
+                        }
+                    }
+                });
+            }
+            drop(batch_tx);
+
+            let batch_stream = futures_util::stream::unfold(batch_rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            let table_name = BifrostTableName::new(HITS_TABLE);
+            let bulk_result = writer
+                .bulk_load(
+                    &table_name,
+                    &target_schema,
+                    batch_stream,
+                    BulkLoadOptions::default(),
+                )
+                .await
+                .map_err(|error| format!("bulk_load({HITS_TABLE}): {error}"));
+
+            let mut streamed_rows: u64 = 0;
+            let mut first_reader_err: Option<String> = None;
+            while let Some(joined) = reader_tasks.join_next().await {
+                match joined {
+                    Ok(Ok(rows)) => streamed_rows += rows,
+                    Ok(Err(error)) => {
+                        if first_reader_err.is_none() {
+                            first_reader_err = Some(error);
+                        }
+                    }
+                    Err(error) => {
+                        if first_reader_err.is_none() {
+                            first_reader_err = Some(format!("reader task panicked: {error}"));
+                        }
+                    }
+                }
+            }
+
+            let receipt = match bulk_result {
+                Ok(receipt) => receipt,
+                Err(bulk_err) => return Err(bulk_err),
+            };
+            if let Some(reader_err) = first_reader_err {
+                return Err(reader_err);
+            }
+            if receipt.rows_loaded != streamed_rows {
+                return Err(format!(
+                    "bulk_load({HITS_TABLE}) row count mismatch: streamed {streamed_rows} rows, committed {} rows",
+                    receipt.rows_loaded
+                ));
+            }
+            eprintln!(
+                "[clickbench] bulk_load committed snapshot={} rows={} files_written={} bytes_written={} ({:.2} GiB) in {:.2}s",
+                receipt.snapshot_id,
+                receipt.rows_loaded,
+                receipt.files_written,
+                receipt.bytes_written,
+                to_gib(receipt.bytes_written),
+                load_started.elapsed().as_secs_f64(),
+            );
+            receipt.rows_loaded
+        };
 
         let load_time_secs = load_started.elapsed().as_secs_f64();
         let storage = measure_published_storage(&server.storage_dir())?;
@@ -1417,7 +1534,47 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
         .map_err(|error| format!("build sorted partition RecordBatch: {error}"))
 }
 
-/// Decodes one ClickBench Parquet partition file, normalizes its schema, splits
+/// Decodes one ClickBench Parquet partition file for `Bifrost::bulk_load`,
+/// normalizes its schema, splits any oversized batches so each decoded IPC
+/// frame stays well below the server's 128 MiB limit, and sends each slice
+/// into `batch_tx`.
+///
+/// # Errors
+///
+/// Returns an error string when the Parquet file cannot be opened or decoded,
+/// schema normalization fails, or the bulk-load stream channel closes early.
+fn read_and_enqueue_bulk_partition(
+    path: &Path,
+    target_schema: &SchemaRef,
+    batch_tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, std::io::Error>>,
+) -> Result<u64, String> {
+    let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+        .map_err(|error| format!("read Parquet {}: {error}", path.display()))?
+        .with_batch_size(INGEST_BATCH_ROWS)
+        .build()
+        .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
+
+    let mut file_rows: u64 = 0;
+    for batch_result in reader {
+        let raw_batch = batch_result
+            .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
+        if raw_batch.num_rows() == 0 {
+            continue;
+        }
+        let batch = normalize_hits_batch(&raw_batch, target_schema)?;
+        file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+        for slice in split_batch_by_bytes(batch, MAX_BULK_BATCH_BYTES) {
+            batch_tx
+                .blocking_send(Ok(slice))
+                .map_err(|_| "bulk load batch channel closed".to_owned())?;
+        }
+    }
+    Ok(file_rows)
+}
+
+/// Decodes one ClickBench Parquet partition file for `--tuned` runs,
+/// normalizes its schema, sorts the partition by the tuned sort key, splits
 /// oversized batches, and enqueues each slice into `batch_tx`.
 ///
 /// # Errors
@@ -1425,10 +1582,9 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
 /// Returns an error string when the Parquet file cannot be opened or decoded,
 /// schema normalization or tuned partition sorting fails, or the ingest channel
 /// closes early because a sender task failed.
-fn read_and_enqueue_partition(
+fn read_and_enqueue_tuned_partition(
     path: &Path,
     target_schema: &SchemaRef,
-    tuned: bool,
     batch_tx: &tokio::sync::mpsc::Sender<RecordBatch>,
 ) -> Result<u64, String> {
     let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
@@ -1439,40 +1595,23 @@ fn read_and_enqueue_partition(
         .map_err(|error| format!("build Parquet reader {}: {error}", path.display()))?;
 
     let mut file_rows: u64 = 0;
-    if tuned {
-        let mut partition_batches = Vec::new();
-        for batch_result in reader {
-            let raw_batch = batch_result
-                .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
-            if raw_batch.num_rows() == 0 {
-                continue;
-            }
-            let batch = normalize_hits_batch(&raw_batch, target_schema)?;
-            file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
-            partition_batches.push(batch);
+    let mut partition_batches = Vec::new();
+    for batch_result in reader {
+        let raw_batch = batch_result
+            .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
+        if raw_batch.num_rows() == 0 {
+            continue;
         }
-        if !partition_batches.is_empty() {
-            let sorted = sort_hits_partition(target_schema, &partition_batches)?;
-            for slice in split_batch_by_bytes(sorted, MAX_INGEST_BATCH_BYTES) {
-                batch_tx
-                    .blocking_send(slice)
-                    .map_err(|_| "ingest batch channel closed".to_owned())?;
-            }
-        }
-    } else {
-        for batch_result in reader {
-            let raw_batch = batch_result
-                .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
-            if raw_batch.num_rows() == 0 {
-                continue;
-            }
-            let batch = normalize_hits_batch(&raw_batch, target_schema)?;
-            file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
-            for slice in split_batch_by_bytes(batch, MAX_INGEST_BATCH_BYTES) {
-                batch_tx
-                    .blocking_send(slice)
-                    .map_err(|_| "ingest batch channel closed".to_owned())?;
-            }
+        let batch = normalize_hits_batch(&raw_batch, target_schema)?;
+        file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
+        partition_batches.push(batch);
+    }
+    if !partition_batches.is_empty() {
+        let sorted = sort_hits_partition(target_schema, &partition_batches)?;
+        for slice in split_batch_by_bytes(sorted, MAX_INGEST_BATCH_BYTES) {
+            batch_tx
+                .blocking_send(slice)
+                .map_err(|_| "ingest batch channel closed".to_owned())?;
         }
     }
     Ok(file_rows)
@@ -1500,24 +1639,58 @@ async fn write_batch_adaptive(writer: &Bifrost, batch: RecordBatch) -> Result<()
     Ok(())
 }
 
-/// Splits `batch` into row slices whose estimated Arrow size stays within
-/// `max_bytes`. Computes the chunk size once from the un-sliced batch because
-/// `RecordBatch::slice` shares parent buffers and retains the parent's
-/// `get_array_memory_size()`.
+/// Copies rows `offset..offset + len` of `batch` into freshly allocated compact
+/// Arrow buffers so `arrow_ipc::StreamWriter` never serializes an oversized
+/// parent string buffer retained by `RecordBatch::slice`.
+fn compact_batch_slice(batch: &RecordBatch, offset: usize, len: usize) -> RecordBatch {
+    let start = u32::try_from(offset).unwrap_or(u32::MAX);
+    let end = u32::try_from(offset.saturating_add(len)).unwrap_or(u32::MAX);
+    let indices = arrow::array::UInt32Array::from_iter_values(start..end);
+    let Ok(columns) = batch
+        .columns()
+        .iter()
+        .map(|col| take(col.as_ref(), &indices, None))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return batch.slice(offset, len);
+    };
+    RecordBatch::try_new(batch.schema(), columns).unwrap_or_else(|_| batch.slice(offset, len))
+}
+
+/// Splits `batch` into row slices whose compacted Arrow in-memory size stays
+/// within `max_bytes`.
+///
+/// `RecordBatch::slice` shares parent buffers (so `arrow_ipc::StreamWriter`
+/// would still serialize the full parent string buffer). Whenever `batch`
+/// exceeds `max_bytes`, each slice is materialized into compact buffers via
+/// [`compact_batch_slice`] and recursively halved if skewed string columns
+/// still keep a slice over `max_bytes`.
 fn split_batch_by_bytes(batch: RecordBatch, max_bytes: usize) -> Vec<RecordBatch> {
     let rows = batch.num_rows();
     let mem = batch.get_array_memory_size();
     if rows <= 1 || mem <= max_bytes {
         return vec![batch];
     }
-    let chunks = mem.div_ceil(max_bytes);
+    let chunks = mem.div_ceil(max_bytes).max(2);
     let rows_per_chunk = rows.div_ceil(chunks).max(1);
-    let mut out = Vec::with_capacity(chunks);
+    let mut pending = Vec::with_capacity(chunks);
     let mut offset = 0;
     while offset < rows {
         let len = (rows - offset).min(rows_per_chunk);
-        out.push(batch.slice(offset, len));
+        pending.push(compact_batch_slice(&batch, offset, len));
         offset += len;
+    }
+
+    let mut out = Vec::with_capacity(pending.len());
+    let mut stack: Vec<RecordBatch> = pending.into_iter().rev().collect();
+    while let Some(slice) = stack.pop() {
+        if slice.num_rows() <= 1 || slice.get_array_memory_size() <= max_bytes {
+            out.push(slice);
+        } else {
+            let mid = slice.num_rows() / 2;
+            stack.push(compact_batch_slice(&slice, mid, slice.num_rows() - mid));
+            stack.push(compact_batch_slice(&slice, 0, mid));
+        }
     }
     out
 }
@@ -1905,6 +2078,29 @@ fn measure_published_storage(storage_dir: &Path) -> Result<PublishedStorageMetri
         total_parquet_objects,
         format,
     })
+}
+
+/// Builds the extra server environment variables for one ClickBench run.
+///
+/// Normal (`!tuned`, non-heap-profiled) runs pass an empty slice so official
+/// ClickBench runs work against a vanilla production `wyrd-server` binary
+/// built without `--features bench`. Under `--tuned`, Vortex is pinned to the
+/// `Balanced` compression preset and Parquet to `LZ4_RAW`, and
+/// `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` is enabled for Forge compaction metrics
+/// (or when `--profile heap` / `--profile both` requests `/benchmark/heap`).
+fn clickbench_server_env(
+    tuned: bool,
+    profile: Option<ProfileMode>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut env = Vec::new();
+    if tuned {
+        env.push(("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw"));
+        env.push(("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced"));
+    }
+    if tuned || profile.is_some_and(ProfileMode::heap) {
+        env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
+    }
+    env
 }
 
 /// Builds a tenant `WyrdClient` authenticated against `server`.
@@ -2991,7 +3187,7 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
             "datafusion".to_owned(),
         ],
         load_time: ctx.load.load_time_secs,
-        data_size: ctx.load.data_size_bytes,
+        data_size: ctx.load.total_disk_bytes,
         result: matrix,
         wyrd: WyrdMetadata {
             commit: ctx.commit.to_owned(),
@@ -3001,6 +3197,7 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
             server_memory_gib: SERVER_MEMORY_BYTES >> 30,
             rows_loaded: ctx.load.rows_loaded,
             rows_per_sec: ctx.load.rows_per_sec,
+            live_data_bytes: ctx.load.data_size_bytes,
             published_objects: ctx.load.published_objects,
             live_vortex_bytes: ctx.load.live_vortex_bytes,
             live_vortex_objects: ctx.load.live_vortex_objects,
@@ -3685,7 +3882,9 @@ mod tests {
 
     /// `build_result_json` and `render_summary_markdown` expose both live
     /// snapshot size and total on-disk footprint so un-GC'd bloat is never
-    /// hidden while `data_size` reflects honest live bytes.
+    /// hidden, while ClickBench's top-level `data_size` reports
+    /// `total_disk_bytes` (matching `du -sb`) and `wyrd.live_data_bytes`
+    /// preserves live snapshot bytes.
     #[test]
     fn result_json_and_summary_report_live_and_total_disk_footprint() {
         let load = LoadMetrics {
@@ -3738,7 +3937,8 @@ mod tests {
         };
 
         let result = build_result_json(&ctx);
-        assert_eq!(result.data_size, 12 * (1 << 30));
+        assert_eq!(result.data_size, 23 * (1 << 30));
+        assert_eq!(result.wyrd.live_data_bytes, 12 * (1 << 30));
         assert_eq!(result.wyrd.live_vortex_bytes, 12 * (1 << 30));
         assert_eq!(result.wyrd.live_vortex_objects, 6);
         assert_eq!(result.wyrd.live_parquet_bytes, 0);
@@ -3754,5 +3954,26 @@ mod tests {
         assert!(md.contains("Total disk footprint:"));
         assert!(md.contains("23.00 GiB"));
         assert!(md.contains("235 objects"));
+    }
+
+    /// Normal (un-tuned, non-heap-profiled) ClickBench runs must not set
+    /// `WYRD_METRICS_BENCHMARK_SNAPSHOT` so official runs work with a vanilla
+    /// production `wyrd-server` binary built without `--features bench`.
+    #[test]
+    fn clickbench_server_env_omits_benchmark_snapshot_on_normal_runs() {
+        assert!(clickbench_server_env(false, None).is_empty());
+        assert!(clickbench_server_env(false, Some(ProfileMode::Cpu)).is_empty());
+        assert_eq!(
+            clickbench_server_env(false, Some(ProfileMode::Heap)),
+            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
+        );
+        assert_eq!(
+            clickbench_server_env(false, Some(ProfileMode::Both)),
+            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
+        );
+        let tuned_env = clickbench_server_env(true, None);
+        assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
+        assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
+        assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));
     }
 }

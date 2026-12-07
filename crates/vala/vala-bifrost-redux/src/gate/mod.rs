@@ -596,69 +596,20 @@ impl<A: GateAudit + 'static> Gate<A> {
             .audit
             .as_ref()
             .ok_or_else(|| IngestError::Internal("gate has no audit sink".to_owned()))?;
-        let decision = self.record_write_verdict(auth, table).await?;
-        let outcome = if decision.is_ok() {
-            AuditOutcome::Allowed
-        } else {
-            AuditOutcome::Denied
-        };
-        audit.stage_write_decision(auth, &table.fqn(), outcome);
-        decision
+        authorize_write_with_audit(audit.as_ref(), auth, table, || async move {
+            let scribe = self.scribe.as_ref().ok_or(IngestError::IngressClosed)?;
+            scribe
+                .resolve_write_table(auth.tenant, table)
+                .await
+                .map_err(IngestError::from_scribe)
+        })
+        .await
     }
 
-    /// Reaches the write verdict for one destination without recording it.
-    ///
-    /// The checks run cheapest first. A principal holding `BifrostRecord`
-    /// `Write` under no scope at all is refused before any catalog work. The
-    /// four server-owned verification tables, the exact `bifrost.gateway.calls`
-    /// and `bifrost.storage.objects` tables, and `bifrost.metrics.series`,
-    /// which Scribe derives from admitted points, are written only by the
-    /// server, never through Gate, so every public principal, a wildcard holder
-    /// included, is refused next; the rest of `bifrost.gateway` is not reserved. Otherwise Scribe resolves the tenant's registered table UID and the principal must
-    /// hold `BifrostRecord` `Write` covering that exact table object scope.
-    ///
-    /// # Errors
-    ///
-    /// The outer error is an unresolvable destination, which is not a
-    /// decision: [`IngestError::IngressClosed`] without a Scribe, or the mapped
-    /// Scribe failure. The inner result is the decision itself.
-    async fn record_write_verdict(
-        &self,
-        auth: &AuthContext,
-        table: &TableRef,
-    ) -> Result<Result<(), IngestError>, IngestError> {
-        let principal = &auth.principal;
-        let check = |required: &wyrd_runtime::Permission| {
-            wyrd_runtime::RbacCheck
-                .check(principal, required)
-                .into_result()
-                .map_err(IngestError::from_rbac)
-        };
-        if !principal.effective_permissions.covers_operation(
-            &wyrd_runtime::Resource::BifrostRecord,
-            &wyrd_runtime::Action::Write,
-        ) {
-            return Ok(check(&wyrd_runtime::Permission::bifrost_record_write()));
-        }
-        if is_verification_result_table(table)
-            || (table.namespace == BifrostNamespace::Gateway && table.name == CallsTable::NAME)
-            || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
-            || (table.namespace == BifrostNamespace::Metrics && table.name == SeriesTable::NAME)
-        {
-            return Ok(Err(IngestError::ReservedBuiltinWriteDenied {
-                table: table.fqn(),
-            }));
-        }
-        let scribe = self.scribe.as_ref().ok_or(IngestError::IngressClosed)?;
-        let table_uid = scribe
-            .resolve_write_table(auth.tenant, table)
-            .await
-            .map_err(IngestError::from_scribe)?;
-        Ok(check(&wyrd_runtime::Permission {
-            resource: wyrd_runtime::Resource::BifrostRecord,
-            action: wyrd_runtime::Action::Write,
-            scope: table.permission_scope(&table_uid),
-        }))
+    /// Returns the non-blocking audit sink attached to this Gate, if any.
+    #[must_use]
+    pub fn audit_sink(&self) -> Option<Arc<A>> {
+        self.audit.clone()
     }
 
     /// Stop accepting new ingest requests.
@@ -1253,6 +1204,71 @@ impl<A: GateAudit + 'static> Gate<A> {
             .record(resolution_started.elapsed().as_secs_f64());
         Ok(admission.rows_accepted)
     }
+}
+
+/// Whether `table` is a server-owned or reserved built-in table that public
+/// ingest and bulk-load paths must refuse.
+#[must_use]
+pub(crate) fn is_reserved_write_table(table: &TableRef) -> bool {
+    table.namespace == BifrostNamespace::Audit
+        || is_verification_result_table(table)
+        || (table.namespace == BifrostNamespace::Gateway && table.name == CallsTable::NAME)
+        || (table.namespace == BifrostNamespace::Storage && table.name == ObjectsTable::NAME)
+        || (table.namespace == BifrostNamespace::Metrics && table.name == SeriesTable::NAME)
+}
+
+/// Evaluates the exact Gate write-authorization checks (`BifrostRecord::Write`
+/// operation check, reserved/system table refusal, and table-scoped RBAC check)
+/// and stages the decision onto `audit` without blocking.
+///
+/// The `resolve_table_uid` closure is invoked only after the coarse permission
+/// and reserved-table checks pass. An unresolvable table (such as
+/// `TableNotFound`) returns before staging an audit decision.
+///
+/// # Errors
+///
+/// Returns [`IngestError::RbacDenied`], [`IngestError::ReservedBuiltinWriteDenied`],
+/// or any destination-resolution error returned by `resolve_table_uid`.
+pub(crate) async fn authorize_write_with_audit<A, F, Fut>(
+    audit: &A,
+    auth: &AuthContext,
+    table: &TableRef,
+    resolve_table_uid: F,
+) -> Result<(), IngestError>
+where
+    A: GateAudit + ?Sized,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::catalog::TableUid, IngestError>>,
+{
+    let principal = &auth.principal;
+    let check = |required: &wyrd_runtime::Permission| {
+        wyrd_runtime::RbacCheck
+            .check(principal, required)
+            .into_result()
+            .map_err(IngestError::from_rbac)
+    };
+    let decision = if !principal.effective_permissions.covers_operation(
+        &wyrd_runtime::Resource::BifrostRecord,
+        &wyrd_runtime::Action::Write,
+    ) {
+        check(&wyrd_runtime::Permission::bifrost_record_write())
+    } else if is_reserved_write_table(table) {
+        Err(IngestError::ReservedBuiltinWriteDenied { table: table.fqn() })
+    } else {
+        let table_uid = resolve_table_uid().await?;
+        check(&wyrd_runtime::Permission {
+            resource: wyrd_runtime::Resource::BifrostRecord,
+            action: wyrd_runtime::Action::Write,
+            scope: table.permission_scope(&table_uid),
+        })
+    };
+    let outcome = if decision.is_ok() {
+        AuditOutcome::Allowed
+    } else {
+        AuditOutcome::Denied
+    };
+    audit.stage_write_decision(auth, &table.fqn(), outcome);
+    decision
 }
 
 /// Whether `table` is one of the verification result, input, or event tables

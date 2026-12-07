@@ -163,6 +163,47 @@ pub async fn publish_definition(
     .map_err(SqlError::from)
 }
 
+/// Atomically publish a data snapshot's Iceberg metadata pointer in the
+/// caller's tenant transaction, fenced on both `table_version` (for
+/// `table_uuid`) and `expected_location`.
+///
+/// Calls `vala.bifrost_publish_table_snapshot`, the narrow definer that
+/// derives the physical namespace from the transaction's tenant, verifies that
+/// the table's current definition version matches `table_version` for
+/// `table_uuid`, and swaps `metadata_location` from `expected_location` to
+/// `published_location` in one SQL transaction.
+///
+/// Returns `false`, writing nothing, when the table identity/version has
+/// changed or the metadata pointer has moved concurrently (including after a
+/// definition-only `alter_table` that preserves snapshot/schema/spec/sort IDs).
+///
+/// # Errors
+/// Returns [`SqlError`] when the query fails, including when the table is not
+/// registered for the tenant or the arguments are outside the publication
+/// contract.
+pub async fn publish_snapshot(
+    conn: &mut TenantConn<'_>,
+    namespace_name: &str,
+    table_name: &str,
+    table_uuid: &str,
+    table_version: i64,
+    expected_location: &str,
+    published_location: &str,
+) -> Result<bool, SqlError> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT vala.bifrost_publish_table_snapshot($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(namespace_name)
+    .bind(table_name)
+    .bind(table_uuid)
+    .bind(table_version)
+    .bind(expected_location)
+    .bind(published_location)
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .map_err(SqlError::from)
+}
+
 /// Reads the canonical physical layout registered for one tenant's table.
 ///
 /// Scribe resolves its write recipe from this control row once per write task

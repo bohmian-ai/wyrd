@@ -1,0 +1,1294 @@
+//! Incremental streaming Arrow IPC decoder for Bifrost bulk load.
+//!
+//! Reads chunks from an async byte stream (`Stream<Item = Result<Bytes, E>>`),
+//! enforces an idle-read timeout per chunk, caps both the buffered wire message
+//! size and the decoded `RecordBatch` memory size, and pre-reserves decoded
+//! batch memory from the shared [`MemoryPool`] before pushing into a bounded
+//! channel so backpressure propagates directly to the caller's TCP connection.
+
+use std::fmt::Display;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use arrow::buffer::Buffer;
+use arrow::ipc::reader::StreamDecoder;
+use arrow::record_batch::RecordBatch;
+use bytes::{Bytes, BytesMut};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use futures_util::{Stream, StreamExt as _};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use super::{BulkIngestConfig, BulkIngestError};
+
+/// One decoded Arrow batch paired with its live [`MemoryPool`] reservation.
+///
+/// The reservation stays held while the batch sits in the bounded channel and
+/// while the synchronous writer consumes it, returning bytes to the shared pool
+/// the moment the writer drops the batch.
+pub(crate) struct ReservedBatch {
+    /// Decoded Arrow record batch from the caller's IPC stream.
+    pub(crate) batch: RecordBatch,
+    /// Shared-pool reservation covering `batch.get_array_memory_size()`.
+    pub(crate) _reservation: MemoryReservation,
+}
+
+/// Arrow IPC stream continuation marker (`0xFFFFFFFF` in little-endian).
+const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+
+/// Classification of a complete Arrow IPC message frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    /// Schema or other non-data metadata message.
+    SchemaOrOther,
+    /// Arrow IPC `RecordBatch` carrying row data.
+    RecordBatch,
+    /// Arrow IPC `DictionaryBatch` retained by [`StreamDecoder`] for the
+    /// lifetime of the stream.
+    DictionaryBatch,
+}
+
+/// Result of inspecting the leading Arrow IPC message frame in `wire_buf`
+/// before handing bytes to [`StreamDecoder`].
+enum PeekedFrame {
+    /// More wire bytes are needed before the complete message (header + body)
+    /// is available.
+    Incomplete,
+    /// Arrow IPC end-of-stream marker (`8` bytes for continuation-framed,
+    /// `4` bytes for legacy framing).
+    EndOfStream {
+        /// Exact wire byte length of the EOS marker.
+        wire_len: usize,
+    },
+    /// Complete Arrow IPC message ready for [`StreamDecoder::decode`].
+    CompleteMessage {
+        /// Total wire byte length (`prefix_len + meta_len + body_len`).
+        wire_len: usize,
+        /// Declared decoded buffer bytes for a `RecordBatch` or
+        /// `DictionaryBatch` message, or `0` for schema/other messages.
+        declared_decoded_bytes: usize,
+        /// Classification of this IPC message.
+        kind: FrameKind,
+    },
+}
+
+/// Inspects the leading Arrow IPC stream message in `buf` before decoding so
+/// oversized wire messages and oversized decoded batches (including compressed
+/// frames) are rejected prior to Arrow allocation or decompression.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::PayloadTooLarge`] when the framed message wire
+/// length exceeds `config.max_wire_message_bytes` or when a `RecordBatch`'s
+/// declared decoded buffer sum exceeds `config.max_decoded_frame_bytes`, and
+/// [`BulkIngestError::InvalidStream`] when framing or FlatBuffer metadata is
+/// malformed.
+fn inspect_leading_frame(
+    buf: &[u8],
+    config: &BulkIngestConfig,
+    has_seen_schema: bool,
+) -> Result<PeekedFrame, BulkIngestError> {
+    if buf.len() < 4 {
+        return Ok(PeekedFrame::Incomplete);
+    }
+
+    let (prefix_len, meta_len) = if buf[..4] == IPC_CONTINUATION_MARKER {
+        if buf.len() < 8 {
+            return Ok(PeekedFrame::Incomplete);
+        }
+        let raw_len = i32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if raw_len < 0 {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!("negative Arrow IPC metadata length ({raw_len})"),
+            });
+        }
+        let len = usize::try_from(raw_len).map_err(|_| BulkIngestError::PayloadTooLarge {
+            bytes: usize::MAX,
+            limit: config.max_wire_message_bytes,
+        })?;
+        if len == 0 {
+            return Ok(PeekedFrame::EndOfStream { wire_len: 8 });
+        }
+        (8usize, len)
+    } else {
+        let raw_len = i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if raw_len == 0 {
+            return Ok(PeekedFrame::EndOfStream { wire_len: 4 });
+        }
+        if raw_len < 0 || raw_len % 8 != 0 {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "invalid Arrow IPC message framing".to_owned(),
+            });
+        }
+        let len = usize::try_from(raw_len).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "invalid Arrow IPC metadata length".to_owned(),
+        })?;
+        if !has_seen_schema && len > config.max_wire_message_bytes {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "invalid Arrow IPC leading schema framing".to_owned(),
+            });
+        }
+        (4usize, len)
+    };
+
+    let header_end = prefix_len
+        .checked_add(meta_len)
+        .ok_or(BulkIngestError::PayloadTooLarge {
+            bytes: usize::MAX,
+            limit: config.max_wire_message_bytes,
+        })?;
+    if header_end > config.max_wire_message_bytes {
+        return Err(BulkIngestError::PayloadTooLarge {
+            bytes: header_end,
+            limit: config.max_wire_message_bytes,
+        });
+    }
+    if buf.len() < header_end {
+        return Ok(PeekedFrame::Incomplete);
+    }
+
+    let message = arrow::ipc::root_as_message(&buf[prefix_len..header_end]).map_err(|error| {
+        BulkIngestError::InvalidStream {
+            detail: format!("invalid Arrow IPC message metadata: {error}"),
+        }
+    })?;
+
+    let raw_body_len = message.bodyLength();
+    if raw_body_len < 0 {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!("negative Arrow IPC bodyLength ({raw_body_len})"),
+        });
+    }
+    let body_len = usize::try_from(raw_body_len).map_err(|_| BulkIngestError::PayloadTooLarge {
+        bytes: usize::MAX,
+        limit: config.max_wire_message_bytes,
+    })?;
+    let total_wire_len =
+        header_end
+            .checked_add(body_len)
+            .ok_or(BulkIngestError::PayloadTooLarge {
+                bytes: usize::MAX,
+                limit: config.max_wire_message_bytes,
+            })?;
+    if total_wire_len > config.max_wire_message_bytes {
+        return Err(BulkIngestError::PayloadTooLarge {
+            bytes: total_wire_len,
+            limit: config.max_wire_message_bytes,
+        });
+    }
+
+    if let Some(record_batch) = message.header_as_record_batch() {
+        return inspect_batch_decoded_bytes(
+            &record_batch,
+            buf,
+            header_end,
+            body_len,
+            total_wire_len,
+            config,
+            FrameKind::RecordBatch,
+        );
+    }
+
+    if let Some(dict_batch) = message.header_as_dictionary_batch() {
+        let Some(record_batch) = dict_batch.data() else {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "Arrow IPC DictionaryBatch is missing its data RecordBatch".to_owned(),
+            });
+        };
+        return inspect_batch_decoded_bytes(
+            &record_batch,
+            buf,
+            header_end,
+            body_len,
+            total_wire_len,
+            config,
+            FrameKind::DictionaryBatch,
+        );
+    }
+
+    if buf.len() < total_wire_len {
+        return Ok(PeekedFrame::Incomplete);
+    }
+    Ok(PeekedFrame::CompleteMessage {
+        wire_len: total_wire_len,
+        declared_decoded_bytes: 0,
+        kind: FrameKind::SchemaOrOther,
+    })
+}
+
+/// Sums the logical byte length (`buf.len()`) of every buffer across all
+/// columns (and child arrays) of `batch`.
+///
+/// Unlike [`RecordBatch::get_array_memory_size`], which sums `buf.capacity()`
+/// per buffer and therefore multiplies a shared zero-copy IPC frame allocation
+/// by the number of incompressible columns, this returns the exact decoded
+/// payload size of the batch.
+fn batch_buffer_bytes(batch: &RecordBatch) -> usize {
+    fn array_data_buffer_bytes(data: &arrow::array::ArrayData) -> usize {
+        let own: usize = data.buffers().iter().map(arrow::buffer::Buffer::len).sum();
+        let nulls = data.nulls().map_or(0, |n| n.buffer().len());
+        let children: usize = data.child_data().iter().map(array_data_buffer_bytes).sum();
+        own.saturating_add(nulls).saturating_add(children)
+    }
+
+    batch
+        .columns()
+        .iter()
+        .map(|col| array_data_buffer_bytes(&col.to_data()))
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Computes declared decoded buffer bytes for a `RecordBatch` payload (shared
+/// by both `MessageHeader::RecordBatch` and `MessageHeader::DictionaryBatch`),
+/// rejecting frames above `config.max_decoded_frame_bytes` before Arrow
+/// allocates or decompresses them.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::PayloadTooLarge`] when declared decoded bytes
+/// exceed `config.max_decoded_frame_bytes`, and
+/// [`BulkIngestError::InvalidStream`] when buffer descriptors are malformed.
+fn inspect_batch_decoded_bytes(
+    record_batch: &arrow::ipc::RecordBatch<'_>,
+    buf: &[u8],
+    header_end: usize,
+    body_len: usize,
+    total_wire_len: usize,
+    config: &BulkIngestConfig,
+    kind: FrameKind,
+) -> Result<PeekedFrame, BulkIngestError> {
+    if record_batch.compression().is_none() {
+        let declared_decoded_bytes = uncompressed_buffer_bytes(record_batch, body_len)?;
+        if declared_decoded_bytes > config.max_decoded_frame_bytes {
+            return Err(BulkIngestError::PayloadTooLarge {
+                bytes: declared_decoded_bytes,
+                limit: config.max_decoded_frame_bytes,
+            });
+        }
+        if buf.len() < total_wire_len {
+            return Ok(PeekedFrame::Incomplete);
+        }
+        return Ok(PeekedFrame::CompleteMessage {
+            wire_len: total_wire_len,
+            declared_decoded_bytes,
+            kind,
+        });
+    }
+
+    if buf.len() < total_wire_len {
+        return Ok(PeekedFrame::Incomplete);
+    }
+    let declared_decoded_bytes = compressed_buffer_decoded_bytes(
+        record_batch,
+        &buf[header_end..total_wire_len],
+        config.max_decoded_frame_bytes,
+    )?;
+    if declared_decoded_bytes > config.max_decoded_frame_bytes {
+        return Err(BulkIngestError::PayloadTooLarge {
+            bytes: declared_decoded_bytes,
+            limit: config.max_decoded_frame_bytes,
+        });
+    }
+    Ok(PeekedFrame::CompleteMessage {
+        wire_len: total_wire_len,
+        declared_decoded_bytes,
+        kind,
+    })
+}
+
+/// Sums declared buffer byte lengths for an uncompressed Arrow IPC `RecordBatch`.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] when any buffer descriptor has a
+/// negative offset/length or lies outside `body_len`.
+fn uncompressed_buffer_bytes(
+    record_batch: &arrow::ipc::RecordBatch<'_>,
+    body_len: usize,
+) -> Result<usize, BulkIngestError> {
+    let Some(buffers) = record_batch.buffers() else {
+        return Ok(0);
+    };
+    let mut total: usize = 0;
+    for buf in buffers {
+        let offset = usize::try_from(buf.offset()).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "negative Arrow IPC buffer offset".to_owned(),
+        })?;
+        let length = usize::try_from(buf.length()).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "negative Arrow IPC buffer length".to_owned(),
+        })?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| BulkIngestError::InvalidStream {
+                detail: "Arrow IPC buffer range overflow".to_owned(),
+            })?;
+        if end > body_len {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!(
+                    "Arrow IPC buffer range {offset}..{end} exceeds body length {body_len}"
+                ),
+            });
+        }
+        total = total.saturating_add(length);
+    }
+    Ok(total)
+}
+
+/// Sums declared uncompressed buffer byte lengths for a compressed Arrow IPC
+/// `RecordBatch` by reading each buffer's 8-byte little-endian uncompressed
+/// length prefix without decompressing.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] when any compressed buffer slice
+/// is out of bounds, shorter than 8 bytes (when non-empty), or carries an
+/// invalid negative length prefix (`< -1`), and
+/// [`BulkIngestError::PayloadTooLarge`] when a declared length overflows
+/// `usize`.
+fn compressed_buffer_decoded_bytes(
+    record_batch: &arrow::ipc::RecordBatch<'_>,
+    body: &[u8],
+    max_decoded_frame_bytes: usize,
+) -> Result<usize, BulkIngestError> {
+    let Some(buffers) = record_batch.buffers() else {
+        return Ok(0);
+    };
+    let mut total: usize = 0;
+    for buf in buffers {
+        let offset = usize::try_from(buf.offset()).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "negative Arrow IPC compressed buffer offset".to_owned(),
+        })?;
+        let length = usize::try_from(buf.length()).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "negative Arrow IPC compressed buffer length".to_owned(),
+        })?;
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| BulkIngestError::InvalidStream {
+                detail: "Arrow IPC compressed buffer range overflow".to_owned(),
+            })?;
+        if end > body.len() {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!(
+                    "Arrow IPC compressed buffer range {offset}..{end} exceeds body length {}",
+                    body.len()
+                ),
+            });
+        }
+        if length == 0 {
+            continue;
+        }
+        if length < 8 {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!(
+                    "compressed Arrow IPC buffer length ({length}) smaller than 8-byte header"
+                ),
+            });
+        }
+        let header: [u8; 8] =
+            body[offset..offset + 8]
+                .try_into()
+                .map_err(|_| BulkIngestError::InvalidStream {
+                    detail: "compressed Arrow IPC buffer header slice failed".to_owned(),
+                })?;
+        let raw_uncompressed = i64::from_le_bytes(header);
+        let decoded_len = if raw_uncompressed == -1 {
+            length - 8
+        } else if raw_uncompressed >= 0 {
+            usize::try_from(raw_uncompressed).map_err(|_| BulkIngestError::PayloadTooLarge {
+                bytes: usize::MAX,
+                limit: max_decoded_frame_bytes,
+            })?
+        } else {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!(
+                    "invalid negative uncompressed length ({raw_uncompressed}) in compressed Arrow IPC buffer"
+                ),
+            });
+        };
+        total = total.saturating_add(decoded_len);
+    }
+    Ok(total)
+}
+
+/// Incrementally decodes an Arrow IPC byte stream into bounded, memory-reserved
+/// batches and sends them to `tx`.
+///
+/// Enforces:
+/// 1. Per-chunk idle-read timeout (`config.idle_read_timeout`).
+/// 2. Hard wire-message buffer cap (`config.max_wire_message_bytes`).
+/// 3. Pre-decode hard decoded-batch memory cap (`config.max_decoded_frame_bytes`).
+/// 4. [`MemoryPool`] pre-reservation before decoding and queuing each batch.
+///
+/// Never buffers the entire stream in RAM: wire bytes are framed one message at
+/// a time, retained under `wire_reservation` across fragmented chunks, and
+/// drained into `tx` as each batch completes.
+///
+/// # Errors
+///
+/// Returns:
+/// - [`BulkIngestError::Timeout`] when no stream chunk arrives within
+///   `config.idle_read_timeout`.
+/// - [`BulkIngestError::PayloadTooLarge`] when a wire IPC message or decoded
+///   batch exceeds its configured byte cap.
+/// - [`BulkIngestError::CapacityExceeded`] when `memory_pool` cannot reserve
+///   the wire buffer or decoded batch memory.
+/// - [`BulkIngestError::InvalidStream`] when the transport stream errors, the
+///   IPC framing is malformed or truncated, or no batches are decoded.
+/// - [`BulkIngestError::ShuttingDown`] when `cancel` is triggered before the
+///   stream finishes.
+pub(crate) async fn stream_ipc_to_channel<S, E>(
+    mut body: S,
+    tx: mpsc::Sender<ReservedBatch>,
+    memory_pool: Arc<dyn MemoryPool>,
+    config: &BulkIngestConfig,
+    cancel: CancellationToken,
+) -> Result<u64, BulkIngestError>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Display,
+{
+    let mut state = IpcStreamState {
+        decoder: StreamDecoder::new(),
+        wire_buf: BytesMut::new(),
+        wire_reservation: MemoryConsumer::new("bifrost-bulk-ipc-wire").register(&memory_pool),
+        dict_reservation: MemoryConsumer::new("bifrost-bulk-ipc-dict").register(&memory_pool),
+        has_seen_schema: false,
+        tx,
+        memory_pool,
+        config,
+        cancel,
+    };
+    let mut total_batches: u64 = 0;
+    let mut saw_any_bytes = false;
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            () = state.cancel.cancelled() => {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            timed = tokio::time::timeout(state.config.idle_read_timeout, body.next()) => {
+                match timed {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        return Err(BulkIngestError::Timeout {
+                            detail: format!(
+                                "no Arrow IPC chunk received within {:?}",
+                                state.config.idle_read_timeout
+                            ),
+                        });
+                    }
+                }
+            }
+        };
+
+        let Some(chunk_result) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_result.map_err(|error| BulkIngestError::InvalidStream {
+            detail: format!("failed reading Arrow IPC stream body: {error}"),
+        })?;
+        if chunk.is_empty() {
+            continue;
+        }
+        saw_any_bytes = true;
+
+        // Slice incoming chunks so even a single oversized network chunk cannot
+        // exceed `max_wire_message_bytes` before being inspected and decoded.
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            let max_step = state
+                .config
+                .max_wire_message_bytes
+                .saturating_sub(state.wire_buf.len())
+                .max(1);
+            let end = (offset + max_step).min(chunk.len());
+            let slice = &chunk[offset..end];
+            offset = end;
+
+            let next_wire_len = state.wire_buf.len().saturating_add(slice.len());
+            if next_wire_len > state.config.max_wire_message_bytes {
+                return Err(BulkIngestError::PayloadTooLarge {
+                    bytes: next_wire_len,
+                    limit: state.config.max_wire_message_bytes,
+                });
+            }
+            state
+                .wire_reservation
+                .try_grow(slice.len())
+                .map_err(|error| BulkIngestError::CapacityExceeded {
+                    detail: format!("bulk load wire buffer memory limit reached: {error}"),
+                })?;
+            state.wire_buf.extend_from_slice(slice);
+
+            let drained = state.drain_decoded_batches().await?;
+            total_batches = total_batches.saturating_add(drained);
+        }
+    }
+
+    if !saw_any_bytes {
+        return Err(BulkIngestError::InvalidStream {
+            detail: "Arrow IPC stream body is empty".to_owned(),
+        });
+    }
+
+    if !state.wire_buf.is_empty() {
+        let drained = state.drain_decoded_batches().await?;
+        total_batches = total_batches.saturating_add(drained);
+    }
+
+    if !state.wire_buf.is_empty() {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "truncated or trailing unconsumed bytes ({}) in Arrow IPC stream",
+                state.wire_buf.len()
+            ),
+        });
+    }
+
+    state
+        .decoder
+        .finish()
+        .map_err(|error| BulkIngestError::InvalidStream {
+            detail: format!("truncated or malformed Arrow IPC stream: {error}"),
+        })?;
+
+    Ok(total_batches)
+}
+
+/// Stateful incremental Arrow IPC decoder holding wire buffer, memory
+/// reservation, and bounded channel sender.
+struct IpcStreamState<'a> {
+    /// Arrow incremental stream decoder.
+    decoder: StreamDecoder,
+    /// Undecoded wire bytes awaiting more input; every byte here is reserved in
+    /// `wire_reservation`.
+    wire_buf: BytesMut,
+    /// Shared-pool reservation covering `wire_buf` across fragmented chunks
+    /// until each complete message is decoded and dropped.
+    wire_reservation: MemoryReservation,
+    /// Shared-pool reservation covering decoded `DictionaryBatch` arrays
+    /// retained inside `decoder` until `IpcStreamState` drops.
+    dict_reservation: MemoryReservation,
+    /// Whether the leading non-batch schema message has been decoded.
+    has_seen_schema: bool,
+    /// Bounded channel delivering reserved batches to the synchronous writer.
+    tx: mpsc::Sender<ReservedBatch>,
+    /// Shared memory pool governing decoded batch reservations.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Bulk-load bounds and timeouts.
+    config: &'a BulkIngestConfig,
+    /// Cancellation token signalling shutdown or writer failure.
+    cancel: CancellationToken,
+}
+
+impl IpcStreamState<'_> {
+    /// Drains all complete Arrow IPC batches currently available in
+    /// `self.wire_buf` and sends each memory-reserved batch into `self.tx`.
+    ///
+    /// Inspects each complete frame's wire and declared decoded lengths before
+    /// invoking [`StreamDecoder::decode`] and pre-reserves decoded batch bytes
+    /// in `self.memory_pool` prior to allocation/decompression.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::PayloadTooLarge`] when wire message bytes or
+    /// a decoded batch exceed their caps, [`BulkIngestError::CapacityExceeded`]
+    /// when `self.memory_pool` refuses the batch reservation,
+    /// [`BulkIngestError::InvalidStream`] on malformed IPC framing, or
+    /// [`BulkIngestError::ShuttingDown`] when `self.cancel` fires or the writer
+    /// closes its receiver.
+    async fn drain_decoded_batches(&mut self) -> Result<u64, BulkIngestError> {
+        let mut emitted: u64 = 0;
+
+        while !self.wire_buf.is_empty() {
+            match inspect_leading_frame(&self.wire_buf, self.config, self.has_seen_schema)? {
+                PeekedFrame::Incomplete => break,
+                PeekedFrame::EndOfStream { wire_len } => {
+                    let frame = self.wire_buf.split_to(wire_len).freeze();
+                    let mut pending = Buffer::from(frame);
+                    let _ = catch_unwind(AssertUnwindSafe(|| self.decoder.decode(&mut pending)))
+                        .map_err(|_| BulkIngestError::InvalidStream {
+                            detail: "malformed Arrow IPC end-of-stream marker".to_owned(),
+                        })?
+                        .map_err(|error| BulkIngestError::InvalidStream {
+                            detail: format!("invalid Arrow IPC end-of-stream marker: {error}"),
+                        })?;
+                    let unconsumed = pending.len();
+                    drop(pending);
+                    self.wire_reservation.shrink(wire_len);
+                    if unconsumed > 0 {
+                        return Err(BulkIngestError::InvalidStream {
+                            detail: format!(
+                                "trailing unconsumed bytes ({unconsumed}) after Arrow IPC end-of-stream"
+                            ),
+                        });
+                    }
+                }
+                PeekedFrame::CompleteMessage {
+                    wire_len,
+                    declared_decoded_bytes,
+                    kind,
+                } => {
+                    if wire_len > self.config.max_wire_message_bytes {
+                        return Err(BulkIngestError::PayloadTooLarge {
+                            bytes: wire_len,
+                            limit: self.config.max_wire_message_bytes,
+                        });
+                    }
+
+                    // Pre-reserve declared decoded bytes BEFORE Arrow allocates
+                    // or decompresses the batch or dictionary.
+                    let mut batch_reservation = match kind {
+                        FrameKind::RecordBatch => {
+                            let reservation = MemoryConsumer::new("bifrost-bulk-ipc-batch")
+                                .register(&self.memory_pool);
+                            reservation
+                                .try_grow(declared_decoded_bytes)
+                                .map_err(|error| BulkIngestError::CapacityExceeded {
+                                    detail: format!(
+                                        "bulk load batch memory limit reached: {error}"
+                                    ),
+                                })?;
+                            Some((reservation, declared_decoded_bytes))
+                        }
+                        FrameKind::DictionaryBatch => {
+                            self.dict_reservation
+                                .try_grow(declared_decoded_bytes)
+                                .map_err(|error| BulkIngestError::CapacityExceeded {
+                                    detail: format!(
+                                        "bulk load dictionary memory limit reached: {error}"
+                                    ),
+                                })?;
+                            None
+                        }
+                        FrameKind::SchemaOrOther => None,
+                    };
+
+                    let frame = self.wire_buf.split_to(wire_len).freeze();
+                    let mut pending = Buffer::from(frame);
+                    let mut decoded_batch = None;
+                    while !pending.is_empty() {
+                        let before = pending.len();
+                        // Catch panics from arrow-ipc on malformed caller input, matching
+                        // `scribe::preprocess::NativeSliceProducer::decode_next`.
+                        let decoded =
+                            catch_unwind(AssertUnwindSafe(|| self.decoder.decode(&mut pending)))
+                                .map_err(|_| BulkIngestError::InvalidStream {
+                                    detail: "malformed Arrow IPC frame".to_owned(),
+                                })?
+                                .map_err(|error| BulkIngestError::InvalidStream {
+                                    detail: format!("invalid Arrow IPC frame: {error}"),
+                                })?;
+                        if let Some(batch) = decoded {
+                            decoded_batch = Some(batch);
+                            break;
+                        }
+                        if pending.len() == before {
+                            break;
+                        }
+                    }
+                    let unconsumed = pending.len();
+                    drop(pending);
+                    self.wire_reservation.shrink(wire_len);
+                    if unconsumed > 0 {
+                        return Err(BulkIngestError::InvalidStream {
+                            detail: format!(
+                                "Arrow IPC decoder left {unconsumed} unconsumed bytes in complete frame"
+                            ),
+                        });
+                    }
+                    if matches!(kind, FrameKind::SchemaOrOther) {
+                        self.has_seen_schema = true;
+                    }
+
+                    if let Some(batch) = decoded_batch {
+                        let decoded_bytes = batch_buffer_bytes(&batch);
+                        if decoded_bytes > self.config.max_decoded_frame_bytes {
+                            return Err(BulkIngestError::PayloadTooLarge {
+                                bytes: decoded_bytes,
+                                limit: self.config.max_decoded_frame_bytes,
+                            });
+                        }
+                        // Uncompressed buffers inside an IPC frame may hold
+                        // zero-copy slices of the single `wire_len`-byte frame
+                        // allocation, while compressed buffers own freshly
+                        // allocated buffers of `buf.len()`. Reserving
+                        // `decoded_bytes + wire_len` soundly bounds true
+                        // resident memory without multiplying the shared frame
+                        // allocation by the column count.
+                        let resident_bytes = decoded_bytes.saturating_add(wire_len);
+                        let reservation =
+                            if let Some((reservation, pre_reserved)) = batch_reservation.take() {
+                                if resident_bytes > pre_reserved {
+                                    reservation
+                                        .try_grow(resident_bytes - pre_reserved)
+                                        .map_err(|error| BulkIngestError::CapacityExceeded {
+                                            detail: format!(
+                                                "bulk load batch memory limit reached: {error}"
+                                            ),
+                                        })?;
+                                } else if pre_reserved > resident_bytes {
+                                    reservation.shrink(pre_reserved - resident_bytes);
+                                }
+                                reservation
+                            } else {
+                                let reservation = MemoryConsumer::new("bifrost-bulk-ipc-batch")
+                                    .register(&self.memory_pool);
+                                reservation.try_grow(resident_bytes).map_err(|error| {
+                                    BulkIngestError::CapacityExceeded {
+                                        detail: format!(
+                                            "bulk load batch memory limit reached: {error}"
+                                        ),
+                                    }
+                                })?;
+                                reservation
+                            };
+
+                        let reserved = ReservedBatch {
+                            batch,
+                            _reservation: reservation,
+                        };
+                        let send_outcome = tokio::select! {
+                            biased;
+                            () = self.cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
+                            sent = self.tx.send(reserved) => {
+                                sent.map_err(|_| BulkIngestError::ShuttingDown)
+                            }
+                        };
+                        send_outcome?;
+                        emitted = emitted.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        Ok(emitted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::ipc::CompressionType;
+    use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+    use futures_util::stream;
+
+    use super::*;
+    use crate::resources::bounded_memory_pool;
+
+    /// Builds a sample Arrow `RecordBatch` with `rows` rows.
+    fn sample_batch(rows: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let ids: Vec<i64> = (0..rows)
+            .map(|idx| i64::try_from(idx).expect("row index fits i64"))
+            .collect();
+        let labels: Vec<String> = (0..rows).map(|idx| format!("row-{idx:06}")).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(labels)),
+            ],
+        )
+        .expect("sample batch builds")
+    }
+
+    /// Encodes `batches` into an Arrow IPC stream with optional compression.
+    fn encode_ipc_stream(batches: &[RecordBatch], compression: Option<CompressionType>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let options = match compression {
+            Some(codec) => IpcWriteOptions::default()
+                .try_with_compression(Some(codec))
+                .expect("valid IPC compression codec"),
+            None => IpcWriteOptions::default(),
+        };
+        let mut writer =
+            StreamWriter::try_new_with_options(&mut buf, &batches[0].schema(), options)
+                .expect("IPC StreamWriter opens");
+        for batch in batches {
+            writer.write(batch).expect("IPC batch writes");
+        }
+        writer.finish().expect("IPC stream finishes");
+        buf
+    }
+
+    /// Splits `bytes` into fixed-size chunks for testing arbitrary TCP framing.
+    fn chunked_stream(
+        bytes: Vec<u8>,
+        chunk_size: usize,
+    ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Unpin {
+        let chunks: Vec<Result<Bytes, std::io::Error>> = bytes
+            .chunks(chunk_size.max(1))
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        stream::iter(chunks)
+    }
+
+    /// Uncompressed and LZ4-compressed Arrow IPC streams decode cleanly across
+    /// arbitrary small chunk boundaries and release all memory-pool bytes on drop.
+    #[tokio::test]
+    async fn decodes_uncompressed_and_lz4_across_chunk_boundaries() {
+        for compression in [None, Some(CompressionType::LZ4_FRAME)] {
+            let b1 = sample_batch(64);
+            let b2 = sample_batch(32);
+            let wire = encode_ipc_stream(&[b1.clone(), b2.clone()], compression);
+            let pool = bounded_memory_pool(16 * 1024 * 1024);
+            let (tx, mut rx) = mpsc::channel(4);
+            let config = BulkIngestConfig::default();
+            let cancel = CancellationToken::new();
+
+            let reader_pool = Arc::clone(&pool);
+            let reader_task = tokio::spawn(async move {
+                stream_ipc_to_channel(chunked_stream(wire, 17), tx, reader_pool, &config, cancel)
+                    .await
+            });
+
+            let mut decoded = Vec::new();
+            while let Some(reserved) = rx.recv().await {
+                decoded.push(reserved.batch);
+            }
+            let count = reader_task
+                .await
+                .expect("reader task joins")
+                .expect("stream decodes");
+            assert_eq!(count, 2);
+            assert_eq!(decoded.len(), 2);
+            assert_eq!(decoded[0].num_rows(), 64);
+            assert_eq!(decoded[1].num_rows(), 32);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// An idle stream that stalls beyond `idle_read_timeout` fails with
+    /// `BulkIngestError::Timeout` and leaves zero bytes reserved in the pool.
+    #[tokio::test]
+    async fn idle_read_timeout_returns_timeout_and_releases_pool() {
+        let pool = bounded_memory_pool(4 * 1024 * 1024);
+        let (tx, _rx) = mpsc::channel(2);
+        let config = BulkIngestConfig {
+            idle_read_timeout: Duration::from_millis(25),
+            ..BulkIngestConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        let stalled = stream::pending::<Result<Bytes, std::io::Error>>();
+
+        let error = stream_ipc_to_channel(stalled, tx, Arc::clone(&pool), &config, cancel)
+            .await
+            .expect_err("stalled stream must time out");
+        assert!(matches!(error, BulkIngestError::Timeout { .. }));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A decoded batch larger than `max_decoded_frame_bytes` is rejected with
+    /// `PayloadTooLarge` and leaves zero bytes reserved in the pool.
+    #[tokio::test]
+    async fn oversized_decoded_frame_rejected_and_releases_pool() {
+        let batch = sample_batch(512);
+        let wire = encode_ipc_stream(&[batch], None);
+        let pool = bounded_memory_pool(16 * 1024 * 1024);
+        let (tx, _rx) = mpsc::channel(2);
+        let config = BulkIngestConfig {
+            max_decoded_frame_bytes: 512,
+            ..BulkIngestConfig::default()
+        };
+        let cancel = CancellationToken::new();
+
+        let error = stream_ipc_to_channel(
+            chunked_stream(wire, 128),
+            tx,
+            Arc::clone(&pool),
+            &config,
+            cancel,
+        )
+        .await
+        .expect_err("oversized decoded batch must be rejected");
+        assert!(matches!(error, BulkIngestError::PayloadTooLarge { .. }));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A malformed or truncated IPC stream is rejected with `InvalidStream`
+    /// and leaves zero bytes reserved in the pool.
+    #[tokio::test]
+    async fn malformed_and_truncated_streams_rejected_and_release_pool() {
+        let pool = bounded_memory_pool(4 * 1024 * 1024);
+        let config = BulkIngestConfig::default();
+
+        let (tx, _rx) = mpsc::channel(2);
+        let garbage = chunked_stream(b"not-an-arrow-ipc-stream".to_vec(), 8);
+        let error = stream_ipc_to_channel(
+            garbage,
+            tx,
+            Arc::clone(&pool),
+            &config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("garbage must be rejected");
+        assert!(matches!(error, BulkIngestError::InvalidStream { .. }));
+        assert_eq!(pool.reserved(), 0);
+
+        let batch = sample_batch(32);
+        let mut truncated = encode_ipc_stream(&[batch], None);
+        truncated.truncate(truncated.len() / 2);
+        let (tx, _rx) = mpsc::channel(2);
+        let error = stream_ipc_to_channel(
+            chunked_stream(truncated, 32),
+            tx,
+            Arc::clone(&pool),
+            &config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("truncated stream must be rejected");
+        assert!(matches!(error, BulkIngestError::InvalidStream { .. }));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// When the shared `MemoryPool` cannot reserve memory for the decoded batch,
+    /// the reader fails with `CapacityExceeded` and leaves `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn memory_pool_oom_returns_capacity_exceeded_with_zero_leak() {
+        let batch = sample_batch(256);
+        let wire = encode_ipc_stream(&[batch], None);
+        let tiny_pool = bounded_memory_pool(256);
+        let (tx, _rx) = mpsc::channel(2);
+        let config = BulkIngestConfig::default();
+
+        let error = stream_ipc_to_channel(
+            chunked_stream(wire, 64),
+            tx,
+            Arc::clone(&tiny_pool),
+            &config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("tiny pool must fail with capacity exceeded");
+        assert!(matches!(error, BulkIngestError::CapacityExceeded { .. }));
+        assert_eq!(tiny_pool.reserved(), 0);
+    }
+
+    /// A frame whose wire length exceeds `max_wire_message_bytes` by even a
+    /// single byte is rejected with `PayloadTooLarge` when completing across
+    /// small chunks, leaving `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn frame_completing_above_max_wire_message_bytes_rejected() {
+        let batch = sample_batch(64);
+        let wire = encode_ipc_stream(&[batch], None);
+        // Find the first RecordBatch message's exact wire length (skip schema).
+        let schema_meta_len =
+            usize::try_from(u32::from_le_bytes([wire[4], wire[5], wire[6], wire[7]]))
+                .expect("schema meta len fits usize");
+        let batch_offset = 8 + schema_meta_len;
+        let batch_meta_len = usize::try_from(u32::from_le_bytes([
+            wire[batch_offset + 4],
+            wire[batch_offset + 5],
+            wire[batch_offset + 6],
+            wire[batch_offset + 7],
+        ]))
+        .expect("batch meta len fits usize");
+        let batch_msg =
+            arrow::ipc::root_as_message(&wire[batch_offset + 8..batch_offset + 8 + batch_meta_len])
+                .expect("valid batch message");
+        let batch_wire_len = 8
+            + batch_meta_len
+            + usize::try_from(batch_msg.bodyLength()).expect("body len fits usize");
+        assert!(batch_wire_len > schema_meta_len + 8);
+
+        let pool = bounded_memory_pool(16 * 1024 * 1024);
+        let (tx, _rx) = mpsc::channel(2);
+        let config = BulkIngestConfig {
+            max_wire_message_bytes: batch_wire_len - 1,
+            ..BulkIngestConfig::default()
+        };
+
+        let error = stream_ipc_to_channel(
+            chunked_stream(wire, 37),
+            tx,
+            Arc::clone(&pool),
+            &config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("frame completing above max_wire_message_bytes must be rejected");
+        assert!(matches!(
+            error,
+            BulkIngestError::PayloadTooLarge { bytes, limit }
+                if bytes == batch_wire_len && limit == batch_wire_len - 1
+        ));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A compressed LZ4 IPC batch whose wire size is small but whose declared
+    /// decoded buffer sum exceeds `max_decoded_frame_bytes` is rejected with
+    /// `PayloadTooLarge` before Arrow allocates or decompresses the batch.
+    #[tokio::test]
+    async fn pre_decode_rejects_oversized_declared_decoded_frame_before_decompression() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let repeated = vec!["a".repeat(64); 2048];
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(repeated))])
+            .expect("compressible batch builds");
+        let decoded_size = batch.get_array_memory_size();
+        assert!(decoded_size > 128 * 1024);
+
+        let wire = encode_ipc_stream(&[batch], Some(CompressionType::LZ4_FRAME));
+        assert!(
+            wire.len() < 16 * 1024,
+            "LZ4 wire payload should be much smaller than decoded size: {}",
+            wire.len()
+        );
+
+        // Pool is large enough for the tiny wire payload, but far too small to
+        // hold the decompressed batch; pre-decode inspection must reject with
+        // PayloadTooLarge before trying to reserve or decompress.
+        let pool = bounded_memory_pool(32 * 1024);
+        let (tx, _rx) = mpsc::channel(2);
+        let config = BulkIngestConfig {
+            max_decoded_frame_bytes: 32 * 1024,
+            ..BulkIngestConfig::default()
+        };
+
+        let error = stream_ipc_to_channel(
+            chunked_stream(wire, 128),
+            tx,
+            Arc::clone(&pool),
+            &config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("oversized compressed batch must be rejected pre-decode");
+        assert!(matches!(
+            error,
+            BulkIngestError::PayloadTooLarge { bytes, limit }
+                if bytes > limit && limit == 32 * 1024
+        ));
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// A fragmented multi-chunk IPC stream retains `wire_reservation` while a
+    /// partial message is buffered across chunks and releases all memory to
+    /// `pool.reserved() == 0` once decoded batches are dropped.
+    #[tokio::test]
+    async fn fragmented_stream_retains_wire_reservation_across_chunks_and_releases_on_finish() {
+        let batch = sample_batch(128);
+        let wire = encode_ipc_stream(&[batch], None);
+        let split_at = wire.len() / 2;
+
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body = Box::pin(stream::unfold(chunk_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let pool = bounded_memory_pool(16 * 1024 * 1024);
+        let (batch_tx, mut batch_rx) = mpsc::channel(4);
+        let config = BulkIngestConfig::default();
+
+        let reader_pool = Arc::clone(&pool);
+        let reader_task = tokio::spawn(async move {
+            stream_ipc_to_channel(
+                body,
+                batch_tx,
+                reader_pool,
+                &config,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        // Send only the first half of the stream (complete schema + partial batch).
+        chunk_tx
+            .send(Ok(Bytes::copy_from_slice(&wire[..split_at])))
+            .await
+            .expect("send first fragment");
+
+        // Poll briefly until the reader has buffered the partial batch in `wire_buf`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pool.reserved() == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            pool.reserved() > 0,
+            "wire_reservation must remain held while partial frame awaits remaining chunks"
+        );
+
+        // Send the second half and close the stream.
+        chunk_tx
+            .send(Ok(Bytes::copy_from_slice(&wire[split_at..])))
+            .await
+            .expect("send second fragment");
+        drop(chunk_tx);
+
+        let received = batch_rx.recv().await.expect("decoded batch arrives");
+        assert_eq!(received.batch.num_rows(), 128);
+        drop(received);
+        assert!(batch_rx.recv().await.is_none());
+
+        let count = reader_task
+            .await
+            .expect("reader joins")
+            .expect("stream finishes cleanly");
+        assert_eq!(count, 1);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Builds a dictionary-encoded `RecordBatch` whose `DictionaryBatch`
+    /// contains `dict_entries` distinct strings of length `entry_len` bytes.
+    fn sample_dictionary_batch(dict_entries: usize, entry_len: usize, rows: usize) -> RecordBatch {
+        use arrow::array::{DictionaryArray, Int32Array};
+        use arrow::datatypes::Int32Type;
+
+        let dict_values: Vec<String> = (0..dict_entries)
+            .map(|idx| format!("{idx:08}-{}", "x".repeat(entry_len)))
+            .collect();
+        let values = Arc::new(StringArray::from(dict_values));
+        let keys: Vec<i32> = (0..rows)
+            .map(|idx| i32::try_from(idx % dict_entries).expect("dict key fits i32"))
+            .collect();
+        let keys_array = Int32Array::from(keys);
+        let dict_array = DictionaryArray::<Int32Type>::try_new(keys_array, values)
+            .expect("dictionary array builds");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tag",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(dict_array)]).expect("dict batch builds")
+    }
+
+    /// Both uncompressed and LZ4-compressed `DictionaryBatch` frames whose
+    /// declared decoded size exceeds `max_decoded_frame_bytes` are rejected
+    /// with `PayloadTooLarge` before `StreamDecoder::decode`, leaving
+    /// `pool.reserved() == 0`.
+    #[tokio::test]
+    async fn pre_decode_rejects_oversized_dictionary_batch_uncompressed_and_compressed() {
+        // 1024 entries * ~73 bytes = ~75 KiB decoded dictionary, tiny record batch (4 rows).
+        let batch = sample_dictionary_batch(1024, 64, 4);
+
+        for compression in [None, Some(CompressionType::LZ4_FRAME)] {
+            let wire = encode_ipc_stream(std::slice::from_ref(&batch), compression);
+            let pool = bounded_memory_pool(16 * 1024);
+            let (tx, _rx) = mpsc::channel(2);
+            let config = BulkIngestConfig {
+                max_decoded_frame_bytes: 16 * 1024,
+                ..BulkIngestConfig::default()
+            };
+
+            let error = stream_ipc_to_channel(
+                chunked_stream(wire, 128),
+                tx,
+                Arc::clone(&pool),
+                &config,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("oversized DictionaryBatch must be rejected pre-decode");
+            assert!(
+                matches!(
+                    error,
+                    BulkIngestError::PayloadTooLarge { bytes, limit }
+                        if bytes > limit && limit == 16 * 1024
+                ),
+                "expected PayloadTooLarge for compression={compression:?}, got {error:?}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    /// A valid `DictionaryBatch` charges `dict_reservation` for the lifetime of
+    /// `IpcStreamState` (even after the decoded `RecordBatch` is consumed and
+    /// dropped), releases to `pool.reserved() == 0` when the stream completes,
+    /// and returns `CapacityExceeded` with `pool.reserved() == 0` on OOM.
+    #[tokio::test]
+    async fn dictionary_batch_charges_retained_reservation_and_releases_on_finish_and_oom() {
+        // 512 entries * ~73 bytes ≈ 37 KiB dictionary, 8 rows in RecordBatch.
+        let batch = sample_dictionary_batch(512, 64, 8);
+        let wire = encode_ipc_stream(std::slice::from_ref(&batch), None);
+
+        // Split off the trailing 8-byte EOS marker so the stream stays open
+        // after decoding both the DictionaryBatch and RecordBatch.
+        let split_at = wire.len() - 8;
+
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body = Box::pin(stream::unfold(chunk_rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let pool = bounded_memory_pool(16 * 1024 * 1024);
+        let (batch_tx, mut batch_rx) = mpsc::channel(4);
+        let config = BulkIngestConfig::default();
+
+        let reader_pool = Arc::clone(&pool);
+        let reader_task = tokio::spawn(async move {
+            stream_ipc_to_channel(
+                body,
+                batch_tx,
+                reader_pool,
+                &config,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        chunk_tx
+            .send(Ok(Bytes::copy_from_slice(&wire[..split_at])))
+            .await
+            .expect("send schema + dict + batch");
+
+        let received = batch_rx.recv().await.expect("decoded dict batch arrives");
+        assert_eq!(received.batch.num_rows(), 8);
+        // Drop the batch's own reservation; `dict_reservation` must remain held
+        // while `IpcStreamState` / `StreamDecoder` is still alive.
+        drop(received);
+        assert!(
+            pool.reserved() >= 32 * 1024,
+            "dict_reservation must remain charged while stream is open, got {}",
+            pool.reserved()
+        );
+
+        // Send EOS and finish the stream; `dict_reservation` must drop to 0.
+        chunk_tx
+            .send(Ok(Bytes::copy_from_slice(&wire[split_at..])))
+            .await
+            .expect("send EOS");
+        drop(chunk_tx);
+
+        let count = reader_task
+            .await
+            .expect("reader joins")
+            .expect("stream finishes cleanly");
+        assert_eq!(count, 1);
+        assert_eq!(pool.reserved(), 0);
+
+        // OOM case: LZ4-compressed wire payload is tiny (< 4 KiB), but the
+        // decoded dictionary (~37 KiB) exceeds the 8 KiB memory pool ->
+        // `dict_reservation.try_grow` fails with `CapacityExceeded` and leaves
+        // `pool.reserved() == 0`.
+        let compressed_wire = encode_ipc_stream(&[batch], Some(CompressionType::LZ4_FRAME));
+        assert!(compressed_wire.len() < 8 * 1024);
+        let tiny_pool = bounded_memory_pool(8 * 1024);
+        let (oom_tx, _oom_rx) = mpsc::channel(2);
+        let oom_config = BulkIngestConfig::default();
+        let oom_err = stream_ipc_to_channel(
+            chunked_stream(compressed_wire, 128),
+            oom_tx,
+            Arc::clone(&tiny_pool),
+            &oom_config,
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("tiny pool must reject DictionaryBatch with CapacityExceeded");
+        assert!(
+            matches!(oom_err, BulkIngestError::CapacityExceeded { .. }),
+            "expected CapacityExceeded, got {oom_err:?}"
+        );
+        assert_eq!(tiny_pool.reserved(), 0);
+    }
+}

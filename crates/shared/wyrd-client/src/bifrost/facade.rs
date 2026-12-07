@@ -33,14 +33,15 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::request_id::RequestId;
 use wyrd_spec::vala::api::{
     AlterTableRequest, BifrostQueryRequest, BifrostTableDescription, BifrostTableEntry,
-    CancelRunningQueryResponse, QueryParam, QueryTerminalFrame, RegisterOutcome,
-    RegisterTableResponse, RunningQuerySummary,
+    BifrostTableName, BulkLoadReceipt, CancelRunningQueryResponse, QueryParam, QueryTerminalFrame,
+    RegisterOutcome, RegisterTableResponse, RunningQuerySummary,
 };
 use wyrd_spec::vala::ids::TraceId;
 use wyrd_spec::vala::trace::SpanRecord;
 
 #[cfg(feature = "internal")]
 use crate::bifrost::BifrostMetrics;
+use crate::bifrost::bulk::{BulkLoadOptions, execute_bulk_load};
 use crate::bifrost::grpc::BifrostGrpcTransport;
 use crate::bifrost::handle::WriterPool;
 use crate::bifrost::query::{BifrostClientError, QueryClient, QueryResultStream};
@@ -221,7 +222,7 @@ impl Bifrost {
     ///
     /// The single constructor every connect path uses; it performs no IO and
     /// does not validate `config`.
-    fn from_sink(
+    pub(crate) fn from_sink(
         client: &WyrdClient,
         table: Option<TableConfig>,
         sink: Arc<dyn BatchSink<ClientByteGuard>>,
@@ -771,6 +772,44 @@ impl Bifrost {
             .write_batch(&table, batch)
             .await
             .map_err(Into::into)
+    }
+
+    /// Synchronously bulk-load a stream of Arrow [`RecordBatch`]es into `table`
+    /// as one atomic Iceberg snapshot.
+    ///
+    /// Streams `batches` incrementally as an Arrow IPC stream to
+    /// `POST /v1/bifrost/tables/{namespace}/{name}/bulk-load` with
+    /// `Content-Type: application/vnd.apache.arrow.stream` and an
+    /// `Idempotency-Key` carrying `options.bulk_op_id` (or a fresh UUIDv7 when
+    /// omitted). The server writes the data files and commits one atomic
+    /// Iceberg snapshot before returning HTTP 200 with the committed
+    /// [`BulkLoadReceipt`].
+    ///
+    /// # Arguments
+    /// * `table` - Target `<namespace>.<name>` table identifier.
+    /// * `schema` - Arrow schema written in the leading IPC schema message.
+    /// * `batches` - Asynchronous stream of Arrow batches uploaded incrementally.
+    /// * `options` - Idempotency identifier, optional expected table version,
+    ///   and Arrow IPC compression settings.
+    ///
+    /// # Errors
+    /// Returns a stable [`WyrdError`] if `table` is not `<namespace>.<name>`,
+    /// the Arrow IPC stream writer cannot be initialized, the input stream
+    /// fails, the transport or server rejects the load (for example HTTP 409 on
+    /// a stale `expected_table_version`), or the response cannot be decoded
+    /// into a [`BulkLoadReceipt`].
+    pub async fn bulk_load<S, E>(
+        &self,
+        table: &BifrostTableName,
+        schema: &SchemaRef,
+        batches: S,
+        options: BulkLoadOptions,
+    ) -> Result<BulkLoadReceipt, WyrdError>
+    where
+        S: futures_util::Stream<Item = Result<RecordBatch, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        execute_bulk_load(self.query.client(), table, schema, batches, options).await
     }
 
     /// Enqueue one owned Arrow batch for `table` without waiting for publication.

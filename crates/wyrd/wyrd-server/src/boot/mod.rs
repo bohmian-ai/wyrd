@@ -1049,12 +1049,19 @@ pub async fn compose_bifrost(
     )
     .with_audit(Arc::clone(&scribe_outbox))
     .with_card_registry(cards);
+    let bulk_ingest = Arc::new(vala_bifrost_redux::bulk::BulkIngest::new(
+        Arc::clone(&bifrost),
+        bifrost_resources.bulk_memory_pool(),
+        Arc::clone(&scribe_outbox) as Arc<dyn vala_bifrost_redux::gate::GateAudit>,
+        vala_bifrost_redux::bulk::BulkIngestConfig::default(),
+    ));
     Ok(crate::state::ComposedBifrost {
         bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
             gate,
             scribe,
             forge,
             oracle,
+            bulk_ingest: Some(bulk_ingest),
             bifrost_storage,
             transport: bifrost_resources.transport_admission(),
             token_verifier,

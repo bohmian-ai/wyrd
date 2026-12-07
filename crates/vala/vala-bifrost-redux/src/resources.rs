@@ -888,10 +888,12 @@ pub(crate) enum MemoryHolder {
     Forge = 2,
     /// Encoded HTTP and gRPC transport bodies.
     Transport = 3,
+    /// Synchronous streaming bulk-load IPC, batch queue, and writer buffers.
+    Bulk = 4,
 }
 
 /// Number of [`MemoryHolder`] attribution slots.
-const MEMORY_HOLDER_COUNT: usize = 4;
+const MEMORY_HOLDER_COUNT: usize = 5;
 
 impl MemoryHolder {
     /// Returns the closed metric label for this holder.
@@ -901,6 +903,7 @@ impl MemoryHolder {
             Self::Oracle => "oracle",
             Self::Forge => "forge",
             Self::Transport => "transport",
+            Self::Bulk => "bulk",
         }
     }
 }
@@ -1242,6 +1245,7 @@ impl BifrostRuntimeResources {
             }),
             governor: self.governor.clone(),
             transport: self.transport.clone(),
+            memory_root: Arc::clone(&self.memory_root),
         })
     }
 
@@ -1289,6 +1293,8 @@ pub struct BifrostRoleResources {
     governor: BifrostResourceGovernor,
     /// Process-wide encoded body owner shared by HTTP and tonic surfaces.
     transport: crate::gate::limits::BifrostTransportAdmission,
+    /// Shared Bifrost memory root used by bulk-load memory pool views.
+    memory_root: Arc<GovernedMemoryRoot>,
 }
 
 impl BifrostRoleResources {
@@ -1301,6 +1307,16 @@ impl BifrostRoleResources {
     #[must_use]
     pub fn transport_admission(&self) -> crate::gate::limits::BifrostTransportAdmission {
         self.transport.clone()
+    }
+    /// Issues a shared `DataFusion` [`MemoryPool`] view for bulk ingest over
+    /// the process-wide Bifrost memory root.
+    #[must_use]
+    pub fn bulk_memory_pool(&self) -> Arc<dyn MemoryPool> {
+        self.memory_root.query_view(
+            MemoryHolder::Bulk,
+            self.memory_root.limit_bytes(),
+            &Arc::new(AtomicUsize::new(0)),
+        )
     }
     /// Returns the Scribe capability when the role is enabled.
     #[must_use]

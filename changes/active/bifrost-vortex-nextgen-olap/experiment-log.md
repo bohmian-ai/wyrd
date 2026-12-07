@@ -428,4 +428,13 @@
 - **Hypothesis:** Eliminating single-threaded BtrBlocks trial sampling + `OnPair` retraining (`45–55%`), ZSTD-1 WAL re-encode on 4 threads (`15–20%`), 60K micro-RPCs (`10–15%`), unsorted `lexsort`/`interleave` + SHA-256 (`8–12%`), and single-shard Scribe contention (`5–8%`) will cut 100M-row ClickBench load+compact time from **`563.9 s` → `<= 120 s`** (target `~60–90 s`), cut live size by `~1.5 GiB` (deleting `SharedOnPairParsers` bloat), and improve 50-tenant write throughput (`benchmark:l1:bifrost-writes`).
 - **Base Commit:** `wyrd-vortex@f45557bb6` (`vortex@e89ccbbbb`, `datafusion@2d7d592bf`)
 - **Falsification Criterion:** Load+compact `> 150 s` OR any regression on `benchmark:l1:bifrost-writes` (50-tenant writes) triggers Rule #8 `samply` profile diagnosis.
-- **Status:** IN PROGRESS (Track A: Scribe/WAL/client pipeline; Track B: column-parallel Vortex writer, cached BtrBlocks scheme, delete `SharedOnPairParsers`).
+- **Status:** COMPLETE (Track B kept; Track A reverted — see `E1` section above).
+
+---
+
+## `E1.5` — Pre-Registration: Atomic Parallel Bulk Load
+
+- **Hypothesis:** Replacing row-by-row gRPC + Scribe WAL + `publish_scribe()` with synchronous streaming Arrow IPC (`POST /v1/bifrost/tables/{ns}/{name}/bulk-load` + `BulkIngest` + `BifrostVortexWriter` with `parallel_encode: true` / `BULK_ROW_BLOCK_SIZE = 65_536` / sequential rolling at `target_file_size_bytes * 7 / 8` ≈ `1.75 GiB` + 1 atomic Iceberg `fast_append()` + `NOTIFY bifrost_cut`) will cut 100M ClickBench load time from **`178.36 s` → `<= 120 s`** (target `~40–75 s`), emit **`~5–7` optimal `~1.75 GiB` Vortex files** with zero dead Scribe data files (`live ≈ total ≈ 11.98 GiB`), and restore Best-Hot 43/43 `--verify` query time to **`<= 5.96 s`** while leaving Scribe's streaming defaults 100% untouched.
+- **Base Commit:** `wyrd-vortex@06df0c3789` (`vortex@e89ccbbbb`, `datafusion@2d7d592bf`)
+- **Falsification Criterion:** Load time `> 120 s`, `> 10` live Vortex files, Best-Hot `> 6.2 s`, or any `--verify` / `verify:bifrost` failure triggers Rule #8 `samply` CPU diagnosis.
+- **Status:** IN PROGRESS (Gates 1–3 passed; launching Gate 4 quiet-host 100M `dist` ClickBench `--verify`).

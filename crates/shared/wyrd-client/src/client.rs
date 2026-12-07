@@ -371,6 +371,34 @@ impl WyrdClient {
         self.http.request_stream(method, path, body).await
     }
 
+    /// Send an authenticated one-shot streaming request with additional
+    /// request-scoped headers.
+    ///
+    /// Delegates to [`HttpTransport::request_stream_with_headers`].
+    ///
+    /// # Arguments
+    /// * `method` - HTTP method of the request.
+    /// * `path` - Server-relative request path (leading `/`), joined to the validated
+    ///   deployment origin.
+    /// * `headers` - Additional request-scoped header name/value pairs applied verbatim.
+    /// * `body` - One-shot streaming body; it is never retried.
+    ///
+    /// # Errors
+    /// Returns a stable Wyrd error for URL, authentication, transport, or HTTP problem
+    /// responses.
+    #[cfg(feature = "internal")]
+    pub async fn request_stream_with_headers(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        headers: &[(reqwest::header::HeaderName, reqwest::header::HeaderValue)],
+        body: reqwest::Body,
+    ) -> Result<reqwest::Response, WyrdError> {
+        self.http
+            .request_stream_with_headers(method, path, headers, body)
+            .await
+    }
+
     /// Send an authenticated raw request and return its response stream.
     ///
     /// # Arguments

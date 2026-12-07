@@ -394,15 +394,18 @@ impl LocalServer {
         self.launch(binary, &storage_url, env).await
     }
 
-    /// Spawns the serving process with the benchmark timing snapshot on and
-    /// resource limits resolved via [`resolve_resource_limits`]: when
-    /// `WYRD_USE_NATIVE_RESOURCES` is `"1"` or `"true"`, CPU and memory caps
-    /// are omitted so `wyrd-server` auto-detects native host resources;
-    /// otherwise `WYRD_BIFROST_EFFECTIVE_CPU`/`WYRD_CPU_LIMIT` and
+    /// Spawns the serving process with resource limits resolved via
+    /// [`resolve_resource_limits`]: when `WYRD_USE_NATIVE_RESOURCES` is `"1"`
+    /// or `"true"`, CPU and memory caps are omitted so `wyrd-server`
+    /// auto-detects native host resources; otherwise
+    /// `WYRD_BIFROST_EFFECTIVE_CPU`/`WYRD_CPU_LIMIT` and
     /// `WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES`/`WYRD_MEMORY_LIMIT_BYTES`
     /// override the default pod shape ([`SERVER_VCPUS`], [`SERVER_MEMORY_BYTES`],
-    /// or host memory when smaller), unless `env` overrides them. Appends to
-    /// `server.log` and waits until the server is ready.
+    /// or host memory when smaller), unless `env` overrides them. Clears any
+    /// inherited `WYRD_METRICS_BENCHMARK_SNAPSHOT` unless `env` explicitly sets
+    /// it, so callers that do not use `/benchmark/snapshot` or `/benchmark/heap`
+    /// can launch a vanilla production binary without `--features bench`.
+    /// Appends to `server.log` and waits until the server is ready.
     ///
     /// # Errors
     ///
@@ -432,7 +435,7 @@ impl LocalServer {
             self.host.memory_bytes,
         );
         let mut command = operator(binary, self.root.path(), storage_url, env);
-        command.env("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1");
+        command.env_remove("WYRD_METRICS_BENCHMARK_SNAPSHOT");
         if let Some(cpu) = resolved_cpu {
             command.env("WYRD_BIFROST_EFFECTIVE_CPU", cpu);
         } else {

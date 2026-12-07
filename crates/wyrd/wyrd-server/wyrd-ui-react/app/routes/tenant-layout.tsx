@@ -88,7 +88,7 @@ export default function TenantLayout() {
       { label: 'Home', to: base, icon: Home, exact: true },
       { label: 'Cards', to: `${base}/cards`, icon: Layers },
       { label: 'Repositories', to: `${base}/repositories`, icon: GitBranch },
-      { label: 'LLM Gateway', icon: Cpu },
+      { label: 'LLM Gateway', to: `${base}/settings/gateway`, icon: Cpu },
     ],
     [
       { label: 'Observe', to: `${base}/observe`, icon: Activity, also: `${base}/rum` },
@@ -99,6 +99,9 @@ export default function TenantLayout() {
 
   const isCurrent = (to?: string, exact?: boolean) =>
     Boolean(to && (exact ? location.pathname === to : location.pathname.startsWith(to)));
+
+  /** Settings is current on every section but the Gateway, which has its own destination. */
+  const inSettings = isCurrent(`${base}/settings`) && !isCurrent(`${base}/settings/gateway`);
 
   const initials = (/\s/.test(me.name.trim())
     ? me.name
@@ -193,10 +196,10 @@ export default function TenantLayout() {
           <Link
             to={`${base}/settings`}
             title="Settings"
-            aria-current={isCurrent(`${base}/settings`) ? 'page' : undefined}
+            aria-current={inSettings ? 'page' : undefined}
             className={cn(
               'flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] no-underline transition-colors',
-              isCurrent(`${base}/settings`)
+              inSettings
                 ? 'bg-[var(--declare-soft)] font-semibold text-[var(--text)]'
                 : 'text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]'
             )}

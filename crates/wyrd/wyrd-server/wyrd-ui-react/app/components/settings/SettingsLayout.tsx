@@ -1,17 +1,16 @@
 /**
- * Tenant Settings: the breadcrumb, the section list and one work region. A
- * section without a route yet is listed, visibly unavailable, and is no link.
+ * Tenant Settings: the breadcrumb, the section list and one work region.
  */
 import type { ReactNode } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import { Building2, CircleUser, Clock, Cpu, Gauge, KeyRound, LogIn, Plug, ShieldCheck, Users, type LucideIcon } from 'lucide-react';
 import { Crumbs } from '~/components/Crumbs';
-import { Badge, cn } from '~/components/ui/primitives';
+import { cn } from '~/components/ui/primitives';
 
 /** The section counts: `null` when the session may not read them, `unavailable` when the read failed. */
 export type SectionCounts = { people: number; services: number; roles: number } | 'unavailable' | null;
 
-type Item = { label: string; icon: LucideIcon; to?: string; count?: keyof Exclude<SectionCounts, 'unavailable' | null> };
+type Item = { label: string; icon: LucideIcon; to: string; count?: keyof Exclude<SectionCounts, 'unavailable' | null> };
 
 const GROUPS: readonly (readonly [title: string, items: readonly Item[]])[] = [
   ['You', [{ label: 'Account', icon: CircleUser, to: 'account' }]],
@@ -27,16 +26,16 @@ const GROUPS: readonly (readonly [title: string, items: readonly Item[]])[] = [
     'Security',
     [
       { label: 'Sign-in', icon: LogIn, to: 'sign-in' },
-      { label: 'Secrets', icon: KeyRound },
+      { label: 'Secrets', icon: KeyRound, to: 'secrets' },
     ],
   ],
   [
     'Workspace',
     [
       { label: 'Integrations', icon: Plug, to: 'integrations' },
-      { label: 'LLM Gateway', icon: Cpu },
-      { label: 'Usage', icon: Gauge },
-      { label: 'Data expiration', icon: Clock },
+      { label: 'LLM Gateway', icon: Cpu, to: 'gateway' },
+      { label: 'Usage', icon: Gauge, to: 'usage' },
+      { label: 'Data expiration', icon: Clock, to: 'expiration' },
     ],
   ],
 ];
@@ -46,7 +45,7 @@ const ITEM = 'flex h-8 items-center gap-2.5 rounded-[2px] px-2.5 text-[13px] no-
 export function SettingsLayout({ tenantKey, counts, children }: { tenantKey: string; counts: SectionCounts; children: ReactNode }) {
   const { pathname } = useLocation();
   const base = `/t/${encodeURIComponent(tenantKey)}/settings`;
-  const current = GROUPS.flatMap(([, items]) => items).find((item) => item.to && pathname.startsWith(`${base}/${item.to}`));
+  const current = GROUPS.flatMap(([, items]) => items).find((item) => pathname.startsWith(`${base}/${item.to}`));
   return (
     <>
       <Crumbs items={[{ label: tenantKey }, { label: 'Settings', href: base }, ...(current ? [{ label: current.label }] : [])]} />
@@ -57,7 +56,7 @@ export function SettingsLayout({ tenantKey, counts, children }: { tenantKey: str
               <h2 className="m-0 px-2.5 pb-1 font-mono text-[11px] font-normal uppercase tracking-[0.06em] text-[var(--muted)]">{title}</h2>
               {items.map(({ label, icon: Icon, to, count }) => {
                 const total = !count || counts === null ? null : counts === 'unavailable' ? '–' : counts[count];
-                return to ? (
+                return (
                   <NavLink
                     key={label}
                     to={`${base}/${to}`}
@@ -77,12 +76,6 @@ export function SettingsLayout({ tenantKey, counts, children }: { tenantKey: str
                       </span>
                     )}
                   </NavLink>
-                ) : (
-                  <span key={label} aria-disabled="true" title={`${label} is not available in this UI yet`} className={cn(ITEM, 'cursor-not-allowed text-[var(--muted)]')}>
-                    <Icon className="h-4 w-4 shrink-0 opacity-50" aria-hidden="true" />
-                    <span className="truncate opacity-50">{label}</span>
-                    <Badge className="ml-auto">Soon</Badge>
-                  </span>
                 );
               })}
             </div>

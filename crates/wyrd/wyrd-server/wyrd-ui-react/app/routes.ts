@@ -50,6 +50,10 @@ export default [
       route('integrations/github', 'routes/tenant-settings-integrations-github.tsx'),
       // A resource route: both Integrations pages send connect and disconnect here, and only this action answers.
       route('integrations/github/connection', 'routes/tenant-settings-github-connection.tsx'),
+      route('secrets', 'routes/tenant-settings-secrets.tsx'),
+      route('gateway', 'routes/tenant-settings-gateway.tsx'),
+      route('usage', 'routes/tenant-settings-usage.tsx'),
+      route('expiration', 'routes/tenant-settings-expiration.tsx'),
     ]),
   ]),
 ] satisfies RouteConfig;

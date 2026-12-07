@@ -21,8 +21,8 @@ export function loadPalette() {
   return JSON.parse(readFileSync(join(here, 'palette.json'), 'utf8'));
 }
 
-// Evidence Thread has exactly two faces: Familjen Grotesk for interface and
-// reading, Fragment Mono for machine-shaped values.
+// Evidence Thread has exactly two faces: Inter for interface and reading,
+// JetBrains Mono for machine-shaped values.
 const FONT_KEYS = ['sans', 'mono'];
 const HEX = /^#[0-9A-Fa-f]{6}$/;
 

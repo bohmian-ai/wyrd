@@ -18,7 +18,9 @@ const executor = mcpExecutor(app);
 let view: { destroy(): void } | undefined;
 
 function theme() {
-  document.documentElement.dataset.mode = app.getHostContext()?.theme === 'dark' ? 'dark' : 'light';
+  const dark = app.getHostContext()?.theme === 'dark';
+  document.documentElement.dataset.mode = dark ? 'dark' : 'light';
+  document.documentElement.classList.toggle('dark', dark);
 }
 
 app.onhostcontextchanged = theme;

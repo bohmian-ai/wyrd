@@ -29,7 +29,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
+        "app/routes/tenant-observe.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -82,7 +82,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -116,7 +116,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/+page.svelte",
+        "app/routes/tenant-cards.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -155,7 +155,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -177,7 +177,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -206,7 +206,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [],
@@ -223,7 +223,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -250,7 +250,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [],
@@ -267,7 +267,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [],
@@ -287,7 +287,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -315,7 +315,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -338,7 +338,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
+        "app/routes/tenant-cards-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -365,7 +365,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/+page.svelte",
+        "app/routes/tenant-repositories.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -407,7 +407,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/[name]/+page.svelte",
+        "app/routes/tenant-repository-detail.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -449,7 +449,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/[name]/pulls/[number]/+page.svelte",
+        "app/routes/tenant-repository-pr.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -486,7 +486,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/repositories/github/[repositoryId]/+page.svelte",
+        "app/routes/tenant-repositories-github.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -526,7 +526,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/settings/integrations/github/+page.svelte",
+        "app/routes/tenant-settings-integrations-github.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -568,7 +568,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/verify/executions/[executionId]/+page.svelte",
+        "app/routes/tenant-verify-execution.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -617,8 +617,8 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/VerifierDefinition.svelte",
-        "packages/ui/src/lib/components/VerificationExecution.svelte"
+        "packages/ui/src/lib/components/VerifierDefinition.tsx",
+        "packages/ui/src/lib/components/VerificationExecution.tsx"
       ],
       "tokens": [
         "--bg",
@@ -644,7 +644,7 @@
         "states?": "Record<node key, NodeState> (execution.ts): recorded state of an execution"
       },
       "rules": [
-        "A read-only Svelte Flow drawing of declared inputs, steps, attached and whole-Verifier requirements under stage headings, with labelled dependency arrows.",
+        "A read-only React Flow drawing of declared inputs, steps, attached and whole-Verifier requirements under stage headings, with labelled dependency arrows.",
         "Nothing drags, connects or deletes. Without states no execution colour or state is drawn; with them each node shows its recorded state as a glyph and word, and a discarded or unrun node recedes behind a dashed rule.",
         "Laid out once from topology: selection, focus, zoom and recorded state never move or resize a node.",
         "Selection and focus use --declare; arrow keys move between nodes."
@@ -655,16 +655,16 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/ArtifactTable.svelte",
-        "packages/ui/src/lib/components/CardFacts.svelte",
-        "packages/ui/src/lib/components/PromptMessages.svelte",
-        "packages/ui/src/lib/components/PromptVariables.svelte",
-        "packages/ui/src/lib/components/RelationshipList.svelte",
-        "packages/ui/src/lib/components/RunsOn.svelte",
-        "packages/ui/src/lib/components/UsedBy.svelte",
-        "packages/ui/src/lib/components/VerifierDefinition.svelte",
-        "packages/ui/src/lib/components/VerifierGraph.svelte",
-        "packages/ui/src/lib/components/VersionDiff.svelte"
+        "packages/ui/src/lib/components/ArtifactTable.tsx",
+        "packages/ui/src/lib/components/CardFacts.tsx",
+        "packages/ui/src/lib/components/PromptMessages.tsx",
+        "packages/ui/src/lib/components/PromptVariables.tsx",
+        "packages/ui/src/lib/components/RelationshipList.tsx",
+        "packages/ui/src/lib/components/RunsOn.tsx",
+        "packages/ui/src/lib/components/UsedBy.tsx",
+        "packages/ui/src/lib/components/VerifierDefinition.tsx",
+        "packages/ui/src/lib/components/VerifierGraph.tsx",
+        "packages/ui/src/lib/components/VersionDiff.tsx"
       ],
       "tokens": [
         "--border",
@@ -720,7 +720,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
+        "app/routes/tenant-observe.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -753,8 +753,8 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/query/+page.svelte",
+        "app/routes/tenant-observe.tsx",
+        "app/routes/tenant-query.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -804,7 +804,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
+        "app/routes/tenant-observe.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -841,7 +841,7 @@
       "catalog": true,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
+        "app/routes/tenant-observe.tsx",
         "view documents (WyrdView)"
       ],
       "tokens": [
@@ -878,26 +878,25 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/WyrdView.svelte",
-        "packages/ui/src/lib/components/ArtifactTable.svelte",
-        "packages/ui/src/lib/components/CardFacts.svelte",
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/FacetRail.svelte",
-        "packages/ui/src/lib/components/PromptMessages.svelte",
-        "packages/ui/src/lib/components/PromptVariables.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "packages/ui/src/lib/components/RelationshipList.svelte",
-        "packages/ui/src/lib/components/StatStrip.svelte",
-        "packages/ui/src/lib/components/TraceWaterfall.svelte",
-        "packages/ui/src/lib/components/UsedBy.svelte",
-        "packages/ui/src/lib/components/VersionDiff.svelte",
-        "src/routes/t/[tenantKey]/cards/+page.svelte",
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte",
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte",
-        "src/routes/t/[tenantKey]/query/+page.svelte"
+        "packages/ui/src/lib/WyrdView.tsx",
+        "packages/ui/src/lib/components/ArtifactTable.tsx",
+        "packages/ui/src/lib/components/CardFacts.tsx",
+        "packages/ui/src/lib/components/CardHeader.tsx",
+        "packages/ui/src/lib/components/Chart.tsx",
+        "packages/ui/src/lib/components/FacetRail.tsx",
+        "packages/ui/src/lib/components/PromptMessages.tsx",
+        "packages/ui/src/lib/components/PromptVariables.tsx",
+        "packages/ui/src/lib/components/RecordDetail.tsx",
+        "packages/ui/src/lib/components/RecordTable.tsx",
+        "packages/ui/src/lib/components/RelationshipList.tsx",
+        "packages/ui/src/lib/components/StatStrip.tsx",
+        "packages/ui/src/lib/components/TraceWaterfall.tsx",
+        "packages/ui/src/lib/components/UsedBy.tsx",
+        "packages/ui/src/lib/components/VersionDiff.tsx",
+        "app/routes/tenant-cards.tsx",
+        "app/routes/tenant-cards-detail.tsx",
+        "app/routes/tenant-observe.tsx",
+        "app/routes/tenant-query.tsx"
       ],
       "tokens": [
         "--border",
@@ -925,12 +924,12 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/WyrdView.svelte",
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "src/routes/t/[tenantKey]/cards/detail/+page.svelte"
+        "packages/ui/src/lib/WyrdView.tsx",
+        "packages/ui/src/lib/components/CardHeader.tsx",
+        "packages/ui/src/lib/components/Chart.tsx",
+        "packages/ui/src/lib/components/RecordDetail.tsx",
+        "packages/ui/src/lib/components/RecordTable.tsx",
+        "app/routes/tenant-cards-detail.tsx"
       ],
       "tokens": [
         "--border",
@@ -962,7 +961,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/_gallery/+page.svelte (public package component)"
+        "public package component"
       ],
       "tokens": [
         "--border",
@@ -986,10 +985,10 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "packages/ui/src/lib/components/ReviewSets.svelte",
-        "packages/ui/src/lib/components/VerificationExecution.svelte",
-        "packages/ui/src/lib/components/VerifierGraphNode.svelte"
+        "packages/ui/src/lib/components/RecordTable.tsx",
+        "packages/ui/src/lib/components/ReviewSets.tsx",
+        "packages/ui/src/lib/components/VerificationExecution.tsx",
+        "packages/ui/src/lib/components/VerifierGraphNode.tsx"
       ],
       "tokens": [
         "--danger",
@@ -1017,11 +1016,11 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/CardHeader.svelte",
-        "packages/ui/src/lib/components/Chart.svelte",
-        "packages/ui/src/lib/components/RecordDetail.svelte",
-        "packages/ui/src/lib/components/RecordTable.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte"
+        "packages/ui/src/lib/components/CardHeader.tsx",
+        "packages/ui/src/lib/components/Chart.tsx",
+        "packages/ui/src/lib/components/RecordDetail.tsx",
+        "packages/ui/src/lib/components/RecordTable.tsx",
+        "app/routes/tenant-observe.tsx"
       ],
       "tokens": [
         "--border",
@@ -1048,7 +1047,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/StatStrip.svelte"
+        "packages/ui/src/lib/components/StatStrip.tsx"
       ],
       "tokens": [
         "--muted"
@@ -1068,7 +1067,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/settings/(admin)/usage/+page.svelte"
+        "app/routes/tenant-settings-usage.tsx"
       ],
       "tokens": [
         "--border",
@@ -1107,7 +1106,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/RecordTable.svelte"
+        "packages/ui/src/lib/components/RecordTable.tsx"
       ],
       "tokens": [
         "--border-soft",
@@ -1131,7 +1130,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/platform/ui/performance/+page.svelte"
+        "app/routes/platform-performance.tsx"
       ],
       "tokens": [
         "--border-soft",
@@ -1166,8 +1165,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/observe/+layout.svelte",
-        "src/routes/t/[tenantKey]/observe/+page.svelte"
+        "app/routes/tenant-observe.tsx"
       ],
       "tokens": [
         "--border",
@@ -1199,7 +1197,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/+layout.svelte"
+        "app/routes/tenant-layout.tsx"
       ],
       "tokens": [
         "--surface",
@@ -1225,7 +1223,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/t/[tenantKey]/+layout.svelte"
+        "app/routes/tenant-layout.tsx"
       ],
       "tokens": [
         "--surface",
@@ -1286,7 +1284,7 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/routes/+layout.svelte",
+        "app/root.tsx",
         "brand/renders/styleguide.html"
       ],
       "tokens": [
@@ -1302,7 +1300,7 @@
         "root"
       ],
       "rules": [
-        "the root layout sets data-mode from src/lib/theme.svelte.ts; the wyrd-mode cookie persists the choice so SSR paints the right mode on first byte",
+        "the root layout sets data-mode; the wyrd-mode cookie persists the choice so SSR paints the right mode on first byte",
         "every token resolves beneath data-mode; light and dark change values, never structure",
         "trusted application chrome, not catalog: it is composed by the layout, never placed by name"
       ]
@@ -1312,8 +1310,8 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "src/lib/Entry.svelte",
-        "src/routes/+page.svelte"
+        "app/components/onboarding.tsx",
+        "app/routes/index.tsx"
       ],
       "tokens": [
         "--declare",

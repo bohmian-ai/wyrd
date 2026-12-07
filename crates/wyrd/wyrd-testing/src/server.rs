@@ -997,9 +997,9 @@ impl WyrdTestServer {
                 }
             }
         }
+        let deadline = tokio::time::Instant::now() + budget;
         if !self.bifrost_settled {
             let bifrost = &self.inner.state.bifrost;
-            let deadline = tokio::time::Instant::now() + budget;
             if matches!(self.mode, Mode::InProcess) && !budget.is_zero() {
                 // No serve task runs this drain, so follow its order here:
                 // write the Scribe outbox while Scribe still accepts, then

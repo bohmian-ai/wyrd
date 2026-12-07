@@ -6,7 +6,7 @@
 #   scripts/build.sh bundle
 #       Builds this host's bundle into release/: the wyrd-server binary,
 #       which also runs as the Monty worker it spawns for Verifier code, and
-#       the production UI in release/ui (the adapter-node BFF build, its
+#       the production UI in release/ui (the React Router BFF build, its
 #       package.json, and production node_modules, including the packed
 #       wyrd-ai SDK and this host's native addon). No Node executable is
 #       bundled: native installs use the system Node, images their own.
@@ -48,7 +48,7 @@ bundle() {
   mkdir -p "$out/ui"
   cp "$target/$profile_dir/wyrd-server" "$out/"
   cp -R "$ui/build" "$ui/package.json" "$ui/pnpm-lock.yaml" "$out/ui/"
-  # adapter-node leaves `dependencies` external; install only those.
+  # The server build leaves `dependencies` external; install only those.
   pnpm --dir "$out/ui" install --prod --frozen-lockfile --ignore-scripts
   # The workspace links wyrd-ai from source; ship its packed form and this
   # host's addon, which the SDK loads from beside its own entry point.
@@ -63,7 +63,7 @@ bundle() {
 
   "$out/wyrd-server" --version
   # The BFF's server code and every runtime dependency load without a listener.
-  (cd "$out/ui" && node --input-type=module -e 'await import("./build/handler.js"); await import("wyrd-ai")')
+  (cd "$out/ui" && node --input-type=module -e 'await import("./build/server/index.js"); await import("@react-router/node"); await import("wyrd-ai")')
 }
 
 bundle_in() {

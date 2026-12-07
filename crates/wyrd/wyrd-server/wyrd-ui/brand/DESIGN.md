@@ -32,7 +32,7 @@ designed but not yet built.
 - Every color and geometry value is a token in `palette.json`. Never hardcode a hex in a
   consumer — use `var(--token)` (or the workbench's Tailwind `bg-*`/`text-*`/`border-*`
   utilities, which resolve per mode). No consumer owns a second palette.
-- The one exception is a fixed provider mark (`$lib/Mark.svelte`): Google's "G" keeps its
+- The one exception is a fixed provider mark: Google's "G" keeps its
   official colours and the GitHub mark follows `currentColor`.
 - Regenerate after any token edit: `node brand/gen-theme.mjs` (from
   `crates/wyrd/wyrd-server/wyrd-ui`). `mise run codegen:check` runs the generator tests and
@@ -125,15 +125,15 @@ designed but not yet built.
 
 ## Type
 
-Two faces, both shipped with each application (`@fontsource/familjen-grotesk`,
-`@fontsource/fragment-mono`). Production never requests a third-party font service.
+Two faces, both shipped with each application (`@fontsource/inter`,
+`@fontsource/jetbrains-mono`). Production never requests a third-party font service.
 
 | Token | Face | Job |
 |---|---|---|
-| `--font-sans` | Familjen Grotesk | interface, navigation, headings, documentation reading |
-| `--font-mono` | Fragment Mono | code, commands, identifiers, timestamps, measurements, compact metadata |
+| `--font-sans` | Inter | interface, navigation, headings, documentation reading |
+| `--font-mono` | JetBrains Mono | code, commands, identifiers, timestamps, measurements, compact metadata |
 
-Fragment Mono is limited to genuinely machine-shaped values. Prose, labels, and headings are
+JetBrains Mono is limited to genuinely machine-shaped values. Prose, labels, and headings are
 never set in mono for flavor. Strong text uses `--weight-strong` (700 light, 600 dark), never a
 literal bold weight.
 
@@ -267,12 +267,28 @@ via `packages/ui/src/lib/format.ts`.
 
 ---
 
+## Workbench stack
+
+The workbench is one React application: React 19 on React Router v7 (framework mode, server
+rendered), styled with Tailwind v4 utilities that read these tokens (`bg-[var(--surface)]`,
+`border-[var(--border)]`).
+
+- **Primitives:** Radix UI (Dialog, Popover, Select, Tabs) wrapped once in
+  `app/components/ui/primitives.tsx`. Pages compose those wrappers; they do not restyle Radix.
+- **Charts:** Apache ECharts, themed from the tokens (`app/lib/chartTheme.ts`).
+- **Graphs:** React Flow (`@xyflow/react`) laid out with dagre, for drawings of real
+  server-declared structure only.
+- **Tables:** TanStack Table. **Code:** Shiki. **Markdown:** `react-markdown` with GFM.
+- **Two packages:** `packages/ui` (`wyrd-ai-ui`) holds the publishable React components,
+  view documents, loaders and executors another host renders; `app/` is the host: routes,
+  loaders, actions, sessions and page composition.
+
 ## Building a new component
 
 1. Add its contract to `components.json` with `status: "spec"` (props, tokens, altitude,
    rules).
-2. Build it in `packages/ui/src/lib/components/` against the tokens (no hardcoded hex; 1px
-   rules; 2px radius; no elevation) and export it from `index.ts`.
+2. Build it as a React component in `packages/ui/src/lib/components/` against the tokens (no
+   hardcoded hex; 1px rules; 2px radius; no elevation) and export it from `index.ts`.
 3. Flip its contract `status` to `built`, set `catalog` to whether `catalog.json` lists it,
    and write a test. `brand/gen-theme.test.mjs` fails when the contracts, the exports, and
    the catalog disagree.
@@ -283,8 +299,9 @@ via `packages/ui/src/lib/format.ts`.
 
 Recorded so nobody re-adds it by accident: the parent-company mark and wordmark in Wyrd
 chrome; lime secondary actions; the client/server/control plane color roles; the five-pixel radius, 2–3px borders, and
-hard-offset shadow dial with its lift/sink motion; Archivo, Space Grotesk, JetBrains Mono,
-Fraunces, and the arcade/pixel faces; and runtime Google Fonts imports.
+hard-offset shadow dial with its lift/sink motion; Archivo, Space Grotesk, Familjen Grotesk,
+Fragment Mono, Fraunces, and the arcade/pixel faces; runtime Google Fonts imports; and the
+SvelteKit host with its Svelte component package.
 
 ### Finding severity
 

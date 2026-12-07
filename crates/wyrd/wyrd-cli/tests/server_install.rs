@@ -40,13 +40,10 @@ struct MockRelease {
     assets: Vec<(String, Vec<u8>)>,
 }
 
-/// Production UI files `scripts/build.sh bundle` stages from the pinned
-/// adapter-node build, as `(path, contents)` under the bundle root: the
-/// module package declaring its external production dependencies, those
-/// dependencies' installed packages, the generated entry and support
-/// modules, the generated server chunks they import, and the client
-/// version manifest.
-const UI_PAYLOAD: [(&str, &str); 10] = [
+/// Production React Router v7 UI files staged under the bundle root:
+/// the ES module package and installed production dependencies, the standalone
+/// Node listener, the server bundle, and client static assets.
+const UI_PAYLOAD: [(&str, &str); 6] = [
     (
         "ui/package.json",
         r#"{"name":"wyrd-ui","private":true,"type":"module","dependencies":{"@fontsource/fragment-mono":"5.3.0","jose":"6.2.12"}}"#,
@@ -61,26 +58,10 @@ const UI_PAYLOAD: [(&str, &str); 10] = [
     ),
     (
         "ui/build/index.js",
-        "import { h as handler } from './server/chunks/handler-B.js';\nimport { env } from './env.js';\nimport './shims.js';\n",
+        "import * as build from './server/index.js';\n",
     ),
-    (
-        "ui/build/handler.js",
-        "import './shims.js';\nexport { h as handler } from './server/chunks/handler-B.js';\n",
-    ),
-    (
-        "ui/build/env.js",
-        "export const env = (name) => process.env[name];\n",
-    ),
-    ("ui/build/shims.js", "import 'node:buffer';\n"),
-    (
-        "ui/build/server/chunks/handler-B.js",
-        "export const h = () => {};\n",
-    ),
-    (
-        "ui/build/server/chunks/manifest.js-C.js",
-        "export const manifest = {};\n",
-    ),
-    ("ui/build/client/_app/version.json", r#"{"version":"1"}"#),
+    ("ui/build/server/index.js", "export const routes = {};\n"),
+    ("ui/build/client/assets/entry-A.js", "export {};\n"),
 ];
 
 /// Build a gzipped server bundle whose `wyrd-server` prints `version` and
@@ -334,7 +315,7 @@ fn assert_incomplete(refused: &wyrd_cli::error::WyrdCliError, root: &Path, versi
 /// Each failed update fails closed with a stable code and leaves the prior
 /// verified installation active and runnable, including correctly signed
 /// bundles whose production UI is absent, empty markers, or missing its
-/// generated support modules or a production dependency. Incomplete cached
+/// server bundle, client assets, or a production dependency. Incomplete cached
 /// versions are refused before activation and kept, an incomplete active
 /// version is no installation, and each refusal's recovery (removing the
 /// named version, then installing) succeeds.
@@ -391,16 +372,26 @@ async fn server_install_preserves_previous_on_failure() {
             std::fs::write(content.join("ui/build/index.js"), "").expect("marker entry");
         });
     };
-    let no_server_chunks = |release: &mut MockRelease| {
-        signed_payload(release, &|content| remove(content, "ui/build/server"));
+    let no_server_bundle = |release: &mut MockRelease| {
+        signed_payload(release, &|content| {
+            remove(content, "ui/build/server/index.js")
+        });
     };
-    let no_handler = |release: &mut MockRelease| {
-        signed_payload(release, &|content| remove(content, "ui/build/handler.js"));
+    let empty_server_bundle = |release: &mut MockRelease| {
+        signed_payload(release, &|content| {
+            std::fs::write(content.join("ui/build/server/index.js"), "")
+                .expect("empty server bundle");
+        });
+    };
+    let no_client_assets = |release: &mut MockRelease| {
+        signed_payload(release, &|content| {
+            remove(content, "ui/build/client/assets")
+        });
     };
     let no_dependency = |release: &mut MockRelease| {
         signed_payload(release, &|content| remove(content, "ui/node_modules/jose"));
     };
-    let cases: [(&str, &Corruption<'_>); 11] = [
+    let cases: [(&str, &Corruption<'_>); 12] = [
         ("WYRD_CLI_503_SERVER_RELEASE_UNAVAILABLE", &missing_target),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &unsigned),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &altered_sums),
@@ -409,8 +400,12 @@ async fn server_install_preserves_previous_on_failure() {
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &not_runnable),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_ui),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &empty_markers),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_server_chunks),
-        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_handler),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_server_bundle),
+        (
+            "WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED",
+            &empty_server_bundle,
+        ),
+        ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_client_assets),
         ("WYRD_CLI_422_SERVER_RELEASE_UNVERIFIED", &no_dependency),
     ];
     for (code, corrupt) in cases {

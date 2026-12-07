@@ -6338,7 +6338,10 @@ mod tests {
         let src_expand_arrow =
             Arc::new(iceberg::arrow::schema_to_arrow_schema(&src_expand_schema).expect("arrow"));
 
-        let expand_rows_per_file = 4_096_usize;
+        // Exceed `BULK_ROW_BLOCK_SIZE` (65,536) across the 4 inputs so at least
+        // one Vortex row block flushes mid-stream and measures the widened
+        // Float64 expansion ratio before `finish()`.
+        let expand_rows_per_file = 32_768_usize;
         let mut expand_tasks = Vec::with_capacity(file_count);
         let mut total_expand_input_bytes = 0_u64;
         let mut rng_f = 0xDEAD_BEEF_1357_2468_u64;

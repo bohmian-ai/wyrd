@@ -37,5 +37,15 @@ export default [
     route('t/:tenantKey/repositories/:name', 'routes/tenant-repository-detail.tsx'),
     // The pinned review reads beside the history at the pull request's own URL, so it is the index child.
     route('t/:tenantKey/repositories/:name/pulls/:number', 'routes/tenant-repository-pr.tsx', [index('routes/tenant-repository-pr-review.tsx')]),
+    route('t/:tenantKey/settings', 'routes/tenant-settings-layout.tsx', [
+      index('routes/tenant-settings-index.tsx'),
+      route('account', 'routes/tenant-settings-account.tsx'),
+      route('people', 'routes/tenant-settings-people.tsx'),
+      route('roles', 'routes/tenant-settings-roles.tsx'),
+      // A resource route: every Role picker reads its pages here, and only this loader answers.
+      route('roles.json', 'routes/tenant-settings-roles-json.tsx'),
+      route('service-accounts', 'routes/tenant-settings-service-accounts.tsx'),
+      route('sign-in', 'routes/tenant-settings-sign-in.tsx'),
+    ]),
   ]),
 ] satisfies RouteConfig;

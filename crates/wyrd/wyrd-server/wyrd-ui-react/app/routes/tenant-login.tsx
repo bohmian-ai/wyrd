@@ -6,13 +6,26 @@ import { createCookieJar } from '~/server/cookies';
 import { isHttpError } from '~/server/shims/sveltekit';
 import { Button, WyrdLogo } from '~/components/ui/primitives';
 
+/**
+ * Where `?next=` asks to return after sign-in: a path inside this tenant on
+ * this origin, or `null`. Anything else is ignored, so the login page never
+ * redirects off-site or into another tenant.
+ */
+function nextPath(url: URL, tenantKey: string) {
+  const next = url.searchParams.get('next');
+  if (!next || !URL.canParse(next, url)) return null;
+  const to = new URL(next, url);
+  return to.origin === url.origin && to.pathname.startsWith(`/t/${encodeURIComponent(tenantKey)}/`) ? to.pathname + to.search + to.hash : null;
+}
+
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const url = new URL(request.url);
   const jar = createCookieJar(request);
   try {
     const existing = await browserSessions.read(tenantKey, url, jar.cookies);
-    if (existing) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
+    // A `next` path asks a signed-in session to sign in again; without one there is nothing to do here.
+    if (existing && !nextPath(url, tenantKey)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
     const methods = await browserSessions.methods(tenantKey, url);
     return { tenantKey, password: methods.password, problem: null as { title: string; detail?: string } | null };
   } catch (cause) {
@@ -34,7 +47,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
     const target = await browserSessions.password('login', tenantKey, { username, password }, url, jar.cookies);
     const headers = new Headers();
     jar.applyTo(headers);
-    return redirect(target, { headers });
+    return redirect(nextPath(url, tenantKey) ?? target, { headers });
   } catch (cause) {
     if (isHttpError(cause)) {
       return { problem: safeProblem(cause), username };

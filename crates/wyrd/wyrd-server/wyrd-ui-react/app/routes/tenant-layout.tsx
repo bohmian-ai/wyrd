@@ -190,13 +190,20 @@ export default function TenantLayout() {
         </nav>
 
         <div className="mt-auto flex flex-col gap-0.5">
-          <span
-            title="Settings (ported in later phase)"
-            className="flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] text-[var(--muted)] opacity-50 cursor-not-allowed"
+          <Link
+            to={`${base}/settings`}
+            title="Settings"
+            aria-current={isCurrent(`${base}/settings`) ? 'page' : undefined}
+            className={cn(
+              'flex h-[34px] items-center gap-2.5 rounded-[2px] px-2.5 text-[14px] no-underline transition-colors',
+              isCurrent(`${base}/settings`)
+                ? 'bg-[var(--declare-soft)] font-semibold text-[var(--text)]'
+                : 'text-[var(--muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]'
+            )}
           >
             <Settings className="h-4 w-4 shrink-0" />
             {!collapsed && <span>Settings</span>}
-          </span>
+          </Link>
 
           <div
             className={cn(

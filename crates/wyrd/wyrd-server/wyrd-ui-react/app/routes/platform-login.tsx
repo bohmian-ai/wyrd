@@ -1,5 +1,5 @@
 import { Form, data, redirect, useActionData, useLoaderData, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { worded } from '$lib/platform-copy';
 import { platformConsole } from '$lib/server/auth/platform-sessions';
 import { field } from '$lib/server/form';

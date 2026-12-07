@@ -1,5 +1,5 @@
 import { Link, redirect, useLoaderData, useLocation, useNavigate, type ActionFunctionArgs, type LoaderFunctionArgs, type ShouldRevalidateFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CardTypes } from 'wyrd-ai';
 import type { Problem } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';

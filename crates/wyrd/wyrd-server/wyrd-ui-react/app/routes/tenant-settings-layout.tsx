@@ -1,5 +1,5 @@
 import { Outlet, useLoaderData, type LoaderFunctionArgs, type ShouldRevalidateFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';
 import { SettingsLayout, type SectionCounts } from '~/components/settings/SettingsLayout';

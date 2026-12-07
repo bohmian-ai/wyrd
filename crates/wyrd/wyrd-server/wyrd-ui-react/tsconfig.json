@@ -11,6 +11,7 @@
     "baseUrl": ".",
     "paths": {
       "~/*": ["./app/*"],
+      "wyrd-ai-ui": ["../wyrd-ui/packages/ui/dist/index.d.ts"],
       "wyrd-ai-ui/cards": ["../wyrd-ui/packages/ui/dist/cards.d.ts"],
       "wyrd-ai-ui/loaders": ["../wyrd-ui/packages/ui/dist/loaders.d.ts"],
       "wyrd-ai-ui/node": ["../wyrd-ui/packages/ui/dist/node.d.ts"],
@@ -26,11 +27,7 @@
       "wyrd-ai-ui/observe": ["../wyrd-ui/packages/ui/dist/observe.d.ts"],
       "wyrd-ai-ui/layout": ["../wyrd-ui/packages/ui/dist/layout.d.ts"],
       "wyrd-ai-ui/view": ["../wyrd-ui/packages/ui/dist/view.d.ts"],
-      "$lib/*": ["../wyrd-ui/src/lib/*"],
-      "$env/dynamic/private": ["./app/server/shims/env-private.ts"],
-      "$app/environment": ["./app/server/shims/app-environment.ts"],
-      "$app/server": ["./app/server/shims/app-server.ts"],
-      "@sveltejs/kit": ["./app/server/shims/sveltekit.ts"]
+      "$lib/*": ["./app/lib/*"]
     },
     "esModuleInterop": true,
     "verbatimModuleSyntax": true,

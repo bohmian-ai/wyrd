@@ -4,7 +4,7 @@ import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { safeProblem } from '$lib/server/problem';
 import { createCookieJar } from '~/server/cookies';
 import { publicAction } from '~/server/session';
-import { isHttpError } from '~/server/shims/sveltekit';
+import { isHttpError } from '$lib/server/http';
 import { EntryLink, Links } from '~/components/onboarding';
 import { Button, Notice, WyrdLogo } from '~/components/ui/primitives';
 

@@ -6,7 +6,7 @@
  * pages receive only its safe `view`.
  */
 import { createContext, data, redirect, type ActionFunctionArgs, type LoaderFunctionArgs, type MiddlewareFunction } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { platformConsole, type PlatformSession } from '$lib/server/auth/platform-sessions';
 import { reject } from '$lib/server/auth/session';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';

@@ -1,5 +1,5 @@
 import { Link, useFetcher, useLoaderData, useLocation, useNavigate, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { Plus } from 'lucide-react';
 import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';

@@ -1,6 +1,6 @@
-import type { Cookies, CookieSerializeOptions } from './shims/sveltekit';
+import type { CookieJar, CookieOptions } from '$lib/server/http';
 
-function serializeCookie(name: string, value: string, opts: CookieSerializeOptions & { path: string }): string {
+function serializeCookie(name: string, value: string, opts: CookieOptions): string {
   const parts = [`${name}=${value}`, `Path=${opts.path || '/'}`];
   if (opts.maxAge !== undefined) parts.push(`Max-Age=${Math.floor(opts.maxAge)}`);
   if (opts.expires) parts.push(`Expires=${opts.expires.toUTCString()}`);
@@ -15,10 +15,11 @@ function serializeCookie(name: string, value: string, opts: CookieSerializeOptio
 }
 
 /**
- * Standard Web Request/Response cookie jar compatible with SvelteKit's `Cookies` interface
- * so `browserSessions` and `relayCookies` work unchanged in React Router v7 loaders/actions.
+ * One request's cookie jar over the Web `Request`: `cookies` reads what the
+ * browser presented and records what the server answers, and `applyTo` writes
+ * those answers as `Set-Cookie` headers.
  */
-export function createCookieJar(request: Request): { cookies: Cookies; setCookies: string[]; applyTo: (headers: Headers) => void } {
+export function createCookieJar(request: Request): { cookies: CookieJar; setCookies: string[]; applyTo: (headers: Headers) => void } {
   const jar = new Map<string, string>();
   const raw = request.headers.get('cookie') ?? '';
   for (const part of raw.split(';')) {
@@ -31,7 +32,7 @@ export function createCookieJar(request: Request): { cookies: Cookies; setCookie
 
   const setCookies: string[] = [];
 
-  const cookies: Cookies = {
+  const cookies: CookieJar = {
     get(name) {
       return jar.get(name);
     },
@@ -45,9 +46,6 @@ export function createCookieJar(request: Request): { cookies: Cookies; setCookie
     delete(name, opts) {
       jar.delete(name);
       setCookies.push(serializeCookie(name, '', { ...opts, maxAge: 0 }));
-    },
-    serialize(name, value, opts) {
-      return serializeCookie(name, value, opts);
     },
   };
 

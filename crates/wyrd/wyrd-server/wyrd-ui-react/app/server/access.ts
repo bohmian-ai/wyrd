@@ -5,7 +5,7 @@
  * problem, with nothing assumed changed.
  */
 import type { ActionFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CardTypes, CredentialList } from 'wyrd-ai';
 import { call, id, read } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';

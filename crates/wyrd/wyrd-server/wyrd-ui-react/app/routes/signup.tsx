@@ -8,7 +8,7 @@ import { CheckEmail, Entry, EntryLink, Links, NOTE, Or, WIDE } from '~/component
 import type { ShownProblem } from '~/components/observe/Console';
 import { Mark } from '~/components/settings/parts';
 import { Button, Field, Input } from '~/components/ui/primitives';
-import { isHttpError } from '~/server/shims/sveltekit';
+import { isHttpError } from '$lib/server/http';
 
 export const meta = () => [{ title: 'Create a workspace · Wyrd' }];
 

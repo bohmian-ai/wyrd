@@ -1,5 +1,5 @@
 import { redirect, type ActionFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { platformConsole } from '$lib/server/auth/platform-sessions';
 import { problem, safeProblem } from '$lib/server/problem';
 import { createCookieJar } from '~/server/cookies';

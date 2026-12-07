@@ -1,5 +1,5 @@
 import { Form, Link, useActionData, useLoaderData, useSearchParams, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CardTypes } from 'wyrd-ai';
 import { fmtInstant } from 'wyrd-ai-ui/format';
 import { call, id, read } from '$lib/server/admin';

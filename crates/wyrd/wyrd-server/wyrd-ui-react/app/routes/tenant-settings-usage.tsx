@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useLoaderData, useLocation, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CardTypes } from 'wyrd-ai';
 import { read } from '$lib/server/admin';
 import { safeProblem } from '$lib/server/problem';

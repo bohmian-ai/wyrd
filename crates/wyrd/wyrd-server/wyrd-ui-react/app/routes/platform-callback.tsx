@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { data, redirect, useLoaderData, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { worded } from '$lib/platform-copy';
 import { platformConsole } from '$lib/server/auth/platform-sessions';
 import { safeProblem, type WyrdProblem } from '$lib/server/problem';

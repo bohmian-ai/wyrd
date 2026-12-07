@@ -1,5 +1,5 @@
 import { data, redirect } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { problem, retryAfter, safeProblem, type WyrdProblem } from '$lib/server/problem';
 import { createCookieJar } from './cookies';

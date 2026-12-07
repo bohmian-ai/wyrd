@@ -1,5 +1,5 @@
 import { Form, Link, redirect, useActionData, useLoaderData, useNavigate, useSearchParams, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { fmtInstant } from 'wyrd-ai-ui/format';
 import { call, read } from '$lib/server/admin';
 import { browserSessions, type BrowserSession, type LoginMethods } from '$lib/server/auth/browser-sessions';

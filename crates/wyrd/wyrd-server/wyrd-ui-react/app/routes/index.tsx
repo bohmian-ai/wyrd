@@ -8,7 +8,7 @@ import { Entry, EntryLink, Links, NOTE } from '~/components/onboarding';
 import type { ShownProblem } from '~/components/observe/Console';
 import { Button, Field, Input } from '~/components/ui/primitives';
 import { publicAction } from '~/server/session';
-import { isHttpError } from '~/server/shims/sveltekit';
+import { isHttpError } from '$lib/server/http';
 
 export const meta = () => [{ title: 'Sign in · Wyrd' }];
 

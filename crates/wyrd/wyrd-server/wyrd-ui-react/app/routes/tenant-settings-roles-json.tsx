@@ -1,5 +1,5 @@
 import type { LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import { safeProblem } from '$lib/server/problem';
 import { rolePage } from '~/server/access';
 import { refuse, requireApiSession } from '~/server/session';

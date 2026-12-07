@@ -11,7 +11,7 @@ import type { ShownProblem } from '~/components/observe/Console';
 import { PasswordInput } from '~/components/settings/parts';
 import { Button, Field, Input } from '~/components/ui/primitives';
 import { publicAction } from '~/server/session';
-import { isHttpError } from '~/server/shims/sveltekit';
+import { isHttpError } from '$lib/server/http';
 
 export const meta = ({ params }: { params: { tenantKey?: string } }) => [{ title: `Reset password · ${params.tenantKey ?? ''} · Wyrd` }];
 

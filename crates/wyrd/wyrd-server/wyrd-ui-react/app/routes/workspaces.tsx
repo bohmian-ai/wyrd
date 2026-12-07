@@ -7,7 +7,7 @@ import { safeProblem } from '$lib/server/problem';
 import { CheckEmail, Entry, EntryLink, Links, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
 import type { ShownProblem } from '~/components/observe/Console';
 import { Button, Field, Input } from '~/components/ui/primitives';
-import { isHttpError } from '~/server/shims/sveltekit';
+import { isHttpError } from '$lib/server/http';
 
 export const meta = () => [{ title: 'Find your workspaces · Wyrd' }];
 

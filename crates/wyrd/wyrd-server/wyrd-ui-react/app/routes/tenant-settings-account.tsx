@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Form, Link, redirect, useActionData, useLoaderData, useSearchParams, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
-import { isHttpError } from '@sveltejs/kit';
+import { isHttpError } from '$lib/server/http';
 import type { CredentialList, CurrentUserProfile } from 'wyrd-ai';
 import { call, id, read } from '$lib/server/admin';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';

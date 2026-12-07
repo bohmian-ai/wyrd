@@ -23,7 +23,7 @@ LINK = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 IMAGE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 
 
-PAGE_SUFFIXES = {".svx", ".md", ".mdx"}
+PAGE_SUFFIXES = {".md", ".mdx"}
 
 
 def markdown_pages() -> list[Path]:
@@ -33,12 +33,10 @@ def markdown_pages() -> list[Path]:
 def route_candidates(route: str) -> list[Path]:
     route = route.strip("/")
     if not route:
-        return [CONTENT_ROOT / "index.svx", CONTENT_ROOT / "index.md", CONTENT_ROOT / "index.mdx"]
+        return [CONTENT_ROOT / "index.md", CONTENT_ROOT / "index.mdx"]
     return [
-        CONTENT_ROOT / route / "index.svx",
         CONTENT_ROOT / route / "index.md",
         CONTENT_ROOT / route / "index.mdx",
-        CONTENT_ROOT / (route + ".svx"),
         CONTENT_ROOT / (route + ".md"),
         CONTENT_ROOT / (route + ".mdx"),
     ]

@@ -1,0 +1,254 @@
+.panels {
+  --gateway: var(--warn);
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  margin: 32px -20px 0;
+}
+.panels .panel {
+  padding: 0 20px;
+  border-left: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent);
+}
+.panels .panel:first-child {
+  border-left: 0;
+}
+.panels .panel h3 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+.panels .panel p {
+  min-height: 4.35em;
+  margin: 6px 0 14px;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.panels svg {
+  display: block;
+  width: 100%;
+  max-width: 340px;
+  height: auto;
+  overflow: visible;
+}
+@media (max-width: 1000px) {
+  .panels {
+    grid-template-columns: repeat(2, 1fr);
+    row-gap: 40px;
+  }
+  .panels .panel:nth-child(odd) {
+    border-left: 0;
+  }
+  .panels .panel p {
+    min-height: 2.9em;
+  }
+}
+@media (max-width: 560px) {
+  .panels {
+    grid-template-columns: 1fr;
+    row-gap: 0;
+  }
+  .panels .panel {
+    padding-block: 24px;
+    border-left: 0;
+    border-top: 1px dashed color-mix(in srgb, var(--muted) 60%, transparent);
+  }
+  .panels .panel:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .panels .panel p {
+    min-height: 0;
+  }
+}
+
+.panels text {
+  fill: var(--text);
+  font-family: var(--font-sans);
+}
+.panels .t {
+  font-size: 12.5px;
+}
+.panels .m {
+  fill: var(--muted);
+  font: 12px var(--font-mono);
+}
+.panels .m.out {
+  fill: var(--text);
+}
+.panels .m.e {
+  fill: var(--evidence);
+}
+.panels .mid {
+  text-anchor: middle;
+}
+.panels .mark {
+  fill: var(--ok);
+  font: 12px var(--font-mono);
+}
+.panels .frame {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.panels .frame.wyrd {
+  fill: color-mix(in srgb, var(--declare) 22%, var(--bg));
+  fill-opacity: 0.4;
+  stroke: var(--declare);
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+.panels .frame.bif {
+  stroke: var(--evidence);
+  stroke-opacity: 0.6;
+}
+.panels .slot {
+  fill: none;
+  stroke: var(--muted);
+}
+/* Your application's steps turn solid when they run. */
+.panels .hot {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.5;
+}
+.panels .hot.a {
+  stroke: var(--gateway);
+}
+.panels .hot.ok {
+  stroke: var(--ok);
+}
+.panels .edge {
+  fill: none;
+  stroke: var(--muted);
+  stroke-dasharray: 2 3;
+}
+.panels .edge.a {
+  stroke: var(--gateway);
+}
+.panels .edge.w {
+  stroke: var(--declare);
+}
+.panels .edge.e,
+.panels .tap {
+  fill: none;
+  stroke: var(--evidence);
+  stroke-opacity: 0.7;
+  stroke-dasharray: 2 3;
+}
+.panels .rule.e {
+  stroke: var(--evidence);
+  stroke-opacity: 0.4;
+}
+.panels .pip {
+  fill: var(--evidence);
+}
+.panels .pip.ok {
+  fill: var(--ok);
+}
+
+/* A beat element shows only during its beats. */
+.panels [data-b] {
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.panels [data-b].on {
+  opacity: 1;
+}
+.panels .fill {
+  fill: var(--ok);
+  transform: scaleX(0);
+  transform-box: fill-box;
+  transform-origin: left center;
+  transition-property: transform, opacity;
+  transition-duration: 0.15s, 0.05s;
+  transition-timing-function: linear;
+}
+.panels .fill.on {
+  transform: none;
+}
+.panels .fill.a {
+  fill: var(--gateway);
+}
+
+/* Pulses: endpoints set per dot; `via` turns one corner. */
+.panels .dot {
+  fill: var(--text);
+  transition: none;
+}
+.panels .dot.a {
+  fill: var(--gateway);
+}
+.panels .dot.w {
+  fill: var(--declare);
+}
+.panels .dot.ok {
+  fill: var(--ok);
+}
+.panels .dot.ev {
+  fill: var(--evidence);
+}
+.panels .dot.on {
+  animation: ws-move 0.24s linear both;
+}
+.panels .dot.via.on {
+  animation-name: ws-move-via;
+}
+@keyframes ws-move {
+  from {
+    transform: translate(var(--x0), var(--y0));
+  }
+  to {
+    transform: translate(var(--x1), var(--y1));
+  }
+}
+@keyframes ws-move-via {
+  0% {
+    transform: translate(var(--x0), var(--y0));
+  }
+  50% {
+    transform: translate(var(--xm), var(--ym));
+  }
+  100% {
+    transform: translate(var(--x1), var(--y1));
+  }
+}
+.panels.halt .dot.on {
+  animation-play-state: paused;
+}
+
+.panels + .controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 28px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.panels + .controls button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--muted);
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.panels + .controls button:hover {
+  border-color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panels .dot {
+    display: none;
+  }
+  .panels [data-b],
+  .panels .fill {
+    transition: none;
+  }
+}

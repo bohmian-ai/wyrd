@@ -17,8 +17,8 @@ def md_escape(value: str) -> str:
     # The docs style bans em dashes; a few source messages use them as pauses.
     value = value.replace(" \u2014 ", "; ")
     value = value.replace("<", "&lt;").replace(">", "&gt;")
-    # A brace outside a code span opens a Svelte expression, so code-format
-    # brace tokens such as `${media:name}`; code spans are escaped for Svelte.
+    # A brace outside a code span opens an MDX expression, so code-format
+    # brace tokens such as `${media:name}`; code spans need no escaping.
     parts = value.split("`")
     parts[::2] = [re.sub(r"\$?\{+[^{}]*\}+", lambda m: f"`{m.group(0)}`", part) for part in parts[::2]]
     return "`".join(parts)

@@ -1,36 +1,25 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { render } from 'svelte/server';
-import { allSlugs, getEntry, toSlug, validateFrontmatter, type DocMetadata } from './content.js';
-import DocPage from '../routes/[...slug]/+page.svelte';
-import Landing from '../routes/+page.svelte';
-import { load as landingData } from '../routes/+page.server';
-import { lastCommitDate, remarkUpdated } from './updated.js';
-
-vi.mock('$app/paths', () => ({ base: '/wyrd' }));
+import type { MetaDescriptor } from 'react-router';
+import { allSlugs, getEntry, loadedPage, loadPage, toSlug, validateFrontmatter } from './content.js';
+import { docMeta, errorMeta, landingMeta } from './seo.js';
+import { lastCommitDate } from './updated.js';
 
 describe('toSlug', () => {
   it('maps index.md to the directory root (empty string for top-level)', () => {
     expect(toSlug('/src/content/docs/index.md')).toBe('');
   });
 
-  it('maps index.svx to its parent directory slug', () => {
-    expect(toSlug('/src/content/docs/start-here/index.svx')).toBe('start-here');
-    expect(toSlug('/src/content/docs/cards/index.svx')).toBe('cards');
+  it('maps an index page to its parent directory slug', () => {
+    expect(toSlug('/src/content/docs/start-here/index.mdx')).toBe('start-here');
+    expect(toSlug('/src/content/docs/cards/index.md')).toBe('cards');
   });
 
-  it('strips .md and .svx extensions from non-index paths', () => {
+  it('strips .md and .mdx extensions, preserving hierarchy', () => {
     expect(toSlug('/src/content/docs/cards/data.md')).toBe('cards/data');
-    expect(toSlug('/src/content/docs/start-here/quickstart.svx')).toBe('start-here/quickstart');
-  });
-
-  it('maps nested paths preserving hierarchy', () => {
-    expect(toSlug('/src/content/docs/api/errors.md')).toBe('api/errors');
-    expect(toSlug('/src/content/docs/guides/build-a-workflow.svx')).toBe(
-      'guides/build-a-workflow'
-    );
+    expect(toSlug('/src/content/docs/guides/build-a-workflow.mdx')).toBe('guides/build-a-workflow');
   });
 
   it('maps local mock pages to the same slugs as published pages', () => {
@@ -69,8 +58,8 @@ describe('validateFrontmatter', () => {
 
   it('throws for a file with an empty title, naming the path', () => {
     expect(() =>
-      validateFrontmatter('/src/content/docs/empty-title.svx', { title: '   ', pillar: 'wyrd' })
-    ).toThrow(/empty-title\.svx/);
+      validateFrontmatter('/src/content/docs/empty-title.md', { title: '   ', pillar: 'wyrd' })
+    ).toThrow(/empty-title\.md/);
   });
 
   it('throws for null frontmatter, naming the path', () => {
@@ -157,9 +146,10 @@ describe('page update date', () => {
   const tracked = `${docsRoot}package.json`;
   const gitDate = (file: string) =>
     execFileSync('git', ['log', '-1', '--format=%cs', '--', file], { cwd: docsRoot, encoding: 'utf8' }).trim();
-  const untracked = `${docsRoot}.svelte-kit/updated-probe.md`;
-  mkdirSync(`${docsRoot}.svelte-kit`, { recursive: true });
-  writeFileSync(untracked, '# probe\n');
+  // A gitignored directory, so the probe never has history.
+  const untracked = `${docsRoot}.react-router/updated-probe.md`;
+  mkdirSync(`${docsRoot}.react-router`, { recursive: true });
+  writeFileSync(untracked, 'probe\n');
 
   it('is the date of the last commit that changed the file', () => {
     expect(lastCommitDate(tracked)).toBe(gitDate(tracked));
@@ -171,100 +161,107 @@ describe('page update date', () => {
     expect(lastCommitDate(`${docsRoot}does-not-exist.md`)).toBeUndefined();
   });
 
-  it('replaces any authored value in page frontmatter with the repository date', () => {
-    const committed = { filename: tracked, data: { fm: { title: 'X', updated: '2001-01-01' } } };
-    remarkUpdated()(undefined, committed);
-    expect(committed.data.fm.updated).toBe(gitDate(tracked));
-
-    const uncommitted = { filename: untracked, data: { fm: { title: 'X', updated: '2001-01-01' } } };
-    remarkUpdated()(undefined, uncommitted);
-    expect(uncommitted.data.fm).toEqual({ title: 'X' });
+  it('dates a committed page from its source file, whatever its frontmatter says', () => {
+    const slug = 'get-started/introduction';
+    const source = `${docsRoot}src/content/docs/${slug}.md`;
+    expect(getEntry(slug)!.metadata.updated).toBe(gitDate(source) || undefined);
   });
 });
 
-describe('page rendering', () => {
-  const show = (metadata: DocMetadata) =>
-    render(DocPage, { props: { data: { slug: 'none', metadata, archetype: 'article' } } }).body;
-
-  it('shows the commit date as a machine-readable time', () => {
-    expect(show({ title: 'X', pillar: 'wyrd', section: 'Reference', updated: '2026-09-30' })).toContain(
-      'Last updated <time datetime="2026-09-30">September 30, 2026</time>'
-    );
+// Metadata is read without a page body; the body loads on request.
+describe('page bodies', () => {
+  it('loads one page body on request and then serves it without waiting', async () => {
+    const slug = 'get-started/introduction';
+    expect(loadedPage(slug)).toBeUndefined();
+    const doc = await loadPage(slug);
+    expect(doc.default).toBeTypeOf('function');
+    expect(doc.toc.length).toBeGreaterThan(0);
+    expect(loadedPage(slug)).toBe(doc);
   });
 
-  it('renders the frontmatter title as the page heading', () => {
-    expect(show({ title: 'Declare a Service', pillar: 'wyrd', section: 'Build and verify', topic: 'Declare' })).toMatch(
-      /<h1[^>]*>Declare a Service<\/h1>/
-    );
-  });
-
-  it('shows no date for a page without commit history', () => {
-    expect(show({ title: 'X', pillar: 'wyrd', section: 'Reference' })).not.toContain('Last updated');
+  it('refuses a slug with no published page', async () => {
+    await expect(loadPage('no/such-page')).rejects.toThrow(/no\/such-page/);
   });
 });
 
 describe('page metadata', () => {
   const SITE = 'https://docs.bohmian.ai/wyrd';
-  const head = (slug: string) => {
-    const entry = getEntry(slug)!;
-    const { head, body } = render(DocPage, { props: { data: { slug, metadata: entry.metadata, archetype: 'article' } } });
-    return { head, body, entry };
-  };
-  const meta = (html: string, key: string) =>
-    html.match(new RegExp(`<meta (?:name|property)="${key}" content="([^"]*)"`))?.[1];
-  const canonical = (html: string) => html.match(/<link rel="canonical" href="([^"]*)"/)?.[1];
-  const title = (html: string) => html.match(/<title>([^<]*)<\/title>/)?.[1];
+  type Tag = Record<string, unknown>;
+  const title = (head: MetaDescriptor[]) => (head as Tag[]).find((tag) => 'title' in tag)?.title;
+  const meta = (head: MetaDescriptor[], key: string) =>
+    (head as Tag[]).find((tag) => tag.name === key || tag.property === key)?.content;
+  const link = (head: MetaDescriptor[], rel: string) => (head as Tag[]).find((tag) => tag.tagName === 'link' && tag.rel === rel)?.href;
+  const structured = (head: MetaDescriptor[]) =>
+    ((head as Tag[]).find((tag) => 'script:ld+json' in tag)!['script:ld+json'] as { '@graph': Tag[] })['@graph'];
+  const docHead = (slug: string) => docMeta(slug, getEntry(slug)!.metadata);
 
   it('positioning pages expose canonical metadata', () => {
-    const home = render(Landing, { props: { data: landingData() } }).head;
+    const home = landingMeta();
     expect(title(home)).toBe('Wyrd | Real-Time Verification for AI Applications');
-    expect(canonical(home)).toBe(`${SITE}/`);
+    expect(link(home, 'canonical')).toBe(`${SITE}/`);
     expect(meta(home, 'og:url')).toBe(`${SITE}/`);
     expect(meta(home, 'og:type')).toBe('website');
     expect(meta(home, 'og:title')).toBe(title(home));
     expect(meta(home, 'description')).toBeTruthy();
     expect(meta(home, 'og:description')).toBe(meta(home, 'description'));
     expect(meta(home, 'description')).not.toBe(getEntry('get-started/introduction')!.metadata.description);
+    expect(structured(home).map((node) => node['@type'])).toEqual(['WebSite', 'SoftwareApplication']);
 
     const pages = {
-      'understand/real-time-verification': ['Real-Time Verification for AI Applications | Wyrd', 'Real-time verification'],
-      'understand/technical-questions': ['Real-Time Verification: Technical Questions', 'Technical questions'],
-      'understand/foundations-of-verification': ['Foundations of AI Verification | Wyrd', 'Foundations of verification'],
-      'build-and-verify/verify/verify-an-agent-workflow': ['Verify an AI agent completed every step | Wyrd', "Verify an agent's workflow"]
+      'understand/real-time-verification': 'Real-Time Verification for AI Applications | Wyrd',
+      'understand/technical-questions': 'Real-Time Verification: Technical Questions',
+      'understand/foundations-of-verification': 'Foundations of AI Verification | Wyrd',
+      'build-and-verify/verify/verify-an-agent-workflow': 'Verify an AI agent completed every step | Wyrd'
     };
-    for (const [slug, [browser, h1]] of Object.entries(pages)) {
-      const { head: html, body, entry } = head(slug);
-      // The reader-facing heading stays the frontmatter title; the browser title is its own contract.
-      expect(title(html), slug).toBe(browser);
-      expect(body).toMatch(new RegExp(`<h1[^>]*>${h1}</h1>`));
-      expect(canonical(html), slug).toBe(`${SITE}/${slug}/`);
-      expect(meta(html, 'og:url')).toBe(`${SITE}/${slug}/`);
-      expect(meta(html, 'og:type')).toBe('article');
-      expect(meta(html, 'og:site_name')).toBe('Wyrd');
-      expect(meta(html, 'og:title')).toBe(title(html));
-      expect(meta(html, 'description')).toBe(entry.metadata.description);
-      expect(meta(html, 'og:description')).toBe(entry.metadata.description);
-      expect(meta(html, 'twitter:card')).toBe('summary');
-      expect(html).not.toMatch(/localhost|127\.0\.0\.1|docs\.test/);
+    for (const [slug, browser] of Object.entries(pages)) {
+      const head = docHead(slug);
+      const { metadata } = getEntry(slug)!;
+      expect(title(head), slug).toBe(browser);
+      expect(link(head, 'canonical'), slug).toBe(`${SITE}/${slug}/`);
+      expect(link(head, 'alternate')).toBe(`${SITE}/${slug}.md`);
+      expect(meta(head, 'og:url')).toBe(`${SITE}/${slug}/`);
+      expect(meta(head, 'og:type')).toBe('article');
+      expect(meta(head, 'og:site_name')).toBe('Wyrd');
+      expect(meta(head, 'og:title')).toBe(title(head));
+      expect(meta(head, 'description')).toBe(metadata.description);
+      expect(meta(head, 'og:description')).toBe(metadata.description);
+      expect(meta(head, 'twitter:card')).toBe('summary_large_image');
+      expect(meta(head, 'og:image')).toBe(`${SITE}/og-image.png`);
+      expect(meta(head, 'og:image:width')).toBe('1200');
+      expect(meta(head, 'og:image:height')).toBe('630');
+      expect(meta(head, 'twitter:image')).toBe(`${SITE}/og-image.png`);
+      expect(JSON.stringify(head)).not.toMatch(/localhost|127\.0\.0\.1|docs\.test/);
     }
   });
 
+  it('describes a page to search engines as an article at its place in the navigation', () => {
+    const slug = 'build-and-verify/verify/verify-an-agent-workflow';
+    const [article, crumbs] = structured(docHead(slug));
+    // The reader-facing heading stays the frontmatter title; the browser title is its own contract.
+    expect(article).toMatchObject({ '@type': 'TechArticle', headline: "Verify an agent's workflow", url: `${SITE}/${slug}/` });
+    // Every crumb links to a real page: home, then the page itself.
+    expect((crumbs.itemListElement as Tag[]).map(({ name, item }) => ({ name, item }))).toEqual([
+      { name: 'Wyrd docs', item: `${SITE}/` },
+      { name: "Verify an agent's workflow", item: `${SITE}/${slug}/` }
+    ]);
+  });
+
   it('gives every page its own browser title and description', () => {
-    const home = render(Landing, { props: { data: landingData() } }).head;
-    const heads = [home, ...allSlugs().map((slug) => head(slug).head)];
-    for (const key of ['title', 'description'] as const) {
-      const values = heads.map((html) => (key === 'title' ? title(html) : meta(html, 'description')));
+    const heads = [landingMeta(), ...allSlugs().map(docHead)];
+    for (const values of [heads.map(title), heads.map((head) => meta(head, 'description'))]) {
       expect(values.filter((value) => !value)).toEqual([]);
       expect(values.filter((value, i) => values.indexOf(value) !== i)).toEqual([]);
     }
   });
 
   it('dates an article only from its commit history', () => {
-    const at = (updated?: string) =>
-      render(DocPage, {
-        props: { data: { slug: 'x', metadata: { title: 'X', pillar: 'wyrd', section: 'Reference', updated }, archetype: 'article' } }
-      }).head;
+    const at = (updated?: string) => docMeta('x', { title: 'X', pillar: 'wyrd', section: 'Reference', updated });
     expect(meta(at('2026-09-30'), 'article:modified_time')).toBe('2026-09-30');
-    expect(at()).not.toContain('article:modified_time');
+    expect(JSON.stringify(at())).not.toMatch(/modified_time|dateModified/);
+  });
+
+  it('excludes a missing page from search indexes but leaves a transient failure indexable', () => {
+    expect(meta(errorMeta(404), 'robots')).toBe('noindex');
+    expect(meta(errorMeta(500), 'robots')).toBeUndefined();
   });
 });

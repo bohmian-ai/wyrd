@@ -145,11 +145,11 @@ describe('sitemap', () => {
     // Load the content map and sitemap as a production build does: no drafts.
     vi.stubEnv('DEV', false);
     vi.resetModules();
-    const { GET } = await import('../routes/sitemap.xml/+server');
+    const { loader } = await import('../routes/sitemap');
     const content = await import('./content.js');
     vi.unstubAllEnvs();
 
-    const response = await GET({} as never);
+    const response = loader();
     expect(response.headers.get('content-type')).toContain('application/xml');
     const xml = await response.text();
     const SITE = 'https://docs.bohmian.ai/wyrd';

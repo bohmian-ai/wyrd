@@ -399,6 +399,28 @@
 - **Scope:** Created `agent_docs/experimental-design-implementation.md`, `changes/active/bifrost-vortex-nextgen-olap/` (authoritative plan + seeded `results/ledger.jsonl`), official self-contained `benchmarks/clickbench/{benchmark.sh,create.sql,queries.sql,README.md}` wired into `mise.toml`, `--load-only` + post-load `drop_caches` 3-step sequence, `WYRD_USE_NATIVE_RESOURCES` support in `release_server.rs`, and live-snapshot Iceberg manifest measurement in `clickbench.rs` (`live_vortex_bytes = 12.64 GiB / 6 files` vs `total_disk_bytes = 23.74 GiB / 237 files`).
 - **Verification:** Codex PASS (`10/10` `wyrd-capacity` tests, `shellcheck` 0 warnings, `check:deps` & `hakari` clean).
 
+## `E1` — Fast Streaming Scribe (`75d42f4f25`, REVERTED) + Column-Parallel Vortex Writer (`0974fd1618`, KEPT)
+
+- **Date:** 2026-12-06
+- **Commits:** `wyrd-vortex@75d42f4f25` (Track A, reverted) + `0974fd1618` (Track B, kept with `parallel_encode` opt-in) (`vortex@e89ccbbbb`, `datafusion@2d7d592bf`)
+- **Pre-Registered Hypothesis:** Scaling Scribe shards (`1 → (cpu/4).clamp(1,8)`), worker pools (`3*cpu/4`), `LZ4_FRAME` WAL, zero-sort flush, column-parallel `VortexEncodeRuntime`, `65,536`-row blocks, and deleting `SharedOnPairParsers` (`-1,505 LOC`) will bring 100M ClickBench load to `<= 120 s` without regressing 50-tenant streaming writes (`benchmark:l1:bifrost-writes`).
+- **Measured 100M ClickBench (`20261206t220114549z`, `0974fd1618`, 43/43 `--verify` PASS):**
+  - **Load time:** `563.89 s → 178.36 s` (`3.16×` faster, `560.6k rows/s`)
+  - **Live Vortex size:** `12.64 GiB (6 files) → 11.98 GiB (635 files)` (`-0.66 GiB` from deleting `SharedOnPairParsers`)
+  - **Total disk footprint:** `23.74 GiB → 12.23 GiB` (`-48.5%`, zero Forge double-write)
+  - **Best-Hot (43/43):** `10.45 s` (on 635 uncompacted ~19 MiB Scribe files; `v4b` was `5.96 s` on 6 files)
+- **Measured Gate 5 (`benchmark:l1:bifrost-writes`, `20261206t220716911z`, 12/12 `VALID` vs saved baseline `36d230051`):**
+  - **Wins:** `native-write-c64` `2.23M → 3.13M rows/s` (`+40.3%`, up to `4.19M/s` after reverting shard/worker inflation), `otlp-*-c1` `+25.9%` to `+57.7%`.
+  - **Regressions (UNACCEPTABLE):** `otlp-logs-skewed-c64` `248.6k → 94.7k rows/s` (`-61.9%`), `otlp-logs-c64` `374.3k → 256.1k rows/s` (`-31.6%`), `otlp-logs-tenants-c64` `258.7k → 208.0k rows/s` (`-19.6%`).
+- **Root-Cause Diagnosis (3 interacting causes):**
+  1. Scaling Scribe to 8 shards on the 32-CPU L1 host starved the hot tenant in `otlp-logs-skewed-c64` to 1/8th memtable budget while oversubscribing `24+24` Scribe threads + `32` `VortexEncodeRuntime` threads.
+  2. Raising `DEFAULT_ROW_BLOCK_SIZE` `8,192 → 65,536` and routing 20 concurrent Scribe persistence threads into one shared `VortexEncodeRuntime` spiked `peak_mem` to `29.87 GB`.
+  3. Switching `WAL_IPC_COMPRESSION` from `ZSTD(1)` to `LZ4_FRAME` expanded OTLP WAL bytes ~2.8× (`29.5 → 84.1 B/row`), saturating the 16 GiB WAL backlog over the 180 s warmup.
+- **Architectural Verdict & Pivot (`E1.5` Atomic Parallel Bulk Load):**
+  - Primary-source `ClickHouse/ClickBench` audit (`README.md:139`, `lib/iceberg/README.md` Rule 4) confirmed explicit post-load Forge compaction/GC waits disqualify `tuned = no`, whereas a public synchronous bulk-load API writing optimal files directly during ingest qualifies 100%.
+  - **Action taken:** Reverted **all** `E1` Track A Scribe/WAL/Gate/Queue streaming-path changes back to pre-`E1` (`f45557bb6a`) so 50-tenant streaming writes are 100% untouched. Kept **Track B** (`VortexEncodeRuntime`, `BULK_ROW_BLOCK_SIZE = 65_536`, deleted `SharedOnPairParsers` `-1,505 LOC`, Forge parallel planning & sort-free bin-pack) with `VortexWriterOptions::parallel_encode` defaulting to `false` (`8,192` / `CurrentThreadRuntime`) for Scribe and `true` (`65,536` / `VortexEncodeRuntime`) for Forge and `E1.5` Bulk Load.
+  - Revised [plan.md](plan.md) with Codex-approved (`APPROVE WITH EDITS`, all 5 simplicity cuts + 4 ClickBench harness compliance fixes + Read-Path Diagnostician blindspots applied) **`E1.5` Atomic Parallel Bulk Load** as the immediate next stage.
+
 ---
 
 ## `E1` — Pre-Registration: Fast Ingest & Column-Parallel Compaction

@@ -86,7 +86,7 @@ export default function TenantLayout() {
   const navGroups: Array<Array<{ label: string; to?: string; icon: typeof Home; exact?: boolean; also?: string }>> = [
     [
       { label: 'Home', to: base, icon: Home, exact: true },
-      { label: 'Cards', icon: Layers },
+      { label: 'Cards', to: `${base}/cards`, icon: Layers },
       { label: 'Repositories', to: `${base}/repositories`, icon: GitBranch },
       { label: 'LLM Gateway', icon: Cpu },
     ],
@@ -113,6 +113,7 @@ export default function TenantLayout() {
 
   const commands = [
     { id: 'home', label: 'Go to Home', hint: base, run: () => navigate(base) },
+    { id: 'cards', label: 'Go to Cards', hint: `${base}/cards`, run: () => navigate(`${base}/cards`) },
     { id: 'observe', label: 'Go to Observe · Traces', hint: `${base}/observe`, run: () => navigate(`${base}/observe`) },
     { id: 'verify', label: 'Go to Verify · Executions', hint: `${base}/verify`, run: () => navigate(`${base}/verify`) },
     { id: 'query', label: 'Go to Query', hint: `${base}/query`, run: () => navigate(`${base}/query`) },

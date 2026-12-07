@@ -28,6 +28,10 @@ export default [
     route('t/:tenantKey/query', 'routes/tenant-query.tsx'),
     // A resource route: the workbench posts run, save, tables and describe here, and only this action answers.
     route('t/:tenantKey/query/api/:operation', 'routes/tenant-query-api.tsx'),
+    route('t/:tenantKey/cards', 'routes/tenant-cards.tsx'),
+    route('t/:tenantKey/cards/detail', 'routes/tenant-cards-detail.tsx'),
+    // A resource route: file downloads and previews read here, and only this loader answers.
+    route('t/:tenantKey/cards/artifact', 'routes/tenant-cards-artifact.tsx'),
     route('t/:tenantKey/repositories', 'routes/tenant-repositories.tsx'),
     route('t/:tenantKey/repositories/github/:repositoryId', 'routes/tenant-repositories-github.tsx'),
     route('t/:tenantKey/repositories/:name', 'routes/tenant-repository-detail.tsx'),

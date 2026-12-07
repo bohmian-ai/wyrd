@@ -58,8 +58,8 @@ export function IntentNav({
     );
   }
   return (
-    // Opening an execution leaves the page; every other intent changes this page's view in place.
-    <Link to={href} reloadDocument={document} preventScrollReset={intent.name !== 'record.open' && intent.name !== 'report.open'} {...shared}>
+    // Opening an execution or a Card leaves the page; every other intent changes this page's view in place.
+    <Link to={href} reloadDocument={document} preventScrollReset={intent.name !== 'record.open' && intent.name !== 'report.open' && intent.name !== 'card.open'} {...shared}>
       {children}
     </Link>
   );
@@ -100,11 +100,11 @@ export function ActionNotice({ state }: { state?: ActionState }) {
   return null;
 }
 
-/** A dense table in a labeled horizontal scroll region. `right` names the columns whose headers align right, over numeric cells. */
-export function DataTable({ label, columns, right = [], children }: { label: string; columns: readonly string[]; right?: readonly string[]; children: ReactNode }) {
+/** A dense table in a labeled horizontal scroll region. `right` names the columns whose headers align right, over numeric cells; `className` overrides the table's minimum width. */
+export function DataTable({ label, columns, right = [], className, children }: { label: string; columns: readonly string[]; right?: readonly string[]; className?: string; children: ReactNode }) {
   return (
     <div role="region" aria-label={label} tabIndex={0} className={cn('overflow-x-auto', FOCUS)}>
-      <table className="w-full min-w-[640px] border-collapse text-left">
+      <table className={cn('w-full min-w-[640px] border-collapse text-left', className)}>
         <thead>
           <tr className="border-b border-[var(--border-soft)] bg-[var(--surface-2)]/50">
             {columns.map((column) => (

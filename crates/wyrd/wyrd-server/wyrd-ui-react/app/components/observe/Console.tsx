@@ -112,7 +112,7 @@ export function Seg({
   items,
 }: {
   label: string;
-  items: readonly { key: string; label: ReactNode; current: boolean; to?: string; onClick?: () => void; title?: string }[];
+  items: readonly ({ key: string; label: ReactNode; current: boolean; title?: string } & ({ to: string; onClick?: never } | { onClick: () => void; to?: never }))[];
 }) {
   return (
     <div role="group" aria-label={label} className="inline-flex max-w-full overflow-x-auto">

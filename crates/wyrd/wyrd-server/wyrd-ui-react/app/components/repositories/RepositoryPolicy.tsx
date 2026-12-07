@@ -137,7 +137,7 @@ export function RepositoryPolicy({ input, result, actions = {}, onaction, link }
                   <>
                     <Fact {...ACCESS_WORDS[data.access]} />
                     <span className={`${SUB} mt-1`}>{accessWhy(data.access, data.fullName)}</span>
-                    <IntentNav {...nav} document intent={{ name: 'connection.open', input: {} }} className={`${LINK} text-[12px]`}>
+                    <IntentNav {...nav} intent={{ name: 'connection.open', input: {} }} className={`${LINK} text-[12px]`}>
                       Manage connection
                     </IntentNav>
                   </>

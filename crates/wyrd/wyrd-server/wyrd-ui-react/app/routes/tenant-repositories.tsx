@@ -42,8 +42,7 @@ export default function TenantRepositories() {
     if ('code' in valid) return setActions({ [intent.name]: { state: 'error', problem: valid } });
     const back = data.search || undefined;
     setActions({});
-    // Settings is not a route of this app, so the tenant's GitHub connection page loads as a document.
-    if (valid.name === 'connection.open') window.location.assign(`${base}/settings/integrations/github`);
+    if (valid.name === 'connection.open') void navigate(`${base}/settings/integrations/github`);
     else if (valid.name === 'card.open') void navigate(repositoryHref(base, (valid.input as { card_ref: CardRef }).card_ref, { back }));
     else if (valid.name === 'repository.declare') void navigate(undeclaredHref(base, (valid.input as { repository_id: string }).repository_id, back));
     else void navigate(`${base}/repositories${writeIndex(valid.input as RepositoryIndexInput)}`, { preventScrollReset: true });

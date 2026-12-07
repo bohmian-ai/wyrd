@@ -11,7 +11,7 @@ import { ProblemNotice, type ShownProblem } from '~/components/observe/Console';
 import { BODY, DataTable, LINK, MONO, TD } from '~/components/repositories/parts';
 import { IssuedKey } from '~/components/settings/Outcome';
 import { RecoveryEmail } from '~/components/settings/RecoveryEmail';
-import { HINT, PasswordInput, Pill, ROWS, Row } from '~/components/settings/parts';
+import { HINT, PasswordInput, Pill, ROWS, Row, keyState } from '~/components/settings/parts';
 import { Button, Checkbox, EmptyState, Field, Input, Notice, PageHeader, Section, cn } from '~/components/ui/primitives';
 import { requireTenantSession, tenantAction } from '~/server/session';
 
@@ -96,8 +96,7 @@ export function action({ params, request }: ActionFunctionArgs) {
 }
 
 const when = (value: string | null | undefined) => (value ? new Date(value).toISOString().slice(0, 16).replace('T', ' ') : '—');
-const keyState = (key: { revoked_at: string | null; expires_at: string | null }) =>
-  key.revoked_at || (key.expires_at && Date.parse(key.expires_at) <= Date.now()) ? ({ tone: 'off', label: key.revoked_at ? 'Revoked' : 'Expired' } as const) : ({ tone: 'ok', label: 'Active' } as const);
+const KEY_PILL = { active: { tone: 'ok', label: 'Active' }, expired: { tone: 'off', label: 'Expired' }, revoked: { tone: 'off', label: 'Revoked' } } as const;
 /** The word for how the account signs in, as the server names it. */
 const PROVIDER = { google: 'Google', github: 'GitHub', sso: 'Single sign-on', password: 'Password' } as const;
 const FROM = { google: 'Google', github: 'GitHub', sso: 'your company' } as const;
@@ -198,7 +197,7 @@ export default function TenantSettingsAccount() {
                         <td className={STAMP}>{when(key.expires_at)}</td>
                         <td className={STAMP}>{when(key.last_used_at)}</td>
                         <td className={TD}>
-                          <Pill {...keyState(key)} />
+                          <Pill {...KEY_PILL[keyState(key)]} />
                         </td>
                         <td className={cn(TD, 'text-right')}>
                           {!key.revoked_at && (

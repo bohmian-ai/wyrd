@@ -46,6 +46,10 @@ export default [
       route('roles.json', 'routes/tenant-settings-roles-json.tsx'),
       route('service-accounts', 'routes/tenant-settings-service-accounts.tsx'),
       route('sign-in', 'routes/tenant-settings-sign-in.tsx'),
+      route('integrations', 'routes/tenant-settings-integrations.tsx'),
+      route('integrations/github', 'routes/tenant-settings-integrations-github.tsx'),
+      // A resource route: both Integrations pages send connect and disconnect here, and only this action answers.
+      route('integrations/github/connection', 'routes/tenant-settings-github-connection.tsx'),
     ]),
   ]),
 ] satisfies RouteConfig;

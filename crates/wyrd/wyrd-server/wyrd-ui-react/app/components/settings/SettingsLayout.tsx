@@ -33,7 +33,7 @@ const GROUPS: readonly (readonly [title: string, items: readonly Item[]])[] = [
   [
     'Workspace',
     [
-      { label: 'Integrations', icon: Plug },
+      { label: 'Integrations', icon: Plug, to: 'integrations' },
       { label: 'LLM Gateway', icon: Cpu },
       { label: 'Usage', icon: Gauge },
       { label: 'Data expiration', icon: Clock },

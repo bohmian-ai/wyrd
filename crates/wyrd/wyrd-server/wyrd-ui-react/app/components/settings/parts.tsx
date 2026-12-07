@@ -18,7 +18,10 @@ export const DANGER = cn(CONTROL, 'border-[var(--danger)]/40 bg-[var(--danger-so
 export const ROWS = 'divide-y divide-[var(--border-soft)]';
 export const HINT = 'm-0 text-[12.5px] text-[var(--muted)]';
 
-const PILL = { ok: ['✓', 'ok'], warn: ['!', 'warn'], danger: ['✕', 'danger'], info: ['●', 'declare'], off: ['–', 'neutral'] } as const;
+/** Whether an API key still works: a revoked key stays revoked, and an unrevoked one expires at its deadline. */
+export const keyState = (key: { revoked_at: string | null; expires_at: string | null }) => (key.revoked_at ? 'revoked' : key.expires_at && Date.parse(key.expires_at) <= Date.now() ? 'expired' : 'active');
+
+const PILL ={ ok: ['✓', 'ok'], warn: ['!', 'warn'], danger: ['✕', 'danger'], info: ['●', 'declare'], off: ['–', 'neutral'] } as const;
 
 /** A status: a glyph and a word, so state never rests on colour alone. */
 export function Pill({ tone = 'ok', label }: { tone?: keyof typeof PILL; label: string }) {

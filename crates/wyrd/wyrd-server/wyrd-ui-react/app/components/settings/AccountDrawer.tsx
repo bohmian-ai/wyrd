@@ -9,7 +9,7 @@ import { CONTROL } from '~/components/repositories/parts';
 import { Button, Field, Input, KeyValueList, Section } from '~/components/ui/primitives';
 import { GrantFields } from './GrantFields';
 import { useAccepted, type AccessFetcher } from './Outcome';
-import { Mark, Pill, ROWS, Row } from './parts';
+import { Mark, Pill, ROWS, Row, keyState } from './parts';
 
 /** How a person is labelled: display name, else username or account name, else email. */
 export const labelOf = (account: CardTypes.PrincipalSummary) => account.display_name ?? account.name ?? account.email ?? 'Account';
@@ -24,8 +24,6 @@ export const METHODS = { google: 'Google', github: 'GitHub', password: 'Password
 
 /** A Service account's runtime family, if restricted to one. */
 export const familyOf = (restriction: CardTypes.WorkloadRestriction | null | undefined) => (restriction?.mode === 'family' ? `${restriction.kind}/${restriction.name}` : null);
-
-const keyState = (key: { revoked_at: string | null; expires_at: string | null }) => (key.revoked_at ? 'revoked' : key.expires_at && Date.parse(key.expires_at) <= Date.now() ? 'expired' : 'active');
 
 /**
  * One account's drawer, for People and Service accounts: its status and

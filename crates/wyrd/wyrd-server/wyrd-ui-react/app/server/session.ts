@@ -64,7 +64,7 @@ export function refuse(refusal: { readonly status?: number; readonly code?: stri
 }
 
 /** A mutation must come from this public origin, before any session is read. */
-const sameOrigin = (request: Request) => request.headers.get('origin') === new URL(request.url).origin;
+export const sameOrigin = (request: Request) => request.headers.get('origin') === new URL(request.url).origin;
 
 /**
  * The tenant's live session for a resource route. Without one the response is

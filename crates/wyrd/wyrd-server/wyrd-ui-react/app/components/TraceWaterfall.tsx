@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { spanTree, type RecordDetailProps, type TraceWaterfallProps } from 'wyrd-ai-ui/loaders';
 import { fmtDuration } from 'wyrd-ai-ui/format';
 import { Search } from 'lucide-react';
@@ -15,6 +15,8 @@ interface LiveTraceWaterfallProps {
   selectedSpanId?: string;
   onSelectSpan: (spanId: string) => void;
   onFilterAction?: (action: 'include' | 'exclude' | 'logs' | 'trace', value: string) => void;
+  /** The detail pane of a host whose spans have no record to read; it replaces the record. */
+  detail?: ReactNode;
 }
 
 type Span = ReturnType<typeof spanTree>[number];
@@ -78,6 +80,7 @@ export function LiveTraceWaterfall({
   selectedSpanId,
   onSelectSpan,
   onFilterAction,
+  detail,
 }: LiveTraceWaterfallProps) {
   const spans = useMemo(
     () => (waterfall.result.state === 'populated' ? spanTree(waterfall.result.data) : []),
@@ -452,7 +455,9 @@ export function LiveTraceWaterfall({
         />
 
         <div className={cn('min-h-0 min-w-0 flex-1 transition-opacity', pending && 'opacity-60')} aria-busy={pending || undefined}>
-          {record ? (
+          {detail !== undefined ? (
+            detail
+          ) : record ? (
             <LiveRecordDetail record={record} ancestors={ancestorHops} onSelectSpan={onSelectSpan} onFilterAction={onFilterAction} />
           ) : (
             <p className="m-0 px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">

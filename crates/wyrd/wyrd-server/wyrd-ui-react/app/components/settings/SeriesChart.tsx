@@ -25,6 +25,7 @@ export function SeriesChart({
   unit,
   bars = false,
   height = 220,
+  threshold = null,
 }: {
   label: string;
   /** Sample instants in epoch milliseconds. */
@@ -35,6 +36,8 @@ export function SeriesChart({
   unit: string;
   bars?: boolean;
   height?: number;
+  /** A labelled level drawn across the plot, such as a configured capacity; the value axis always reaches it. */
+  threshold?: { value: number; label: string } | null;
 }) {
   const themeMode = useThemeMode();
   const option = useMemo<EChartsOption>(() => {
@@ -62,17 +65,28 @@ export function SeriesChart({
         name: unit,
         nameTextStyle: { ...axisLabel, align: 'right' },
         splitNumber: 4,
+        max: threshold ? (extent: { max: number }) => Math.max(extent.max, threshold.value) : undefined,
         splitLine: { lineStyle: { color: palette.grid } },
         axisLabel: { ...axisLabel, formatter: (value: number) => yFormat(value) },
       },
       series: series.map((one, index) => {
         const data = one.values.map((value) => value ?? null);
+        const markLine =
+          threshold && index === 0
+            ? {
+                silent: true,
+                symbol: 'none',
+                lineStyle: { color: palette.warn, type: 'dashed' as const, width: 1 },
+                label: { formatter: threshold.label, position: 'insideEndTop' as const, color: palette.muted, fontSize: 10, fontFamily: mono },
+                data: [{ yAxis: threshold.value }],
+              }
+            : undefined;
         return bars
-          ? { name: one.label, type: 'bar' as const, stack: 'total', barMaxWidth: 18, data }
-          : { name: one.label, type: 'line' as const, connectNulls: false, symbol: SYMBOLS[index % SYMBOLS.length], symbolSize: 5, lineStyle: { width: 1.6, type: DASHES[index % DASHES.length] as 'solid' }, data };
+          ? { name: one.label, type: 'bar' as const, stack: 'total', barMaxWidth: 18, markLine, data }
+          : { name: one.label, type: 'line' as const, connectNulls: false, symbol: SYMBOLS[index % SYMBOLS.length], symbolSize: 5, lineStyle: { width: 1.6, type: DASHES[index % DASHES.length] as 'solid' }, markLine, data };
       }),
     };
-  }, [x, series, xFormat, yFormat, unit, bars, themeMode]);
+  }, [x, series, xFormat, yFormat, unit, bars, threshold, themeMode]);
   return (
     <figure className="m-0" role="img" aria-label={`${label}, ${unit}`}>
       <EChart option={option} height={height} themeMode={themeMode} />

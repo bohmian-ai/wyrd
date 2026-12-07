@@ -233,11 +233,12 @@ pub struct VortexWriterOptions<'a> {
     /// contending on a shared pool.
     pub parallel_encode: bool,
     /// Optional per-job shared [`OnPair`](vortex_onpair::OnPair) parser cache
-    /// keyed by UTF-8 column path so every `Dict(OnPair)` chunk and output
-    /// file in a bulk load or compaction job embeds byte-identical OnPair
-    /// dictionary tables and token codes while leaving non-dict fallback chunks
-    /// free to use BtrBlocks (including `FSST` or selective `Zstd`). `None`
-    /// falls back to normal per-chunk training.
+    /// keyed by UTF-8 column path so every `Dict(OnPair)` chunk, `DictStrategy`
+    /// probe, and compressible fallback chunk across output files in a bulk
+    /// load or compaction job embeds byte-identical OnPair dictionary tables
+    /// and token codes (while still honoring selective `Zstd` on long text and
+    /// avoiding bloat on incompressible payloads). `None` falls back to normal
+    /// per-chunk training.
     pub shared_onpair_parsers: Option<Arc<SharedOnPairParsers>>,
 }
 
@@ -247,12 +248,13 @@ pub struct VortexWriterOptions<'a> {
 ///
 /// Bulk ingest and Forge compaction create one `Arc<SharedOnPairParsers>` per
 /// job and pass it to every [`BifrostVortexWriter`] opened during that job.
-/// The first non-empty UTF-8 dictionary chunk compressed for each column (or an
-/// explicit [`Self::train_from_batch`] / [`Self::pretrain_column`] call) trains
-/// one parser on up to [`SHARED_ONPAIR_TRAINING_BYTES`] (`256 KiB`) of
-/// non-empty string bytes; every subsequent `Dict(OnPair)` chunk, partition
-/// writer, and rolled output file reuses that exact parser so `OnPair`
-/// dictionary bytes and token codes share one fingerprint across files.
+/// The first non-empty UTF-8 chunk compressed for each column (or an explicit
+/// [`Self::train_from_batch`] / [`Self::pretrain_column`] call) trains one
+/// parser on up to [`SHARED_ONPAIR_TRAINING_BYTES`] (`256 KiB`) of non-empty
+/// string bytes; every subsequent `Dict(OnPair)` chunk, `DictStrategy` probe,
+/// compressible fallback chunk, partition writer, and rolled output file reuses
+/// that exact parser so `OnPair` dictionary bytes and token codes share one
+/// fingerprint across files.
 #[derive(Default)]
 pub struct SharedOnPairParsers {
     /// Column-name map to the trained shared [`vortex_onpair::Parser`].
@@ -334,7 +336,27 @@ impl SharedOnPairParsers {
     /// Columns that are already trained or that contain only nulls/empty
     /// strings in `batch` are left unchanged.
     pub fn train_from_batch(&self, batch: &RecordBatch) {
-        use arrow::array::{Array, GenericStringArray, StringViewArray};
+        use arrow::array::{GenericStringArray, StringViewArray};
+
+        /// Collects non-empty UTF-8 slices from `values` up to
+        /// [`SHARED_ONPAIR_TRAINING_BYTES`] for one-shot OnPair parser training.
+        fn collect_utf8_samples<'a>(
+            values: impl Iterator<Item = Option<&'a str>>,
+        ) -> Vec<&'a [u8]> {
+            let mut samples: Vec<&'a [u8]> = Vec::new();
+            let mut sampled_bytes: usize = 0;
+            for value in values.flatten() {
+                let bytes = value.as_bytes();
+                if !bytes.is_empty() {
+                    samples.push(bytes);
+                    sampled_bytes = sampled_bytes.saturating_add(bytes.len());
+                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
+                        break;
+                    }
+                }
+            }
+            samples
+        }
 
         for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
             if !matches!(
@@ -347,63 +369,25 @@ impl SharedOnPairParsers {
                 continue;
             }
 
-            let mut samples: Vec<&[u8]> = Vec::new();
-            let mut sampled_bytes: usize = 0;
+            let samples = match field.data_type() {
+                DataType::Utf8 => column
+                    .as_any()
+                    .downcast_ref::<GenericStringArray<i32>>()
+                    .map(|arr| collect_utf8_samples(arr.iter())),
+                DataType::LargeUtf8 => column
+                    .as_any()
+                    .downcast_ref::<GenericStringArray<i64>>()
+                    .map(|arr| collect_utf8_samples(arr.iter())),
+                DataType::Utf8View => column
+                    .as_any()
+                    .downcast_ref::<StringViewArray>()
+                    .map(|arr| collect_utf8_samples(arr.iter())),
+                _ => None,
+            };
 
-            match field.data_type() {
-                DataType::Utf8 => {
-                    if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i32>>() {
-                        for row in 0..arr.len() {
-                            if !arr.is_null(row) {
-                                let value = arr.value(row).as_bytes();
-                                if !value.is_empty() {
-                                    samples.push(value);
-                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
-                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                DataType::LargeUtf8 => {
-                    if let Some(arr) = column.as_any().downcast_ref::<GenericStringArray<i64>>() {
-                        for row in 0..arr.len() {
-                            if !arr.is_null(row) {
-                                let value = arr.value(row).as_bytes();
-                                if !value.is_empty() {
-                                    samples.push(value);
-                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
-                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                DataType::Utf8View => {
-                    if let Some(arr) = column.as_any().downcast_ref::<StringViewArray>() {
-                        for row in 0..arr.len() {
-                            if !arr.is_null(row) {
-                                let value = arr.value(row).as_bytes();
-                                if !value.is_empty() {
-                                    samples.push(value);
-                                    sampled_bytes = sampled_bytes.saturating_add(value.len());
-                                    if sampled_bytes >= SHARED_ONPAIR_TRAINING_BYTES {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            if let Some(parser) =
-                vortex_onpair::train_onpair_parser(samples, vortex_onpair::Config::default())
+            if let Some(samples) = samples
+                && let Some(parser) =
+                    vortex_onpair::train_onpair_parser(samples, vortex_onpair::Config::default())
             {
                 let mut guard = self.parsers.write().unwrap_or_else(PoisonError::into_inner);
                 guard.entry(field.name().clone()).or_insert(parser);
@@ -491,41 +475,60 @@ impl SharedOnPairParsers {
     }
 }
 
-/// Per-UTF-8-column [`CompressorPlugin`] applied strictly to `DictStrategy`
-/// dictionary values so every `Dict(OnPair)` chunk across all output files
-/// shares the exact same [`vortex_onpair::Parser`] and dictionary fingerprint.
+/// Per-UTF-8-column [`CompressorPlugin`] that binds a shared
+/// [`vortex_onpair::Parser`] from [`SharedOnPairParsers`] into a
+/// [`BtrBlocksCompressor`] while preserving cost-based scheme selection and
+/// optional [`LongTextCompressor`] selective Zstd fallback.
 ///
-/// Non-dictionary fallback chunks never pass through this compressor, leaving
-/// BtrBlocks free to select `FSST` or selective `Zstd` on non-dict chunks.
-struct SharedOnPairDictCompressor {
+/// Wiring `force_onpair = true` on `DictStrategy`'s `values` and `probe`
+/// compressors alongside `force_onpair = false` on `fallback` ensures both
+/// sides of `DictStrategy`'s probe pay the same shared `OnPair` dictionary
+/// table overhead, preventing false dictionary aborts on high-cardinality URL
+/// and referer columns while keeping every `Dict(OnPair)` chunk across files
+/// on one shared fingerprint.
+struct SharedOnPairCompressor {
     /// Target column name used to look up or train the shared parser.
     column: String,
     /// Shared per-run parser registry reused across chunks and rolled files.
     shared: Arc<SharedOnPairParsers>,
     /// Base BtrBlocks builder cloned once the shared parser is resolved.
     base_builder: BtrBlocksCompressorBuilder,
+    /// Whether long non-dictionary UTF-8 chunks may fall back to selective Zstd.
+    selective_zstd: bool,
+    /// When `true` (used for `Dict` values and `DictStrategy` probing),
+    /// non-`Constant` chunks that BtrBlocks leaves as `FSST` or uncompressed
+    /// `VarBinView` are encoded with the shared `OnPair` parser so every
+    /// `Dict(Shared(OnPair))` across files shares the exact same dictionary
+    /// fingerprint and `DictStrategy` compares apples-to-apples during probing.
+    /// When `false` (non-dict fallback chunks), `FSST` chunks are replaced with
+    /// shared `OnPair` unless `OnPair` would bloat incompressible data by
+    /// `>25%`, while raw incompressible `VarBinView` chunks stay untouched.
+    force_onpair: bool,
     /// Lazily initialized `(parser, compressor)` pair for `column`.
     cached: OnceLock<(Arc<vortex_onpair::Parser>, BtrBlocksCompressor)>,
 }
 
-impl SharedOnPairDictCompressor {
-    /// Creates a `Dict`-values compressor for `column` backed by `shared` and
-    /// `base_builder`.
+impl SharedOnPairCompressor {
+    /// Creates a compressor for `column` backed by `shared` and `base_builder`.
     const fn new(
         column: String,
         shared: Arc<SharedOnPairParsers>,
         base_builder: BtrBlocksCompressorBuilder,
+        selective_zstd: bool,
+        force_onpair: bool,
     ) -> Self {
         Self {
             column,
             shared,
             base_builder,
+            selective_zstd,
+            force_onpair,
             cached: OnceLock::new(),
         }
     }
 }
 
-impl CompressorPlugin for SharedOnPairDictCompressor {
+impl CompressorPlugin for SharedOnPairCompressor {
     fn compress_chunk(&self, chunk: &ArrayRef, ctx: &mut ExecutionCtx) -> VortexResult<ArrayRef> {
         if matches!(chunk.dtype(), DType::Utf8(_)) {
             let vbv = if let Some(existing) = chunk.as_opt::<VarBinView>() {
@@ -533,6 +536,15 @@ impl CompressorPlugin for SharedOnPairDictCompressor {
             } else {
                 chunk.clone().execute::<VarBinViewArray>(ctx)?
             };
+            if self.selective_zstd && LongTextCompressor::is_long_utf8(&vbv, ctx)? {
+                return Ok(Zstd::from_var_bin_view(
+                    &vbv,
+                    LONG_TEXT_ZSTD_LEVEL,
+                    LONG_TEXT_VALUES_PER_PAGE,
+                    ctx,
+                )?
+                .into_array());
+            }
             let cached_pair = if let Some(pair) = self.cached.get() {
                 Some(pair)
             } else if let Some(parser) =
@@ -553,42 +565,57 @@ impl CompressorPlugin for SharedOnPairDictCompressor {
             };
             if let Some((parser, compressor)) = cached_pair {
                 let compressed = compressor.compress(chunk, ctx)?;
-                // Ensure `Dict.values` always uses the shared `OnPair` parser
-                // (never `FSST` or mixed uncompressed `VarBinView`) so every
-                // `Dict(OnPair)` chunk across all output files shares the exact
-                // same dictionary fingerprint.
-                if let Some(dict) = compressed.as_opt::<vortex::array::arrays::Dict>() {
-                    use vortex::array::arrays::dict::DictArraySlotsExt as _;
-                    let vals = dict.values();
-                    if !vals.is_empty()
-                        && vals.as_opt::<vortex_onpair::OnPair>().is_none()
-                        && vals.as_opt::<vortex::array::arrays::Constant>().is_none()
-                    {
-                        let dict_vbv = if let Some(existing) = vals.as_opt::<VarBinView>() {
-                            existing.into_owned()
-                        } else {
-                            vals.clone().execute::<VarBinViewArray>(ctx)?
-                        };
-                        let onpair_vals =
-                            vortex_onpair::onpair_compress_with_parser(&dict_vbv, parser, ctx)?
-                                .into_array();
-                        let rebuilt = vortex::array::arrays::DictArray::try_new(
-                            dict.codes().clone(),
-                            onpair_vals,
-                        )?;
-                        return Ok(rebuilt.into_array());
+                // When `force_onpair` is set (Dict values & DictStrategy probe),
+                // ensure `Dict.values` and standalone chunks always use the
+                // shared `OnPair` parser (never `FSST` or mixed uncompressed
+                // `VarBinView`) so every `Dict(Shared(OnPair))` chunk across
+                // all output files shares the exact same dictionary fingerprint.
+                if self.force_onpair {
+                    if let Some(dict) = compressed.as_opt::<vortex::array::arrays::Dict>() {
+                        use vortex::array::arrays::dict::DictArraySlotsExt as _;
+                        let vals = dict.values();
+                        if !vals.is_empty()
+                            && vals.as_opt::<vortex_onpair::OnPair>().is_none()
+                            && vals.as_opt::<vortex::array::arrays::Constant>().is_none()
+                        {
+                            let dict_vbv = if let Some(existing) = vals.as_opt::<VarBinView>() {
+                                existing.into_owned()
+                            } else {
+                                vals.clone().execute::<VarBinViewArray>(ctx)?
+                            };
+                            let onpair_vals =
+                                vortex_onpair::onpair_compress_with_parser(&dict_vbv, parser, ctx)?
+                                    .into_array();
+                            let rebuilt = vortex::array::arrays::DictArray::try_new(
+                                dict.codes().clone(),
+                                onpair_vals,
+                            )?;
+                            return Ok(rebuilt.into_array());
+                        }
+                        return Ok(compressed);
                     }
-                    return Ok(compressed);
-                }
-                if !vbv.is_empty()
-                    && compressed.as_opt::<vortex_onpair::OnPair>().is_none()
-                    && compressed
-                        .as_opt::<vortex::array::arrays::Constant>()
-                        .is_none()
-                {
-                    return Ok(
-                        vortex_onpair::onpair_compress_with_parser(&vbv, parser, ctx)?.into_array(),
-                    );
+                    if !vbv.is_empty()
+                        && compressed.as_opt::<vortex_onpair::OnPair>().is_none()
+                        && compressed
+                            .as_opt::<vortex::array::arrays::Constant>()
+                            .is_none()
+                    {
+                        return Ok(
+                            vortex_onpair::onpair_compress_with_parser(&vbv, parser, ctx)?
+                                .into_array(),
+                        );
+                    }
+                } else if !vbv.is_empty() && compressed.encoding_id().as_ref() == "vortex.fsst" {
+                    // Replace FSST fallback chunks with the shared OnPair
+                    // parser so analytical queries never mix FSST with
+                    // CompressedOnPairDict, while avoiding bloat on
+                    // incompressible random hex/hash payloads where OnPair
+                    // expands past FSST by >25%.
+                    let onpair =
+                        vortex_onpair::onpair_compress_with_parser(&vbv, parser, ctx)?.into_array();
+                    if onpair.nbytes() <= compressed.nbytes().saturating_mul(5) / 4 {
+                        return Ok(onpair);
+                    }
                 }
                 return Ok(compressed);
             }
@@ -782,14 +809,11 @@ fn build_balanced_leaf(session: &VortexSession, row_block_size: usize) -> Arc<dy
 
 /// Builds a column leaf strategy with dictionary probing/encoding, zoned
 /// statistics, optional selective Zstd fallback (`selective_zstd`), and an
-/// optional shared [`OnPair`](vortex_onpair::OnPair) parser cache applied
-/// strictly to dictionary values (`Dict(OnPair)`).
+/// optional shared [`OnPair`](vortex_onpair::OnPair) parser cache for a
+/// specific UTF-8 column.
 ///
-/// Non-dictionary fallback chunks and zone statistics always use plain
-/// lightweight BtrBlocks (plus optional [`LongTextCompressor`] on fallback),
-/// leaving BtrBlocks free to select `FSST` on non-dict fallback chunks and
-/// ensuring small min/max zone bounds never train a column's shared OnPair
-/// dictionary.
+/// Zone statistics always use a plain lightweight BtrBlocks compressor so small
+/// min/max zone bounds never train a column's shared OnPair dictionary.
 fn build_column_leaf(
     session: &VortexSession,
     row_block_size: usize,
@@ -805,20 +829,33 @@ fn build_column_leaf(
     }
     let codes_compressor: Arc<dyn CompressorPlugin> = Arc::new(codes_builder.build());
     let stats_compressor: Arc<dyn CompressorPlugin> = Arc::new(full_builder.clone().build());
-    let values_compressor: Arc<dyn CompressorPlugin> = if let Some((column, shared)) = shared_onpair
-    {
-        Arc::new(SharedOnPairDictCompressor::new(
-            column,
-            shared,
-            full_builder.clone(),
-        ))
+    let (values_and_probe_compressor, fallback_compressor): (
+        Arc<dyn CompressorPlugin>,
+        Arc<dyn CompressorPlugin>,
+    ) = if let Some((column, shared)) = shared_onpair {
+        (
+            Arc::new(SharedOnPairCompressor::new(
+                column.clone(),
+                Arc::clone(&shared),
+                full_builder.clone(),
+                false,
+                true,
+            )),
+            Arc::new(SharedOnPairCompressor::new(
+                column,
+                shared,
+                full_builder,
+                selective_zstd,
+                false,
+            )),
+        )
     } else {
-        Arc::clone(&stats_compressor)
-    };
-    let fallback_compressor: Arc<dyn CompressorPlugin> = if selective_zstd {
-        Arc::new(LongTextCompressor::new(full_builder.build()))
-    } else {
-        Arc::clone(&stats_compressor)
+        let fallback: Arc<dyn CompressorPlugin> = if selective_zstd {
+            Arc::new(LongTextCompressor::new(full_builder.build()))
+        } else {
+            Arc::clone(&stats_compressor)
+        };
+        (Arc::clone(&stats_compressor), fallback)
     };
 
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
@@ -826,9 +863,9 @@ fn build_column_leaf(
     let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
     let codes = coalesce_then_compress(buffered.clone(), codes_compressor, row_block_size);
     let fallback = coalesce_then_compress(buffered, fallback_compressor, row_block_size);
-    let values_compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), values_compressor);
-    let stats_compress_then_flat =
-        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&stats_compressor));
+    let values_compress_then_flat =
+        CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&values_and_probe_compressor));
+    let stats_compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), stats_compressor);
     let dict = DictStrategy::new(
         codes,
         values_compress_then_flat,
@@ -840,7 +877,7 @@ fn build_column_leaf(
             },
             probe_len: row_block_size,
         },
-        stats_compressor,
+        values_and_probe_compressor,
     );
     let zoned = ZonedStrategy::new(
         dict,
@@ -2922,7 +2959,7 @@ pub(crate) mod tests {
     /// `column` in `file` (including inside `Dict` value segments and raw
     /// fallback segments, excluding zone-map statistics segments).
     fn collect_column_onpair_arrays(
-        file: &VortexFile,
+        run: &SealedRun,
         column: &str,
     ) -> Vec<vortex_onpair::OnPairArray> {
         use vortex::array::serde::SerializedArray;
@@ -2977,7 +3014,7 @@ pub(crate) mod tests {
             }
         }
 
-        let runtime = CurrentThreadRuntime::new();
+        let file = &run.file;
         let footer = file.footer();
         let index = footer
             .dtype()
@@ -2993,7 +3030,7 @@ pub(crate) mod tests {
             .expect("column layout");
 
         let mut out = Vec::new();
-        walk_layout(&column_layout, file, &runtime, &mut out);
+        walk_layout(&column_layout, file, &run.runtime, &mut out);
         out
     }
 
@@ -3128,7 +3165,7 @@ pub(crate) mod tests {
 
         // Any OnPair arrays emitted by BtrBlocks must have compressed children
         // (never raw uncompressed bypass children).
-        let onpair_arrays = collect_column_onpair_arrays(&run.file, "url_col");
+        let onpair_arrays = collect_column_onpair_arrays(&run, "url_col");
         for onpair in &onpair_arrays {
             let children = onpair.as_ref().children();
             assert!(
@@ -3162,18 +3199,65 @@ pub(crate) mod tests {
         }
     }
 
-    /// Verifies that [`SharedOnPairParsers`] applies the shared `OnPair` parser
-    /// across multiple chunks and multiple output files for `Dict(OnPair)`
-    /// columns so every dictionary chunk embeds byte-identical
-    /// `(dict_bytes, dict_offsets)` token tables while keeping the `8 MiB`
-    /// dictionary cap and lossless round-trip decoding.
+    /// Counts `vortex.dict` layouts under `column` (ignoring `Zoned` stats children).
     ///
     /// # Panics
     ///
-    /// Panics if writing, reopening, inspecting `OnPair` dictionary buffers, or
-    /// round-trip decoding fails.
+    /// Panics if the root layout is not a struct layout, if `column` is missing,
+    /// or if reading layout children fails.
+    fn count_column_dict_layouts(file: &VortexFile, column: &str) -> usize {
+        use vortex::layout::layouts::zoned::Zoned;
+
+        /// Recursively counts `vortex.dict` nodes beneath `layout`, descending
+        /// only into the data child of `Zoned` wrappers.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `layout.children()` returns an error.
+        fn walk(layout: &vortex::layout::LayoutRef) -> usize {
+            if layout.as_opt::<Zoned>().is_some() {
+                let data_child = layout.children().expect("zoned children").remove(0);
+                return walk(&data_child);
+            }
+            let self_count = usize::from(layout.encoding_id().as_ref() == "vortex.dict");
+            let child_count: usize = layout
+                .children()
+                .expect("layout children")
+                .iter()
+                .map(walk)
+                .sum();
+            self_count + child_count
+        }
+
+        let footer = file.footer();
+        let index = footer
+            .dtype()
+            .as_struct_fields_opt()
+            .and_then(|fields| fields.find(column))
+            .expect("column present in footer");
+        let column_layout = footer
+            .layout()
+            .children()
+            .expect("root children")
+            .get(index)
+            .cloned()
+            .expect("column layout");
+        walk(&column_layout)
+    }
+
+    /// Verifies that [`SharedOnPairParsers`] applies the shared `OnPair` parser
+    /// across multiple chunks and multiple output files for `Dict(OnPair)`
+    /// columns, prevents `DictStrategy` probe false-aborts on high-cardinality
+    /// realistic URL data, and embeds byte-identical `(dict_bytes, dict_offsets)`
+    /// token tables while keeping the `8 MiB` dictionary cap and lossless
+    /// round-trip decoding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if writing, reopening, inspecting `Dict` layouts or `OnPair`
+    /// dictionary buffers, or round-trip decoding fails.
     #[test]
-    fn shared_onpair_parsers_dict_only_identical_fingerprint_across_files() {
+    fn shared_onpair_parsers_identical_fingerprint_and_no_dict_probe_abort() {
         use vortex::array::VortexSessionExecute as _;
         use vortex_onpair::OnPairArraySlotsExt as _;
 
@@ -3183,6 +3267,7 @@ pub(crate) mod tests {
         let shared = Arc::new(SharedOnPairParsers::new());
         let schema = Arc::new(Schema::new(vec![
             Field::new("title", DataType::Utf8, true),
+            Field::new("repeated_url", DataType::Utf8, true),
             Field::new("unique_url", DataType::Utf8, true),
         ]));
 
@@ -3191,10 +3276,11 @@ pub(crate) mod tests {
             "Verification Report: Production Search Reranker Contract Assurance (Shard Beta-07)";
         let shared_short = "svc-ok";
 
-        let rows_per_batch = 1_024;
+        let rows_per_batch = 2_048;
         let build_batch = |file_tag: &str, seed_offset: usize| -> RecordBatch {
             let mut titles: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
-            let mut urls: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
+            let mut repeated_urls: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
+            let mut unique_urls: Vec<Option<String>> = Vec::with_capacity(rows_per_batch);
             for i in 0..rows_per_batch {
                 let title = match i % 128 {
                     0 => Some(shared_title_a.to_owned()),
@@ -3208,8 +3294,19 @@ pub(crate) mod tests {
                     )),
                 };
                 titles.push(title);
+
+                // High-cardinality realistic URLs (~512 distinct across 4,096 rows per file,
+                // ~8x repetition) that previously triggered DictStrategy probe false-aborts
+                // when probe_compressor did not share OnPair's token table overhead.
+                let url_bucket = i % 512;
+                repeated_urls.push(Some(format!(
+                    "https://shop.wyrd-bench.example/catalog/category-{:02}/product-{url_bucket:04}/details?utm_source=organic&region=us-east-1&variant={:02}",
+                    url_bucket % 24,
+                    url_bucket % 8,
+                )));
+
                 let id = i + seed_offset;
-                urls.push(Some(format!(
+                unique_urls.push(Some(format!(
                     "https://analytics.wyrd.internal/v1/tenants/tenant-{:02}/runs/run-{:04}/spans/{file_tag}-span-{id:06}?region=us-east-1&env=prod",
                     id % 16,
                     id % 256,
@@ -3219,7 +3316,8 @@ pub(crate) mod tests {
                 Arc::clone(&schema),
                 vec![
                     Arc::new(StringArray::from(titles)),
-                    Arc::new(StringArray::from(urls)),
+                    Arc::new(StringArray::from(repeated_urls)),
+                    Arc::new(StringArray::from(unique_urls)),
                 ],
             )
             .expect("shared onpair test batch")
@@ -3262,18 +3360,23 @@ pub(crate) mod tests {
             shared.get("title").is_some(),
             "Dict(OnPair) column 'title' must register a shared parser"
         );
+        assert!(
+            shared.get("repeated_url").is_some(),
+            "Dict(OnPair) column 'repeated_url' must register a shared parser"
+        );
 
         let run_a = SealedRun::open(&path_a, tenant).expect("open file A");
         let run_b = SealedRun::open(&path_b, tenant).expect("open file B");
 
-        let onpair_a = collect_column_onpair_arrays(&run_a.file, "title");
-        let onpair_b = collect_column_onpair_arrays(&run_b.file, "title");
-        assert!(
-            !onpair_a.is_empty() && !onpair_b.is_empty(),
-            "both files must emit Dict(OnPair) arrays for 'title' (a={}, b={})",
-            onpair_a.len(),
-            onpair_b.len()
-        );
+        for col in ["title", "repeated_url"] {
+            assert!(
+                count_column_dict_layouts(&run_a.file, col) > 0
+                    && count_column_dict_layouts(&run_b.file, col) > 0,
+                "DictStrategy must NOT abort Dict on '{col}' (a={}, b={})",
+                count_column_dict_layouts(&run_a.file, col),
+                count_column_dict_layouts(&run_b.file, col),
+            );
+        }
 
         let extract_dict_table = |arr: &vortex_onpair::OnPairArray| -> (Vec<u8>, Vec<u64>) {
             let mut ctx = PROCESS.create_execution_ctx();
@@ -3305,13 +3408,24 @@ pub(crate) mod tests {
             (dict_bytes, dict_offsets)
         };
 
-        let expected_table = extract_dict_table(&onpair_a[0]);
-        for arr in onpair_a.iter().chain(onpair_b.iter()) {
-            assert_eq!(
-                extract_dict_table(arr),
-                expected_table,
-                "every Dict(OnPair) chunk across files must share byte-identical (dict_bytes, dict_offsets)"
+        for col in ["title", "repeated_url"] {
+            let onpair_a = collect_column_onpair_arrays(&run_a, col);
+            let onpair_b = collect_column_onpair_arrays(&run_b, col);
+            assert!(
+                !onpair_a.is_empty() && !onpair_b.is_empty(),
+                "both files must emit Dict(OnPair) arrays for '{col}' (a={}, b={})",
+                onpair_a.len(),
+                onpair_b.len()
             );
+
+            let expected_table = extract_dict_table(&onpair_a[0]);
+            for arr in onpair_a.iter().chain(onpair_b.iter()) {
+                assert_eq!(
+                    extract_dict_table(arr),
+                    expected_table,
+                    "every Dict(OnPair) chunk for '{col}' across files must share byte-identical (dict_bytes, dict_offsets)"
+                );
+            }
         }
 
         for (run, expected_batches) in [(run_a, &file_a_batches), (run_b, &file_b_batches)] {

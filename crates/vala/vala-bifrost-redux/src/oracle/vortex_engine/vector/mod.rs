@@ -44,9 +44,9 @@ mod read;
 pub(crate) use self::dictionary::{CachedStrDict, DictValuesCache};
 pub(crate) use self::packing::{PackColMode, pack_fixed_col_into_u128};
 pub(crate) use self::read::{
-    col_is_valid_row, read_f64_col_row, read_i64_col_row, read_str_col_row, read_u64_col_row,
-    resolve_f64_segment, resolve_i64_segment, resolve_str_segment, resolve_u64_segment,
-    resolve_valid_segment, visit_dict_codes,
+    col_is_valid_row, read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row,
+    read_u64_col_row, resolve_f64_segment, resolve_i64_segment, resolve_str_segment,
+    resolve_u64_segment, resolve_valid_segment, visit_dict_codes,
 };
 use self::read::{find_run_end_index, read_prim_code};
 

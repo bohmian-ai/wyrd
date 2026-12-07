@@ -69,7 +69,7 @@ use super::german_str::{BYTE_HASHER_SEED, SharedBorrowedDictRegistry, StrArena, 
 use super::memory::TrackedReservation;
 use super::vector::{
     DictValuesCache, VortexColumn, WorkerScratch, col_is_valid_row, peel_scan_batch,
-    read_f64_col_row, read_i64_col_row, read_str_col_row, read_u64_col_row,
+    read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row, read_u64_col_row,
 };
 use crate::storage::DecodedOnPairCache;
 
@@ -292,8 +292,10 @@ impl VortexTopKScanExec {
     /// column is already a sort key, Phase 2 is skipped completely.
     ///
     /// Returns `None` when `fetch == 0`, `fetch > MAX_TOP_K_SCAN_FETCH`,
-    /// `table_partition_cols` is non-empty, any sort expression is not a simple
-    /// comparable [`Column`], or Phase 1/2 projection pushdown is rejected.
+    /// `table_partition_cols` is non-empty, `output_col_count <= sort_col_count + 1`
+    /// (narrow projections stay on DataFusion's vectorized `SortExec(fetch=K)`),
+    /// any sort expression is not a simple comparable [`Column`], or Phase 1/2
+    /// projection pushdown is rejected.
     #[must_use]
     pub(crate) fn try_new(
         sort_exprs: LexOrdering,
@@ -330,6 +332,10 @@ impl VortexTopKScanExec {
                 let indices = (0..scan_schema.fields().len()).collect();
                 (Arc::clone(&scan_schema), indices)
             };
+
+        if output_schema.fields().len() <= sort_exprs.len() + 1 {
+            return None;
+        }
 
         // Map each sort expression to its column index in `scan_schema` and
         // deduplicate narrow Phase 1 columns.
@@ -863,8 +869,10 @@ async fn run_phase1_worker(
 
 /// General multi-column / primitive / string segment ingestion.
 ///
-/// Compares the primary sort key against `heap.peek()` FIRST so tie-break
-/// columns are read ONLY when a row beats or ties the current Top-K threshold.
+/// Compares the primary sort key against `heap.peek()` using a zero-allocation
+/// borrowed comparison FIRST so [`read_sort_val`] (including `Vec<u8>`
+/// allocations for string/binary keys) and tie-break columns are read ONLY when
+/// a row actually beats or ties the current Top-K threshold.
 ///
 /// # Errors
 ///
@@ -885,11 +893,17 @@ fn ingest_general_segment(
     let num_sort_cols = spec.sort_options.len();
 
     for (r, &row_idx) in row_indices.iter().enumerate() {
-        let primary_val = read_sort_val(&seg.columns[primary_narrow], primary_dt, r, scratch)?;
         if heap.len() >= fetch
             && let Some(worst) = heap.peek()
         {
-            let ord = primary_val.cmp_with(&worst.keys[0], primary_opts);
+            let ord = cmp_col_row_against_sort_val(
+                &seg.columns[primary_narrow],
+                primary_dt,
+                r,
+                &worst.keys[0],
+                primary_opts,
+                scratch,
+            )?;
             if ord == Ordering::Greater {
                 continue;
             }
@@ -901,8 +915,7 @@ fn ingest_general_segment(
             }
         }
         let mut keys = Vec::with_capacity(num_sort_cols);
-        keys.push(primary_val);
-        for s_idx in 1..num_sort_cols {
+        for s_idx in 0..num_sort_cols {
             let ni = spec.sort_narrow_indices[s_idx];
             let dt = &spec.narrow_types[ni];
             keys.push(read_sort_val(&seg.columns[ni], dt, r, scratch)?);
@@ -916,6 +929,159 @@ fn ingest_general_segment(
         push_bounded_heap(heap, heap_bytes, candidate, fetch);
     }
     Ok(())
+}
+
+/// Compares an optional borrowed row value against a stored [`SortVal`] under
+/// SQL `SortOptions` (`descending`, `nulls_first`).
+#[inline]
+fn cmp_opt_against_sort_val<T>(
+    row_val: Option<T>,
+    other: &SortVal,
+    opts: SortOptions,
+    cmp_non_null: impl FnOnce(T, &SortVal) -> Ordering,
+) -> Ordering {
+    match (row_val, other) {
+        (None, SortVal::Null) => Ordering::Equal,
+        (None, _) => {
+            if opts.nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), SortVal::Null) => {
+            if opts.nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(v), other) => {
+            let raw = cmp_non_null(v, other);
+            if opts.descending { raw.reverse() } else { raw }
+        }
+    }
+}
+
+/// Compares a single row value in `col` against `other` under `opts` without
+/// allocating owned [`SortVal::Bytes`] buffers.
+///
+/// # Errors
+///
+/// Returns a [`DataFusionError`] if dictionary decoding fails or `dt` is unsupported.
+#[inline]
+fn cmp_col_row_against_sort_val(
+    col: &VortexColumn,
+    dt: &DataType,
+    row: usize,
+    other: &SortVal,
+    opts: SortOptions,
+    scratch: &mut WorkerScratch<'_>,
+) -> DataFusionResult<Ordering> {
+    match dt {
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::Date32
+        | DataType::Date64
+        | DataType::Timestamp(_, _) => {
+            let val = read_i64_col_row(col, row, scratch.dict_cache, scratch.ctx)?;
+            Ok(cmp_opt_against_sort_val(val, other, opts, |x, o| match o {
+                SortVal::I64(y) => x.cmp(y),
+                _ => Ordering::Equal,
+            }))
+        }
+        DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
+            let val = read_u64_col_row(col, row, scratch.dict_cache, scratch.ctx)?;
+            Ok(cmp_opt_against_sort_val(val, other, opts, |x, o| match o {
+                SortVal::U64(y) => x.cmp(y),
+                _ => Ordering::Equal,
+            }))
+        }
+        DataType::Float32 | DataType::Float64 => {
+            let val = read_f64_col_row(col, row, scratch.dict_cache, scratch.ctx)?;
+            Ok(cmp_opt_against_sort_val(val, other, opts, |x, o| match o {
+                SortVal::F64(y) => x.total_cmp(y),
+                _ => Ordering::Equal,
+            }))
+        }
+        DataType::Boolean => {
+            let val = if col_is_valid_row(col, row, scratch)? {
+                match col {
+                    VortexColumn::ArrowFallback { array, offset, .. } => {
+                        let b = array
+                            .as_any()
+                            .downcast_ref::<arrow::array::BooleanArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Execution("expected BooleanArray".to_owned())
+                            })?;
+                        Some(b.value(*offset + row))
+                    }
+                    VortexColumn::Constant { scalar, .. } => {
+                        scalar.as_bool_opt().and_then(|b| b.value())
+                    }
+                    _ => {
+                        return Err(DataFusionError::Execution(
+                            "unsupported Boolean column representation in VortexTopKScanExec"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+            Ok(cmp_opt_against_sort_val(val, other, opts, |x, o| match o {
+                SortVal::Bool(y) => x.cmp(y),
+                _ => Ordering::Equal,
+            }))
+        }
+        DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Utf8View
+        | DataType::Binary
+        | DataType::LargeBinary
+        | DataType::BinaryView => match col {
+            VortexColumn::ArrowFallback { array, offset, .. } => {
+                let opt = read_arrow_bytes(array.as_ref(), *offset + row);
+                Ok(cmp_opt_against_sort_val(opt, other, opts, |x, o| match o {
+                    SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                    _ => Ordering::Equal,
+                }))
+            }
+            VortexColumn::Constant { scalar, .. } => {
+                let ord = if scalar.is_null() {
+                    cmp_opt_against_sort_val::<&[u8]>(None, other, opts, |_, _| Ordering::Equal)
+                } else if let Some(s) = scalar.as_utf8_opt().and_then(|u| u.value()) {
+                    cmp_opt_against_sort_val(Some(s.as_bytes()), other, opts, |x, o| match o {
+                        SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                        _ => Ordering::Equal,
+                    })
+                } else if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
+                    cmp_opt_against_sort_val(Some(b.as_slice()), other, opts, |x, o| match o {
+                        SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                        _ => Ordering::Equal,
+                    })
+                } else {
+                    cmp_opt_against_sort_val::<&[u8]>(None, other, opts, |_, _| Ordering::Equal)
+                };
+                Ok(ord)
+            }
+            _ => {
+                let (gs, _) = read_str_col_row(col, row, scratch)?;
+                let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+                Ok(store.with_bytes(gs, |opt| {
+                    cmp_opt_against_sort_val(opt, other, opts, |x, o| match o {
+                        SortVal::Bytes(y) => x.cmp(y.as_slice()),
+                        _ => Ordering::Equal,
+                    })
+                }))
+            }
+        },
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported sort key data type in VortexTopKScanExec: {other:?}"
+        ))),
+    }
 }
 
 /// Pushes `candidate` into bounded max-heap `heap` (`len <= fetch`), updating `heap_bytes`.
@@ -1315,6 +1481,7 @@ mod tests {
             Field::new("event_time", DataType::Int64, true),
             Field::new("search_phrase", DataType::Utf8, true),
             Field::new("extra_payload", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
         ]));
 
         let batch1 = RecordBatch::try_new(
@@ -1350,6 +1517,16 @@ mod tests {
                     Some("p-10-null"),
                     Some("p-40-f"),
                 ])),
+                Arc::new(StringArray::from(vec![
+                    Some("us-east"),
+                    Some("eu-west"),
+                    Some("ap-south"),
+                    Some("us-west"),
+                    Some("us-east"),
+                    Some("eu-west"),
+                    Some("ap-south"),
+                    Some("us-west"),
+                ])),
             ],
         )
         .expect("batch1");
@@ -1381,6 +1558,14 @@ mod tests {
                     Some("p-20-g"),
                     Some("p-10-ab"),
                 ])),
+                Arc::new(StringArray::from(vec![
+                    Some("eu-west"),
+                    Some("us-east"),
+                    Some("us-west"),
+                    Some("ap-south"),
+                    Some("eu-west"),
+                    Some("us-east"),
+                ])),
             ],
         )
         .expect("batch2");
@@ -1392,15 +1577,30 @@ mod tests {
         ctx: &datafusion::prelude::SessionContext,
         sql: &str,
     ) -> (Arc<dyn ExecutionPlan>, RecordBatch, RecordBatch) {
-        let df = ctx.sql(sql).await.expect("plan sql");
-        let ref_plan = df.create_physical_plan().await.expect("physical plan");
+        let ref_plan = ctx
+            .sql(sql)
+            .await
+            .expect("plan ref sql")
+            .create_physical_plan()
+            .await
+            .expect("ref physical plan");
         let ref_batches = collect(Arc::clone(&ref_plan), ctx.task_ctx())
             .await
             .expect("collect reference");
         let ref_combined =
             concat_batches(&ref_plan.schema(), &ref_batches).expect("concat reference");
 
-        let fused_plan = fuse_vortex_plans(Arc::clone(&ref_plan));
+        // Create a fresh physical plan for the fused pass: when a narrow
+        // projection stays on DataFusion's `SortExec(fetch=K)`, its
+        // `TopKDynamicFilters` state is single-use per plan instance.
+        let fresh_plan = ctx
+            .sql(sql)
+            .await
+            .expect("plan fused sql")
+            .create_physical_plan()
+            .await
+            .expect("fused physical plan");
+        let fused_plan = fuse_vortex_plans(fresh_plan);
         let fused_batches = collect(Arc::clone(&fused_plan), ctx.task_ctx())
             .await
             .expect("collect fused");
@@ -1415,39 +1615,47 @@ mod tests {
         (fused_plan, ref_combined, fused_combined)
     }
 
-    /// Verifies `ProjectionExec` peel above `SortExec(fetch=K)` /
-    /// `SortPreservingMergeExec(fetch=K)` for Q24 (`SELECT payload ORDER BY sort_col LIMIT K`),
-    /// Q26 (`SELECT payload ORDER BY sort_col, payload LIMIT K` skipping Phase 2),
-    /// and aliased/duplicated projections, plus strict `MemoryPool` release.
+    /// Returns `true` if `plan` or any descendant is a [`VortexTopKScanExec`].
+    fn plan_contains_top_k_scan(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+            return true;
+        }
+        plan.children().into_iter().any(plan_contains_top_k_scan)
+    }
+
+    /// Verifies wide-projection (`output_col_count > sort_col_count + 1`)
+    /// `ProjectionExec` peel above `SortExec(fetch=K)` /
+    /// `SortPreservingMergeExec(fetch=K)` (including aliased/duplicated
+    /// projections), and verifies narrow projections (`<= sort_col_count + 1`)
+    /// stay on DataFusion's vectorized `SortExec(fetch=K)` without fusing.
     #[tokio::test]
-    async fn top_k_scan_projection_peel_q24_and_q26_shapes() {
+    async fn top_k_scan_wide_projection_peel_and_narrow_gate() {
         let batches = make_top_k_batches();
         let ctx = setup_vortex_table(&batches, 4, None).await;
 
-        // Q24 shape: projects out `event_time`, so Phase 2 materializes ONLY `search_phrase`.
-        let (q24_plan, q24_ref, q24_fused) = run_and_compare(
+        // Wide projection with ProjectionExec peel: 3 output cols > 1 sort col + 1.
+        let (wide_plan, wide_ref, wide_fused) = run_and_compare(
             &ctx,
-            "SELECT search_phrase FROM t ORDER BY event_time DESC NULLS LAST LIMIT 3",
+            "SELECT search_phrase, extra_payload, region \
+             FROM t ORDER BY event_time DESC NULLS LAST LIMIT 3",
         )
         .await;
-        let q24_top_k = q24_plan
+        let wide_top_k = wide_plan
             .downcast_ref::<VortexTopKScanExec>()
             .unwrap_or_else(|| {
                 panic!(
-                    "expected root VortexTopKScanExec after ProjectionExec peel, got:\n{}",
-                    displayable(q24_plan.as_ref()).indent(true)
+                    "expected root VortexTopKScanExec after wide ProjectionExec peel, got:\n{}",
+                    displayable(wide_plan.as_ref()).indent(true)
                 )
             });
         assert!(
-            !q24_top_k.skips_phase2(),
-            "Q24 projects non-sort column so Phase 2 must run"
+            !wide_top_k.skips_phase2(),
+            "wide projection materializes non-sort columns in Phase 2"
         );
-        assert_eq!(q24_fused.schema(), q24_ref.schema());
-        assert_eq!(q24_fused.num_columns(), 1);
-        assert_eq!(q24_fused.num_rows(), 3);
-        // Top 2 rows have strictly distinct event_times (40 -> "foxtrot", 30 -> "delta");
-        // row 2 has event_time=20 (tied between None and "golf").
-        let fused_arr = q24_fused
+        assert_eq!(wide_fused.schema(), wide_ref.schema());
+        assert_eq!(wide_fused.num_columns(), 3);
+        assert_eq!(wide_fused.num_rows(), 3);
+        let fused_arr = wide_fused
             .column(0)
             .as_any()
             .downcast_ref::<StringArray>()
@@ -1456,59 +1664,58 @@ mod tests {
         assert_eq!(fused_arr.value(1), "delta");
         assert!(fused_arr.is_null(2) || fused_arr.value(2) == "golf");
 
-        // Q26 shape: `search_phrase` is part of the sort keys, so Phase 2 is skipped completely!
-        let (q26_plan, q26_ref, q26_fused) = run_and_compare(
-            &ctx,
-            "SELECT search_phrase FROM t ORDER BY event_time ASC NULLS LAST, search_phrase ASC NULLS LAST LIMIT 6",
-        )
-        .await;
-        let q26_top_k = q26_plan
-            .downcast_ref::<VortexTopKScanExec>()
-            .unwrap_or_else(|| {
-                panic!(
-                    "expected root VortexTopKScanExec after ProjectionExec peel, got:\n{}",
-                    displayable(q26_plan.as_ref()).indent(true)
-                )
-            });
-        assert!(
-            q26_top_k.skips_phase2(),
-            "Q26 projects a subset of sort keys so Phase 2 must be skipped"
-        );
-        assert_eq!(q26_fused.schema(), q26_ref.schema());
-        assert_eq!(q26_fused.num_rows(), 6);
-        assert_eq!(q26_fused.column(0).as_ref(), q26_ref.column(0).as_ref());
-
-        // Aliased + duplicated output columns projecting out the sort key.
+        // Wide aliased + duplicated output columns projecting out one sort key:
+        // 4 output cols > 2 sort cols + 1.
         let (alias_plan, alias_ref, alias_fused) = run_and_compare(
             &ctx,
-            "SELECT search_phrase AS p1, extra_payload AS p2, search_phrase AS p3 \
+            "SELECT search_phrase AS p1, extra_payload AS p2, region AS p3, search_phrase AS p4 \
              FROM t ORDER BY event_time DESC NULLS LAST, search_phrase ASC NULLS FIRST LIMIT 4",
         )
         .await;
         assert!(
             alias_plan.downcast_ref::<VortexTopKScanExec>().is_some(),
-            "expected aliased/duplicated projection to fold into VortexTopKScanExec"
+            "expected wide aliased/duplicated projection to fold into VortexTopKScanExec, got:\n{}",
+            displayable(alias_plan.as_ref()).indent(true)
         );
         assert_eq!(alias_fused.schema(), alias_ref.schema());
         assert_eq!(alias_fused.num_rows(), 4);
         for c in 0..alias_ref.num_columns() {
             assert_eq!(alias_fused.column(c).as_ref(), alias_ref.column(c).as_ref());
         }
+
+        // Narrow projections (`output_col_count <= sort_col_count + 1`) must NOT
+        // fuse into 2-phase VortexTopKScanExec — they stay on DataFusion's SortExec.
+        for narrow_sql in [
+            "SELECT search_phrase FROM t ORDER BY event_time DESC NULLS LAST LIMIT 5",
+            "SELECT search_phrase FROM t ORDER BY search_phrase ASC NULLS LAST LIMIT 5",
+            "SELECT search_phrase FROM t ORDER BY event_time ASC NULLS LAST, search_phrase ASC NULLS LAST LIMIT 6",
+            "SELECT event_time, search_phrase FROM t ORDER BY event_time ASC NULLS LAST LIMIT 5",
+        ] {
+            let (narrow_plan, narrow_ref, narrow_fused) = run_and_compare(&ctx, narrow_sql).await;
+            assert!(
+                !plan_contains_top_k_scan(&narrow_plan),
+                "narrow projection must stay on DataFusion SortExec for {narrow_sql}, got:\n{}",
+                displayable(narrow_plan.as_ref()).indent(true)
+            );
+            assert_eq!(narrow_fused.schema(), narrow_ref.schema());
+            assert_eq!(narrow_fused.num_rows(), narrow_ref.num_rows());
+        }
     }
 
     /// Verifies multi-column tie-breaking, `NULLS FIRST` / `NULLS LAST`,
-    /// `ASC` / `DESC`, full-row Phase 2 materialization, and `pool.reserved() == 0`.
+    /// `ASC` / `DESC`, full-row Phase 2 materialization, and `pool.reserved() == 0`
+    /// on wide (`output_col_count > sort_col_count + 1`) projections.
     #[tokio::test]
     async fn top_k_scan_tie_breaking_null_ordering_and_pool_release() {
         let batches = make_top_k_batches();
         let ctx = setup_vortex_table(&batches, 4, None).await;
 
         for sql in [
-            "SELECT event_time, search_phrase, extra_payload \
+            "SELECT event_time, search_phrase, extra_payload, region \
              FROM t ORDER BY event_time ASC NULLS FIRST, search_phrase DESC NULLS LAST LIMIT 7",
-            "SELECT event_time, search_phrase, extra_payload \
+            "SELECT event_time, search_phrase, extra_payload, region \
              FROM t ORDER BY event_time DESC NULLS LAST, search_phrase ASC NULLS FIRST LIMIT 7",
-            "SELECT event_time, search_phrase, extra_payload \
+            "SELECT event_time, search_phrase, extra_payload, region \
              FROM t ORDER BY search_phrase ASC NULLS FIRST, event_time DESC NULLS LAST LIMIT 5",
         ] {
             let (plan, ref_batch, fused_batch) = run_and_compare(&ctx, sql).await;
@@ -1538,7 +1745,10 @@ mod tests {
         let ctx = setup_vortex_table(&batches, 4, Some(4_096)).await;
 
         let df = ctx
-            .sql("SELECT event_time, search_phrase FROM t ORDER BY event_time ASC LIMIT 10000")
+            .sql(
+                "SELECT event_time, search_phrase, extra_payload, region \
+                 FROM t ORDER BY event_time ASC LIMIT 10000",
+            )
             .await
             .expect("sql");
         let physical = df.create_physical_plan().await.expect("physical plan");

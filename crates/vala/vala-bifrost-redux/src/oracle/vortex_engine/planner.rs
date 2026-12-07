@@ -115,9 +115,10 @@ fn try_fuse_node(
     // 0a. ProjectionExec(simple Column projections) directly above
     //     SortPreservingMergeExec(fetch = Some(K)) or SortExec(fetch = Some(K))
     //     over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
-    //     fold the output projection into VortexTopKScanExec so Phase 2 ONLY
-    //     materializes the projected output columns (and skips Phase 2 completely
-    //     when projected_cols ⊆ sort_cols).
+    //     for wide projections (`output_col_count > sort_col_count + 1`), fold
+    //     the output projection into VortexTopKScanExec so Phase 2 ONLY
+    //     materializes the projected output columns. Narrow projections stay on
+    //     DataFusion's vectorized `SortExec(fetch = K)`.
     if !parent_requires_hash
         && let Some(proj) = node.downcast_ref::<ProjectionExec>()
         && let Some(out_col_indices) = extract_simple_column_projection(proj)
@@ -283,6 +284,10 @@ fn extract_simple_column_projection(proj: &ProjectionExec) -> Option<Vec<usize>>
 /// or `SortExec(fetch=K)` over optional `CoalescePartitionsExec` over
 /// `DataSourceExec(VortexSource)` into [`VortexTopKScanExec`], optionally
 /// folding an outer simple-column `ProjectionExec` into Phase 2.
+///
+/// Only fuses wide projections (`output_col_count > sort_col_count + 1`) where
+/// skipping non-sort payload columns in Phase 1 outweighs `row_index()` + Phase 2
+/// overhead; narrow projections stay on DataFusion's vectorized `SortExec(fetch=K)`.
 fn try_fuse_top_k_scan(
     node: &Arc<dyn ExecutionPlan>,
     output_projection: Option<(SchemaRef, Vec<usize>)>,
@@ -346,6 +351,16 @@ fn try_fuse_top_k_scan(
             output_projection,
         )
     };
+
+    // Two-phase late materialization only wins when the output carries wide
+    // non-sort payload columns (`output_col_count > sort_col_count + 1`);
+    // narrow 1- or 2-column queries stay on DataFusion's vectorized `SortExec(fetch=K)`.
+    let output_col_count = composed_projection
+        .as_ref()
+        .map_or_else(|| scan_schema.fields().len(), |(s, _)| s.fields().len());
+    if output_col_count <= sort_exprs.len() + 1 {
+        return None;
+    }
 
     let (scan_node, _) = peel_optional_coalesce(scan_input);
     let ds = scan_node.downcast_ref::<DataSourceExec>()?;

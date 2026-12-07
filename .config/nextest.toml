@@ -137,14 +137,11 @@ threads-required = 'num-test-threads'
 filter = 'package(wyrd-testing) and binary(oracle) and test(/^analytical_lifecycle::/)'
 threads-required = 3
 
-# Every Bifrost peer cluster gives its pods the canonical public, gRPC, and
-# peer ports on distinct loopback addresses starting at 127.0.0.2, as a real
-# deployment does. Two clusters alive together therefore bind the same sockets
-# and the second fails with `Address already in use`. One cluster at a time
-# keeps pod-like addressing without sharing sockets between tests.
-[test-groups.peer-clusters]
-max-threads = 1
-
+# Each analytical-activation, peer-network, and mcp oracle journey boots a
+# multi-server peer cluster on ephemeral loopback ports (no shared sockets),
+# holding roughly two journeys' worth of Postgres connections. Reserving two
+# slots lets up to three clusters run concurrently inside the 6-slot journey
+# pool without oversubscribing Postgres max_connections.
 [[profile.journey.overrides]]
 filter = 'package(wyrd-testing) and binary(oracle) and test(/^(analytical_activation|peer_network|mcp)::/)'
-test-group = 'peer-clusters'
+threads-required = 2

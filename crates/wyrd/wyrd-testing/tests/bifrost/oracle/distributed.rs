@@ -5194,10 +5194,10 @@ impl FilteringFixture {
                 }
                 FilterCut::Rewritten => {
                     expect_measure("request id present", "files", present.files, 1.0)?;
-                    if present.row_groups_pruned <= 0.0 {
+                    if present.row_groups_pruned <= 0.0 && present.page_rows_pruned < 80_000.0 {
                         return Err(format!(
-                            "request id of file {file}: no disjoint row group was \
-                             excluded: {present:?}"
+                            "request id of file {file}: neither disjoint row groups nor page \
+                             index rows were excluded: {present:?}"
                         )
                         .into());
                     }

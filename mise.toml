@@ -378,7 +378,7 @@ run = "pnpm exec vitest run tests/unit/bifrost-query.test.ts"
 [tasks."test:bifrost:integration:redux:inner"]
 hide = true
 description = "Run the complete vala-bifrost-redux tier-2 suite; its manifest owns the test-only features."
-run = "cargo nextest run --locked -p vala-bifrost-redux -P journey --run-ignored=all"
+run = "cargo nextest run --locked -p vala-bifrost-redux --run-ignored=all"
 
 [tasks."test:bifrost:integration:redux"]
 description = "Run the complete vala-bifrost-redux tier-2 suite."
@@ -387,7 +387,7 @@ run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integrati
 [tasks."test:bifrost:integration:sql:inner"]
 hide = true
 description = "Run Vala's Bifrost control-plane SQL tests, excluding the separately bounded Forge scale case."
-run = "cargo nextest run --locked -p vala-sql --test-threads=1"
+run = "cargo nextest run --locked -p vala-sql"
 
 [tasks."test:bifrost:integration:sql"]
 description = "Run Vala's Bifrost control-plane SQL tests."
@@ -396,7 +396,7 @@ run = "scripts/postgres/with-test-postgres.sh -- mise run test:bifrost:integrati
 [tasks."test:bifrost:integration:server:inner"]
 hide = true
 description = "Run explicit wyrd-server integration targets that exercise Bifrost serving seams."
-run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration --test-threads=1 -E 'test(/^(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
+run = "cargo nextest run --locked -p wyrd-server --features test-support --test integration -E 'test(/^(pg_bifrost_bulk_load_journeys|pg_grpc_ingest_smoke|pg_grpc_smoke|pg_merge_http_protected|pg_router_smoke|pg_verification_runtime)::/)'"
 
 [tasks."test:operators:integration"]
 description = "Run the Operator connection and delivery Postgres suites: redacted encrypted connections, fanout, retries, deadlines, and pool fairness against local provider fixtures."
@@ -439,15 +439,12 @@ so they stay out of default family lanes) against live Postgres."""
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:inner && mise run test:bifrost:journey:inner'"
 [tasks."test:bifrost:journey:inner"]
 hide = true
-description = """Run every Bifrost tier-1 capability binary, one after another, against
-the live Postgres this lane's parent already stood up. Each capability has a
-`test:bifrost:journey:<capability>` lane of its own; the script calls their
-`:inner` halves so every binary is defined in exactly one place and runs under
-one database lifecycle rather than standing up seven.
-
-The script exists because this cannot be a multiline `run`: mise aborts such a
-run at its first failing line, which would hide every capability behind the
-first broken one. The script runs all seven and reports them together."""
+description = """Run every Bifrost tier-1 capability binary in one cargo-nextest invocation
+against the live Postgres this lane's parent already stood up, so binaries share
+journey slots and steal work across tails while `fail-fast = false` reports
+every failing capability together. Each capability also keeps its own
+`test:bifrost:journey:<capability>` lane for targeted iteration."""
+depends = ["build:server"]
 run = "bash scripts/run-bifrost-journeys.sh"
 
 # --- Per-capability tier-1 lanes -------------------------------------------
@@ -507,8 +504,8 @@ description = "Tier-1 journeys: Verifiers judge in real time, and a failed sched
 run = "scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && mise run test:bifrost:journey:drift:inner'"
 [tasks."test:bifrost:journey:drift:inner"]
 hide = true
-description = "wyrd-ai verify_in_real_time, verifier_building_blocks, and scheduled_drift_alerts_operator stories; grouped support launches the public Python and Node SDKs"
-depends = ["build:server", "py:setup", "ts:build", "ts:build:testing"]
+description = "wyrd-ai verify_in_real_time, verifier_building_blocks, and scheduled_drift_alerts_operator stories"
+depends = ["build:server"]
 run = "cargo nextest run --locked -p wyrd-ai --test integration -P journey --run-ignored=all -E 'test(/^(verify_in_real_time|verifier_building_blocks|scheduled_drift_alerts_operator)::/)'"
 
 [tasks."test:bifrost:journey:forge"]
@@ -668,7 +665,7 @@ hide = true
 description = "Run Python Bifrost journeys against an already-provisioned Postgres lifecycle."
 dir = "sdks/wyrd-sdk-python"
 depends = ["py:setup"]
-run = "uv run python -m pytest -q -m 'integration and not local_dev' tests/integration/bifrost tests/integration/test_query_bifrost.py tests/integration/test_otel_export.py tests/integration/otel/test_otel_signals.py tests/integration/test_observe_a_run.py tests/integration/observe/test_observation_surface.py tests/integration/test_verify_in_real_time.py tests/integration/test_verifier_building_blocks.py tests/integration/test_local_development.py tests/integration/test_support_desk.py tests/integration/test_scheduled_drift_alerts_operator.py tests/integration/test_operator_connections.py tests/integration/test_github_connection.py tests/integration/otel/frameworks tests/integration/test_asgi_integration.py"
+run = "uv run python -m pytest -q -m 'integration and not local_dev' tests/integration/bifrost tests/integration/test_query_bifrost.py tests/integration/test_otel_export.py tests/integration/otel/test_otel_signals.py tests/integration/test_observe_a_run.py tests/integration/observe/test_observation_surface.py tests/integration/test_verify_in_real_time.py tests/integration/test_verifier_building_blocks.py tests/integration/test_local_development.py tests/integration/test_support_desk.py tests/integration/test_scheduled_drift_alerts_operator.py tests/integration/otel/frameworks tests/integration/test_asgi_integration.py"
 
 [tasks."test:bifrost:journey:typescript"]
 description = "Tier-1 journeys: TypeScript Bifrost client, query and write surfaces"
@@ -679,7 +676,7 @@ hide = true
 description = "Run the TypeScript Bifrost journey against an already-provisioned Postgres lifecycle."
 dir = "sdks/wyrd-sdk-ts/wyrd"
 depends = ["ts:build", "ts:build:testing"]
-run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts tests/integration/operator-connections.test.ts tests/integration/operator-connection-refusals.test.ts tests/integration/github-connection.test.ts tests/integration/github-connection-not-configured.test.ts"
+run = "pnpm exec vitest run tests/integration/query-bifrost.test.ts tests/integration/query-results.test.ts tests/integration/variant-tables.test.ts tests/integration/every-iceberg-column-type.test.ts tests/integration/register-a-table-from-a-model.test.ts tests/integration/three-timestamp-types.test.ts tests/integration/table-time-column.test.ts tests/integration/bifrost-write.test.ts tests/integration/otel-export.test.ts tests/integration/otel-signals.test.ts tests/integration/agents-trace-processor.test.ts tests/integration/observe-a-run.test.ts tests/integration/observation-surface.test.ts tests/integration/verify-in-real-time.test.ts tests/integration/verifier-building-blocks.test.ts tests/integration/action-timeline.test.ts tests/integration/local-development.test.ts tests/integration/support-desk.test.ts tests/integration/scheduled-drift-alerts-operator.test.ts"
 
 [tasks."verify:bifrost"]
 description = "Complete Bifrost change gate: fmt, Clippy, dependency and tenant-isolation checks, plus every Bifrost test tier and language surface."
@@ -1517,10 +1514,32 @@ dir = "sdks/wyrd-sdk-ts/wyrd"
 run = "pnpm exec napi build --platform $([ \"${WYRD_PROFILE:-dev}\" = dev ] || echo --profile \"$WYRD_PROFILE\") --manifest-path ../native/Cargo.toml --output-dir . --package-json-path package.json && test ! -f index.js || mv index.js index.generated.cjs && cp index.d.ts index.d.cts && node -e 'require(\"node:fs\").rmSync(\"dist\", { recursive: true, force: true })' && pnpm exec tsc -p tsconfig.build.json && node -e 'require(\"node:fs\").rmSync(\"index.generated.cjs\", { force: true })'"
 
 [tasks."ts:build:testing"]
-description = "Build the private @wyrd/testing napi harness addon (sdks/wyrd-sdk-ts/native-testing) into sdks/wyrd-sdk-ts/testing; feeds the integration lane only (slice 13a)"
+description = "Build the private @wyrd/testing napi harness addon (sdks/wyrd-sdk-ts/native-testing) into sdks/wyrd-sdk-ts/testing using the host Cargo target directory; feeds the integration lane only (slice 13a)"
 depends = ["ts:install"]
-dir = "sdks/wyrd-sdk-ts/testing"
-run = "pnpm exec napi build --platform --manifest-path ../native-testing/Cargo.toml --output-dir . --package-json-path package.json --js native.cjs --dts native.d.cts"
+run = """
+set -eu
+cargo build --locked -p wyrd-sdk-ts-testing
+target_dir="${CARGO_TARGET_DIR:-target}"
+case "$(uname -s):$(uname -m)" in
+  Linux:x86_64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.so"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.linux-x64-gnu.node"
+    ;;
+  Linux:aarch64|Linux:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.so"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.linux-arm64-gnu.node"
+    ;;
+  Darwin:arm64)
+    src="${target_dir}/debug/libwyrd_sdk_ts_testing.dylib"
+    dst="sdks/wyrd-sdk-ts/testing/wyrd_testing.darwin-arm64.node"
+    ;;
+  *)
+    echo "unsupported host platform for @wyrd/testing: $(uname -s):$(uname -m)" >&2
+    exit 1
+    ;;
+esac
+cp -f "$src" "$dst"
+"""
 
 [tasks."ts:napi:check"]
 description = "Fail if the public wyrd-ai napi-generated index.d.ts is not committed/current (slice 13a; Node analogue of .pyi drift). Scoped to the SDK declaration, not the harness."

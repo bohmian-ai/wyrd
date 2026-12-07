@@ -28,6 +28,15 @@ static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
 const PLATFORM_LOGIN: &str = "wyrd_platform";
 /// Per-database setup a DBA performs for a two-login deployment.
 const DATABASE_SETUP: &str = include_str!("../../../../scripts/postgres/test-database-setup.sql");
+/// Pre-migrated template database cloned by [`TestDatabase::create`].
+///
+/// Created lazily once per Postgres server under [`TEST_TEMPLATE_LOCK_KEY`] so
+/// concurrent test processes share one migration run while keeping every test's
+/// ephemeral database completely isolated.
+const TEST_TEMPLATE_DATABASE: &str = "wyrd_test_template";
+/// Session advisory lock key (`"wyrdtmpl"` in ASCII) serializing lazy creation
+/// and `CREATE DATABASE ... TEMPLATE` clones of [`TEST_TEMPLATE_DATABASE`].
+const TEST_TEMPLATE_LOCK_KEY: i64 = 0x7779_7264_746d_706c;
 
 /// Return the bound tenant's Active human connection binding, seeding a public
 /// Active connection when the tenant has none.
@@ -462,16 +471,163 @@ struct TestDbHandles {
 }
 
 impl TestDatabase {
-    /// Creates an isolated database and applies migrations through the
-    /// platform login, exactly as `wyrd-server migrate` does for a deployment.
+    /// Creates an isolated, migrated database by cloning
+    /// [`TEST_TEMPLATE_DATABASE`].
+    ///
+    /// The template database is lazily created, granted with
+    /// [`DATABASE_SETUP`], and migrated through the platform login once per
+    /// Postgres server under [`TEST_TEMPLATE_LOCK_KEY`], then cloned via
+    /// `CREATE DATABASE ... TEMPLATE` while holding the same session lock so
+    /// concurrent test processes never race on template initialization or
+    /// Postgres's exclusive template-copy check.
     ///
     /// # Errors
-    /// Returns [`SqlError`] when the admin DSN is missing or invalid, the
-    /// database cannot be created, or migrations fail.
+    /// Returns [`SqlError`] when the admin DSN is missing or invalid, template
+    /// initialization or migration fails, or cloning the ephemeral database
+    /// fails.
     async fn create() -> Result<Self, SqlError> {
-        let test_db = Self::create_empty().await?;
-        test_db.migrate().await?;
-        Ok(test_db)
+        let admin_dsn = test_database_admin_dsn("wyrd")?;
+        let name = unique_database_name();
+        let admin_pool = build_pool(admin_dsn.expose_secret(), PoolConfig::migrator_defaults())
+            .await
+            .map_err(SqlError::Connect)?;
+        let created = Self::clone_from_template(&admin_pool, &admin_dsn, &name).await;
+        admin_pool.close().await;
+        created?;
+        Ok(Self {
+            name,
+            admin_dsn,
+            owned: true,
+        })
+    }
+
+    /// Acquire [`TEST_TEMPLATE_LOCK_KEY`] on one admin session, lazily
+    /// initialize [`TEST_TEMPLATE_DATABASE`] if absent, and clone it into
+    /// `name`.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when acquiring the admin connection or advisory
+    /// lock fails, template setup or migration fails, or `CREATE DATABASE`
+    /// fails.
+    async fn clone_from_template(
+        admin_pool: &PgPool,
+        admin_dsn: &SecretString,
+        name: &str,
+    ) -> Result<(), SqlError> {
+        let mut conn = admin_pool.acquire().await.map_err(SqlError::from)?;
+        sqlx::query("SELECT pg_advisory_lock($1)")
+            .bind(TEST_TEMPLATE_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(SqlError::from)?;
+
+        let result: Result<(), SqlError> = async {
+            let template_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_database WHERE datname = $1)")
+                    .bind(TEST_TEMPLATE_DATABASE)
+                    .fetch_one(&mut *conn)
+                    .await
+                    .map_err(SqlError::from)?;
+
+            if !template_exists {
+                Self::initialize_template(&mut conn, admin_dsn).await?;
+            }
+
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE DATABASE {name} OWNER {PLATFORM_LOGIN} TEMPLATE {TEST_TEMPLATE_DATABASE}"
+            )))
+            .execute(&mut *conn)
+            .await
+            .map_err(SqlError::from)?;
+            Ok(())
+        }
+        .await;
+
+        let unlock_result = sqlx::query("SELECT pg_advisory_unlock($1)")
+            .bind(TEST_TEMPLATE_LOCK_KEY)
+            .execute(&mut *conn)
+            .await
+            .map_err(SqlError::from);
+        drop(conn);
+
+        result?;
+        unlock_result.map(|_| ())
+    }
+
+    /// Create [`TEST_TEMPLATE_DATABASE`], apply [`DATABASE_SETUP`], and run
+    /// Wyrd and Vala migrations through the platform login.
+    ///
+    /// Caller must hold [`TEST_TEMPLATE_LOCK_KEY`] on `conn`. Every connection
+    /// opened against [`TEST_TEMPLATE_DATABASE`] is closed and confirmed absent
+    /// from `pg_stat_activity` before returning so Postgres allows
+    /// `CREATE DATABASE ... TEMPLATE`. If setup or migration fails partway
+    /// through, the partially initialized template is dropped so later callers
+    /// retry cleanly.
+    ///
+    /// # Errors
+    /// Returns [`SqlError`] when template creation, setup, migration, or
+    /// backend drain fails.
+    async fn initialize_template(
+        conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+        admin_dsn: &SecretString,
+    ) -> Result<(), SqlError> {
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE DATABASE {TEST_TEMPLATE_DATABASE} OWNER {PLATFORM_LOGIN}"
+        )))
+        .execute(&mut **conn)
+        .await
+        .map_err(SqlError::from)?;
+
+        let template = Self {
+            name: TEST_TEMPLATE_DATABASE.to_owned(),
+            admin_dsn: admin_dsn.clone(),
+            owned: false,
+        };
+
+        let setup_and_migrate = async {
+            let superuser = template.superuser_pool().await?;
+            let setup = sqlx::raw_sql(DATABASE_SETUP)
+                .execute(&superuser)
+                .await
+                .map_err(SqlError::from);
+            superuser.close().await;
+            setup?;
+            template.migrate().await
+        }
+        .await;
+
+        if let Err(error) = setup_and_migrate {
+            let _ = sqlx::query(AssertSqlSafe(format!(
+                "DROP DATABASE IF EXISTS {TEST_TEMPLATE_DATABASE} WITH (FORCE)"
+            )))
+            .execute(&mut **conn)
+            .await;
+            return Err(error);
+        }
+
+        for _ in 0..50 {
+            let has_backends: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                     SELECT 1
+                       FROM pg_stat_activity
+                      WHERE datname = $1
+                        AND pid <> pg_backend_pid()
+                 )",
+            )
+            .bind(TEST_TEMPLATE_DATABASE)
+            .fetch_one(&mut **conn)
+            .await
+            .map_err(SqlError::from)?;
+            if !has_backends {
+                break;
+            }
+            sqlx::query("SELECT pg_sleep(0.01)")
+                .execute(&mut **conn)
+                .await
+                .map_err(SqlError::from)?;
+        }
+
+        Ok(())
     }
 
     /// Creates an isolated database owned by [`PLATFORM_LOGIN`] and performs
@@ -556,7 +712,7 @@ impl TestDatabase {
     /// cannot be acquired or released, or either migration set fails.
     async fn migrate(&self) -> Result<(), SqlError> {
         let owner = self.owner_pool().await?;
-        let result = async {
+        let result: Result<(), SqlError> = async {
             let mut lease = OperatorPool::from(owner.clone())
                 .migration_lease(MIGRATION_LEASE_WAIT)
                 .await?;

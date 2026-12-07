@@ -5,8 +5,26 @@ description: "Use this repo-level skill when building, editing, debugging, styli
 
 # Wyrd UI
 
-Use this skill before touching anything under `crates/wyrd/wyrd-server/wyrd-ui/`.
-When sources disagree, follow the first that applies:
+Use this skill before touching anything under `crates/wyrd/wyrd-server/wyrd-ui/` or `crates/wyrd/wyrd-server/wyrd-ui-react/`.
+
+## React Sibling (`crates/wyrd/wyrd-server/wyrd-ui-react/`) — Phase 0 Design-System Authority
+
+When working in `crates/wyrd/wyrd-server/wyrd-ui-react/`, the Svelte styling rules below (`.app-control`, Familjen Grotesk / Fragment Mono, "No UI component library", raw Svelte `.css` sheets) **DO NOT APPLY**. The approved React design system is anchored in `060713eadb`:
+
+- **Visual & component authority**: `app/app.css`, `app/components/ui/primitives.tsx`, and the approved Phase 0 routes (`tenant-home.tsx`, `tenant-observe.tsx`, `tenant-verify.tsx`, `VerificationExecution.tsx`, `FilePreview.tsx`).
+- **Stack**: React 19 + React Router v7 + **Tailwind v4** utilities using Wyrd CSS variables (`bg-[var(--bg)]`, `border-[var(--border)]`, `text-[var(--ink)]`, etc.), **Radix UI primitives** (`Dialog`, `Drawer`/Sheet, `Select`, `Popover`) wrapped in `app/components/ui/primitives.tsx`, **Inter** (`--font-sans`) + **JetBrains Mono** (`--font-mono`), `2px` radius (`rounded-[2px]`), **Apache ECharts**, **TanStack Table**, **`@xyflow/react` + `@dagrejs/dagre`**, **`react-markdown` + `remark-gfm`**, and **Shiki `<Code>`**.
+- **Strict prohibitions in `wyrd-ui-react`**:
+  - **NEVER** import Svelte stylesheets (e.g. `$lib/console.css`, `wyrd-ui/src/.../*.css`) or port legacy Svelte CSS files (`cards.css`, `repositories.css`, `console.css`, `settings.css`, `rum.css`) into `wyrd-ui-react`.
+  - **NEVER** treat Svelte `.svelte` files as a visual/layout template — use Svelte files ONLY as a behavioral, data-contract, URL-state, and server-action reference.
+  - **NEVER** use raw hex colors in components; always use `var(--token)` via Tailwind utilities or theme CSS variables.
+  - **ALWAYS** compose new pages and drawers from `app/components/ui/primitives.tsx` (`Button`, `Badge`, `Drawer`, `Modal`, `PageHeader`, `Section`, `Input`, `Select`, `Notice`, `EmptyState`, `Tabs`, `Crumbs`, `RecordTable`) so every route shares one cohesive Phase 0 visual language in both Dark and Light modes.
+- **Verification**: Every React UI slice MUST pass `pnpm check && pnpm build`, live Playwright visual verification at `1440×900` in **both Dark and Light modes** (0 `pageerror` / 0 `console.error`, every PNG inspected), and an independent Codex read-only audit against `implementation_plan.md` + Phase 0 React components before moving to the next slice.
+
+---
+
+## Svelte Host (`crates/wyrd/wyrd-server/wyrd-ui/`) — Legacy Rules
+
+When sources disagree for legacy `wyrd-ui/`, follow the first that applies:
 
 1. the user's instructions;
 2. for a page or component a change packet builds, that change's approved mock in

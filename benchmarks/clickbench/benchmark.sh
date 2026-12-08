@@ -363,12 +363,16 @@ PY
 
 main() {
   local cli_args=()
+  local debug_mode=0
   local arg
   for arg in "$@"; do
     case "$arg" in
       -h | --help)
         usage
         exit 0
+        ;;
+      --debug)
+        debug_mode=1
         ;;
       --)
         ;;
@@ -377,6 +381,21 @@ main() {
         ;;
     esac
   done
+
+  if is_truthy "${WYRD_CLICKBENCH_AUTO_BUILD:-0}"; then
+    if [[ "$debug_mode" -eq 1 ]]; then
+      mise run bench:build:debug
+      export WYRD_SERVER_BIN="${REPO_ROOT}/target/debug/wyrd-server"
+      export WYRD_CAPACITY_BIN="${REPO_ROOT}/target/debug/capacity"
+    else
+      mise run bench:build
+      export WYRD_SERVER_BIN="${REPO_ROOT}/target/profiling/dist/wyrd-server"
+      export WYRD_CAPACITY_BIN="${REPO_ROOT}/target/profiling/dist/capacity"
+    fi
+  elif [[ "$debug_mode" -eq 1 ]]; then
+    export WYRD_SERVER_BIN="${WYRD_SERVER_BIN:-${REPO_ROOT}/target/debug/wyrd-server}"
+    export WYRD_CAPACITY_BIN="${WYRD_CAPACITY_BIN:-${REPO_ROOT}/target/debug/capacity}"
+  fi
 
   resolve_binaries
 

@@ -614,55 +614,13 @@ run = "scripts/benchmarks/l1.sh bifrost-reads"
 
 [tasks."benchmark:bifrost:clickbench"]
 description = "Standardized ClickHouse ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on the standard 16 vCPU / 32 GiB wyrd-server pod under a fresh repository PostgreSQL. Pass `-- --debug` to build and run fast debug binaries (`bench:build:debug`) instead of dist/LTO (`bench:build`). Flags: `-- --debug`, `-- --files <1..=100>` (default 100; use 1 for a ~1M-row smoke), `-- --queries 0,20,42`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify` (cross-checks outputs against local DataFusion), `-- --tuned`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile [cpu|heap|both]`, `-- --allow-dirty`. Opt-in benchmark; part of no gate, CI or verify lane."
-shell = "bash -c"
-env = { WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
-run = """
-debug_mode=0
-args=()
-for arg in "$@"; do
-  if [ "$arg" = "--debug" ]; then
-    debug_mode=1
-  else
-    args+=("$arg")
-  fi
-done
-if [ "$debug_mode" -eq 1 ]; then
-  mise run bench:build:debug
-  export WYRD_SERVER_BIN="target/debug/wyrd-server"
-  export WYRD_CAPACITY_BIN="target/debug/capacity"
-else
-  mise run bench:build
-  export WYRD_SERVER_BIN="target/profiling/dist/wyrd-server"
-  export WYRD_CAPACITY_BIN="target/profiling/dist/capacity"
-fi
-exec benchmarks/clickbench/benchmark.sh "${args[@]}"
-"""
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
+run = "benchmarks/clickbench/benchmark.sh"
 
 [tasks."benchmark:bifrost:clickbench:32c64g"]
 description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on a 32 vCPU / 64 GiB wyrd-server pod (emulating c6a.8xlarge). Accepts `-- --debug` and the exact same flags as benchmark:bifrost:clickbench. Opt-in benchmark; part of no gate, CI or verify lane."
-shell = "bash -c"
-env = { WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
-run = """
-debug_mode=0
-args=()
-for arg in "$@"; do
-  if [ "$arg" = "--debug" ]; then
-    debug_mode=1
-  else
-    args+=("$arg")
-  fi
-done
-if [ "$debug_mode" -eq 1 ]; then
-  mise run bench:build:debug
-  export WYRD_SERVER_BIN="target/debug/wyrd-server"
-  export WYRD_CAPACITY_BIN="target/debug/capacity"
-else
-  mise run bench:build
-  export WYRD_SERVER_BIN="target/profiling/dist/wyrd-server"
-  export WYRD_CAPACITY_BIN="target/profiling/dist/capacity"
-fi
-exec benchmarks/clickbench/benchmark.sh "${args[@]}"
-"""
+env = { WYRD_CLICKBENCH_AUTO_BUILD = "1", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
+run = "benchmarks/clickbench/benchmark.sh"
 
 [tasks."test:benchmark:l1"]
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."

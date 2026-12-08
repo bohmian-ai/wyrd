@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
 use arrow::compute::take;
-use datafusion::execution::memory_pool::MemoryPool;
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 use iceberg::spec::{DataFile, DataFileBuilder};
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use sha2::{Digest as _, Sha256};
@@ -244,11 +244,82 @@ struct StreamingSealer {
     handle: std::thread::JoinHandle<SealerOutcome>,
 }
 
+/// RAII guard that immediately signals cancellation to sibling workers and
+/// the parent request token if a background worker exits with `Err` or unwinds
+/// via panic.
+struct WorkerCancelOnAbnormalExit {
+    /// Parent request cancellation token signalled on error or panic.
+    parent_cancel: CancellationToken,
+    /// Optional shared merge-worker atomic cancellation flag.
+    worker_cancel: Option<Arc<AtomicBool>>,
+    /// Set to `true` only when the worker completes normally with `Ok`.
+    completed_ok: bool,
+}
+
+impl Drop for WorkerCancelOnAbnormalExit {
+    fn drop(&mut self) {
+        if !self.completed_ok {
+            if let Some(flag) = &self.worker_cancel {
+                flag.store(true, Ordering::Release);
+            }
+            self.parent_cancel.cancel();
+        }
+    }
+}
+
+/// Bridges an async [`CancellationToken`] into a lock-free [`AtomicBool`]
+/// polled by synchronous merge loops so external cancellation wakes blocked
+/// worker joins promptly.
+struct CancelBridge {
+    /// Shared flag flipped to `true` when the parent token cancels.
+    flag: Arc<AtomicBool>,
+    /// Background watcher aborted when the guarded scope exits.
+    watcher: tokio::task::JoinHandle<()>,
+}
+
+impl CancelBridge {
+    /// Spawns a cancellation watcher on `runtime` propagating `token` into
+    /// `flag`.
+    fn new(token: CancellationToken, runtime: &tokio::runtime::Handle) -> Self {
+        let flag = Arc::new(AtomicBool::new(token.is_cancelled()));
+        let flag_writer = Arc::clone(&flag);
+        let watcher = runtime.spawn(async move {
+            token.cancelled().await;
+            flag_writer.store(true, Ordering::Release);
+        });
+        Self { flag, watcher }
+    }
+
+    /// Spawns a cancellation watcher on `runtime` forwarding `token` into an
+    /// existing `flag`.
+    fn attach(
+        token: CancellationToken,
+        flag: Arc<AtomicBool>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Self {
+        if token.is_cancelled() {
+            flag.store(true, Ordering::Release);
+        }
+        let flag_writer = Arc::clone(&flag);
+        let watcher = runtime.spawn(async move {
+            token.cancelled().await;
+            flag_writer.store(true, Ordering::Release);
+        });
+        Self { flag, watcher }
+    }
+}
+
+impl Drop for CancelBridge {
+    fn drop(&mut self) {
+        self.watcher.abort();
+    }
+}
+
 /// Spawns one background [`StreamingSealer`] worker for `(partition, ordinal)`.
 ///
 /// Each [`ReservedBatch`] sent over the sealer channel retains its
-/// [`MemoryPool`](datafusion::execution::memory_pool::MemoryPool) reservation
-/// until the sealer thread finishes encoding it and drops it.
+/// [`MemoryPool`] reservation until the sealer thread finishes encoding it and
+/// drops it.
 ///
 /// # Errors
 ///
@@ -282,6 +353,15 @@ fn spawn_streaming_sealer(
                     });
                 }
             };
+            // Arm abnormal-exit cancellation only AFTER `open_partition_writer`
+            // succeeds so recoverable `CapacityExceeded` backpressure during
+            // `open_with_pool` (handled by draining `sealing_handles`) never
+            // cancels `params.cancel`.
+            let mut abnormal_guard = WorkerCancelOnAbnormalExit {
+                parent_cancel: params.cancel.clone(),
+                worker_cancel: None,
+                completed_ok: false,
+            };
             while let Ok(reserved) = rx.recv() {
                 if params.cancel.is_cancelled() {
                     return Err(BulkIngestError::ShuttingDown);
@@ -303,6 +383,7 @@ fn spawn_streaming_sealer(
                 return Err(BulkIngestError::ShuttingDown);
             }
             let (data_file, file_size) = seal_partition_writer(&params, &partition, open_writer)?;
+            abnormal_guard.completed_ok = true;
             Ok((partition, ordinal, data_file, file_size))
         })
         .map_err(|error| BulkIngestError::Internal {
@@ -341,16 +422,34 @@ struct MergeWorkerGuard {
     cancel: Arc<AtomicBool>,
     /// Parent request cancellation token also cancelled on abnormal teardown.
     parent_cancel: CancellationToken,
+    /// Optional async-to-atomic bridge propagating external cancellation while
+    /// `join_oldest` is blocked.
+    _cancel_bridge: Option<CancelBridge>,
     /// In-flight parallel merge worker handles not yet harvested.
     handles: Vec<std::thread::JoinHandle<MergeSealerOutcome>>,
 }
 
 impl MergeWorkerGuard {
     /// Creates an empty [`MergeWorkerGuard`] bound to `parent_cancel`.
+    #[cfg(test)]
     fn new(parent_cancel: CancellationToken) -> Self {
         Self {
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::new(AtomicBool::new(parent_cancel.is_cancelled())),
             parent_cancel,
+            _cancel_bridge: None,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Creates an empty [`MergeWorkerGuard`] bound to `parent_cancel` with an
+    /// active runtime bridge so external cancellation flips `cancel` promptly.
+    fn with_runtime(parent_cancel: CancellationToken, runtime: &tokio::runtime::Handle) -> Self {
+        let cancel = Arc::new(AtomicBool::new(parent_cancel.is_cancelled()));
+        let bridge = CancelBridge::attach(parent_cancel.clone(), Arc::clone(&cancel), runtime);
+        Self {
+            cancel,
+            parent_cancel,
+            _cancel_bridge: Some(bridge),
             handles: Vec::new(),
         }
     }
@@ -457,6 +556,11 @@ fn spawn_parallel_merge_sealer(
     std::thread::Builder::new()
         .name(format!("bifrost-merge-sealer-{ordinal}"))
         .spawn(move || {
+            let mut abnormal_guard = WorkerCancelOnAbnormalExit {
+                parent_cancel: params.cancel.clone(),
+                worker_cancel: Some(Arc::clone(&worker_cancel)),
+                completed_ok: false,
+            };
             let mut open_writer: Option<OpenPartitionWriter> = None;
             merge_key_range(
                 &runs,
@@ -499,12 +603,14 @@ fn spawn_parallel_merge_sealer(
                 },
             )?;
             let Some(writer) = open_writer else {
+                abnormal_guard.completed_ok = true;
                 return Ok(None);
             };
             if worker_cancel.load(Ordering::Acquire) || params.cancel.is_cancelled() {
                 return Err(BulkIngestError::ShuttingDown);
             }
             let (data_file, file_size) = seal_partition_writer(&params, &partition, writer)?;
+            abnormal_guard.completed_ok = true;
             Ok(Some((partition, ordinal, data_file, file_size)))
         })
         .map_err(|error| BulkIngestError::Internal {
@@ -743,14 +849,17 @@ impl BulkWriterState {
                     continue;
                 }
                 if let Some(boundary) = pending_roll_boundary.as_ref() {
-                    let split_idx =
-                        spec.first_row_strictly_greater_than(&current.batch, boundary)?;
+                    let split_idx = spec.first_row_strictly_greater_than(
+                        &current.batch,
+                        boundary,
+                        &self.params.memory_pool,
+                    )?;
                     if split_idx == 0 {
                         // Every row in `current` is strictly greater than
                         // `boundary`; safe to retire the current file now.
                         self.retire_streaming_sealer(partition)?;
                         pending_roll_boundary = None;
-                        let last_key = spec.last_key(&current.batch)?;
+                        let last_key = spec.last_key(&current.batch, &self.params.memory_pool)?;
                         if self.send_to_partition_sealer(partition, current)? {
                             pending_roll_boundary = last_key;
                         }
@@ -766,13 +875,13 @@ impl BulkWriterState {
                         let _ = self.send_to_partition_sealer(partition, head)?;
                         self.retire_streaming_sealer(partition)?;
                         pending_roll_boundary = None;
-                        let tail_last_key = spec.last_key(&tail.batch)?;
+                        let tail_last_key = spec.last_key(&tail.batch, &self.params.memory_pool)?;
                         if self.send_to_partition_sealer(partition, tail)? {
                             pending_roll_boundary = tail_last_key;
                         }
                     }
                 } else {
-                    let last_key = spec.last_key(&current.batch)?;
+                    let last_key = spec.last_key(&current.batch, &self.params.memory_pool)?;
                     if self.send_to_partition_sealer(partition, current)? {
                         pending_roll_boundary = last_key;
                     }
@@ -863,45 +972,27 @@ impl BulkWriterState {
         )?;
         drop(reserved);
 
-        let needs_partition_copy_ws = !(self.params.definition.layout.time_column()
-            == wyrd_spec::vala::WYRD_INGESTED_AT
-            && self.params.definition.layout.partition_by().len() == 1);
-        let partition_ws = if needs_partition_copy_ws {
-            let take_bound = batch_buffer_bytes(&stamped)
-                .saturating_add(num_rows.saturating_mul(std::mem::size_of::<u32>()));
-            Some(reserve_pool_bytes(
-                &self.params.memory_pool,
-                "bifrost-bulk-writer-partition",
-                take_bound,
-            )?)
-        } else {
-            None
-        };
-
-        let raw_slices = split_batch_by_physical_partition(&stamped, &self.params.definition)?;
+        let PartitionedBatches {
+            slices: raw_slices,
+            workspace: partition_ws,
+        } = split_batch_by_physical_partition(
+            &stamped,
+            &self.params.definition,
+            &self.params.memory_pool,
+        )?;
         drop(stamped);
 
-        // Govern every retained partition slice (zero-copy single-partition
-        // slices reuse their existing backing charges without re-charging).
-        let mut reserved_slices = Vec::with_capacity(raw_slices.len());
-        let mut remaining_ws = partition_ws;
-        for (partition, slice) in raw_slices {
-            let slice_reserved = match remaining_ws.take() {
-                Some(ws) => ReservedBatch::try_new_from_workspace(
-                    slice,
-                    &self.params.memory_pool,
-                    "bifrost-bulk-writer-slice",
-                    ws,
-                )?,
-                None => ReservedBatch::try_new(
-                    slice,
-                    &self.params.memory_pool,
-                    "bifrost-bulk-writer-slice",
-                )?,
-            };
-            reserved_slices.push((partition, slice_reserved));
-        }
-        drop(remaining_ws);
+        // Govern ALL materialized partition siblings together from `partition_ws`
+        // before releasing any unused workspace balance.
+        let (partitions, raw_batches): (Vec<_>, Vec<_>) = raw_slices.into_iter().unzip();
+        let governed_batches = ReservedBatch::try_new_vec_from_workspace(
+            raw_batches,
+            &self.params.memory_pool,
+            "bifrost-bulk-writer-slice",
+            partition_ws,
+        )?;
+        let reserved_slices: Vec<(PhysicalPartition, ReservedBatch)> =
+            partitions.into_iter().zip(governed_batches).collect();
 
         let active_sort = requires_active_sort(&self.params.definition);
         for (partition, slice) in reserved_slices {
@@ -956,13 +1047,14 @@ impl BulkWriterState {
     /// [`BulkIngestError::Internal`] when sorting or sealing fails.
     fn finish(mut self) -> Result<BulkWriteOutput, BulkIngestError> {
         let sort_buffers = std::mem::take(&mut self.sort_buffers);
-        let plan_cancel = AtomicBool::new(false);
+        let plan_cancel_bridge =
+            CancelBridge::new(self.params.cancel.clone(), &self.params.runtime);
         for (partition, buffer) in sort_buffers {
             if self.params.cancel.is_cancelled() {
-                plan_cancel.store(true, Ordering::Release);
+                plan_cancel_bridge.flag.store(true, Ordering::Release);
                 return Err(BulkIngestError::ShuttingDown);
             }
-            match buffer.into_finish_plan(self.sealer_limit, &plan_cancel)? {
+            match buffer.into_finish_plan(self.sealer_limit, &plan_cancel_bridge.flag)? {
                 PartitionFinishPlan::Direct { spec, batches } => {
                     self.write_direct_sorted_batches(&partition, &spec, batches)?;
                 }
@@ -974,7 +1066,10 @@ impl BulkWriterState {
                 } => {
                     self.retire_streaming_sealer(&partition)?;
 
-                    let mut merge_guard = MergeWorkerGuard::new(self.params.cancel.clone());
+                    let mut merge_guard = MergeWorkerGuard::with_runtime(
+                        self.params.cancel.clone(),
+                        &self.params.runtime,
+                    );
                     for shard in shards {
                         if self.params.cancel.is_cancelled() {
                             merge_guard.cancel_and_join_all();
@@ -1097,21 +1192,38 @@ pub(crate) fn run_bulk_writer(
     state.finish()
 }
 
-/// Splits `batch` into one sub-batch per distinct [`PhysicalPartition`].
+/// Materialized per-partition slices paired with the pre-reserved workspace
+/// that backs their transfer into governed [`ReservedBatch`] siblings.
+struct PartitionedBatches {
+    /// Partition-tagged `RecordBatch` slices ready for shared workspace transfer.
+    slices: Vec<(PhysicalPartition, RecordBatch)>,
+    /// Pre-reserved workspace covering `take` output allocations when copies
+    /// were materialized.
+    workspace: Option<MemoryReservation>,
+}
+
+/// Splits `batch` into one sub-batch per distinct [`PhysicalPartition`],
+/// reserving row-index scratch and multi-partition `take` output workspace
+/// from `memory_pool` prior to allocating sibling partition batches.
 ///
 /// Fast-paths single-partition batches with zero row copying.
 ///
 /// # Errors
 ///
-/// Returns [`BulkIngestError::InvalidStream`] when any row has a null or
-/// out-of-range partition key, or [`BulkIngestError::Internal`] on Arrow take
-/// failure.
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+/// partition scratch or output reservations, [`BulkIngestError::InvalidStream`]
+/// when any row has a null or out-of-range partition key, or
+/// [`BulkIngestError::Internal`] on Arrow `take` failure.
 fn split_batch_by_physical_partition(
     batch: &RecordBatch,
     definition: &TableDefinition,
-) -> Result<Vec<(PhysicalPartition, RecordBatch)>, BulkIngestError> {
+    memory_pool: &Arc<dyn MemoryPool>,
+) -> Result<PartitionedBatches, BulkIngestError> {
     if batch.num_rows() == 0 {
-        return Ok(Vec::new());
+        return Ok(PartitionedBatches {
+            slices: Vec::new(),
+            workspace: None,
+        });
     }
     // O(1) fast path when the table partitions solely by the server-stamped
     // constant `wyrd_ingested_at` column: every row in the batch shares row 0's
@@ -1131,8 +1243,20 @@ fn split_batch_by_physical_partition(
             .ok_or_else(|| BulkIngestError::InvalidStream {
                 detail: "null or out-of-range partition timestamp in Arrow IPC batch".to_owned(),
             })?;
-        return Ok(vec![(partition, batch.clone())]);
+        return Ok(PartitionedBatches {
+            slices: vec![(partition, batch.clone())],
+            workspace: None,
+        });
     }
+
+    let num_rows = batch.num_rows();
+    let index_scratch_bytes = num_rows.saturating_mul(std::mem::size_of::<u32>());
+    let partition_ws = reserve_pool_bytes(
+        memory_pool,
+        "bifrost-bulk-writer-partition",
+        index_scratch_bytes,
+    )?;
+
     let row_parts = definition.partition_scheme.rows(batch).map_err(|error| {
         BulkIngestError::InvalidStream {
             detail: format!("partition column evaluation failed: {error}"),
@@ -1156,7 +1280,25 @@ fn split_batch_by_physical_partition(
             .into_iter()
             .next()
             .expect("single-element map has one entry");
-        return Ok(vec![(partition, batch.clone())]);
+        return Ok(PartitionedBatches {
+            slices: vec![(partition, batch.clone())],
+            workspace: Some(partition_ws),
+        });
+    }
+
+    // Reserve conservative output bytes across ALL materialized sibling
+    // partitions + per-partition buffer alignment/offset overhead + `take`
+    // index scratch BEFORE allocating any sibling batch.
+    let per_part_overhead = batch.num_columns().saturating_mul(64).saturating_add(64);
+    let take_bound = batch_buffer_bytes(batch)
+        .saturating_add(groups.len().saturating_mul(per_part_overhead))
+        .saturating_add(index_scratch_bytes);
+    if take_bound > partition_ws.size() {
+        partition_ws
+            .try_grow(take_bound - partition_ws.size())
+            .map_err(|error| BulkIngestError::CapacityExceeded {
+                detail: format!("bifrost-bulk-writer-partition memory limit reached: {error}"),
+            })?;
     }
 
     let mut slices = Vec::with_capacity(groups.len());
@@ -1177,7 +1319,10 @@ fn split_batch_by_physical_partition(
         })?;
         slices.push((partition, sub_batch));
     }
-    Ok(slices)
+    Ok(PartitionedBatches {
+        slices,
+        workspace: Some(partition_ws),
+    })
 }
 
 /// Opens a new [`OpenPartitionWriter`] streaming directly to object storage via
@@ -1949,10 +2094,10 @@ mod tests {
 
         #[derive(Clone, Copy)]
         enum WorkerAction {
-            PauseThenSucceed,
-            PauseForCancel,
-            PauseThenError,
-            PauseThenPanic,
+            Succeed,
+            WaitForCancel,
+            Fail,
+            Panic,
         }
 
         struct GatedState {
@@ -2016,7 +2161,7 @@ mod tests {
                 self.state.entered_count.fetch_add(1, Ordering::AcqRel);
                 self.state.entered.notify_waiters();
                 match self.action {
-                    WorkerAction::PauseThenSucceed => {
+                    WorkerAction::Succeed => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             self.state.gate.notified(),
@@ -2024,7 +2169,7 @@ mod tests {
                         .await;
                         self.inner.complete().await
                     }
-                    WorkerAction::PauseForCancel => {
+                    WorkerAction::WaitForCancel => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             self.state.cancel.cancelled(),
@@ -2035,7 +2180,7 @@ mod tests {
                             source: "cancelled during multipart complete".into(),
                         })
                     }
-                    WorkerAction::PauseThenError => {
+                    WorkerAction::Fail => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             self.state.gate.notified(),
@@ -2046,7 +2191,7 @@ mod tests {
                             source: "injected worker upload error".into(),
                         })
                     }
-                    WorkerAction::PauseThenPanic => {
+                    WorkerAction::Panic => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             self.state.gate.notified(),
@@ -2078,18 +2223,14 @@ mod tests {
                 location: &ObjPath,
                 opts: PutMultipartOptions,
             ) -> object_store::Result<Box<dyn MultipartUpload>> {
-                let inner = self
-                    .state
-                    .inner
-                    .put_multipart_opts(location, opts)
-                    .await?;
+                let inner = self.state.inner.put_multipart_opts(location, opts).await?;
                 let action = {
                     let loc = location.to_string();
                     let rules = self.state.action_by_ordinal.lock().expect("action lock");
                     rules
                         .iter()
                         .find(|(needle, _)| loc.contains(needle))
-                        .map_or(WorkerAction::PauseThenSucceed, |(_, act)| *act)
+                        .map_or(WorkerAction::Succeed, |(_, act)| *act)
                 };
                 self.state.active_uploads.fetch_add(1, Ordering::AcqRel);
                 Ok(Box::new(GatedUpload {
@@ -2168,10 +2309,10 @@ mod tests {
 
         // Part 1: StreamingSealer controls (success, cancellation, error, panic).
         for (name, action, expect_ok) in [
-            ("sealer-success", WorkerAction::PauseThenSucceed, true),
-            ("sealer-cancel", WorkerAction::PauseForCancel, false),
-            ("sealer-error", WorkerAction::PauseThenError, false),
-            ("sealer-panic", WorkerAction::PauseThenPanic, false),
+            ("sealer-success", WorkerAction::Succeed, true),
+            ("sealer-cancel", WorkerAction::WaitForCancel, false),
+            ("sealer-error", WorkerAction::Fail, false),
+            ("sealer-panic", WorkerAction::Panic, false),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let base_store: Arc<dyn ObjectStore> = Arc::new(
@@ -2221,14 +2362,14 @@ mod tests {
                 vec![
                     Arc::new(arrow::array::Int64Array::from(vec![1_i64; 256])),
                     Arc::new(arrow::array::StringArray::from(vec![
-                        "worker-check".to_owned();
+                        "worker-check"
+                            .to_owned();
                         256
                     ])),
                 ],
             )
             .expect("build batch");
-            let reserved =
-                ReservedBatch::try_new(batch, &pool, "r3-worker-test").expect("reserve");
+            let reserved = ReservedBatch::try_new(batch, &pool, "r3-worker-test").expect("reserve");
             let (tx, rx) = mpsc::channel(4);
             tx.blocking_send(reserved).expect("send batch");
             drop(tx);
@@ -2261,10 +2402,10 @@ mod tests {
             }
 
             match action {
-                WorkerAction::PauseForCancel => cancel.cancel(),
-                WorkerAction::PauseThenSucceed
-                | WorkerAction::PauseThenError
-                | WorkerAction::PauseThenPanic => state.gate.notify_waiters(),
+                WorkerAction::WaitForCancel => cancel.cancel(),
+                WorkerAction::Succeed | WorkerAction::Fail | WorkerAction::Panic => {
+                    state.gate.notify_waiters();
+                }
             }
 
             let writer_result = writer_handle.join().expect("writer thread joins cleanly");
@@ -2303,8 +2444,8 @@ mod tests {
         // cancellation and Worker 1 errors or panics, Worker 1 must wake/cancel
         // Worker 0 and both must settle before returning or running cleanup.
         for (name, sibling_action) in [
-            ("merge-sibling-error", WorkerAction::PauseThenError),
-            ("merge-sibling-panic", WorkerAction::PauseThenPanic),
+            ("merge-sibling-error", WorkerAction::Fail),
+            ("merge-sibling-panic", WorkerAction::Panic),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let base_store: Arc<dyn ObjectStore> = Arc::new(
@@ -2316,7 +2457,7 @@ mod tests {
             let state = Arc::new(GatedState {
                 inner: Arc::clone(&base_store),
                 action_by_ordinal: Mutex::new(vec![
-                    ("/00000-".to_owned(), WorkerAction::PauseForCancel),
+                    ("/00000-".to_owned(), WorkerAction::WaitForCancel),
                     ("/00001-".to_owned(), sibling_action),
                 ]),
                 gate: Notify::new(),
@@ -2422,7 +2563,7 @@ mod tests {
 
             // Two disjoint shards [..500) and [500..) so both workers run concurrently.
             let boundary = spec
-                .last_key(&make_stamped_batch(&[500], 16))
+                .last_key(&make_stamped_batch(&[500], 16), &pool)
                 .expect("boundary")
                 .expect("non-empty");
             let shards = vec![
@@ -2436,7 +2577,7 @@ mod tests {
                 },
             ];
 
-            let mut guard = MergeWorkerGuard::new(cancel.clone());
+            let mut guard = MergeWorkerGuard::with_runtime(cancel.clone(), rt.handle());
             for (ord, shard) in shards.into_iter().enumerate() {
                 let handle = spawn_parallel_merge_sealer(ParallelMergeWorkerArgs {
                     params: Arc::clone(&params),
@@ -2469,7 +2610,9 @@ mod tests {
                 ));
             }
             if pool.reserved() == 0 {
-                failures.push(format!("{name}: pool.reserved() == 0 while merge workers paused"));
+                failures.push(format!(
+                    "{name}: pool.reserved() == 0 while merge workers paused"
+                ));
             }
 
             // Trigger Worker 1 to fail/panic while Worker 0 is waiting on cancel!
@@ -2507,7 +2650,10 @@ mod tests {
                 ));
             }
             if pool.reserved() != 0 {
-                failures.push(format!("{name}: pool.reserved() = {} after cleanup", pool.reserved()));
+                failures.push(format!(
+                    "{name}: pool.reserved() = {} after cleanup",
+                    pool.reserved()
+                ));
             }
         }
 

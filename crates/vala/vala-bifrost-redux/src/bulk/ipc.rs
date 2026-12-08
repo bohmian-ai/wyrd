@@ -6,7 +6,7 @@
 //! batch memory from the shared [`MemoryPool`] before pushing into a bounded
 //! channel so backpressure propagates directly to the caller's TCP connection.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -83,43 +83,62 @@ impl AsRef<[u8]> for ChargedBufferOwner {
     }
 }
 
-/// Returns `Some(backing_bytes)` when `[ptr, ptr + len)` is already covered by
-/// a live [`ChargedAllocation`] in `registry`.
+/// Returns the underlying Arrow backing allocation `[base, end)` for `buf`,
+/// using [`Buffer::data_ptr`] and [`Buffer::capacity`] rather than the sliced
+/// view pointer [`Buffer::as_ptr`], or `None` when `buf` is empty or external.
+fn buffer_backing_range(buf: &Buffer) -> Option<(usize, usize)> {
+    if buf.is_empty() || buf.capacity() == 0 {
+        return None;
+    }
+    let base = buf.data_ptr().as_ptr() as usize;
+    let end = base.saturating_add(buf.capacity());
+    Some((base, end))
+}
+
+/// Returns `Some((reg_base, reg_end, charge))` when `[backing_base, backing_end)`
+/// lies within a live [`ChargedAllocation`] in `registry`, atomically upgrading
+/// its weak handle so concurrent drops cannot race with reuse.
 fn lookup_live_governed_range(
     registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
-    ptr: usize,
-    len: usize,
-) -> Option<(usize, usize)> {
-    let (&base, &(end, ref weak)) = registry.range(..=ptr).next_back()?;
-    if ptr.saturating_add(len) <= end && weak.strong_count() > 0 {
-        Some((base, end))
+    backing_base: usize,
+    backing_end: usize,
+) -> Option<(usize, usize, Arc<ChargedAllocation>)> {
+    let (&reg_base, &(reg_end, ref weak)) = registry.range(..=backing_base).next_back()?;
+    if backing_end <= reg_end {
+        let charge = weak.upgrade()?;
+        Some((reg_base, reg_end, charge))
     } else {
         None
     }
 }
 
-/// Collects every non-empty ungoverned Arrow [`Buffer`] backing allocation in
-/// `data`, deduplicated by backing allocation exclusive end address
-/// (`ptr + capacity`).
+/// Collects every non-empty Arrow [`Buffer`] backing allocation in `data`:
+/// ungoverned backing ranges go into `ungoverned`, while unwrapped views whose
+/// full backing `[base, end)` already matches a live [`ChargedAllocation`] go
+/// into `alias_charges` so they attach to the existing charge without
+/// double-charging.
 fn collect_ungoverned_allocs(
     data: &ArrayData,
-    groups: &mut BTreeMap<usize, usize>,
+    ungoverned: &mut BTreeSet<(usize, usize)>,
+    alias_charges: &mut HashMap<(usize, usize), Arc<ChargedAllocation>>,
     registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
 ) {
     let mut inspect_buf = |buf: &Buffer| {
-        if buf.is_empty() || buf.capacity() == 0 {
+        let Some((base, end)) = buffer_backing_range(buf) else {
+            return;
+        };
+        if let Some((reg_base, reg_end, charge)) = lookup_live_governed_range(registry, base, end) {
+            // When `buf`'s backing matches the registered `[reg_base, reg_end)`
+            // exactly, `buf` may be an unwrapped alias/view of the original
+            // allocation; pin `charge` onto it too so dropping an earlier view
+            // cannot drop the reservation early. Sub-ranges strictly inside
+            // `[reg_base, reg_end)` are already `ChargedBufferOwner` views.
+            if base == reg_base && end == reg_end {
+                alias_charges.entry((base, end)).or_insert(charge);
+            }
             return;
         }
-        let base = buf.as_ptr() as usize;
-        let len = buf.len();
-        if lookup_live_governed_range(registry, base, len).is_some() {
-            return;
-        }
-        let end = base.saturating_add(buf.capacity());
-        groups
-            .entry(end)
-            .and_modify(|min_base| *min_base = (*min_base).min(base))
-            .or_insert(base);
+        ungoverned.insert((base, end));
     };
 
     for buf in data.buffers() {
@@ -129,23 +148,27 @@ fn collect_ungoverned_allocs(
         inspect_buf(nulls.buffer());
     }
     for child in data.child_data() {
-        collect_ungoverned_allocs(child, groups, registry);
+        collect_ungoverned_allocs(child, ungoverned, alias_charges, registry);
     }
 }
 
 /// Rebuilds `data` through safe Arrow builders, replacing each newly governed
-/// [`Buffer`] with a zero-copy `Buffer::from(Bytes::from_owner(...))` view
-/// pinning its shared [`ChargedAllocation`].
+/// or newly aliased [`Buffer`] with a zero-copy
+/// `Buffer::from(Bytes::from_owner(...))` view pinning its shared
+/// [`ChargedAllocation`].
 fn rewrap_array_data(
     data: &ArrayData,
-    new_charges: &HashMap<usize, Arc<ChargedAllocation>>,
+    new_charges: &HashMap<(usize, usize), Arc<ChargedAllocation>>,
+    alias_charges: &HashMap<(usize, usize), Arc<ChargedAllocation>>,
 ) -> Result<ArrayData, BulkIngestError> {
     let wrap_buf = |buf: &Buffer| -> Buffer {
-        if buf.is_empty() || buf.capacity() == 0 {
+        let Some((base, end)) = buffer_backing_range(buf) else {
             return buf.clone();
-        }
-        let end = (buf.as_ptr() as usize).saturating_add(buf.capacity());
-        if let Some(charge) = new_charges.get(&end) {
+        };
+        let charge = new_charges
+            .get(&(base, end))
+            .or_else(|| alias_charges.get(&(base, end)));
+        if let Some(charge) = charge {
             let owner = ChargedBufferOwner {
                 _charge: Arc::clone(charge),
                 backing: buf.clone(),
@@ -163,7 +186,7 @@ fn rewrap_array_data(
     });
     let mut new_children = Vec::with_capacity(data.child_data().len());
     for child in data.child_data() {
-        new_children.push(rewrap_array_data(child, new_charges)?);
+        new_children.push(rewrap_array_data(child, new_charges, alias_charges)?);
     }
 
     ArrayDataBuilder::new(data.data_type().clone())
@@ -178,14 +201,133 @@ fn rewrap_array_data(
         })
 }
 
+/// Attaches deduplicated [`ChargedAllocation`] owners across every ungoverned
+/// backing allocation in `batches`, transferring bytes out of `workspace`
+/// (growing it if needed) across **all** materialized batches before dropping
+/// any unused remainder.
+///
+/// Any buffer already backed by a live [`ChargedAllocation`] (including
+/// zero-copy slices, nonzero-offset views of the same backing allocation, and
+/// reused columns) shares its existing charge without double-charging while
+/// keeping that charge alive until the final view drops.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
+/// backing-capacity reservation, or [`BulkIngestError::Internal`] if rebuilding
+/// Arrow array views fails.
+pub(crate) fn govern_batches_from_workspace(
+    batches: Vec<RecordBatch>,
+    memory_pool: &Arc<dyn MemoryPool>,
+    consumer_name: &str,
+    workspace: Option<MemoryReservation>,
+) -> Result<Vec<RecordBatch>, BulkIngestError> {
+    let mut ungoverned: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut alias_charges: HashMap<(usize, usize), Arc<ChargedAllocation>> = HashMap::new();
+    {
+        let registry = LIVE_GOVERNED_ALLOCATIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for batch in &batches {
+            for col in batch.columns() {
+                collect_ungoverned_allocs(
+                    &col.to_data(),
+                    &mut ungoverned,
+                    &mut alias_charges,
+                    &registry,
+                );
+            }
+        }
+    }
+
+    if ungoverned.is_empty() && alias_charges.is_empty() {
+        drop(workspace);
+        return Ok(batches);
+    }
+
+    let mut new_charges: HashMap<(usize, usize), Arc<ChargedAllocation>> =
+        HashMap::with_capacity(ungoverned.len());
+    if ungoverned.is_empty() {
+        drop(workspace);
+    } else {
+        let total_needed: usize = ungoverned
+            .iter()
+            .map(|&(base, end)| end.saturating_sub(base))
+            .fold(0_usize, usize::saturating_add);
+
+        let source_res = match workspace {
+            Some(res) => res,
+            None => MemoryConsumer::new(consumer_name).register(memory_pool),
+        };
+        let current = source_res.size();
+        if total_needed > current {
+            source_res
+                .try_grow(total_needed - current)
+                .map_err(|error| BulkIngestError::CapacityExceeded {
+                    detail: format!("{consumer_name} memory limit reached: {error}"),
+                })?;
+        }
+
+        {
+            let mut registry = LIVE_GOVERNED_ALLOCATIONS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (base, end) in ungoverned {
+                if let Some((reg_base, reg_end, existing)) =
+                    lookup_live_governed_range(&registry, base, end)
+                {
+                    if base == reg_base && end == reg_end {
+                        alias_charges.entry((base, end)).or_insert(existing);
+                    }
+                    continue;
+                }
+                let group_bytes = end.saturating_sub(base);
+                if group_bytes == 0 {
+                    continue;
+                }
+                let reservation = source_res.split(group_bytes);
+                let charge = Arc::new(ChargedAllocation {
+                    _reservation: reservation,
+                    registry_base: base,
+                    registry_end: end,
+                });
+                registry.insert(base, (end, Arc::downgrade(&charge)));
+                new_charges.insert((base, end), charge);
+            }
+        }
+        // Release unused workspace bytes ONLY after all materialized batches'
+        // allocations have been transferred to `ChargedAllocation` owners.
+        drop(source_res);
+    }
+
+    let mut governed_batches = Vec::with_capacity(batches.len());
+    for batch in batches {
+        let mut new_columns = Vec::with_capacity(batch.num_columns());
+        for col in batch.columns() {
+            let rewrapped = rewrap_array_data(&col.to_data(), &new_charges, &alias_charges)?;
+            new_columns.push(make_array(rewrapped));
+        }
+        let governed = RecordBatch::try_new_with_options(
+            batch.schema(),
+            new_columns,
+            &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+        )
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("construct governed RecordBatch: {error}"),
+        })?;
+        governed_batches.push(governed);
+    }
+    Ok(governed_batches)
+}
+
 /// Attaches one deduplicated [`ChargedAllocation`] to every ungoverned backing
 /// allocation in `batch`, transferring bytes out of `workspace` (growing it if
 /// needed and dropping any unused remainder) so there is no transient double
 /// charge during handoff.
 ///
 /// Any buffer already backed by a live [`ChargedAllocation`] (for example via
-/// zero-copy slicing, schema conformance, or column reuse) retains its existing
-/// charge without re-charging.
+/// zero-copy slicing, nonzero-offset views, or column reuse) retains its
+/// existing charge without re-charging.
 ///
 /// # Errors
 ///
@@ -198,108 +340,31 @@ pub(crate) fn govern_batch_from_workspace(
     consumer_name: &str,
     workspace: Option<MemoryReservation>,
 ) -> Result<RecordBatch, BulkIngestError> {
-    let mut groups: BTreeMap<usize, usize> = BTreeMap::new();
-    {
-        let registry = LIVE_GOVERNED_ALLOCATIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for col in batch.columns() {
-            collect_ungoverned_allocs(&col.to_data(), &mut groups, &registry);
-        }
-    }
-
-    if groups.is_empty() {
-        drop(workspace);
-        return Ok(batch);
-    }
-
-    let total_needed: usize = groups
-        .iter()
-        .map(|(&end, &min_base)| end.saturating_sub(min_base))
-        .fold(0_usize, usize::saturating_add);
-
-    let source_res = match workspace {
-        Some(res) => res,
-        None => MemoryConsumer::new(consumer_name).register(memory_pool),
-    };
-    let current = source_res.size();
-    if total_needed > current {
-        source_res
-            .try_grow(total_needed - current)
-            .map_err(|error| BulkIngestError::CapacityExceeded {
-                detail: format!("{consumer_name} memory limit reached: {error}"),
-            })?;
-    }
-
-    let mut new_charges: HashMap<usize, Arc<ChargedAllocation>> =
-        HashMap::with_capacity(groups.len());
-    {
-        let mut registry = LIVE_GOVERNED_ALLOCATIONS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (end, min_base) in groups {
-            let group_bytes = end.saturating_sub(min_base);
-            if group_bytes == 0 {
-                continue;
-            }
-            let reservation = source_res.split(group_bytes);
-            let charge = Arc::new(ChargedAllocation {
-                _reservation: reservation,
-                registry_base: min_base,
-                registry_end: end,
-            });
-            registry.insert(min_base, (end, Arc::downgrade(&charge)));
-            new_charges.insert(end, charge);
-        }
-    }
-    // Release any unused pre-reserved workspace bytes immediately.
-    drop(source_res);
-
-    let mut new_columns = Vec::with_capacity(batch.num_columns());
-    for col in batch.columns() {
-        let rewrapped = rewrap_array_data(&col.to_data(), &new_charges)?;
-        new_columns.push(make_array(rewrapped));
-    }
-
-    RecordBatch::try_new_with_options(
-        batch.schema(),
-        new_columns,
-        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
-    )
-    .map_err(|error| BulkIngestError::Internal {
-        detail: format!("construct governed RecordBatch: {error}"),
-    })
+    let mut batches =
+        govern_batches_from_workspace(vec![batch], memory_pool, consumer_name, workspace)?;
+    Ok(batches.pop().expect("single batch input yields one batch"))
 }
 
 /// Computes the deduplicated backing-allocation byte size retained across a
 /// slice of `batches`.
 ///
-/// Multiple slices referencing the same underlying backing allocation are
-/// counted once at full retained backing capacity.
+/// Multiple slices or nonzero-offset views referencing the same underlying
+/// backing allocation are counted once at full retained backing capacity.
 #[must_use]
 pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
     fn collect_ranges(
         data: &ArrayData,
-        ranges: &mut BTreeMap<usize, usize>,
+        ranges: &mut BTreeSet<(usize, usize)>,
         registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
     ) {
         let mut inspect = |buf: &Buffer| {
-            if buf.is_empty() || buf.capacity() == 0 {
+            let Some((base, end)) = buffer_backing_range(buf) else {
                 return;
-            }
-            let base = buf.as_ptr() as usize;
-            let len = buf.len();
-            if let Some((reg_base, reg_end)) = lookup_live_governed_range(registry, base, len) {
-                ranges
-                    .entry(reg_end)
-                    .and_modify(|b| *b = (*b).min(reg_base))
-                    .or_insert(reg_base);
+            };
+            if let Some((reg_base, reg_end, _)) = lookup_live_governed_range(registry, base, end) {
+                ranges.insert((reg_base, reg_end));
             } else {
-                let end = base.saturating_add(buf.capacity());
-                ranges
-                    .entry(end)
-                    .and_modify(|b| *b = (*b).min(base))
-                    .or_insert(base);
+                ranges.insert((base, end));
             }
         };
         for buf in data.buffers() {
@@ -316,7 +381,7 @@ pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
     let registry = LIVE_GOVERNED_ALLOCATIONS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ranges = BTreeMap::new();
+    let mut ranges = BTreeSet::new();
     for batch in batches {
         for col in batch.columns() {
             collect_ranges(&col.to_data(), &mut ranges, &registry);
@@ -324,7 +389,7 @@ pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
     }
     ranges
         .into_iter()
-        .map(|(end, base)| end.saturating_sub(base))
+        .map(|(base, end)| end.saturating_sub(base))
         .fold(0_usize, usize::saturating_add)
 }
 
@@ -384,6 +449,26 @@ impl ReservedBatch {
         let governed =
             govern_batch_from_workspace(batch, memory_pool, consumer_name, Some(workspace))?;
         Ok(Self { batch: governed })
+    }
+
+    /// Wraps all materialized sibling `batches` together, transferring bytes
+    /// from `workspace` across every sibling allocation before releasing any
+    /// unused workspace balance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// additional backing bytes beyond `workspace`, or
+    /// [`BulkIngestError::Internal`] if rebuilding Arrow array views fails.
+    pub(crate) fn try_new_vec_from_workspace(
+        batches: Vec<RecordBatch>,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+        workspace: Option<MemoryReservation>,
+    ) -> Result<Vec<Self>, BulkIngestError> {
+        let governed =
+            govern_batches_from_workspace(batches, memory_pool, consumer_name, workspace)?;
+        Ok(governed.into_iter().map(|batch| Self { batch }).collect())
     }
 
     /// Splits this batch at row index `split_at`, returning two zero-copy
@@ -619,6 +704,15 @@ fn inspect_leading_frame(
     })
 }
 
+/// Recursively sums `Buffer::len()` across `data`'s buffers, null bitmap, and
+/// child arrays.
+fn array_data_buffer_bytes(data: &ArrayData) -> usize {
+    let own: usize = data.buffers().iter().map(Buffer::len).sum();
+    let nulls = data.nulls().map_or(0, |n| n.buffer().len());
+    let children: usize = data.child_data().iter().map(array_data_buffer_bytes).sum();
+    own.saturating_add(nulls).saturating_add(children)
+}
+
 /// Sums the logical byte length (`buf.len()`) of every buffer across all
 /// columns (and child arrays) of `batch`.
 ///
@@ -628,17 +722,29 @@ fn inspect_leading_frame(
 /// payload size of the batch.
 #[must_use]
 pub(crate) fn batch_buffer_bytes(batch: &RecordBatch) -> usize {
-    fn array_data_buffer_bytes(data: &arrow::array::ArrayData) -> usize {
-        let own: usize = data.buffers().iter().map(arrow::buffer::Buffer::len).sum();
-        let nulls = data.nulls().map_or(0, |n| n.buffer().len());
-        let children: usize = data.child_data().iter().map(array_data_buffer_bytes).sum();
-        own.saturating_add(nulls).saturating_add(children)
-    }
-
     batch
         .columns()
         .iter()
         .map(|col| array_data_buffer_bytes(&col.to_data()))
+        .fold(0usize, usize::saturating_add)
+}
+
+/// Computes the logical buffer byte size of a potentially sliced `RecordBatch`,
+/// accounting for each column's active row slice rather than its un-sliced
+/// parent buffer length.
+///
+/// Falls back to [`batch_buffer_bytes`] for layouts where Arrow's slice sizing
+/// returns an error.
+#[must_use]
+pub(crate) fn batch_slice_buffer_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|col| {
+            let data = col.to_data();
+            data.get_slice_memory_size()
+                .unwrap_or_else(|_| array_data_buffer_bytes(&data))
+        })
         .fold(0usize, usize::saturating_add)
 }
 
@@ -700,6 +806,77 @@ fn inspect_batch_decoded_bytes(
     })
 }
 
+/// Validates one Arrow IPC `Buffer` `(offset, length)` descriptor against
+/// `body_len`, returning `(offset, length)`.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] when `offset` or `length` is
+/// negative, overflows `usize`, or lies outside `0..=body_len`.
+pub(super) fn validate_ipc_buffer_range(
+    offset: i64,
+    length: i64,
+    body_len: usize,
+) -> Result<(usize, usize), BulkIngestError> {
+    let offset = usize::try_from(offset).map_err(|_| BulkIngestError::InvalidStream {
+        detail: "negative Arrow IPC buffer offset".to_owned(),
+    })?;
+    let length = usize::try_from(length).map_err(|_| BulkIngestError::InvalidStream {
+        detail: "negative Arrow IPC buffer length".to_owned(),
+    })?;
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| BulkIngestError::InvalidStream {
+            detail: "Arrow IPC buffer range overflow".to_owned(),
+        })?;
+    if end > body_len {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "Arrow IPC buffer range {offset}..{end} exceeds body length {body_len}"
+            ),
+        });
+    }
+    Ok((offset, length))
+}
+
+/// Parses the 8-byte little-endian uncompressed length header of a non-empty
+/// compressed Arrow IPC buffer (`-1` denotes uncompressed inline payload of
+/// `compressed_len - 8`).
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] for invalid negative lengths
+/// (`< -1`) or `compressed_len < 8`, and [`BulkIngestError::PayloadTooLarge`]
+/// when the declared uncompressed length overflows `usize`.
+pub(super) fn parse_compressed_ipc_buffer_len(
+    header: [u8; 8],
+    compressed_len: usize,
+    max_decoded_frame_bytes: usize,
+) -> Result<usize, BulkIngestError> {
+    if compressed_len < 8 {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "compressed Arrow IPC buffer length ({compressed_len}) smaller than 8-byte header"
+            ),
+        });
+    }
+    let raw_uncompressed = i64::from_le_bytes(header);
+    if raw_uncompressed == -1 {
+        Ok(compressed_len - 8)
+    } else if raw_uncompressed >= 0 {
+        usize::try_from(raw_uncompressed).map_err(|_| BulkIngestError::PayloadTooLarge {
+            bytes: usize::MAX,
+            limit: max_decoded_frame_bytes,
+        })
+    } else {
+        Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "invalid negative uncompressed length ({raw_uncompressed}) in compressed Arrow IPC buffer"
+            ),
+        })
+    }
+}
+
 /// Sums declared buffer byte lengths for an uncompressed Arrow IPC `RecordBatch`.
 ///
 /// # Errors
@@ -715,24 +892,7 @@ pub(super) fn uncompressed_buffer_bytes(
     };
     let mut total: usize = 0;
     for buf in buffers {
-        let offset = usize::try_from(buf.offset()).map_err(|_| BulkIngestError::InvalidStream {
-            detail: "negative Arrow IPC buffer offset".to_owned(),
-        })?;
-        let length = usize::try_from(buf.length()).map_err(|_| BulkIngestError::InvalidStream {
-            detail: "negative Arrow IPC buffer length".to_owned(),
-        })?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| BulkIngestError::InvalidStream {
-                detail: "Arrow IPC buffer range overflow".to_owned(),
-            })?;
-        if end > body_len {
-            return Err(BulkIngestError::InvalidStream {
-                detail: format!(
-                    "Arrow IPC buffer range {offset}..{end} exceeds body length {body_len}"
-                ),
-            });
-        }
+        let (_, length) = validate_ipc_buffer_range(buf.offset(), buf.length(), body_len)?;
         total = total.saturating_add(length);
     }
     Ok(total)
@@ -759,25 +919,7 @@ pub(super) fn compressed_buffer_decoded_bytes(
     };
     let mut total: usize = 0;
     for buf in buffers {
-        let offset = usize::try_from(buf.offset()).map_err(|_| BulkIngestError::InvalidStream {
-            detail: "negative Arrow IPC compressed buffer offset".to_owned(),
-        })?;
-        let length = usize::try_from(buf.length()).map_err(|_| BulkIngestError::InvalidStream {
-            detail: "negative Arrow IPC compressed buffer length".to_owned(),
-        })?;
-        let end = offset
-            .checked_add(length)
-            .ok_or_else(|| BulkIngestError::InvalidStream {
-                detail: "Arrow IPC compressed buffer range overflow".to_owned(),
-            })?;
-        if end > body.len() {
-            return Err(BulkIngestError::InvalidStream {
-                detail: format!(
-                    "Arrow IPC compressed buffer range {offset}..{end} exceeds body length {}",
-                    body.len()
-                ),
-            });
-        }
+        let (offset, length) = validate_ipc_buffer_range(buf.offset(), buf.length(), body.len())?;
         if length == 0 {
             continue;
         }
@@ -794,21 +936,7 @@ pub(super) fn compressed_buffer_decoded_bytes(
                 .map_err(|_| BulkIngestError::InvalidStream {
                     detail: "compressed Arrow IPC buffer header slice failed".to_owned(),
                 })?;
-        let raw_uncompressed = i64::from_le_bytes(header);
-        let decoded_len = if raw_uncompressed == -1 {
-            length - 8
-        } else if raw_uncompressed >= 0 {
-            usize::try_from(raw_uncompressed).map_err(|_| BulkIngestError::PayloadTooLarge {
-                bytes: usize::MAX,
-                limit: max_decoded_frame_bytes,
-            })?
-        } else {
-            return Err(BulkIngestError::InvalidStream {
-                detail: format!(
-                    "invalid negative uncompressed length ({raw_uncompressed}) in compressed Arrow IPC buffer"
-                ),
-            });
-        };
+        let decoded_len = parse_compressed_ipc_buffer_len(header, length, max_decoded_frame_bytes)?;
         total = total.saturating_add(decoded_len);
     }
     Ok(total)

@@ -1094,7 +1094,8 @@ async fn published_origin(app: &str) -> String {
 /// the credential, then as a browser begins SSO on the sign-in page, signs in
 /// at Keycloak, completes Wyrd's callback, uses the session on pages and
 /// directly on `/v1`, is refused a replayed callback and foreign-origin
-/// mutations, keeps the session across a container restart, and logs out.
+/// mutations, signs in to the platform console and navigates it through its
+/// route data, keeps the session across a container restart, and logs out.
 ///
 /// # Panics
 /// Panics when the fixture is missing or any step fails.
@@ -1136,7 +1137,9 @@ async fn production_ui_nginx_journey() {
         page.body.contains("Sign in with SSO"),
         "the sign-in page renders"
     );
-    let begun = browser.go("/t/acme/login?/sso", Some(&[]), None).await;
+    let begun = browser
+        .go("/t/acme/login", Some(&[("intent", "sso")]), None)
+        .await;
     assert_eq!(
         begun.status,
         reqwest::StatusCode::SEE_OTHER,
@@ -1223,10 +1226,68 @@ async fn production_ui_nginx_journey() {
         "{}",
         refused.body
     );
+    // React Router refuses a cross-site page post before any action runs.
     let csrf = browser
-        .go("/t/acme/settings?/deactivate", Some(&[]), evil)
+        .go(
+            "/t/acme/settings/sign-in",
+            Some(&[("intent", "deactivate")]),
+            evil,
+        )
         .await;
-    assert_eq!(csrf.status, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        csrf.status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "{}",
+        csrf.body
+    );
+    let kept = browser
+        .go("/v1/identity/oidc/connections", None, None)
+        .await;
+    assert_eq!(
+        kept.body, connections.body,
+        "the refused post changed nothing"
+    );
+
+    // The platform console signs in on its page and navigates by its data route.
+    let mut console = NginxBrowser::new(&origin);
+    let entered = console
+        .go(
+            "/platform",
+            Some(&[("username", "acme-admin"), ("password", "acme-admin-local")]),
+            None,
+        )
+        .await;
+    assert_eq!(
+        entered.location.as_deref(),
+        Some("/platform/ui"),
+        "{}",
+        entered.body
+    );
+    let console_session = console
+        .cookies
+        .get("wyrd_platform_session")
+        .expect("the console session is set")
+        .clone();
+    let navigated = console.go("/platform/ui/workspaces.data", None, None).await;
+    assert_eq!(
+        navigated.status,
+        reqwest::StatusCode::OK,
+        "{}",
+        navigated.body
+    );
+    assert!(navigated.body.contains("acme"), "{}", navigated.body);
+    assert!(
+        !navigated.body.contains(&console_session),
+        "route data never carries the console session"
+    );
+    let unsigned = NginxBrowser::new(&origin)
+        .go("/platform/ui/workspaces.data", None, None)
+        .await;
+    assert!(
+        !unsigned.body.contains("acme"),
+        "route data needs a console session: {}",
+        unsigned.body
+    );
 
     // The session outlives a restart of the whole container: Rust keeps it in Postgres.
     // The forwarder shares the app's network namespace, so it restarts after it.
@@ -1243,7 +1304,11 @@ async fn production_ui_nginx_journey() {
 
     // Logout revokes this session at once and clears its cookie.
     let logout = browser
-        .go("/?/logout", Some(&[("tenantKey", "acme")]), None)
+        .go(
+            "/t/acme/settings/account",
+            Some(&[("intent", "logout")]),
+            None,
+        )
         .await;
     assert_eq!(logout.location.as_deref(), Some("/t/acme/login"));
     assert!(!browser.cookies.contains_key("wyrd_session_acme"));

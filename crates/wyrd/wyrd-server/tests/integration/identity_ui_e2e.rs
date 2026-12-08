@@ -942,6 +942,8 @@ struct Visit {
     location: Option<String>,
     /// Every raw `Set-Cookie` header.
     set_cookies: Vec<String>,
+    /// Whether React Router answered it as route data (`X-Remix-Response`).
+    router_data: bool,
     /// The response body as text.
     body: String,
 }
@@ -1031,11 +1033,13 @@ impl NginxBrowser {
                 self.cookies.insert(name.to_owned(), value.to_owned());
             }
         }
+        let router_data = response.headers().contains_key("x-remix-response");
         let body = response.text().await.unwrap_or_default();
         Visit {
             status,
             location,
             set_cookies,
+            router_data,
             body,
         }
     }
@@ -1268,7 +1272,23 @@ async fn production_ui_nginx_journey() {
         .get("wyrd_platform_session")
         .expect("the console session is set")
         .clone();
+    // nginx's exact console data locations reach the BFF, not the Rust `/platform` API.
+    for path in ["/platform.data", "/platform/ui.data"] {
+        let entry = console.go(path, None, None).await;
+        assert!(
+            entry.router_data,
+            "{path} answered from the server: {}",
+            entry.body
+        );
+        assert!(
+            entry.status.is_success(),
+            "{path}: {} {}",
+            entry.status,
+            entry.body
+        );
+    }
     let navigated = console.go("/platform/ui/workspaces.data", None, None).await;
+    assert!(navigated.router_data, "{}", navigated.body);
     assert_eq!(
         navigated.status,
         reqwest::StatusCode::OK,

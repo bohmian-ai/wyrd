@@ -17,7 +17,7 @@ commands, and review expectations for this repository.
 
 ## Environment Setup
 
-Wyrd uses a Rust workspace, a SvelteKit frontend, and a future Python package
+Wyrd uses a Rust workspace, a React Router frontend, and a future Python package
 stub. Tooling is managed through `mise`.
 
 ```console

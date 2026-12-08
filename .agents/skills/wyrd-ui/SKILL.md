@@ -49,7 +49,7 @@ tenant-scoped; the browser never holds a credential.
 
 | Path | What it is | Put here |
 |---|---|---|
-| `packages/ui` (`wyrd-ai-ui`) | Publishable React components, Zod input schemas, `catalog.json`, view documents (`WyrdView`), portable loaders, the Node and MCP App executors, `theme.css` | Reusable components and anything another host (MCP App, `examples/ui-app`) renders |
+| `packages/ui` (`wyrd-ai-ui`) | Publishable React components, Zod input schemas, `catalog.json`, view documents (`WyrdView`), portable loaders, the Node and MCP App executors, `theme.css` | Reusable components and anything another host (e.g. MCP App) renders |
 | `app/` (host app) | React Router BFF: sign-in and sessions, tenant routing, the `t/:tenantKey/…` pages, loaders, actions, resource routes, URL state | Routes, server-only code, page composition, host URL state |
 
 Map and conventions: `references/wyrd-working-map.md`. Server/client split, errors,

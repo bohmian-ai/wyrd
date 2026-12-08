@@ -29,8 +29,6 @@ A change's approved page mock lives in `changes/active/<slug>/design/mock/`.
 - `format.ts`: display formatting. `theme.css`: generated tokens.
 - `src/app/main.ts`: the standalone single-file MCP App bundle (`wyrd-view.html`).
 
-`examples/ui-app` is a second consumer of the package; keep its contract working.
-
 ## Host app (`app/`)
 
 - `root.tsx`: the document, the private-cache middleware, and the error boundary.

@@ -854,7 +854,7 @@ impl PreResolvedDictAgg {
                         for &c in active_codes {
                             let idx = c as usize;
                             if all_valid || validity.value(idx) {
-                                let bytes = super::german_str::varbinview_bytes_at(vbv, idx);
+                                let bytes = vbv.bytes_at(idx);
                                 vals.push(GermanStr::from_dict_entry(bytes, dict_slot, c));
                             } else {
                                 vals.push(GermanStr::NULL);

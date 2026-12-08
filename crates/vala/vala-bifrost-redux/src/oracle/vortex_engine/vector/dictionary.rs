@@ -7,7 +7,7 @@ use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::mask::Mask;
 
 use super::super::german_str::{
-    BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes, varbinview_bytes_at,
+    BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
 };
 use super::read::{read_prim_f64, read_prim_i64, read_prim_u64};
 
@@ -144,7 +144,7 @@ impl CachedStrDict {
                 let idx_u32 = u32::try_from(idx).expect("dictionary index fits in u32");
                 match &self.dict {
                     BorrowedDict::Decoded(values) => {
-                        let bytes = varbinview_bytes_at(values, idx);
+                        let bytes = values.bytes_at(idx);
                         if !entry.gstr_resolved {
                             entry.gstr = GermanStr::from_dict_entry(bytes, self.dict_slot, idx_u32);
                             entry.gstr_resolved = true;
@@ -358,16 +358,20 @@ impl DictValuesCache {
         }
 
         let (dict_slot, values) = shared_dicts.get_or_decode_varbinview(values_arr, ctx)?;
-        let validity = values
-            .as_ref()
-            .validity()
-            .map_err(|e| DataFusionError::External(Box::new(e)))?
-            .execute_mask(values.len(), ctx)
-            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        let validity = values.validity_mask(ctx)?;
 
-        let empty_str_code = EmptyStrCode::scan(values.len(), |i| {
-            validity.value(i) && varbinview_bytes_at(&values, i).is_empty()
-        });
+        let empty_str_code = if let Some(retained) = values.retained_flat_dict() {
+            match retained.flat().empty_code {
+                None => EmptyStrCode::None,
+                Some(_) => EmptyStrCode::scan(values.len(), |i| {
+                    validity.value(i) && values.bytes_at(i).is_empty()
+                }),
+            }
+        } else {
+            EmptyStrCode::scan(values.len(), |i| {
+                validity.value(i) && values.bytes_at(i).is_empty()
+            })
+        };
         let entry = CachedStrDict {
             source_values: values_arr.clone(),
             lazy: vec![ResolvedDictStr::default(); values.len()],

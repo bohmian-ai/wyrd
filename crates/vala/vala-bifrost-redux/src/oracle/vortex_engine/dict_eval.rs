@@ -949,35 +949,39 @@ impl DictEvalCache {
             return Ok(Arc::clone(&self.decoded_inputs[0].array));
         }
 
-        let (arrow_vals, backed_by_shared_dict) = if is_str_or_bin_type(expected_dt)
+        let (arrow_vals, did_cast) = if is_str_or_bin_type(expected_dt)
             && let Some(registry) = shared_dicts
         {
             let (_, vbv) = registry.get_or_decode_varbinview(source_values, ctx)?;
-            let arr = vbv
-                .array()
-                .clone()
-                .into_array()
-                .execute_arrow(Some(expected_field), ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            (arr, true)
+            let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
+            (arr, did_cast_inner)
+        } else if let Some(retained) =
+            crate::storage::file_cache::extract_retained_flat_dict(source_values)
+        {
+            let vbv = crate::storage::CachedDecodedVarBinView::from_retained_flat_dict(retained);
+            let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
+            (arr, did_cast_inner)
         } else {
             let arr = source_values
                 .clone()
                 .execute_arrow(Some(expected_field), ctx)
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            (arr, false)
+            let (arr, did_cast_inner) = if arr.data_type() == expected_dt {
+                (arr, false)
+            } else {
+                (
+                    arrow::compute::cast(&arr, expected_dt)
+                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
+                    true,
+                )
+            };
+            (arr, did_cast_inner)
         };
-        let (arrow_vals, did_cast) = if arrow_vals.data_type() == expected_dt {
-            (arrow_vals, false)
-        } else {
-            (
-                arrow::compute::cast(&arrow_vals, expected_dt)
-                    .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
-                true,
-            )
-        };
+        let backed_by_shared_dict = (is_str_or_bin_type(expected_dt) && shared_dicts.is_some())
+            || crate::storage::file_cache::extract_retained_flat_dict(source_values)
+                .is_some_and(|r| r.is_charged());
         // Avoid double-charging zero-copy Arrow views backed by buffers already
-        // accounted in `SharedBorrowedDictRegistry`.
+        // accounted in `SharedBorrowedDictRegistry` or `ImmutableFileCache`.
         let allocated_bytes = if backed_by_shared_dict && !did_cast {
             0
         } else {
@@ -1890,6 +1894,61 @@ fn try_compact_str_values(
     if n < MIN_COMPACT_DICT_LEN || !matches!(values.dtype(), DType::Utf8(_) | DType::Binary(_)) {
         return Ok(None);
     }
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+        let flat = retained.flat();
+        let all_valid = true;
+        let max_unique = n / 2;
+        let init_cap = max_unique.min(4096);
+        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+        let mut table: FlatTagTable<u32> = FlatTagTable::with_capacity(init_cap);
+        let mut unique_src_idx: Vec<usize> = Vec::with_capacity(init_cap);
+        let mut unique_hashes: Vec<u64> = Vec::with_capacity(init_cap);
+        let mut remap: Vec<u32> = Vec::with_capacity(n);
+        let _ = all_valid;
+        for i in 0..n {
+            let code = u32::try_from(i).map_err(|_| {
+                DataFusionError::Execution("flat dict index exceeds u32".to_owned())
+            })?;
+            let bytes = flat.get_bytes(code).ok_or_else(|| {
+                DataFusionError::Execution("flat dict index out of bounds".to_owned())
+            })?;
+            let h = table_hash(hasher.hash_bytes(bytes));
+            if let Some(&cid) = table.find(h, |&cid| {
+                let src_code = u32::try_from(unique_src_idx[cid as usize]).unwrap_or(u32::MAX);
+                flat.get_bytes(src_code) == Some(bytes)
+            }) {
+                remap.push(cid);
+            } else {
+                if unique_src_idx.len() >= max_unique {
+                    return Ok(None);
+                }
+                let cid = u32::try_from(unique_src_idx.len()).map_err(|_| {
+                    DataFusionError::Execution("compacted dictionary length exceeds u32".to_owned())
+                })?;
+                unique_src_idx.push(i);
+                unique_hashes.push(h);
+                table.insert_unique(h, cid, |&existing_cid| unique_hashes[existing_cid as usize]);
+                remap.push(cid);
+            }
+        }
+        let unique_dtype = match values.dtype() {
+            DType::Binary(_) => DType::Binary(Nullability::NonNullable),
+            _ => DType::Utf8(Nullability::NonNullable),
+        };
+        let mut builder = VarBinViewBuilder::with_capacity_in(
+            unique_dtype,
+            unique_src_idx.len(),
+            BufferAllocatorRef::static_ref().clone(),
+        );
+        for &src_i in &unique_src_idx {
+            let src_code = u32::try_from(src_i).unwrap_or(u32::MAX);
+            builder.append_value(flat.get_bytes(src_code).unwrap_or(&[]));
+        }
+        return Ok(Some(CompactedDict {
+            remap: Arc::new(remap),
+            unique_values: builder.finish_into_varbinview().into_array(),
+        }));
+    }
     let vbv = values
         .clone()
         .execute::<VarBinViewArray>(ctx)
@@ -1959,18 +2018,36 @@ fn try_eval_native_byte_length(
     output_dt: &DataType,
     ctx: &mut ExecutionCtx,
 ) -> DataFusionResult<Option<VortexArrayRef>> {
-    let Ok(applied) = values.clone().apply(&byte_length(root())) else {
-        return Ok(None);
-    };
-    let Ok(prim) = applied.execute::<PrimitiveArray>(ctx) else {
-        return Ok(None);
-    };
     let mul: u64 = match kernel {
         NativeKernel::ByteLength => 1,
         NativeKernel::BitLength => 8,
         NativeKernel::TimestampSecondsPart(_) | NativeKernel::PrefixDelimExtract(_) => {
             return Ok(None);
         }
+    };
+    if let Some(retained) = crate::storage::file_cache::extract_retained_flat_dict(values) {
+        let flat = retained.flat();
+        let mut vals_u64 = Vec::with_capacity(flat.len());
+        for w in flat.offsets.windows(2) {
+            let Some(byte_len) = w[1].checked_sub(w[0]) else {
+                return Ok(None);
+            };
+            let Some(scaled) = u64::from(byte_len).checked_mul(mul) else {
+                return Ok(None);
+            };
+            vals_u64.push(scaled);
+        }
+        return Ok(build_length_output_primitive(
+            vals_u64,
+            vortex::array::validity::Validity::NonNullable,
+            output_dt,
+        ));
+    }
+    let Ok(applied) = values.clone().apply(&byte_length(root())) else {
+        return Ok(None);
+    };
+    let Ok(prim) = applied.execute::<PrimitiveArray>(ctx) else {
+        return Ok(None);
     };
     let len = prim.len();
     let validity = prim
@@ -2012,13 +2089,22 @@ fn try_eval_native_byte_length(
         }
         _ => return Ok(None),
     }
-    let vx_validity = validity;
+    Ok(build_length_output_primitive(vals_u64, validity, output_dt))
+}
+
+/// Materializes computed byte/bit length integers into the requested Arrow
+/// output integer width (`Int32`/`Int64`/`UInt32`/`UInt64`).
+fn build_length_output_primitive(
+    vals_u64: Vec<u64>,
+    vx_validity: vortex::array::validity::Validity,
+    output_dt: &DataType,
+) -> Option<VortexArrayRef> {
     let out_arr = match output_dt {
         DataType::Int32 => {
             let mut v = Vec::with_capacity(vals_u64.len());
             for x in vals_u64 {
                 let Ok(n) = i32::try_from(x) else {
-                    return Ok(None);
+                    return None;
                 };
                 v.push(n);
             }
@@ -2028,7 +2114,7 @@ fn try_eval_native_byte_length(
             let mut v = Vec::with_capacity(vals_u64.len());
             for x in vals_u64 {
                 let Ok(n) = i64::try_from(x) else {
-                    return Ok(None);
+                    return None;
                 };
                 v.push(n);
             }
@@ -2038,7 +2124,7 @@ fn try_eval_native_byte_length(
             let mut v = Vec::with_capacity(vals_u64.len());
             for x in vals_u64 {
                 let Ok(n) = u32::try_from(x) else {
-                    return Ok(None);
+                    return None;
                 };
                 v.push(n);
             }
@@ -2047,9 +2133,9 @@ fn try_eval_native_byte_length(
         DataType::UInt64 => {
             PrimitiveArray::new(vortex::buffer::Buffer::from(vals_u64), vx_validity).into_array()
         }
-        _ => return Ok(None),
+        _ => return None,
     };
-    Ok(Some(out_arr))
+    Some(out_arr)
 }
 
 /// Evaluates `spec.expr` directly on the materialized Arrow slice of `seg`.

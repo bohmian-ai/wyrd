@@ -7,8 +7,10 @@ use std::hash::{Hash as _, Hasher as _};
 #[cfg(test)]
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use arrow::array::ArrayRef as ArrowArrayRef;
+use arrow::datatypes::{DataType, Field};
 use bytes::{Bytes, BytesMut};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use lru::LruCache;
@@ -21,9 +23,11 @@ use vortex::array::arrays::{
     Bool, Constant, Dict, Masked, Primitive, RunEnd, Slice, VarBin, VarBinView, VarBinViewArray,
 };
 use vortex::array::buffer::BufferHandle;
+use vortex::array::dtype::{DType, Nullability};
 use vortex::array::validity::Validity;
 use vortex::array::vtable::VTable;
-use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
+use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
+use vortex::arrow::ExecuteArrowExt as _;
 use vortex::buffer::ByteBuffer;
 use vortex::encodings::bytebool::ByteBool;
 use vortex::encodings::elias_fano::{EliasFano, EliasFanoArrayExt as _};
@@ -34,13 +38,16 @@ use vortex::encodings::fsst::FSST;
 use vortex::encodings::sequence::Sequence;
 use vortex::encodings::sparse::{Sparse, SparseExt as _};
 use vortex::encodings::zigzag::ZigZag;
+use vortex::mask::Mask;
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::oracle::vortex_engine::german_str::CompressedOnPairDict;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
-    CacheAdmissionError, CacheOutcome, ChargedEntry, FlatDict, FlatDictKey, ImmutableFileCache,
-    ObjectIdentity, UnwrappedSegment,
+    CacheAdmissionError, CacheOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
+    DictSliceSegmentKey, FlatDict, FlatDictBytesOwner, FlatDictKey, ImmutableFileCache,
+    ObjectIdentity, RetainedFlatDict, UncachedFlatDictReservation, UnwrappedSegment,
+    extract_retained_flat_dict, varbin_array_from_retained_flat_dict,
 };
 use wyrd_spec::DataTenantId;
 
@@ -251,6 +258,42 @@ impl SegmentExternalOwner {
             origin,
             identity: Some(identity),
         }
+    }
+
+    /// Attaches canonical warehouse [`SegmentIdentity`] to `buffer` in O(1)
+    /// without copying bytes, preserving any existing [`StorageOrigin`] and any
+    /// underlying reservation owner already attached to `buffer`.
+    #[must_use]
+    pub(crate) fn tag_buffer(
+        buffer: ByteBuffer,
+        identity: SegmentIdentity,
+        fallback_path_hash: [u8; 32],
+    ) -> ByteBuffer {
+        if let Some((existing, _)) = buffer_segment_identity(&buffer)
+            && existing == identity
+        {
+            return buffer;
+        }
+        let align = buffer.alignment();
+        let origin = if let Some((path_hash, file_offset)) = buffer_storage_origin(&buffer) {
+            StorageOrigin {
+                path_hash,
+                file_offset,
+                base_ptr: buffer.as_ptr().addr(),
+                base_len: buffer.len(),
+            }
+        } else {
+            StorageOrigin {
+                path_hash: fallback_path_hash,
+                file_offset: 0,
+                base_ptr: buffer.as_ptr().addr(),
+                base_len: buffer.len(),
+            }
+        };
+        ByteBuffer::from_external_owner(
+            Self::from_byte_buffer_with_identity(buffer, origin, identity),
+            align,
+        )
     }
 }
 
@@ -1184,28 +1227,28 @@ pub(crate) fn measure_varbinview_retained_bytes(
     (rebuilt, total)
 }
 
-/// Owned, immutable canonical decoded [`VarBinViewArray`] paired with its full
+/// Internal dictionary representation stored in [`CachedDecodedVarBinView`].
+enum DecodedDictBacking {
+    /// Legacy canonical `VarBinViewArray` decoded from `OnPair`/`FSST` or test data.
+    VarBinView(VarBinViewArray),
+    /// Direct contiguous [`FlatDict`] (cache-resident or query-charged),
+    /// lazily viewed as `VarBinViewArray` only for fallback/legacy callers.
+    Flat {
+        flat: RetainedFlatDict,
+        lazy_vbv: OnceLock<VarBinViewArray>,
+    },
+}
+
+/// Owned, immutable canonical decoded dictionary paired with its full
 /// retained-memory byte size and optional [`DecodedOnPairCache`]
-/// [`MetadataReservation`].
-///
-/// Mirrors [`CompressedOnPairDict`] ownership: when cached in
-/// [`DecodedOnPairCache`], the single [`MetadataReservation`] lives inside the
-/// `Arc<CachedDecodedVarBinView>` so it stays charged on
-/// [`OracleMetadataResources`] for as long as the cache OR any active query
-/// holds a clone (even after LRU eviction), and releases automatically on final
-/// drop without double-charging query memory pools.
+/// [`MetadataReservation`] or borrower-pinned [`FlatDict`] reservation.
 pub(crate) struct CachedDecodedVarBinView {
-    /// Canonical decoded string dictionary.
-    array: VarBinViewArray,
-    /// Full retained backing-allocation bytes of [`Self::array`].
+    /// Underlying decoded storage (`VarBinViewArray` or `FlatDict`).
+    backing: DecodedDictBacking,
+    /// Full retained backing-allocation bytes of this dictionary.
     retained_bytes: usize,
     /// Optional Oracle metadata-memory reservation owned by this `Arc`.
     cache_reservation: Option<MetadataReservation>,
-    /// Optional borrower-pinned [`FlatDict`] entry owned by
-    /// [`ImmutableFileCache`], providing O(1) contiguous code->bytes and
-    /// byte-length lookups while keeping its [`MetadataReservation`] alive
-    /// until the final borrower drops.
-    flat_dict: Option<Arc<ChargedEntry<FlatDict>>>,
 }
 
 impl CachedDecodedVarBinView {
@@ -1215,10 +1258,9 @@ impl CachedDecodedVarBinView {
     pub(crate) fn new_uncached(array: VarBinViewArray) -> Self {
         let (array, retained_bytes) = measure_varbinview_retained_bytes(array);
         Self {
-            array,
+            backing: DecodedDictBacking::VarBinView(array),
             retained_bytes,
             cache_reservation: None,
-            flat_dict: None,
         }
     }
 
@@ -1231,10 +1273,9 @@ impl CachedDecodedVarBinView {
         retained_bytes: usize,
     ) -> Self {
         Self {
-            array,
+            backing: DecodedDictBacking::VarBinView(array),
             retained_bytes,
             cache_reservation: None,
-            flat_dict: None,
         }
     }
 
@@ -1246,51 +1287,209 @@ impl CachedDecodedVarBinView {
         cache_reservation: Option<MetadataReservation>,
     ) -> Self {
         Self {
-            array,
+            backing: DecodedDictBacking::VarBinView(array),
             retained_bytes,
             cache_reservation,
-            flat_dict: None,
         }
     }
 
     /// Constructs a [`CachedDecodedVarBinView`] backed directly by a
-    /// borrower-pinned [`ChargedEntry<FlatDict>`] from [`ImmutableFileCache`],
-    /// avoiding duplicate legacy cache ownership.
+    /// borrower-pinned [`ChargedEntry<FlatDict>`] from [`ImmutableFileCache`]
+    /// with zero `VarBinViewArray::from_iter_str` copies.
     #[must_use]
     fn from_charged_flat_dict(entry: Arc<ChargedEntry<FlatDict>>) -> Self {
-        let flat = entry.value();
-        let retained_bytes = flat.retained_bytes();
-        let array = VarBinViewArray::from_iter_str((0..flat.len()).map(|idx| {
-            u32::try_from(idx)
-                .ok()
-                .and_then(|code| flat.get_bytes(code))
-                .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                .unwrap_or("")
-        }));
+        Self::from_retained_flat_dict(RetainedFlatDict::Cached(entry))
+    }
+
+    /// Constructs a [`CachedDecodedVarBinView`] directly over a
+    /// [`RetainedFlatDict`] (cached or refused) without rebuilding
+    /// `VarBinViewArray`.
+    #[must_use]
+    pub(crate) fn from_retained_flat_dict(flat: RetainedFlatDict) -> Self {
+        let retained_bytes = flat.flat().retained_bytes();
         Self {
-            array,
+            backing: DecodedDictBacking::Flat {
+                flat,
+                lazy_vbv: OnceLock::new(),
+            },
             retained_bytes,
             cache_reservation: None,
-            flat_dict: Some(entry),
         }
     }
 
-    /// Returns the underlying canonical decoded [`VarBinViewArray`].
+    /// Returns the number of dictionary entries.
     #[inline]
     #[must_use]
-    pub(crate) const fn array(&self) -> &VarBinViewArray {
-        &self.array
+    pub(crate) fn len(&self) -> usize {
+        match &self.backing {
+            DecodedDictBacking::VarBinView(arr) => arr.len(),
+            DecodedDictBacking::Flat { flat, .. } => flat.flat().len(),
+        }
     }
 
-    /// Returns the borrower-pinned [`FlatDict`] entry when backed by
+    /// Returns the raw UTF-8/binary bytes for dictionary entry `idx` without
+    /// allocating or copying.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `idx` is out of bounds for the underlying dictionary.
+    #[inline]
+    #[must_use]
+    pub(crate) fn bytes_at(&self, idx: usize) -> &[u8] {
+        match &self.backing {
+            DecodedDictBacking::VarBinView(arr) => {
+                crate::oracle::vortex_engine::german_str::varbinview_bytes_at(arr, idx)
+            }
+            DecodedDictBacking::Flat { flat, .. } => {
+                let code = u32::try_from(idx).expect("dictionary index fits in u32");
+                flat.flat()
+                    .get_bytes(code)
+                    .expect("dictionary index within FlatDict bounds")
+            }
+        }
+    }
+
+    /// Resolves the Vortex [`Mask`] validity for all entries in this dictionary.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if reading validity fails.
+    pub(crate) fn validity_mask(&self, ctx: &mut ExecutionCtx) -> DataFusionResult<Mask> {
+        match &self.backing {
+            DecodedDictBacking::VarBinView(arr) => arr
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(arr.len(), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e))),
+            DecodedDictBacking::Flat { flat, .. } => Ok(Mask::AllTrue(flat.flat().len())),
+        }
+    }
+
+    /// Exports this dictionary to an Arrow array matching `expected_dt`, sharing
+    /// [`FlatDict`] offsets/bytes zero-copy when `expected_dt` is `Utf8` or
+    /// `Binary` (`did_cast = false` when zero-copy over charged `FlatDict`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Arrow conversion or casting fails.
+    pub(crate) fn to_arrow_array(
+        &self,
+        expected_dt: &DataType,
+        expected_field: &Field,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(ArrowArrayRef, bool)> {
+        match &self.backing {
+            DecodedDictBacking::Flat { flat, .. } => {
+                let f = flat.flat();
+                if matches!(expected_dt, DataType::Utf8 | DataType::Binary)
+                    && i32::try_from(f.offsets.last().copied().unwrap_or(0)).is_ok()
+                {
+                    let offsets_scalar = arrow::buffer::ScalarBuffer::<i32>::from_iter(
+                        f.offsets
+                            .iter()
+                            .map(|&o| i32::try_from(o).expect("checked offset fits i32")),
+                    );
+                    let offsets = arrow::buffer::OffsetBuffer::new(offsets_scalar);
+                    let values_buf = arrow::buffer::Buffer::from(Bytes::from_owner(
+                        FlatDictBytesOwner(flat.clone()),
+                    ));
+                    let arr: ArrowArrayRef = match expected_dt {
+                        DataType::Utf8 => {
+                            Arc::new(arrow::array::StringArray::new(offsets, values_buf, None))
+                        }
+                        DataType::Binary => {
+                            Arc::new(arrow::array::BinaryArray::new(offsets, values_buf, None))
+                        }
+                        _ => unreachable!(),
+                    };
+                    return Ok((arr, false));
+                }
+                let vx_arr = varbin_array_from_retained_flat_dict(
+                    flat.clone(),
+                    DType::Utf8(if expected_field.is_nullable() {
+                        Nullability::Nullable
+                    } else {
+                        Nullability::NonNullable
+                    }),
+                );
+                let arr = vx_arr
+                    .execute_arrow(Some(expected_field), ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if arr.data_type() == expected_dt {
+                    Ok((arr, false))
+                } else {
+                    let casted = arrow::compute::cast(&arr, expected_dt)
+                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+                    Ok((casted, true))
+                }
+            }
+            DecodedDictBacking::VarBinView(arr) => {
+                let arrow_vals = arr
+                    .clone()
+                    .into_array()
+                    .execute_arrow(Some(expected_field), ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if arrow_vals.data_type() == expected_dt {
+                    Ok((arrow_vals, false))
+                } else {
+                    let casted = arrow::compute::cast(&arrow_vals, expected_dt)
+                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+                    Ok((casted, true))
+                }
+            }
+        }
+    }
+
+    /// Returns a [`VarBinViewArray`] view, materializing zero-copy views over
+    /// `bytes` once if this dictionary is backed directly by [`FlatDict`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `VarBinArray` canonicalization fails on an already-validated
+    /// [`FlatDict`], which cannot happen.
+    #[must_use]
+    pub(crate) fn array(&self) -> &VarBinViewArray {
+        use vortex::array::VortexSessionExecute as _;
+
+        match &self.backing {
+            DecodedDictBacking::VarBinView(arr) => arr,
+            DecodedDictBacking::Flat { flat, lazy_vbv } => lazy_vbv.get_or_init(|| {
+                let vx_arr = varbin_array_from_retained_flat_dict(
+                    flat.clone(),
+                    DType::Utf8(Nullability::NonNullable),
+                );
+                let session = vortex::session::VortexSession::empty();
+                let mut ctx = session.create_execution_ctx();
+                vx_arr
+                    .execute::<VarBinViewArray>(&mut ctx)
+                    .expect("VarBinArray from validated FlatDict canonicalizes cleanly")
+            }),
+        }
+    }
+
+    /// Returns the borrower-pinned [`FlatDict`] cache entry when backed by
     /// [`ImmutableFileCache`].
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub(crate) const fn flat_dict(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
-        self.flat_dict.as_ref()
+    pub(crate) fn flat_dict(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
+        match &self.backing {
+            DecodedDictBacking::VarBinView(_) => None,
+            DecodedDictBacking::Flat { flat, .. } => flat.as_cached(),
+        }
     }
 
-    /// Returns the full retained backing-allocation bytes of [`Self::array`].
+    /// Returns the underlying [`RetainedFlatDict`] (cached or refused), if any.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn retained_flat_dict(&self) -> Option<&RetainedFlatDict> {
+        match &self.backing {
+            DecodedDictBacking::VarBinView(_) => None,
+            DecodedDictBacking::Flat { flat, .. } => Some(flat),
+        }
+    }
+
+    /// Returns the full retained backing-allocation bytes of this dictionary.
     #[inline]
     #[must_use]
     pub(crate) const fn retained_bytes(&self) -> usize {
@@ -1298,22 +1497,28 @@ impl CachedDecodedVarBinView {
     }
 
     /// Returns `true` when this decoded dictionary is already charged against
-    /// the node-wide [`OracleMetadataResources`] ledger via [`DecodedOnPairCache`]
-    /// or [`ImmutableFileCache`].
+    /// [`OracleMetadataResources`] or a pre-bound execution reservation.
     #[inline]
     #[must_use]
-    pub(crate) const fn is_cache_charged(&self) -> bool {
-        self.cache_reservation.is_some() || self.flat_dict.is_some()
+    pub(crate) fn is_cache_charged(&self) -> bool {
+        if self.cache_reservation.is_some() {
+            return true;
+        }
+        match &self.backing {
+            DecodedDictBacking::VarBinView(_) => false,
+            DecodedDictBacking::Flat { flat, .. } => flat.is_charged(),
+        }
     }
 }
 
 impl std::ops::Deref for CachedDecodedVarBinView {
     type Target = VarBinViewArray;
 
-    /// Borrows the underlying canonical decoded [`VarBinViewArray`].
+    /// Borrows the canonical [`VarBinViewArray`] (materializing zero-copy views
+    /// lazily when backed directly by [`FlatDict`]).
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.array
+        self.array()
     }
 }
 
@@ -1386,6 +1591,10 @@ pub(crate) struct DecodedOnPairCache {
     /// Optional unified [`ImmutableFileCache`] receiving contiguous [`FlatDict`]
     /// entries for tenant-scoped warehouse dictionaries.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Bounded `(object, segment_id) -> (col_id, dict_slice_id)` index
+    /// populated by file validation so legacy dictionary decoders also resolve
+    /// canonical field and slice coordinates for [`FlatDictKey`].
+    dict_slice_map: RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>,
     /// Total hits for compressed `OnPair` dictionary lookups.
     compressed_hits: AtomicU64,
     /// Total misses for compressed `OnPair` dictionary lookups.
@@ -1421,6 +1630,7 @@ impl DecodedOnPairCache {
             total_bytes: AtomicUsize::new(0),
             resources,
             immutable_file_cache: None,
+            dict_slice_map: RwLock::new(HashMap::new()),
             compressed_hits: AtomicU64::new(0),
             compressed_misses: AtomicU64::new(0),
             decoded_hits: AtomicU64::new(0),
@@ -1439,6 +1649,36 @@ impl DecodedOnPairCache {
     ) -> Self {
         self.immutable_file_cache = Some(immutable_file_cache);
         self
+    }
+
+    /// Registers `(object, values_segment_id) -> (col_id, dict_slice_id)`
+    /// mappings discovered from validated Vortex file footers.
+    pub(crate) fn register_dict_slices(&self, entries: &[DictSliceCoordEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.dict_slice_map.write() {
+            if guard.len() > 65_536 {
+                guard.clear();
+            }
+            for &(key, coords) in entries {
+                guard.insert(key, coords);
+            }
+        }
+    }
+
+    /// Looks up `(col_id, dict_slice_id)` for `(object, values_segment_id)` if
+    /// registered during file validation.
+    #[must_use]
+    pub(crate) fn lookup_dict_slice(
+        &self,
+        object: ObjectIdentity,
+        segment_id: u32,
+    ) -> Option<(u32, u32)> {
+        self.dict_slice_map
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&(object, segment_id)).copied())
     }
 
     /// Returns the configured global byte ceiling across all shards combined.
@@ -1813,6 +2053,7 @@ impl DecodedOnPairCache {
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if Vortex decoding to `VarBinViewArray` fails.
+    #[cfg(test)]
     pub(crate) fn get_or_decode_varbinview(
         &self,
         source: &VortexArrayRef,
@@ -1842,6 +2083,12 @@ impl DecodedOnPairCache {
         col_id: Option<u32>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> DataFusionResult<Arc<CachedDecodedVarBinView>> {
+        if let Some(retained) = extract_retained_flat_dict(source) {
+            self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
+            return Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                retained,
+            )));
+        }
         if let Some(vbv) = source.as_opt::<VarBinView>() {
             return Ok(Arc::new(CachedDecodedVarBinView::new_uncached(
                 vbv.into_owned(),
@@ -1858,11 +2105,14 @@ impl DecodedOnPairCache {
         // pre-construction admission, real field/slice identity, and attempt
         // cancellation propagation.
         if let (Some(file_cache), Some(identity)) = (&self.immutable_file_cache, stable_identity) {
+            let mapped = self.lookup_dict_slice(identity.object, identity.segment_id);
             let flat_key = FlatDictKey {
                 tenant_id: identity.tenant_id,
                 object: identity.object,
-                col_id: col_id.unwrap_or(identity.segment_id),
-                dict_slice_id: identity.segment_id,
+                col_id: col_id
+                    .or_else(|| mapped.map(|(c, _)| c))
+                    .unwrap_or(identity.segment_id),
+                dict_slice_id: mapped.map_or(identity.segment_id, |(_, s)| s),
             };
             let estimated_bytes = std::mem::size_of::<FlatDict>()
                 .saturating_add(
@@ -1907,14 +2157,12 @@ impl DecodedOnPairCache {
                 }
                 CacheOutcome::Uncached(flat) => {
                     self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
-                    let array = VarBinViewArray::from_iter_str((0..flat.len()).map(|idx| {
-                        u32::try_from(idx)
-                            .ok()
-                            .and_then(|code| flat.get_bytes(code))
-                            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-                            .unwrap_or("")
-                    }));
-                    return Ok(Arc::new(CachedDecodedVarBinView::new_uncached(array)));
+                    return Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                        RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+                            flat,
+                            reservation: None,
+                        })),
+                    )));
                 }
             }
         }
@@ -4937,12 +5185,10 @@ pub(crate) mod tests {
             .get_or_decode_varbinview(&arr_a2, &mut ctx)
             .expect("second decode");
         let flat_first = first
-            .flat_dict
-            .as_ref()
+            .flat_dict()
             .expect("first lookup must borrow from ImmutableFileCache FlatDict");
         let flat_second = second
-            .flat_dict
-            .as_ref()
+            .flat_dict()
             .expect("second lookup must borrow from ImmutableFileCache FlatDict");
         assert!(
             Arc::ptr_eq(flat_first, flat_second),

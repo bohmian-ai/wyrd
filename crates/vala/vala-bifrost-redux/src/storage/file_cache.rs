@@ -32,8 +32,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use datafusion::execution::memory_pool::MemoryReservation;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::{PrimitiveArray, VarBinArray};
+use vortex::array::dtype::DType;
+use vortex::array::validity::Validity;
+use vortex::array::{ArrayRef as VortexArrayRef, IntoArray as _, VortexSessionExecute as _};
+use vortex::buffer::{Alignment, ByteBuffer};
 use wyrd_spec::DataTenantId;
 
 use crate::resources::{MetadataReservation, OracleMetadataResources};
@@ -167,12 +173,14 @@ pub struct GranuleStats {
     pub min: Option<StatScalar>,
     /// Maximum non-null value in the granule, when known.
     pub max: Option<StatScalar>,
-    /// Count of non-null rows in the granule.
-    pub non_null: u32,
-    /// Count of null rows in the granule.
-    pub null_count: u32,
-    /// Count of IEEE-754 NaN values in the granule (floating-point columns).
-    pub nan_count: u32,
+    /// Count of non-null rows in the granule, or `None` when absent in legacy
+    /// or metadata-less files.
+    pub non_null: Option<u32>,
+    /// Count of null rows in the granule, or `None` when absent/unknown.
+    pub null_count: Option<u32>,
+    /// Count of IEEE-754 NaN values in the granule (floating-point columns),
+    /// or `None` when absent/unknown.
+    pub nan_count: Option<u32>,
     /// Exact `i128` sum for integer columns when `sum_overflow == false`.
     pub sum_i128: Option<i128>,
     /// Whether integer `SumI128`/`SumV2` overflowed in this granule.
@@ -258,6 +266,16 @@ pub struct FlatDictKey {
     pub dict_slice_id: u32,
 }
 
+/// Canonical mapping key `(object, values_segment_id)` for a dictionary slice.
+pub type DictSliceSegmentKey = (ObjectIdentity, u32);
+
+/// Canonical `(col_id, dict_slice_id)` coordinate pair for a [`FlatDictKey`].
+pub type DictSliceCoords = (u32, u32);
+
+/// Key/value entry pairing a dictionary values segment with its column and
+/// slice coordinates inside a validated Vortex file.
+pub type DictSliceCoordEntry = (DictSliceSegmentKey, DictSliceCoords);
+
 /// Contiguous offset+byte dictionary representation for zero-allocation
 /// dictionary scans, length lookups, and SIMD substring filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -311,6 +329,114 @@ impl FlatDict {
             .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
             .saturating_add(self.bytes.capacity())
     }
+}
+
+/// Computes the canonical 32-byte BLAKE3 path hash used for storage provenance.
+#[must_use]
+pub fn path_hash_of(path: &str) -> [u8; 32] {
+    *blake3::hash(path.as_bytes()).as_bytes()
+}
+
+/// Retained backing for one contiguous [`FlatDict`] dictionary slice, either
+/// borrower-pinned in [`ImmutableFileCache`] or held uncached with an optional
+/// query-execution [`MemoryReservation`] on cache refusal.
+#[derive(Clone)]
+pub enum RetainedFlatDict {
+    /// Borrower-pinned entry inside [`ImmutableFileCache`] (`flat_dicts`).
+    Cached(Arc<ChargedEntry<FlatDict>>),
+    /// Namespace-refused uncached [`FlatDict`] governed by query memory when
+    /// a `MemoryPool` was bound.
+    Uncached(Arc<UncachedFlatDictReservation>),
+}
+
+impl RetainedFlatDict {
+    /// Borrows the underlying [`FlatDict`].
+    #[inline]
+    #[must_use]
+    pub fn flat(&self) -> &FlatDict {
+        match self {
+            Self::Cached(entry) => entry.value(),
+            Self::Uncached(uncached) => &uncached.flat,
+        }
+    }
+
+    /// Returns `true` when this [`FlatDict`] is already charged against either
+    /// [`ImmutableFileCache`] or a query [`MemoryReservation`].
+    #[inline]
+    #[must_use]
+    pub fn is_charged(&self) -> bool {
+        match self {
+            Self::Cached(_) => true,
+            Self::Uncached(uncached) => uncached.reservation.is_some(),
+        }
+    }
+
+    /// Returns the borrower-pinned cache entry when cache-resident.
+    #[inline]
+    #[must_use]
+    pub fn as_cached(&self) -> Option<&Arc<ChargedEntry<FlatDict>>> {
+        match self {
+            Self::Cached(entry) => Some(entry),
+            Self::Uncached(_) => None,
+        }
+    }
+}
+
+/// Uncached [`FlatDict`] paired with its optional query-execution
+/// [`MemoryReservation`] on cache namespace refusal.
+pub struct UncachedFlatDictReservation {
+    /// Contiguous decoded flat dictionary.
+    pub flat: FlatDict,
+    /// Query-pool memory reservation dropped when the last borrower releases.
+    pub reservation: Option<MemoryReservation>,
+}
+
+/// External byte owner exposing [`FlatDict::bytes`] zero-copy to Vortex
+/// [`ByteBuffer`] and Arrow buffers without copying payload bytes.
+#[derive(Clone)]
+pub struct FlatDictBytesOwner(pub RetainedFlatDict);
+
+impl AsRef<[u8]> for FlatDictBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0.flat().bytes.as_slice()
+    }
+}
+
+/// Constructs a zero-copy-payload Vortex `VarBinArray` directly over
+/// `retained`'s contiguous [`FlatDict`] without rebuilding `VarBinViewArray`.
+#[must_use]
+pub fn varbin_array_from_retained_flat_dict(
+    retained: RetainedFlatDict,
+    dtype: DType,
+) -> VortexArrayRef {
+    let offsets_buf = vortex::buffer::Buffer::<u32>::from(retained.flat().offsets.clone());
+    let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
+    let bytes_buf =
+        ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
+    let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+    VarBinArray::new(
+        offsets_arr,
+        bytes_buf,
+        dtype,
+        Validity::NonNullable,
+        &mut ctx,
+    )
+    .into_array()
+}
+
+/// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when backed
+/// by [`FlatDictBytesOwner`] (e.g. a `VarBinArray` produced by
+/// `FrontCodedDictCache` or a canonicalized `VarBinViewArray` sharing it).
+#[must_use]
+pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlatDict> {
+    for handle in array.buffer_handles() {
+        if let Some(host) = handle.as_host_opt()
+            && let Some(owner) = host.external_owner::<FlatDictBytesOwner>()
+        {
+            return Some(owner.0.clone());
+        }
+    }
+    None
 }
 
 impl RetainedBytes for FlatDict {
@@ -1831,6 +1957,29 @@ impl ImmutableFileCache {
             .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
     }
 
+    /// Async single-flight lookup or admission for a contiguous [`FlatDict`],
+    /// awaiting leader completion without blocking a Tokio worker thread and
+    /// honouring `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `build` or returns
+    /// [`CacheAdmissionError::Cancelled`] when `cancel` fires.
+    pub async fn get_or_insert_flat_dict_async<E, Fut>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheOutcome<FlatDict>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<FlatDict, E>>,
+    {
+        self.flat_dicts
+            .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+            .await
+    }
+
     /// Looks up a cached dictionary filter/transform entry if resident.
     #[must_use]
     pub fn get_dict_filter(&self, key: &DictFilterKey) -> Option<Arc<ChargedEntry<DictEvalEntry>>> {
@@ -2029,9 +2178,9 @@ mod tests {
                                 row_range: (0, 8_192),
                                 min: Some(StatScalar::I64(1)),
                                 max: Some(StatScalar::I64(100)),
-                                non_null: 8_192,
-                                null_count: 0,
-                                nan_count: 0,
+                                non_null: Some(8_192),
+                                null_count: Some(0),
+                                nan_count: Some(0),
                                 sum_i128: Some(42_000),
                                 sum_overflow: false,
                                 dict_code_range: None,

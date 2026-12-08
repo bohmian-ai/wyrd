@@ -290,6 +290,12 @@ impl VortexTopKScanExec {
         &self.spec.phase1_source
     }
 
+    /// Returns the underlying Phase 2 [`VortexSource`] for attempt-context binding.
+    #[inline]
+    pub(crate) fn phase2_vortex_source(&self) -> &VortexSource {
+        &self.spec.phase2_source
+    }
+
     /// Rebinds all embedded [`VortexSource`] handles (Phase 1, Phase 2, and
     /// stats `FileScanConfig`) for a fresh query execution without protobuf
     /// round-tripping.
@@ -557,6 +563,20 @@ impl VortexTopKScanExec {
         context: Arc<TaskContext>,
     ) -> DataFusionResult<RecordBatch> {
         let pool = context.memory_pool();
+        let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
+            .ok()
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
+            .unwrap_or_default();
+        crate::oracle::vortex_scan::bind_source_attempt_context(
+            &spec.phase1_source,
+            attempt_cancel.clone(),
+            Some(Arc::clone(pool)),
+        );
+        crate::oracle::vortex_scan::bind_source_attempt_context(
+            &spec.phase2_source,
+            attempt_cancel,
+            Some(Arc::clone(pool)),
+        );
         let decoded_onpair_cache = context
             .session_config()
             .get_extension::<DecodedOnPairCache>();
@@ -1509,6 +1529,15 @@ impl ExecutionPlan for VortexTopKScanExec {
                 "VortexTopKScanExec only has partition 0, got {partition}"
             )));
         }
+        let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
+            .ok()
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
+            .unwrap_or_default();
+        crate::oracle::vortex_scan::bind_plan_attempt_context(
+            self,
+            attempt_cancel,
+            Some(Arc::clone(context.memory_pool())),
+        );
         let spec = Arc::clone(&self.spec);
         let schema = Arc::clone(&self.spec.output_schema);
         let fut = async move { Self::run_top_k(spec, context).await };

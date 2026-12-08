@@ -2202,6 +2202,13 @@ impl Oracle {
             live_listing_lost: retained.live_listing_lost,
         };
         self.audit_read_decision(audit)?;
+        vortex_scan::bind_plan_attempt_context(
+            retained.root.as_ref(),
+            admitted.cancellation.clone(),
+            admitted
+                .execution()
+                .map(|exec| Arc::clone(exec.memory_pool())),
+        );
         self.bind_execution_sources(&retained.config, admitted, cut_deadline, deadline, &sources)
     }
 

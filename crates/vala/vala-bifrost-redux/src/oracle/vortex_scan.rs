@@ -6087,13 +6087,52 @@ pub(crate) mod tests {
                 >= borrowed_charge,
             "eviction must retain shared reservation while borrowed handle lives"
         );
-        drop(borrowed_handle);
-
-        // Concurrent distinct-key admission: resident + in_flight bounds and reconciliation.
-        let pause = crate::storage::file_cache::TestFlightPause::new();
-        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&pause)));
         warehouse.storage().clear_data_cache_for_test();
         opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
+        let mem_while_borrowed = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        assert!(
+            mem_while_borrowed >= borrowed_charge,
+            "borrowed reservation ({borrowed_charge}) must remain charged while borrowed handle lives (live={mem_while_borrowed})"
+        );
+        drop(borrowed_handle);
+        let mem_after_drop = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        assert_eq!(
+            mem_while_borrowed.saturating_sub(mem_after_drop),
+            borrowed_charge,
+            "dropping final borrowed handle must release exact retained segment reservation"
+        );
+
+        // Concurrent distinct-key admission: resident (small_path) + in_flight (big_path)
+        // both remain live and bounded simultaneously.
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
+        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        let small_warm_rows: usize = run_real_scan(
+            &small_path,
+            small_bytes.len(),
+            &small_batch.schema(),
+            true,
+            false,
+            true,
+            *FIXTURE_TENANT,
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await
+        .expect("warm small scan")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        assert_eq!(small_warm_rows, 300);
+
+        let pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&pause)));
         let pause_task_handle = tokio::spawn({
             run_real_scan(
                 &big_path,
@@ -6107,10 +6146,10 @@ pub(crate) mod tests {
             )
         });
         pause.wait_leader_entered().await;
-        let (_, in_flight_live) = file_cache.unwrapped_segments_accounted_bytes();
+        let (resident_live, in_flight_live) = file_cache.unwrapped_segments_accounted_bytes();
         assert!(
-            in_flight_live > 0,
-            "concurrent in_flight bytes must be accounted before decode allocation"
+            resident_live > 0 && in_flight_live > 0,
+            "concurrent resident ({resident_live}) + in_flight ({in_flight_live}) bytes must both be accounted before decode allocation"
         );
         pause.release();
         file_cache.set_unwrapped_segment_pause(None);
@@ -6412,8 +6451,50 @@ pub(crate) mod tests {
             RecordingMemoryPool::new(64 * 1024 * 1024),
         )
         .await;
-        let q1_rows: usize = q1_batches.iter().map(RecordBatch::num_rows).sum();
-        assert_eq!(q1_rows, 2); // mod 8 == 3 implies i % 16 in {3, 11}
+        let extract_group_rows = |batches: &[RecordBatch]| -> Vec<(String, i64, i64)> {
+            let mut rows = Vec::new();
+            for b in batches {
+                let cats = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("cat_a utf8");
+                let c1 = arrow::compute::cast(b.column(1), &DataType::Int64).expect("c1 i64");
+                let c2 = arrow::compute::cast(b.column(2), &DataType::Int64).expect("c2 i64");
+                let c1 = c1.as_any().downcast_ref::<Int64Array>().expect("c1");
+                let c2 = c2.as_any().downcast_ref::<Int64Array>().expect("c2");
+                for i in 0..b.num_rows() {
+                    rows.push((cats.value(i).to_owned(), c1.value(i), c2.value(i)));
+                }
+            }
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            rows
+        };
+        let q1_rows = extract_group_rows(&q1_batches);
+        assert_eq!(
+            q1_rows,
+            vec![
+                (
+                    "alpha-cat-03-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+                (
+                    "alpha-cat-11-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+            ]
+        );
+        assert_eq!(
+            warehouse
+                .storage()
+                .decoded_onpair_cache()
+                .expect("onpair cache")
+                .total_bytes(),
+            0,
+            "front-coded FlatDict scans must not populate duplicate legacy VarBinView cache"
+        );
         let dict_stats_after_q1 = file_cache.stats()[2];
         assert!(
             dict_stats_after_q1.misses >= 4,
@@ -6442,8 +6523,28 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(
-            q2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
-            2
+            extract_group_rows(&q2_batches),
+            vec![
+                (
+                    "alpha-cat-03-long-prefix-for-front-code".to_owned(),
+                    39_936,
+                    39_936
+                ),
+                (
+                    "alpha-cat-11-long-prefix-for-front-code".to_owned(),
+                    39_936,
+                    39_936
+                ),
+            ]
+        );
+        assert_eq!(
+            warehouse
+                .storage()
+                .decoded_onpair_cache()
+                .expect("onpair cache")
+                .total_bytes(),
+            0,
+            "repeat front-coded FlatDict query must keep legacy DecodedOnPairCache empty"
         );
         let dict_stats_after_q2 = file_cache.stats()[2];
         assert!(
@@ -6570,16 +6671,19 @@ pub(crate) mod tests {
             let path_str = path.to_string();
             let size = file_bytes.len();
             tokio::spawn(async move {
+                use datafusion_distributed::WorkerPlanRewriteHandler as _;
+
                 let source: Arc<dyn FileSource> = if follower {
                     let mut opts = vortex_datafusion::VortexTableOptions::default();
                     opts.scan_v2 = scan_v2;
-                    let base = VortexSource::new(
-                        TableSchema::from(Arc::clone(&schema)),
-                        oracle_vortex_session(),
+                    Arc::new(
+                        VortexSource::new(
+                            TableSchema::from(Arc::clone(&schema)),
+                            oracle_vortex_session(),
+                        )
+                        .with_options(opts)
+                        .with_projection_pushdown(true),
                     )
-                    .with_options(opts)
-                    .with_projection_pushdown(true);
-                    bind_warehouse_source_with_options(&base, &warehouse, *FIXTURE_TENANT, true)
                 } else {
                     let mut opts = vortex_datafusion::VortexTableOptions::default();
                     opts.scan_v2 = scan_v2;
@@ -6606,7 +6710,7 @@ pub(crate) mod tests {
                             crate::catalog::event_time::EventTimeBoundsDefect::Missing,
                         ),
                     }],
-                    &HotObjects::Warehouse(warehouse),
+                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
                     &schema,
                     None,
                     &Arc::new(crate::resources::OracleSessionShape::for_test().config_options()),
@@ -6619,17 +6723,32 @@ pub(crate) mod tests {
                     deadline: chrono::Utc::now() + chrono::Duration::hours(1),
                 };
                 let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
-                bind_plan_attempt_context(
-                    plan.as_ref(),
-                    cancel,
-                    Some(Arc::clone(&pool)
-                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
-                );
-                let task_ctx = super::super::bindings::bind_test_session(
-                    datafusion::prelude::SessionConfig::new(),
-                    pool,
-                    grant,
-                );
+                let session_cfg = datafusion::prelude::SessionConfig::new();
+                let plan = if follower {
+                    let handler = super::super::exec::TenantWarehouseReads::with_attempt(
+                        warehouse,
+                        *FIXTURE_TENANT,
+                        cancel,
+                        Some(Arc::clone(&pool)
+                            as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                    );
+                    handler
+                        .rewrite_worker_plan(datafusion_distributed::WorkerPlanRewriteEvent {
+                            plan,
+                            session_config: &session_cfg,
+                        })
+                        .expect("follower rewrite")
+                        .plan
+                } else {
+                    bind_plan_attempt_context(
+                        plan.as_ref(),
+                        cancel,
+                        Some(Arc::clone(&pool)
+                            as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                    );
+                    plan
+                };
+                let task_ctx = super::super::bindings::bind_test_session(session_cfg, pool, grant);
                 datafusion::physical_plan::collect(plan, task_ctx).await
             })
         };

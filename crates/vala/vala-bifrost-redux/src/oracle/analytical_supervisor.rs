@@ -448,7 +448,11 @@ impl AnalyticalSupervisor {
                 },
             ));
         }
-        if let Err(error) = self.registry.register(graph, runtime.clone()) {
+        let cancel = self.root_cancel.child_token();
+        if let Err(error) =
+            self.registry
+                .register_with_cancellation(graph, runtime.clone(), cancel.clone())
+        {
             return Err((Box::new(resources), error));
         }
         graphs.insert(
@@ -458,7 +462,7 @@ impl AnalyticalSupervisor {
                 retained_admission: None,
                 running_query: None,
                 runtime,
-                cancel: self.root_cancel.child_token(),
+                cancel,
                 metric_fold: None,
             }),
         );

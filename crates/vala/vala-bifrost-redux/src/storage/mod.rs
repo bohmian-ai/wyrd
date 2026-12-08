@@ -21,7 +21,8 @@ pub use crate::storage::file_cache::ImmutableFileCache;
 use crate::storage::footer_cache::FooterCache;
 pub(crate) use crate::storage::range_cache::{
     CachedDecodedVarBinView, DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
-    SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_storage_origin,
+    SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
+    buffer_storage_origin,
 };
 
 pub use crate::storage::error::BifrostStorageError;

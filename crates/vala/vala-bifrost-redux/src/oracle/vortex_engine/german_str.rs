@@ -1136,7 +1136,15 @@ impl BorrowedDict {
     #[inline]
     pub(crate) fn bytes_at(&self, idx: usize) -> &[u8] {
         match self {
-            Self::Decoded(v) => varbinview_bytes_at(v, idx),
+            Self::Decoded(v) => {
+                if let Some(flat) = v.flat_dict()
+                    && let Ok(code) = u32::try_from(idx)
+                    && let Some(bytes) = flat.value().get_bytes(code)
+                {
+                    return bytes;
+                }
+                varbinview_bytes_at(v, idx)
+            }
             Self::Compressed(c) => c.token_bytes_at(idx),
         }
     }

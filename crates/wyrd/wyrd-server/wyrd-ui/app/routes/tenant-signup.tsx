@@ -47,9 +47,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
     } else {
       target = await browserSessions.password('signup', tenantKey, { invitation_code: code, username: field(form, 'username', 256), password: field(form, 'password') }, url, jar.cookies);
     }
-    const headers = new Headers();
-    jar.applyTo(headers);
-    return redirect(target, { headers });
+    return redirect(target);
   });
 }
 

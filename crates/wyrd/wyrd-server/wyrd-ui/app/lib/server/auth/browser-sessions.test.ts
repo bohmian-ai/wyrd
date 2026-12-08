@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { afterEach, expect, test, vi } from 'vitest';
 import { loader as tenantLayout } from '~/routes/tenant-layout';
+import { loader as account } from '~/routes/tenant-settings-account';
 import { action as login } from '~/routes/tenant-login';
+import { requestGate, requireApiSession } from '~/server/session';
 import type { CookieJar } from '../http';
 import { BrowserSessions } from './browser-sessions';
 
@@ -235,16 +237,88 @@ test('metadata requires current live enumeration', async () => {
   expect(sibling.values.get('wyrd_session_beta')).toBe('b.2');
 });
 
-test('the tenant layout reads its session once and the name block once', async () => {
-  const requests = server((request) =>
-    new URL(request.url).pathname === '/v1/me' ? Response.json({ display_name: 'Ada Reyes', email: 'ada@acme.test' }) : Response.json({ sessions: [view] })
+/** Run `loaders` as one request through the root `requestGate`, answering what they return or throw as a Response. */
+function through(request: Request, ...loaders: Array<(args: never) => Promise<unknown>>) {
+  const args = { params: { tenantKey: 'acme' }, request } as never;
+  const next = async () => {
+    try {
+      return Response.json(await Promise.all(loaders.map((loader) => loader(args))));
+    } catch (thrown) {
+      if (thrown instanceof Response) return thrown;
+      throw thrown;
+    }
+  };
+  return requestGate({ request, params: {}, context: {} as never, unstable_pattern: '' } as never, next) as Promise<Response>;
+}
+
+/** Each upstream read's path and query. */
+const paths = (requests: Request[]) => requests.map((request) => new URL(request.url).pathname + new URL(request.url).search);
+
+test('one Account document reads the selected session once and the profile once, and the shell shows the person', async () => {
+  const profile = { display_name: 'Ada Reyes', username: null, email: 'ada@acme.test', authentication: 'sso', principal_id: 'p-1', permissions: [] };
+  const requests = server((request) => {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/v1/principals/me') return Response.json(profile);
+    if (pathname.startsWith('/v1/principals/')) return Response.json({ items: [], next_cursor: null });
+    if (pathname === '/auth/browser/methods') return Response.json({ email_discovery: false });
+    return Response.json({ sessions: [view] });
+  });
+
+  const response = await through(new Request('https://wyrd.example/t/acme/settings/account', { headers: { cookie: 'wyrd_session_acme=a.1' } }), tenantLayout, account);
+  const [shell, page] = (await response.json()) as [{ me: unknown }, { profile: { display_name: string } }];
+
+  expect(shell.me).toEqual({ name: 'Ada Reyes', detail: 'ada@acme.test' });
+  expect(page.profile.display_name).toBe('Ada Reyes');
+  const read = paths(requests);
+  expect(read.filter((path) => path === '/auth/browser/session?tenant=acme')).toHaveLength(1);
+  expect(read.filter((path) => path === '/v1/principals/me')).toHaveLength(1);
+  // Account's enumeration of every signed-in workspace stays its own read.
+  expect(read.filter((path) => path === '/auth/browser/session')).toHaveLength(1);
+
+  // A later request checks the session again.
+  await through(new Request('https://wyrd.example/t/acme', { headers: { cookie: 'wyrd_session_acme=a.1' } }), tenantLayout);
+  expect(paths(requests).filter((path) => path === '/auth/browser/session?tenant=acme')).toHaveLength(2);
+});
+
+test('an API key session shows as an API key in the shell', async () => {
+  server((request) =>
+    new URL(request.url).pathname === '/v1/principals/me'
+      ? Response.json({ status: 403, code: 'WYRD_AUTH_403_DENIED', title: 'Denied' }, { status: 403 })
+      : Response.json({ sessions: [view] })
   );
+  const response = await through(new Request(url, { headers: { cookie: 'wyrd_session_acme=a.1' } }), tenantLayout);
+  expect(((await response.json()) as [{ me: unknown }])[0].me).toEqual({ name: 'API key', detail: null });
+});
 
-  const data = await tenantLayout({ params: { tenantKey: 'acme' }, request: new Request(url, { headers: { cookie: 'wyrd_session_acme=a.1; theme=dark' } }) } as never);
+test('a dead session is cleared on the sign-in redirect and the resource refusal, and a live sibling cookie is kept', async () => {
+  server(() => Response.json({ title: 'Expired' }, { status: 401 }));
+  const cookie = 'wyrd_session_acme=dead; wyrd_session_beta=live';
 
-  expect(data).toEqual({ tenant: { key: 'acme', name: 'Acme' }, me: { name: 'Ada Reyes', detail: 'ada@acme.test' } });
-  expect(requests.map((request) => new URL(request.url).pathname)).toEqual(['/auth/browser/session', '/v1/me']);
-  for (const request of requests) expect(request.headers.get('cookie')).toBe('wyrd_session_acme=a.1');
+  const page = await through(new Request(url, { headers: { cookie } }), tenantLayout);
+  expect([page.status, page.headers.get('location')]).toEqual([302, '/t/acme/login']);
+  expect(page.headers.getSetCookie()).toEqual(['wyrd_session_acme=; Path=/; Max-Age=0']);
+
+  const resource = await through(new Request(`${url}/observe/support`, { headers: { cookie } }), (args: { request: Request }) => requireApiSession('acme', args.request));
+  expect(resource.status).toBe(401);
+  expect(resource.headers.getSetCookie()).toEqual(['wyrd_session_acme=; Path=/; Max-Age=0']);
+});
+
+test('Account enumeration relays the clear Rust answers for a dead sibling session', async () => {
+  server((request) => {
+    const { pathname, search } = new URL(request.url);
+    if (pathname === '/auth/browser/session' && !search)
+      return Response.json({ sessions: [view] }, { headers: { 'set-cookie': 'wyrd_session_beta=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' } });
+    if (pathname === '/auth/browser/session') return Response.json({ sessions: [view] });
+    if (pathname === '/auth/browser/methods') return Response.json({ email_discovery: false });
+    if (pathname === '/v1/principals/me') return Response.json({ display_name: 'Ada', email: null, authentication: 'sso' });
+    return Response.json({ items: [], next_cursor: null });
+  });
+  const response = await through(
+    new Request('https://wyrd.example/t/acme/settings/account', { headers: { cookie: 'wyrd_session_acme=a.1; wyrd_session_beta=dead' } }),
+    account
+  );
+  expect(response.status).toBe(200);
+  expect(response.headers.getSetCookie()).toEqual(['wyrd_session_beta=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax']);
 });
 
 test('a throttled password sign-in keeps its refusal and when to retry, and sets no cookie', async () => {
@@ -265,6 +339,7 @@ test('a throttled password sign-in keeps its refusal and when to retry, and sets
       })
   );
   const form = new FormData();
+  form.set('intent', 'password');
   form.set('username', 'ada');
   form.set('password', 'wrong');
 

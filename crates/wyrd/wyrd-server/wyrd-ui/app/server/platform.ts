@@ -1,8 +1,8 @@
 /**
  * The platform console's server side. Rust owns every console session and
- * cookie; this resolves the session once per request, refuses a mutation from
- * another origin before anything is read, relays the cookies Rust answers and
- * turns a refusal into its safe problem. A session never leaves the server:
+ * cookie; this resolves the session once per request and turns a refusal
+ * into its safe problem. The root `requestGate` has already refused a mutation
+ * from another origin and relays every cookie Rust answers. A session never leaves the server:
  * pages receive only its safe `view`.
  */
 import { createContext, data, redirect, type ActionFunctionArgs, type LoaderFunctionArgs, type MiddlewareFunction } from 'react-router';
@@ -11,7 +11,7 @@ import { platformConsole, type PlatformSession } from '$lib/server/auth/platform
 import { reject } from '$lib/server/auth/session';
 import { problem, safeProblem, type WyrdProblem } from '$lib/server/problem';
 import { createCookieJar } from './cookies';
-import { refuse, sameOrigin } from './session';
+import { refuse } from './session';
 
 type CookieJar = ReturnType<typeof createCookieJar>;
 
@@ -21,25 +21,14 @@ export type Refused = { problem: WyrdProblem };
 /** The request's live console session, set by `consoleGate` and read by every route under it. */
 const consoleContext = createContext<PlatformSession>();
 
-/** `response` carrying every cookie Rust set or cleared during this request. */
-export function relayed(response: Response, jar: CookieJar): Response {
-  if (!jar.setCookies.length) return response;
-  // A redirect or relayed answer has immutable headers, so the response is rebuilt rather than edited.
-  const headers = new Headers(response.headers);
-  jar.applyTo(headers);
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-}
-
 /**
- * The middleware of every `/platform/ui` page. A mutation from another
- * origin is refused before any session is read. Without a live session a page
+ * The middleware of every `/platform/ui` page. Without a live session a page
  * load goes to `/platform` and anything else is the unauthenticated problem.
  * The session is read from Rust once per request, whatever number of loaders
  * and actions run under it.
  */
 export const consoleGate: MiddlewareFunction<Response> = async ({ request, context }, next) => {
   const reads = request.method === 'GET' || request.method === 'HEAD';
-  if (!reads && !sameOrigin(request)) return refuse(problem('originRefused'));
   const jar = createCookieJar(request);
   let session: PlatformSession | null;
   try {
@@ -50,12 +39,12 @@ export const consoleGate: MiddlewareFunction<Response> = async ({ request, conte
     throw data(refusal, { status: refusal.status });
   }
   if (!session) {
-    if (reads) return relayed(redirect('/platform', 303), jar);
+    if (reads) return redirect('/platform', 303);
     const refusal = problem('unauthenticated');
     throw data(refusal, { status: refusal.status });
   }
   context.set(consoleContext, session);
-  return relayed(await next(), jar);
+  return next();
 };
 
 /** The console session `consoleGate` resolved for this request; a route outside the gate has none and throws. */
@@ -104,28 +93,19 @@ export async function consoleRead<T>(args: LoaderFunctionArgs, read: (session: P
   }
 }
 
-/** The `Set-Cookie` headers of every cookie Rust set or cleared during this request, for a `data` or `redirect` answer. */
-export function cookieHeaders(jar: CookieJar): Headers {
-  const headers = new Headers();
-  jar.applyTo(headers);
-  return headers;
-}
-
 /**
- * Answer one console resource POST that a script reads: from this origin
- * only, as the live session, with Rust's cookies relayed. Another origin, a
- * missing session and a refusal are each the safe problem as JSON under its
+ * Answer one console resource POST that a script reads, as the live session.
+ * A missing session and a refusal are each the safe problem as JSON under its
  * status, never a redirect.
  */
 export async function consoleApi(request: Request, answer: (session: PlatformSession, url: URL, jar: CookieJar) => Promise<Response>): Promise<Response> {
-  if (!sameOrigin(request)) return refuse(problem('originRefused'));
   const url = new URL(request.url);
   const jar = createCookieJar(request);
   try {
     const session = await platformConsole.read(url, jar.cookies);
-    return relayed(session ? await answer(session, url, jar) : refuse(problem('unauthenticated')), jar);
+    return session ? await answer(session, url, jar) : refuse(problem('unauthenticated'));
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return relayed(refuse(safeProblem(cause)), jar);
+    return refuse(safeProblem(cause));
   }
 }

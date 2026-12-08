@@ -7,10 +7,15 @@ import '@fontsource/jetbrains-mono/400.css';
 import '@fontsource/jetbrains-mono/500.css';
 import '@fontsource/jetbrains-mono/600.css';
 import './app.css';
-import { withPrivateCache } from '~/server/session';
+import { requestGate, withPrivateCache } from '~/server/session';
 
-/** Every response this app answers, pages, loader data, actions, resource reads and refusals alike, is private to its reader. */
-export const middleware: MiddlewareFunction<Response>[] = [async (_args, next) => withPrivateCache(await next())];
+/**
+ * Every response this app answers, pages, loader data, actions, resource reads
+ * and refusals alike, is private to its reader. `requestGate` refuses a
+ * mutation from another origin before anything runs and relays every cookie
+ * Rust answered.
+ */
+export const middleware: MiddlewareFunction<Response>[] = [async (_args, next) => withPrivateCache(await next()), requestGate];
 
 export function Layout({ children }: { children: React.ReactNode }) {
   return (

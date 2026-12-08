@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { CookieJar, CookieOptions } from '$lib/server/http';
 
 function serializeCookie(name: string, value: string, opts: CookieOptions): string {
@@ -14,12 +15,19 @@ function serializeCookie(name: string, value: string, opts: CookieOptions): stri
   return parts.join('; ');
 }
 
+/** One request's cookie jar: what the browser presented, and the `Set-Cookie` answers queued for its response. */
+export type RequestCookies = { cookies: CookieJar; setCookies: string[] };
+
 /**
- * One request's cookie jar over the Web `Request`: `cookies` reads what the
- * browser presented and records what the server answers, and `applyTo` writes
- * those answers as `Set-Cookie` headers.
+ * What one request shares among its middleware, loaders and actions: one
+ * cookie jar, so every cookie Rust sets or clears reaches the response, and
+ * the reads made once per request, keyed by what they read.
  */
-export function createCookieJar(request: Request): { cookies: CookieJar; setCookies: string[]; applyTo: (headers: Headers) => void } {
+type Scope = { jar: RequestCookies; once: Map<string, Promise<unknown>> };
+
+const scope = new AsyncLocalStorage<Scope>();
+
+function newJar(request: Request): RequestCookies {
   const jar = new Map<string, string>();
   const raw = request.headers.get('cookie') ?? '';
   for (const part of raw.split(';')) {
@@ -49,9 +57,41 @@ export function createCookieJar(request: Request): { cookies: CookieJar; setCook
     },
   };
 
-  const applyTo = (headers: Headers) => {
-    for (const c of setCookies) headers.append('set-cookie', c);
-  };
+  return { cookies, setCookies };
+}
 
-  return { cookies, setCookies, applyTo };
+/**
+ * This request's cookie jar. Inside `withRequestScope` every caller shares
+ * one jar, whose answers the root middleware writes to the response, redirects
+ * and refusals included; outside one (a unit test) it is a fresh jar.
+ */
+export function createCookieJar(request: Request): RequestCookies {
+  return scope.getStore()?.jar ?? newJar(request);
+}
+
+/**
+ * The value `read` resolves, read at most once per request under `key`;
+ * concurrent loaders join the first read. Outside a request scope it reads
+ * every time. A later request reads again, so authority is always current.
+ */
+export function oncePerRequest<T>(key: string, read: () => Promise<T>): Promise<T> {
+  const once = scope.getStore()?.once;
+  if (!once) return read();
+  let pending = once.get(key) as Promise<T> | undefined;
+  if (!pending) once.set(key, (pending = read()));
+  return pending;
+}
+
+/**
+ * Run `next` with one shared jar and once-per-request reads, then answer its
+ * response with every cookie Rust set or cleared during the request.
+ */
+export async function withRequestScope(request: Request, next: () => Promise<Response>): Promise<Response> {
+  const jar = newJar(request);
+  const response = await scope.run({ jar, once: new Map() }, next);
+  if (!jar.setCookies.length) return response;
+  // A redirect or relayed upstream answer has immutable headers, so the response is rebuilt rather than edited.
+  const headers = new Headers(response.headers);
+  for (const cookie of jar.setCookies) headers.append('set-cookie', cookie);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

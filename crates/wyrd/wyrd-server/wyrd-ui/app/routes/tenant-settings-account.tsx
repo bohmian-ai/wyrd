@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { Form, Link, redirect, useActionData, useLoaderData, useSearchParams, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
-import type { CredentialList, CurrentUserProfile } from 'wyrd-ai';
+import type { CredentialList } from 'wyrd-ai';
 import { call, id, read } from '$lib/server/admin';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { reject } from '$lib/server/auth/session';
 import { field } from '$lib/server/form';
+import { currentProfile } from '$lib/server/profile';
 import { safeProblem } from '$lib/server/problem';
 import { ProblemNotice, type ShownProblem } from '~/components/observe/Console';
 import { BODY, DataTable, LINK, MONO, TD } from '~/components/repositories/parts';
@@ -37,7 +38,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   try {
     // The session already names its principal, so the key page does not wait for the profile.
     const [profile, keys, methods] = await Promise.all([
-      read<CurrentUserProfile>(session, '/principals/me'),
+      currentProfile(session).then((read) => (read.ok ? read.profile : reject(read.problem))),
       read<CredentialList>(session, `/principals/${id(session.principalId)}/credentials?limit=50${after ? `&cursor=${id(after)}` : ''}`),
       browserSessions.methods(session.tenantKey, url),
     ]);
@@ -59,11 +60,7 @@ type Acted = { issued?: { id: string; credential: string }; revoked?: string; pr
 export function action({ params, request }: ActionFunctionArgs) {
   return tenantAction(params.tenantKey, request, async (form, session: BrowserSession, url, jar): Promise<Acted> => {
     const own = `/principals/${id(session.principalId)}/credentials`;
-    const leave = (to: string) => {
-      const headers = new Headers();
-      jar.applyTo(headers);
-      return redirect(to, { status: 303, headers });
-    };
+    const leave = (to: string) => redirect(to, 303);
     const login = `/t/${encodeURIComponent(session.tenantKey)}/login`;
     switch (form.get('intent')) {
       case 'create': {

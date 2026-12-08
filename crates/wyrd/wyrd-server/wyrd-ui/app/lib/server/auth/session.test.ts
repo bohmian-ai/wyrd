@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vitest';
-import { requireApiSession, requireTenantSession, tenantAction } from '~/server/session';
+import { requestGate, requireApiSession, requireTenantSession } from '~/server/session';
 import { LocalSessions, reject } from './session';
 
 /** The server's answer to each session lookup the request helpers make. */
@@ -42,15 +42,28 @@ const thrown = (refusing: Promise<unknown>) =>
     (cause: unknown) => cause as Response
   );
 
-test('a mutation without this exact public Origin is refused before any session is read', async () => {
-  const run = vi.fn();
-  const post = (headers: Record<string, string>) => new Request('http://localhost/t/acme/verify/executions/exec_1/cancel', { method: 'POST', headers, body: new FormData() });
+test('the root gate refuses a mutation without this exact public Origin before anything runs, and passes the rest', async () => {
+  const gate = (request: Request) => {
+    const next = vi.fn(async () => new Response('ran'));
+    return { next, answer: requestGate({ request, params: {}, context: {} as never, unstable_pattern: '' } as never, next) as Promise<Response> };
+  };
+  const post = (path: string, headers: Record<string, string>) => new Request(`http://localhost${path}`, { method: 'POST', headers, body: new FormData() });
   for (const headers of [{}, { origin: 'http://evil.test' }, { origin: 'http://localhost:8080' }] as Record<string, string>[]) {
-    expect(await tenantAction('acme', post(headers), run)).toMatchObject({ init: { status: 403 }, data: { problem: { code: 'WYRD_AUTH_403_ORIGIN_REFUSED' } } });
-    const refused = await thrown(requireApiSession('acme', post(headers)));
+    const { next, answer } = gate(post('/t/acme/verify/executions/exec_1/cancel', headers));
+    const refused = await answer;
     expect([refused.status, ((await refused.json()) as { code: string }).code]).toEqual([403, 'WYRD_AUTH_403_ORIGIN_REFUSED']);
+    expect(next).not.toHaveBeenCalled();
   }
-  expect(run).not.toHaveBeenCalled();
+  for (const request of [
+    post('/t/acme/verify/executions/exec_1/cancel', { origin: 'http://localhost' }),
+    new Request('http://localhost/t/acme/verify'),
+    // Rust's authorization server judges its own requests.
+    post('/auth/browser/login', {}),
+  ]) {
+    const { next, answer } = gate(request);
+    expect(await (await answer).text()).toBe('ran');
+    expect(next).toHaveBeenCalledOnce();
+  }
   expect(read).not.toHaveBeenCalled();
 });
 

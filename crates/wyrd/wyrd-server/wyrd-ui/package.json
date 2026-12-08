@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "package": "pnpm --filter wyrd-ai-ui build",
-    "dev": "react-router dev",
+    "dev": "pnpm package && react-router dev",
     "build": "pnpm package && react-router build && node scripts/emit-entry.mjs",
     "start": "node build/index.js",
     "check": "pnpm package && pnpm --filter wyrd-ai-ui check && react-router typegen && tsc --noEmit",

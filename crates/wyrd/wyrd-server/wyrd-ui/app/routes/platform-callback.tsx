@@ -7,7 +7,6 @@ import { safeProblem, type WyrdProblem } from '$lib/server/problem';
 import { Entry, NOTE, WIDE_PRIMARY } from '~/components/onboarding';
 import { cn } from '~/components/ui/primitives';
 import { createCookieJar } from '~/server/cookies';
-import { cookieHeaders } from '~/server/platform';
 
 /**
  * Where the platform identity provider returns: Rust finishes the login
@@ -23,10 +22,10 @@ export async function loader({ request }: LoaderFunctionArgs) {
     reauthenticated = await platformConsole.finishSso({ code, state, iss: iss || undefined }, url, jar.cookies);
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return data({ reauthenticated: false, problem: worded(safeProblem(cause), 'identity', 401) as WyrdProblem | null }, { headers: cookieHeaders(jar) });
+    return data({ reauthenticated: false, problem: worded(safeProblem(cause), 'identity', 401) as WyrdProblem | null });
   }
-  if (!reauthenticated) return redirect('/platform/ui', { status: 303, headers: cookieHeaders(jar) });
-  return data({ reauthenticated, problem: null as WyrdProblem | null }, { headers: cookieHeaders(jar) });
+  if (!reauthenticated) return redirect('/platform/ui', 303);
+  return data({ reauthenticated, problem: null as WyrdProblem | null });
 }
 
 /**

@@ -3,7 +3,6 @@ import { isHttpError } from '$lib/server/http';
 import { platformConsole } from '$lib/server/auth/platform-sessions';
 import { problem, safeProblem } from '$lib/server/problem';
 import { createCookieJar } from '~/server/cookies';
-import { relayed } from '~/server/platform';
 import { refuse, sameOrigin } from '~/server/session';
 
 /**
@@ -20,5 +19,5 @@ export async function action({ request }: ActionFunctionArgs) {
     if (!isHttpError(cause)) throw cause;
     if (cause.status !== 401) return refuse(safeProblem(cause));
   }
-  return relayed(redirect('/platform?ended=1', 303), jar);
+  return redirect('/platform?ended=1', 303);
 }

@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { Link, Outlet, useLoaderData, useLocation, useNavigate } from 'react-router';
-import type { LoaderFunctionArgs } from 'react-router';
+import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   Home,
@@ -21,31 +21,39 @@ import {
 import { requireTenantSession } from '~/server/session';
 import { WyrdLogo, cn } from '~/components/ui/primitives';
 import { useThemeMode } from '~/lib/chartTheme';
-import { exceptSpanSelection } from '~/lib/revalidate';
+import type { BrowserSession } from '$lib/server/auth/browser-sessions';
+import { currentProfile } from '$lib/server/profile';
 
-export const shouldRevalidate = exceptSpanSelection;
+/**
+ * The shell shows the tenant and who is signed in, which change only with
+ * the tenant or after an action; any other navigation in the tenant, a page
+ * of one table included, leaves it settled. Each page still checks the
+ * session on its own request.
+ */
+export function shouldRevalidate({ currentParams, nextParams, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+  return formMethod || currentParams.tenantKey !== nextParams.tenantKey ? defaultShouldRevalidate : false;
+}
+
+/**
+ * The name block's person: display name, else username, else email, with the
+ * email as the second line. Read from the caller's own `/principals/me`, which
+ * refuses a principal that is not a User: one signed in with its API key shows
+ * as that, never as its id. The read is shared with a page reading the same
+ * profile in this request.
+ */
+async function identity(session: BrowserSession): Promise<{ name: string; detail: string | null } | null> {
+  const read = await currentProfile(session);
+  if (!read.ok) return read.problem.status === 403 ? { name: 'API key', detail: null } : null;
+  const { display_name, username, email } = read.profile;
+  const name = display_name ?? username ?? email;
+  return name ? { name, detail: email } : null;
+}
 
 export async function loader({ params, request }: LoaderFunctionArgs) {
-  const tenantKey = params.tenantKey ?? 'dev';
-  const { session } = await requireTenantSession(tenantKey, request);
-  const ctx = session.context();
-  let me: { name: string; detail: string } = {
-    name: ctx.tenant.name,
-    detail: ctx.tenant.key,
-  };
-  try {
-    const res = await session.api('GET', '/me', undefined, request.signal);
-    if (res.ok) {
-      const profile = (await res.json()) as { display_name?: string; username?: string; email?: string };
-      const name = profile.display_name ?? profile.username ?? profile.email ?? ctx.tenant.name;
-      me = { name, detail: profile.email ?? ctx.tenant.name };
-    }
-  } catch {
-    // Fall back to tenant metadata if /me is unavailable.
-  }
+  const { session } = await requireTenantSession(params.tenantKey ?? '', request);
   return {
-    tenant: { key: ctx.tenant.key, name: ctx.tenant.name },
-    me,
+    tenant: { key: session.tenantKey, name: session.tenantName },
+    me: (await identity(session)) ?? { name: session.tenantName, detail: session.tenantKey },
   };
 }
 

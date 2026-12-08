@@ -8,7 +8,6 @@ import { Entry, NOTE } from '~/components/onboarding';
 import { PasswordInput } from '~/components/settings/parts';
 import { Button, Field, Input, cn } from '~/components/ui/primitives';
 import { createCookieJar } from '~/server/cookies';
-import { cookieHeaders, relayed } from '~/server/platform';
 import { publicAction } from '~/server/session';
 
 /** A signed-in operator goes to the console; anyone else sees the sign-in methods Rust offers. */
@@ -16,12 +15,12 @@ export async function loader({ request }: LoaderFunctionArgs) {
   const url = new URL(request.url);
   const jar = createCookieJar(request);
   try {
-    if (await platformConsole.read(url, jar.cookies)) return relayed(redirect('/platform/ui', 303), jar);
+    if (await platformConsole.read(url, jar.cookies)) return redirect('/platform/ui', 303);
     const methods = await platformConsole.methods(url);
-    return data({ methods, ended: url.searchParams.has('ended'), problem: null as WyrdProblem | null }, { headers: cookieHeaders(jar) });
+    return data({ methods, ended: url.searchParams.has('ended'), problem: null as WyrdProblem | null });
   } catch (cause) {
     if (!isHttpError(cause)) throw cause;
-    return data({ methods: { password: true, oidc: false }, ended: false, problem: safeProblem(cause) as WyrdProblem | null }, { headers: cookieHeaders(jar) });
+    return data({ methods: { password: true, oidc: false }, ended: false, problem: safeProblem(cause) as WyrdProblem | null });
   }
 }
 
@@ -49,7 +48,7 @@ export function action({ request }: ActionFunctionArgs) {
       const wait = retryAfter(value);
       return data({ problem: value, username }, { status: value.status, headers: wait ? { 'retry-after': String(wait) } : undefined });
     }
-    return redirect(target, { status: 303, headers: cookieHeaders(jar) });
+    return redirect(target, 303);
   });
 }
 

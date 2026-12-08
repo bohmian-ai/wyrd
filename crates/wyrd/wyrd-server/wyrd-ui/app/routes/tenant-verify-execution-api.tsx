@@ -13,10 +13,9 @@ import type { DriftContext, Part, SessionMembers } from 'wyrd-ai-ui/execution';
 import { loadPanel, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { z } from 'zod';
-import { browserSessions } from '$lib/server/auth/browser-sessions';
 import { problem, relayAnswer, upstreamProblem } from '$lib/server/problem';
 import { MEDIA_MAX, TEXT_MAX, inlineTypeOf, isInlineType, previewOf } from '~/lib/artifacts';
-import { createCookieJar } from '~/server/cookies';
+import { tenantSession } from '~/server/session';
 
 /** One publication's body or manifest, and the text of the file asked for when the preview policy allows reading it. */
 export interface PublicationRead {
@@ -55,7 +54,7 @@ const relay = async (response: Response) =>
   new Response(await response.text(), { status: response.status, headers: { 'content-type': 'application/problem+json', 'x-content-type-options': 'nosniff' } });
 
 /** The tenant's live browser session; a fetch gets a problem, never a login redirect. */
-const sessionOf = (tenantKey: string, request: Request) => browserSessions.read(tenantKey, new URL(request.url), createCookieJar(request).cookies);
+const sessionOf = tenantSession;
 
 const whole = (value: string | null) => (value !== null && /^\d+$/.test(value) ? Number(value) : undefined);
 
@@ -195,7 +194,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
 
 /** `POST cancel`, `POST approvals/:approvalId`, `PUT feedback`: relay the operation's answer or the server's stable problem. */
 export async function action({ params, request }: ActionFunctionArgs) {
-  // A JSON content type cannot be sent cross-origin without a preflight, so another site cannot drive these with the session cookie.
+  // The root `requestGate` has already refused another origin; these operations take JSON alone.
   if (!request.headers.get('content-type')?.startsWith('application/json')) return refuse('validation');
   const session = await sessionOf(params.tenantKey ?? '', request);
   if (!session) return refuse('unauthenticated');

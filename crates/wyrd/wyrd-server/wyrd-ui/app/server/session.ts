@@ -1,16 +1,26 @@
-import { data, redirect } from 'react-router';
+import { data, redirect, type MiddlewareFunction } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { problem, retryAfter, safeProblem, type WyrdProblem } from '$lib/server/problem';
-import { createCookieJar } from './cookies';
+import { createCookieJar, oncePerRequest, withRequestScope } from './cookies';
 
 type CookieJar = ReturnType<typeof createCookieJar>;
+
+/** The tenant's selected session, resolved by Rust once per request however many loaders ask. */
+function selectedSession(tenantKey: string, url: URL, jar: CookieJar): Promise<BrowserSession | null> {
+  return oncePerRequest(`session:${tenantKey}`, () => browserSessions.read(tenantKey, url, jar.cookies));
+}
+
+/** The tenant's live session for this request, or `null`; a lookup the server refuses throws its `HttpError`. */
+export function tenantSession(tenantKey: string, request: Request): Promise<BrowserSession | null> {
+  return selectedSession(tenantKey, new URL(request.url), createCookieJar(request));
+}
 
 /** The tenant's live session and this request's cookie jar; a refused lookup is the upstream `HttpError`. */
 async function readSession(tenantKey: string, request: Request): Promise<{ session: BrowserSession; url: URL; jar: CookieJar }> {
   const url = new URL(request.url);
   const jar = createCookieJar(request);
-  const session = await browserSessions.read(tenantKey, url, jar.cookies);
+  const session = await selectedSession(tenantKey, url, jar);
   if (!session) {
     throw redirect(`/t/${encodeURIComponent(tenantKey)}/login`);
   }
@@ -66,17 +76,32 @@ export function refuse(refusal: { readonly status?: number; readonly code?: stri
 /** A mutation must come from this public origin, before any session is read. */
 export const sameOrigin = (request: Request) => request.headers.get('origin') === new URL(request.url).origin;
 
+/** Methods that never change state; every other request is a mutation. */
+const reads = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * The root middleware every request passes. A mutation from another origin is
+ * refused before any session is read or anything is forwarded with the
+ * trusted one; `/auth/*` is Rust's own authorization server and judges its
+ * own requests. Everything after shares one request scope, so the selected
+ * session is read once and every cookie Rust sets or clears reaches the
+ * response, a redirect or refusal included.
+ */
+export const requestGate: MiddlewareFunction<Response> = async ({ request }, next) => {
+  if (!reads.has(request.method) && !new URL(request.url).pathname.startsWith('/auth/') && !sameOrigin(request)) return refuse(problem('originRefused'));
+  return withRequestScope(request, next);
+};
+
 /**
  * The tenant's live session for a resource route. Without one the response is
  * the unauthenticated problem, never a login redirect, since a fetch reads it.
- * A mutation from another origin is refused before the session is read, and
- * a session lookup that fails upstream is its safe problem, never a bare 500.
+ * `requestGate` has already refused a mutation from another origin, and a
+ * session lookup that fails upstream is its safe problem, never a bare 500.
  */
 export async function requireApiSession(tenantKey: string | undefined, request: Request): Promise<BrowserSession> {
-  if (request.method !== 'GET' && request.method !== 'HEAD' && !sameOrigin(request)) throw refuse(problem('originRefused'));
   let session: BrowserSession | null;
   try {
-    session = await browserSessions.read(tenantKey ?? '', new URL(request.url), createCookieJar(request).cookies);
+    session = await selectedSession(tenantKey ?? '', new URL(request.url), createCookieJar(request));
   } catch (cause) {
     throw refuse(safeProblem(cause));
   }
@@ -88,11 +113,10 @@ export async function requireApiSession(tenantKey: string | undefined, request: 
  * Run one page form action as the tenant's session. A refusal thrown by the
  * session lookup or a `/v1` call is returned as `{ problem }` under its status
  * with nothing assumed changed, and a throttle names when to retry; a thrown
- * redirect passes through. `jar` holds the cookies an auth operation answers,
- * for the redirect that relays them.
+ * redirect passes through. `jar` is the request's, so every cookie an auth
+ * operation answers reaches the response.
  */
 export async function tenantAction<T>(tenantKey: string | undefined, request: Request, run: (form: FormData, session: BrowserSession, url: URL, jar: CookieJar) => Promise<T>) {
-  if (!sameOrigin(request)) return data({ problem: problem('originRefused') }, { status: 403 });
   try {
     const { session, url, jar } = await readSession(tenantKey ?? '', request);
     return await run(await request.formData(), session, url, jar);
@@ -111,13 +135,12 @@ function refusedAction(cause: unknown) {
 
 /**
  * Run one signed-out page's form action: invitation signup, password reset.
- * A post from another origin is refused before the form is read, and a
+ * `requestGate` has already refused a post from another origin, and a
  * refusal `run` throws is returned as `{ problem }` under its status, as
- * `tenantAction` does. `jar` holds the cookies an auth operation answers,
- * for the redirect that relays them.
+ * `tenantAction` does. `jar` is the request's, so every cookie an auth
+ * operation answers reaches the response.
  */
 export async function publicAction<T>(request: Request, run: (form: FormData, url: URL, jar: CookieJar) => Promise<T>) {
-  if (!sameOrigin(request)) return data({ problem: problem('originRefused') }, { status: 403 });
   try {
     return await run(await request.formData(), new URL(request.url), createCookieJar(request));
   } catch (cause) {

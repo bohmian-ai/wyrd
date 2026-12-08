@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vitest';
 import type { Executor, Problem, QueryResult, WireRequest } from 'wyrd-ai-ui/loaders';
-import { action, loader } from '~/routes/tenant-settings-gateway';
+import { action, loader, shouldRevalidate as gatewayRevalidates } from '~/routes/tenant-settings-gateway';
+import { shouldRevalidate as shellRevalidates } from '~/routes/tenant-layout';
+import { shouldRevalidate as settingsRevalidates } from '~/routes/tenant-settings-layout';
 import { loader as modelsLoader } from '~/routes/tenant-settings-gateway-models';
 import { loader as layoutLoader } from '~/routes/tenant-settings-layout';
 import { MODEL_PAGE, draftOf, windowOf, type ModelPage, type Read } from './gateway';
@@ -345,4 +347,16 @@ test('a select pages past its first 200 choices one bounded owner read per More,
   const refused = await submit('more', { list: 'everything', after: 'x' });
   expect(refused.calls).toEqual([]);
   expect(refused.result).toMatchObject({ init: { status: 400 } });
+});
+
+test('paging Overview models reruns no shell, Settings or Gateway loader; the table reads its own page', () => {
+  const at = (search: string) => new URL(`https://wyrd.example/t/acme/settings/gateway?tab=overview&range=24h&at=1${search}`);
+  const paging = {
+    currentUrl: at(''),
+    nextUrl: at('&after=m_200'),
+    currentParams: { tenantKey: 'acme' },
+    nextParams: { tenantKey: 'acme' },
+    defaultShouldRevalidate: true,
+  } as never;
+  expect([shellRevalidates(paging), settingsRevalidates(paging), gatewayRevalidates(paging)]).toEqual([false, false, false]);
 });

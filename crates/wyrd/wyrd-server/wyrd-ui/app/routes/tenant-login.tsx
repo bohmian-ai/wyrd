@@ -1,12 +1,18 @@
 import { Form, redirect, useActionData, useLoaderData, useNavigation } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
-import { browserSessions } from '$lib/server/auth/browser-sessions';
-import { safeProblem } from '$lib/server/problem';
-import { createCookieJar } from '~/server/cookies';
-import { publicAction } from '~/server/session';
+import { PROVIDERS } from '$lib/onboarding';
+import { browserSessions, type LoginMethods } from '$lib/server/auth/browser-sessions';
+import { reject } from '$lib/server/auth/session';
+import { field } from '$lib/server/form';
+import { problem, safeProblem } from '$lib/server/problem';
 import { isHttpError } from '$lib/server/http';
-import { EntryLink, Links } from '~/components/onboarding';
-import { Button, Notice, WyrdLogo } from '~/components/ui/primitives';
+import { Entry, EntryLink, Links, NOTE } from '~/components/onboarding';
+import type { ShownProblem } from '~/components/observe/Console';
+import { Mark, PasswordInput } from '~/components/settings/parts';
+import { Button, Field, Input } from '~/components/ui/primitives';
+import { publicAction, tenantSession } from '~/server/session';
+
+export const meta = ({ params }: { params: { tenantKey?: string } }) => [{ title: `Sign in · ${params.tenantKey ?? ''} · Wyrd` }];
 
 /**
  * Where `?next=` asks to return after sign-in: a path inside this tenant on
@@ -20,110 +26,126 @@ function nextPath(url: URL, tenantKey: string) {
   return to.origin === url.origin && to.pathname.startsWith(`/t/${encodeURIComponent(tenantKey)}/`) ? to.pathname + to.search + to.hash : null;
 }
 
+type Methods = Pick<LoginMethods, 'password' | 'company_sso' | 'providers'>;
+
+/**
+ * Only the methods Rust advertises render; a failed read renders none. A
+ * provider sign-in Rust refused returns here with `?login=`: its own reasons
+ * for a verified identity are notices, and any other failure is the
+ * unauthenticated problem.
+ */
 export async function loader({ params, request }: LoaderFunctionArgs) {
-  const tenantKey = params.tenantKey ?? 'dev';
+  const tenantKey = params.tenantKey ?? '';
   const url = new URL(request.url);
-  const jar = createCookieJar(request);
+  const login = url.searchParams.get('login');
+  const notice = login === 'no_account' || login === 'account_exists' ? login : null;
+  const shown = (methods: Methods, issue: ShownProblem | null) => ({
+    tenantKey,
+    reset: url.searchParams.get('reset') === 'done',
+    notice,
+    password: methods.password,
+    companySso: methods.company_sso,
+    providers: methods.providers,
+    problem: issue,
+  });
   try {
-    const existing = await browserSessions.read(tenantKey, url, jar.cookies);
     // A `next` path asks a signed-in session to sign in again; without one there is nothing to do here.
-    if (existing && !nextPath(url, tenantKey)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
-    const methods = await browserSessions.methods(tenantKey, url);
-    return { tenantKey, password: methods.password, reset: url.searchParams.get('reset') === 'done', problem: null as { title: string; detail?: string } | null };
+    if ((await tenantSession(tenantKey, request)) && !nextPath(url, tenantKey)) return redirect(`/t/${encodeURIComponent(tenantKey)}`);
+    return shown(await browserSessions.methods(tenantKey, url), login === 'failed' ? problem('unauthenticated') : null);
   } catch (cause) {
-    if (isHttpError(cause)) {
-      return { tenantKey, password: true, reset: false, problem: safeProblem(cause) };
-    }
-    throw cause;
+    if (!isHttpError(cause)) throw cause;
+    return shown({ password: false, company_sso: false, providers: [] }, safeProblem(cause));
   }
 }
 
+/**
+ * The form's `intent`: local password sign-in, which Rust verifies before
+ * setting the session cookie; company SSO; or a shared social provider. A
+ * provider sign-in redirects to the URL Rust answered, with its signed login
+ * cookie set.
+ */
 export async function action({ params, request }: ActionFunctionArgs) {
-  const tenantKey = params.tenantKey ?? 'dev';
-  // A post from another origin is refused before the form is read or the password is tried.
+  const tenantKey = params.tenantKey ?? '';
   return publicAction(request, async (form, url, jar) => {
-    const username = String(form.get('username') ?? '').trim();
-    const password = String(form.get('password') ?? '');
-    const target = await browserSessions.password('login', tenantKey, { username, password }, url, jar.cookies);
-    const headers = new Headers();
-    jar.applyTo(headers);
-    return redirect(nextPath(url, tenantKey) ?? target, { headers });
+    switch (form.get('intent')) {
+      case 'password': {
+        const target = await browserSessions.password('login', tenantKey, { username: field(form, 'username', 256), password: field(form, 'password') }, url, jar.cookies);
+        return redirect(nextPath(url, tenantKey) ?? target, 303);
+      }
+      case 'sso':
+        return redirect(await browserSessions.begin(tenantKey, url, jar.cookies), 303);
+      case 'social': {
+        const provider = form.get('provider');
+        if (provider !== 'google' && provider !== 'github') reject('validation');
+        return redirect(await browserSessions.begin(tenantKey, url, jar.cookies, provider), 303);
+      }
+      default:
+        return reject('validation');
+    }
   });
 }
 
 export default function TenantLogin() {
-  const { tenantKey, password, reset, problem: loadProblem } = useLoaderData<typeof loader>();
-  const actionData = useActionData<typeof action>() as { problem?: { title: string; detail?: string } } | undefined;
-  const nav = useNavigation();
-  const busy = nav.state === 'submitting';
-  const err = actionData?.problem ?? loadProblem;
+  const { tenantKey, reset, notice, password, companySso, providers, problem: loadProblem } = useLoaderData<typeof loader>();
+  const acted = useActionData<typeof action>() as { problem?: ShownProblem } | undefined;
+  const busy = useNavigation().state === 'submitting';
+  const base = `/t/${encodeURIComponent(tenantKey)}`;
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[var(--bg)] px-4">
-      <div className="w-full max-w-[380px] rounded-[2px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-[var(--card-shadow)]">
-        <div className="mb-5 flex items-center gap-2.5">
-          <WyrdLogo size={24} />
-          <div>
-            <h1 className="m-0 text-[16px] font-semibold text-[var(--text)]">Sign in to Wyrd</h1>
-            <p className="m-0 font-mono text-[11.5px] text-[var(--muted)]">tenant · {tenantKey}</p>
-          </div>
-        </div>
-
-        {reset && !err && <Notice tone="ok" title="Password set" detail="Sign in with your new password." className="mb-4" />}
-
-        {err && (
-          <div className="mb-4 rounded-[2px] border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 text-[12.5px] text-[var(--text)]">
-            <strong className="text-[var(--danger)]">{err.title}</strong>
-            {err.detail && <p className="mt-0.5 m-0 text-[12px] text-[var(--muted)]">{err.detail}</p>}
-          </div>
-        )}
-
-        <Form method="post" className="space-y-3.5">
-          <div>
-            <label htmlFor="username" className="mb-1 block text-[12px] font-medium text-[var(--text)]">
-              Username
-            </label>
-            <input
-              id="username"
-              name="username"
-              type="text"
-              required
-              autoFocus
-              defaultValue="development"
-              className="h-9 w-full rounded-[2px] border border-[var(--border)] bg-[var(--bg)] px-3 font-mono text-[13px] text-[var(--text)] focus:border-[var(--declare)] focus:outline-none"
-            />
-          </div>
-
-          <div>
-            <label htmlFor="password" className="mb-1 block text-[12px] font-medium text-[var(--text)]">
-              Password
-            </label>
-            <input
-              id="password"
-              name="password"
-              type="password"
-              required
-              defaultValue="development-local"
-              className="h-9 w-full rounded-[2px] border border-[var(--border)] bg-[var(--bg)] px-3 font-mono text-[13px] text-[var(--text)] focus:border-[var(--declare)] focus:outline-none"
-            />
-          </div>
-
+    <Entry heading={`Sign in to ${tenantKey}`} eyebrow={`tenant · ${tenantKey}`} issue={acted?.problem ?? loadProblem}>
+      {reset && (
+        <p role="status" className={NOTE}>
+          Password set. Sign in with your new password.
+        </p>
+      )}
+      {notice === 'no_account' && (
+        <p role="status" className={NOTE}>
+          No account in {tenantKey} uses that sign-in. Open your invitation link, or ask an administrator to invite you.
+        </p>
+      )}
+      {notice === 'account_exists' && (
+        <p role="status" className={NOTE}>
+          That sign-in already has an account in {tenantKey}. Sign in with it below, or ask an administrator for more access.
+        </p>
+      )}
+      {password && (
+        <Form method="post" className="grid gap-3">
+          <input type="hidden" name="intent" value="password" />
+          <Field label="Username">
+            <Input className="h-9" name="username" required autoComplete="username" />
+          </Field>
+          <Field label="Password">
+            <PasswordInput name="password" required autoComplete="current-password" />
+          </Field>
           <Button type="submit" variant="primary" size="md" disabled={busy} className="w-full">
             {busy ? 'Signing in…' : 'Sign in'}
           </Button>
         </Form>
-
-        <div className="mt-4">
-          <Links label="Other sign-in">
-            <EntryLink href={`/t/${encodeURIComponent(tenantKey)}/signup`}>Sign up with an invitation</EntryLink>
-            {password && <EntryLink href={`/t/${encodeURIComponent(tenantKey)}/reset`}>Reset your password</EntryLink>}
-          </Links>
-        </div>
-
-        <p className="mt-4 m-0 font-mono text-[11px] text-[var(--muted)]">
-          dev:full default: development / development-local
-        </p>
-      </div>
-    </div>
+      )}
+      {companySso && (
+        <Form method="post">
+          <input type="hidden" name="intent" value="sso" />
+          <Button type="submit" size="md" className="w-full" disabled={busy}>
+            <Mark method="sso" size={16} />
+            Sign in with SSO
+          </Button>
+        </Form>
+      )}
+      {providers.map((provider) => (
+        <Form key={provider} method="post">
+          <input type="hidden" name="intent" value="social" />
+          <input type="hidden" name="provider" value={provider} />
+          <Button type="submit" size="md" className="w-full" disabled={busy}>
+            <Mark method={provider} size={16} />
+            Continue with {PROVIDERS[provider]}
+          </Button>
+        </Form>
+      ))}
+      <Links label="Other sign-in">
+        <EntryLink href={`${base}/signup`}>Sign up with an invitation</EntryLink>
+        {password && <EntryLink href={`${base}/reset`}>Reset your password</EntryLink>}
+        <EntryLink href={`${base}/login/api-key`}>Sign in with an API key</EntryLink>
+      </Links>
+    </Entry>
   );
 }

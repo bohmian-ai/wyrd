@@ -4129,5 +4129,1560 @@ pub(crate) mod tests {
         assert_eq!(cat_col.granules.len(), 2);
         assert_eq!(cat_col.granules[0].dict_code_range, Some((0, 15)));
         assert_eq!(cat_col.granules[1].dict_code_range, Some((0, 15)));
+
+        // R3 FIND-R12-07 Case 2: real flat-then-dictionary file with partial final
+        // granule and projected/reordered fields read through the real opener path.
+        let mixed_schema = Arc::new(Schema::new(vec![
+            field_with_id(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+                11,
+            ),
+            field_with_id("label", DataType::Utf8, false, 22),
+            field_with_id("seq_id", DataType::Int64, false, 33),
+        ]));
+        let flat_len = 8_192_usize;
+        let dict_len = 4_096_usize; // partial second granule
+        let batch_flat = RecordBatch::try_new(
+            Arc::clone(&mixed_schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(
+                        (0..flat_len as i64)
+                            .map(|i| 1_700_000_000_000_000 + i)
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(
+                    (0..flat_len)
+                        .map(|i| format!("unique-flat-row-{i:06}"))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from((0..flat_len as i64).collect::<Vec<_>>())),
+            ],
+        )
+        .expect("build flat batch");
+        let batch_dict = RecordBatch::try_new(
+            Arc::clone(&mixed_schema),
+            vec![
+                Arc::new(
+                    TimestampMicrosecondArray::from(
+                        (0..dict_len as i64)
+                            .map(|i| 1_700_000_010_000_000 + i)
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(StringArray::from(
+                    (0..dict_len)
+                        .map(|i| format!("dict-{:02}", i % 8))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    (flat_len as i64..(flat_len + dict_len) as i64).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("build dict batch");
+        async fn write_sealed_two_layer_sliced(
+            batches: &[RecordBatch],
+            dict_max_rows: usize,
+            object_identity: &str,
+            tenant: DataTenantId,
+        ) -> Bytes {
+            use vortex::arrow::ArrowSessionExt as _;
+            use vortex::compressor::BtrBlocksCompressorBuilder;
+            use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+            use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+            let schema = batches[0].schema();
+            let storage = storage_schema(&schema);
+            let session = crate::vortex::bifrost_session(
+                vortex::io::runtime::tokio::TokioRuntime::current(),
+            );
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .with_segment_row_multiple(8_192)
+                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+                .with_dict_options(DictLayoutOptions {
+                    constraints: DictLayoutConstraints {
+                        max_bytes: 64 << 20,
+                        max_len: u32::try_from(dict_max_rows).expect("fits u32"),
+                    },
+                    probe_len: 8_192,
+                    strings_only: true,
+                    max_ndv_ratio: Some(0.65),
+                    max_rows: Some(dict_max_rows),
+                    sort_values: true,
+                })
+                .with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&session)
+                        .with_compact()
+                        .exclude_zstd(),
+                )
+                .build();
+            let mut dtype_opt = None;
+            let mut vortex_batches = Vec::with_capacity(batches.len());
+            for b in batches {
+                let cols = b
+                    .columns()
+                    .iter()
+                    .zip(storage.fields())
+                    .map(|(col, field)| {
+                        if col.data_type() == field.data_type() {
+                            Ok(Arc::clone(col))
+                        } else {
+                            arrow::compute::cast(col, field.data_type())
+                        }
+                    })
+                    .collect::<Result<Vec<arrow::array::ArrayRef>, _>>()
+                    .expect("cast batch");
+                let casted = RecordBatch::try_new(Arc::clone(&storage), cols).expect("casted");
+                let arr = session
+                    .arrow()
+                    .from_arrow_record_batch(casted, &storage)
+                    .expect("arrow to vortex");
+                if dtype_opt.is_none() {
+                    dtype_opt = Some(arr.dtype().clone());
+                }
+                vortex_batches.push(arr);
+            }
+            let mut sink = Vec::new();
+            let mut writer = session
+                .write_options()
+                .include_nested_statistics()
+                .with_strategy(strategy)
+                .writer(&mut sink, dtype_opt.expect("dtype"));
+            for arr in vortex_batches {
+                writer.push(arr).await.expect("push batch");
+            }
+            let seal = crate::vortex::VortexSeal::new(
+                &schema,
+                object_identity.to_owned(),
+                tenant,
+                None,
+            );
+            let _ = writer
+                .finish_with_metadata(seal.segments().expect("seal segments"))
+                .await
+                .expect("finish sealed");
+            Bytes::from(sink)
+        }
+
+        let mixed_bytes = write_sealed_two_layer_sliced(
+            &[batch_flat, batch_dict],
+            8_192,
+            "test-r3-flat-then-dict",
+            *FIXTURE_TENANT,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let mixed_path = Path::from("tenant/r3_flat_then_dict.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&mixed_path, mixed_bytes.clone().into())
+            .await
+            .expect("put mixed vortex");
+
+        // Drive real opener with reordered/projected fields [seq_id(33), label(22)].
+        let proj_schema = Arc::new(Schema::new(vec![
+            mixed_schema.field(2).clone(),
+            mixed_schema.field(1).clone(),
+        ]));
+        let opts = crate::resources::OracleSessionShape::for_test().config_options();
+        let source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            *FIXTURE_TENANT,
+            &mixed_schema,
+            true,
+            None,
+        );
+        let base_scan = super::super::exec::hot_file_scan(
+            source,
+            vec![super::super::exec::HotFileSource {
+                location: mixed_path.to_string(),
+                size_bytes: mixed_bytes.len(),
+                row_count: Some((flat_len + dict_len) as u64),
+                event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                ),
+            }],
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            &mixed_schema,
+            None,
+            &Arc::new(opts.clone()),
+            None,
+        )
+        .expect("hot scan");
+        let projected_exec: Arc<dyn datafusion::physical_plan::ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                vec![
+                    datafusion::physical_expr::projection::ProjectionExpr::new(
+                        Arc::new(datafusion::physical_expr::expressions::Column::new("seq_id", 2)),
+                        "seq_id",
+                    ),
+                    datafusion::physical_expr::projection::ProjectionExpr::new(
+                        Arc::new(datafusion::physical_expr::expressions::Column::new("label", 1)),
+                        "label",
+                    ),
+                ],
+                base_scan,
+            )
+            .expect("projection"),
+        );
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+        let projected_scan =
+            datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+                .optimize(projected_exec, &opts)
+                .expect("projection pushdown");
+        let ctx = datafusion::prelude::SessionContext::new();
+        let out_batches = datafusion::physical_plan::collect(projected_scan, ctx.task_ctx())
+            .await
+            .expect("execute projected opener scan");
+        assert_eq!(out_batches[0].schema(), proj_schema);
+        let total_rows: usize = out_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, flat_len + dict_len);
+
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache");
+        let mixed_key = PreparedIndexKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path(mixed_path.as_ref(), None),
+        };
+        let mixed_entry = file_cache
+            .get_prepared_index(&mixed_key)
+            .expect("real opener scan must populate PreparedFileIndex in ImmutableFileCache");
+        let mixed_idx = mixed_entry.value();
+        assert_eq!(
+            mixed_idx.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(),
+            vec![11, 22, 33],
+            "PreparedFileIndex must keep stable Iceberg field IDs across projection/reorder"
+        );
+        let label_col = mixed_idx
+            .columns
+            .iter()
+            .find(|c| c.col_id == 22)
+            .expect("label column");
+        assert_eq!(label_col.granules.len(), 2);
+        assert_eq!(label_col.granules[0].row_range, (0, 8_192));
+        assert_eq!(label_col.granules[1].row_range, (8_192, 12_288));
+        assert_eq!(
+            label_col.granules[0].dict_code_range,
+            None,
+            "flat slice granule 0..8192 must NOT receive later dictionary slice code bounds"
+        );
+        assert_eq!(
+            label_col.granules[1].dict_code_range,
+            Some((0, 7)),
+            "dictionary slice partial granule 8192..12288 must keep real code bounds (0, 7)"
+        );
+
+        // R3 FIND-R12-07 Case 3: legacy file without zone statistics preserves
+        // unavailable / inexact markers rather than fabricating exact zeros.
+        use vortex::VortexSessionDefault as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::StructArray;
+        use vortex::array::dtype::FieldNames;
+        use vortex::array::validity::Validity;
+        use vortex::file::WriteOptionsSessionExt as _;
+        let vx_session = vortex::session::VortexSession::default();
+        let legacy_arr = StructArray::try_new(
+            FieldNames::from(["val"]),
+            vec![
+                vortex::array::arrays::PrimitiveArray::from_iter([10_i64, 20, 30]).into_array(),
+            ],
+            3,
+            Validity::NonNullable,
+        )
+        .expect("legacy struct")
+        .into_array();
+        let mut legacy_bytes = Vec::new();
+        vx_session
+            .write_options()
+            .write(&mut legacy_bytes, legacy_arr.to_array_stream())
+            .await
+            .expect("write raw legacy vortex");
+        let legacy_file = vx_session
+            .open_options()
+            .open_buffer(ByteBuffer::from(legacy_bytes))
+            .expect("open raw legacy vortex");
+        let legacy_index =
+            build_prepared_file_index_from_file(&legacy_file, None, &vx_session).await;
+        assert_eq!(legacy_index.columns.len(), 1);
+        assert_eq!(
+            legacy_index.columns[0].granules.len(),
+            1,
+            "legacy file without Zoned stats must still represent unknown granule metadata"
+        );
+        assert!(
+            !legacy_index.columns[0].granules[0].exact,
+            "absent legacy stats must mark granule exact = false"
+        );
+    }
+
+    /// Test-only `MemoryPool` delegating to a [`FairSpillPool`] while
+    /// recording peak and live reserved bytes so refusal execution-charging
+    /// checks observe real allocations without brittle sleep heuristics.
+    struct RecordingMemoryPool {
+        inner: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+        peak_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Debug for RecordingMemoryPool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("RecordingMemoryPool")
+                .field("reserved", &self.inner.reserved())
+                .field(
+                    "peak_bytes",
+                    &self.peak_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                )
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl RecordingMemoryPool {
+        fn new(limit: usize) -> Arc<Self> {
+            Arc::new(Self {
+                inner: Arc::new(datafusion::execution::memory_pool::FairSpillPool::new(limit)),
+                peak_bytes: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn update_peak(&self) {
+            let current = self.inner.reserved();
+            let _ = self.peak_bytes.fetch_max(
+                current,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        }
+
+        fn peak(&self) -> usize {
+            self.peak_bytes.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl fmt::Display for RecordingMemoryPool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RecordingMemoryPool")
+        }
+    }
+
+    impl datafusion::execution::memory_pool::MemoryPool for RecordingMemoryPool {
+        fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+            self.inner.register(consumer);
+        }
+
+        fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+            self.inner.unregister(consumer);
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+            self.update_peak();
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion::execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> DataFusionResult<()> {
+            let res = self.inner.try_grow(reservation, additional);
+            if res.is_ok() {
+                self.update_peak();
+            }
+            res
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> datafusion::execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+
+        fn name(&self) -> &str {
+            "RecordingMemoryPool"
+        }
+    }
+
+    /// R3 proof for FIND-R12-02: cold range-backed and footer-seeded Zstd
+    /// segment reads across V2, V1, and follower bindings carry canonical
+    /// segment identity, decode once into Layer-1 `ImmutableFileCache`, retain
+    /// reservations across eviction while a view is borrowed, isolate tenants,
+    /// track concurrent distinct-key `resident + in_flight`, and charge query
+    /// `MemoryPool` on namespace refusal.
+    #[tokio::test]
+    async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let oracle = crate::resources::OracleResources::for_test();
+        let managed_bytes = oracle
+            .snapshot()
+            .expect("snapshot")
+            .plan
+            .managed_memory_bytes as u64;
+        let policy = crate::storage::BifrostStoragePolicy::resolve(
+            crate::storage::BifrostStorageConfig::default(),
+            managed_bytes,
+            true,
+        )
+        .expect("storage policy");
+        let storage = BifrostStorage::new(
+            &wyrd_storage::BackendConfig::Local {
+                root: dir.path().to_path_buf(),
+            },
+            policy,
+        )
+        .expect("storage")
+        .with_oracle_caches(&oracle.metadata())
+        .expect("oracle caches")
+        .with_objects_for_test(|inner| Arc::new(LoggedStore { inner, log: Arc::clone(&log) }));
+        let warehouse = Arc::new(BifrostIcebergStorage::new(
+            Arc::new(storage),
+            &format!("file://{}", dir.path().display()),
+        ));
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache");
+
+        // 1. Range-backed Zstd-wrapped file (> 64 KiB payload).
+        let big_batch = large_batch(20_000);
+        let big_bytes = Bytes::from(write_sealed(&big_batch, &[], *FIXTURE_TENANT));
+        let big_path = Path::from("tenant/r3_cold_range.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&big_path, big_bytes.clone().into())
+            .await
+            .expect("put big vortex");
+
+        // 2. Footer-seeded Zstd-wrapped file (< 64 KiB total).
+        let small_batch = large_batch(300);
+        let small_bytes = Bytes::from(write_sealed(&small_batch, &[], *FIXTURE_TENANT));
+        assert!(small_bytes.len() < FOOTER_WINDOW as usize);
+        let small_path = Path::from("tenant/r3_cold_footer.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&small_path, small_bytes.clone().into())
+            .await
+            .expect("put small vortex");
+
+        let run_real_scan = |path: &Path,
+                             size: usize,
+                             schema: &SchemaRef,
+                             scan_v2: bool,
+                             follower: bool,
+                             cache_writes: bool,
+                             tenant: DataTenantId,
+                             pool: Arc<RecordingMemoryPool>| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = Arc::clone(schema);
+            let path = path.to_string();
+            async move {
+                let source: Arc<dyn FileSource> = if follower {
+                    let mut base = VortexSource::new(
+                        TableSchema::from(Arc::clone(&schema)),
+                        oracle_vortex_session(),
+                    );
+                    let mut opts = vortex_datafusion::VortexTableOptions::default();
+                    opts.scan_v2 = scan_v2;
+                    base = base.with_options(opts).with_projection_pushdown(true);
+                    bind_warehouse_source_with_options(&base, &warehouse, tenant, cache_writes)
+                } else if scan_v2 {
+                    vortex_source_with_options(
+                        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                        tenant,
+                        &schema,
+                        cache_writes,
+                        None,
+                    )
+                } else {
+                    let mut opts = vortex_datafusion::VortexTableOptions::default();
+                    opts.scan_v2 = false;
+                    let src = VortexSource::new(
+                        TableSchema::from(Arc::clone(&schema)),
+                        oracle_vortex_session(),
+                    )
+                    .with_options(opts)
+                    .with_projection_pushdown(true);
+                    tenant_reads(
+                        src,
+                        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                        tenant,
+                        cache_writes,
+                    )
+                };
+                let plan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path,
+                        size_bytes: size,
+                        row_count: None,
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(crate::resources::OracleSessionShape::for_test().config_options()),
+                    None,
+                )
+                .expect("plan scan");
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    pool,
+                    super::super::bindings::OracleExecutionGrant::for_test(
+                        crate::oracle::QueryClass::Analytical,
+                    ),
+                );
+                datafusion::physical_plan::collect(plan, task_ctx).await
+            }
+        };
+
+        // Cold V2 read on range-backed file must admit Layer-1 unwrapped segments.
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        let pool1 = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let rows1: usize = run_real_scan(
+            &big_path,
+            big_bytes.len(),
+            &big_batch.schema(),
+            true,
+            false,
+            true,
+            *FIXTURE_TENANT,
+            Arc::clone(&pool1),
+        )
+        .await
+        .expect("cold V2 range scan")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        assert_eq!(rows1, 20_000);
+        let stats_after_cold_v2 = file_cache.stats()[0];
+        assert!(
+            stats_after_cold_v2.misses > 0,
+            "cold range-backed V2 scan must admit eligible segments into Layer-1 cache: {stats_after_cold_v2:?}"
+        );
+        let (resident_after_v2, _) = file_cache.unwrapped_segments_accounted_bytes();
+        assert!(
+            resident_after_v2 > 0,
+            "cold V2 scan must retain unwrapped segment bytes in ImmutableFileCache"
+        );
+
+        // Repeat V2 scan with RangeCache cleared & cache_writes=false must hit Layer-1 without re-decoding.
+        warehouse
+            .storage()
+            .data_cache()
+            .expect("data cache")
+            .clear_for_test();
+        let rows_hit: usize = run_real_scan(
+            &big_path,
+            big_bytes.len(),
+            &big_batch.schema(),
+            true,
+            false,
+            false,
+            *FIXTURE_TENANT,
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await
+        .expect("warm Layer-1 V2 scan")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        assert_eq!(rows_hit, 20_000);
+        let stats_after_hit = file_cache.stats()[0];
+        assert!(
+            stats_after_hit.hits > stats_after_cold_v2.hits,
+            "repeated read after RangeCache eviction must hit Layer-1 unwrapped_segments: {stats_after_hit:?}"
+        );
+        assert_eq!(
+            stats_after_hit.misses, stats_after_cold_v2.misses,
+            "eligible fragments must decode once across repeated reads"
+        );
+
+        // Cold footer-seeded read on small file (< 64 KiB) must also admit Layer-1 segments.
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&small_path, *FIXTURE_TENANT);
+        let misses_before_small = file_cache.stats()[0].misses;
+        let rows_small: usize = run_real_scan(
+            &small_path,
+            small_bytes.len(),
+            &small_batch.schema(),
+            true,
+            false,
+            true,
+            *FIXTURE_TENANT,
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await
+        .expect("cold footer-seeded V2 scan")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        assert_eq!(rows_small, 300);
+        assert!(
+            file_cache.stats()[0].misses > misses_before_small,
+            "footer-seeded segment read must carry identity and admit to Layer-1 cache"
+        );
+
+        // Cold V1 (scan_v2 = false) and Follower binding (bind_warehouse_source) paths.
+        for (label, scan_v2, follower) in [("V1", false, false), ("follower", true, true)] {
+            warehouse.storage().clear_data_cache_for_test();
+            opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+            let before = file_cache.stats()[0].misses;
+            let rows: usize = run_real_scan(
+                &big_path,
+                big_bytes.len(),
+                &big_batch.schema(),
+                scan_v2,
+                follower,
+                true,
+                *FIXTURE_TENANT,
+                RecordingMemoryPool::new(64 * 1024 * 1024),
+            )
+            .await
+            .expect(label)
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+            assert_eq!(rows, 20_000, "{label} row count");
+            assert!(
+                file_cache.stats()[0].misses > before,
+                "{label} cold path must admit unwrapped segments into Layer-1 cache"
+            );
+        }
+
+        // Two-tenant isolation control: another tenant cannot read FIXTURE_TENANT's key.
+        let wrong_tenant = DataTenantId::new_v7();
+        assert!(
+            file_cache
+                .get_unwrapped_segment(&UnwrappedSegmentKey {
+                    tenant_id: wrong_tenant,
+                    object: ObjectIdentity::from_path(big_path.as_ref(), None),
+                    segment_id: 0,
+                })
+                .is_none()
+        );
+        let wrong_res = run_real_scan(
+            &big_path,
+            big_bytes.len(),
+            &big_batch.schema(),
+            true,
+            false,
+            true,
+            wrong_tenant,
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await
+        .expect_err("wrong tenant scan must fail");
+        assert!(is_tenant_invariant_error(&wrong_res));
+
+        // Eviction while a borrowed view is held retains the charge in OracleResources; dropping frees it.
+        let key_obj = ObjectIdentity::from_path(big_path.as_ref(), None);
+        let admitted_seg = open(big_bytes.to_vec())
+            .footer()
+            .layout()
+            .depth_first_traversal()
+            .filter_map(|l| l.ok())
+            .flat_map(|l| l.segment_ids())
+            .find_map(|seg_id| {
+                file_cache
+                    .get_unwrapped_segment(&UnwrappedSegmentKey {
+                        tenant_id: *FIXTURE_TENANT,
+                        object: key_obj,
+                        segment_id: *seg_id,
+                    })
+                    .map(|entry| (*seg_id, entry))
+            })
+            .expect("cold scan must admit at least one unwrapped segment");
+        let borrowed_charge = admitted_seg.1.retained_bytes();
+        let borrowed_handle = pin_charged_unwrapped_segment(
+            admitted_seg.1,
+            *FIXTURE_TENANT,
+            key_obj,
+            admitted_seg.0,
+        );
+        let mem_before_evict = oracle
+            .snapshot()
+            .expect("snapshot")
+            .oracle_memory_used_bytes;
+        assert!(mem_before_evict >= borrowed_charge);
+        file_cache.clear();
+        assert_eq!(file_cache.unwrapped_segments_accounted_bytes().0, 0);
+        assert!(
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+                >= borrowed_charge,
+            "eviction must retain shared reservation while borrowed handle lives"
+        );
+        drop(borrowed_handle);
+
+        // Concurrent distinct-key admission: resident + in_flight bounds and reconciliation.
+        let pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&pause)));
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        let pause_task_handle = tokio::spawn({
+            let run = run_real_scan(
+                &big_path,
+                big_bytes.len(),
+                &big_batch.schema(),
+                true,
+                false,
+                true,
+                *FIXTURE_TENANT,
+                RecordingMemoryPool::new(64 * 1024 * 1024),
+            );
+            run
+        });
+        pause.wait_leader_entered().await;
+        let (_, in_flight_live) = file_cache.unwrapped_segments_accounted_bytes();
+        assert!(
+            in_flight_live > 0,
+            "concurrent in_flight bytes must be accounted before decode allocation"
+        );
+        pause.release();
+        file_cache.set_unwrapped_segment_pause(None);
+        let pause_rows: usize = pause_task_handle
+            .await
+            .expect("join")
+            .expect("scan after pause")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(pause_rows, 20_000);
+        let (_, in_flight_done) = file_cache.unwrapped_segments_accounted_bytes();
+        assert_eq!(in_flight_done, 0);
+
+        // Namespace refusal (ceiling = 0): returns exact rows AND charges query MemoryPool.
+        file_cache.set_unwrapped_segments_cap_for_test(Some(0));
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+        let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let rows_refused: usize = run_real_scan(
+            &big_path,
+            big_bytes.len(),
+            &big_batch.schema(),
+            true,
+            false,
+            true,
+            *FIXTURE_TENANT,
+            Arc::clone(&refusal_pool),
+        )
+        .await
+        .expect("namespace refusal must still execute uncached")
+        .iter()
+        .map(RecordBatch::num_rows)
+        .sum();
+        file_cache.set_unwrapped_segments_cap_for_test(None);
+        assert_eq!(rows_refused, 20_000);
+        assert!(
+            refusal_pool.peak() > 0,
+            "namespace refusal must charge unwrapped segment bytes against query MemoryPool (peak={})",
+            refusal_pool.peak()
+        );
+    }
+
+    /// R3 proof for FIND-R12-03: real current-edition front-coded dictionary
+    /// files with two fields and two slices admit expanded offsets + payload
+    /// bytes into `ImmutableFileCache::flat_dicts` before build and reuse that
+    /// single `FlatDict` across code lookup, pushed predicate, and length
+    /// consumers without rebuilding `VarBinViewArray::from_iter_str` copies.
+    #[tokio::test]
+    async fn r3_real_front_coded_dictionary_reuses_flat_dict() {
+        use crate::tables::fields::PARQUET_FIELD_ID;
+
+        let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
+            Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id("cat_a", DataType::Utf8, false, 501),
+            field_with_id("cat_b", DataType::Utf8, false, 502),
+            field_with_id("val", DataType::Int64, false, 503),
+        ]));
+        let make_batch = |offset: usize, len: usize| {
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| format!("alpha-cat-{:02}-long-prefix-for-front-code", (i + offset) % 16))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        (0..len)
+                            .map(|i| format!("beta-dept-{:02}-long-prefix-for-front-code", (i + offset) % 8))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(
+                        (0..len).map(|i| (i + offset) as i64).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .expect("batch")
+        };
+
+        let file_bytes = {
+            use vortex::arrow::ArrowSessionExt as _;
+            use vortex::compressor::BtrBlocksCompressorBuilder;
+            use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+            use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+            let storage = storage_schema(&schema);
+            let session = crate::vortex::bifrost_session(
+                vortex::io::runtime::tokio::TokioRuntime::current(),
+            );
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .with_segment_row_multiple(8_192)
+                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+                .with_dict_options(DictLayoutOptions {
+                    constraints: DictLayoutConstraints {
+                        max_bytes: 64 << 20,
+                        max_len: 8_192,
+                    },
+                    probe_len: 8_192,
+                    strings_only: true,
+                    max_ndv_ratio: Some(0.65),
+                    max_rows: Some(8_192),
+                    sort_values: true,
+                })
+                .with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&session)
+                        .with_compact()
+                        .exclude_zstd(),
+                )
+                .build();
+            let batches = [make_batch(0, 8_192), make_batch(8_192, 8_192)];
+            let mut dtype_opt = None;
+            let mut v_batches = Vec::with_capacity(2);
+            for b in batches {
+                let arr = session
+                    .arrow()
+                    .from_arrow_record_batch(b, &storage)
+                    .expect("arrow to vortex");
+                if dtype_opt.is_none() {
+                    dtype_opt = Some(arr.dtype().clone());
+                }
+                v_batches.push(arr);
+            }
+            let mut sink = Vec::new();
+            let mut writer = session
+                .write_options()
+                .include_nested_statistics()
+                .with_strategy(strategy)
+                .writer(&mut sink, dtype_opt.expect("dtype"));
+            for arr in v_batches {
+                writer.push(arr).await.expect("push batch");
+            }
+            let seal = crate::vortex::VortexSeal::new(
+                &schema,
+                "test-r3-front-coded".to_owned(),
+                *FIXTURE_TENANT,
+                None,
+            );
+            let _ = writer
+                .finish_with_metadata(seal.segments().expect("seal segments"))
+                .await
+                .expect("finish");
+            Bytes::from(sink)
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache");
+        let path = Path::from("tenant/r3_front_coded_2x2.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&path, file_bytes.clone().into())
+            .await
+            .expect("put file");
+
+        // Helper running real DataFusion queries (predicate pushdown + VortexAggregateExec lookup + ByteLength).
+        let run_sql = |sql: String, pool: Arc<RecordingMemoryPool>| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = Arc::clone(&schema);
+            let path_str = path.to_string();
+            let size = file_bytes.len();
+            async move {
+                let df_ctx = datafusion::prelude::SessionContext::new();
+                df_ctx
+                    .register_table(
+                        "t",
+                        Arc::new(
+                            datafusion::datasource::MemTable::try_new(
+                                Arc::clone(&schema),
+                                vec![Vec::new()],
+                            )
+                            .expect("memtable"),
+                        ),
+                    )
+                    .expect("register");
+                let opts = crate::resources::OracleSessionShape::for_test().config_options();
+                let source = vortex_source_with_options(
+                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                    *FIXTURE_TENANT,
+                    &schema,
+                    true,
+                    None,
+                );
+                let base_scan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path_str,
+                        size_bytes: size,
+                        row_count: Some(16_384),
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(opts.clone()),
+                    None,
+                )
+                .expect("base scan");
+                use datafusion::common::tree_node::{Transformed, TreeNode as _};
+                use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+                let swapped = df_ctx
+                    .sql(&sql)
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan")
+                    .transform_up(|node| {
+                        if !node.children().is_empty() {
+                            return Ok(Transformed::no(node));
+                        }
+                        let cols = node
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| {
+                                let idx = schema.index_of(f.name()).expect("col");
+                                datafusion::physical_expr::projection::ProjectionExpr::new(
+                                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                        f.name(),
+                                        idx,
+                                    )),
+                                    f.name(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(Transformed::yes(Arc::new(
+                            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                                cols,
+                                Arc::clone(&base_scan),
+                            )?,
+                        )))
+                    })
+                    .expect("swap")
+                    .data;
+                let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
+                    .optimize(swapped, &opts)
+                    .expect("filter pushdown");
+                let projected =
+                    datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+                        .optimize(filtered, &opts)
+                        .expect("projection pushdown");
+                let fused = super::super::vortex_engine::planner::fuse_vortex_plans(projected);
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    pool,
+                    super::super::bindings::OracleExecutionGrant::for_test(
+                        crate::oracle::QueryClass::Analytical,
+                    ),
+                );
+                datafusion::physical_plan::collect(fused, task_ctx)
+                    .await
+                    .expect("collect query")
+            }
+        };
+
+        // 1. Cold query exercising pushed predicate on `cat_b` AND code lookup + `octet_length(cat_a)`.
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let q1_batches = run_sql(
+            "SELECT cat_a, COUNT(*), SUM(octet_length(cat_a)) FROM t \
+             WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a"
+                .to_owned(),
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await;
+        let q1_rows: usize = q1_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(q1_rows, 2); // mod 8 == 3 implies i % 16 in {3, 11}
+        let dict_stats_after_q1 = file_cache.stats()[2];
+        assert!(
+            dict_stats_after_q1.misses >= 4,
+            "2 fields x 2 front-coded slices must admit 4 FlatDict entries (stats={dict_stats_after_q1:?})"
+        );
+        let (flat_resident_bytes, _) = file_cache.flat_dicts_accounted_bytes();
+        assert!(
+            flat_resident_bytes > 0,
+            "FlatDict entries must retain expanded offsets + payload charge"
+        );
+
+        // 2. Second query with cleared RangeCache must hit `ImmutableFileCache::flat_dicts`
+        //    without eager re-decode or extra misses.
+        let hits_before_q2 = dict_stats_after_q1.hits;
+        let misses_before_q2 = dict_stats_after_q1.misses;
+        warehouse
+            .storage()
+            .data_cache()
+            .expect("data cache")
+            .clear_for_test();
+        let q2_batches = run_sql(
+            "SELECT cat_a, SUM(octet_length(cat_a)), SUM(octet_length(cat_b)) FROM t \
+             WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a"
+                .to_owned(),
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await;
+        assert_eq!(
+            q2_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2
+        );
+        let dict_stats_after_q2 = file_cache.stats()[2];
+        assert!(
+            dict_stats_after_q2.hits > hits_before_q2,
+            "second query must hit retained FlatDicts in ImmutableFileCache: {dict_stats_after_q2:?}"
+        );
+        assert_eq!(
+            dict_stats_after_q2.misses, misses_before_q2,
+            "second query must not decode or rebuild a second FlatDict"
+        );
+
+        // 3. Expanded payload + offsets must be reserved (`in_flight_bytes > 0`) before build.
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let dict_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_flat_dict_pause(Some(Arc::clone(&dict_pause)));
+        let leader = tokio::spawn(run_sql(
+            "SELECT cat_a, COUNT(*) FROM t GROUP BY cat_a".to_owned(),
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        ));
+        dict_pause.wait_leader_entered().await;
+        let (_, dict_in_flight) = file_cache.flat_dicts_accounted_bytes();
+        assert!(
+            dict_in_flight > 0,
+            "FlatDict expanded offsets + payload must be reserved in-flight before decoding"
+        );
+        dict_pause.release();
+        file_cache.set_flat_dict_pause(None);
+        let leader_rows: usize = leader.await.expect("join").iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(leader_rows, 16);
+
+        // 4. Two-tenant isolation: other tenant has zero flat_dict hits under same object path.
+        let other_tenant = DataTenantId::new_v7();
+        assert!(
+            file_cache
+                .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
+                    tenant_id: other_tenant,
+                    object: ObjectIdentity::from_path(path.as_ref(), None),
+                    col_id: 501,
+                    dict_slice_id: 0,
+                })
+                .is_none()
+        );
+
+        // 5. Namespace refusal (`flat_dicts` ceiling = 0) executes accurately & charges query pool.
+        file_cache.set_flat_dicts_cap_for_test(Some(0));
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let refused_batches = run_sql(
+            "SELECT cat_a, COUNT(*) FROM t WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a".to_owned(),
+            Arc::clone(&refusal_pool),
+        )
+        .await;
+        file_cache.set_flat_dicts_cap_for_test(None);
+        assert_eq!(
+            refused_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            2
+        );
+        assert!(
+            refusal_pool.peak() > 0,
+            "FlatDict namespace refusal must charge decoded dictionary bytes to query MemoryPool"
+        );
+    }
+
+    /// R3 proof for FIND-R12-04: real query-attempt cancellation propagates to
+    /// waiters blocked in segment, dictionary, and prepared-index single-flight
+    /// preparation across V2, V1, and follower bindings without starting
+    /// duplicate work, while surviving attempts receive the leader's result and
+    /// leader errors/panics wake waiters cleanly for subsequent retries.
+    #[tokio::test]
+    async fn r3_query_attempt_cancel_reaches_preparation_waiters() {
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache");
+
+        let batch = large_batch(20_000);
+        let file_bytes = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+        let path = Path::from("tenant/r3_cancel_waiters.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&path, file_bytes.clone().into())
+            .await
+            .expect("put cancel test file");
+
+        let spawn_scan_attempt = |cancel: CancellationToken, scan_v2: bool, follower: bool| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = batch.schema();
+            let path_str = path.to_string();
+            let size = file_bytes.len();
+            tokio::spawn(async move {
+                let source: Arc<dyn FileSource> = if follower {
+                    let mut opts = vortex_datafusion::VortexTableOptions::default();
+                    opts.scan_v2 = scan_v2;
+                    let base = VortexSource::new(
+                        TableSchema::from(Arc::clone(&schema)),
+                        oracle_vortex_session(),
+                    )
+                    .with_options(opts)
+                    .with_projection_pushdown(true);
+                    bind_warehouse_source_with_options(&base, &warehouse, *FIXTURE_TENANT, true)
+                } else {
+                    let mut opts = vortex_datafusion::VortexTableOptions::default();
+                    opts.scan_v2 = scan_v2;
+                    let src = VortexSource::new(
+                        TableSchema::from(Arc::clone(&schema)),
+                        oracle_vortex_session(),
+                    )
+                    .with_options(opts)
+                    .with_projection_pushdown(true);
+                    tenant_reads(
+                        src,
+                        &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                        *FIXTURE_TENANT,
+                        true,
+                    )
+                };
+                let plan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path_str,
+                        size_bytes: size,
+                        row_count: Some(20_000),
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(crate::resources::OracleSessionShape::for_test().config_options()),
+                    None,
+                )
+                .expect("plan scan");
+                let grant = super::super::bindings::OracleExecutionGrant {
+                    query_class: crate::oracle::QueryClass::Analytical,
+                    cancellation: cancel,
+                    deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+                };
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    RecordingMemoryPool::new(64 * 1024 * 1024),
+                    grant,
+                );
+                datafusion::physical_plan::collect(plan, task_ctx).await
+            })
+        };
+
+        // 1. Prepared-index single-flight wait on real opener (`validate_file` / `ensure_prepared_index`).
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let idx_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_prepared_index_pause(Some(Arc::clone(&idx_pause)));
+
+        let leader = spawn_scan_attempt(CancellationToken::new(), true, false);
+        idx_pause.wait_leader_entered().await;
+
+        let cancel_waiter = CancellationToken::new();
+        let cancelled = spawn_scan_attempt(cancel_waiter.clone(), true, true);
+        let survivor = spawn_scan_attempt(CancellationToken::new(), true, false);
+        tokio::time::timeout(Duration::from_secs(2), idx_pause.wait_for_waiters(2))
+            .await
+            .expect("both followers must enter prepared_indexes single-flight wait");
+
+        let misses_before_cancel = file_cache.stats()[1].misses;
+        cancel_waiter.cancel();
+        let cancelled_res = tokio::time::timeout(Duration::from_millis(400), cancelled)
+            .await
+            .expect("cancelled preparation waiter must exit promptly while leader is paused")
+            .expect("cancelled task join");
+        assert!(
+            cancelled_res.is_err(),
+            "cancelled preparation waiter must return cancellation/execution error, not succeed"
+        );
+        assert_eq!(
+            file_cache.stats()[1].misses, misses_before_cancel,
+            "cancelled waiter must not trigger duplicate index build"
+        );
+
+        idx_pause.release();
+        file_cache.set_prepared_index_pause(None);
+        let leader_rows: usize = leader
+            .await
+            .expect("leader join")
+            .expect("leader rows")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        let survivor_rows: usize = survivor
+            .await
+            .expect("survivor join")
+            .expect("survivor rows")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(leader_rows, 20_000);
+        assert_eq!(survivor_rows, 20_000);
+
+        // 2. Segment unwrap wait across V2, V1 (`scan_v2=false`), and follower (`bind_warehouse_source`).
+        for (label, scan_v2, follower) in [("V2", true, false), ("V1", false, false), ("follower", true, true)] {
+            warehouse.storage().clear_data_cache_for_test();
+            opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+            let seg_pause = crate::storage::file_cache::TestFlightPause::new();
+            file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&seg_pause)));
+
+            let seg_leader = spawn_scan_attempt(CancellationToken::new(), scan_v2, follower);
+            seg_pause.wait_leader_entered().await;
+
+            let cancel_seg = CancellationToken::new();
+            let seg_cancelled = spawn_scan_attempt(cancel_seg.clone(), scan_v2, follower);
+            let seg_survivor = spawn_scan_attempt(CancellationToken::new(), scan_v2, follower);
+            tokio::time::timeout(Duration::from_secs(2), seg_pause.wait_for_waiters(2))
+                .await
+                .unwrap_or_else(|_| panic!("{label}: followers must enter unwrapped_segments wait"));
+
+            let seg_misses_before = file_cache.stats()[0].misses;
+            cancel_seg.cancel();
+            let seg_cancelled_res = tokio::time::timeout(Duration::from_millis(400), seg_cancelled)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: cancelled segment waiter must exit promptly"))
+                .expect("seg cancel join");
+            assert!(seg_cancelled_res.is_err(), "{label}: cancelled waiter must error");
+            assert_eq!(file_cache.stats()[0].misses, seg_misses_before);
+
+            seg_pause.release();
+            file_cache.set_unwrapped_segment_pause(None);
+            let l_rows: usize = seg_leader
+                .await
+                .expect("seg leader join")
+                .expect("seg leader")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            let s_rows: usize = seg_survivor
+                .await
+                .expect("seg survivor join")
+                .expect("seg survivor")
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum();
+            assert_eq!(l_rows, 20_000, "{label} leader rows");
+            assert_eq!(s_rows, 20_000, "{label} survivor rows");
+        }
+
+        // 3. Dictionary preparation wait through real front-coded file + VortexAggregateExec.
+        use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+        let dict_schema = Arc::new(Schema::new(vec![
+            Field::new("cat", DataType::Utf8, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let dict_batch = RecordBatch::try_new(
+            Arc::clone(&dict_schema),
+            vec![
+                Arc::new(StringArray::from(
+                    (0..8_192)
+                        .map(|i| format!("dict-cancel-{:02}-long-prefix", i % 8))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Int64Array::from((0..8_192).collect::<Vec<_>>())),
+            ],
+        )
+        .expect("dict batch");
+        let mut dict_writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            dict_schema.as_ref(),
+            "test-r3-cancel-dict",
+            VortexWriterOptions {
+                two_layer_compact: true,
+                ..VortexWriterOptions::default()
+            },
+        )
+        .expect("dict writer");
+        dict_writer.write(&dict_batch).expect("write dict batch");
+        let (_, _, dict_bytes) = dict_writer.finish(*FIXTURE_TENANT, None).expect("finish");
+        let dict_path = Path::from("tenant/r3_cancel_dict.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&dict_path, dict_bytes.clone().into())
+            .await
+            .expect("put dict file");
+
+        let spawn_dict_agg_attempt = |cancel: CancellationToken| {
+            let warehouse = Arc::clone(&warehouse);
+            let schema = Arc::clone(&dict_schema);
+            let path_str = dict_path.to_string();
+            let size = dict_bytes.len();
+            tokio::spawn(async move {
+                let df_ctx = datafusion::prelude::SessionContext::new();
+                df_ctx
+                    .register_table(
+                        "t",
+                        Arc::new(
+                            datafusion::datasource::MemTable::try_new(
+                                Arc::clone(&schema),
+                                vec![Vec::new()],
+                            )
+                            .expect("memtable"),
+                        ),
+                    )
+                    .expect("register");
+                let opts = crate::resources::OracleSessionShape::for_test().config_options();
+                let source = vortex_source_with_options(
+                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
+                    *FIXTURE_TENANT,
+                    &schema,
+                    true,
+                    None,
+                );
+                let base_scan = super::super::exec::hot_file_scan(
+                    source,
+                    vec![super::super::exec::HotFileSource {
+                        location: path_str,
+                        size_bytes: size,
+                        row_count: Some(8_192),
+                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                        ),
+                    }],
+                    &HotObjects::Warehouse(warehouse),
+                    &schema,
+                    None,
+                    &Arc::new(opts.clone()),
+                    None,
+                )
+                .expect("base scan");
+                use datafusion::common::tree_node::{Transformed, TreeNode as _};
+                let swapped = df_ctx
+                    .sql("SELECT cat, COUNT(*) FROM t GROUP BY cat")
+                    .await
+                    .expect("sql")
+                    .create_physical_plan()
+                    .await
+                    .expect("plan")
+                    .transform_up(|node| {
+                        if !node.children().is_empty() {
+                            return Ok(Transformed::no(node));
+                        }
+                        let cols = node
+                            .schema()
+                            .fields()
+                            .iter()
+                            .map(|f| {
+                                let idx = schema.index_of(f.name()).expect("col");
+                                datafusion::physical_expr::projection::ProjectionExpr::new(
+                                    Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                        f.name(),
+                                        idx,
+                                    )),
+                                    f.name(),
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        Ok(Transformed::yes(Arc::new(
+                            datafusion::physical_plan::projection::ProjectionExec::try_new(
+                                cols,
+                                Arc::clone(&base_scan),
+                            )?,
+                        )))
+                    })
+                    .expect("swap")
+                    .data;
+                let fused = super::super::vortex_engine::planner::fuse_vortex_plans(swapped);
+                let grant = super::super::bindings::OracleExecutionGrant {
+                    query_class: crate::oracle::QueryClass::Analytical,
+                    cancellation: cancel,
+                    deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+                };
+                let task_ctx = super::super::bindings::bind_test_session(
+                    datafusion::prelude::SessionConfig::new(),
+                    RecordingMemoryPool::new(64 * 1024 * 1024),
+                    grant,
+                );
+                datafusion::physical_plan::collect(fused, task_ctx).await
+            })
+        };
+
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&dict_path, *FIXTURE_TENANT);
+        let dict_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_flat_dict_pause(Some(Arc::clone(&dict_pause)));
+
+        let d_leader = spawn_dict_agg_attempt(CancellationToken::new());
+        dict_pause.wait_leader_entered().await;
+        let cancel_dict = CancellationToken::new();
+        let d_cancelled = spawn_dict_agg_attempt(cancel_dict.clone());
+        let d_survivor = spawn_dict_agg_attempt(CancellationToken::new());
+        tokio::time::timeout(Duration::from_secs(2), dict_pause.wait_for_waiters(2))
+            .await
+            .expect("dict followers must enter flat_dicts single-flight wait");
+
+        cancel_dict.cancel();
+        let d_cancelled_res = tokio::time::timeout(Duration::from_millis(400), d_cancelled)
+            .await
+            .expect("cancelled dict waiter must exit promptly")
+            .expect("dict cancel join");
+        assert!(d_cancelled_res.is_err());
+
+        dict_pause.release();
+        file_cache.set_flat_dict_pause(None);
+        let d_l_rows: usize = d_leader
+            .await
+            .expect("d leader join")
+            .expect("d leader")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        let d_s_rows: usize = d_survivor
+            .await
+            .expect("d survivor join")
+            .expect("d survivor")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(d_l_rows, 8);
+        assert_eq!(d_s_rows, 8);
+
+        // 4. Leader error and panic recovery controls wake waiting followers for retry.
+        let key_err = UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path("tenant/r3_err_panic.vortex", None),
+            segment_id: 1,
+        };
+        let err_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&err_pause)));
+        let leader_err = tokio::task::spawn_blocking({
+            let fc = Arc::clone(file_cache);
+            move || {
+                fc.get_or_insert_unwrapped_segment(key_err, 64, || {
+                    Err::<UnwrappedSegment, _>("boom")
+                })
+            }
+        });
+        err_pause.wait_leader_entered().await;
+        let waiter_err = tokio::task::spawn_blocking({
+            let fc = Arc::clone(file_cache);
+            move || {
+                fc.get_or_insert_unwrapped_segment(key_err, 64, || {
+                    Ok::<_, &str>(UnwrappedSegment {
+                        bytes: ByteBuffer::copy_from(b"retried-after-error"),
+                    })
+                })
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), err_pause.wait_for_waiters(1))
+            .await
+            .expect("waiter must enter");
+        err_pause.release();
+        file_cache.set_unwrapped_segment_pause(None);
+        assert!(leader_err.await.expect("join").is_err());
+        let retry_res = waiter_err
+            .await
+            .expect("waiter retry join")
+            .expect("retry succeeds after leader error");
+        assert!(matches!(retry_res, CacheOutcome::Cached(_)));
+
+        let key_panic = UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path("tenant/r3_err_panic.vortex", None),
+            segment_id: 2,
+        };
+        let panic_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&panic_pause)));
+        let leader_panic = tokio::task::spawn_blocking({
+            let fc = Arc::clone(file_cache);
+            move || {
+                fc.get_or_insert_unwrapped_segment(key_panic, 64, || -> Result<UnwrappedSegment, &str> {
+                    panic!("simulated leader panic");
+                })
+            }
+        });
+        panic_pause.wait_leader_entered().await;
+        let waiter_panic = tokio::task::spawn_blocking({
+            let fc = Arc::clone(file_cache);
+            move || {
+                fc.get_or_insert_unwrapped_segment(key_panic, 64, || {
+                    Ok::<_, &str>(UnwrappedSegment {
+                        bytes: ByteBuffer::copy_from(b"retried-after-panic"),
+                    })
+                })
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), panic_pause.wait_for_waiters(1))
+            .await
+            .expect("waiter must enter");
+        panic_pause.release();
+        file_cache.set_unwrapped_segment_pause(None);
+        assert!(leader_panic.await.is_err());
+        let retry_panic_res = waiter_panic
+            .await
+            .expect("waiter panic retry join")
+            .expect("retry succeeds after leader panic");
+        assert!(matches!(retry_panic_res, CacheOutcome::Cached(_)));
     }
 }

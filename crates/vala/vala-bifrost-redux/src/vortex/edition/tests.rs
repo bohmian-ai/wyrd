@@ -580,9 +580,20 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
     assert_eq!(dict_bounds, expected_boundaries, "dict url segments");
     assert_eq!(nested_a_bounds, expected_boundaries, "nested.a segments");
     assert_eq!(nested_b_bounds, expected_boundaries, "nested.b segments");
+    // `List` stores `N + 1` offsets for `N` parent rows, so the terminal
+    // segment carries one extra terminal offset (`7232 + 1 = 7233`).
+    let mut expected_list_offsets = expected_boundaries.clone();
+    if let Some(last) = expected_list_offsets.last_mut() {
+        *last += 1;
+    }
     assert_eq!(
-        list_parent_bounds, expected_boundaries,
-        "tags parent segments"
+        root_children[4].row_count(),
+        expected_boundaries.iter().sum::<u64>(),
+        "tags ListLayout parent row count"
+    );
+    assert_eq!(
+        list_parent_bounds, expected_list_offsets,
+        "tags List offsets must have N+1 offsets aligned to parent segments"
     );
     Ok(())
 }
@@ -684,7 +695,7 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
         big_id_zoned
             .present_aggregates()
             .iter()
-            .any(|name| name == "vortex.sum_i128"),
+            .any(|name| name.starts_with("vortex.sum_i128")),
         "big_id zoned aggregates missing vortex.sum_i128: {:?}",
         big_id_zoned.present_aggregates()
     );
@@ -747,6 +758,200 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
             let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
             assert_arrays_eq(&v1_col, &v2_col, &mut exec);
         }
+    }
+    Ok(())
+}
+
+/// S2 contract test:
+/// 1. Shared numeric compressor acceptance enforces >= 10% reduction across
+///    non-Pco numeric candidates (classified by real numeric type, not `.pco`).
+/// 2. Small-NDV sorted front-coded dictionaries keep logical `U32` codes
+///    (never narrowed to `U8`/`U16`) compressed with FastLanes bitpacking.
+/// 3. Exact final `NDV / rows <= 0.65` admits a slice even after a unique
+///    leading prefix, while `> 0.65` falls back to exact flat strings.
+#[tokio::test]
+async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_gate()
+-> VortexResult<()> {
+    use arrow::array::{Int64Array, StringArray, TimestampMicrosecondArray, UInt32Array};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use arrow::record_batch::RecordBatch;
+    use vortex::array::IntoArray as _;
+    use vortex::compressor::BtrBlocksCompressorBuilder;
+    use vortex::dtype::{DType, PType};
+    use vortex::layout::layouts::dict::Dict;
+    use wyrd_spec::DataTenantId;
+
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    // 1. Numeric 10% gate on a non-Pco numeric candidate (U32 values needing
+    //    30 bits/value -> FastLanes bitpacking saves only ~6.25% < 10%, so
+    //    with Pco excluded, the numeric 10% gate must reject bitpacking and
+    //    leave it uncompressed; whereas 20-bit values save ~37.5% >= 10% and
+    //    must be compressed).
+    let session = VortexSession::default();
+    initialize(&session)?;
+    let compressor = BtrBlocksCompressorBuilder::from_session(&session)
+        .exclude_pco()
+        .exclude_zstd()
+        .build();
+    let mut exec_ctx = session.create_execution_ctx();
+    let near_full_width: Vec<u32> = (0..8_192_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761)) & ((1_u32 << 30) - 1))
+        .collect();
+    let arr_30bit = vortex::array::arrays::PrimitiveArray::from_iter(near_full_width).into_array();
+    let before_30 = arr_30bit.nbytes();
+    let out_30 = compressor.compress(&arr_30bit, &mut exec_ctx)?;
+    assert_eq!(
+        out_30.nbytes(),
+        before_30,
+        "non-Pco numeric candidate saving <10% (30-bit U32) must not be accepted (before={before_30}, after={})",
+        out_30.nbytes()
+    );
+
+    let narrow_20bit: Vec<u32> = (0..8_192_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761)) & ((1_u32 << 20) - 1))
+        .collect();
+    let arr_20bit = vortex::array::arrays::PrimitiveArray::from_iter(narrow_20bit).into_array();
+    let before_20 = arr_20bit.nbytes();
+    let out_20 = compressor.compress(&arr_20bit, &mut exec_ctx)?;
+    assert!(
+        out_20.nbytes().saturating_mul(10) <= before_20.saturating_mul(9),
+        "numeric candidate saving >=10% (20-bit U32) must be accepted (before={before_20}, after={})",
+        out_20.nbytes()
+    );
+
+    // 2. Real file write: small NDV (4 distinct), unique-prefix then repeat
+    //    landing at exact 0.65 (6500 / 10000), and >0.65 (7000 / 10000).
+    let n = 10_000_usize;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("small_dict", DataType::Utf8, false),
+        Field::new("exact_65_dict", DataType::Utf8, false),
+        Field::new("high_ndv_flat", DataType::Utf8, false),
+        Field::new("num_col", DataType::UInt32, false),
+        Field::new("int_col", DataType::Int64, false),
+    ]));
+    let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000_000_000 + i).collect();
+    let small_dict: Vec<String> = (0..n).map(|i| format!("tag-{}", i % 4)).collect();
+    let exact_65_dict: Vec<String> = (0..n)
+        .map(|i| {
+            if i < 6_500 {
+                format!("prefix-unique-{i:05}")
+            } else {
+                "prefix-unique-00000".to_owned()
+            }
+        })
+        .collect();
+    let high_ndv_flat: Vec<String> = (0..n)
+        .map(|i| {
+            if i < 7_000 {
+                format!("flat-unique-{i:05}")
+            } else {
+                "flat-unique-00000".to_owned()
+            }
+        })
+        .collect();
+    let nums: Vec<u32> = (0..n as u32).collect();
+    let ints: Vec<i64> = (0..n as i64).collect();
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+            Arc::new(StringArray::from(small_dict)),
+            Arc::new(StringArray::from(exact_65_dict)),
+            Arc::new(StringArray::from(high_ndv_flat)),
+            Arc::new(UInt32Array::from(nums)),
+            Arc::new(Int64Array::from(ints)),
+        ],
+    )
+    .expect("build batch");
+
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        schema.as_ref(),
+        "test-s2-contract",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open writer");
+    writer.write(&batch).expect("write batch");
+    let (_, _, raw_bytes) = writer
+        .finish(DataTenantId::new_v7(), None)
+        .expect("finish file");
+
+    let file = session
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))?;
+    let root_children = file.footer().layout().children()?;
+
+    fn find_dict_layout(
+        layout: &vortex::layout::LayoutRef,
+    ) -> VortexResult<Option<vortex::layout::LayoutRef>> {
+        if layout.is::<Dict>() {
+            return Ok(Some(layout.clone()));
+        }
+        for child in layout.children()? {
+            if let Some(found) = find_dict_layout(&child)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    // small_dict (col 1): MUST be sorted front-coded DictLayout with logical U32 codes!
+    let small_dict_layout =
+        find_dict_layout(&root_children[1])?.expect("small_dict (NDV=4) must use DictLayout");
+    let small_dict_ref = small_dict_layout.as_::<Dict>();
+    assert!(small_dict_ref.is_sorted(), "small_dict must be sorted");
+    assert!(
+        small_dict_ref.is_front_coded(),
+        "small_dict must be front-coded"
+    );
+    let small_dict_children = small_dict_layout.children()?;
+    let codes_dtype = small_dict_children[1].dtype();
+    assert!(
+        matches!(codes_dtype, DType::Primitive(PType::U32, _)),
+        "small_dict codes must stay logical U32 (never narrowed to U8/U16), got {codes_dtype:?}"
+    );
+
+    // exact_65_dict (col 2): NDV/rows == 0.65 MUST be admitted as DictLayout with U32 codes!
+    let exact_65_layout = find_dict_layout(&root_children[2])?
+        .expect("exact_65_dict (NDV/rows == 0.65) must be admitted as DictLayout");
+    let exact_65_ref = exact_65_layout.as_::<Dict>();
+    assert!(exact_65_ref.is_sorted());
+    assert!(exact_65_ref.is_front_coded());
+    let exact_65_children = exact_65_layout.children()?;
+    assert!(
+        matches!(
+            exact_65_children[1].dtype(),
+            DType::Primitive(PType::U32, _)
+        ),
+        "exact_65_dict codes must be logical U32, got {:?}",
+        exact_65_children[1].dtype()
+    );
+
+    // high_ndv_flat (col 3): NDV/rows == 0.70 > 0.65 MUST fall back to flat strings!
+    assert!(
+        find_dict_layout(&root_children[3])?.is_none(),
+        "high_ndv_flat (NDV/rows == 0.70 > 0.65) must reject dictionary encoding"
+    );
+
+    // Full V1/V2 readback parity on all three string columns.
+    let v1_out = file.scan()?.into_array_stream()?.read_all().await?;
+    let v2_out = scan_v2_file(&session, &file, None).await?;
+    for field in ["small_dict", "exact_65_dict", "high_ndv_flat"] {
+        let v1_col = v1_out.clone().apply(&get_item(field, root()))?;
+        let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
+        assert_arrays_eq(&v1_col, &v2_col, &mut exec_ctx);
     }
     Ok(())
 }

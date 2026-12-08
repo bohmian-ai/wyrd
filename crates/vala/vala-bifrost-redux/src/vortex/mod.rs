@@ -1526,11 +1526,15 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                     max_rows: Some(1_048_576),
                     sort_values: true,
                 })
-                .with_btrblocks_builder(
-                    BtrBlocksCompressorBuilder::from_session(&session)
+                .with_btrblocks_builder({
+                    let mut builder = BtrBlocksCompressorBuilder::from_session(&session)
                         .with_compact()
-                        .exclude_zstd(),
-                );
+                        .exclude_zstd();
+                    if let Some(int_dict_id) = int_dict_scheme_id(&session) {
+                        builder = builder.exclude_schemes([int_dict_id]);
+                    }
+                    builder
+                });
         } else {
             strategy = match compression_preset {
                 VortexCompressionPreset::Balanced | VortexCompressionPreset::Native => strategy

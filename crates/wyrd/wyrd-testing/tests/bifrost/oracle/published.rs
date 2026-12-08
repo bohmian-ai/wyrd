@@ -2641,6 +2641,145 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
     Ok(())
 }
 
+/// Every statement selects its own sources on a TLS node, warm template or not.
+///
+/// One mixed node with peer TLS owns the Scribe and the Oracle. Published rows
+/// warm the persisted physical template; then:
+///
+/// - one small row is acknowledged and stays writable, and the next query
+///   captures this node's Scribe through the trusted in-process handle (peer
+///   TLS does not divert its own participant onto the transport), returns the
+///   row, and replans instead of restoring the persisted-only template;
+/// - the row is published while a query holds its pinned cut, so its capture
+///   is empty yet reports a newer publication revision: the Oracle evicts the
+///   cut, repins once, and returns every identity exactly once.
+///
+/// Every capture is released when its query ends.
+///
+/// # Panics
+///
+/// Panics when a statement omits or repeats an identity, a co-located
+/// participant is not captured in-process, or a capture leaks.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn tls_node_selects_local_sources_per_statement() {
+    Box::pin(prove_tls_local_selection())
+        .await
+        .expect("every statement selects its own sources under TLS");
+}
+
+/// Drives [`tls_node_selects_local_sources_per_statement`].
+///
+/// # Errors
+///
+/// Returns a cluster, client, ingest, flush, or query error, or an error
+/// naming the observation that differs.
+async fn prove_tls_local_selection() -> Result<(), JourneyError> {
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed()).await?;
+    let tenant = cluster.data_tenant_id();
+    let table = unique_table("tls_local_selection");
+    let fqn = format!("bifrost.bifrost.{table}");
+    let node = cluster.server(0).ok_or("missing node 0")?;
+    register_table(node, tenant, &table).await?;
+    let caller = client(node, "tls-local-selection").await?;
+    cluster.refresh_oracle_snapshots().await?;
+    for id in 1..=3 {
+        crate::distributed::append_live_row(&caller, &fqn, id, None).await?;
+    }
+    node.flush_bifrost().await?;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        loop {
+            let (compacted, hot) = file_tier_counts(&cluster, tenant, &table).await?;
+            if compacted > 0 && hot == 0 {
+                break;
+            }
+            tokio::time::sleep(crate::distributed::SETTLEMENT_INTERVAL).await;
+        }
+        Ok::<_, JourneyError>(())
+    })
+    .await
+    .map_err(|_| "the published file was never promoted")??;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
+        loop {
+            expect_exact(
+                "warm persisted template",
+                query_ids(&caller, &fqn, None).await?,
+                &[1, 2, 3],
+            )?;
+            if vala_bifrost_redux::oracle::reset_physical_template_restores_for_test() > 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the persisted physical template was never restored")??;
+
+    // 1. A first small acknowledged row is read on the warm path.
+    wyrd_server::oracle::reset_local_tail_captures_for_test();
+    crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
+    expect_exact(
+        "first small acknowledged row",
+        query_ids(&caller, &fqn, None).await?,
+        &[1, 2, 3, 4],
+    )?;
+    if wyrd_server::oracle::reset_local_tail_captures_for_test() == 0 {
+        return Err("the co-located Scribe was not captured in-process under TLS".into());
+    }
+    captures_released(&cluster, "first small acknowledged row").await?;
+
+    // 2. An empty capture at a newer publication revision repins once.
+    let engine = node
+        .state()
+        .bifrost_query()
+        .map(|query| Arc::clone(query.engine()))
+        .ok_or("node 0 composes no Oracle")?;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        loop {
+            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            query_ids(&caller, &fqn, None).await?;
+            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "empty newer capture: the cut never stayed cached")??;
+    let context = query_context(tenant)?;
+    let pause = Arc::new(vala_bifrost_redux::oracle::OraclePreparationPause::new(
+        context.request_id.clone(),
+    ));
+    engine.bind_preparation_pause_for_test(Some(Arc::clone(&pause)))?;
+    let held =
+        crate::distributed::held_query_ids(&engine, context, format!("SELECT id FROM {fqn}"));
+    let publish = async {
+        tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+            while pause.observed_deadline_ms().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the query never reached its post-pin hold")?;
+        node.flush_bifrost().await?;
+        pause.release();
+        Ok::<_, JourneyError>(())
+    };
+    let (ids, published) = tokio::join!(held, publish);
+    engine.bind_preparation_pause_for_test(None)?;
+    published?;
+    expect_exact("empty newer capture", ids?, &[1, 2, 3, 4])?;
+    let cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    if cut_reads != 1 {
+        return Err(format!(
+            "empty newer capture: expected exactly the one repin read, saw {cut_reads}"
+        )
+        .into());
+    }
+    captures_released(&cluster, "empty newer capture").await?;
+    cluster.shutdown().await?;
+    Ok(())
+}
+
 /// A selection that is invalid, refused, lost, or abandoned never becomes a
 /// successful read, and every capture it took is released.
 ///

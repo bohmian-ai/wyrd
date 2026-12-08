@@ -737,50 +737,6 @@ impl BifrostCatalog {
         Ok(cut)
     }
 
-    /// Returns the current `cut_cache` listener generation, or `None` if the
-    /// listener is not live.
-    #[must_use]
-    pub(crate) fn cut_cache_generation(&self) -> Option<u64> {
-        self.cut_cache.fill_generation()
-    }
-
-    /// Returns `true` when `cut_cache` is live and every binding in `bindings`
-    /// is marked persisted-only (zero active Scribe routes) in this epoch.
-    #[must_use]
-    pub(crate) fn all_tables_have_no_live_routes(
-        &self,
-        tenant: DataTenantId,
-        bindings: &[&TenantTableBinding],
-    ) -> bool {
-        let refs: Vec<CutTableRef<'_>> = bindings
-            .iter()
-            .map(|binding| CutTableRef {
-                namespace_name: &binding.logical_namespace,
-                table_name: &binding.table_name,
-            })
-            .collect();
-        self.cut_cache.all_have_no_live_routes(tenant, &refs)
-    }
-
-    /// Marks every binding in `bindings` as having zero active Scribe routes
-    /// under `generation`.
-    pub(crate) fn mark_no_live_routes(
-        &self,
-        generation: Option<u64>,
-        tenant: DataTenantId,
-        bindings: &[&TenantTableBinding],
-    ) {
-        let refs: Vec<CutTableRef<'_>> = bindings
-            .iter()
-            .map(|binding| CutTableRef {
-                namespace_name: &binding.logical_namespace,
-                table_name: &binding.table_name,
-            })
-            .collect();
-        self.cut_cache
-            .mark_no_live_routes(generation, tenant, &refs);
-    }
-
     /// Keeps the node's cut and definition caches coherent until `shutdown`:
     /// listens on one Vala pool connection for `bifrost_cut` notifications and
     /// drops each cut they name. The cut cache serves only while the

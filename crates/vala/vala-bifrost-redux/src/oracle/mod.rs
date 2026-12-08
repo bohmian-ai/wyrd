@@ -138,9 +138,7 @@ pub use query_stream::{
 use query_stream::{QueryStreamInput, RunningQueryTerminalOwner};
 pub use running::{RunningQueryEntry, RunningQueryRegistry, RunningQuerySettlement};
 
-pub use tail_discovery::{
-    DiscoveredTail, DiscoveredTailRoute, PersistedOnlyEpoch, TailStreamDiscovery,
-};
+pub use tail_discovery::{DiscoveredTail, DiscoveredTailRoute, TailStreamDiscovery};
 
 /// Default maximum SQL request size accepted by the synchronous query floor.
 pub const DEFAULT_MAX_SQL_BYTES: usize = 64 * 1024;
@@ -1186,10 +1184,6 @@ pub struct Oracle {
     resources: OracleResources,
     /// Query-scoped live Scribe discovery owner.
     tail_discovery: Option<Arc<dyn TailStreamDiscovery>>,
-    /// Per-table epoch-valid persisted-only proofs allowing warm persisted-only
-    /// queries to skip `discover_live_routes` safely across single-node and
-    /// distributed deployments.
-    persisted_only_proofs: tail_discovery::PersistedOnlyProofCache,
     /// Test-tier one-shot refusal armed immediately before the distributed build.
     ///
     /// Selection has two distinct pre-selection refusals that both fall back to
@@ -1552,7 +1546,6 @@ impl Oracle {
             vala: config.vala,
             resources: config.memory.resources,
             tail_discovery: config.tail_discovery,
-            persisted_only_proofs: tail_discovery::PersistedOnlyProofCache::default(),
             #[cfg(feature = "test-support")]
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
@@ -2973,7 +2966,8 @@ impl Oracle {
         let cuts = planned.cuts.as_slice();
         let cap = self.admission.session_partitions(planned.local_ratio)?;
         let explanation = Explanation::of(&planned.statement);
-        let physical_cache_key = if self.analytical.is_none()
+        let single_oracle = self.analytical.is_none() || roster.oracles().len() <= 1;
+        let physical_cache_key = if single_oracle
             && explanation.is_none()
             && cuts.iter().all(|cut| cut.hot_files.is_empty())
         {
@@ -3001,33 +2995,10 @@ impl Oracle {
         if let Some(ref phys_key) = physical_cache_key
             && let Some(cached) = self.planner.get_physical_plan(phys_key)
         {
-            let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
-            let current_epoch = self
-                .tail_discovery
-                .as_ref()
-                .and_then(|discovery| discovery.persisted_only_epoch(roster.scribes()));
-            let current_cut_gen = self.catalog.cut_cache_generation();
-            let skip_live_discovery = match self.tail_discovery.as_ref() {
-                None => true,
-                Some(discovery) => {
-                    discovery.has_no_active_routes_fast(roster.scribes())
-                        || (self
-                            .catalog
-                            .all_tables_have_no_live_routes(context.data_tenant_id, &bindings)
-                            && current_epoch.is_some_and(|epoch| {
-                                current_cut_gen.is_some_and(|cut_gen| {
-                                    self.persisted_only_proofs.is_valid_for_all(
-                                        context.data_tenant_id,
-                                        &bindings,
-                                        epoch,
-                                        roster.scribes(),
-                                        cut_gen,
-                                    )
-                                })
-                            }))
-                }
-            };
-            let live = if skip_live_discovery {
+            // Every statement selects its own sources: a template hit still
+            // captures each frozen Scribe, so rows acknowledged since the
+            // template was built are never skipped.
+            let live = if self.tail_discovery.is_none() {
                 LiveDiscovery::default()
             } else {
                 let cached_scans = sizing::OracleScans::from_listing_scopes(
@@ -3038,33 +3009,9 @@ impl Oracle {
                     .discover_live_routes(roster, cuts, &cached_scans, deadline)
                     .await?;
                 listing.done();
-                if live.stale.is_empty()
-                    && !live.listing_lost
-                    && live.tables.values().all(|routes| routes.routes.is_empty())
-                {
-                    if let (Some(epoch), Some(cut_gen)) = (current_epoch, current_cut_gen) {
-                        self.persisted_only_proofs.record_persisted_only(
-                            context.data_tenant_id,
-                            &bindings,
-                            epoch,
-                            roster.scribes(),
-                            cut_gen,
-                        );
-                    }
-                    self.catalog.mark_no_live_routes(
-                        current_cut_gen,
-                        context.data_tenant_id,
-                        &bindings,
-                    );
-                } else {
-                    self.persisted_only_proofs
-                        .invalidate(context.data_tenant_id, &bindings);
-                }
                 live
             };
             if !live.stale.is_empty() {
-                self.persisted_only_proofs
-                    .invalidate(context.data_tenant_id, &bindings);
                 for table in &live.stale {
                     self.catalog.evict_cut(context.data_tenant_id, table);
                 }
@@ -3096,6 +3043,8 @@ impl Oracle {
                         .increment(cached.template.sized_row_groups);
                     #[cfg(feature = "test-support")]
                     record_physical_build(&roster.fingerprint());
+                    #[cfg(feature = "test-support")]
+                    PHYSICAL_TEMPLATE_RESTORES.fetch_add(1, Ordering::SeqCst);
                     let shape = crate::resources::OracleSessionShape::new(cap);
                     let mut config = shape
                         .session_config()
@@ -3172,11 +3121,6 @@ impl Oracle {
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
         let scans = sizing::OracleScans::collect(&logical);
-        let pre_discovery_epoch = self
-            .tail_discovery
-            .as_ref()
-            .and_then(|discovery| discovery.persisted_only_epoch(roster.scribes()));
-        let pre_discovery_cut_gen = self.catalog.cut_cache_generation();
         let live = if let Some((probed_scopes, live)) = probed_live
             && scans.snapshot_listing_scopes(cuts) == probed_scopes
         {
@@ -3190,9 +3134,6 @@ impl Oracle {
             live
         };
         if !live.stale.is_empty() {
-            let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
-            self.persisted_only_proofs
-                .invalidate(context.data_tenant_id, &bindings);
             for table in &live.stale {
                 self.catalog.evict_cut(context.data_tenant_id, table);
             }
@@ -3243,7 +3184,6 @@ impl Oracle {
         if self.take_analytical_plan_failure() {
             return Err(BifrostError::QueryExecutionFailed);
         }
-        let cut_gen = self.catalog.cut_cache_generation();
         let physical_planning = planned.profile.physical_planning.timer();
         // Planning reads manifests and Parquet footers, so it runs under the
         // query deadline like every other read.
@@ -3252,28 +3192,6 @@ impl Oracle {
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
         root = vortex_engine::fuse_vortex_plans(root);
-        let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
-        if live.stale.is_empty()
-            && !live.listing_lost
-            && live.tables.values().all(|routes| routes.routes.is_empty())
-        {
-            if let (Some(epoch), Some(cut_generation)) =
-                (pre_discovery_epoch, pre_discovery_cut_gen)
-            {
-                self.persisted_only_proofs.record_persisted_only(
-                    context.data_tenant_id,
-                    &bindings,
-                    epoch,
-                    roster.scribes(),
-                    cut_generation,
-                );
-            }
-            self.catalog
-                .mark_no_live_routes(cut_gen, context.data_tenant_id, &bindings);
-        } else {
-            self.persisted_only_proofs
-                .invalidate(context.data_tenant_id, &bindings);
-        }
         if logical_cacheable
             && !scans.had_cold_sizing()
             && let Some(phys_key) = physical_cache_key
@@ -3875,6 +3793,7 @@ fn collect_cacheable_vortex_leaves(
     }
     let any = plan.as_ref() as &dyn std::any::Any;
     if any.is::<live::LiveScribeExec>()
+        || any.is::<datafusion_distributed::DistributedExec>()
         || any.is::<datafusion_distributed::DistributedLeafExec>()
         || any.is::<datafusion::physical_plan::recursive_query::RecursiveQueryExec>()
     {
@@ -4200,6 +4119,17 @@ pub fn physical_build_observation_for_test() -> (u64, String) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     (total, latest)
+}
+
+/// Physical-template restores served by this process, for journeys that must
+/// prove a statement took the warm template path rather than replanning.
+#[cfg(feature = "test-support")]
+static PHYSICAL_TEMPLATE_RESTORES: AtomicU64 = AtomicU64::new(0);
+
+/// Resets and returns this process's physical-template restore count.
+#[cfg(feature = "test-support")]
+pub fn reset_physical_template_restores_for_test() -> u64 {
+    PHYSICAL_TEMPLATE_RESTORES.swap(0, Ordering::SeqCst)
 }
 
 /// Everything one attempt's binding step needs to publish its planned sources.

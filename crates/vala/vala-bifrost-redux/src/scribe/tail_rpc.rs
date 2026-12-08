@@ -675,25 +675,6 @@ impl FetchLiveTailService {
         }
     }
 
-    /// Returns `true` when this local Scribe has zero pending appends and has
-    /// never registered a live generation or publication revision (O(1)
-    /// lock-free check).
-    #[must_use]
-    pub fn has_no_live_data_fast(&self) -> bool {
-        if self.memtable.is_some() {
-            return false;
-        }
-        let no_pending = self
-            .shards
-            .as_ref()
-            .is_none_or(|shards| shards.pending_count() == 0);
-        no_pending
-            && self
-                .hot_sources
-                .as_ref()
-                .is_some_and(|hot| hot.is_empty_fast())
-    }
-
     /// Binds a direct-memtable reader to a hot-source authority registry.
     ///
     /// Test fixtures use this to exercise the staged-run half of a live-tail

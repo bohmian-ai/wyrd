@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useLoaderData, useLocation, type LoaderFunctionArgs } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import type { CardTypes } from 'wyrd-ai';
@@ -9,6 +9,7 @@ import { BODY, CONTROL, DataTable, MONO, NUM, TD } from '~/components/repositori
 import { SeriesChart } from '~/components/settings/SeriesChart';
 import { FOOT, Pill, STATS } from '~/components/settings/parts';
 import { MetricCard, Notice, PageHeader, Section, cn } from '~/components/ui/primitives';
+import { exceptParams } from '~/lib/revalidate';
 import { requireTenantSession } from '~/server/session';
 
 /** The closed source vocabulary of `GET /v1/usage`. */
@@ -25,6 +26,9 @@ function periods(now: number): Period[] {
     return { key: new Date(start).toISOString().slice(0, 7), start, end };
   });
 }
+
+/** Chart or Table shows the month already read. */
+export const shouldRevalidate = exceptParams('view');
 
 /**
  * One read of the picked month's daily usage. The server sums every source
@@ -102,6 +106,14 @@ export default function TenantSettingsUsage() {
     return `${location.pathname}${query.size ? `?${query}` : ''}`;
   };
   const view = new URLSearchParams(location.search).get('view') === 'table' ? 'table' : 'chart';
+  /** Sources the chart legend hides; kept here so Table then Chart keeps the selection. */
+  const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (label: string) =>
+    setHidden((was) => {
+      const next = new Set(was);
+      if (!next.delete(label)) next.add(label);
+      return next;
+    });
   const open = now < p.end;
   const partial = open ? Math.floor((now - p.start) / DAY) : -1;
   /** The first instant with a value: accounting start or history retention, whichever is later. */
@@ -215,7 +227,7 @@ export default function TenantSettingsUsage() {
               >
                 {view === 'chart' ? (
                   <div className="p-4">
-                    <SeriesChart bars label={`Accepted ingress per day, ${monthName(p.start)}`} x={days} series={series} xFormat={day} yFormat={AXIS[unit]} unit={unit} />
+                    <SeriesChart bars label={`Accepted ingress per day, ${monthName(p.start)}`} x={days} series={series} xFormat={day} yFormat={AXIS[unit]} unit={unit} hidden={hidden} onToggle={toggle} />
                   </div>
                 ) : (
                   <DataTable label="Accepted ingress per day" columns={['Day (UTC)', ...series.map((s) => s.label), 'Total']} right={[...series.map((s) => s.label), 'Total']}>

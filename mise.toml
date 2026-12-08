@@ -1308,14 +1308,14 @@ description = "A11y gate: landmarks, heading order, WCAG AA contrast, keyboard c
 dir = "docs"
 run = "uv run python scripts/check_a11y.py"
 
-[tasks."docs:svelte:check"]
+[tasks."docs:typecheck"]
 hide = true
-description = "Run svelte-check type and content checks for the docs site"
+description = "Generate route types and typecheck the docs site (React and TypeScript)"
 dir = "docs"
 run = "pnpm check"
 
 [tasks."docs:build"]
-description = "Build the SvelteKit docs site"
+description = "Build the static docs site into docs/build"
 dir = "docs"
 run = "pnpm build"
 
@@ -1341,7 +1341,7 @@ mise run docs:a11y
 """
 
 [tasks."docs:dev"]
-description = "Run the SvelteKit docs dev server on :4321"
+description = "Run the docs dev server on :4321"
 depends = ["docs:install", "docs:generate"]
 dir = "docs"
 run = "pnpm dev --host 0.0.0.0 --port ${WYRD_DOCS_PORT:-4321}"

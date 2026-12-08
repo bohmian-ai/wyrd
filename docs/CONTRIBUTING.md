@@ -1,6 +1,6 @@
 # Docs contributing
 
-The docs site is a static SvelteKit app under `docs/`. Pages are `.svx` or `.md` files in `src/content/docs/`. Publish a page only when its procedure or reference matches current Wyrd behavior; the site stays coherent with any subset of pages, including none.
+The docs site is a static React Router and Fumadocs app under `docs/`, prerendered to `docs/build`. Pages are `.md` files in `src/content/docs/`, compiled as MDX: a `{` or `<` outside a code span or fence opens an expression or a tag, so put such text in backticks. Publish a page only when its procedure or reference matches current Wyrd behavior; the site stays coherent with any subset of pages, including none.
 
 Use repository tasks for normal work:
 
@@ -16,6 +16,8 @@ Contributor-only commands are acceptable when they are labelled for maintainers 
 pnpm test
 pnpm check
 ```
+
+`pnpm check` is `mise run docs:typecheck`. Each built page also has a plain-Markdown twin at `<slug>.md`, with embedded sources expanded; the dev server does not serve it.
 
 ## Publishing a page
 

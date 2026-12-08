@@ -1,15 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { SECTIONS, type DocMetadata } from './content.js';
-import {
-  buildNav,
-  firstPage,
-  inPrimaryNav,
-  locate,
-  navGroups,
-  siblings,
-  stripBase,
-  type NavEntry
-} from './derived-nav.js';
+import { buildNav, firstPage, inPrimaryNav, navGroups, pageTree, type NavEntry } from './derived-nav.js';
 
 // Fixture corpus: the published content tree starts empty and grows one page at
 // a time, so navigation behavior is pinned against explicit entries rather than
@@ -28,24 +19,6 @@ const corpus: NavEntry[] = [
 ];
 const nav = buildNav(corpus);
 const flat = nav.flatMap((group) => group.items);
-
-describe('stripBase', () => {
-  it('removes the base prefix and keeps a leading slash', () => {
-    expect(stripBase('/wyrd/cards/', '/wyrd')).toBe('/cards/');
-  });
-
-  it('maps the bare base to root', () => {
-    expect(stripBase('/wyrd', '/wyrd')).toBe('/');
-  });
-
-  it('leaves a pathname without the base untouched', () => {
-    expect(stripBase('/cards/', '/wyrd')).toBe('/cards/');
-  });
-
-  it('does not strip when base is empty', () => {
-    expect(stripBase('/wyrd/cards/', '')).toBe('/wyrd/cards/');
-  });
-});
 
 describe('published pages define navigation', () => {
   it('builds no sections from an empty corpus', () => {
@@ -89,6 +62,30 @@ describe('published pages define navigation', () => {
   });
 });
 
+// The sidebar and the previous/next pager both read this tree, so its shape
+// and order are the navigation a reader gets.
+describe('pageTree', () => {
+  it('nests pages under section folders, and topics under Build and verify, in sidebar order', () => {
+    const page = (name: string, url: string) => ({ type: 'page', name, url });
+    expect(pageTree(nav).children).toEqual([
+      {
+        type: 'folder',
+        name: 'Get started',
+        children: [page('Introduction', '/get-started/introduction/'), page('Quickstart', '/get-started/quickstart/')]
+      },
+      {
+        type: 'folder',
+        name: 'Build and verify',
+        children: [
+          { type: 'folder', name: 'Declare', children: [page('Define a service', '/declare/service/')] },
+          { type: 'folder', name: 'Verify', children: [page('Run a verification', '/verify/run/')] }
+        ]
+      },
+      { type: 'folder', name: 'Reference', children: [page('Error codes', '/reference/errors/')] }
+    ]);
+  });
+});
+
 describe('firstPage', () => {
   it('returns the first published page of a section', () => {
     expect(firstPage('Get started', nav)).toEqual({ label: 'Introduction', path: '/get-started/introduction/' });
@@ -96,50 +93,5 @@ describe('firstPage', () => {
 
   it('returns undefined for a section with no published page', () => {
     expect(firstPage('Operate', nav)).toBeUndefined();
-  });
-});
-
-describe('locate', () => {
-  it('names the section and page for the current location', () => {
-    expect(locate('/wyrd/declare/service/', '/wyrd', nav)).toEqual({
-      section: 'Build and verify',
-      item: { label: 'Define a service', path: '/declare/service/' }
-    });
-  });
-
-  it('matches without a trailing slash', () => {
-    expect(locate('/wyrd/reference/errors', '/wyrd', nav)?.section).toBe('Reference');
-  });
-
-  it('returns undefined off the spine', () => {
-    expect(locate('/wyrd/', '/wyrd', nav)).toBeUndefined();
-  });
-});
-
-describe('siblings', () => {
-  it('the first page has no prev and a next', () => {
-    expect(siblings(`/wyrd${flat[0].path}`, '/wyrd', nav)).toEqual({ prev: undefined, next: flat[1] });
-  });
-
-  it('the last page has a prev and no next', () => {
-    const last = flat.length - 1;
-    expect(siblings(`/wyrd${flat[last].path}`, '/wyrd', nav)).toEqual({ prev: flat[last - 1], next: undefined });
-  });
-
-  it('crosses section boundaries in sidebar order', () => {
-    expect(siblings('/wyrd/get-started/quickstart/', '/wyrd', nav).next).toEqual({
-      label: 'Define a service',
-      path: '/declare/service/'
-    });
-  });
-
-  it('returns empty for a pathname not in the spine', () => {
-    expect(siblings('/wyrd/not-a-real-page/', '/wyrd', nav)).toEqual({});
-  });
-
-  it('matches regardless of trailing-slash normalization', () => {
-    const withSlash = siblings(`/wyrd${flat[1].path}`, '/wyrd', nav);
-    const withoutSlash = siblings(`/wyrd${flat[1].path.replace(/\/$/, '')}`, '/wyrd', nav);
-    expect(withoutSlash).toEqual(withSlash);
   });
 });

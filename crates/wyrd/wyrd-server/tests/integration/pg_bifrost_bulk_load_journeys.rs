@@ -2713,7 +2713,10 @@ async fn r3_front_coded_sdk_projection_predicates_and_order() {
         let note = if idx % 5 == 0 {
             None
         } else {
-            Some(format!("note/{}", dict_values[(idx + 2) % dict_values.len()]))
+            Some(format!(
+                "note/{}",
+                dict_values[(idx + 2) % dict_values.len()]
+            ))
         };
         ids.push(id);
         categories.push(cat);
@@ -2869,9 +2872,7 @@ async fn r3_front_coded_sdk_projection_predicates_and_order() {
     // 4. ORDER BY on the front-coded dictionary column.
     let order_res = bifrost
         .sql(
-            &format!(
-                "SELECT id, category FROM {fqn} ORDER BY category DESC, id ASC LIMIT 25"
-            ),
+            &format!("SELECT id, category FROM {fqn} ORDER BY category DESC, id ASC LIMIT 25"),
             &[],
         )
         .await
@@ -2938,9 +2939,8 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         )
         .expect("valid tenant");
         let tenant_slug = std::env::var("WYRD_R3_TENANT_SLUG").expect("WYRD_R3_TENANT_SLUG");
-        let storage_root = PathBuf::from(
-            std::env::var("WYRD_R3_STORAGE_ROOT").expect("WYRD_R3_STORAGE_ROOT"),
-        );
+        let storage_root =
+            PathBuf::from(std::env::var("WYRD_R3_STORAGE_ROOT").expect("WYRD_R3_STORAGE_ROOT"));
         let ns = std::env::var("WYRD_R3_TABLE_NS").expect("WYRD_R3_TABLE_NS");
         let name = std::env::var("WYRD_R3_TABLE_NAME").expect("WYRD_R3_TABLE_NAME");
         let op_id =
@@ -3053,7 +3053,7 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         .fetch_one(&mut **lock_conn.transaction())
         .await
         .expect("read lock_conn xid");
-    let _exclusive = BifrostTableMaintenanceAuthority::new(&mut lock_conn)
+    let exclusive = BifrostTableMaintenanceAuthority::new(&mut lock_conn)
         .exclusive(TableAuthorityIdentity {
             tenant: tenant_id,
             table_uid: registered
@@ -3123,7 +3123,7 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
     // Kill the writer process after upload and before final CAS.
     child.kill().expect("SIGKILL writer process");
     let _ = child.wait().expect("reap killed writer");
-    drop(_exclusive);
+    drop(exclusive);
     lock_conn.rollback().await.expect("release lock conn");
 
     // Restart a fresh server with Forge maintenance enabled against the same DB & store.
@@ -3138,7 +3138,7 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
                 .with_forge_config_for_test(ForgeConfig {
                     enable_bulk_orphan_gc: true,
                     snapshot_retention: Duration::from_hours(6),
-                    lease_ttl: Duration::from_secs(10),
+                    lease_ttl: Duration::from_secs(6),
                     iceberg_total_retry_timeout: Duration::from_secs(2),
                     catalog_request_timeout: Duration::from_secs(2),
                     uncertainty_margin: Duration::from_secs(1),
@@ -3202,7 +3202,7 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
     );
 
     // Backdate retained + current committed files > 24h: both must still be preserved.
-    let aged_time = std::time::SystemTime::now() - Duration::from_secs(26 * 3600);
+    let aged_time = std::time::SystemTime::now() - Duration::from_hours(26);
     let retained_files = find_files_containing(&storage_root, &op_retained.to_string());
     let current_files = find_files_containing(&storage_root, &op_current.to_string());
     assert!(!retained_files.is_empty() && !current_files.is_empty());
@@ -3248,26 +3248,24 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         "interrupted first delete leaves aged orphan intact pending retry"
     );
 
-    // Wait for lease expiry + retry or trigger follow-up maintenance pass to reclaim it.
-    let reclaim_deadline = Instant::now() + Duration::from_secs(30);
+    // Wait for real production lease expiry + retry backoff (~66s) so the
+    // successor attempt reconciles the prepared orphan_gc batch and deletes it.
+    let reclaim_deadline = Instant::now() + Duration::from_secs(90);
     while orphan_vortex_path.exists() {
         assert!(
             Instant::now() < reclaim_deadline,
             "aged crash orphan was not reclaimed after interrupted delete retry"
         );
-        let next_pass = restarted.completed_forge_scheduler_passes_for_test();
-        restarted.request_forge_maintenance_pass_for_test();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            restarted.wait_for_forge_scheduler_passes_for_test(next_pass + 1),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
     // Committed, retained, and late-PUT young objects must all remain intact.
     for p in retained_files.iter().chain(current_files.iter()) {
-        assert!(p.exists(), "committed/retained file must survive: {}", p.display());
+        assert!(
+            p.exists(),
+            "committed/retained file must survive: {}",
+            p.display()
+        );
     }
     assert!(late_put_path.exists(), "late PUT young file must survive");
     assert_eq!(query_row_count(&restarted_bifrost, &fqn).await, 10);

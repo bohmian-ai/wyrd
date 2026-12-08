@@ -2029,22 +2029,25 @@ async fn bulk_load_fault_injected_landed_unacked_and_indeterminate_commit_journe
 /// Reads every `.vortex` file in `paths` directly via [`SealedRun`] and asserts:
 /// 1. Every file is non-empty and its physical rows are strictly non-decreasing
 ///    in `(group_key ASC, seq ASC)` order.
-/// 2. Across all sibling files ordered by their minimum key, every adjacent
-///    pair satisfies `file[i].max_key < file[i + 1].min_key` (strictly disjoint,
-///    zero equal-key splits across sibling files).
+/// 2. Equal `(group_key, seq)` keys never split across sibling files (every key
+///    appears in exactly one file).
+/// 3. Across all sibling files ordered by their minimum key, every adjacent
+///    pair satisfies `file[i].max_key < file[i + 1].min_key` (strictly disjoint).
 ///
 /// Returns the total decoded row count across all files.
 ///
 /// # Panics
 ///
 /// Panics if any `.vortex` file fails to decode, is empty, is physically out
-/// of order, or overlaps a sibling file's `[min_key, max_key]` range.
+/// of order, splits an equal key across files, or overlaps a sibling file's
+/// `[min_key, max_key]` range.
 fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
     type KeyPair = (i64, i64);
     let mut file_ranges: Vec<(KeyPair, KeyPair, PathBuf)> = Vec::with_capacity(paths.len());
+    let mut key_files: HashMap<KeyPair, usize> = HashMap::new();
     let mut total_rows: u64 = 0;
 
-    for path in paths {
+    for (file_idx, path) in paths.iter().enumerate() {
         let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
             .expect("open committed bulk Vortex file");
         let mut keys: Vec<(i64, i64)> = Vec::new();
@@ -2066,7 +2069,19 @@ fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
                 .downcast_ref::<Int64Array>()
                 .expect("seq is Int64");
             for i in 0..batch.num_rows() {
-                keys.push((groups.value(i), seqs.value(i)));
+                let k = (groups.value(i), seqs.value(i));
+                if let Some(&prev_file) = key_files.get(&k) {
+                    assert_eq!(
+                        prev_file,
+                        file_idx,
+                        "equal key {k:?} split across files {} and {}",
+                        paths[prev_file].display(),
+                        path.display()
+                    );
+                } else {
+                    key_files.insert(k, file_idx);
+                }
+                keys.push(k);
             }
         }
         assert!(
@@ -2105,6 +2120,92 @@ fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
     }
 
     total_rows
+}
+
+/// Asserts that `table`'s committed Iceberg `SortOrder` declares
+/// `[group_key ASC NULLS_LAST, seq ASC NULLS_LAST]` and that every alive
+/// `DataFile` in its current snapshot manifest carries that exact `sort_order_id`
+/// and matches `expected_files`.
+///
+/// # Panics
+///
+/// Panics when the declared `SortOrder` or committed manifest entries disagree.
+async fn assert_committed_iceberg_sort_order(table: &Table, expected_files: &[PathBuf]) {
+    use iceberg::spec::{NullOrder, SortDirection, Transform};
+
+    let metadata = table.metadata();
+    let sort_order = metadata.default_sort_order();
+    assert!(
+        !sort_order.is_unsorted(),
+        "committed table must declare a non-unsorted default SortOrder"
+    );
+    let schema = metadata.current_schema();
+    let group_id = schema
+        .field_by_name("group_key")
+        .expect("group_key field")
+        .id;
+    let seq_id = schema.field_by_name("seq").expect("seq field").id;
+    assert_eq!(
+        sort_order.fields.len(),
+        2,
+        "expected 2 SortFields in SortOrder, got {:?}",
+        sort_order.fields
+    );
+    assert_eq!(sort_order.fields[0].source_id, group_id);
+    assert_eq!(sort_order.fields[0].transform, Transform::Identity);
+    assert_eq!(sort_order.fields[0].direction, SortDirection::Ascending);
+    assert_eq!(sort_order.fields[0].null_order, NullOrder::Last);
+    assert_eq!(sort_order.fields[1].source_id, seq_id);
+    assert_eq!(sort_order.fields[1].transform, Transform::Identity);
+    assert_eq!(sort_order.fields[1].direction, SortDirection::Ascending);
+    assert_eq!(sort_order.fields[1].null_order, NullOrder::Last);
+
+    let snapshot = metadata
+        .current_snapshot()
+        .expect("committed snapshot present");
+    let manifest_list = table
+        .manifest_list_reader(snapshot)
+        .load()
+        .await
+        .expect("load manifest list");
+    let mut manifest_file_names = Vec::new();
+    for mf in manifest_list.entries() {
+        let manifest = mf
+            .load_manifest(table.file_io())
+            .await
+            .expect("load manifest");
+        for entry in manifest.entries().iter().filter(|e| e.is_alive()) {
+            let df = entry.data_file();
+            assert_eq!(
+                df.sort_order_id(),
+                Some(i32::try_from(sort_order.order_id).expect("sort_order_id fits i32")),
+                "manifest DataFile {} must stamp committed sort_order_id {}",
+                df.file_path(),
+                sort_order.order_id
+            );
+            let name = Path::new(df.file_path())
+                .file_name()
+                .expect("data file name")
+                .to_string_lossy()
+                .into_owned();
+            manifest_file_names.push(name);
+        }
+    }
+    manifest_file_names.sort();
+    let mut expected_names: Vec<String> = expected_files
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .expect("expected file name")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    expected_names.sort();
+    assert_eq!(
+        manifest_file_names, expected_names,
+        "committed Iceberg manifest data files must match decoded Vortex files"
+    );
 }
 
 /// Physical sort-order and strict sibling file-disjointness journey test.
@@ -2286,6 +2387,11 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
     let sorted_decoded_rows =
         assert_vortex_files_sorted_and_strictly_disjoint(&sorted_vortex_files);
     assert_eq!(sorted_decoded_rows, sorted_receipt.rows_loaded);
+    let committed_sorted_table = iceberg_cat
+        .load_table(&sorted_binding.table_ident())
+        .await
+        .expect("reload committed sorted table");
+    assert_committed_iceberg_sort_order(&committed_sorted_table, &sorted_vortex_files).await;
 
     // 2. Multi-batch UNSORTED load with interleaved equal-key runs spanning
     //    batches and file roll boundaries.
@@ -2367,12 +2473,18 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
             .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
             .collect();
     assert!(
-        !unsorted_vortex_files.is_empty(),
-        "expected at least one committed Vortex file on unsorted load"
+        unsorted_vortex_files.len() >= 2,
+        "expected at least two committed Vortex files on unsorted load for non-vacuous sibling disjointness, got {}",
+        unsorted_vortex_files.len()
     );
     let unsorted_decoded_rows =
         assert_vortex_files_sorted_and_strictly_disjoint(&unsorted_vortex_files);
     assert_eq!(unsorted_decoded_rows, unsorted_receipt.rows_loaded);
+    let committed_unsorted_table = iceberg_cat
+        .load_table(&unsorted_binding.table_ident())
+        .await
+        .expect("reload committed unsorted table");
+    assert_committed_iceberg_sort_order(&committed_unsorted_table, &unsorted_vortex_files).await;
 
     server.shutdown().await.expect("server shuts down cleanly");
 }
@@ -2488,27 +2600,678 @@ async fn bulk_load_custom_time_column_controls_partitions_and_query_values() {
     );
 
     assert_eq!(query_row_count(&bifrost, &fqn).await, 4);
+    let all_result = bifrost
+        .sql(
+            &format!("SELECT id, event_ts FROM {fqn} ORDER BY id ASC"),
+            &[],
+        )
+        .await
+        .expect("custom-time projection query succeeds");
+    let mut all_rows = Vec::new();
+    for b in all_result.batches() {
+        let id_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id int64");
+        let ts_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("event_ts timestamp(us)");
+        for i in 0..b.num_rows() {
+            all_rows.push((id_col.value(i), ts_col.value(i)));
+        }
+    }
+    assert_eq!(
+        all_rows,
+        vec![(10, day1_us), (20, day1_us), (30, day2_us), (40, day2_us)],
+        "SDK projection must return exact declared UTC custom timestamps"
+    );
+
     let day2_result = bifrost
         .sql(
             &format!(
-                "SELECT id FROM {fqn} WHERE event_ts >= TIMESTAMP '2025-03-02T00:00:00Z' ORDER BY id ASC"
+                "SELECT id, event_ts FROM {fqn} WHERE event_ts >= TIMESTAMP '2025-03-02T00:00:00Z' ORDER BY id ASC"
             ),
             &[],
         )
         .await
         .expect("custom-time filter query succeeds");
-    let mut ids = Vec::new();
+    let mut day2_rows = Vec::new();
     for b in day2_result.batches() {
-        let col = b
+        let id_col = b
             .column(0)
             .as_any()
             .downcast_ref::<Int64Array>()
             .expect("id int64");
-        for i in 0..col.len() {
-            ids.push(col.value(i));
+        let ts_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("event_ts timestamp(us)");
+        for i in 0..b.num_rows() {
+            day2_rows.push((id_col.value(i), ts_col.value(i)));
         }
     }
-    assert_eq!(ids, vec![30, 40]);
+    assert_eq!(day2_rows, vec![(30, day2_us), (40, day2_us)]);
 
     server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Proves FIND-R12-10 front-coded dictionary SDK query parity: bulk-loads
+/// low-NDV shared-prefix strings so `WYRD_2026_12_0` writes front-coded `Dict`
+/// layouts, verifies front-coded dictionary layout on disk, and queries exact
+/// projections, `=`, `LIKE`, and `ORDER BY` results through the real SDK.
+///
+/// # Panics
+///
+/// Panics if the written Vortex file does not use front-coded `Dict` or if any
+/// SDK projection, equality, LIKE, or ORDER BY result diverges from input rows.
+#[tokio::test]
+async fn r3_front_coded_sdk_projection_predicates_and_order() {
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-front-coded-owner", &["admin"]).await;
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("category", DataType::Utf8, false),
+        Field::new("note", DataType::Utf8, true),
+    ]));
+    let fqn = format!(
+        "bifrost.datasets.bulk_front_coded_{}",
+        Uuid::now_v7().simple()
+    );
+    let (bifrost, table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    let dict_values = [
+        "alpha/item-001",
+        "alpha/item-002",
+        "alpha/item-010",
+        "beta/item-001",
+        "beta/item-002",
+        "gamma/item-999",
+    ];
+    let total_rows = 1_500_usize;
+    let mut ids = Vec::with_capacity(total_rows);
+    let mut categories = Vec::with_capacity(total_rows);
+    let mut notes: Vec<Option<String>> = Vec::with_capacity(total_rows);
+    for idx in 0..total_rows {
+        let id = i64::try_from(idx).expect("idx fits i64");
+        let cat = dict_values[idx % dict_values.len()].to_owned();
+        let note = if idx % 5 == 0 {
+            None
+        } else {
+            Some(format!("note/{}", dict_values[(idx + 2) % dict_values.len()]))
+        };
+        ids.push(id);
+        categories.push(cat);
+        notes.push(note);
+    }
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(StringArray::from(categories.clone())),
+            Arc::new(StringArray::from(notes.clone())),
+        ],
+    )
+    .expect("construct front-coded RecordBatch");
+
+    let op_id = Uuid::now_v7();
+    let receipt = bifrost
+        .bulk_load(
+            &table,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(batch)]),
+            BulkLoadOptions::default().with_bulk_op_id(op_id),
+        )
+        .await
+        .expect("front-coded bulk_load succeeds");
+    assert_eq!(receipt.rows_loaded, total_rows as u64);
+
+    let files: Vec<PathBuf> = find_files_containing(&storage_root, &op_id.to_string())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
+        .collect();
+    assert!(!files.is_empty(), "bulk_load wrote Vortex files");
+    let mut saw_front_coded = false;
+    for path in &files {
+        let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+            .expect("open committed Vortex file");
+        let layout_dbg = format!("{:?}", run.footer().layout());
+        if layout_dbg.contains("Dict") {
+            saw_front_coded = true;
+        }
+    }
+    assert!(
+        saw_front_coded,
+        "expected low-NDV string bulk file to persist Dict layout"
+    );
+
+    // 1. Full projection ordered by id.
+    let proj = bifrost
+        .sql(
+            &format!("SELECT id, category, note FROM {fqn} ORDER BY id ASC"),
+            &[],
+        )
+        .await
+        .expect("full projection succeeds");
+    let mut got_proj = Vec::new();
+    for b in proj.batches() {
+        let id_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let cat_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("category");
+        let note_col = b
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("note");
+        for i in 0..b.num_rows() {
+            let note = (!note_col.is_null(i)).then(|| note_col.value(i).to_owned());
+            got_proj.push((id_col.value(i), cat_col.value(i).to_owned(), note));
+        }
+    }
+    let expected_proj: Vec<(i64, String, Option<String>)> = ids
+        .iter()
+        .zip(&categories)
+        .zip(&notes)
+        .map(|((id, cat), note)| (*id, cat.clone(), note.clone()))
+        .collect();
+    assert_eq!(got_proj, expected_proj);
+
+    // 2. Equality predicate `=`.
+    let eq_res = bifrost
+        .sql(
+            &format!(
+                "SELECT id, category FROM {fqn} WHERE category = 'alpha/item-002' ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("equality query succeeds");
+    let mut got_eq = Vec::new();
+    for b in eq_res.batches() {
+        let id_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let cat_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("category");
+        for i in 0..b.num_rows() {
+            got_eq.push((id_col.value(i), cat_col.value(i).to_owned()));
+        }
+    }
+    let expected_eq: Vec<(i64, String)> = ids
+        .iter()
+        .zip(&categories)
+        .filter(|(_, cat)| cat.as_str() == "alpha/item-002")
+        .map(|(id, cat)| (*id, cat.clone()))
+        .collect();
+    assert_eq!(got_eq, expected_eq);
+
+    // 3. LIKE predicate.
+    let like_res = bifrost
+        .sql(
+            &format!(
+                "SELECT id, category FROM {fqn} WHERE category LIKE 'alpha/%' ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("LIKE query succeeds");
+    let mut got_like = Vec::new();
+    for b in like_res.batches() {
+        let id_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let cat_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("category");
+        for i in 0..b.num_rows() {
+            got_like.push((id_col.value(i), cat_col.value(i).to_owned()));
+        }
+    }
+    let expected_like: Vec<(i64, String)> = ids
+        .iter()
+        .zip(&categories)
+        .filter(|(_, cat)| cat.starts_with("alpha/"))
+        .map(|(id, cat)| (*id, cat.clone()))
+        .collect();
+    assert_eq!(got_like, expected_like);
+
+    // 4. ORDER BY on the front-coded dictionary column.
+    let order_res = bifrost
+        .sql(
+            &format!(
+                "SELECT id, category FROM {fqn} ORDER BY category DESC, id ASC LIMIT 25"
+            ),
+            &[],
+        )
+        .await
+        .expect("ORDER BY query succeeds");
+    let mut got_order = Vec::new();
+    for b in order_res.batches() {
+        let id_col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id");
+        let cat_col = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("category");
+        for i in 0..b.num_rows() {
+            got_order.push((id_col.value(i), cat_col.value(i).to_owned()));
+        }
+    }
+    let mut expected_order: Vec<(i64, String)> = ids
+        .iter()
+        .zip(&categories)
+        .map(|(id, cat)| (*id, cat.clone()))
+        .collect();
+    expected_order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    expected_order.truncate(25);
+    assert_eq!(got_order, expected_order);
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Proves FIND-R2-03 process-death crash recovery journey:
+/// - Kills a real OS writer process (`SIGKILL`) after durable `.vortex` upload
+///   and before final catalog CAS;
+/// - Restarts a fresh server with normal Forge maintenance against the exact
+///   same PostgreSQL database and local object store;
+/// - Verifies SDK sees zero partial rows;
+/// - Verifies young orphan residue survives maintenance;
+/// - Verifies committed and retained historical files (even backdated > 24h)
+///   and a late-PUT young file survive maintenance;
+/// - Verifies aged orphan residue triggers an interrupted delete (retried on the
+///   next pass) and is reclaimed, leaving exact committed rows intact.
+///
+/// # Panics
+///
+/// Panics if child writer setup/kill fails, partial rows are visible, young,
+/// committed, retained, or late-PUT objects are deleted, or the aged orphan is
+/// not reclaimed after delete-retry.
+#[tokio::test]
+async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
+    use secrecy::ExposeSecret as _;
+    use vala_bifrost_redux::catalog::BifrostCatalog;
+    use vala_bifrost_redux::forge::ForgeConfig;
+    use vala_bifrost_redux::storage::BifrostStorage;
+    use vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority;
+    use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
+
+    if std::env::var_os("WYRD_R3_WRITER_CHILD").is_some() {
+        let db_name = std::env::var("WYRD_R3_DB_NAME").expect("WYRD_R3_DB_NAME");
+        let tenant_id = DataTenantId::new(
+            Uuid::parse_str(&std::env::var("WYRD_R3_TENANT_ID").expect("WYRD_R3_TENANT_ID"))
+                .expect("tenant uuid"),
+        )
+        .expect("valid tenant");
+        let tenant_slug = std::env::var("WYRD_R3_TENANT_SLUG").expect("WYRD_R3_TENANT_SLUG");
+        let storage_root = PathBuf::from(
+            std::env::var("WYRD_R3_STORAGE_ROOT").expect("WYRD_R3_STORAGE_ROOT"),
+        );
+        let ns = std::env::var("WYRD_R3_TABLE_NS").expect("WYRD_R3_TABLE_NS");
+        let name = std::env::var("WYRD_R3_TABLE_NAME").expect("WYRD_R3_TABLE_NAME");
+        let op_id =
+            Uuid::parse_str(&std::env::var("WYRD_R3_OP_ID").expect("WYRD_R3_OP_ID")).expect("op");
+
+        let pg = wyrd_dev_fixtures::pg::PgFixture::attach(db_name, tenant_id, tenant_slug)
+            .await
+            .expect("attach to parent PgFixture");
+        let storage = BifrostStorage::for_test(&storage_root, false);
+        let catalog = Arc::new(
+            BifrostCatalog::new(
+                pg.catalog_dsn().expose_secret(),
+                Arc::clone(&storage),
+                pg.vala_postgres().clone(),
+            )
+            .await
+            .expect("child BifrostCatalog"),
+        );
+        let ingest = BulkIngest::new(
+            catalog,
+            Arc::new(UnboundedMemoryPool::default()),
+            Arc::new(NoopGateAudit),
+            BulkIngestConfig::default(),
+        );
+        let schema = basic_schema();
+        let batch = basic_batch(&schema, 900, 10, "killed-orphan");
+        let ipc = encode_ipc_bytes(&schema, &[batch], None);
+        let auth = AuthContext {
+            principal: Principal::new(
+                PrincipalId::new(Uuid::now_v7()),
+                PrincipalKind::Service,
+                tenant_id,
+                PermissionSet::from_iter([Permission {
+                    resource: Resource::BifrostRecord,
+                    action: Action::Write,
+                    scope: PermissionScope::All,
+                }]),
+            ),
+            tenant: tenant_id,
+            request_id: RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            deployment_environment: None,
+        };
+        let table_ref = TableRef::new(BifrostNamespace::from_wire(&ns).expect("ns"), name);
+        let _ = ingest
+            .ingest_stream(
+                BulkLoadRequest {
+                    auth,
+                    table: table_ref,
+                    bulk_op_id: op_id,
+                    expected_table_version: None,
+                },
+                stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from(ipc))]),
+            )
+            .await;
+        return;
+    }
+
+    let server = WyrdTestServer::builder()
+        .with_bifrost_target_for_test(ServerTarget::Direct)
+        .start_bound()
+        .await
+        .expect("initial server without Forge starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-crash-owner", &["admin"]).await;
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+    let tenant_id = server.pg_fixture().data_tenant_id();
+
+    let schema = basic_schema();
+    let fqn = format!("bifrost.datasets.bulk_crash_{}", Uuid::now_v7().simple());
+    let (ns, name) = split_table_fqn(&fqn);
+    let (bifrost, table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("valid TableConfig"),
+    )
+    .await;
+
+    // Seed two committed snapshots (retained historical + current live) so both
+    // are tested for preservation even when backdated past 24 hours.
+    let op_retained = Uuid::now_v7();
+    let r1 = bifrost
+        .bulk_load(
+            &table,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 0, 5, "retained",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_retained),
+        )
+        .await
+        .expect("retained load succeeds");
+    assert_eq!(r1.rows_loaded, 5);
+
+    // Hold exclusive table maintenance authority so the real child writer process
+    // blocks inside `publish_snapshot` after uploading its durable Vortex file.
+    let mut lock_conn = server
+        .pg_fixture()
+        .vala_postgres()
+        .tenant_conn(tenant_id)
+        .await
+        .expect("lock conn");
+    let registered = vala_sql::queries::olap_catalog::get_by_fqn(&mut lock_conn, &fqn)
+        .await
+        .expect("lookup registered table")
+        .expect("registered table exists");
+    let lock_xid: i64 = sqlx::query_scalar("SELECT pg_current_xact_id()::text::bigint")
+        .fetch_one(&mut **lock_conn.transaction())
+        .await
+        .expect("read lock_conn xid");
+    let _exclusive = BifrostTableMaintenanceAuthority::new(&mut lock_conn)
+        .exclusive(TableAuthorityIdentity {
+            tenant: tenant_id,
+            table_uid: registered
+                .table_uid
+                .try_into()
+                .expect("table_uid is 16 bytes"),
+            catalog_name: vala_bifrost_redux::catalog::BIFROST_CATALOG_NAME.to_owned(),
+            namespace_name: ns.to_owned(),
+            table_name: name.to_owned(),
+        })
+        .await
+        .expect("hold exclusive maintenance lock");
+
+    let op_orphan = Uuid::now_v7();
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut child = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "pg_bifrost_bulk_load_journeys::r3_bulk_process_death_reclaims_only_aged_orphans",
+            "--nocapture",
+        ])
+        .env("WYRD_R3_WRITER_CHILD", "1")
+        .env("WYRD_R3_DB_NAME", server.pg_fixture().database_name())
+        .env("WYRD_R3_TENANT_ID", tenant_id.as_uuid().to_string())
+        .env("WYRD_R3_TENANT_SLUG", server.pg_fixture().tenant_slug())
+        .env("WYRD_R3_STORAGE_ROOT", &storage_root)
+        .env("WYRD_R3_TABLE_NS", ns)
+        .env("WYRD_R3_TABLE_NAME", name)
+        .env("WYRD_R3_OP_ID", op_orphan.to_string())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn child writer process");
+
+    // Wait for both durable upload on disk AND SQL lock wait in PostgreSQL.
+    let upload_deadline = Instant::now() + Duration::from_secs(30);
+    let orphan_vortex_path = loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            let out = child.wait_with_output().expect("read child output");
+            panic!(
+                "writer child exited early ({status}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let uploaded: Vec<PathBuf> = find_files_containing(&storage_root, &op_orphan.to_string())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
+            .collect();
+        let waiting_locks: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE NOT granted AND transactionid::text::bigint = $1",
+        )
+        .bind(lock_xid)
+        .fetch_one(server.pg_fixture().operator_pool().pool())
+        .await
+        .expect("query pg_locks for child wait on lock_xid");
+        if !uploaded.is_empty() && waiting_locks > 0 {
+            break uploaded.into_iter().next().expect("nonempty uploaded");
+        }
+        assert!(
+            Instant::now() < upload_deadline,
+            "child writer did not reach upload + SQL lock wait in time"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Kill the writer process after upload and before final CAS.
+    child.kill().expect("SIGKILL writer process");
+    let _ = child.wait().expect("reap killed writer");
+    drop(_exclusive);
+    lock_conn.rollback().await.expect("release lock conn");
+
+    // Restart a fresh server with Forge maintenance enabled against the same DB & store.
+    let observer = ForgeWorkerCompletionObserver::new();
+    let restarted = server
+        .start_bound_replica(
+            WyrdTestServer::builder()
+                .with_bifrost_target_for_test(ServerTarget::Combined)
+                .with_forge_process_role_for_test(ServerTarget::Combined)
+                .with_forge_interval(Duration::from_secs(1))
+                .with_forge_completion_observer_for_test(observer.clone())
+                .with_forge_config_for_test(ForgeConfig {
+                    enable_bulk_orphan_gc: true,
+                    snapshot_retention: Duration::from_hours(6),
+                    lease_ttl: Duration::from_secs(10),
+                    iceberg_total_retry_timeout: Duration::from_secs(2),
+                    catalog_request_timeout: Duration::from_secs(2),
+                    uncertainty_margin: Duration::from_secs(1),
+                    uncertainty_bound: Duration::from_secs(2),
+                    ..ForgeConfig::default()
+                }),
+        )
+        .await
+        .expect("restarted server starts");
+
+    // Verify SDK sees zero partial rows from the killed upload.
+    let (restarted_client, _) =
+        bootstrap_service_client(&restarted, None, "bulk-crash-restarted", &["admin"]).await;
+    let restarted_bifrost = Bifrost::connect_with(&restarted_client, BifrostOptions::default())
+        .await
+        .expect("connect Bifrost on restarted server");
+    assert_eq!(
+        query_row_count(&restarted_bifrost, &fqn).await,
+        5,
+        "SDK must see only the 5 committed rows and zero partial rows after crash"
+    );
+
+    // Commit a subsequent load through the restarted server so its Forge leader
+    // registers the table in its maintenance schedule while retaining `op_retained`.
+    let op_current = Uuid::now_v7();
+    let r2 = restarted_bifrost
+        .bulk_load(
+            &table,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
+                &schema, 100, 5, "current",
+            ))]),
+            BulkLoadOptions::default().with_bulk_op_id(op_current),
+        )
+        .await
+        .expect("current load succeeds after restart");
+    assert_eq!(r2.rows_loaded, 5);
+    assert_eq!(query_row_count(&restarted_bifrost, &fqn).await, 10);
+
+    // Let the restarted Forge worker drain the commit's compaction check
+    // (`pending_commits` -> 0) so maintenance passes run `clean_orphans`.
+    restarted
+        .forge_clock()
+        .advance(chrono::Duration::hours(2))
+        .expect("advance Forge clock past compaction interval");
+    restarted.request_forge_scheduler_pass_for_test();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    // Run normal maintenance while the orphan is still young -> must preserve it.
+    let pass1 = restarted.completed_forge_scheduler_passes_for_test();
+    restarted.request_forge_maintenance_pass_for_test();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        restarted.wait_for_forge_scheduler_passes_for_test(pass1 + 1),
+    )
+    .await
+    .expect("maintenance pass 1 completes");
+    assert!(
+        orphan_vortex_path.exists(),
+        "young crash orphan must be preserved by normal maintenance"
+    );
+
+    // Backdate retained + current committed files > 24h: both must still be preserved.
+    let aged_time = std::time::SystemTime::now() - Duration::from_secs(26 * 3600);
+    let retained_files = find_files_containing(&storage_root, &op_retained.to_string());
+    let current_files = find_files_containing(&storage_root, &op_current.to_string());
+    assert!(!retained_files.is_empty() && !current_files.is_empty());
+    for p in retained_files.iter().chain(current_files.iter()) {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .expect("open committed file")
+            .set_modified(aged_time)
+            .expect("backdate committed file");
+    }
+
+    // Seed a late-PUT canonical bulk file with a fresh timestamp: must stay preserved.
+    let late_put_path = orphan_vortex_path
+        .parent()
+        .expect("orphan parent dir")
+        .join(format!("00001-{}.vortex", Uuid::now_v7()));
+    std::fs::write(&late_put_path, b"late-put").expect("write late PUT object");
+
+    // Backdate the orphan > 24h and inject a delete failure so the interrupted
+    // delete must be retried and reclaimed by a successor maintenance pass.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&orphan_vortex_path)
+        .expect("open orphan file")
+        .set_modified(aged_time)
+        .expect("backdate orphan file");
+    let store_ctl = restarted
+        .forge_object_store_control_for_test()
+        .expect("ForgeObjectStoreControl present");
+    store_ctl.fail_delete_at(1);
+
+    let pass2 = restarted.completed_forge_scheduler_passes_for_test();
+    restarted.request_forge_maintenance_pass_for_test();
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        restarted.wait_for_forge_scheduler_passes_for_test(pass2 + 1),
+    )
+    .await
+    .expect("maintenance pass 2 completes");
+    assert!(
+        orphan_vortex_path.exists(),
+        "interrupted first delete leaves aged orphan intact pending retry"
+    );
+
+    // Wait for lease expiry + retry or trigger follow-up maintenance pass to reclaim it.
+    let reclaim_deadline = Instant::now() + Duration::from_secs(30);
+    while orphan_vortex_path.exists() {
+        assert!(
+            Instant::now() < reclaim_deadline,
+            "aged crash orphan was not reclaimed after interrupted delete retry"
+        );
+        let next_pass = restarted.completed_forge_scheduler_passes_for_test();
+        restarted.request_forge_maintenance_pass_for_test();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            restarted.wait_for_forge_scheduler_passes_for_test(next_pass + 1),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Committed, retained, and late-PUT young objects must all remain intact.
+    for p in retained_files.iter().chain(current_files.iter()) {
+        assert!(p.exists(), "committed/retained file must survive: {}", p.display());
+    }
+    assert!(late_put_path.exists(), "late PUT young file must survive");
+    assert_eq!(query_row_count(&restarted_bifrost, &fqn).await, 10);
+
+    restarted.shutdown().await.expect("restarted shuts down");
+    server.shutdown().await.expect("server shuts down");
 }

@@ -5,9 +5,11 @@ use arrow::array::{
     Int32Array, Int64Array, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::DataType;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use vortex::array::ExecutionCtx;
-use vortex::dtype::PType;
+use vortex::array::arrays::PrimitiveArray;
+use vortex::dtype::{DType, PType};
+use vortex::encodings::fastlanes::{FL_CHUNK_SIZE, unpack_primitive_chunks};
 use vortex::scalar::Scalar;
 
 use super::super::key_layout::FixedKeyCol;
@@ -261,6 +263,144 @@ pub(crate) fn pack_fixed_col_into_u128(
                 PType::F16 => {
                     if is_first {
                         out.resize(len, 0);
+                    }
+                }
+            }
+        }
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let sliced = if off == 0 && len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(off..off + len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            if !validity.all_true()
+                && let Some(valid_out) = out_valid.as_deref_mut()
+            {
+                valid_out.reserve(len);
+            }
+            macro_rules! pack_packed_int {
+                ($ty:ty, $to_bits:expr) => {{
+                    let mut scratch = [<$ty>::default(); FL_CHUNK_SIZE];
+                    let mut row_idx = 0usize;
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        if validity.all_true() {
+                            if is_first {
+                                for &v in chunk {
+                                    let bits: u64 = ($to_bits)(v);
+                                    out.push(null_mask | (u128::from(bits & mask) << shift));
+                                }
+                            } else {
+                                for &v in chunk {
+                                    let bits: u64 = ($to_bits)(v);
+                                    out[row_idx] |= null_mask | (u128::from(bits & mask) << shift);
+                                    row_idx += 1;
+                                }
+                            }
+                        } else if let Some(valid_out) = out_valid.as_deref_mut() {
+                            for &v in chunk {
+                                if validity.value(off + row_idx) {
+                                    let bits: u64 = ($to_bits)(v);
+                                    let word = null_mask | (u128::from(bits & mask) << shift);
+                                    if is_first {
+                                        out.push(word);
+                                    } else {
+                                        out[row_idx] |= word;
+                                    }
+                                    valid_out.push(1);
+                                } else {
+                                    if is_first {
+                                        out.push(0);
+                                    }
+                                    valid_out.push(0);
+                                    any_null = true;
+                                }
+                                row_idx += 1;
+                            }
+                        } else {
+                            for &v in chunk {
+                                if validity.value(off + row_idx) {
+                                    let bits: u64 = ($to_bits)(v);
+                                    let word = null_mask | (u128::from(bits & mask) << shift);
+                                    if is_first {
+                                        out.push(word);
+                                    } else {
+                                        out[row_idx] |= word;
+                                    }
+                                } else if is_first {
+                                    out.push(0);
+                                }
+                                row_idx += 1;
+                            }
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }};
+            }
+            let handled = match sliced.dtype() {
+                DType::Primitive(PType::I8, _) => {
+                    pack_packed_int!(i8, |v: i8| u64::from(v.cast_unsigned()))
+                }
+                DType::Primitive(PType::I16, _) => {
+                    pack_packed_int!(i16, |v: i16| u64::from(v.cast_unsigned()))
+                }
+                DType::Primitive(PType::I32, _) => {
+                    pack_packed_int!(i32, |v: i32| u64::from(v.cast_unsigned()))
+                }
+                DType::Primitive(PType::I64, _) => pack_packed_int!(i64, i64::cast_unsigned),
+                DType::Primitive(PType::U8, _) => pack_packed_int!(u8, u64::from),
+                DType::Primitive(PType::U16, _) => pack_packed_int!(u16, u64::from),
+                DType::Primitive(PType::U32, _) => pack_packed_int!(u32, u64::from),
+                DType::Primitive(PType::U64, _) => pack_packed_int!(u64, |v: u64| v),
+                _ => false,
+            };
+            if !handled {
+                let prim = sliced
+                    .execute::<PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let val_slice = validity.slice(off..off + len);
+                match prim.ptype() {
+                    PType::I8 => {
+                        pack_slice!(prim.as_slice::<i8>(), val_slice, 0, |v: i8| u64::from(
+                            v.cast_unsigned()
+                        ));
+                    }
+                    PType::I16 => {
+                        pack_slice!(prim.as_slice::<i16>(), val_slice, 0, |v: i16| u64::from(
+                            v.cast_unsigned()
+                        ));
+                    }
+                    PType::I32 => {
+                        pack_slice!(prim.as_slice::<i32>(), val_slice, 0, |v: i32| u64::from(
+                            v.cast_unsigned()
+                        ));
+                    }
+                    PType::I64 => {
+                        pack_slice!(prim.as_slice::<i64>(), val_slice, 0, i64::cast_unsigned);
+                    }
+                    PType::U8 => {
+                        pack_slice!(prim.as_slice::<u8>(), val_slice, 0, u64::from);
+                    }
+                    PType::U16 => {
+                        pack_slice!(prim.as_slice::<u16>(), val_slice, 0, u64::from);
+                    }
+                    PType::U32 => {
+                        pack_slice!(prim.as_slice::<u32>(), val_slice, 0, u64::from);
+                    }
+                    PType::U64 => {
+                        pack_slice!(prim.as_slice::<u64>(), val_slice, 0, |v: u64| v);
+                    }
+                    _ => {
+                        if is_first {
+                            out.resize(len, 0);
+                        }
                     }
                 }
             }

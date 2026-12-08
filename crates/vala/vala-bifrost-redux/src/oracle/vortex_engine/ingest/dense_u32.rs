@@ -353,7 +353,10 @@ fn update_single_agg_direct(
             Ok(true)
         }
         AggKind::Count { proj_col, .. } => match &seg.columns[*proj_col] {
-            VortexColumn::Primitive { validity, .. } if validity.all_true() => {
+            VortexColumn::Primitive { validity, .. }
+            | VortexColumn::PackedPrimitive { validity, .. }
+                if validity.all_true() =>
+            {
                 for &s in slot_indices {
                     let idx = (s as usize) * num_aggs + agg_idx;
                     accs[idx].lo = accs[idx].lo.wrapping_add(1);

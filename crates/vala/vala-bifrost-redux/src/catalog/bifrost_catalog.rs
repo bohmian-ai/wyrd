@@ -703,6 +703,23 @@ impl BifrostCatalog {
                     .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
+        self.read_cut_cached_for_bindings(tenant, tables, &bindings, not_before)
+            .await
+    }
+
+    /// Like [`Self::read_cut_cached`], reusing already-resolved
+    /// [`TenantTableBinding`]s so the caller resolves each table once per
+    /// attempt.
+    ///
+    /// # Errors
+    /// Returns the errors of [`Self::read_cut`]; a cache hit cannot fail.
+    pub(crate) async fn read_cut_cached_for_bindings(
+        &self,
+        tenant: DataTenantId,
+        tables: &[TableRef],
+        bindings: &[TenantTableBinding],
+        not_before: Option<std::time::Instant>,
+    ) -> Result<Vec<TableCut>, BifrostCatalogError> {
         let refs = bindings
             .iter()
             .map(|binding| CutTableRef {
@@ -718,6 +735,50 @@ impl BifrostCatalog {
         self.cut_cache
             .insert(generation, std::time::Instant::now(), &cut);
         Ok(cut)
+    }
+
+    /// Returns the current `cut_cache` listener generation, or `None` if the
+    /// listener is not live.
+    #[must_use]
+    pub(crate) fn cut_cache_generation(&self) -> Option<u64> {
+        self.cut_cache.fill_generation()
+    }
+
+    /// Returns `true` when `cut_cache` is live and every binding in `bindings`
+    /// is marked persisted-only (zero active Scribe routes) in this epoch.
+    #[must_use]
+    pub(crate) fn all_tables_have_no_live_routes(
+        &self,
+        tenant: DataTenantId,
+        bindings: &[&TenantTableBinding],
+    ) -> bool {
+        let refs: Vec<CutTableRef<'_>> = bindings
+            .iter()
+            .map(|binding| CutTableRef {
+                namespace_name: &binding.logical_namespace,
+                table_name: &binding.table_name,
+            })
+            .collect();
+        self.cut_cache.all_have_no_live_routes(tenant, &refs)
+    }
+
+    /// Marks every binding in `bindings` as having zero active Scribe routes
+    /// under `generation`.
+    pub(crate) fn mark_no_live_routes(
+        &self,
+        generation: Option<u64>,
+        tenant: DataTenantId,
+        bindings: &[&TenantTableBinding],
+    ) {
+        let refs: Vec<CutTableRef<'_>> = bindings
+            .iter()
+            .map(|binding| CutTableRef {
+                namespace_name: &binding.logical_namespace,
+                table_name: &binding.table_name,
+            })
+            .collect();
+        self.cut_cache
+            .mark_no_live_routes(generation, tenant, &refs);
     }
 
     /// Keeps the node's cut and definition caches coherent until `shutdown`:
@@ -802,10 +863,25 @@ impl BifrostCatalog {
         table: &TableRef,
         acquired: TableCut,
     ) -> Result<PinnedSealedTable, BifrostCatalogError> {
-        #[cfg(any(test, feature = "test-support"))]
-        TEST_SEALED_PIN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let binding = TenantTableBinding::resolve((tenant, table.clone()))
             .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
+        self.materialize_cut_for_binding(binding, acquired).await
+    }
+
+    /// Like [`Self::materialize_cut`], reusing an already-resolved
+    /// [`TenantTableBinding`] so the caller resolves each table once per
+    /// attempt.
+    ///
+    /// # Errors
+    /// Same conditions as [`Self::materialize_cut`].
+    pub(crate) async fn materialize_cut_for_binding(
+        &self,
+        binding: TenantTableBinding,
+        acquired: TableCut,
+    ) -> Result<PinnedSealedTable, BifrostCatalogError> {
+        #[cfg(any(test, feature = "test-support"))]
+        TEST_SEALED_PIN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let tenant = binding.tenant;
         if acquired.identity.tenant != tenant
             || acquired.identity.namespace_name != binding.logical_namespace
             || acquired.identity.table_name != binding.table_name
@@ -2376,9 +2452,8 @@ fn describe_metadata(
 ///
 /// Returns [`BifrostCatalogError::Registration`] carrying `SchemaParse` when
 /// the physical schema cannot be mapped to Parquet or exceeds the leaf limit,
-/// and carrying a layout error when the declaration carries more than
-/// [`MAX_SORT_KEYS`](crate::catalog::layout::MAX_SORT_KEYS) sort keys, or
-/// names a column absent from the resolved schema or repeated within one list.
+/// and carrying a layout error when the declaration names a column absent from
+/// the resolved schema or repeated within one list.
 fn resolve_registration_layout(
     fqn: &str,
     user_fields: &[Field],

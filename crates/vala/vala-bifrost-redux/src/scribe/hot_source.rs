@@ -392,6 +392,9 @@ pub struct ScribeHotSourceRegistry {
     /// still serves, and an advance to `Published` raises it in the same
     /// critical section that stops serving them.
     revisions: Mutex<PublicationRevisions>,
+    /// Lock-free flag set to `true` as soon as any generation or publication
+    /// revision is registered on this Scribe.
+    has_entries: std::sync::atomic::AtomicBool,
 }
 
 impl ScribeHotSourceRegistry {
@@ -399,6 +402,13 @@ impl ScribeHotSourceRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns `true` when this registry has never tracked any live generation
+    /// or publication revision (O(1) lock-free check).
+    #[must_use]
+    pub fn is_empty_fast(&self) -> bool {
+        !self.has_entries.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Registers a new generation as readable from the memtable.
@@ -427,6 +437,8 @@ impl ScribeHotSourceRegistry {
         authorities
             .by_generation
             .insert(generation, HotAuthority::Memtable);
+        self.has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -701,6 +713,8 @@ impl ScribeHotSourceRegistry {
             });
         }
         authorities.by_generation.insert(generation, authority);
+        self.has_entries
+            .store(true, std::sync::atomic::Ordering::Release);
         Ok(())
     }
 
@@ -763,6 +777,8 @@ impl ScribeHotSourceRegistry {
         for (table, publication_revision) in restored {
             let revision = revisions.entry(table).or_default();
             *revision = (*revision).max(publication_revision);
+            self.has_entries
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }

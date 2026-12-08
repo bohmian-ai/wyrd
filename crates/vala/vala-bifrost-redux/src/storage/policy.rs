@@ -94,7 +94,7 @@ pub struct BifrostStorageConfig {
 
 /// One storage policy, immutable for the owner's lifetime.
 ///
-/// `Copy` rather than `Arc`-shared: it is six scalars, it never changes after
+/// `Copy` rather than `Arc`-shared: it is seven scalars, it never changes after
 /// boot, and every read path wants it without an indirection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BifrostStoragePolicy {
@@ -110,6 +110,8 @@ pub struct BifrostStoragePolicy {
     metadata_cache_bytes: u64,
     /// Charged-byte ceiling for cached Parquet byte ranges; zero disables it.
     data_cache_bytes: u64,
+    /// Total process managed memory this policy was resolved against.
+    managed_memory_bytes: u64,
 }
 
 impl BifrostStoragePolicy {
@@ -186,6 +188,7 @@ impl BifrostStoragePolicy {
             max_concurrent_requests,
             metadata_cache_bytes,
             data_cache_bytes,
+            managed_memory_bytes: managed_bytes,
         })
     }
 
@@ -283,6 +286,13 @@ impl BifrostStoragePolicy {
     #[must_use]
     pub const fn data_cache_bytes(self) -> u64 {
         self.data_cache_bytes
+    }
+
+    /// Returns the process managed-memory total this policy was resolved
+    /// against.
+    #[must_use]
+    pub const fn managed_memory_bytes(self) -> u64 {
+        self.managed_memory_bytes
     }
 }
 

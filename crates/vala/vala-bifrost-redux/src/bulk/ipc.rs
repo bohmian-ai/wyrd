@@ -21,16 +21,126 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BulkIngestConfig, BulkIngestError};
 
-/// One decoded Arrow batch paired with its live [`MemoryPool`] reservation.
+/// One decoded or transformed Arrow batch paired with its live [`MemoryPool`]
+/// reservation.
 ///
-/// The reservation stays held while the batch sits in the bounded channel and
-/// while the synchronous writer consumes it, returning bytes to the shared pool
-/// the moment the writer drops the batch.
+/// The reservation stays held across bounded channels, sort buffers, and
+/// streaming Vortex sealers, returning bytes to the shared pool only when the
+/// batch is dropped, encoded, or spilled to disk.
 pub(crate) struct ReservedBatch {
-    /// Decoded Arrow record batch from the caller's IPC stream.
+    /// Decoded or transformed Arrow record batch.
     pub(crate) batch: RecordBatch,
-    /// Shared-pool reservation covering `batch.get_array_memory_size()`.
+    /// Shared-pool reservation covering the retained batch bytes.
     pub(crate) reservation: MemoryReservation,
+}
+
+impl ReservedBatch {
+    /// Wraps `batch` in a [`ReservedBatch`] backed by a fresh reservation from
+    /// `memory_pool` sized to [`batch_buffer_bytes`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the reservation.
+    pub(crate) fn try_new(
+        batch: RecordBatch,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+    ) -> Result<Self, BulkIngestError> {
+        let bytes = batch_buffer_bytes(&batch);
+        let reservation = reserve_pool_bytes(memory_pool, consumer_name, bytes)?;
+        Ok(Self { batch, reservation })
+    }
+
+    /// Replaces the inner `RecordBatch` with `next_batch`, growing or shrinking
+    /// the held reservation to match `batch_buffer_bytes(&next_batch)` before
+    /// returning the updated [`ReservedBatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `next_batch` requires
+    /// more bytes than currently reserved and `memory_pool` refuses growth.
+    pub(crate) fn replace_batch(
+        mut self,
+        next_batch: RecordBatch,
+        consumer_name: &str,
+    ) -> Result<Self, BulkIngestError> {
+        let next_bytes = batch_buffer_bytes(&next_batch);
+        let current = self.reservation.size();
+        if next_bytes > current {
+            self.reservation
+                .try_grow(next_bytes - current)
+                .map_err(|error| BulkIngestError::CapacityExceeded {
+                    detail: format!("{consumer_name} memory limit reached: {error}"),
+                })?;
+        } else if current > next_bytes {
+            self.reservation.shrink(current - next_bytes);
+        }
+        self.batch = next_batch;
+        Ok(self)
+    }
+
+    /// Splits this batch at row index `split_at`, partitioning its
+    /// [`MemoryReservation`] across both halves without releasing bytes while
+    /// either slice remains live.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `split_at == 0` or `split_at >= self.batch.num_rows()`.
+    pub(crate) fn split_at(self, split_at: usize) -> (Self, Self) {
+        let total_rows = self.batch.num_rows();
+        assert!(
+            split_at > 0 && split_at < total_rows,
+            "split_at ({split_at}) must be strictly inside 0..{total_rows}"
+        );
+        let left_batch = self.batch.slice(0, split_at);
+        let right_batch = self.batch.slice(split_at, total_rows - split_at);
+        let total_reserved = self.reservation.size();
+        let right_reserved = total_reserved.saturating_mul(total_rows - split_at) / total_rows;
+        let right_reservation = self.reservation.split(right_reserved);
+        (
+            Self {
+                batch: left_batch,
+                reservation: self.reservation,
+            },
+            Self {
+                batch: right_batch,
+                reservation: right_reservation,
+            },
+        )
+    }
+
+    /// Returns the number of bytes currently held by this batch's reservation.
+    #[must_use]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.reservation.size()
+    }
+}
+
+/// Reserves `bytes` from `memory_pool` under `consumer_name` before performing
+/// a bulk-load allocation.
+///
+/// Dropping the returned [`MemoryReservation`] automatically returns the
+/// reserved bytes to `memory_pool` on both normal and error/abort paths.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+/// `bytes`.
+pub(crate) fn reserve_pool_bytes(
+    memory_pool: &Arc<dyn MemoryPool>,
+    consumer_name: &str,
+    bytes: usize,
+) -> Result<MemoryReservation, BulkIngestError> {
+    let reservation = MemoryConsumer::new(consumer_name).register(memory_pool);
+    if bytes > 0 {
+        reservation
+            .try_grow(bytes)
+            .map_err(|error| BulkIngestError::CapacityExceeded {
+                detail: format!("{consumer_name} memory limit reached: {error}"),
+            })?;
+    }
+    Ok(reservation)
 }
 
 /// Arrow IPC stream continuation marker (`0xFFFFFFFF` in little-endian).
@@ -223,7 +333,8 @@ fn inspect_leading_frame(
 /// per buffer and therefore multiplies a shared zero-copy IPC frame allocation
 /// by the number of incompressible columns, this returns the exact decoded
 /// payload size of the batch.
-fn batch_buffer_bytes(batch: &RecordBatch) -> usize {
+#[must_use]
+pub(crate) fn batch_buffer_bytes(batch: &RecordBatch) -> usize {
     fn array_data_buffer_bytes(data: &arrow::array::ArrayData) -> usize {
         let own: usize = data.buffers().iter().map(arrow::buffer::Buffer::len).sum();
         let nulls = data.nulls().map_or(0, |n| n.buffer().len());

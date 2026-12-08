@@ -18,10 +18,16 @@ acceptance audit, not an opportunity to improve, redesign, or refactor.
 
 ## Establish the subject
 
-Require the repository root, unambiguous base and candidate commits, approved
-spec revision, original task, actual diff, governing authority, and available
-verification results. Keep the reviewed source immutable; if the candidate
-changes during review, return `BLOCKED`.
+Require every touched repository root (including sibling fork repositories in
+multi-repo candidates), unambiguous base and candidate identities (committed
+`<base>...<candidate>` refs, or `WORKING_TREE` pinned by base `HEAD` plus a
+diff/untracked checksum when reviewing uncommitted work), the governing
+contract (approved spec revision and original task, or active plan and
+companion phase specs for phased/experimental changes), actual diffs, governing
+authority, available verification results, and any optional implementer-supplied
+supporting artifacts (CPU/memory profiles, benchmark outputs, trace logs,
+layout/byte audits, or notes). Keep every reviewed source tree
+immutable; if any repo mutates during review, return `BLOCKED`.
 
 Read `AGENTS.md`, nested `AGENTS.md` files for the changed directories,
 [spec-driven development](../../../changes/spec-driven-development.md),
@@ -33,8 +39,10 @@ coverage claim or a conclusion.
 
 Create a new `changes/active/<slug>/review/<review-name>/` directory without
 overwriting prior attempts. It holds reports and remediation tasks only; never
-store diffs, patches, or source archives there. Record the commit identities;
-reviewers read `git diff <base>...<candidate>` directly. For remediation use
+store diffs, patches, or source archives there. Record each repository's commit
+identities (or `HEAD` + working-tree diff checksum for uncommitted candidates);
+reviewers read `git diff <base>...<candidate>` (or `git diff HEAD` plus
+untracked files) directly in each touched repo. For remediation use
 `git diff <prior-candidate> <candidate>`, with the cumulative range available.
 If rebasing changed ancestry, establish patch correspondence before carrying
 forward evidence and inspect differences that affect behavior.
@@ -71,9 +79,11 @@ rules and boundaries not assigned to specialists. Missing required expertise
 or coverage blocks acceptance; do not add a reviewer merely for another vote.
 
 Give discovery reviewers the immutable subject, approved spec, original task,
-assigned scope, relevant authority, navigation map, and evidence, without other
+assigned scope, relevant authority, navigation map, verification evidence, and
+any implementer-supplied supporting artifacts (treated as claims/data to verify
+against source, never as authoritative conclusions), without other
 reviewers' conclusions or an intended verdict. The validator also receives
-selected reports and prior closure evidence. All can inspect cumulative source.
+selected reports, supporting artifacts, and prior closure evidence. All can inspect cumulative source.
 Use one focused follow-up only for a material conflict, unresolved path, or
 untraced common cause; a unique finding alone needs no extra discovery pass.
 A missing selected reviewer or report returns `BLOCKED`.
@@ -97,10 +107,15 @@ evidence into the final verdict record.
    excuse a requirement they omit. Group equivalent cases without concealing
    required variants, negative paths, tenancy, concurrency, or lifecycle cases.
 3. **Check implementation.** Trace caller-to-result behavior and state from
-   producer to consumer, including sibling callers, writers, and failure paths
-   where relevant. Try to falsify the promise through a realistic supported
-   scenario. Check affected repository rules, generated projections, rustdoc,
-   and shipped language surfaces; one surface cannot stand in for another.
+   producer to every active consumer across all touched repositories, including
+   sibling callers, all live reader paths (legacy and current, local and
+   distributed), writers, and failure paths. Verify contracted mechanism
+   fidelity (flag silent substitutions of simpler workarounds) and live
+   production wiring (flag new caches, fast paths, or flags that are dead,
+   test-only, or behind tautological guards). Try to falsify the promise
+   through a realistic supported scenario. Check affected repository rules,
+   generated projections, rustdoc, and shipped language surfaces; one surface
+   cannot stand in for another.
 4. **Check evidence.** Inspect actual assertions and execution results bound
    to the candidate, not test names or completion summaries. Establish that
    fixtures use the required dependency boundary and downstream consumers use

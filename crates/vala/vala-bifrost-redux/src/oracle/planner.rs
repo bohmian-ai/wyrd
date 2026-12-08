@@ -199,12 +199,10 @@ pub(super) struct PhysicalPlanCacheKey {
     pub(super) partition_cap: usize,
 }
 
-/// Pre-encoded Vortex scan leaf preserved alongside a cached physical plan so
-/// every execution decodes a fresh [`vortex_datafusion::VortexSource`] with its
-/// own `ExecutionPlanMetricsSet` and tenant-bound reader factory.
+/// Per-leaf binding metadata preserved alongside a cached physical plan so
+/// every execution clones each [`vortex_datafusion::VortexSource`] in-memory
+/// with fresh metrics and a tenant-bound reader factory.
 pub(super) struct CachedVortexLeaf {
-    /// `VortexPhysicalCodec`-encoded `DataSourceExec` payload.
-    pub(super) encoded: Vec<u8>,
     /// Whether this scan admits newly read segments into `RangeCache`.
     pub(super) cache_writes: bool,
     /// Pre-pruned file count from statistics (restored onto fresh `df_metrics`).
@@ -482,7 +480,7 @@ fn estimate_physical_plan_bytes(
     let leaves_bytes: usize = template
         .vortex_leaves
         .iter()
-        .map(|leaf| std::mem::size_of::<CachedVortexLeaf>().saturating_add(leaf.encoded.len()))
+        .map(|_| std::mem::size_of::<CachedVortexLeaf>())
         .sum();
     let scopes_bytes: usize = template
         .listing_scopes
@@ -898,29 +896,36 @@ impl OraclePlanner {
         not_before: Option<Instant>,
     ) -> Result<Vec<PinnedSealedTable>, BifrostError> {
         let tenant = context.data_tenant_id;
+        let bindings = tables
+            .iter()
+            .map(|table| {
+                TenantTableBinding::resolve((tenant, table.clone())).map_err(|error| {
+                    BifrostCatalogError::InvalidBinding(error.to_string()).into_public()
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let mut reread = false;
         loop {
             let read = profile.cut_read.timer();
             let cut = if reread {
                 catalog.read_cut(tenant, tables).await
             } else {
-                catalog.read_cut_cached(tenant, tables, not_before).await
+                catalog
+                    .read_cut_cached_for_bindings(tenant, tables, &bindings, not_before)
+                    .await
             };
             let cut = cut.map_err(BifrostCatalogError::into_public)?;
             read.done();
             let identities = cut
                 .iter()
-                .zip(tables)
-                .map(|(table_cut, table)| {
-                    TenantTableBinding::resolve((tenant, table.clone()))
-                        .map(|binding| {
-                            (binding, TableUid::from_bytes(table_cut.identity.table_uid))
-                        })
-                        .map_err(|error| {
-                            BifrostCatalogError::InvalidBinding(error.to_string()).into_public()
-                        })
+                .zip(&bindings)
+                .map(|(table_cut, binding)| {
+                    (
+                        binding.clone(),
+                        TableUid::from_bytes(table_cut.identity.table_uid),
+                    )
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Vec<_>>();
             // Authorized on the resolved identities, before any metadata,
             // manifest, or data object is opened: the first point at which
             // every table has its registered UID.
@@ -928,8 +933,10 @@ impl OraclePlanner {
             let materialize = profile.cut_materialize.timer();
             let materialized = futures_util::future::try_join_all(
                 cut.into_iter()
-                    .zip(tables)
-                    .map(|(table_cut, table)| catalog.materialize_cut(tenant, table, table_cut)),
+                    .zip(bindings.iter().cloned())
+                    .map(|(table_cut, binding)| {
+                        catalog.materialize_cut_for_binding(binding, table_cut)
+                    }),
             )
             .await;
             materialize.done();
@@ -996,11 +1003,16 @@ impl OraclePlanner {
                 .sum::<usize>(),
             "Oracle pinned one sealed cut"
         );
+        let permission_digest = super::scoped_permission_digest(
+            &context.permission,
+            &super::resolved_table_scopes(&cuts),
+        )?;
         Ok(PlannedSqlCut {
             statement,
             cuts,
             local_ratio,
             profile,
+            permission_digest,
         })
     }
 }

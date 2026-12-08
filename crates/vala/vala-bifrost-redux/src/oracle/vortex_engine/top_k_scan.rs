@@ -240,6 +240,7 @@ struct TopKMorsel {
 }
 
 /// Immutable specification for [`VortexTopKScanExec`].
+#[derive(Clone)]
 struct TopKScanSpec {
     /// Original full-projection [`FileScanConfig`] (also exposed to `OracleQueryScanStats`).
     file_scan_config: FileScanConfig,
@@ -282,6 +283,39 @@ pub(crate) struct VortexTopKScanExec {
 }
 
 impl VortexTopKScanExec {
+    /// Returns the underlying Phase 1 [`VortexSource`] for physical-plan cache
+    /// inspection.
+    #[inline]
+    pub(crate) fn phase1_vortex_source(&self) -> &VortexSource {
+        &self.spec.phase1_source
+    }
+
+    /// Rebinds all embedded [`VortexSource`] handles (Phase 1, Phase 2, and
+    /// stats `FileScanConfig`) for a fresh query execution without protobuf
+    /// round-tripping.
+    #[must_use]
+    pub(crate) fn rebind_vortex_sources(
+        &self,
+        rebind: impl Fn(&VortexSource) -> Arc<VortexSource>,
+    ) -> Arc<Self> {
+        let mut spec = (*self.spec).clone();
+        let bound_p1 = rebind(&spec.phase1_source);
+        spec.phase1_source = (*bound_p1).clone();
+        spec.phase1_config.file_source = Arc::clone(&bound_p1) as Arc<dyn FileSource>;
+        let bound_p2 = rebind(&spec.phase2_source);
+        spec.phase2_source = (*bound_p2).clone();
+        spec.phase2_config.file_source = bound_p2 as Arc<dyn FileSource>;
+        if let Some(orig) = (spec.file_scan_config.file_source().as_ref() as &dyn Any)
+            .downcast_ref::<VortexSource>()
+        {
+            spec.file_scan_config.file_source = rebind(orig) as Arc<dyn FileSource>;
+        }
+        Arc::new(Self {
+            spec: Arc::new(spec),
+            properties: Arc::clone(&self.properties),
+        })
+    }
+
     /// Attempts to construct a [`VortexTopKScanExec`] replacing `SortExec(fetch)`
     /// (and optional folded `ProjectionExec`) over a Vortex-backed `FileScanConfig`.
     ///
@@ -1121,6 +1155,25 @@ fn extract_row_indices(
             if array.ptype() == vortex::dtype::PType::U64 =>
         {
             Ok(array.as_slice::<u64>()[*offset..*offset + len].to_vec())
+        }
+        VortexColumn::PackedPrimitive { .. } => {
+            let mut out = Vec::with_capacity(len);
+            let mut valid = Vec::new();
+            let mut dummy_cache = DictValuesCache::default();
+            let has_nulls = super::vector::resolve_u64_segment(
+                col,
+                len,
+                &mut dummy_cache,
+                ctx,
+                &mut out,
+                &mut valid,
+            )?;
+            if has_nulls {
+                return Err(DataFusionError::Execution(
+                    "row_index() produced NULL".to_owned(),
+                ));
+            }
+            Ok(out)
         }
         _ => {
             let mut out = Vec::with_capacity(len);

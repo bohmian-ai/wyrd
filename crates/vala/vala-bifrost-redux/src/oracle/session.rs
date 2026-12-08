@@ -204,14 +204,6 @@ impl OracleSessionTemplate {
         Expr::from_bytes_with_ctx(bytes, &self.functions)
     }
 
-    /// Returns the process-wide template's function-bearing [`TaskContext`] for
-    /// decoding protobuf physical plan leaves without allocating a fresh
-    /// session.
-    #[must_use]
-    pub(crate) fn task_context(&self) -> &TaskContext {
-        &self.functions
-    }
-
     /// Returns one Oracle session state under `config` with an empty immutable
     /// catalog list so one query's tables never reach another.
     #[must_use]
@@ -231,5 +223,135 @@ impl OracleSessionTemplate {
         *state.config_mut() = config;
         state.register_catalog_list(catalogs);
         state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Int32Array, RecordBatch, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use datafusion::catalog::{
+        CatalogProvider as _, CatalogProviderList as _, SchemaProvider as _,
+    };
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    use super::OracleSessionTemplate;
+
+    /// Verifies that Bifrost's [`OracleSessionTemplate`] carries both
+    /// `FoldSumConstant` (`Q29` `SUM(col + k)`) and `EliminateGroupByConstant`
+    /// (`Q34` `GROUP BY 1, col` / `Q35` `GROUP BY col, col - 1`) in its active
+    /// logical optimizer rule set and rewrites both queries with exact SQL
+    /// result parity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either optimizer rule is absent, does not simplify the
+    /// logical plan, or produces wrong query output.
+    #[tokio::test]
+    async fn oracle_session_applies_fold_sum_constant_and_eliminate_group_by_constant() {
+        let state = OracleSessionTemplate::shared().session(SessionConfig::new());
+        let rule_names: Vec<&str> = state.optimizer().rules.iter().map(|r| r.name()).collect();
+        assert!(
+            rule_names.contains(&"fold_sum_constant"),
+            "OracleSessionTemplate must register fold_sum_constant; got {rule_names:?}"
+        );
+        assert!(
+            rule_names.contains(&"eliminate_group_by_constant"),
+            "OracleSessionTemplate must register eliminate_group_by_constant; got {rule_names:?}"
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("w", DataType::Int32, true),
+            Field::new("url", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![Some(10), Some(20), None, Some(30)])),
+                Arc::new(StringArray::from(vec!["a", "b", "a", "a"])),
+            ],
+        )
+        .expect("batch");
+        let table = MemTable::try_new(schema, vec![vec![batch]]).expect("mem table");
+
+        let catalog_list = Arc::new(datafusion::catalog::MemoryCatalogProviderList::new());
+        let catalog = Arc::new(datafusion::catalog::MemoryCatalogProvider::new());
+        let schema_provider = Arc::new(datafusion::catalog::MemorySchemaProvider::new());
+        schema_provider
+            .register_table("hits".to_owned(), Arc::new(table))
+            .expect("register table");
+        catalog
+            .register_schema("public", schema_provider)
+            .expect("register schema");
+        catalog_list.register_catalog("datafusion".to_owned(), catalog);
+        let state = OracleSessionTemplate::shared()
+            .session_with_catalog(SessionConfig::new(), catalog_list);
+        let ctx = SessionContext::new_with_state(state);
+
+        // Q29-shape: SUM(w), SUM(w + 1), SUM(w + 2) folds to one SUM(w) + COUNT(w).
+        let q29_sql = "SELECT SUM(w), SUM(w + 1), SUM(w + 2) FROM hits";
+        let q29_plan = ctx
+            .sql(q29_sql)
+            .await
+            .expect("plan q29")
+            .into_optimized_plan()
+            .expect("optimize q29");
+        let q29_plan_str = format!("{}", q29_plan.display_indent());
+        assert!(
+            !q29_plan_str.contains("sum(hits.w + Int32(1))"),
+            "FoldSumConstant should fold SUM(w + 1) out of the Aggregate node:\n{q29_plan_str}"
+        );
+        let q29_batches = ctx
+            .sql(q29_sql)
+            .await
+            .expect("sql q29")
+            .collect()
+            .await
+            .expect("collect q29");
+        let q29_row = &q29_batches[0];
+        let s0 = q29_row
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("i64")
+            .value(0);
+        let s1 = q29_row
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("i64")
+            .value(0);
+        let s2 = q29_row
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>()
+            .expect("i64")
+            .value(0);
+        assert_eq!((s0, s1, s2), (60, 63, 66));
+
+        // Q34-shape: GROUP BY 1, url eliminates the literal `1` from group_expr.
+        let q34_sql = "SELECT 1, url, COUNT(*) AS c FROM hits GROUP BY 1, url ORDER BY c DESC";
+        let q34_plan = ctx
+            .sql(q34_sql)
+            .await
+            .expect("plan q34")
+            .into_optimized_plan()
+            .expect("optimize q34");
+        let q34_plan_str = format!("{}", q34_plan.display_indent());
+        assert!(
+            !q34_plan_str.contains("groupBy=[[Int64(1),"),
+            "EliminateGroupByConstant should drop literal 1 from groupBy:\n{q34_plan_str}"
+        );
+        let q34_batches = ctx
+            .sql(q34_sql)
+            .await
+            .expect("sql q34")
+            .collect()
+            .await
+            .expect("collect q34");
+        assert_eq!(q34_batches[0].num_rows(), 2);
     }
 }

@@ -1,6 +1,7 @@
 //! The node's one Bifrost storage owner.
 
 mod error;
+pub mod file_cache;
 mod footer_cache;
 mod policy;
 mod range_cache;
@@ -16,10 +17,11 @@ use wyrd_storage::BackendConfig;
 use wyrd_storage::CloudStore;
 
 use crate::resources::{BifrostResourceError, OracleMetadataResources};
+pub use crate::storage::file_cache::ImmutableFileCache;
 use crate::storage::footer_cache::FooterCache;
 pub(crate) use crate::storage::range_cache::{
-    DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache, SegmentExternalOwner,
-    StorageOrigin,
+    CachedDecodedVarBinView, DecodedOnPairCache, MAX_DECODED_ONPAIR_CACHE_BYTES, RangeCache,
+    SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_storage_origin,
 };
 
 pub use crate::storage::error::BifrostStorageError;
@@ -57,6 +59,10 @@ pub struct BifrostStorage {
     /// dictionaries shared across Oracle queries; absent when `data_cache` is
     /// absent.
     decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    /// Unified tenant-isolated, `MemoryPool`-bounded cache owner for immutable
+    /// warehouse files (Layer-1 unwrapped segments, prepared indexes, flat
+    /// dictionaries, dict filters, and granule conditions).
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
     /// Shared Oracle metadata-memory issuer bound when Oracle caches are
     /// attached, reused by catalog snapshot caching.
     metadata_resources: Option<OracleMetadataResources>,
@@ -89,6 +95,7 @@ impl BifrostStorage {
             metadata_cache: None,
             data_cache: None,
             decoded_onpair_cache: None,
+            immutable_file_cache: None,
             metadata_resources: None,
         })
     }
@@ -170,11 +177,18 @@ impl BifrostStorage {
         }
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
-            let decoded_limit = ranges.min(MAX_DECODED_ONPAIR_CACHE_BYTES);
-            self.decoded_onpair_cache = Some(Arc::new(DecodedOnPairCache::new(
-                decoded_limit,
+            let immutable_limit = budget(self.policy.managed_memory_bytes() / 3)?.max(ranges);
+            let immutable_file_cache = Arc::new(ImmutableFileCache::new(
+                immutable_limit,
                 Some(resources.clone()),
-            )));
+            ));
+            let decoded_limit =
+                budget(self.policy.managed_memory_bytes() / 6)?.min(MAX_DECODED_ONPAIR_CACHE_BYTES);
+            self.decoded_onpair_cache = Some(Arc::new(
+                DecodedOnPairCache::new(decoded_limit, Some(resources.clone()))
+                    .with_immutable_file_cache(Arc::clone(&immutable_file_cache)),
+            ));
+            self.immutable_file_cache = Some(immutable_file_cache);
         }
         self.metadata_resources = Some(resources.clone());
         Ok(self)
@@ -218,6 +232,13 @@ impl BifrostStorage {
         self.decoded_onpair_cache.as_ref()
     }
 
+    /// Returns the unified tenant-isolated cache owner for immutable warehouse
+    /// files, when this node has one.
+    #[must_use]
+    pub fn immutable_file_cache(&self) -> Option<&Arc<ImmutableFileCache>> {
+        self.immutable_file_cache.as_ref()
+    }
+
     /// Drops every cached range/segment entry so a test read barrier observes
     /// a real object-store ranged read instead of a warm-cache hit.
     #[cfg(feature = "test-support")]
@@ -226,6 +247,9 @@ impl BifrostStorage {
             cache.clear_for_test();
         }
         if let Some(cache) = &self.decoded_onpair_cache {
+            cache.clear();
+        }
+        if let Some(cache) = &self.immutable_file_cache {
             cache.clear();
         }
     }
@@ -351,5 +375,85 @@ mod tests {
             .await
             .expect_err("absent");
         assert!(error_chain_contains_not_found(&missing));
+    }
+
+    /// Verifies [`DecodedOnPairCache`] derives its ceiling from
+    /// `managed_memory_bytes / 6` capped at [`MAX_DECODED_ONPAIR_CACHE_BYTES`]
+    /// (`4.5 GiB`) rather than clamping to `data_cache_bytes`: a 32 GiB pod
+    /// (`managed = 31 GiB`) reaches the full `4.5 GiB` ceiling, smaller pods
+    /// scale proportionally, and disabling `data_cache_bytes` disables it.
+    ///
+    /// # Panics
+    /// Panics if the storage owner, Oracle resources, or cache ceiling
+    /// assertions fail.
+    #[test]
+    fn decoded_onpair_cache_limit_scales_from_managed_memory_and_caps_at_4_5_gib() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let root = tempfile::tempdir().expect("warehouse root");
+        let backend = BackendConfig::Local {
+            root: root.path().join("warehouse"),
+        };
+        let oracle = crate::resources::BifrostRuntimeResources::composed_for_test(
+            1 << 30,
+            1 << 30,
+            [crate::resources::BifrostRole::Oracle],
+        )
+        .oracle()
+        .expect("Oracle role");
+
+        // 32 GiB pod (managed = 31 GiB): data_cache_bytes is 3.875 GiB, while
+        // DecodedOnPairCache reaches the full 4.5 GiB ceiling.
+        let policy_32g =
+            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), 31 * GIB, true)
+                .expect("32 GiB policy");
+        let storage_32g = BifrostStorage::new(&backend, policy_32g)
+            .expect("32 GiB storage")
+            .with_oracle_caches(&oracle.metadata())
+            .expect("32 GiB oracle caches");
+        assert_eq!(
+            storage_32g
+                .decoded_onpair_cache()
+                .expect("decoded cache enabled")
+                .limit_bytes(),
+            MAX_DECODED_ONPAIR_CACHE_BYTES,
+            "32 GiB pod must reach full 4.5 GiB DecodedOnPairCache ceiling"
+        );
+        assert!(
+            storage_32g.policy().data_cache_bytes() < MAX_DECODED_ONPAIR_CACHE_BYTES as u64,
+            "32 GiB default data_cache_bytes stays at 3.875 GiB"
+        );
+
+        // Smaller pod (managed = 8 GiB): scales proportionally to 8 GiB / 6.
+        let policy_8g =
+            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), 8 * GIB, true)
+                .expect("8 GiB policy");
+        let storage_8g = BifrostStorage::new(&backend, policy_8g)
+            .expect("8 GiB storage")
+            .with_oracle_caches(&oracle.metadata())
+            .expect("8 GiB oracle caches");
+        assert_eq!(
+            storage_8g
+                .decoded_onpair_cache()
+                .expect("decoded cache enabled")
+                .limit_bytes(),
+            usize::try_from((8 * GIB) / 6).expect("fits in usize"),
+            "smaller pods must scale DecodedOnPairCache proportionally to managed_memory / 6"
+        );
+
+        // Explicitly disabled data_cache_bytes disables DecodedOnPairCache too.
+        let policy_disabled = BifrostStoragePolicy::resolve(
+            BifrostStorageConfig {
+                data_cache_bytes: Some(0),
+                ..BifrostStorageConfig::default()
+            },
+            31 * GIB,
+            true,
+        )
+        .expect("disabled data cache policy");
+        let storage_disabled = BifrostStorage::new(&backend, policy_disabled)
+            .expect("disabled storage")
+            .with_oracle_caches(&oracle.metadata())
+            .expect("disabled oracle caches");
+        assert!(storage_disabled.decoded_onpair_cache().is_none());
     }
 }

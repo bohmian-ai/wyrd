@@ -68,7 +68,7 @@ const HITS_TABLE: &str = "bifrost.datasets.hits";
 
 /// Rows per Arrow batch streamed from Parquet into `Bifrost::bulk_load` or
 /// `Bifrost::write_batch`.
-const INGEST_BATCH_ROWS: usize = 16_384;
+const INGEST_BATCH_ROWS: usize = 65_536;
 
 /// Target maximum decoded Arrow in-memory bytes per `Bifrost::bulk_load` IPC
 /// frame so even skewed 105-column ClickBench batches stay well below the
@@ -86,20 +86,11 @@ const DOWNLOAD_CONCURRENCY: usize = 8;
 /// Maximum concurrent `write_batch` RPCs in flight during `--tuned` load.
 const TUNED_INGEST_CONCURRENCY: usize = 4;
 
-/// Maximum Parquet partition files decoded concurrently into the `--tuned`
-/// ingest queue.
+/// Maximum Parquet partition files decoded concurrently into the ingest queue.
 const FILE_READ_CONCURRENCY: usize = 6;
 
-/// Bounded queue capacity between concurrent `--tuned` Parquet readers and RPC
-/// senders.
+/// Bounded queue capacity between concurrent Parquet readers and RPC senders.
 const INGEST_QUEUE_CAPACITY: usize = 16;
-
-/// Maximum concurrent Parquet file readers streaming into `Bifrost::bulk_load`.
-const BULK_FILE_READ_CONCURRENCY: usize = 8;
-
-/// Bounded queue capacity between concurrent bulk Parquet readers and
-/// `Bifrost::bulk_load`.
-const BULK_INGEST_QUEUE_CAPACITY: usize = 32;
 
 /// All 43 official DataFusion ClickBench queries, one per line.
 const QUERIES_SQL: &str =
@@ -506,11 +497,12 @@ impl ClickBenchRunner {
         fs::create_dir_all(&out_dir)
             .map_err(|error| format!("create output dir {}: {error}", out_dir.display()))?;
 
+        let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(&host);
         eprintln!(
             "[clickbench] host={} pod={}vCPU/{}GiB files={}/{} runs={} tuned={} verify={} profile={:?}",
             host.describe(),
-            SERVER_VCPUS,
-            SERVER_MEMORY_BYTES >> 30,
+            pod_vcpus,
+            pod_mem_bytes >> 30,
             self.config.files,
             TOTAL_PARTITIONS,
             self.config.runs,
@@ -851,6 +843,8 @@ impl ClickBenchRunner {
             .map_err(|error| format!("build TableConfig for {HITS_TABLE}: {error}"))?;
         if self.config.tuned {
             table_config = table_config.with_layout(tuned_hits_layout());
+        } else {
+            table_config = table_config.with_layout(default_hits_layout());
         }
         writer.use_table(table_config);
         writer
@@ -941,67 +935,17 @@ impl ClickBenchRunner {
         } else {
             let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<
                 Result<RecordBatch, std::io::Error>,
-            >(BULK_INGEST_QUEUE_CAPACITY);
-            let completed_files = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let ingested_rows = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let worker_count = files.len().clamp(1, BULK_FILE_READ_CONCURRENCY);
-            let chunk_size = files.len().div_ceil(worker_count);
-            let mut reader_tasks = tokio::task::JoinSet::new();
-
-            for file_chunk in files.chunks(chunk_size) {
-                let chunk_paths: Vec<PathBuf> = file_chunk.to_vec();
-                let target_schema = Arc::clone(&target_schema);
-                let batch_tx = batch_tx.clone();
-                let completed_files = Arc::clone(&completed_files);
-                let ingested_rows = Arc::clone(&ingested_rows);
-                let abort = Arc::clone(&abort);
-                reader_tasks.spawn(async move {
-                    let send_tx = batch_tx.clone();
-                    let worker_abort = Arc::clone(&abort);
-                    let read_result = tokio::task::spawn_blocking(move || {
-                        let mut worker_rows: u64 = 0;
-                        for path in &chunk_paths {
-                            if worker_abort.load(std::sync::atomic::Ordering::Acquire) {
-                                return Ok::<u64, String>(worker_rows);
-                            }
-                            let file_rows = read_and_enqueue_bulk_partition(
-                                path,
-                                &target_schema,
-                                &send_tx,
-                                &worker_abort,
-                            )?;
-                            worker_rows += file_rows;
-                            let rows_so_far = ingested_rows
-                                .fetch_add(file_rows, std::sync::atomic::Ordering::Relaxed)
-                                + file_rows;
-                            let done = completed_files
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                                + 1;
-                            if done.is_multiple_of(10) || done == total_files {
-                                eprintln!(
-                                    "[clickbench] streamed {done}/{total_files} files ({rows_so_far} rows, {:.1}s elapsed)",
-                                    load_started.elapsed().as_secs_f64()
-                                );
-                            }
-                        }
-                        Ok::<u64, String>(worker_rows)
-                    })
-                    .await
-                    .map_err(|error| format!("Parquet reader task panicked: {error}"))?;
-                    match read_result {
-                        Ok(worker_rows) => Ok::<u64, String>(worker_rows),
-                        Err(error) => {
-                            abort.store(true, std::sync::atomic::Ordering::Release);
-                            let _ = batch_tx
-                                .send(Err(std::io::Error::other(error.clone())))
-                                .await;
-                            Err(error)
-                        }
-                    }
-                });
-            }
-            drop(batch_tx);
+            >(INGEST_QUEUE_CAPACITY);
+            let files_owned: Vec<PathBuf> = files.to_vec();
+            let reader_schema = Arc::clone(&target_schema);
+            let reader_handle = tokio::task::spawn_blocking(move || {
+                stream_bulk_partitions_sequential(
+                    &files_owned,
+                    &reader_schema,
+                    &batch_tx,
+                    load_started,
+                )
+            });
 
             let batch_stream = futures_util::stream::unfold(batch_rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
@@ -1017,36 +961,15 @@ impl ClickBenchRunner {
                 .await
                 .map_err(|error| format!("bulk_load({HITS_TABLE}): {error}"));
 
-            if bulk_result.is_err() {
-                abort.store(true, std::sync::atomic::Ordering::Release);
-                reader_tasks.abort_all();
-            }
-
-            let mut streamed_rows: u64 = 0;
-            let mut first_reader_err: Option<String> = None;
-            while let Some(joined) = reader_tasks.join_next().await {
-                match joined {
-                    Ok(Ok(rows)) => streamed_rows += rows,
-                    Ok(Err(error)) => {
-                        if first_reader_err.is_none() {
-                            first_reader_err = Some(error);
-                        }
-                    }
-                    Err(error) => {
-                        if !error.is_cancelled() && first_reader_err.is_none() {
-                            first_reader_err = Some(format!("reader task panicked: {error}"));
-                        }
-                    }
-                }
-            }
+            let reader_result = reader_handle
+                .await
+                .map_err(|error| format!("Parquet reader task panicked: {error}"))?;
 
             let receipt = match bulk_result {
                 Ok(receipt) => receipt,
                 Err(bulk_err) => return Err(bulk_err),
             };
-            if let Some(reader_err) = first_reader_err {
-                return Err(reader_err);
-            }
+            let streamed_rows = reader_result?;
             if receipt.rows_loaded != streamed_rows {
                 return Err(format!(
                     "bulk_load({HITS_TABLE}) row count mismatch: streamed {streamed_rows} rows, committed {} rows",
@@ -1495,6 +1418,34 @@ pub fn normalize_hits_batch(
         .map_err(|error| format!("build normalized RecordBatch: {error}"))
 }
 
+/// Default (`tuned = no`) physical layout declaring ClickBench's natural
+/// `(CounterID, EventDate)` sort order (matching `hits_{0..99}.parquet`'s
+/// ClickHouse `MergeTree` leading sort prefix) and selective Bloom filters on
+/// high-cardinality point-lookup columns (`UserID`, `URLHash`, `RefererHash`).
+fn default_hits_layout() -> PhysicalLayoutWire {
+    let sort_key = |column: &str| SortKeyWire {
+        column: column.to_owned(),
+        direction: SortDirectionWire::Asc,
+        null_order: NullOrderWire::Last,
+    };
+    PhysicalLayoutWire {
+        time_column: None,
+        partition_by: Vec::new(),
+        sort_keys: vec![
+            sort_key("CounterID"),
+            sort_key("EventDate"),
+            sort_key("UserID"),
+            sort_key("EventTime"),
+            sort_key("WatchID"),
+        ],
+        bloom_columns: vec![
+            "UserID".to_owned(),
+            "URLHash".to_owned(),
+            "RefererHash".to_owned(),
+        ],
+    }
+}
+
 /// Physical layout for `--tuned` ClickBench runs: sorts row groups by
 /// `(CounterID, EventDate, UserID, EventTime)` ascending (mirroring ClickHouse's
 /// `MergeTree ORDER BY`) and enables Parquet Bloom filters on the high-cardinality
@@ -1513,6 +1464,7 @@ fn tuned_hits_layout() -> PhysicalLayoutWire {
             sort_key("EventDate"),
             sort_key("UserID"),
             sort_key("EventTime"),
+            sort_key("WatchID"),
         ],
         bloom_columns: vec![
             "UserID".to_owned(),
@@ -1559,20 +1511,98 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
         .map_err(|error| format!("build sorted partition RecordBatch: {error}"))
 }
 
-/// Decodes one ClickBench Parquet partition file for `Bifrost::bulk_load`,
-/// normalizes its schema, splits any oversized batches so each decoded IPC
-/// frame stays well below the server's 128 MiB limit, and sends each slice
-/// into `batch_tx`.
+/// Reads and streams ClickBench Parquet partition files strictly sequentially
+/// (file `i` finishes completely before file `i + 1` emits any batch) into
+/// `batch_tx`, preserving deterministic locality for local BtrBlocks dictionary
+/// encoding.
 ///
 /// # Errors
 ///
-/// Returns an error string when the Parquet file cannot be opened or decoded,
+/// Returns an error string when any Parquet file cannot be opened or decoded,
 /// schema normalization fails, or the bulk-load stream channel closes early.
-fn read_and_enqueue_bulk_partition(
-    path: &Path,
+fn stream_bulk_partitions_sequential(
+    files: &[PathBuf],
     target_schema: &SchemaRef,
     batch_tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, std::io::Error>>,
-    abort: &std::sync::atomic::AtomicBool,
+    load_started: Instant,
+) -> Result<u64, String> {
+    struct PrefetchReader {
+        idx: usize,
+        rx: std::sync::mpsc::Receiver<Result<RecordBatch, String>>,
+        handle: std::thread::JoinHandle<Result<u64, String>>,
+    }
+
+    let total_files = files.len();
+    let mut total_rows: u64 = 0;
+
+    // Prefetch up to 4 Parquet files concurrently while preserving exact file
+    // order (hits_0, hits_1, ..., hits_{N-1}) on the outgoing bulk-load stream.
+    let prefetch = 4_usize.min(total_files.max(1));
+    let mut in_flight: std::collections::VecDeque<PrefetchReader> =
+        std::collections::VecDeque::with_capacity(prefetch);
+
+    let spawn_reader = |idx: usize, path: PathBuf, schema: SchemaRef| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<RecordBatch, String>>(8);
+        let handle = std::thread::Builder::new()
+            .name(format!("clickbench-parquet-{idx}"))
+            .spawn(move || read_parquet_partition_to_sync(&path, &schema, &tx))
+            .map_err(|error| format!("spawn Parquet reader thread: {error}"))?;
+        Ok::<_, String>(PrefetchReader { idx, rx, handle })
+    };
+
+    let mut next_to_spawn = 0_usize;
+    while next_to_spawn < total_files && in_flight.len() < prefetch {
+        in_flight.push_back(spawn_reader(
+            next_to_spawn,
+            files[next_to_spawn].clone(),
+            Arc::clone(target_schema),
+        )?);
+        next_to_spawn += 1;
+    }
+
+    while let Some(PrefetchReader { idx, rx, handle }) = in_flight.pop_front() {
+        while let Ok(batch_res) = rx.recv() {
+            match batch_res {
+                Ok(slice) => {
+                    batch_tx
+                        .blocking_send(Ok(slice))
+                        .map_err(|_| "bulk load batch channel closed".to_owned())?;
+                }
+                Err(error) => {
+                    let _ = batch_tx.blocking_send(Err(std::io::Error::other(error.clone())));
+                    return Err(error);
+                }
+            }
+        }
+        let file_rows = handle
+            .join()
+            .map_err(|_| "Parquet reader thread panicked".to_owned())??;
+        total_rows += file_rows;
+        let done = idx + 1;
+        if done.is_multiple_of(10) || done == total_files {
+            eprintln!(
+                "[clickbench] streamed {done}/{total_files} files ({total_rows} rows, {:.1}s elapsed)",
+                load_started.elapsed().as_secs_f64()
+            );
+        }
+        if next_to_spawn < total_files {
+            in_flight.push_back(spawn_reader(
+                next_to_spawn,
+                files[next_to_spawn].clone(),
+                Arc::clone(target_schema),
+            )?);
+            next_to_spawn += 1;
+        }
+    }
+    Ok(total_rows)
+}
+
+/// Decodes one ClickBench Parquet partition file into a bounded sync channel
+/// for ordered prefetch streaming into `Bifrost::bulk_load`.
+fn read_parquet_partition_to_sync(
+    path: &Path,
+    target_schema: &SchemaRef,
+    batch_tx: &std::sync::mpsc::SyncSender<Result<RecordBatch, String>>,
 ) -> Result<u64, String> {
     let file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -1583,9 +1613,6 @@ fn read_and_enqueue_bulk_partition(
 
     let mut file_rows: u64 = 0;
     for batch_result in reader {
-        if abort.load(std::sync::atomic::Ordering::Acquire) {
-            return Ok(file_rows);
-        }
         let raw_batch = batch_result
             .map_err(|error| format!("decode batch from {}: {error}", path.display()))?;
         if raw_batch.num_rows() == 0 {
@@ -1594,12 +1621,8 @@ fn read_and_enqueue_bulk_partition(
         let batch = normalize_hits_batch(&raw_batch, target_schema)?;
         file_rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         for slice in split_batch_by_bytes(batch, MAX_BULK_BATCH_BYTES) {
-            if abort.load(std::sync::atomic::Ordering::Acquire) {
-                return Ok(file_rows);
-            }
-            if batch_tx.blocking_send(Ok(slice)).is_err() {
-                abort.store(true, std::sync::atomic::Ordering::Release);
-                return Err("bulk load batch channel closed".to_owned());
+            if batch_tx.send(Ok(slice)).is_err() {
+                return Err("bulk load prefetch channel closed".to_owned());
             }
         }
     }
@@ -3197,6 +3220,7 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
         }
     }
 
+    let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(ctx.host);
     ClickBenchResultJson {
         system: "Bifrost".to_owned(),
         date: Utc::now().format("%Y-%m-%d").to_string(),
@@ -3204,8 +3228,8 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
         cluster_size: 1,
         comment: format!(
             "Wyrd Bifrost ({} vCPU / {} GiB pod, {}, {}/{} partitions, {}, commit {}{})",
-            SERVER_VCPUS,
-            SERVER_MEMORY_BYTES >> 30,
+            pod_vcpus,
+            pod_mem_bytes >> 30,
             ctx.load.storage_format,
             ctx.config.files,
             TOTAL_PARTITIONS,
@@ -3230,8 +3254,8 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
             commit: ctx.commit.to_owned(),
             dirty: ctx.dirty,
             files: ctx.config.files,
-            server_vcpus: SERVER_VCPUS,
-            server_memory_gib: SERVER_MEMORY_BYTES >> 30,
+            server_vcpus: pod_vcpus,
+            server_memory_gib: pod_mem_bytes >> 30,
             rows_loaded: ctx.load.rows_loaded,
             rows_per_sec: ctx.load.rows_per_sec,
             live_data_bytes: ctx.load.data_size_bytes,
@@ -3252,6 +3276,30 @@ fn build_result_json(ctx: &ReportContext<'_>) -> ClickBenchResultJson {
     }
 }
 
+/// Resolves the effective server `(vcpus, memory_bytes)` pod budget from the
+/// same environment contract [`LocalServer`] applies on boot:
+/// `WYRD_USE_NATIVE_RESOURCES=1` reports the host's native CPU and RAM;
+/// otherwise explicit `WYRD_CPU_LIMIT` / `WYRD_MEMORY_LIMIT_BYTES` overrides
+/// take precedence over the default `SERVER_VCPUS` / `SERVER_MEMORY_BYTES` pod.
+fn effective_server_pod_budget(host: &Host) -> (usize, u64) {
+    let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if use_native {
+        return (host.cpus, host.memory_bytes);
+    }
+    let vcpus = std::env::var("WYRD_CPU_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(SERVER_VCPUS);
+    let mem_bytes = std::env::var("WYRD_MEMORY_LIMIT_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(SERVER_MEMORY_BYTES);
+    (vcpus, mem_bytes)
+}
+
 /// Renders the human-readable Markdown summary table (`summary.md`).
 fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
     let mut out = String::new();
@@ -3262,12 +3310,13 @@ fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
         ctx.commit,
         if ctx.dirty { " (dirty)" } else { "" }
     );
+    let (pod_vcpus, pod_mem_bytes) = effective_server_pod_budget(ctx.host);
     let _ = writeln!(out, "- **Host:** {}", ctx.host.describe());
     let _ = writeln!(
         out,
         "- **Pod budget:** {} vCPU / {} GiB",
-        SERVER_VCPUS,
-        SERVER_MEMORY_BYTES >> 30
+        pod_vcpus,
+        pod_mem_bytes >> 30
     );
     let _ = writeln!(
         out,
@@ -4012,5 +4061,62 @@ mod tests {
         assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));
+    }
+
+    /// Verifies that [`stream_bulk_partitions_sequential`] emits batches
+    /// strictly file-by-file without interleaving rows from later files before
+    /// earlier files finish.
+    ///
+    /// # Panics
+    ///
+    /// Panics if writing temporary Parquet fixtures or reading emitted batches
+    /// fails.
+    #[test]
+    fn stream_bulk_partitions_sequential_emits_strictly_file_by_file() {
+        use arrow::array::Int64Array;
+        use arrow::datatypes::{DataType, Field, Schema};
+        use parquet::arrow::ArrowWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut paths = Vec::new();
+        for file_idx in 0_i64..3 {
+            let path = dir.path().join(format!("part_{file_idx}.parquet"));
+            let file = File::create(&path).expect("create parquet");
+            let mut writer = ArrowWriter::try_new(file, Arc::clone(&schema), None).expect("writer");
+            let values: Vec<i64> = (0..64).map(|r| file_idx * 1000 + r).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Int64Array::from(values))],
+            )
+            .expect("batch");
+            writer.write(&batch).expect("write");
+            writer.close().expect("close");
+            paths.push(path);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let rows = stream_bulk_partitions_sequential(&paths, &schema, &tx, Instant::now())
+            .expect("sequential stream succeeds");
+        drop(tx);
+        assert_eq!(rows, 3 * 64);
+
+        let mut emitted: Vec<i64> = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            let batch = item.expect("batch ok");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array");
+            emitted.extend(col.values().iter().copied());
+        }
+        let expected: Vec<i64> = (0_i64..3)
+            .flat_map(|f| (0..64).map(move |r| f * 1000 + r))
+            .collect();
+        assert_eq!(
+            emitted, expected,
+            "bulk partitions must emit strictly file-by-file in order"
+        );
     }
 }

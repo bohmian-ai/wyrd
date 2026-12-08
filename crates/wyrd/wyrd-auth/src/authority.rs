@@ -524,6 +524,9 @@ struct Entries {
 pub struct AuthorityCache {
     entries: Mutex<Entries>,
     compiles: AtomicU64,
+    /// Monotonic epoch bumped on every mutation to `entries` so warm
+    /// [`StreamAuthority::revalidate_fast`] checks stay completely lock-free.
+    mutation_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for AuthorityCache {
@@ -565,6 +568,19 @@ impl AuthorityCache {
             .get(&tenant)?
             .usable(entries.generation)
             .map(Arc::clone)
+    }
+
+    /// Returns the tenant's usable snapshot together with the cache's current
+    /// `mutation_epoch` and the entry's `confirmed_at` timestamp.
+    fn cached_with_epoch(
+        &self,
+        tenant: DataTenantId,
+    ) -> Option<(Arc<TenantAuthority>, u64, Instant)> {
+        let entries = self.entries();
+        let epoch = self.mutation_epoch.load(Ordering::Acquire);
+        let entry = entries.tenants.get(&tenant)?;
+        let snapshot = entry.usable(entries.generation)?;
+        Some((Arc::clone(snapshot), epoch, entry.confirmed_at))
     }
 
     /// The tenant's usable snapshot, reloading it with one statement when
@@ -674,6 +690,7 @@ impl AuthorityCache {
             entry.snapshot = Some(Arc::new(loaded));
             entry.confirmed_at = Instant::now();
             entry.generation = current;
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
         }
         entry.usable(current).map(Arc::clone)
     }
@@ -688,6 +705,7 @@ impl AuthorityCache {
             .entry(tenant)
             .or_insert_with(|| Entry::observed(revision));
         entry.observed = entry.observed.max(revision);
+        self.mutation_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Applies a committed-revision notification `<tenant>:<revision>`: a
@@ -707,6 +725,7 @@ impl AuthorityCache {
         } else {
             tracing::warn!(payload, "malformed authorization notification");
             self.entries().generation += 1;
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -769,6 +788,7 @@ impl AuthorityCache {
     fn age(&self, tenant: DataTenantId, age: Duration) {
         if let Some(entry) = self.entries().tenants.get_mut(&tenant) {
             entry.confirmed_at -= age;
+            self.mutation_epoch.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -787,6 +807,8 @@ pub struct StreamAuthority {
     principal: Principal,
     chain: Vec<DelegationStep>,
     admitted: Arc<TenantAuthority>,
+    admitted_epoch: u64,
+    confirmed_at: Instant,
 }
 
 impl StreamAuthority {
@@ -804,7 +826,16 @@ impl StreamAuthority {
         principal: Principal,
         chain: Vec<DelegationStep>,
     ) -> Result<Self, WyrdError> {
-        let admitted = cache.acquire(&postgres, principal.tenant_id).await?;
+        let (admitted, admitted_epoch, confirmed_at) = if let Some(hit) =
+            cache.cached_with_epoch(principal.tenant_id)
+        {
+            hit
+        } else {
+            let snapshot = cache.acquire(&postgres, principal.tenant_id).await?;
+            cache
+                .cached_with_epoch(principal.tenant_id)
+                .unwrap_or((snapshot, 0, Instant::now()))
+        };
         let current = admitted
             .account(principal.id)
             .is_some_and(|account| *account.grants == *principal.effective_permissions.grants());
@@ -820,7 +851,20 @@ impl StreamAuthority {
             principal,
             chain,
             admitted,
+            admitted_epoch,
+            confirmed_at,
         })
+    }
+
+    /// Lock-free O(1) check proving that the admitted snapshot is still the
+    /// exact active pointer and within [`FRESHNESS_BOUND`] without acquiring
+    /// the [`AuthorityCache`] mutex.
+    #[inline]
+    #[must_use]
+    pub fn revalidate_fast(&self) -> bool {
+        self.admitted_epoch != 0
+            && self.cache.mutation_epoch.load(Ordering::Acquire) == self.admitted_epoch
+            && self.confirmed_at.elapsed() <= FRESHNESS_BOUND
     }
 
     /// Confirms the stream may release its next output.
@@ -831,17 +875,32 @@ impl StreamAuthority {
     /// acquired, and [`WyrdError::PermissionUnauthenticated`] when the
     /// caller's authority changed since admission.
     pub async fn revalidate(&mut self) -> Result<(), WyrdError> {
-        let current = self
-            .cache
-            .acquire(&self.postgres, self.principal.tenant_id)
-            .await?;
+        if self.revalidate_fast() {
+            return Ok(());
+        }
+        let (current, epoch, confirmed_at) =
+            if let Some(hit) = self.cache.cached_with_epoch(self.principal.tenant_id) {
+                hit
+            } else {
+                let snapshot = self
+                    .cache
+                    .acquire(&self.postgres, self.principal.tenant_id)
+                    .await?;
+                self.cache
+                    .cached_with_epoch(self.principal.tenant_id)
+                    .unwrap_or((snapshot, 0, Instant::now()))
+            };
         if Arc::ptr_eq(&current, &self.admitted) {
+            self.admitted_epoch = epoch;
+            self.confirmed_at = confirmed_at;
             return Ok(());
         }
         if !current.unchanged_for(&self.admitted, &self.principal, &self.chain) {
             return Err(authority_changed());
         }
         self.admitted = current;
+        self.admitted_epoch = epoch;
+        self.confirmed_at = confirmed_at;
         Ok(())
     }
 }

@@ -250,10 +250,62 @@ async fn revalidated(
     )
     .await?;
     let mut frames = stream.frames;
+    // When a single-batch or metadata-only query has already settled (typically
+    // Schema + Batch + Terminal + None), drain those ready frames without
+    // allocating an `async_stream::stream!` state machine. Authority was just
+    // verified by `StreamAuthority::admit` above.
+    let mut settled = Vec::with_capacity(3);
+    let mut settled_complete = false;
+    loop {
+        let next = futures_util::future::poll_fn(|cx| {
+            std::task::Poll::Ready(frames.as_mut().poll_next(cx))
+        })
+        .await;
+        match next {
+            std::task::Poll::Ready(Some(frame)) => {
+                settled.push(frame);
+                if settled.len() >= 4 {
+                    break;
+                }
+            }
+            std::task::Poll::Ready(None) => {
+                settled_complete = true;
+                break;
+            }
+            std::task::Poll::Pending => break,
+        }
+    }
+    if settled_complete {
+        stream.frames = if settled.len() == 1 {
+            Box::pin(futures_util::stream::once(std::future::ready(
+                settled.remove(0),
+            )))
+        } else {
+            Box::pin(futures_util::stream::iter(settled))
+        };
+        return Ok(stream);
+    }
     stream.frames = Box::pin(async_stream::stream! {
         use futures_util::StreamExt as _;
+        for frame in settled {
+            if !authority.revalidate_fast()
+                && let Err(error) = authority.revalidate().await
+            {
+                tracing::info!(%error, "query stream stopped: caller authority lost");
+                yield Err(match error {
+                    WyrdError::AuthorizationUnavailable { .. } => {
+                        wyrd_spec::vala::error::BifrostError::QueryVisibilityUnavailable
+                    }
+                    _ => wyrd_spec::vala::error::BifrostError::QueryForbidden,
+                });
+                return;
+            }
+            yield frame;
+        }
         while let Some(frame) = frames.next().await {
-            if let Err(error) = authority.revalidate().await {
+            if !authority.revalidate_fast()
+                && let Err(error) = authority.revalidate().await
+            {
                 tracing::info!(%error, "query stream stopped: caller authority lost");
                 yield Err(match error {
                     WyrdError::AuthorizationUnavailable { .. } => {

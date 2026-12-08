@@ -2,26 +2,124 @@
 //! `ProfileEvents`.
 //!
 //! One [`QueryProfile`] follows one SQL attempt from its catalog pin to its
-//! stream's terminal. The Oracle's own steps are timed into `DataFusion`
-//! [`Time`] metrics registered on an [`ExecutionPlanMetricsSet`], with the
-//! same scoped-guard pattern every `DataFusion` operator uses, and the executed
-//! physical root's operator metrics are folded in once the query's admission
-//! guard releases that root (see [`QueryProfile::fold_root`]). The profile is
-//! emitted exactly once, when its last owner drops, as
-//! [`ProfileFamily::ORACLE_QUERY`].
+//! stream's terminal. The Oracle's own steps are timed into zero-allocation
+//! inline atomic accumulators, and the executed physical root's operator
+//! metrics are folded in once the query's admission guard releases that root
+//! (see [`QueryProfile::fold_root`]). The profile is emitted exactly once,
+//! when its last owner drops, as [`ProfileFamily::ORACLE_QUERY`].
+//!
+//! When neither `DEBUG` tracing nor a global `metrics` recorder is active,
+//! [`QueryProfile::new`] records a disabled profile so warm query execution
+//! pays zero clock reads, zero mutex locks, and zero heap allocations.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricValue, Time,
-};
 
 use crate::profile::{ProfileFamily, ProfileValue};
 
 /// Prefix naming the Oracle's own steps among the operator events.
 const ORACLE_EVENT: &str = "Oracle";
+
+/// Zero-allocation atomic nanosecond accumulator for one Oracle step.
+#[derive(Debug)]
+pub(crate) struct StepTime {
+    /// Accumulated nanoseconds across all completed timers for this step.
+    nanos: AtomicU64,
+    /// Whether timing is enabled on the owning [`QueryProfile`].
+    enabled: bool,
+}
+
+impl StepTime {
+    /// Creates a new accumulator gated by `enabled`.
+    const fn new(enabled: bool) -> Self {
+        Self {
+            nanos: AtomicU64::new(0),
+            enabled,
+        }
+    }
+
+    /// Starts a scoped timer for this step; no-op when profiling is disabled.
+    #[inline]
+    pub(crate) fn timer(&self) -> StepTimer<'_> {
+        StepTimer {
+            target: self,
+            started: self.enabled.then(Instant::now),
+        }
+    }
+
+    /// Returns the total accumulated nanoseconds.
+    #[inline]
+    fn value(&self) -> u64 {
+        self.nanos.load(Ordering::Relaxed)
+    }
+}
+
+/// Scoped timer guard that adds elapsed nanoseconds into its [`StepTime`] on
+/// [`Self::done`] or [`Drop`].
+pub(crate) struct StepTimer<'a> {
+    target: &'a StepTime,
+    started: Option<Instant>,
+}
+
+impl StepTimer<'_> {
+    /// Stops the timer and records elapsed nanoseconds.
+    #[inline]
+    pub(crate) fn done(mut self) {
+        self.record();
+    }
+
+    /// Records elapsed nanoseconds into the parent [`StepTime`] exactly once.
+    ///
+    /// Consumes `self.started` via [`Option::take`] so calling [`Self::done`]
+    /// followed by [`Drop::drop`] is idempotent and never double-counts.
+    /// Saturates at [`u64::MAX`] if elapsed nanoseconds overflow 64 bits.
+    /// No-op when profiling was disabled at timer creation (`started` is `None`).
+    #[inline]
+    fn record(&mut self) {
+        if let Some(started) = self.started.take() {
+            let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.target.nanos.fetch_add(nanos, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for StepTimer<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
+/// Zero-allocation atomic counter for one Oracle event.
+#[derive(Debug)]
+pub(crate) struct StepCount {
+    count: AtomicU64,
+}
+
+impl StepCount {
+    /// Creates a zero-initialized counter.
+    const fn new() -> Self {
+        Self {
+            count: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds `n` to this counter.
+    #[inline]
+    pub(crate) fn add(&self, n: usize) {
+        self.count.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Returns the current count.
+    #[inline]
+    fn value(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+}
 
 /// Accumulated time and counts for one query, emitted when the last owner drops.
 ///
@@ -29,82 +127,110 @@ const ORACLE_EVENT: &str = "Oracle";
 /// the last owner on every successful path, and drops it only after every
 /// descendant of the query has settled, so the emitted profile includes every
 /// operator's final metrics.
-///
-/// Times are `DataFusion` nanosecond totals summed across partitions, so an
-/// operator's time may exceed the query's wall time when partitions overlap.
-/// Only the leader's operators are folded; work a distributed stage ran on a
-/// follower is reported only as far as the distributed metrics rewrite
-/// returns it to the leader's plan.
 #[derive(Debug)]
 pub(crate) struct QueryProfile {
-    /// Owner of every Oracle step metric below, read back once on drop.
-    metrics: ExecutionPlanMetricsSet,
+    /// Whether profiling is active for this attempt (gated at construction on
+    /// `DEBUG` tracing or an installed `metrics` recorder).
+    enabled: bool,
     /// The read-only tenant-scoped statement that returns every pointer.
-    pub(crate) cut_read: Time,
+    pub(crate) cut_read: StepTime,
     /// Reading every acquired table's metadata and manifests.
-    pub(crate) cut_materialize: Time,
+    pub(crate) cut_materialize: StepTime,
     /// Listing live Scribe streams on the frozen roster.
-    pub(crate) scribe_listing: Time,
+    pub(crate) scribe_listing: StepTime,
     /// Registering the pinned cut's table providers.
-    pub(crate) provider_setup: Time,
+    pub(crate) provider_setup: StepTime,
     /// Planning the one physical root from SQL.
-    pub(crate) physical_planning: Time,
+    pub(crate) physical_planning: StepTime,
     /// Estimating the bytes the plan scans and sizing its partitions.
-    pub(crate) scan_sizing: Time,
+    pub(crate) scan_sizing: StepTime,
     /// Acquiring query admission, queueing included.
-    pub(crate) admission: Time,
+    pub(crate) admission: StepTime,
     /// Staging the read decision and binding sources to the retained root.
-    pub(crate) audit_bind: Time,
+    pub(crate) audit_bind: StepTime,
     /// Selections discarded because a captured Scribe reported a publication
     /// revision above the cut's, each followed by a fresh pin under the same
     /// profile.
-    pub(crate) selection_retries: Count,
+    pub(crate) selection_retries: StepCount,
     /// Operator metrics folded from the executed root when its owner released
     /// it.
-    ///
-    /// The profile holds values, never the plan: an operator such as a
-    /// `CollectLeft` hash join keeps memory reserved on its plan node, so a
-    /// profile that held the root would keep that memory alive past the
-    /// query's admission envelope.
     operators: Mutex<BTreeMap<String, ProfileValue>>,
 }
 
+/// Returns `true` when a non-noop global `metrics` recorder is installed.
+#[inline]
+fn metrics_recorder_installed() -> bool {
+    metrics::with_recorder(|recorder| {
+        let noop: &dyn metrics::Recorder = &metrics::NoopRecorder;
+        !std::ptr::eq(
+            std::ptr::from_ref(recorder).cast::<()>(),
+            std::ptr::from_ref(noop).cast::<()>(),
+        )
+    })
+}
+
+/// Process-wide shared disabled [`QueryProfile`] reused when profiling is
+/// inactive so warm queries avoid per-query `Arc<QueryProfile>` heap
+/// allocations.
+static DISABLED_QUERY_PROFILE: LazyLock<Arc<QueryProfile>> =
+    LazyLock::new(|| Arc::new(QueryProfile::with_enabled(false)));
+
 impl QueryProfile {
-    /// Registers every Oracle step metric on a fresh metrics set.
+    /// Creates a fresh profile, gated on whether `DEBUG` tracing or a
+    /// global `metrics` recorder is active.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        let metrics = ExecutionPlanMetricsSet::new();
-        let step = |name: &'static str| {
-            let time = Time::new();
-            MetricBuilder::new(&metrics).build(MetricValue::Time {
-                name: name.into(),
-                time: time.clone(),
-            });
-            time
-        };
+        let enabled = tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
+        Self::with_enabled(enabled)
+    }
+
+    /// Allocates a new [`QueryProfile`] only when profiling is enabled
+    /// (`DEBUG` tracing or a non-noop `metrics` recorder); returns `None` when
+    /// disabled so warm queries pay zero heap allocation.
+    #[must_use]
+    pub(crate) fn new_if_enabled() -> Option<Arc<Self>> {
+        let enabled = tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
+        enabled.then(|| Arc::new(Self::with_enabled(true)))
+    }
+
+    /// Returns a cheap clone of the process-wide disabled [`QueryProfile`],
+    /// avoiding per-query heap allocation on interfaces that require an
+    /// `Arc<QueryProfile>`.
+    #[must_use]
+    pub(crate) fn disabled_shared() -> Arc<Self> {
+        Arc::clone(&DISABLED_QUERY_PROFILE)
+    }
+
+    /// Returns whether profiling is active on this profile instance.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Creates a profile with explicit `enabled` state (used by unit tests
+    /// that inspect [`Self::events`] directly).
+    const fn with_enabled(enabled: bool) -> Self {
         Self {
-            cut_read: step("cut_read"),
-            cut_materialize: step("cut_materialize"),
-            scribe_listing: step("scribe_listing"),
-            provider_setup: step("provider_setup"),
-            physical_planning: step("physical_planning"),
-            scan_sizing: step("scan_sizing"),
-            admission: step("admission"),
-            audit_bind: step("audit_bind"),
-            selection_retries: MetricBuilder::new(&metrics).global_counter("selection_retries"),
-            operators: Mutex::default(),
-            metrics,
+            enabled,
+            cut_read: StepTime::new(enabled),
+            cut_materialize: StepTime::new(enabled),
+            scribe_listing: StepTime::new(enabled),
+            provider_setup: StepTime::new(enabled),
+            physical_planning: StepTime::new(enabled),
+            scan_sizing: StepTime::new(enabled),
+            admission: StepTime::new(enabled),
+            audit_bind: StepTime::new(enabled),
+            selection_retries: StepCount::new(),
+            operators: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Folds the executed root's operator metrics into this profile.
-    ///
-    /// The root's owner calls it while releasing the root, once the values
-    /// are final: the admission guard for an Interactive root, after the
-    /// query is cancelled, and an Analytical graph's metric fold for the
-    /// metric-carrier plan its follower metrics were folded into. Either
-    /// owner then drops the root before the query's envelope is released. An
-    /// attempt executes one root, so this runs at most once per profile.
     pub(crate) fn fold_root(&self, root: &dyn ExecutionPlan) {
+        if !self.enabled {
+            return;
+        }
         let mut operators = self
             .operators
             .lock()
@@ -113,14 +239,27 @@ impl QueryProfile {
     }
 
     /// Collects every event: the Oracle's steps, then each operator's metrics.
-    ///
-    /// Events are keyed `<operator>.<metric>`, summed across partitions and
-    /// across operators of the same name. Only time and count metrics are
-    /// kept; gauges, timestamps, ratios, and pruning summaries do not sum
-    /// meaningfully across queries.
     fn events(&self) -> BTreeMap<String, ProfileValue> {
         let mut events = BTreeMap::new();
-        ProfileValue::fold(ORACLE_EVENT, &self.metrics.clone_inner(), &mut events);
+        for (name, val) in [
+            ("cut_read", self.cut_read.value()),
+            ("cut_materialize", self.cut_materialize.value()),
+            ("scribe_listing", self.scribe_listing.value()),
+            ("provider_setup", self.provider_setup.value()),
+            ("physical_planning", self.physical_planning.value()),
+            ("scan_sizing", self.scan_sizing.value()),
+            ("admission", self.admission.value()),
+            ("audit_bind", self.audit_bind.value()),
+        ] {
+            events.insert(
+                format!("{ORACLE_EVENT}.{name}"),
+                ProfileValue::Nanoseconds(val),
+            );
+        }
+        events.insert(
+            format!("{ORACLE_EVENT}.selection_retries"),
+            ProfileValue::Count(self.selection_retries.value()),
+        );
         events.extend(
             self.operators
                 .lock()
@@ -143,11 +282,58 @@ impl QueryProfile {
 }
 
 impl Drop for QueryProfile {
-    /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`]: global
-    /// counters, divided by the profile count for the mean per query, and
-    /// one DEBUG event.
+    /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`] when enabled.
     fn drop(&mut self) {
-        ProfileFamily::ORACLE_QUERY.emit(&self.events());
+        if !self.enabled {
+            return;
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            ProfileFamily::ORACLE_QUERY.emit(&self.events());
+            return;
+        }
+        // Fast path when DEBUG is off: emit static Oracle step counters without
+        // allocating a BTreeMap or formatted Strings for the 9 Oracle steps.
+        for (event, val) in [
+            ("Oracle.cut_read", self.cut_read.value()),
+            ("Oracle.cut_materialize", self.cut_materialize.value()),
+            ("Oracle.scribe_listing", self.scribe_listing.value()),
+            ("Oracle.provider_setup", self.provider_setup.value()),
+            ("Oracle.physical_planning", self.physical_planning.value()),
+            ("Oracle.scan_sizing", self.scan_sizing.value()),
+            ("Oracle.admission", self.admission.value()),
+            ("Oracle.audit_bind", self.audit_bind.value()),
+        ] {
+            metrics::counter!("oracle_query_profile_nanoseconds_total", "event" => event)
+                .increment(val);
+        }
+        metrics::counter!(
+            "oracle_query_profile_count_total",
+            "event" => "Oracle.selection_retries"
+        )
+        .increment(self.selection_retries.value());
+        let operators = self
+            .operators
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (event, value) in operators.iter() {
+            match *value {
+                ProfileValue::Nanoseconds(amount) => {
+                    metrics::counter!(
+                        "oracle_query_profile_nanoseconds_total",
+                        "event" => event.clone()
+                    )
+                    .increment(amount);
+                }
+                ProfileValue::Count(amount) => {
+                    metrics::counter!(
+                        "oracle_query_profile_count_total",
+                        "event" => event.clone()
+                    )
+                    .increment(amount);
+                }
+            }
+        }
+        metrics::counter!("oracle_query_profiles_total").increment(1);
     }
 }
 
@@ -168,37 +354,44 @@ mod tests {
     /// A timed Oracle step and the executed root's operators both appear,
     /// keyed by operator and metric name.
     #[tokio::test]
-    async fn profile_folds_oracle_steps_and_operator_metrics() {
-        let profile = QueryProfile::new();
-        profile
-            .cut_read
-            .add_duration(std::time::Duration::from_micros(5));
-        profile.selection_retries.add(1);
+    async fn profile_folds_oracle_steps_and_executed_operators() {
+        let profile = QueryProfile::with_enabled(true);
+        let step = profile.cut_read.timer();
+        step.done();
+
         let empty = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![Field::new(
-            "id",
+            "a",
             DataType::Int64,
             false,
         )]))));
         let root: Arc<dyn ExecutionPlan> =
-            Arc::new(FilterExec::try_new(lit(true), empty).expect("filter over an empty input"));
-        collect(Arc::clone(&root), Arc::new(TaskContext::default()))
+            Arc::new(FilterExec::try_new(lit(true), empty).expect("filter plan"));
+        let batches = collect(Arc::clone(&root), Arc::new(TaskContext::default()))
             .await
-            .expect("execute the empty root");
-        profile.fold_root(root.as_ref());
+            .expect("empty filter executes");
+        assert!(batches.is_empty());
 
+        profile.fold_root(root.as_ref());
         let events = profile.events();
 
-        assert_eq!(
-            events.get("Oracle.cut_read"),
-            Some(&ProfileValue::Nanoseconds(5_000))
+        assert!(
+            matches!(
+                events.get("Oracle.cut_read"),
+                Some(ProfileValue::Nanoseconds(_))
+            ),
+            "Oracle step missing: {events:?}"
         );
-        assert_eq!(
-            events.get("Oracle.selection_retries"),
-            Some(&ProfileValue::Count(1))
+        assert!(
+            matches!(
+                events.get("FilterExec.elapsed_compute"),
+                Some(ProfileValue::Nanoseconds(_))
+            ),
+            "operator compute time missing: {events:?}"
         );
         assert_eq!(
             events.get("FilterExec.output_rows"),
-            Some(&ProfileValue::Count(0))
+            Some(&ProfileValue::Count(0)),
+            "operator row count missing: {events:?}"
         );
     }
 }

@@ -211,10 +211,13 @@ and `table_version` on admission, refusing a stale `expected_table_version`
 with `WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT`, and recheck both before
 every commit attempt so only unchanged-definition data commits may rebase.
 Bulk writes honor the pinned definition's field IDs, partition spec
-`(spec_id, time_partition, extra_dims)`, and Bloom settings; tables declaring
-non-empty `sort_keys` are rejected with
-`WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY` rather than silently
-writing unsorted files under a sorted table's `sort_order_id`.
+`(spec_id, time_partition, extra_dims)`, custom `time_column`, Bloom settings,
+and declared `sort_keys`, verifying already-sorted streams in `O(N)` or sorting
+unsorted streams with bounded memory to emit globally disjoint sorted Vortex
+files stamped with the pinned Iceberg `sort_order_id`. New Vortex writes target
+immutable edition `WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats
+and two-layer disk compression) while keeping `WYRD_2026_11_0` frozen for
+backward reads.
 
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.

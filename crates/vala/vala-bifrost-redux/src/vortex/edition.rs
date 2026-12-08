@@ -44,8 +44,13 @@ pub static FAMILY: EditionFamily = EditionFamily {
 so a Vortex upgrade cannot change how stored evidence decodes.",
 };
 
-/// The November 2026 `wyrd` edition.
+/// The November 2026 `wyrd` edition (frozen for backward reads).
 pub const WYRD_2026_11_0: EditionId = EditionId::new("wyrd", 2026, 11, 0);
+
+/// The December 2026 `wyrd` edition: adds `vortex.sum_v2` and exact
+/// `vortex.sum_i128` granule and file integer sum statistics alongside
+/// [`WYRD_2026_11_0`]'s frozen layouts.
+pub const WYRD_2026_12_0: EditionId = EditionId::new("wyrd", 2026, 12, 0);
 
 /// The components that [`WYRD_2026_11_0`] adds to the `wyrd` family. Upstream's own `vortex.list`
 /// layout and `vortex.uncompressed_size_in_bytes` aggregate join it too, so the writer decomposes
@@ -65,6 +70,20 @@ pub static DECLARATION: EditionDeclaration = EditionDeclaration {
         EditionMember::aggregate(&"vortex.bounded_max_v2"),
         EditionMember::aggregate(&"vortex.bounded_min_v2"),
         EditionMember::aggregate(&"vortex.uncompressed_size_in_bytes"),
+    ],
+};
+
+/// The components that [`WYRD_2026_12_0`] adds to the `wyrd` family on top of
+/// [`WYRD_2026_11_0`].
+pub static DECLARATION_2026_12_0: EditionDeclaration = EditionDeclaration {
+    edition: Edition {
+        id: WYRD_2026_12_0,
+        immutable: true,
+        min_library_version: None,
+    },
+    added: &[
+        EditionMember::aggregate(&"vortex.sum_v2"),
+        EditionMember::aggregate(&"vortex.sum_i128"),
     ],
 };
 
@@ -92,7 +111,11 @@ pub fn initialize(session: &VortexSession) -> VortexResult<()> {
     if session.editions().find(&WYRD_2026_11_0).is_none() {
         session.register_edition(&DECLARATION)?;
     }
-    session.enable_edition(WYRD_2026_11_0)
+    if session.editions().find(&WYRD_2026_12_0).is_none() {
+        session.register_edition(&DECLARATION_2026_12_0)?;
+    }
+    session.enable_edition(WYRD_2026_11_0)?;
+    session.enable_edition(WYRD_2026_12_0)
 }
 
 /// One column that gets per-zone Bloom filters.

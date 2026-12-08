@@ -69,6 +69,9 @@ Every implementor, researcher, and reviewer must enforce all eight rules:
    discarding an optimization that underperformed or regressed, run a targeted
    CPU profile and independent diagnosis to confirm whether the idea itself is
    falsified or merely suffered a wiring/sizing bug.
+9. **Repository build & benchmark discipline:** **NEVER set `CARGO_TARGET_DIR`**
+   and **only run benchmarks through repository `mise` commands** (never invoke
+   benchmark scripts or ad hoc `cargo build` commands directly).
 
 ---
 
@@ -86,7 +89,11 @@ No experiment advances to the next stage until all applicable gates pass:
    queries on `debug` and confirm the new fast-path symbols appear in the top
    frames **before** building `dist`.
 4. **Gate 3 — Independent Code Review & Remediation:** Independent read-only
-   Codex review; resolve all findings and re-verify Gates 1–2.
+   Codex review (using the owning repo's review skill) **fed the Gate 2b
+   `samply` CPU profile summary/top frames** alongside the diff, auditing
+   correctness, multi-tenant isolation, memory accounting, overengineering,
+   invented complexity, and added bottlenecks; resolve all findings and
+   re-verify Gates 1–2.
 5. **Gate 4a & 4b — Quiet-Host Full-Scale `dist` Run + Profile Slicing &
    Logging:** Commit locally first (no attribution footers; never push unless
    asked), confirm quiet host, run full-scale `--verify` benchmark, slice

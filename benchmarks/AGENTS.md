@@ -13,13 +13,19 @@ whoever runs it.
   `--profile [cpu|heap|both]`, `--allow-dirty`, and Gateway's `--pace`.
   Run L2 through `mise run bench:l2:<engine>` with its documented flags
   (`--steps`, `--profile`, `--smoke`, `--allow-dirty`).
+  Run ClickBench through `mise run benchmark:bifrost:clickbench -- <flags>`
+  (which owns `bench:build` and the `16 vCPU / 32 GiB` pod limits).
 - Use the L1 vocabulary: a **case** is one declared workload, fixture and
   load; a **sweep** is one category invocation over selected cases; a
   **phase** is part of a case's lifecycle; a **window** is one measured
   admission interval. Find a selector with `--list-cases` before naming it.
-- NEVER start a run by invoking `capacity` or `wyrd-server` directly, copy
-  binaries into scratch directories, or wrap a run in your own script or
-  loop. The `capacity report`, `capacity compare` and `capacity profile`
+- NEVER start a run by invoking `capacity`, `wyrd-server`, or
+  `benchmarks/clickbench/benchmark.sh` directly in local dev, set
+  `CARGO_TARGET_DIR` manually, run ad hoc `cargo build --profile dist`, copy
+  binaries into scratch directories, or wrap a run in your own script or loop.
+  (`benchmark.sh` defaults to `WYRD_USE_NATIVE_RESOURCES=1` for standalone
+  AWS hosts and skips `bench:build`.) The `capacity report`, `capacity compare`
+  and `capacity profile`
   readers are the only direct invocations. Each case's warmup, windows
   and phase allowances, and the order of a sweep, come from the plan.
 - To compare builds, run the same task with the same flags in a worktree

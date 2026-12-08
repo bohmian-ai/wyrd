@@ -610,6 +610,12 @@ depends = ["bench:build"]
 env = { WYRD_SERVER_BIN = "target/profiling/dist/wyrd-server", WYRD_CAPACITY_BIN = "target/profiling/dist/capacity", WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
 run = "benchmarks/clickbench/benchmark.sh"
 
+[tasks."benchmark:bifrost:clickbench:32c64g"]
+description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on a 32 vCPU / 64 GiB dist-profile wyrd-server pod (emulating c6a.8xlarge). Shares bench:build and accepts the exact same flags as benchmark:bifrost:clickbench (e.g., `-- --reuse-state <dir> --runs 3 --allow-dirty`). Opt-in benchmark; part of no gate, CI or verify lane."
+depends = ["bench:build"]
+env = { WYRD_SERVER_BIN = "target/profiling/dist/wyrd-server", WYRD_CAPACITY_BIN = "target/profiling/dist/capacity", WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
+run = "benchmarks/clickbench/benchmark.sh"
+
 [tasks."test:benchmark:l1"]
 description = "Harness lane for the L1 sweep path: one smoke-scale case per category (Bifrost reads, Bifrost writes, Verification, Gateway) runs through the real supervisor, PostgreSQL wrapper and records, and each must be VALID, keep its case record and summary row, and leave no Compose resource or storage behind; the four run one at a time, each case with its own fresh PostgreSQL project. Checks the workflow, never performance; needs Docker and is part of no gate or CI lane."
 depends = ["bench:build"]

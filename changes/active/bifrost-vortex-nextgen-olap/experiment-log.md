@@ -468,3 +468,61 @@
   4. Real `vortex-file` / `BifrostVortexWriter` integration tests (never `TestSegments`-only) and Gate 2a/2b mini-bench profile evidence attached to every Gate 3 Codex review are now mandatory.
 - **Artifacts:** `results/E2a/{result.json,summary.md}`, `results/ledger.jsonl`, saved state `clickbench-state-100-e2a`.
 - **Next:** **`E2b`** (Automatic adaptive trigram bitmaps on `Utf8` `SortedDict` with incremental `MemoryPool` charging, early abandonment, `2%` cap, and V1/V2 `LIKE`/`NOT LIKE` pruning + block-selective eval, followed by L1 Checkpoint #1 `benchmark:l1:bifrost-writes`).
+
+---
+
+## `E2b / E3` (`SortedDict` + `VTRG` Trigram Bloom) — FALSIFIED & Archived
+
+- **Status:** **FALSIFIED & DROPPED** (archived on local branch `archive/e2-e3-sorted-dict` in both `wyrd-vortex` and `vortex`; superseded by `revision-plan.md`).
+- **Measured 100M ClickBench (`20261207t205822532z`, `clickbench-state-100-e3`, `tuned = false`, 43/43 `--verify` PASS):**
+  - **Load time:** `143.89 s` (exceeded `<= 120 s` cap)
+  - **Live == Total Disk:** `11.02 GiB` (`6` files, `0 B` dead)
+  - **Best-Hot (43/43):** **`30.62 s`** (Cold `35.01 s` — **`5.14×` slower** than `R3-Baseline` `5.96 s`, 37/43 queries slower)
+- **Root-Cause Findings (Independent Diagnostician `9ad8fcab`, proven on disk):**
+  1. `URL` aborted on F0/F1 (`28` dicts + `429` flat uncompressed fallback chunks).
+  2. `Referer` shattered into `39` rolling dicts (`1,028 MiB` Zstd-3).
+  3. Zstd-3 decode on every hot query without cross-query decoded caching dominated CPU.
+  4. Integer `SortedDict` caused `+550 ms` double-gather regression on numeric columns.
+
+---
+
+## `Stage P` — Clean Pivot Back Onto `E1.5`
+
+- **Status:** **COMPLETE** (`wyrd-vortex@dcce51519`, `vortex@06d826792`, `datafusion@95ef4d645` staged for `E4a`).
+- **Scope:** Reset `vortex` cleanly to `e89ccbbbb` (zero `SortedDict`), cherry-picked only single-flight `ScanCache` + 0-col `ProjectionPlanner` + public `vortex_datafusion::{row_index, is_row_index_expr}` (`312/312` `vortex-scan` + `1,263/1,263` `vortex-datafusion` tests PASS). Reset `wyrd-vortex` cleanly to `E1.5` (`a045ff9b9c`), preserved `revision-plan.md`, `plan.md`, `experiment-log.md`, `results/E2a/`, `results/ledger.jsonl`, cherry-picked `verify:bifrost` speedups (`09184f568`), and restored `WYRD_BENCH_PORT` (`dcce51519`).
+
+---
+
+## `E2-Rev1 / E2-Rev2 / E2-Rev3` — `SharedOnPairParsers` + `8 MiB` Dict Cap Trials (FALSIFIED)
+
+- **`E2-Rev1` (`00b2c4387`, `20261207t223312552z`):** Restored `SharedOnPairParsers` + `VORTEX_DICT_MAX_BYTES = 8 MiB`, ported `VortexTopKScanExec` (with `BinaryHeap` `MemoryPool` accounting), pinned `vortex@06d826792` + per-file `ScanCache`.
+  - **100M Result:** Load `81.19 s`, Disk `12.62 GiB`, Best-Hot `8.82 s` (`43/43 --verify` PASS).
+  - **Failure Cause:** `DictStrategy`'s 65K-row probe compared `SharedOnPairCompressor` on `Dict` values against `FSST` on flat fallback, causing false-aborts (`591` flat `URL` chunks + `188` flat `Referer` chunks; `Q33/Q34 = 1,494 ms`). Also `VortexTopKScanExec` regressed narrow 1-col `Q24–Q26` by `+446 ms` due to 2-phase late-mat + per-row `Vec<u8>` alloc.
+- **`E2-Rev2` (`4359fb369`, `20261207t231350741z`):** Wired `probe_compressor` (`force_onpair=true`) + `fallback_compressor` (`force_onpair=false`) (`0` flat chunks) and added `VortexTopKScanExec` wide-projection gate (`output_col_count > sort_cols + 1`) + zero-alloc borrowed compare (`Q24: 27 ms`, `Q25: 92 ms`, `Q26: 63 ms`).
+  - **100M Result:** Load `78.46 s`, Disk `13.18 GiB` (8 files), Best-Hot `7.67 s` (`43/43 --verify` PASS).
+  - **Failure Cause:** Single-batch `SharedOnPairParsers` training overfit `hits_0.parquet` (1 website), causing F1–F7 URLs to expand `2.2×` (`115.8 B/URL` vs `53.0 B/URL` in `v4b`; `Q20–Q23 = 1,528 ms`).
+- **`E2-Rev3` (`57448e8f8`, `20261208t000545233z` + 100M `samply` `20261208t000959276z`):** Added 32-batch / `64 MiB` strided pre-training window in `bulk/writer.rs` + 8-way concurrent Parquet reader in `clickbench.rs`.
+  - **100M Result:** Load **`83.25 s`**, Disk **`13.51 GiB`** (8 files, `0 B` dead — FAIL vs `<= 12.2 GiB`), Best-Hot **`6.86 s`** (Cold `11.59 s`, `43/43 --verify` PASS — FAIL vs `5.96 s` baseline). `Q20–Q23` dropped `2.6×` (`1,528 → 584 ms`), `Q27: 163.9 ms`, `Q36–Q42: 7.7–13.6 ms`, but `Q33: 712.3 ms (+233 ms)`, `Q34: 714.8 ms (+247 ms)`, `Q28: 756.8 ms (+122 ms)`, `Q39: 138.4 ms (+59 ms)`, `Q09: 361.5 ms (+42 ms)`.
+- **Joint Agreed Root-Cause Diagnosis (Codex Diagnostician + Gemini Neon Diagnostician, 100% consensus):**
+  1. `R4` (`8552f767a2`) regressions were **already fixed** in `f45e3f7f5a` (`R4.6`, ancestor of HEAD).
+  2. **Storage/Executor Coupling:** `SharedOnPairCompressor` unconditionally overrode BtrBlocks cost-based local codecs (accepting OnPair up to 25% larger than FSST), bloating disk by **`+1.92 GiB`** vs `E1.5` (`11.59 → 13.51 GiB`), 100% in 4 columns (`URL +785 MiB` to `2,649 MiB`, `OriginalURL +501 MiB`, `Referer +476 MiB`, `Title +110 MiB`).
+  3. **Cache Overflow & Dict Size:** Unpacked `URL` (`~3.2–3.5 GiB`) overflowed the `3 GiB` 32-shard `DecodedOnPairCache`, causing repeated `CompressedOnPairDict::try_new` (`9.50%` of 100M `samply` profile) and `fastlanes::unpack_width_u16::w11/w12` (`6.96%`). `8 MiB` (`65,535`-entry) dicts widened `PendingDictPreAgg::flush_into` to `17.33%` inclusive.
+  4. **Client Interleaving Rejected:** 8-way interleaving in `clickbench.rs` added `+330 MiB` (`URL +201 MiB`, `OriginalURL +202 MiB`), hurt `Q09`/`Q39` locality, and is not viable for ordinary sequential streams.
+  5. **Approved `E2-Rev4` Fix:** Revert 8-way interleaving in `clickbench.rs`; restore `VORTEX_DICT_MAX_BYTES = 2 << 20` and remove `SharedOnPairParsers` + pretrain window from `bulk/writer.rs` (restoring `E1.5`'s `11.59 GiB`, `~85–88 s` load, and `Q20–Q23 ~339 ms`); cache canonical decoded `Arc<VarBinViewArray>` dictionaries in `DecodedOnPairCache` (tenant-isolated `StorageOrigin` key + explicit representation tag, full payload+views `MetadataReservation` accounting, `4.5 GiB` ceiling bounded by `data_cache_bytes`) and fast-skip retroactive `redecode_dirty_workers`. Validate first on existing `clickbench-state-100-e15`, then fresh 100M `dist`.
+
+---
+
+## `E2-Rev4` — Decoupled `DecodedOnPairCache` + Local `2 MiB` Cost-Based Codecs + Strictly Sequential Load (`KEPT`)
+
+- **Status:** **KEPT** (Codex Gate 3 `PASS`, `43/43 --verify` PASS on fresh 100M load, `clickbench-state-100-e2rev4`, archived in `results/E2-Rev/`).
+- **Measured 100M ClickBench via `mise run benchmark:bifrost:clickbench` (`16 vCPU / 32 GiB`, `20261208t021853021z`, `tuned = false`, 43/43 `--verify` PASS):**
+  - **Load time:** **`83.32 s`** (`1,200,119 rows/s`, `6.8×` faster than `R3-Baseline` `563.89 s`)
+  - **Live Vortex == Total Disk:** **`10.73 GiB`** (`11,518,458,675 B`, **7 optimal files, `0 B` dead** — `-0.86 GiB` vs `E1.5` `11.59 GiB`, `-1.91 GiB` vs `v4b` live `12.64 GiB`, `-13.01 GiB` vs `v4b` total `23.74 GiB`, already below `E4b`'s `<= 11.5 GiB` goal!)
+  - **Cold total (43/43):** **`10.84 s`** (geomean `97.4 ms` — beats `R3-Baseline` `11.03 s`)
+  - **Best-Hot total (43/43):** **`6.30 s`** (geomean **`55.3 ms`** — **beats `R3-Baseline` `59.0 ms` by `-6.3%`**! `Q28: 606.1 ms`, `Q09: 302.0 ms`, `Q32: 604.3 ms`, `Q33: 749.6 ms`, `Q34: 718.6 ms`)
+- **Measured 100M Tier-2 Scaling (`mise run benchmark:bifrost:clickbench:32c64g`, `32 vCPU / 64 GiB`, `20261208t022256014z`):**
+  - **Cold total:** **`9.79 s`**; **Best-Hot:** **`6.29 s`** (geomean **`55.6 ms`**)
+  - **`Q33: 556.5 ms`** (`-193 ms` vs `16c/32g`) and **`Q34: 550.3 ms`** (`-168 ms` vs `16c/32g`) prove `-361 ms` immediate headroom on `16c/32g` by decoupling `DecodedOnPairCache` ceiling from `data_cache_bytes` (`3.875 → 4.5 GiB`) in `E4a`.
+  - **`Q09: 302 → 460 ms (+158 ms)`** and **`Q32: 604 → 761 ms (+156 ms)`** isolate the exact `16c → 32c` scaling bottlenecks (per-worker allocator churn & Phase 1→2 fan-in) targeted in `E4a`/`E4b`.
+- **Artifacts:** `results/E2-Rev/{result.json,summary.md,result-32c64g.json,summary-32c64g.md}`, `results/ledger.jsonl`, saved state `clickbench-state-100-e2rev4`.
+- **Next:** **`E4a`** (`<= 4.0 s` Best-Hot: decouple `DecodedOnPairCache` cap on 32 GiB pods to `4.5 GiB`, pin `datafusion@95ef4d645` for `Q29`/`Q35`, worker-scratch FastLanes decode eliminating `mi_page_free_list_extend`, fast `OnPair` `octet_length` for `Q27`, SIMD `memmem` `LIKE` over cached dicts for `Q20–Q23`, and begin eliminating `16c → 32c` allocator churn).

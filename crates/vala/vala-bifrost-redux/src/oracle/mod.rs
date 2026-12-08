@@ -138,7 +138,9 @@ pub use query_stream::{
 use query_stream::{QueryStreamInput, RunningQueryTerminalOwner};
 pub use running::{RunningQueryEntry, RunningQueryRegistry, RunningQuerySettlement};
 
-pub use tail_discovery::{DiscoveredTail, DiscoveredTailRoute, TailStreamDiscovery};
+pub use tail_discovery::{
+    DiscoveredTail, DiscoveredTailRoute, PersistedOnlyEpoch, TailStreamDiscovery,
+};
 
 /// Default maximum SQL request size accepted by the synchronous query floor.
 pub const DEFAULT_MAX_SQL_BYTES: usize = 64 * 1024;
@@ -1086,6 +1088,9 @@ pub struct PlannedSqlCut {
     local_ratio: f64,
     /// This attempt's execution profile, shared with the returned stream.
     profile: Arc<profile::QueryProfile>,
+    /// Precomputed permission digest scoped to `cuts`, reused across audit,
+    /// live dispatch, and analytical attempt contexts.
+    permission_digest: QueryAuditDigest,
 }
 
 /// Borrowed inputs for staging the read decision and binding its sources.
@@ -1097,6 +1102,8 @@ struct CutAuditInput<'a> {
     request: &'a BifrostQueryRequest,
     /// Pinned tables being authorized.
     cuts: &'a [PinnedSealedTable],
+    /// Precomputed permission digest scoped to `cuts`.
+    permission_digest: &'a QueryAuditDigest,
     /// Server-derived query class.
     query_class: QueryClass,
     /// Oracle participants frozen for the attempt, leader included.
@@ -1179,6 +1186,10 @@ pub struct Oracle {
     resources: OracleResources,
     /// Query-scoped live Scribe discovery owner.
     tail_discovery: Option<Arc<dyn TailStreamDiscovery>>,
+    /// Per-table epoch-valid persisted-only proofs allowing warm persisted-only
+    /// queries to skip `discover_live_routes` safely across single-node and
+    /// distributed deployments.
+    persisted_only_proofs: tail_discovery::PersistedOnlyProofCache,
     /// Test-tier one-shot refusal armed immediately before the distributed build.
     ///
     /// Selection has two distinct pre-selection refusals that both fall back to
@@ -1541,6 +1552,7 @@ impl Oracle {
             vala: config.vala,
             resources: config.memory.resources,
             tail_discovery: config.tail_discovery,
+            persisted_only_proofs: tail_discovery::PersistedOnlyProofCache::default(),
             #[cfg(feature = "test-support")]
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
@@ -1853,6 +1865,8 @@ impl Oracle {
                 .map_err(|_| BifrostError::QueryExecutionFailed)?,
         );
         let snapshot = self.cluster.snapshot();
+        let profile = profile::QueryProfile::new_if_enabled()
+            .unwrap_or_else(profile::QueryProfile::disabled_shared);
         let planned = self
             .planner
             .pin_cut(
@@ -1860,7 +1874,7 @@ impl Oracle {
                 (statement, &tables),
                 deadline,
                 &self.catalog,
-                Arc::new(profile::QueryProfile::new()),
+                profile,
             )
             .await?;
         #[cfg(feature = "test-support")]
@@ -2034,7 +2048,7 @@ impl Oracle {
     /// Returns [`BifrostError::QueryExecutionFailed`] when a digest input is
     /// outside the bounded audit digest contract.
     fn candidate_attempt_context(
-        context: &AuthorizedQueryContext,
+        _context: &AuthorizedQueryContext,
         attempt_id: QueryId,
         planned: &PlannedSqlCut,
     ) -> Result<analytical::AnalyticalAttemptContext, BifrostError> {
@@ -2046,12 +2060,7 @@ impl Oracle {
             )?
             .as_str()
             .to_owned(),
-            permission_digest: scoped_permission_digest(
-                &context.permission,
-                &resolved_table_scopes(&planned.cuts),
-            )?
-            .as_str()
-            .to_owned(),
+            permission_digest: planned.permission_digest.as_str().to_owned(),
         })
     }
 
@@ -2196,7 +2205,7 @@ impl Oracle {
         let sources = PlannedSources {
             context: audit.context,
             query_class: audit.query_class,
-            cuts: audit.cuts,
+            permission_digest: audit.permission_digest,
             live_listing_lost: retained.live_listing_lost,
         };
         self.audit_read_decision(audit)?;
@@ -2263,6 +2272,7 @@ impl Oracle {
                 context,
                 request,
                 cuts: &planned.cuts,
+                permission_digest: &planned.permission_digest,
                 query_class,
                 oracle_count: participant_cut.oracles().len(),
                 deadline,
@@ -2303,7 +2313,10 @@ impl Oracle {
         }
         let settlement = AttemptSettlement::new(deadline, &participant_cut);
         let output = AttemptOutput::new(execution, admitted, running_query);
-        let profile = Arc::clone(&planned.profile);
+        let profile = planned
+            .profile
+            .is_enabled()
+            .then(|| Arc::clone(&planned.profile));
         settle_attempt_output(output, settlement, query_telemetry, profile).await
     }
 
@@ -2368,12 +2381,14 @@ impl Oracle {
                 let task = admitted.execution_task(config)?;
                 let scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
                 let schema = Explanation::schema(&root, analyze);
-                let batches = laned_execution(lanes, operation, || {
-                    let batches = Explanation::execute(&root, analyze, task)
-                        .map_err(|error| map_datafusion_error(&error))?;
-                    Ok(self.audit_tenant_refusal(context, batches))
-                })
-                .await?;
+                let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
+                let batches =
+                    laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
+                        let batches = Explanation::execute(&root, analyze, task)
+                            .map_err(|error| map_datafusion_error(&error))?;
+                        Ok(self.audit_tenant_refusal(context, batches))
+                    })
+                    .await?;
                 return Ok(CutExecution {
                     schema,
                     batches,
@@ -2408,7 +2423,8 @@ impl Oracle {
         }
         let mut scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
         let schema = Explanation::schema(&root, analyze);
-        let batches = laned_execution(lanes, operation, || {
+        let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
+        let batches = laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
             let batches = Explanation::execute(&root, analyze, leader.task_ctx())
                 .map_err(|error| map_datafusion_error(&error))?;
             Ok(self.audit_tenant_refusal(context, batches))
@@ -2502,7 +2518,7 @@ impl Oracle {
         let &PlannedSources {
             context,
             query_class,
-            cuts,
+            permission_digest,
             live_listing_lost,
         } = sources;
         let lock = config
@@ -2515,7 +2531,13 @@ impl Oracle {
                     cancellation: admitted.cancellation.clone(),
                     deadline: cut_deadline,
                 },
-                live: self.live_dispatch(context, query_class, admitted, cuts, deadline)?,
+                live: self.live_dispatch(
+                    context,
+                    query_class,
+                    admitted,
+                    permission_digest,
+                    deadline,
+                ),
                 degraded: Arc::new(std::sync::Mutex::new(Vec::new())),
             });
         if live_listing_lost {
@@ -2544,13 +2566,11 @@ impl Oracle {
         context: &AuthorizedQueryContext,
         query_class: QueryClass,
         admitted: &AdmittedQueryGuard,
-        cuts: &[PinnedSealedTable],
+        permission_digest: &QueryAuditDigest,
         deadline: Instant,
-    ) -> Result<Option<live::LiveDispatch>, BifrostError> {
-        let Some(dispatcher) = self.fragment_dispatcher.as_ref() else {
-            return Ok(None);
-        };
-        Ok(Some(live::LiveDispatch::new(
+    ) -> Option<live::LiveDispatch> {
+        let dispatcher = self.fragment_dispatcher.as_ref()?;
+        Some(live::LiveDispatch::new(
             Arc::clone(dispatcher),
             dispatcher::DispatchContext {
                 query_id: admitted.query_id,
@@ -2558,16 +2578,11 @@ impl Oracle {
                 leader_fence: admitted.leader.fencing_token,
                 tenant_id: context.data_tenant_id.as_uuid(),
                 query_class,
-                permission_digest: scoped_permission_digest(
-                    &context.permission,
-                    &resolved_table_scopes(cuts),
-                )?
-                .as_str()
-                .to_owned(),
+                permission_digest: permission_digest.as_str().to_owned(),
                 cancellation: admitted.cancellation.clone(),
                 deadline: tokio::time::Instant::from_std(deadline),
             },
-        )))
+        ))
     }
 
     /// Inserts one admitted query against the ingress-captured membership cut.
@@ -2655,6 +2670,7 @@ impl Oracle {
             input.context,
             &input.request.sql,
             input.cuts,
+            Some(input.permission_digest),
             input.query_class,
             input.oracle_count,
             input.deadline,
@@ -2985,14 +3001,70 @@ impl Oracle {
         if let Some(ref phys_key) = physical_cache_key
             && let Some(cached) = self.planner.get_physical_plan(phys_key)
         {
-            let cached_scans =
-                sizing::OracleScans::from_listing_scopes(cached.template.listing_scopes.clone());
-            let listing = planned.profile.scribe_listing.timer();
-            let live = self
-                .discover_live_routes(roster, cuts, &cached_scans, deadline)
-                .await?;
-            listing.done();
+            let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
+            let current_epoch = self
+                .tail_discovery
+                .as_ref()
+                .and_then(|discovery| discovery.persisted_only_epoch(roster.scribes()));
+            let current_cut_gen = self.catalog.cut_cache_generation();
+            let skip_live_discovery = match self.tail_discovery.as_ref() {
+                None => true,
+                Some(discovery) => {
+                    discovery.has_no_active_routes_fast(roster.scribes())
+                        || (self
+                            .catalog
+                            .all_tables_have_no_live_routes(context.data_tenant_id, &bindings)
+                            && current_epoch.is_some_and(|epoch| {
+                                current_cut_gen.is_some_and(|cut_gen| {
+                                    self.persisted_only_proofs.is_valid_for_all(
+                                        context.data_tenant_id,
+                                        &bindings,
+                                        epoch,
+                                        roster.scribes(),
+                                        cut_gen,
+                                    )
+                                })
+                            }))
+                }
+            };
+            let live = if skip_live_discovery {
+                LiveDiscovery::default()
+            } else {
+                let cached_scans = sizing::OracleScans::from_listing_scopes(
+                    cached.template.listing_scopes.clone(),
+                );
+                let listing = planned.profile.scribe_listing.timer();
+                let live = self
+                    .discover_live_routes(roster, cuts, &cached_scans, deadline)
+                    .await?;
+                listing.done();
+                if live.stale.is_empty()
+                    && !live.listing_lost
+                    && live.tables.values().all(|routes| routes.routes.is_empty())
+                {
+                    if let (Some(epoch), Some(cut_gen)) = (current_epoch, current_cut_gen) {
+                        self.persisted_only_proofs.record_persisted_only(
+                            context.data_tenant_id,
+                            &bindings,
+                            epoch,
+                            roster.scribes(),
+                            cut_gen,
+                        );
+                    }
+                    self.catalog.mark_no_live_routes(
+                        current_cut_gen,
+                        context.data_tenant_id,
+                        &bindings,
+                    );
+                } else {
+                    self.persisted_only_proofs
+                        .invalidate(context.data_tenant_id, &bindings);
+                }
+                live
+            };
             if !live.stale.is_empty() {
+                self.persisted_only_proofs
+                    .invalidate(context.data_tenant_id, &bindings);
                 for table in &live.stale {
                     self.catalog.evict_cut(context.data_tenant_id, table);
                 }
@@ -3020,7 +3092,6 @@ impl Oracle {
                     self.catalog.objects(),
                     context.data_tenant_id,
                 ) {
-                    let root = vortex_engine::fuse_vortex_plans(root);
                     metrics::counter!("oracle_query_row_groups_sized_total")
                         .increment(cached.template.sized_row_groups);
                     #[cfg(feature = "test-support")]
@@ -3030,6 +3101,9 @@ impl Oracle {
                         .session_config()
                         .with_extension(Arc::new(OracleExecutionLock::new()));
                     if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
+                        config = config.with_extension(Arc::clone(cache));
+                    }
+                    if let Some(cache) = self.catalog.objects().storage().immutable_file_cache() {
                         config = config.with_extension(Arc::clone(cache));
                     }
                     config.options_mut().execution.target_partitions =
@@ -3056,6 +3130,9 @@ impl Oracle {
             .session_config()
             .with_extension(Arc::new(OracleExecutionLock::new()));
         if let Some(cache) = self.catalog.objects().storage().decoded_onpair_cache() {
+            config = config.with_extension(Arc::clone(cache));
+        }
+        if let Some(cache) = self.catalog.objects().storage().immutable_file_cache() {
             config = config.with_extension(Arc::clone(cache));
         }
         let default_catalog = config.options().catalog.default_catalog.clone();
@@ -3095,6 +3172,11 @@ impl Oracle {
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
         let scans = sizing::OracleScans::collect(&logical);
+        let pre_discovery_epoch = self
+            .tail_discovery
+            .as_ref()
+            .and_then(|discovery| discovery.persisted_only_epoch(roster.scribes()));
+        let pre_discovery_cut_gen = self.catalog.cut_cache_generation();
         let live = if let Some((probed_scopes, live)) = probed_live
             && scans.snapshot_listing_scopes(cuts) == probed_scopes
         {
@@ -3108,6 +3190,9 @@ impl Oracle {
             live
         };
         if !live.stale.is_empty() {
+            let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
+            self.persisted_only_proofs
+                .invalidate(context.data_tenant_id, &bindings);
             for table in &live.stale {
                 self.catalog.evict_cut(context.data_tenant_id, table);
             }
@@ -3158,6 +3243,7 @@ impl Oracle {
         if self.take_analytical_plan_failure() {
             return Err(BifrostError::QueryExecutionFailed);
         }
+        let cut_gen = self.catalog.cut_cache_generation();
         let physical_planning = planned.profile.physical_planning.timer();
         // Planning reads manifests and Parquet footers, so it runs under the
         // query deadline like every other read.
@@ -3165,6 +3251,29 @@ impl Oracle {
             .await?
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
+        root = vortex_engine::fuse_vortex_plans(root);
+        let bindings: Vec<&TenantTableBinding> = cuts.iter().map(|cut| &cut.binding).collect();
+        if live.stale.is_empty()
+            && !live.listing_lost
+            && live.tables.values().all(|routes| routes.routes.is_empty())
+        {
+            if let (Some(epoch), Some(cut_generation)) =
+                (pre_discovery_epoch, pre_discovery_cut_gen)
+            {
+                self.persisted_only_proofs.record_persisted_only(
+                    context.data_tenant_id,
+                    &bindings,
+                    epoch,
+                    roster.scribes(),
+                    cut_generation,
+                );
+            }
+            self.catalog
+                .mark_no_live_routes(cut_gen, context.data_tenant_id, &bindings);
+        } else {
+            self.persisted_only_proofs
+                .invalidate(context.data_tenant_id, &bindings);
+        }
         if logical_cacheable
             && !scans.had_cold_sizing()
             && let Some(phys_key) = physical_cache_key
@@ -3188,7 +3297,6 @@ impl Oracle {
             self.planner.put_physical_plan(phys_key, template);
             root = restored;
         }
-        root = vortex_engine::fuse_vortex_plans(root);
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
             root: match explanation {
@@ -3758,11 +3866,10 @@ fn restore_pre_pruned_metrics(
 /// leaf for fresh per-execution decoding.
 fn collect_cacheable_vortex_leaves(
     plan: &Arc<dyn ExecutionPlan>,
-    codec: &vortex_datafusion::VortexPhysicalCodec,
     leaves: &mut Vec<planner::CachedVortexLeaf>,
 ) -> bool {
     for child in plan.children() {
-        if !collect_cacheable_vortex_leaves(child, codec, leaves) {
+        if !collect_cacheable_vortex_leaves(child, leaves) {
             return false;
         }
     }
@@ -3777,6 +3884,46 @@ fn collect_cacheable_vortex_leaves(
         && physical_expr_has_dynamic_filter(filter.predicate())
     {
         return false;
+    }
+    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
+    if let Some(topk) = any.downcast_ref::<vortex_engine::VortexTopKScanExec>() {
+        let source = topk.phase1_vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(topk.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
     }
     if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
         && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
@@ -3794,16 +3941,9 @@ fn collect_cacheable_vortex_leaves(
         let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
             return false;
         };
-        let Ok(encoded) = datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec(
-            Arc::clone(plan),
-            codec,
-        ) else {
-            return false;
-        };
         let (pruned_stats, pruned_bloom) =
             extract_pre_pruned_metrics(config.file_source().metrics());
         leaves.push(planner::CachedVortexLeaf {
-            encoded: encoded.to_vec(),
             cache_writes,
             pruned_stats,
             pruned_bloom,
@@ -3821,9 +3961,8 @@ fn prepare_cached_physical_plan(
     sized_row_groups: u64,
     touches_gateway_payload: bool,
 ) -> Option<planner::PhysicalPlanTemplate> {
-    let codec = vortex_scan::vortex_stage_codec();
     let mut vortex_leaves = Vec::new();
-    if !collect_cacheable_vortex_leaves(root, &codec, &mut vortex_leaves) {
+    if !collect_cacheable_vortex_leaves(root, &mut vortex_leaves) {
         return None;
     }
     Some(planner::PhysicalPlanTemplate {
@@ -3839,15 +3978,16 @@ fn prepare_cached_physical_plan(
 /// Restores a fresh, isolated [`ExecutionPlan`] from `template` for one
 /// execution under `tenant`.
 ///
-/// Every `VortexSource` leaf is decoded from its pre-encoded payload and bound
-/// to `storage` + `tenant`, giving each execution a fresh `ExecutionPlanMetricsSet`
-/// and reader factory; every other operator is reset via
-/// [`ExecutionPlan::reset_state`].
+/// Every `VortexSource` leaf (plain `DataSourceExec`, fused
+/// `VortexAggregateExec`, or fused `VortexTopKScanExec`) is cloned in-memory
+/// with fresh metric registries and bound to `storage` + `tenant`, avoiding
+/// protobuf round-tripping and redundant plan fusion; every other operator is
+/// reset via [`ExecutionPlan::reset_state`].
 ///
 /// # Errors
 ///
-/// Returns any `DataFusion` decode or reset error so the caller can fall back
-/// to fresh physical planning.
+/// Returns any `DataFusion` reset error so the caller can fall back to fresh
+/// physical planning.
 fn restore_cached_physical_plan(
     template: &planner::PhysicalPlanTemplate,
     storage: &Arc<BifrostIcebergStorage>,
@@ -3855,57 +3995,63 @@ fn restore_cached_physical_plan(
 ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
     use datafusion::common::tree_node::{Transformed, TreeNode as _};
 
-    let codec = vortex_scan::vortex_stage_codec();
-    let task_ctx = session::OracleSessionTemplate::shared().task_context();
     let mut leaf_index = 0_usize;
     let restored = Arc::clone(&template.plan)
         .transform_up(|node| {
-            let is_vortex_leaf = (node.as_ref() as &dyn std::any::Any)
-                .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
-                .and_then(|exec| {
-                    (exec.data_source().as_ref() as &dyn std::any::Any)
-                        .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
-                })
-                .and_then(|config| {
-                    (config.file_source().as_ref() as &dyn std::any::Any)
-                        .downcast_ref::<vortex_datafusion::VortexSource>()
-                })
-                .is_some();
-            if is_vortex_leaf {
+            let any = node.as_ref() as &dyn std::any::Any;
+            if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
                 let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
                     DataFusionError::Internal(
                         "cached physical plan vortex leaf count mismatch".to_owned(),
                     )
                 })?;
                 leaf_index += 1;
-                let decoded =
-                    datafusion_proto::bytes::physical_plan_from_bytes_with_extension_codec(
-                        &leaf.encoded,
-                        task_ctx,
-                        &codec,
-                    )?;
-                let exec = (decoded.as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "decoded cached Vortex leaf is not a DataSourceExec".to_owned(),
-                        )
-                    })?;
-                let config = (exec.data_source().as_ref() as &dyn std::any::Any)
-                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "decoded cached Vortex leaf has no FileScanConfig".to_owned(),
-                        )
-                    })?;
-                let vortex = (config.file_source().as_ref() as &dyn std::any::Any)
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(topk) = any.downcast_ref::<vortex_engine::VortexTopKScanExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let rebound = topk.rebind_vortex_sources(|src| {
+                    let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                        src,
+                        storage,
+                        tenant,
+                        leaf.cache_writes,
+                    );
+                    restore_pre_pruned_metrics(
+                        bound.as_ref(),
+                        leaf.pruned_stats,
+                        leaf.pruned_bloom,
+                    );
+                    bound
+                });
+                return Ok(Transformed::yes(rebound));
+            }
+            if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+                )
+                && let Some(vortex) = (config.file_source().as_ref() as &dyn std::any::Any)
                     .downcast_ref::<vortex_datafusion::VortexSource>()
-                    .ok_or_else(|| {
-                        DataFusionError::Internal(
-                            "decoded cached Vortex leaf has no VortexSource".to_owned(),
-                        )
-                    })?;
-                let bound = vortex_scan::bind_warehouse_source_with_options(
+            {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
                     vortex,
                     storage,
                     tenant,
@@ -3913,7 +4059,8 @@ fn restore_cached_physical_plan(
                 );
                 restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
                 let mut rebound_config = config.clone();
-                rebound_config.file_source = bound;
+                rebound_config.file_source =
+                    bound as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
                 return Ok(Transformed::yes(
                     datafusion::datasource::source::DataSourceExec::from_data_source(
                         rebound_config,
@@ -4064,8 +4211,8 @@ struct PlannedSources<'a> {
     context: &'a AuthorizedQueryContext,
     /// Class derived from the retained physical root and admitted under.
     query_class: QueryClass,
-    /// The attempt's immutable pinned table cuts, in plan order.
-    cuts: &'a [PinnedSealedTable],
+    /// Precomputed permission digest scoped to the attempt's pinned table cuts.
+    permission_digest: &'a QueryAuditDigest,
     /// Whether live-stream listing failed for a table before planning.
     live_listing_lost: bool,
 }
@@ -4457,6 +4604,7 @@ fn read_decision(
     context: &AuthorizedQueryContext,
     sql: &str,
     cuts: &[PinnedSealedTable],
+    precomputed_permission_digest: Option<&QueryAuditDigest>,
     query_class: QueryClass,
     oracle_count: usize,
     deadline: Instant,
@@ -4477,8 +4625,13 @@ fn read_decision(
             .max(1),
     )
     .map_err(|_| BifrostError::QueryExecutionFailed)?;
+    let query_digest = audit_digest(sql)?;
+    let permission_digest = match precomputed_permission_digest {
+        Some(digest) => digest.clone(),
+        None => scoped_permission_digest(&context.permission, &resolved_table_scopes(cuts))?,
+    };
     BifrostQueryReadDecision::try_new(AuditDetail::BifrostQueryReadDecision {
-        query_digest: audit_digest(sql)?,
+        query_digest: query_digest.clone(),
         query_class,
         binding_digests,
         snapshot_digest: aggregate_audit_digest(
@@ -4487,11 +4640,8 @@ fn read_decision(
         manifest_digest: aggregate_audit_digest(
             cuts.iter().map(|cut| cut.hot_manifest_digest.as_str()),
         )?,
-        projection_digest: audit_digest(sql)?,
-        permission_digest: scoped_permission_digest(
-            &context.permission,
-            &resolved_table_scopes(cuts),
-        )?,
+        projection_digest: query_digest,
+        permission_digest,
         execution,
         selected_node_count,
         worker_count,
@@ -4902,7 +5052,7 @@ async fn settle_attempt_output(
     output: AttemptOutput,
     settle: AttemptSettlement,
     query_telemetry: &mut Option<QueryTelemetryGuard>,
-    profile: Arc<profile::QueryProfile>,
+    profile: Option<Arc<profile::QueryProfile>>,
 ) -> Result<OracleQueryStream, BifrostError> {
     let AttemptOutput {
         schema,
@@ -4979,7 +5129,7 @@ async fn settle_attempt_output(
             // `with_gate_lifecycle`; nothing on the attempt path owns one.
             gate_lifecycle: None,
             running_query,
-            profile: Some(profile),
+            profile,
         }));
     };
     // Every failure before the stream opens cancels the attempt and drops the
@@ -5248,21 +5398,104 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
         .checked_add(remaining)
         .ok_or(BifrostError::QueryTimeout)
 }
+/// Returns `true` when `plan` is a single-partition metadata-only or
+/// single-batch scalar aggregate/empty plan that can bypass `laned_batches`'s
+/// per-batch lane hop wrapper after starting on a CPU lane.
+fn is_single_batch_plan(plan: &dyn ExecutionPlan) -> bool {
+    use datafusion::physical_plan::ExecutionPlanProperties as _;
+
+    if plan.output_partitioning().partition_count() > 1 {
+        return false;
+    }
+    let any = plan as &dyn std::any::Any;
+    if any.is::<datafusion::physical_plan::empty::EmptyExec>()
+        || any.is::<datafusion::physical_plan::placeholder_row::PlaceholderRowExec>()
+    {
+        return true;
+    }
+    if let Some(proj) = any.downcast_ref::<datafusion::physical_plan::projection::ProjectionExec>()
+    {
+        return is_single_batch_plan(proj.input().as_ref());
+    }
+    if let Some(coalesce) =
+        any.downcast_ref::<datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec>()
+    {
+        return is_single_batch_plan(coalesce.input().as_ref());
+    }
+    if let Some(limit) = any.downcast_ref::<datafusion::physical_plan::limit::GlobalLimitExec>() {
+        return limit.fetch() == Some(0) || is_single_batch_plan(limit.input().as_ref());
+    }
+    if let Some(agg) = any.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() {
+        return agg.group_expr().is_empty();
+    }
+    if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
+        return agg.is_scalar_aggregate();
+    }
+    false
+}
+
+/// Pass-through stream wrapper that keeps `operation` live until the stream
+/// drops without re-acquiring a CPU lane on each `poll_next`.
+struct OperationBoundStream {
+    inner: SendableRecordBatchStream,
+    _operation: wyrd_runtime::resources::Operation,
+}
+
+impl futures_util::Stream for OperationBoundStream {
+    type Item = datafusion::error::Result<arrow::record_batch::RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl datafusion::execution::RecordBatchStream for OperationBoundStream {
+    fn schema(&self) -> arrow::datatypes::SchemaRef {
+        self.inner.schema()
+    }
+}
+
 /// Start a query's execution with `start` on the process CPU `lanes` as
 /// `operation`'s work, then poll its stream as [`laned_batches`] does, so
 /// the entry execution, and any work it spawns, runs laned like every batch.
 ///
 /// # Errors
 /// Returns `start`'s error when the query cannot start.
+#[cfg(test)]
 async fn laned_execution(
     lanes: wyrd_runtime::resources::CpuLanes,
     operation: wyrd_runtime::resources::Operation,
     start: impl FnOnce() -> Result<SendableRecordBatchStream, BifrostError>,
 ) -> Result<SendableRecordBatchStream, BifrostError> {
+    laned_execution_with_bypass(lanes, operation, false, start).await
+}
+
+/// Like [`laned_execution`], optionally bypassing the per-batch
+/// [`laned_batches`] unfold wrapper for single-batch / metadata-only plans
+/// while still starting on a CPU lane and keeping `operation` live until drop.
+///
+/// # Errors
+/// Returns `start`'s error when the query cannot start.
+async fn laned_execution_with_bypass(
+    lanes: wyrd_runtime::resources::CpuLanes,
+    operation: wyrd_runtime::resources::Operation,
+    bypass_laned_batches: bool,
+    start: impl FnOnce() -> Result<SendableRecordBatchStream, BifrostError>,
+) -> Result<SendableRecordBatchStream, BifrostError> {
     let batches = lanes
         .laned(operation.context(), async move { start() })
         .await?;
-    Ok(laned_batches(lanes, operation, batches))
+    if bypass_laned_batches {
+        Ok(Box::pin(OperationBoundStream {
+            inner: batches,
+            _operation: operation,
+        }))
+    } else {
+        Ok(laned_batches(lanes, operation, batches))
+    }
 }
 
 /// `batches` with every poll on the process CPU `lanes` as `operation`'s

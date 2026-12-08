@@ -956,6 +956,7 @@ async fn run_vortex_writer_worker(
                                 compression_preset: None,
                                 parallel_encode: true,
                                 shared_onpair_parsers: Some(Arc::clone(&cfg.shared_onpair_parsers)),
+                                two_layer_compact: true,
                             },
                         ) {
                             Ok(opened) => opened,
@@ -6367,15 +6368,19 @@ mod tests {
             let mut f2 = Vec::with_capacity(expand_rows_per_file);
             let mut f3 = Vec::with_capacity(expand_rows_per_file);
             for row_idx in 0..expand_rows_per_file {
-                ts_vals.push(
-                    1_700_000_000_000_000
-                        + i64::try_from((expand_rows_per_file - row_idx) * file_count + file_idx)
-                            .expect("fits i64"),
-                );
+                let seq =
+                    i64::try_from(file_idx * expand_rows_per_file + row_idx).expect("fits i64");
+                ts_vals.push(1_700_000_000_000_000 + seq);
                 f0.push(next_f32());
-                f1.push(next_f32());
-                f2.push(next_f32());
-                f3.push(next_f32());
+                // Run-end friendly input runs compress tightly in the source
+                // files, then expand past 1.5× when re-sorted by high-entropy
+                // `f0` into random order.
+                let run_val = f32::from(
+                    u16::try_from(file_idx * 512 + row_idx / 64).expect("run_val fits u16"),
+                );
+                f1.push(run_val);
+                f2.push(run_val * 1.5 + 0.125);
+                f3.push(run_val * 2.25 + 0.375);
             }
             let batch = RecordBatch::try_new(
                 Arc::clone(&src_expand_arrow),
@@ -6406,7 +6411,7 @@ mod tests {
         let expand_sort = SortOrder::builder()
             .with_order_id(1)
             .with_sort_field(SortField {
-                source_id: 1,
+                source_id: 2,
                 transform: Transform::Identity,
                 direction: SortDirection::Ascending,
                 null_order: NullOrder::First,
@@ -6435,10 +6440,10 @@ mod tests {
             .build()
             .expect("expand table");
 
-        // `target_expand` equals `total_expand_input_bytes`, so
-        // `plan_input_bytes == 1.0× target <= 1.5× target` (single-writer
-        // branch), while widened Float64 output expands past `1.5× target`.
-        let target_expand = total_expand_input_bytes;
+        // Set `target_expand` so `plan_input_bytes <= 1.5× target` (single-writer
+        // branch), while re-sorting run-compressed inputs by high-entropy `f0`
+        // expands the compact output past `1.5× target`.
+        let target_expand = total_expand_input_bytes * 2 / 3 + 1;
         let policy_expand = test_policy(&expand_table, target_expand);
         let mut plan_expand = CompactionPlan::new(FileGroup::new(expand_tasks), "main", 1);
         plan_expand.file_group.executor_parallelism = 4;

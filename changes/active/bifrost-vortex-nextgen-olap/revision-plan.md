@@ -1,6 +1,6 @@
 # Wyrd Bifrost + Vortex Next-Gen OLAP — Revision Plan (Post-E3 Pivot)
 
-> **Status: AUTHORITATIVE SINGLE SOURCE OF TRUTH** *(supersedes [plan.md](plan.md), which is preserved intact for experimental provenance alongside [experiment-log.md](experiment-log.md) and [results/ledger.jsonl](results/ledger.jsonl)).*
+> **Status: SUPERSEDED BY [structural-plan.md](structural-plan.md)** *(preserved intact for experimental provenance alongside [plan.md](plan.md), [experiment-log.md](experiment-log.md), and [results/ledger.jsonl](results/ledger.jsonl)).*
 >
 > **Why This Revision Exists (Hard Empirical Evidence):**
 > The `E2a` + `E2b` + `E3` rolling Zstd-3 front-coded `SortedDict` experiment was falsified on 100M `dist` ClickBench (`target/benchmarks/clickbench/20261207t205822532z/result.json`):

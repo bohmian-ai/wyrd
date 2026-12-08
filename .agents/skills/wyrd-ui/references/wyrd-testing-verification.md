@@ -19,6 +19,12 @@ build `wyrd-ai-ui` first and need the `wyrd-ai` addon built (`mise run ts:build`
 - Unit tests are `app/**/*.test.ts`, run by Vitest in Node (`vitest.config.ts`). They
   cover loaders, actions, request helpers and pure host modules; they do not render
   components.
+- `packages/ui/src/**/*.test.{ts,tsx}` run in the same `pnpm test`, in jsdom per file:
+  `WyrdView.test.tsx` holds executor replies to pin the view lifecycle, and
+  `app/wyrd-view.test.ts` drives the built `dist/wyrd-view.html` through an ext-apps
+  `AppBridge`.
+- `*.integration.test.ts` run against a real server and are skipped unless
+  `WYRD_UI_INTEGRATION=1`; each file's header gives its command.
 - Call a route's `loader` or `action` with a real `Request`. Stub `fetch`, or mock
   `browserSessions.read` and `wyrd-ai-ui/node`'s `nodeExecutor`, and assert the REST
   calls and Bifrost reads it makes. A read's statement count is pinned this way.

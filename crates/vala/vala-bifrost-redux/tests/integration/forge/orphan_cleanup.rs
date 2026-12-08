@@ -1597,3 +1597,224 @@ async fn hung_orphan_delete_surrenders_table_authority_at_the_lease_bound() {
     probe.rollback().await.expect("end the probe transaction");
     batch.store.release_delete();
 }
+
+/// Proves S9 (OC-1–OC-6) end to end against real PostgreSQL and Forge:
+/// - Canonical bulk crash residue survives before the 24-hour bulk grace floor
+///   even when `orphan_gc_ttl` is lowered to 1 second;
+/// - `enable_bulk_orphan_gc = false` keeps bulk candidates inactive for rolling
+///   upgrades/rollbacks (OC-6);
+/// - After the 24-hour grace floor with `enable_bulk_orphan_gc = true`, Forge
+///   reclaims the unreferenced canonical bulk file while preserving malformed
+///   lookalikes (OC-4, OC-5);
+/// - Holding `ExclusiveTableAuthority` (`FOR NO KEY UPDATE`) serializes against
+///   `publish_snapshot` (`FOR SHARE`), and a bulk deadline that expires while
+///   waiting on the lock is rejected by fresh post-wait `statement_timestamp()`
+///   with `PublishSnapshotOutcome::Expired` (OC-3).
+#[tokio::test]
+async fn s9_bulk_orphan_cleanup_grace_floor_and_sql_publication_deadline_fence() {
+    use std::time::Duration;
+    use vala_sql::queries::olap_catalog::{
+        PublishSnapshotOutcome, PublishSnapshotParams, bulk_admission_window, publish_snapshot,
+    };
+    use vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority;
+
+    let mut fixture = PromotionIntegrationFixture::start("s9_bulk_orphan_gc").await;
+    let prefix = fixture.binding.object_prefix.clone();
+    let op_id = Uuid::now_v7();
+    let file_id = Uuid::now_v7();
+    let canonical_bulk = seed_object(
+        &fixture,
+        format!(
+            "{prefix}/data/bulk/1/{op_id}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{file_id}.vortex"
+        ),
+    )
+    .await;
+    let malformed_bulk = seed_object(
+        &fixture,
+        format!("{prefix}/data/bulk/1/not-a-uuid/00000-malformed.vortex"),
+    )
+    .await;
+
+    // Controlled fixture clock starting at the object's creation time.
+    let (clock, control) = manual_clock();
+
+    // 1. Lower `orphan_gc_ttl` to 1s and advance only 12h: OC-1 24h floor must
+    //    protect canonical bulk crash residue.
+    control
+        .advance(ChronoDuration::hours(12))
+        .expect("advance 12h");
+    fixture.config.orphan_gc_ttl = Duration::from_secs(1);
+    fixture.config.enable_bulk_orphan_gc = true;
+    let object_store = CountingObjectStore::new(&fixture.storage);
+    let sup_enabled = SupervisedPromotion::start(
+        &fixture,
+        fixture.catalog.iceberg_catalog(),
+        Arc::clone(&object_store) as Arc<dyn ForgeObjectStore>,
+        clock.clone(),
+    );
+    let forge_enabled = sup_enabled.forge();
+    sup_enabled.shutdown().await;
+    forge_enabled
+        .run_orphan_gc_for_test(&fixture.binding)
+        .await
+        .expect("12h orphan GC pass runs");
+    assert!(
+        object_exists(&fixture, &canonical_bulk).await,
+        "young canonical bulk crash residue inside 24h grace floor must survive even when orphan_gc_ttl=1s"
+    );
+    assert!(
+        object_exists(&fixture, &malformed_bulk).await,
+        "malformed bulk path must survive"
+    );
+
+    // 2. Advance past 24h (to +25h total), but with `enable_bulk_orphan_gc = false`
+    //    (OC-6 rollout/rollback guard): canonical bulk file must still survive.
+    control
+        .advance(ChronoDuration::hours(13))
+        .expect("advance 13h");
+    fixture.config.enable_bulk_orphan_gc = false;
+    let sup_disabled = SupervisedPromotion::start(
+        &fixture,
+        fixture.catalog.iceberg_catalog(),
+        Arc::clone(&object_store) as Arc<dyn ForgeObjectStore>,
+        clock.clone(),
+    );
+    let forge_disabled = sup_disabled.forge();
+    sup_disabled.shutdown().await;
+    forge_disabled
+        .run_orphan_gc_for_test(&fixture.binding)
+        .await
+        .expect("disabled bulk orphan GC pass runs");
+    assert!(
+        object_exists(&fixture, &canonical_bulk).await,
+        "aged bulk file must survive when enable_bulk_orphan_gc is false (OC-6)"
+    );
+
+    // 3. With `enable_bulk_orphan_gc = true` at +25h+1s: canonical bulk orphan is
+    //    reclaimed while malformed bulk lookalike survives.
+    control
+        .advance(ChronoDuration::seconds(1))
+        .expect("advance 1s");
+    forge_enabled
+        .run_orphan_gc_for_test(&fixture.binding)
+        .await
+        .expect("25h bulk orphan GC pass runs");
+    assert!(
+        !object_exists(&fixture, &canonical_bulk).await,
+        "aged unreferenced canonical bulk crash residue must be reclaimed after 24h grace"
+    );
+    assert!(
+        object_exists(&fixture, &malformed_bulk).await,
+        "malformed bulk lookalike must never be deleted (OC-4)"
+    );
+
+    // 4. OC-3 SQL serialization & post-lock-wait expiry check against real PostgreSQL.
+    let table = fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&fixture.binding.table_ident())
+        .await
+        .expect("load table");
+    let table_uuid = table.metadata().uuid().to_string();
+    let expected_location = table
+        .metadata_location_result()
+        .expect("metadata location")
+        .to_owned();
+    let published_location = format!(
+        "{}/99999-s9-test.metadata.json",
+        expected_location.rsplit_once('/').expect("metadata dir").0
+    );
+
+    // Derive a short 150ms publication deadline in PostgreSQL.
+    let mut admit_conn = fixture
+        .vala
+        .tenant_conn(fixture.tenant)
+        .await
+        .expect("admit conn");
+    let (_admitted_at, short_deadline) =
+        bulk_admission_window(&mut admit_conn, Duration::from_millis(150))
+            .await
+            .expect("bulk_admission_window");
+    admit_conn.commit().await.expect("commit admit");
+
+    // Hold exclusive maintenance authority (`FOR NO KEY UPDATE`) across the deadline.
+    let mut maint_conn = fixture
+        .vala
+        .tenant_conn(fixture.tenant)
+        .await
+        .expect("maint conn");
+    let identity = fixture.table_identity().await;
+    let exclusive = BifrostTableMaintenanceAuthority::new(&mut maint_conn)
+        .exclusive(identity)
+        .await
+        .expect("exclusive table maintenance lock");
+
+    let pg = fixture.vala.clone();
+    let tenant = fixture.tenant;
+    let ns = fixture.binding.logical_namespace.clone();
+    let tbl = fixture.binding.table_name.clone();
+    let uuid_clone = table_uuid.clone();
+    let exp_clone = expected_location.clone();
+    let pub_clone = published_location.clone();
+    let pub_task = tokio::spawn(async move {
+        let mut conn = pg.tenant_conn(tenant).await.expect("pub conn");
+        let outcome = publish_snapshot(
+            &mut conn,
+            PublishSnapshotParams {
+                namespace_name: &ns,
+                table_name: &tbl,
+                table_uuid: &uuid_clone,
+                table_version: 1,
+                expected_location: &exp_clone,
+                published_location: &pub_clone,
+                publication_deadline: Some(short_deadline),
+            },
+        )
+        .await
+        .expect("publish_snapshot executes");
+        conn.commit().await.expect("pub commit");
+        outcome
+    });
+
+    // Wait past the 150ms deadline while holding the exclusive maintenance lock.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(exclusive);
+    maint_conn.commit().await.expect("release maint lock");
+
+    let outcome = pub_task.await.expect("pub task joins");
+    assert_eq!(
+        outcome,
+        PublishSnapshotOutcome::Expired,
+        "publication delayed past its deadline by maintenance lock must be rejected using fresh post-wait statement_timestamp()"
+    );
+
+    // Confirm an unexpired deadline with a stale expected_location still returns Conflict.
+    let mut conn = fixture
+        .vala
+        .tenant_conn(fixture.tenant)
+        .await
+        .expect("conflict conn");
+    let (_, valid_deadline) = bulk_admission_window(&mut conn, Duration::from_secs(60))
+        .await
+        .expect("valid deadline");
+    let stale_loc = format!(
+        "{}/00000-stale.metadata.json",
+        expected_location.rsplit_once('/').expect("dir").0
+    );
+    let conflict = publish_snapshot(
+        &mut conn,
+        PublishSnapshotParams {
+            namespace_name: &fixture.binding.logical_namespace,
+            table_name: &fixture.binding.table_name,
+            table_uuid: &table_uuid,
+            table_version: 1,
+            expected_location: &stale_loc,
+            published_location: &published_location,
+            publication_deadline: Some(valid_deadline),
+        },
+    )
+    .await
+    .expect("conflict check executes");
+    conn.rollback().await.expect("rollback");
+    assert_eq!(conflict, PublishSnapshotOutcome::Conflict);
+}

@@ -166,6 +166,12 @@ pub struct ForgeConfig {
     /// successor run resumes from the durable frontier. Operator-tunable via
     /// `forge.orphan_gc_run_budget_secs`; defaults to the compiled value.
     pub orphan_gc_run_budget: Duration,
+    /// Whether orphan maintenance scans and reclaims canonical BulkIngest data
+    /// outputs (`data/bulk/...`) in addition to Forge outputs (OC-4, OC-6).
+    /// Keep `false` during rolling upgrades until pre-policy writers without
+    /// the 12-hour publication fence have drained, and disable before rolling
+    /// back to an unbounded writer.
+    pub enable_bulk_orphan_gc: bool,
 }
 
 impl Default for ForgeConfig {
@@ -194,6 +200,7 @@ impl Default for ForgeConfig {
             max_retained_snapshots_per_table: DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE,
             orphan_gc_max_list_pages: DEFAULT_ORPHAN_GC_MAX_LIST_PAGES,
             orphan_gc_run_budget: DEFAULT_ORPHAN_GC_RUN_BUDGET,
+            enable_bulk_orphan_gc: true,
         }
     }
 }

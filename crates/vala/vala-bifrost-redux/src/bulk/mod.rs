@@ -58,6 +58,10 @@ pub const DEFAULT_MAX_OPEN_PARTITIONS: usize = 64;
 pub const DEFAULT_COMMIT_MAX_RETRIES: usize = 3;
 /// Default timeout for each individual Iceberg `commit_once` attempt.
 pub const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fixed maximum publication lifetime for one admitted bulk load (`12 hours`,
+/// OC-1). Must stay strictly shorter than the bulk orphan cleanup grace floor
+/// (`24 hours`).
+pub const DEFAULT_BULK_PUBLICATION_LIFETIME: Duration = Duration::from_hours(12);
 
 /// Bounds and timeouts governing [`BulkIngest`].
 #[derive(Debug, Clone)]
@@ -417,6 +421,10 @@ pub struct BulkIngest {
     /// Optional test-only hook wrapping the commit catalog.
     #[cfg(feature = "test-support")]
     commit_fault_hook: Arc<Mutex<Option<BulkCommitFaultHook>>>,
+    /// Optional test-only override for [`DEFAULT_BULK_PUBLICATION_LIFETIME`]
+    /// so tests can prove expiry without sleeping 12 hours.
+    #[cfg(feature = "test-support")]
+    publication_lifetime_override: Arc<Mutex<Option<Duration>>>,
 }
 
 impl BulkIngest {
@@ -441,6 +449,17 @@ impl BulkIngest {
             drained: Arc::new(Notify::new()),
             #[cfg(feature = "test-support")]
             commit_fault_hook: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "test-support")]
+            publication_lifetime_override: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Overrides the admitted bulk publication lifetime in tests so expiry
+    /// enforcement can be exercised without sleeping 12 hours.
+    #[cfg(feature = "test-support")]
+    pub fn set_publication_lifetime_for_test(&self, lifetime: Option<Duration>) {
+        if let Ok(mut guard) = self.publication_lifetime_override.lock() {
+            *guard = lifetime;
         }
     }
 
@@ -616,8 +635,23 @@ impl BulkIngest {
         );
         let roll_target = roll_target_bytes(target_file_size);
 
-        // Anchor `wyrd_ingested_at` once from control-plane PostgreSQL.
-        let receipt_micros = {
+        // Anchor `wyrd_ingested_at` and derive the fixed 12-hour publication
+        // deadline once from control-plane PostgreSQL (OC-1, OC-2).
+        let publication_lifetime = {
+            #[cfg(feature = "test-support")]
+            {
+                self.publication_lifetime_override
+                    .lock()
+                    .ok()
+                    .and_then(|guard| *guard)
+                    .unwrap_or(DEFAULT_BULK_PUBLICATION_LIFETIME)
+            }
+            #[cfg(not(feature = "test-support"))]
+            {
+                DEFAULT_BULK_PUBLICATION_LIFETIME
+            }
+        };
+        let (receipt_micros, publication_deadline) = {
             let mut conn = self
                 .catalog
                 .postgres()
@@ -626,18 +660,22 @@ impl BulkIngest {
                 .map_err(|error| BulkIngestError::Internal {
                     detail: format!("acquire tenant PostgreSQL connection: {error}"),
                 })?;
-            let instant = vala_sql::queries::scribe_batch_commits::ingest_instant(&mut conn)
-                .await
-                .map_err(|error| BulkIngestError::Internal {
-                    detail: format!("read PostgreSQL ingest_instant: {error}"),
-                })?;
+            let (admitted_at, deadline) = vala_sql::queries::olap_catalog::bulk_admission_window(
+                &mut conn,
+                publication_lifetime,
+            )
+            .await
+            .map_err(|error| BulkIngestError::Internal {
+                detail: format!("read PostgreSQL bulk_admission_window: {error}"),
+            })?;
             conn.commit()
                 .await
                 .map_err(|error| BulkIngestError::Internal {
-                    detail: format!("commit ingest_instant transaction: {error}"),
+                    detail: format!("commit bulk_admission_window transaction: {error}"),
                 })?;
-            instant.timestamp_micros()
+            (admitted_at.timestamp_micros(), deadline)
         };
+        let monotonic_deadline = tokio::time::Instant::now() + publication_lifetime;
 
         let pinned_table_uuid = table.metadata().uuid();
         let pinned_table_version = definition.table_version;
@@ -648,6 +686,20 @@ impl BulkIngest {
 
         let (tx, rx) = mpsc::channel(self.config.channel_capacity.max(1));
         let load_cancel = self.shutdown.child_token();
+        let lifetime_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lifetime_timer_handle = {
+            let cancel = load_cancel.clone();
+            let expired = Arc::clone(&lifetime_expired);
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = cancel.cancelled() => {}
+                    () = tokio::time::sleep_until(monotonic_deadline) => {
+                        expired.store(true, Ordering::SeqCst);
+                        cancel.cancel();
+                    }
+                }
+            })
+        };
         let uploaded_keys = Arc::new(Mutex::new(Vec::<String>::new()));
 
         let writer_params = BulkWriterParams {
@@ -697,6 +749,7 @@ impl BulkIngest {
         }
 
         let writer_result = disconnect_guard.await_writer().await;
+        lifetime_timer_handle.abort();
 
         let write_output = match (ipc_result, writer_result) {
             (Ok(_), Ok(output)) => output,
@@ -704,18 +757,41 @@ impl BulkIngest {
                 disconnect_guard.disarm();
                 let keys = take_uploaded_keys(&uploaded_keys);
                 cleanup_uncommitted_objects(objects, keys).await;
-                return Err(ipc_err);
+                return Err(if lifetime_expired.load(Ordering::SeqCst) {
+                    BulkIngestError::Timeout {
+                        detail: format!(
+                            "bulk load exceeded its {publication_lifetime:?} publication lifetime"
+                        ),
+                    }
+                } else {
+                    ipc_err
+                });
             }
             (Ok(_), Err(writer_err)) => {
                 disconnect_guard.disarm();
                 let keys = take_uploaded_keys(&uploaded_keys);
                 cleanup_uncommitted_objects(objects, keys).await;
-                return Err(writer_err);
+                return Err(if lifetime_expired.load(Ordering::SeqCst) {
+                    BulkIngestError::Timeout {
+                        detail: format!(
+                            "bulk load exceeded its {publication_lifetime:?} publication lifetime"
+                        ),
+                    }
+                } else {
+                    writer_err
+                });
             }
             (Err(ipc_err), Err(writer_err)) => {
                 disconnect_guard.disarm();
                 let keys = take_uploaded_keys(&uploaded_keys);
                 cleanup_uncommitted_objects(objects, keys).await;
+                if lifetime_expired.load(Ordering::SeqCst) {
+                    return Err(BulkIngestError::Timeout {
+                        detail: format!(
+                            "bulk load exceeded its {publication_lifetime:?} publication lifetime"
+                        ),
+                    });
+                }
                 // Prefer a specific writer error (e.g. ReservedColumn,
                 // SchemaMismatch) over a synthetic ShuttingDown caused by the
                 // writer closing the channel.
@@ -738,6 +814,7 @@ impl BulkIngest {
             table.clone(),
             pinned_table_uuid,
             pinned_table_version,
+            publication_deadline,
         ));
         #[cfg(feature = "test-support")]
         let commit_catalog = {
@@ -764,6 +841,7 @@ impl BulkIngest {
             bytes_written: write_output.bytes_written,
             max_retries: self.config.commit_max_retries,
             commit_timeout: self.config.commit_timeout,
+            monotonic_deadline: Some(monotonic_deadline),
         })
         .await;
 

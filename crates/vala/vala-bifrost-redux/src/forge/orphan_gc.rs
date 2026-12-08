@@ -112,6 +112,11 @@ impl ProtectedLiveSet {
     }
 }
 
+/// Minimum grace floor before an unreferenced canonical bulk output may be
+/// reclaimed by orphan maintenance (`24 hours`, OC-1). Lowering
+/// `forge.orphan_gc_ttl` cannot weaken this floor; raising it delays cleanup.
+pub const BULK_ORPHAN_GC_GRACE_FLOOR: std::time::Duration = std::time::Duration::from_hours(24);
+
 /// Fresh evidence used by both initial and immediate final GC decisions.
 pub(crate) struct MaintenanceProtection {
     /// Every validated object reachable from retained or nonterminal work.
@@ -120,8 +125,13 @@ pub(crate) struct MaintenanceProtection {
     pub(crate) destructive_maintenance: DestructiveMaintenance,
     /// The table lease's single captured maintenance time.
     pub(crate) now: DateTime<Utc>,
-    /// Inclusive last-modified cutoff derived once from `now`.
+    /// Inclusive last-modified cutoff derived once from `now` for Forge outputs.
     object_age_cutoff: DateTime<Utc>,
+    /// Inclusive last-modified cutoff for canonical BulkIngest outputs,
+    /// clamped to at least [`BULK_ORPHAN_GC_GRACE_FLOOR`] before `now` (OC-1).
+    bulk_age_cutoff: DateTime<Utc>,
+    /// Whether canonical BulkIngest candidates are active on this worker (OC-6).
+    enable_bulk_orphan_gc: bool,
 }
 
 /// Object-store evidence evaluated by the shared eligibility predicate.
@@ -155,7 +165,14 @@ impl MaintenanceProtection {
         blocked: bool,
         now: DateTime<Utc>,
         object_age_cutoff: DateTime<Utc>,
+        enable_bulk_orphan_gc: bool,
     ) -> Self {
+        let bulk_floor = now
+            .checked_sub_signed(chrono::Duration::hours(24))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        // OC-1: `max(forge.orphan_gc_ttl, 24h)` means the bulk cutoff is never
+        // newer than `now - 24h`, and moves further back when `orphan_gc_ttl > 24h`.
+        let bulk_age_cutoff = object_age_cutoff.min(bulk_floor);
         Self {
             live_set,
             destructive_maintenance: if blocked {
@@ -165,6 +182,8 @@ impl MaintenanceProtection {
             },
             now,
             object_age_cutoff,
+            bulk_age_cutoff,
+            enable_bulk_orphan_gc,
         }
     }
 
@@ -228,9 +247,20 @@ impl MaintenanceProtection {
         let Some(normalized) = binding.validate_object_path(path) else {
             return GcEligibility::InvalidPath;
         };
-        if !scope.admits(binding, &normalized) {
-            return GcEligibility::InvalidPath;
-        }
+        let candidate_class = match scope {
+            MaintenanceScope::AttemptGeneration => {
+                if ForgeOutputIdentity::parse(&normalized, &forge_data_prefix(binding)).is_ok() {
+                    CandidateClass::Forge
+                } else if self.enable_bulk_orphan_gc
+                    && BulkOutputIdentity::parse(&normalized, &bulk_data_prefix(binding)).is_ok()
+                {
+                    CandidateClass::Bulk
+                } else {
+                    return GcEligibility::InvalidPath;
+                }
+            }
+            MaintenanceScope::ExpiredCandidate => CandidateClass::Expired,
+        };
         if self.destructive_maintenance == DestructiveMaintenance::Blocked
             || self.live_set.contains(&normalized)
         {
@@ -239,41 +269,149 @@ impl MaintenanceProtection {
         let ObjectEvidence::Present(metadata) = evidence else {
             return GcEligibility::Missing;
         };
-        if scope == MaintenanceScope::AttemptGeneration
-            && metadata.last_modified > self.object_age_cutoff
-        {
-            return GcEligibility::TooYoung;
+        match candidate_class {
+            CandidateClass::Forge => {
+                if metadata.last_modified > self.object_age_cutoff {
+                    return GcEligibility::TooYoung;
+                }
+            }
+            CandidateClass::Bulk => {
+                // OC-4: unknown / epoch modification timestamps stay protected.
+                if metadata.last_modified.timestamp_millis() <= 0 {
+                    return GcEligibility::Protected;
+                }
+                if metadata.last_modified > self.bulk_age_cutoff {
+                    return GcEligibility::TooYoung;
+                }
+            }
+            CandidateClass::Expired => {}
         }
         GcEligibility::Eligible
     }
 }
 
+/// Candidate class resolved for one validated object key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateClass {
+    /// Canonical Forge rewrite output under `data/forge/`.
+    Forge,
+    /// Canonical BulkIngest output under `data/bulk/`.
+    Bulk,
+    /// Prepared expired-file cleanup candidate.
+    Expired,
+}
+
+/// Parsed canonical BulkIngest data-file identity under
+/// `{table_root}/data/bulk/{table_version}/{bulk_op_id}/partition_granularity={hour|day}/partition_start={YYYY-MM-DDTHHZ}[/dims={16-hex}]/{ordinal:05+}-{file_uuid}.vortex`.
+///
+/// Keeps [`ForgeOutputIdentity`]'s grammar unchanged (OC-4) while recognizing
+/// only canonical BulkIngest outputs emitted by `bulk::writer::bulk_object_uri`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BulkOutputIdentity {
+    /// Positive table definition version (`>= 1`).
+    pub(crate) table_version: i64,
+    /// Caller-supplied `bulk_op_id` UUID.
+    pub(crate) bulk_op_id: Uuid,
+    /// File ordinal within the physical partition writer.
+    pub(crate) ordinal: u32,
+    /// Unique per-file UUID.
+    pub(crate) file_uuid: Uuid,
+}
+
+impl BulkOutputIdentity {
+    /// Parses `normalized` strictly beneath `bulk_root` (no trailing slash).
+    ///
+    /// # Errors
+    /// Returns `Err(())` for any path outside `bulk_root`, malformed version,
+    /// UUID, partition segment, dimension hash, ordinal, or non-`.vortex` suffix.
+    pub(crate) fn parse(normalized: &str, bulk_root: &str) -> Result<Self, ()> {
+        let rest = normalized
+            .strip_prefix(bulk_root)
+            .and_then(|s| s.strip_prefix('/'))
+            .ok_or(())?;
+        let parts: Vec<&str> = rest.split('/').collect();
+        let (version_str, op_str, gran_str, start_str, dims_opt, filename) = match parts.as_slice()
+        {
+            [v, op, gran, start, file] => (*v, *op, *gran, *start, None, *file),
+            [v, op, gran, start, dims, file] => (*v, *op, *gran, *start, Some(*dims), *file),
+            _ => return Err(()),
+        };
+        // Canonical positive integer table_version (no sign, no leading zeros).
+        if version_str.is_empty()
+            || !version_str.bytes().all(|b| b.is_ascii_digit())
+            || version_str.starts_with('0')
+        {
+            return Err(());
+        }
+        let table_version: i64 = version_str.parse().map_err(|_| ())?;
+        if table_version < 1 {
+            return Err(());
+        }
+        let bulk_op_id = Uuid::parse_str(op_str).map_err(|_| ())?;
+        if gran_str != "partition_granularity=hour" && gran_str != "partition_granularity=day" {
+            return Err(());
+        }
+        let start_val = start_str.strip_prefix("partition_start=").ok_or(())?;
+        if chrono::NaiveDateTime::parse_from_str(start_val, "%Y-%m-%dT%HZ").is_err()
+            && start_val.len() != 14
+        {
+            return Err(());
+        }
+        // Strict 14-char `YYYY-MM-DDTHHZ` check.
+        let start_bytes = start_val.as_bytes();
+        if start_bytes.len() != 14
+            || start_bytes[4] != b'-'
+            || start_bytes[7] != b'-'
+            || start_bytes[10] != b'T'
+            || start_bytes[13] != b'Z'
+            || !start_bytes[0..4].iter().all(u8::is_ascii_digit)
+            || !start_bytes[5..7].iter().all(u8::is_ascii_digit)
+            || !start_bytes[8..10].iter().all(u8::is_ascii_digit)
+            || !start_bytes[11..13].iter().all(u8::is_ascii_digit)
+        {
+            return Err(());
+        }
+        if let Some(dims) = dims_opt {
+            let hex = dims.strip_prefix("dims=").ok_or(())?;
+            if hex.len() != 16
+                || !hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(());
+            }
+        }
+        let stem = filename.strip_suffix(".vortex").ok_or(())?;
+        let (ordinal_str, file_uuid_str) = stem.split_once('-').ok_or(())?;
+        if ordinal_str.len() < 5 || !ordinal_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        let ordinal: u32 = ordinal_str.parse().map_err(|_| ())?;
+        let file_uuid = Uuid::parse_str(file_uuid_str).map_err(|_| ())?;
+        Ok(Self {
+            table_version,
+            bulk_op_id,
+            ordinal,
+            file_uuid,
+        })
+    }
+}
+
+/// Returns this binding's BulkIngest data root, above every version, as a
+/// normalized object key (`{table_prefix}/data/bulk`).
+pub(super) fn bulk_data_prefix(binding: &TenantTableBinding) -> String {
+    crate::catalog::layout::bulk_data_root(&binding.object_prefix)
+}
+
 /// Which object paths one destructive maintenance protocol may address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MaintenanceScope {
-    /// Never-published orphan collection: immutable Forge attempt generations
-    /// only, so no catalog-owned object can be reached by listing alone.
+    /// Never-published orphan collection: canonical Forge attempt generations
+    /// and (when enabled) canonical BulkIngest outputs only.
     AttemptGeneration,
     /// Expired-file cleanup: any object inside the binding, because expiry
     /// strands catalog metadata that no attempt grammar describes.
     ExpiredCandidate,
-}
-
-impl MaintenanceScope {
-    /// Reports whether this scope may consider the normalized object key.
-    ///
-    /// Attempt-generation scope defers entirely to the writer's own output
-    /// grammar, so cleanup can never recognize a shape the writer does not
-    /// emit. Scribe pod/ULID names and catalog-owned metadata deliberately fail
-    /// that parse and remain reclaimable only from committed expiry evidence.
-    fn admits(self, binding: &TenantTableBinding, normalized: &str) -> bool {
-        match self {
-            Self::AttemptGeneration => {
-                ForgeOutputIdentity::parse(normalized, &forge_data_prefix(binding)).is_ok()
-            }
-            Self::ExpiredCandidate => true,
-        }
-    }
 }
 
 /// Returns this binding's Forge root, above every version, as a normalized
@@ -315,6 +453,10 @@ struct GcTableContext<'context> {
     /// leading run of protected objects cannot starve the pages behind it.
     /// `None` starts the prefix from its beginning.
     start_after: Option<&'context str>,
+    /// Optional explicit scan prefix owned by a durable `OrphanCleanup` task
+    /// (`data/forge` or `data/bulk`). When `None`, direct callers scan all
+    /// enabled orphan prefixes in lexicographical order.
+    scan_prefix: Option<&'context str>,
     /// Durable task that owns this run, when a task drives it. The batch
     /// identity is seeded from this UUID so two periodic tasks selecting the
     /// same paths stay distinct while one task's retry and takeover do not.
@@ -526,6 +668,8 @@ pub(super) struct OrphanGcScan<'scan> {
     pub(super) age_cutoff_ms: Option<i64>,
     /// Exclusive resume key taken from the task's durable cursor.
     pub(super) start_after: Option<&'scan str>,
+    /// Optional task-owned scan prefix (`data/forge` or `data/bulk`).
+    pub(super) scan_prefix: Option<&'scan str>,
     /// Durable task owning this run, when a task drives it. Seeds the prepared
     /// batch identity so retry and takeover of one task reuse it.
     pub(super) task_id: Option<Uuid>,
@@ -559,6 +703,7 @@ impl Forge {
             stop,
             age_cutoff_ms: scan.age_cutoff_ms,
             start_after: scan.start_after,
+            scan_prefix: scan.scan_prefix,
             task_id: scan.task_id,
         };
         self.run_orphan_gc_for_table_inner(lease, &table).await
@@ -602,6 +747,7 @@ impl Forge {
             stop,
             age_cutoff_ms: None,
             start_after: None,
+            scan_prefix: None,
             task_id: None,
         };
         self.load_maintenance_protection(ProtectionRequest {
@@ -635,6 +781,7 @@ impl Forge {
             stop: &stop,
             age_cutoff_ms: None,
             start_after: None,
+            scan_prefix: None,
             task_id: None,
         };
         self.load_maintenance_protection(ProtectionRequest {
@@ -670,6 +817,7 @@ impl Forge {
             stop: &stop,
             age_cutoff_ms: None,
             start_after: None,
+            scan_prefix: None,
             task_id: None,
         };
         let protection = self
@@ -860,6 +1008,7 @@ impl Forge {
                     now: self.core.clock.now()?,
                     age_cutoff_ms: None,
                     start_after: None,
+                    scan_prefix: None,
                     task_id: Some(task_id),
                 },
                 &CancellationToken::new(),
@@ -1108,6 +1257,7 @@ impl Forge {
             composed.blocked,
             table_context.now,
             object_age_cutoff,
+            self.core.config.enable_bulk_orphan_gc,
         ))
     }
 
@@ -1383,52 +1533,71 @@ impl Forge {
             page_cap,
             "enumerating bounded orphan-GC candidates"
         );
-        // The scan is bounded to the Forge root rather than the whole
-        // table prefix. Nothing outside that root is addressable by orphan
-        // collection anyway, and a task-owned cursor must name a key strictly
-        // beneath the prefix its plan fixes — which is exactly this root.
-        let prefix = format!("{}/", forge_data_prefix(binding));
-        let mut pages = self
-            .core
-            .object_store
-            .list_pages(&prefix, table.start_after);
+        // When a durable task owns a single scan prefix (`data/forge` or
+        // `data/bulk`), scan strictly beneath that prefix so its durable cursor
+        // frontier always stays inside the task's prefix. Direct callers
+        // (`scan_prefix == None`) scan enabled prefixes in strict
+        // lexicographical order (`data/bulk/` < `data/forge/`).
+        let explicit_prefix = table.scan_prefix.map(|p| format!("{p}/"));
+        let bulk_prefix = format!("{}/", bulk_data_prefix(binding));
+        let forge_prefix = format!("{}/", forge_data_prefix(binding));
+        let mut prefixes: Vec<(&str, Option<&str>)> = Vec::with_capacity(2);
+        if let Some(ref only) = explicit_prefix {
+            prefixes.push((only.as_str(), table.start_after));
+        } else {
+            if self.core.config.enable_bulk_orphan_gc
+                && table
+                    .start_after
+                    .is_none_or(|cursor| cursor < forge_prefix.as_str())
+            {
+                prefixes.push((bulk_prefix.as_str(), table.start_after));
+            }
+            let forge_start_after = table
+                .start_after
+                .filter(|cursor| cursor.starts_with(forge_prefix.as_str()));
+            prefixes.push((forge_prefix.as_str(), forge_start_after));
+        }
+
         let batch_cap = self.core.config.max_gc_candidates_per_batch;
         let mut candidates = Vec::new();
         let mut frontier: Option<String> = None;
         let mut scanned_pages = 0_usize;
         let mut partial = false;
-        'scan: loop {
-            // Bounds are checked *after* a page is consumed so an exhausted
-            // prefix is reported as complete rather than as a run that merely
-            // ran out of budget. A durable task cursor turns that difference
-            // into "succeeded" versus "resume forever".
-            let Some(page) = pages.next().await else {
-                break;
-            };
-            let mut entries = page.map_err(ForgeError::ObjectList)?;
-            scanned_pages = scanned_pages.saturating_add(1);
-            // Key order is what makes the frontier meaningful, and a backend is
-            // only required to page — not to order within a page.
-            entries.sort_unstable_by(|left, right| left.location.cmp(&right.location));
-            for entry in entries {
-                if candidates.len() >= batch_cap {
-                    // Stopping *before* this entry is what keeps the frontier
-                    // honest: the cursor must never move past work no batch
-                    // considered.
+        'scan: for (prefix, start_after) in prefixes {
+            let mut pages = self.core.object_store.list_pages(prefix, start_after);
+            loop {
+                // Bounds are checked *after* a page is consumed so an exhausted
+                // prefix is reported as complete rather than as a run that merely
+                // ran out of budget. A durable task cursor turns that difference
+                // into "succeeded" versus "resume forever".
+                let Some(page) = pages.next().await else {
+                    break;
+                };
+                let mut entries = page.map_err(ForgeError::ObjectList)?;
+                scanned_pages = scanned_pages.saturating_add(1);
+                // Key order is what makes the frontier meaningful, and a backend is
+                // only required to page — not to order within a page.
+                entries.sort_unstable_by(|left, right| left.location.cmp(&right.location));
+                for entry in entries {
+                    if candidates.len() >= batch_cap {
+                        // Stopping *before* this entry is what keeps the frontier
+                        // honest: the cursor must never move past work no batch
+                        // considered.
+                        partial = true;
+                        break 'scan;
+                    }
+                    let path = entry.location.to_string();
+                    if protection.gc_eligibility(binding, &path, ObjectEvidence::Present(&entry))
+                        == GcEligibility::Eligible
+                    {
+                        candidates.push(path.clone());
+                    }
+                    frontier = Some(path);
+                }
+                if scanned_pages >= page_cap || Instant::now() >= deadline {
                     partial = true;
                     break 'scan;
                 }
-                let path = entry.location.to_string();
-                if protection.gc_eligibility(binding, &path, ObjectEvidence::Present(&entry))
-                    == GcEligibility::Eligible
-                {
-                    candidates.push(path.clone());
-                }
-                frontier = Some(path);
-            }
-            if scanned_pages >= page_cap || Instant::now() >= deadline {
-                partial = true;
-                break;
             }
         }
         candidates.sort_unstable();
@@ -1579,15 +1748,14 @@ impl Forge {
                 detail: "orphan-GC transition detail is not canonical".to_owned(),
             });
         }
-        let protection = self
-            .load_maintenance_protection(ProtectionRequest {
-                table,
-                current_gc_detail: Some(detail),
-                cleanup_exemption: None,
-            })
-            .await?;
-        // The exclusive table authority is taken after the protection load
-        // and held through every delete's outcome.
+        // OC-4: Acquire exclusive table-maintenance authority *before*
+        // refreshing current/retained snapshot, metadata/definition, and
+        // durable active-output protection roots. Because bulk publication
+        // acquires `FOR SHARE` on the same maintenance authority row before
+        // evaluating fresh PostgreSQL time and performing its CAS (OC-3),
+        // holding `exclusive` across the protection refresh and deletion loop
+        // serializes cleanup with bulk publication and prevents deleting a
+        // concurrently committed bulk snapshot.
         let mut authority_conn = self
             .core
             .vala
@@ -1597,11 +1765,17 @@ impl Forge {
         let exclusive = super::table_authority::TableAuthority::new(&mut authority_conn)
             .exclusive(table.key.tenant, &table.key.table_ref)
             .await?;
-        // The lease TTL bounds the authority hold: the store has no request
-        // timeout of its own. A batch cut off at the bound leaves its
-        // operation open, and the idempotent replay re-proves every candidate.
-        let tally = tokio::time::timeout(
-            self.core.config.lease_ttl,
+        // The lease TTL bounds the authority hold (both protection refresh and
+        // deletions): a slow catalog or store cannot hold the exclusive table
+        // authority indefinitely.
+        let tally = tokio::time::timeout(self.core.config.lease_ttl, async {
+            let protection = self
+                .load_maintenance_protection(ProtectionRequest {
+                    table,
+                    current_gc_detail: Some(detail),
+                    cleanup_exemption: None,
+                })
+                .await?;
             self.apply_gc_deletions(
                 lease,
                 table,
@@ -1609,11 +1783,12 @@ impl Forge {
                 &protection,
                 candidate_paths,
                 request.deadline,
-            ),
-        )
+            )
+            .await
+        })
         .await
         .unwrap_or(Err(ForgeError::Timeout {
-            operation: "orphan-GC deletion under table authority",
+            operation: "orphan-GC protection refresh and deletion under table authority",
         }));
         drop(exclusive);
         authority_conn.commit().await.map_err(ForgeError::Sql)?;
@@ -2080,12 +2255,8 @@ mod tests {
         let protected_path = forge_path(Uuid::now_v7());
         let mut live = ProtectedLiveSet::default();
         live.insert(protected_path.clone());
-        let protection = MaintenanceProtection {
-            live_set: live,
-            destructive_maintenance: DestructiveMaintenance::Allowed,
-            now: DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time"),
-            object_age_cutoff: cutoff,
-        };
+        let now = DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time");
+        let protection = MaintenanceProtection::new(live, false, now, cutoff, true);
         let old_metadata = object_meta(old);
         let young_metadata = object_meta(young);
 
@@ -2110,12 +2281,13 @@ mod tests {
             ),
             GcEligibility::Protected
         );
-        let blocked = MaintenanceProtection {
-            live_set: ProtectedLiveSet::default(),
-            destructive_maintenance: DestructiveMaintenance::Blocked,
-            now: protection.now,
-            object_age_cutoff: cutoff,
-        };
+        let blocked = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            true,
+            protection.now,
+            cutoff,
+            true,
+        );
         assert_eq!(
             blocked.gc_eligibility(
                 &binding,
@@ -2182,12 +2354,7 @@ mod tests {
         let mut live = ProtectedLiveSet::default();
         live.insert(rereferenced.clone());
         let now = DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time");
-        let protection = MaintenanceProtection {
-            live_set: live,
-            destructive_maintenance: DestructiveMaintenance::Allowed,
-            now,
-            object_age_cutoff: cutoff,
-        };
+        let protection = MaintenanceProtection::new(live, false, now, cutoff, true);
         let old_metadata = object_meta(old);
         let young_metadata = object_meta(young);
 
@@ -2209,12 +2376,8 @@ mod tests {
             GcEligibility::Protected,
             "a candidate a retained head still reaches must survive its own prepared set"
         );
-        let blocked = MaintenanceProtection {
-            live_set: ProtectedLiveSet::default(),
-            destructive_maintenance: DestructiveMaintenance::Blocked,
-            now,
-            object_age_cutoff: cutoff,
-        };
+        let blocked =
+            MaintenanceProtection::new(ProtectedLiveSet::default(), true, now, cutoff, true);
         assert_eq!(
             blocked.expired_cleanup_eligibility(
                 &binding,
@@ -2333,6 +2496,7 @@ mod tests {
             composed.blocked,
             DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time"),
             DateTime::<Utc>::from_timestamp_millis(24 * 60 * 60 * 1_000).expect("timestamp"),
+            true,
         )
     }
 
@@ -2600,5 +2764,179 @@ mod tests {
         assert_each_orphan_root_is_load_bearing(&paths);
         assert_orphan_binding_age_and_evidence_refuse(&paths);
         assert_only_canonical_recipe_paths_are_addressable(&paths);
+    }
+
+    /// Proves canonical `BulkOutputIdentity` parsing, the 24-hour bulk grace
+    /// floor (`max(orphan_gc_ttl, 24h)`), unknown-timestamp protection,
+    /// live-set protection, and the `enable_bulk_orphan_gc` rollout gate
+    /// (OC-1, OC-4, OC-6).
+    #[test]
+    fn s9_bulk_output_identity_and_grace_floor_contract() {
+        let binding = TenantTableBinding::resolve((
+            DataTenantId::new(Uuid::now_v7()).expect("tenant"),
+            crate::catalog::TableRef::new(
+                crate::namespaces::BifrostNamespace::Traces,
+                "bulk_gc_events",
+            ),
+        ))
+        .expect("binding");
+        let bulk_root = bulk_data_prefix(&binding);
+        let op_id = Uuid::now_v7();
+        let file_id = Uuid::now_v7();
+        let canonical = format!(
+            "{bulk_root}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex"
+        );
+        let canonical_dims = format!(
+            "{bulk_root}/2/{op_id}/partition_granularity=day/partition_start=2026-01-02T00Z/dims=0123456789abcdef/00012-{file_id}.vortex"
+        );
+        assert_eq!(
+            BulkOutputIdentity::parse(&canonical, &bulk_root),
+            Ok(BulkOutputIdentity {
+                table_version: 1,
+                bulk_op_id: op_id,
+                ordinal: 0,
+                file_uuid: file_id,
+            })
+        );
+        assert_eq!(
+            BulkOutputIdentity::parse(&canonical_dims, &bulk_root),
+            Ok(BulkOutputIdentity {
+                table_version: 2,
+                bulk_op_id: op_id,
+                ordinal: 12,
+                file_uuid: file_id,
+            })
+        );
+        // Non-canonical / malformed / cross-class paths are rejected.
+        for bad in [
+            format!(
+                "{bulk_root}/0/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{bulk_root}/01/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{bulk_root}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.parquet"
+            ),
+            format!(
+                "{bulk_root}/1/not-a-uuid/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{bulk_root}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/dims=UPPER/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{}/data/forge/1/{op_id}-00000-{file_id}.vortex",
+                binding.object_prefix
+            ),
+        ] {
+            assert!(
+                BulkOutputIdentity::parse(&bad, &bulk_root).is_err(),
+                "malformed bulk path must be rejected: {bad}"
+            );
+        }
+
+        // OC-1: Even if `orphan_gc_ttl` is lowered to 1 second (`cutoff = now - 1s`),
+        // bulk objects must still wait the full 24-hour grace floor.
+        let now = DateTime::<Utc>::from_timestamp(72 * 3600, 0).expect("now");
+        let short_ttl_cutoff = now - chrono::Duration::seconds(1);
+        let protection_short_ttl = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            false,
+            now,
+            short_ttl_cutoff,
+            true,
+        );
+
+        let young_12h = object_meta(now - chrono::Duration::hours(12));
+        let young_23h = object_meta(now - chrono::Duration::hours(23));
+        let aged_25h = object_meta(now - chrono::Duration::hours(25));
+        let unknown_epoch = object_meta(DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
+
+        assert_eq!(
+            protection_short_ttl.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&young_12h)
+            ),
+            GcEligibility::TooYoung,
+            "12h bulk object inside active writer lifetime must survive"
+        );
+        assert_eq!(
+            protection_short_ttl.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&young_23h)
+            ),
+            GcEligibility::TooYoung,
+            "23h bulk object inside 24h floor must survive even when orphan_gc_ttl=1s"
+        );
+        assert_eq!(
+            protection_short_ttl.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&aged_25h)
+            ),
+            GcEligibility::Eligible,
+            "25h unreferenced canonical bulk object is eligible"
+        );
+        assert_eq!(
+            protection_short_ttl.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&unknown_epoch)
+            ),
+            GcEligibility::Protected,
+            "unknown epoch timestamp must stay protected (OC-4)"
+        );
+
+        // Raising `orphan_gc_ttl` to 48h delays bulk cleanup to 48h.
+        let long_ttl_cutoff = now - chrono::Duration::hours(48);
+        let protection_long_ttl = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            false,
+            now,
+            long_ttl_cutoff,
+            true,
+        );
+        assert_eq!(
+            protection_long_ttl.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&aged_25h)
+            ),
+            GcEligibility::TooYoung,
+            "raising orphan_gc_ttl to 48h must delay bulk cleanup"
+        );
+
+        // Retained/live-set protection preserves aged bulk files.
+        let mut live = ProtectedLiveSet::default();
+        live.insert(canonical.clone());
+        let protection_live = MaintenanceProtection::new(live, false, now, short_ttl_cutoff, true);
+        assert_eq!(
+            protection_live.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&aged_25h)
+            ),
+            GcEligibility::Protected
+        );
+
+        // OC-6: Disabling bulk orphan GC rejects bulk candidates while leaving Forge unaffected.
+        let protection_disabled = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            false,
+            now,
+            short_ttl_cutoff,
+            false,
+        );
+        assert_eq!(
+            protection_disabled.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&aged_25h)
+            ),
+            GcEligibility::InvalidPath,
+            "disabled bulk orphan GC must not admit bulk candidates"
+        );
     }
 }

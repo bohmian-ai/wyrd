@@ -1232,12 +1232,16 @@ impl BifrostCatalog {
 
     /// Writes `staged_table`'s Iceberg metadata document and atomically swaps
     /// the catalog pointer in a single tenant `PostgreSQL` transaction, fencing
-    /// both `pinned_table_version` (for `pinned_table_uuid`) and
-    /// `expected_location`.
+    /// Atomically publishes `staged_table` in one `PostgreSQL` transaction
+    /// serialized against table maintenance and fenced on optional
+    /// `publication_deadline`, `pinned_table_version` (for
+    /// `pinned_table_uuid`), and `expected_location`.
     ///
-    /// Returns `Ok(true)` when the SQL CAS committed, or `Ok(false)` when
-    /// either the table's definition version or metadata location moved
-    /// concurrently.
+    /// Returns [`PublishSnapshotOutcome::Published`] when the SQL CAS
+    /// committed, [`PublishSnapshotOutcome::Expired`] when fresh post-lock
+    /// `PostgreSQL` time exceeded `publication_deadline`, or
+    /// [`PublishSnapshotOutcome::Conflict`] when either the table's definition
+    /// version or metadata location moved concurrently.
     ///
     /// # Errors
     /// Returns [`BifrostCatalogError::Iceberg`] when deriving or writing the
@@ -1248,11 +1252,13 @@ impl BifrostCatalog {
         &self,
         tenant: DataTenantId,
         binding: &TenantTableBinding,
-        pinned_table_uuid: Uuid,
-        pinned_table_version: TableVersion,
+        pinned: (Uuid, TableVersion, Option<chrono::DateTime<chrono::Utc>>),
         expected_location: &str,
         staged_table: &Table,
-    ) -> Result<bool, BifrostCatalogError> {
+    ) -> Result<vala_sql::queries::olap_catalog::PublishSnapshotOutcome, BifrostCatalogError> {
+        use vala_sql::queries::olap_catalog::{PublishSnapshotOutcome, PublishSnapshotParams};
+
+        let (pinned_table_uuid, pinned_table_version, publication_deadline) = pinned;
         let staged_location_str = staged_table.metadata_location_result()?;
         let staged_location: iceberg::MetadataLocation = staged_location_str.parse()?;
         staged_table
@@ -1262,18 +1268,22 @@ impl BifrostCatalog {
         let published_location = staged_location.to_string();
 
         let mut conn = self.postgres.tenant_conn(tenant).await?;
-        let swapped = vala_sql::queries::olap_catalog::publish_snapshot(
+        let table_uuid_str = pinned_table_uuid.to_string();
+        let outcome = vala_sql::queries::olap_catalog::publish_snapshot(
             &mut conn,
-            &binding.logical_namespace,
-            &binding.table_name,
-            &pinned_table_uuid.to_string(),
-            pinned_table_version.get(),
-            expected_location,
-            &published_location,
+            PublishSnapshotParams {
+                namespace_name: &binding.logical_namespace,
+                table_name: &binding.table_name,
+                table_uuid: &table_uuid_str,
+                table_version: pinned_table_version.get(),
+                expected_location,
+                published_location: &published_location,
+                publication_deadline,
+            },
         )
         .await?;
-        if !swapped {
-            return Ok(false);
+        if outcome != PublishSnapshotOutcome::Published {
+            return Ok(outcome);
         }
         vala_sql::queries::oracle_reader_authority::BifrostTableMaintenanceAuthority::new(
             &mut conn,
@@ -1284,7 +1294,7 @@ impl BifrostCatalog {
         })
         .await?;
         conn.commit().await?;
-        Ok(true)
+        Ok(PublishSnapshotOutcome::Published)
     }
 
     /// Returns the deployment's default target data-file size in bytes.

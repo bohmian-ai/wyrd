@@ -22,6 +22,30 @@ import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { Badge, cn } from './ui/primitives';
 
+/** A list page's server cursors: the rows before and after it, when there are any. */
+export type ListPage = { readonly older?: readonly QueryParam[]; readonly newer?: readonly QueryParam[] };
+/** Which page a reader asked for: after or before one row's cursor values. */
+export type PageAsk = { readonly after: readonly QueryParam[] } | { readonly before: readonly QueryParam[] };
+
+/** Older/Newer by the server's cursors under a list; renders nothing on a list with one page. */
+export function Pager({ page, shown, onPage }: { page: ListPage; shown: string; onPage: (ask: PageAsk) => void }) {
+  if (!page.newer && !page.older) return null;
+  const button = 'inline-flex h-7 items-center rounded-[2px] border border-[var(--border)] bg-[var(--surface)] px-2.5 font-sans text-[12px] text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer disabled:opacity-50';
+  return (
+    <nav aria-label="Pages" className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3.5 py-2 font-mono text-[12px] text-[var(--muted)]">
+      <span>Showing {shown}</span>
+      <span className="inline-flex gap-1.5">
+        <button type="button" disabled={!page.newer} onClick={() => page.newer && onPage({ before: page.newer })} className={button}>
+          ‹ Newer
+        </button>
+        <button type="button" disabled={!page.older} onClick={() => page.older && onPage({ after: page.older })} className={button}>
+          Older ›
+        </button>
+      </span>
+    </nav>
+  );
+}
+
 interface LiveRecordTableProps {
   table: RecordTableProps;
   labels?: Readonly<Record<string, string>>;
@@ -30,7 +54,7 @@ interface LiveRecordTableProps {
   onSort?: (sort: ListSort) => void;
   onColumns?: (columns: readonly string[]) => void;
   /** Newer and Older: the page before the first row or after the last, by the server's cursors; absent, no pager renders. */
-  onPage?: (page: { readonly after: readonly QueryParam[] } | { readonly before: readonly QueryParam[] }) => void;
+  onPage?: (page: PageAsk) => void;
   /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
   controls?: HTMLElement | null;
   /** A results grid: 30px rows, tabular numerals, and a header pinned over a body that scrolls both ways. */
@@ -601,19 +625,7 @@ export function LiveRecordTable({
           </tbody>
         </table>
       </div>
-      {page && (page.newer || page.older) && (
-        <nav aria-label="Pages" className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3.5 py-2 font-mono text-[12px] text-[var(--muted)]">
-          <span>Showing {counted(rows.rows.length)}</span>
-          <span className="inline-flex gap-1.5">
-            <button type="button" disabled={!page.newer} onClick={() => page.newer && onPage?.({ before: page.newer })} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)] disabled:opacity-50')}>
-              ‹ Newer
-            </button>
-            <button type="button" disabled={!page.older} onClick={() => page.older && onPage?.({ after: page.older })} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)] disabled:opacity-50')}>
-              Older ›
-            </button>
-          </span>
-        </nav>
-      )}
+      {page && onPage && <Pager page={page} shown={counted(rows.rows.length)} onPage={onPage} />}
     </div>
   );
 }

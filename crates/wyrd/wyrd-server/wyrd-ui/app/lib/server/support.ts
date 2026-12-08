@@ -1,8 +1,8 @@
 /**
  * The supporting reads of the Observe and Verify boards: everything beside
- * the list that counts the same population. The first HTML reads them in the
- * page load; a client navigation or refresh reads them from the page's
- * `support` route instead, which the browser cancels by closing its request.
+ * the list that counts the same population. The page reads them from its
+ * `support` route when the population changes, which the browser cancels by
+ * closing its request; the page's own loader reads only the list.
  */
 import {
   loadExecutionCharts,

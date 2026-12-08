@@ -3,8 +3,10 @@ import { expect, test, vi } from 'vitest';
 import type { Executor, QueryResult, WireRequest } from 'wyrd-ai-ui/loaders';
 import { loader, shouldRevalidate } from '~/routes/tenant-verify';
 import { loader as supportLoader } from '~/routes/tenant-verify-support';
+import { loader as observeLoader, shouldRevalidate as observeRevalidates } from '~/routes/tenant-observe';
+import { loader as observeSupportLoader } from '~/routes/tenant-observe-support';
 
-/** Every read the Verify board issues, per executor batch (one sequential wave each). */
+/** Every read the Verify and Observe boards issue, per executor batch (one sequential wave each). */
 const batches: WireRequest[][] = [];
 /** How many rows each read answers. */
 const size = { rows: 1 };
@@ -16,8 +18,8 @@ const executor: Executor = {
 };
 const answer = (rows: number): QueryResult =>
   ({
-    columns: [{ name: 'value' }, { name: 'executions' }],
-    rows: Array.from({ length: rows }, (_, i) => [`v-${i}`, 1]),
+    columns: ['value', 'executions', 'start_time_unix_nano', 'duration_nano'].map((name) => ({ name })),
+    rows: Array.from({ length: rows }, (_, i) => [`v-${i}`, 1, '2026-11-24T13:00:00Z', 1_000_000]),
     terminal: { outcome: 'success', row_count: rows, warnings: [] }
   }) as never;
 vi.mock('wyrd-ai-ui/node', () => ({ nodeExecutor: () => executor }));
@@ -63,4 +65,42 @@ test('opening a facet reruns no loader; a new page or population does', () => {
   expect(revalidates('?last=1h', '?last=1h&facets=run_id')).toBe(false);
   expect(revalidates('?last=1h&facets=run_id', '?last=1h')).toBe(false);
   expect(revalidates('?last=1h', '?last=6h')).toBe(true);
+});
+
+const OBSERVE = 'http://ui.test/t/acme/observe';
+
+test('an Observe list page reads the list alone, the same at 1 and 50 rows, for Traces, Spans and Logs', async () => {
+  const list = [['bifrost.query']];
+  // A Traces page then counts the spans and errors of its visible traces in one read.
+  const traces = [['bifrost.query'], ['bifrost.query']];
+  for (const [search, waves] of [
+    ['?signal=traces', traces],
+    ['?signal=traces&mode=spans', list],
+    ['?signal=logs', list],
+    ['?signal=logs&after=%5B%222026-11-24T13%3A00%3A00Z%22%2C%22r-1%22%5D', list]
+  ] as const) {
+    expect(await cost(() => observeLoader(args(`${OBSERVE}${search}`)), 1)).toEqual(waves);
+    expect(await cost(() => observeLoader(args(`${OBSERVE}${search}`)), 50)).toEqual(waves);
+  }
+});
+
+test('Observe support reads the population once at any size, and an opened facet reads only that facet', async () => {
+  const support = `${OBSERVE}/support?signal=logs&last=1h`;
+  const full = await cost(() => observeSupportLoader(args(support)), 1);
+  expect(await cost(() => observeSupportLoader(args(support)), 50)).toEqual(full);
+
+  const facet = await cost(() => observeSupportLoader(args(`${support}&facet=service_name`)), 1);
+  expect(facet).toEqual([['bifrost.query']]);
+  expect(await cost(() => observeSupportLoader(args(`${support}&facet=service_name`)), 50)).toEqual(facet);
+
+  const refused = (await observeSupportLoader(args(`${support}&facet=not_a_column`))) as Response;
+  expect(refused.status).toBe(400);
+});
+
+test('selecting a span or opening an Observe facet reruns no loader; a new page does', () => {
+  const revalidates = (from: string, to: string) =>
+    observeRevalidates({ currentUrl: new URL(`${OBSERVE}${from}`), nextUrl: new URL(`${OBSERVE}${to}`), defaultShouldRevalidate: true } as never);
+  expect(revalidates('?signal=logs', '?signal=logs&facets=event_name')).toBe(false);
+  expect(revalidates('?trace=t-1', '?trace=t-1&span=s-2')).toBe(false);
+  expect(revalidates('?signal=logs', '?signal=logs&after=%5B%22x%22%5D')).toBe(true);
 });

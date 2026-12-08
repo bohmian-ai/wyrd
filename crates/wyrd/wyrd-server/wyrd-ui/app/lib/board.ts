@@ -9,7 +9,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRevalidator } from 'react-router';
-import { wyrdProblem, type Problem } from 'wyrd-ai-ui/loaders';
+import { wyrdProblem, type FacetRailProps, type Problem } from 'wyrd-ai-ui/loaders';
 
 /** How often Live re-reads the board. */
 export const LIVE_MS = 10_000;
@@ -147,4 +147,12 @@ export function useLive(live: boolean, data: unknown, after: () => Promise<unkno
       clearTimeout(timer);
     };
   }, [live]);
+}
+
+/** One rail of the facets read apart, in `columns` order; none when nothing has been counted yet. */
+export function mergedRail(columns: readonly string[], read: Readonly<Record<string, FacetRailProps | undefined>>): FacetRailProps | undefined {
+  const counted = columns.map((column) => read[column]).filter((f): f is FacetRailProps => f?.result.state === 'populated' || f?.result.state === 'empty');
+  if (!counted.length) return undefined;
+  const facets = counted.flatMap((f) => ('data' in f.result ? f.result.data.facets : []));
+  return { input: { ...counted[0].input, facets: facets.map((f) => f.column) }, result: { state: 'populated', data: { facets } } };
 }

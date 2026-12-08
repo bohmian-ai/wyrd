@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import {
@@ -12,7 +12,6 @@ import {
   resolveRange,
   spanTree,
   validatePanel,
-  type FacetRailInput,
   type FacetRailProps,
   type LoadContext,
   type Problem,
@@ -22,7 +21,7 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { fmtCount, fmtDuration, fmtNumber } from 'wyrd-ai-ui/format';
-import { observeSupport } from '$lib/server/support';
+import type { observeSupport } from '$lib/server/support';
 import {
   DETAIL_PARAMS,
   FACETS,
@@ -33,6 +32,7 @@ import {
   listInputs,
   listSignal,
   moved,
+  population,
   readState,
   writeState,
   zoomed,
@@ -43,17 +43,19 @@ import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
 import { LiveRecordDetail } from '~/components/RecordDetail';
-import { LiveRecordTable } from '~/components/RecordTable';
+import { LiveRecordTable, Pager, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
 import { ObserveTop } from '~/components/observe/Console';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { Badge, cn } from '~/components/ui/primitives';
-import { exceptSpanSelection } from '~/lib/revalidate';
+import { exceptParams } from '~/lib/revalidate';
+import { mergedRail, useFacetReads, useLive, useSupport } from '~/lib/board';
 import type { loader as spanLoader } from './tenant-observe-span';
 import { useThemeMode } from '~/lib/chartTheme';
 
-export const shouldRevalidate = exceptSpanSelection;
+/** Selecting a span or opening a facet reads only that; the list is not read again. */
+export const shouldRevalidate = exceptParams('span', 'facets');
 
 const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
 const LEVELS = {
@@ -78,8 +80,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: inputProblem('Observe', applied.error.issues[0]),
       list: undefined,
       series: undefined,
-      support: undefined,
-      facets: undefined,
       waterfall: undefined,
       record: undefined,
       openTraceId: null as string | null,
@@ -104,8 +104,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: rail,
       list: undefined,
       series: undefined,
-      support: undefined,
-      facets: undefined,
       waterfall: undefined,
       record: undefined,
       openTraceId: null as string | null,
@@ -122,8 +120,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
       problem: listed,
       list: undefined,
       series: undefined,
-      support: undefined,
-      facets: undefined,
       waterfall: undefined,
       record: undefined,
       openTraceId: null as string | null,
@@ -133,15 +129,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   const [traceId, spanId, logParam] = DETAIL_PARAMS.map((k) => url.searchParams.get(k));
-  const openFacetsParam = url.searchParams.get('facets')?.split(',').filter(Boolean) ?? [];
-  const allowedFacets = FACETS[listSignal(listState)] ?? [];
-  // Load default top 2 facets on Logs so the filter rail is immediately useful, plus any user-opened facets.
-  const defaultFacets = signal === 'logs' ? ['severity_text', 'service_name'] : [];
-  // Metrics counts no facet here: its explorer reads a Service or Card choice when the reader opens it.
   const metrics = signal === 'metrics';
-  const activeFacets = metrics
-    ? []
-    : [...new Set([...defaultFacets, ...openFacetsParam])].filter((c) => (allowedFacets as readonly string[]).includes(c));
 
   let parsedLog: unknown = undefined;
   if (logParam) {
@@ -153,13 +141,10 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   }
 
   // Metrics reads the selected metric's series, and its recorded points only while their inspector is open;
-  // its explorer reads the metric names itself, so choosing a calculation never reads them again.
-  const [list, support, facets, waterfall, logRecord, series] = await Promise.all([
+  // its explorer reads the metric names itself, so choosing a calculation never reads them again. The
+  // population's overview, timeline and facets are the board's own reads from `observe/support`.
+  const [list, waterfall, logRecord, series] = await Promise.all([
     !metrics || listState.points ? (loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>) : undefined,
-    metrics ? undefined : observeSupport(listState, rail.input as FacetRailInput, context),
-    activeFacets.length > 0
-      ? (loadPanel('FacetRail', { ...(rail.input as FacetRailInput), facets: activeFacets }, context) as Promise<FacetRailProps>)
-      : undefined,
     traceId
       ? (loadPanel('TraceWaterfall', { traceId, ...(spanId ? { spanId } : {}) }, context) as Promise<
           TraceWaterfallProps | Problem
@@ -192,9 +177,6 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     problem: undefined,
     list,
     series,
-    support,
-    facets,
-    activeFacets,
     waterfall,
     record: spanRecord,
     openTraceId: traceId,
@@ -237,8 +219,35 @@ export default function TenantObserve() {
   const current = data.state;
   const isLogs = current.signal === 'logs';
   const label = { traces: 'Traces', logs: 'Logs', metrics: 'Metrics' }[current.signal];
-  const boardFacets = FACETS[listSignal(current)] ?? [];
-  const activeFacets = data.activeFacets ?? [];
+  const metrics = current.signal === 'metrics';
+  const boardFacets: readonly string[] = FACETS[listSignal(current)] ?? [];
+  // Opened facets live in the URL, which a toggle changes without rerunning the loader; Logs opens Level and Service by default.
+  const opened = searchParams.get('facets');
+  const activeFacets = metrics ? [] : (opened === null ? (isLogs ? ['severity_text', 'service_name'] : []) : opened.split(',')).filter((c) => boardFacets.includes(c));
+
+  // The population's support and each opened facet: read when the population changes, never for a page, sort or column.
+  const key = data.range && !data.problem && !metrics ? writeState(population(current)).toString() : undefined;
+  const supportHref = (facet?: string) => {
+    if (!data.range) return undefined;
+    const search = writeState({ ...population(current), from: data.range.from, to: data.range.to });
+    if (facet) search.set('facet', facet);
+    return `${base}/observe/support?${search}`;
+  };
+  const support = useSupport<Awaited<ReturnType<typeof observeSupport>>>(key, () => supportHref());
+  const facetReads = useFacetReads<FacetRailProps>((column) => supportHref(column));
+  const openNow = useRef(activeFacets);
+  openNow.current = activeFacets;
+  useEffect(() => {
+    if (key) void facetReads.reload(openNow.current);
+  }, [key]);
+  useLive(current.live, data, () => Promise.all([support.reload(), facetReads.reload(openNow.current)]));
+  const rail = useMemo(
+    () => mergedRail(activeFacets, Object.fromEntries(Object.entries(facetReads.reads).map(([column, read]) => [column, read.value]))),
+    [facetReads.reads, activeFacets.join(',')],
+  );
+  const boardProblems = [support.problem, ...Object.values(facetReads.reads).map((read) => read.problem)].filter((p) => p !== undefined);
+  const brushed = ({ from, to }: { from: string; to: string }) => go(zoomed(current, Date.parse(from), Date.parse(to)));
+  const onPage = (page: PageAsk) => go({ ...closed(current), page: 'after' in page ? { after: [...page.after] } : { before: [...page.before] } });
 
   const buildUrl = (next: ObserveState, extra?: Record<string, string | null>) => {
     const params = writeState(moved(current, next));
@@ -254,11 +263,12 @@ export default function TenantObserve() {
   const go = (next: ObserveState, extra?: Record<string, string | null>) => navigate(buildUrl(next, extra));
 
   const toggleFacetColumn = (col: string) => {
-    const next = activeFacets.includes(col) ? activeFacets.filter((c) => c !== col) : [...activeFacets, col];
-    const params = writeState(current);
-    if (next.length) params.set('facets', next.join(','));
-    else params.delete('facets');
-    navigate(`${base}/observe?${params.toString()}`);
+    const open = activeFacets.includes(col);
+    const next = new URLSearchParams(searchParams);
+    next.set('facets', (open ? activeFacets.filter((c) => c !== col) : [...activeFacets, col]).join(','));
+    setSearchParams(next, { replace: true, preventScrollReset: true });
+    if (open) facetReads.close(col);
+    else void facetReads.open(col);
   };
 
   const toggleWhere = (column: string, value: string | number | boolean | null, not = false) => {
@@ -375,7 +385,7 @@ export default function TenantObserve() {
   };
 
   const totals = useMemo(() => {
-    const read = data.support?.overview?.totals;
+    const read = support.value?.overview?.totals;
     if (read?.state !== 'populated' || !data.range) return undefined;
     const row = read.data.rows[0];
     if (!row) return undefined;
@@ -390,7 +400,7 @@ export default function TenantObserve() {
       p95: Math.round(at('p95_ms')),
       minutes,
     };
-  }, [data.support, data.range]);
+  }, [support.value, data.range]);
 
   const traceSummary = useMemo(() => {
     const wf = data.waterfall;
@@ -411,10 +421,11 @@ export default function TenantObserve() {
   const logTableData = isLogs && data.list?.result.state === 'populated' ? data.list.result.data.rows : undefined;
   const logCols = logTableData?.columns ?? [];
   const logRows = logTableData?.rows ?? [];
+  const logPage = isLogs && data.list?.result.state === 'populated' ? data.list.result.data.page : undefined;
 
   const renderFacetRail = () => (
     <div className="space-y-3">
-      {data.facets && <LiveFacetRail rail={data.facets} onFilter={(c, v) => toggleWhere(c, v)} />}
+      {rail && <LiveFacetRail rail={rail} onFilter={(c, v) => toggleWhere(c, v)} />}
       <ul className="m-0 flex flex-col gap-0.5 list-none p-0" aria-label="Facets">
         {boardFacets.map((col) => {
           const open = activeFacets.includes(col);
@@ -551,6 +562,11 @@ export default function TenantObserve() {
           </ul>
         )}
 
+        {boardProblems.map((issue, i) => (
+          <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger)]">
+            {issue.title}: {issue.detail}
+          </p>
+        ))}
         {data.problem ? (
           <div className="rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 font-mono text-[12px] text-[var(--danger)]">
             {data.problem.title}: {data.problem.detail}
@@ -560,13 +576,14 @@ export default function TenantObserve() {
         ) : isLogs ? (
           <>
             {/* Logs Severity Timeline */}
-            {data.support?.timeline && (
+            {support.value?.timeline && (
               <WyrdChart
-                chart={data.support.timeline}
-                title={`${data.support.timeline.input.title ?? 'Logs'} · drag to zoom`}
+                chart={support.value.timeline}
+                title={`${support.value.timeline.input.title ?? 'Logs'} · drag to zoom`}
                 bars
                 colors={LEVELS}
                 themeMode={themeMode}
+                onRangeSelect={brushed}
               />
             )}
 
@@ -676,6 +693,7 @@ export default function TenantObserve() {
                         })}
                       </tbody>
                     </table>
+                    {logPage && <Pager page={logPage} shown={`${fmtCount(logRows.length)} ${logRows.length === 1 ? 'record' : 'records'}`} onPage={onPage} />}
                   </div>
                 ) : (
                   <p className="px-4 py-8 text-center font-mono text-[12px] text-[var(--muted)]">
@@ -689,14 +707,14 @@ export default function TenantObserve() {
         ) : (
           <>
             {/* Traces: 3 Compact RED ECharts Tiles — 1:1 with Svelte */}
-            {data.support?.overview && (
+            {support.value?.overview && (
               <section className="grid gap-2" aria-label="Overview">
                 <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
                   Drag across any chart to zoom all three
                 </p>
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
                   <WyrdChart
-                    chart={data.support.overview.spans}
+                    chart={support.value.overview.spans}
                     title="Spans / min"
                     bars
                     colors={{ spans: 'var(--declare)' }}
@@ -709,9 +727,10 @@ export default function TenantObserve() {
                         : undefined
                     }
                     themeMode={themeMode}
+                    onRangeSelect={brushed}
                   />
                   <WyrdChart
-                    chart={data.support.overview.errors}
+                    chart={support.value.overview.errors}
                     title="Errors"
                     bars
                     colors={{ errors: 'var(--danger)' }}
@@ -725,13 +744,15 @@ export default function TenantObserve() {
                         : undefined
                     }
                     themeMode={themeMode}
+                    onRangeSelect={brushed}
                   />
                   <WyrdChart
-                    chart={data.support.overview.duration}
+                    chart={support.value.overview.duration}
                     title="Duration"
                     colors={DURATIONS}
                     headline={totals ? { value: `p95 ${fmtDuration(totals.p95)}` } : undefined}
                     themeMode={themeMode}
+                    onRangeSelect={brushed}
                   />
                 </div>
               </section>
@@ -814,6 +835,7 @@ export default function TenantObserve() {
                   table={data.list}
                   controls={listTools}
                   onSort={(sort) => go({ ...closed(current), sort })}
+                  onPage={onPage}
                   onColumns={(columns) => go({ ...closed(current), columns })}
                   onOpen={({ trace_id, span_id }) => {
                     if (trace_id) openTrace(trace_id, span_id);

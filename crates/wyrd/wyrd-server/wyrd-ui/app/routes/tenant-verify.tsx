@@ -20,7 +20,7 @@ import { PRESETS, appliedRange, moved, population, readState, writeState, zoomed
 import { pullHref } from '$lib/repositories-host';
 import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs } from '$lib/verify-host';
 import { exceptParams } from '~/lib/revalidate';
-import { useFacetReads, useLive, useSupport } from '~/lib/board';
+import { mergedRail, useFacetReads, useLive, useSupport } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
@@ -152,15 +152,7 @@ export default function TenantVerify() {
     [support.value, extras.reads],
   );
 
-  const combinedRail = useMemo<FacetRailProps | undefined>(() => {
-    const read = openFacets.map((col) => facetsRead[col]).filter(
-      (f): f is FacetRailProps => f?.result.state === 'populated' || f?.result.state === 'empty'
-    );
-    if (!read.length) return undefined;
-    const facets = read.flatMap((f) => ('data' in f.result ? f.result.data.facets : []));
-    const input = { ...read[0].input, facets: facets.map((f) => f.column) };
-    return { input, result: { state: 'populated', data: { facets } } };
-  }, [facetsRead, openFacets.join(',')]);
+  const combinedRail = useMemo(() => mergedRail(openFacets, facetsRead), [facetsRead, openFacets.join(',')]);
 
   const totalExecutions = useMemo(() => {
     const statuses = support.value?.facets.status?.result;

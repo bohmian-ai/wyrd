@@ -1,15 +1,17 @@
 import type { LoaderFunctionArgs } from 'react-router';
-import { RangeSchema, inputProblem, resolveRange, validatePanel, type FacetRailInput } from 'wyrd-ai-ui/loaders';
+import { RangeSchema, inputProblem, loadFacetRail, resolveRange, validatePanel, type FacetRailInput } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { observeSupport, untilDeparted } from '$lib/server/support';
-import { appliedRange, listInputs, population, readState } from '$lib/observe-host';
+import { FACETS, appliedRange, listInputs, listSignal, population, readState } from '$lib/observe-host';
+import { problem } from '$lib/server/problem';
 import { refuse, requireApiSession } from '~/server/session';
 
 /**
  * Observe's supporting reads for the population the search params name, as
  * this tenant's browser session. Only the population's params are read, so
  * list choices never change the answer; the browser cancels the reads by
- * abandoning the request. A malformed range or refused input reads nothing.
+ * abandoning the request. `facet` reads that one facet's counts instead, as
+ * opening it does. A malformed range or refused input reads nothing.
  */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const session = await requireApiSession(params.tenantKey, request);
@@ -19,7 +21,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const rail = validatePanel('FacetRail', listInputs(state).facets);
   if ('code' in rail) return refuse(rail);
   const range = resolveRange(applied.data);
+  const facet = new URL(request.url).searchParams.get('facet');
+  if (facet !== null && !(FACETS[listSignal(state)] as readonly string[]).includes(facet)) return refuse(problem('validation'));
+  const input = rail.input as FacetRailInput;
   return Response.json(
-    await untilDeparted({ request }, (signal) => observeSupport(state, rail.input as FacetRailInput, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal })),
+    await untilDeparted<unknown>({ request }, (signal) => {
+      const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal };
+      return facet === null ? observeSupport(state, input, context) : loadFacetRail({ ...input, facets: [facet] }, context);
+    }),
   );
 }

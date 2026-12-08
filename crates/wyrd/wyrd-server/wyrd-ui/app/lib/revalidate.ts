@@ -16,6 +16,3 @@ export function exceptParams(...overlays: string[]) {
     return rest(currentUrl) === rest(nextUrl) ? false : defaultShouldRevalidate;
   };
 }
-
-/** Selecting a span changes only the `span` search param, and its record is read by a fetcher. */
-export const exceptSpanSelection = exceptParams('span');

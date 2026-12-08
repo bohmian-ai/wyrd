@@ -2922,9 +2922,7 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
                 }
             })
             .await
-            .map_err(|_| {
-                format!("{case}: sibling captures were never released")
-            })??;
+            .map_err(|_| format!("{case}: sibling captures were never released"))??;
         }
     }
 
@@ -3106,8 +3104,9 @@ async fn r3_refrozen_roster_controls_warm_template() -> Result<(), JourneyError>
         ("group_2".to_owned(), 8),
         ("group_3".to_owned(), 8),
     ];
-    let grouped_sql =
-        format!("SELECT filter_key, COUNT(*) AS matched FROM {fqn} GROUP BY filter_key ORDER BY filter_key");
+    let grouped_sql = format!(
+        "SELECT filter_key, COUNT(*) AS matched FROM {fqn} GROUP BY filter_key ORDER BY filter_key"
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
         loop {
@@ -3206,10 +3205,9 @@ async fn r3_refrozen_roster_controls_warm_template() -> Result<(), JourneyError>
         .into());
     }
     if warm_class != QueryClass::Analytical {
-        return Err(format!(
-            "warm path after refreeze expected Analytical, saw {warm_class:?}"
-        )
-        .into());
+        return Err(
+            format!("warm path after refreeze expected Analytical, saw {warm_class:?}").into(),
+        );
     }
     if warm_rows != expected {
         return Err(format!("warm path rows {warm_rows:?} != {expected:?}").into());

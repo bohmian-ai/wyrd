@@ -21,7 +21,8 @@ pub(crate) mod observer;
 pub(crate) mod policy;
 pub(crate) mod queue;
 pub(crate) mod variant_combine;
-pub(crate) mod vortex_rewrite;
+pub(crate) mod vortex;
+pub(crate) use vortex as vortex_rewrite;
 
 pub use executor::{ForgeManagedRewrite, ForgePlannedAttempt, ForgePlannedRewrite};
 pub use fingerprint::{ForgeRewriteEvidence, ForgeRewriteOutcome, ForgeUnsettledOutput};

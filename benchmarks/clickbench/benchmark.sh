@@ -2,19 +2,17 @@
 # Self-contained ClickHouse ClickBench benchmark runner for Wyrd Bifrost.
 #
 # Supports two modes:
-#   1. Official / production mode (zero env vars):
-#      Uses installed or release-fetched `wyrd-server` + `capacity`, sets
-#      `WYRD_USE_NATIVE_RESOURCES=1` (full native host resources, `tuned: no`),
-#      loads all 100 Parquet partitions (~100M rows) via `--load-only
-#      --keep-state`, drops OS page caches AFTER load (`sync && echo 3 >
-#      /proc/sys/vm/drop_caches`) when root, runs all 43 queries x TRIES=3
-#      (1 cold + 2 hot) via `--reuse-state`, and writes a ClickBench-format
-#      JSON summary to `results/<machine>.json`.
-#   2. Local development override mode (invoked by `mise run benchmark:bifrost:clickbench`):
-#      Sets `WYRD_USE_NATIVE_RESOURCES=0` alongside `WYRD_CPU_LIMIT` /
-#      `WYRD_MEMORY_LIMIT_BYTES`, respects `WYRD_SERVER_BIN`,
-#      `WYRD_CAPACITY_BIN`, and `CLICKBENCH_*` overrides, and forwards all CLI
-#      arguments cleanly to `capacity clickbench`.
+#   1. Official standalone mode (zero env vars, copy-and-run on any host):
+#      Uses installed `capacity` + `wyrd-server` (or downloads the latest
+#      GitHub release), sets `WYRD_USE_NATIVE_RESOURCES=1` (`tuned: no`),
+#      loads all 100 Parquet partitions (~100M rows), drops OS page cache
+#      after load when root, runs all 43 queries x TRIES=3 (1 cold + 2 hot),
+#      and writes ClickBench-format JSON to `results/<machine>.json`.
+#   2. Local development mode (via `mise run benchmark:bifrost:clickbench`):
+#      Sets `WYRD_CLICKBENCH_AUTO_BUILD=1` and `WYRD_CPU_LIMIT` /
+#      `WYRD_MEMORY_LIMIT_BYTES`, builds `bench:build:debug` (with `--debug`)
+#      or `bench:build` (default dist), and forwards all other flags directly
+#      to `capacity clickbench`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,7 +21,6 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly REPO_ROOT
 
 readonly DEFAULT_TRIES=3
-readonly CLICKBENCH_BASE_URL="https://datasets.clickhouse.com/hits_compatible/athena_partitioned"
 readonly WYRD_RELEASE_REPO="${WYRD_RELEASE_REPO:-wyrd-ai/wyrd}"
 
 OUTPUT_LOG=""
@@ -37,48 +34,36 @@ Usage: benchmarks/clickbench/benchmark.sh [OPTIONS] [-- <capacity clickbench arg
 
 Self-contained ClickBench runner for Wyrd Bifrost (43 queries x 3 tries, tuned: no).
 
-Official / production mode (zero env vars):
+Standalone / official mode (zero env vars):
   benchmarks/clickbench/benchmark.sh
-    - Uses installed `capacity` + `wyrd-server` (or downloads pinned WYRD_VERSION)
-    - Exports WYRD_USE_NATIVE_RESOURCES=1 (full native host CPU and memory)
+    - Uses installed `capacity` + `wyrd-server` or downloads the latest GitHub release
+    - Uses full native host CPU and memory (WYRD_USE_NATIVE_RESOURCES=1)
     - Downloads missing ClickBench Parquet partitions (hits_{0..99}.parquet)
-    - Starts isolated PostgreSQL (if DATABASE_URL is unset) and `wyrd-server`
-    - When root (or CLICKBENCH_DROP_CACHES=1): runs 2-step sequence
-      (1) `capacity clickbench --load-only --keep-state <dir>`
-      (2) `sync && echo 3 > /proc/sys/vm/drop_caches` AFTER load finishes
-      (3) `capacity clickbench --reuse-state <dir>` for cold + hot queries
-    - Runs all 43 queries x TRIES=3 (1 cold + 2 hot)
-    - Writes ClickBench JSON summary to benchmarks/clickbench/results/<machine>.json
+    - Drops OS page cache after load when root (or CLICKBENCH_DROP_CACHES=1)
+    - Runs all 43 queries x TRIES=3 and writes results/<machine>.json
 
 Local development mode (via mise):
-  mise run benchmark:bifrost:clickbench -- [--files N] [--queries 0,20,42] \
+  mise run benchmark:bifrost:clickbench -- [--debug] [--files N] [--queries 0,20,42] \
     [--runs N] [--data-dir PATH] [--keep-state DIR | --reuse-state DIR] \
     [--verify] [--profile cpu|heap|both] [--allow-dirty]
 
 Options:
   -h, --help                Show this help text and exit.
+  --debug                   Use/build debug binaries (target/debug) instead of dist.
   All other flags are forwarded directly to `capacity clickbench`.
 
 Environment variables:
-  WYRD_VERSION              Release tag to fetch when binaries are absent (default: latest)
-  WYRD_CAPACITY_BIN         Path to `capacity` binary (default: local dist or PATH)
-  WYRD_SERVER_BIN           Path to `wyrd-server` binary (default: beside capacity or PATH)
-  WYRD_CPU_LIMIT            Optional vCPU cap (sets WYRD_USE_NATIVE_RESOURCES=0 and WYRD_BIFROST_EFFECTIVE_CPU)
-  WYRD_MEMORY_LIMIT_BYTES   Optional memory cap in bytes (sets WYRD_USE_NATIVE_RESOURCES=0 and WYRD_BIFROST_PROCESS_MEMORY_LIMIT_BYTES)
+  WYRD_VERSION              GitHub release tag to fetch when binaries are absent (default: latest)
+  WYRD_CAPACITY_BIN         Explicit path to `capacity` binary
+  WYRD_SERVER_BIN           Explicit path to `wyrd-server` binary
+  WYRD_CPU_LIMIT            Optional vCPU cap (disables native resource auto-detection)
+  WYRD_MEMORY_LIMIT_BYTES   Optional memory cap in bytes (disables native resource auto-detection)
   DATABASE_URL              Existing PostgreSQL DSN (if unset, wraps with local Postgres)
-  TRIES                     Tries per query in prod mode (default: 3)
+  TRIES                     Tries per query when --runs is omitted (default: 3)
   CLICKBENCH_DATA_DIR       Parquet cache directory (default: ~/.cache/wyrd/clickbench/hits_partitioned)
   CLICKBENCH_RESULTS_DIR    Output directory for <machine>.json (default: benchmarks/clickbench/results)
   CLICKBENCH_MACHINE        Machine name for results/<machine>.json (default: auto-detected)
   CLICKBENCH_DROP_CACHES    auto (default: drop when root), 1 (force), or 0 (skip)
-  CLICKBENCH_REUSE_STATE    Equivalent to --reuse-state <dir>
-  CLICKBENCH_FILES          Equivalent to --files <1..=100>
-  CLICKBENCH_QUERIES        Equivalent to --queries <list>
-  CLICKBENCH_RUNS           Equivalent to --runs <N>
-  CLICKBENCH_VERIFY         Set 1/true to pass --verify
-  CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap|both>
-  CLICKBENCH_ALLOW_DIRTY    Set 1/true to pass --allow-dirty
-  CLICKBENCH_EXTRA_ARGS     Additional space-separated flags forwarded to `capacity clickbench`
 EOF
 }
 
@@ -101,9 +86,7 @@ has_flag() {
   shift
   local arg
   for arg in "$@"; do
-    if [[ "$arg" == "$needle" ]]; then
-      return 0
-    fi
+    [[ "$arg" == "$needle" ]] && return 0
   done
   return 1
 }
@@ -124,12 +107,8 @@ extract_flag_value() {
 
 should_drop_caches() {
   local setting="${CLICKBENCH_DROP_CACHES:-auto}"
-  if is_falsy "$setting"; then
-    return 1
-  fi
-  if is_truthy "$setting"; then
-    return 0
-  fi
+  is_falsy "$setting" && return 1
+  is_truthy "$setting" && return 0
   [[ "$(id -u)" -eq 0 && -w /proc/sys/vm/drop_caches ]]
 }
 
@@ -193,9 +172,7 @@ fetch_release_binaries() {
   cache_dir="${HOME}/.cache/wyrd/releases/${version}/${target}"
   if [[ -x "${cache_dir}/capacity" && -x "${cache_dir}/wyrd-server" ]]; then
     CAPACITY_BIN="${cache_dir}/capacity"
-    if [[ -z "$SERVER_BIN" ]]; then
-      SERVER_BIN="${cache_dir}/wyrd-server"
-    fi
+    SERVER_BIN="${SERVER_BIN:-${cache_dir}/wyrd-server}"
     return 0
   fi
 
@@ -228,18 +205,17 @@ fetch_release_binaries() {
   fi
 
   CAPACITY_BIN="${cache_dir}/capacity"
-  if [[ -z "$SERVER_BIN" ]]; then
-    SERVER_BIN="${cache_dir}/wyrd-server"
-  fi
+  SERVER_BIN="${SERVER_BIN:-${cache_dir}/wyrd-server}"
 }
 
 resolve_binaries() {
+  local local_bin_dir="$1"
   CAPACITY_BIN="${WYRD_CAPACITY_BIN:-}"
   SERVER_BIN="${WYRD_SERVER_BIN:-}"
 
   if [[ -z "$CAPACITY_BIN" ]]; then
-    if [[ -x "${REPO_ROOT}/target/profiling/dist/capacity" ]]; then
-      CAPACITY_BIN="${REPO_ROOT}/target/profiling/dist/capacity"
+    if [[ -x "${local_bin_dir}/capacity" ]]; then
+      CAPACITY_BIN="${local_bin_dir}/capacity"
     elif command -v capacity >/dev/null 2>&1; then
       CAPACITY_BIN="$(command -v capacity)"
     else
@@ -257,8 +233,8 @@ resolve_binaries() {
     beside="$(dirname "$CAPACITY_BIN")/wyrd-server"
     if [[ -x "$beside" ]]; then
       SERVER_BIN="$beside"
-    elif [[ -x "${REPO_ROOT}/target/profiling/dist/wyrd-server" ]]; then
-      SERVER_BIN="${REPO_ROOT}/target/profiling/dist/wyrd-server"
+    elif [[ -x "${local_bin_dir}/wyrd-server" ]]; then
+      SERVER_BIN="${local_bin_dir}/wyrd-server"
     elif command -v wyrd-server >/dev/null 2>&1; then
       SERVER_BIN="$(command -v wyrd-server)"
     fi
@@ -274,38 +250,27 @@ resolve_binaries() {
   fi
 }
 
-prefetch_partitions_if_requested() {
-  local data_dir="$1"
-  local file_count="$2"
-
-  if ! is_truthy "${CLICKBENCH_PREFETCH:-0}"; then
-    return 0
-  fi
-
-  mkdir -p "$data_dir"
-  local i dest url
-  for ((i = 0; i < file_count; i++)); do
-    dest="${data_dir}/hits_${i}.parquet"
-    if [[ ! -s "$dest" ]]; then
-      url="${CLICKBENCH_BASE_URL}/hits_${i}.parquet"
-      echo "[clickbench] downloading ${url} -> ${dest}" >&2
-      curl -fsSL "$url" -o "${dest}.part"
-      mv "${dest}.part" "$dest"
-    fi
-  done
-}
-
-build_capacity_cmd() {
-  CAPACITY_CMD=()
+run_capacity() {
+  local cmd=()
   if [[ -n "${DATABASE_URL:-}" ]]; then
-    CAPACITY_CMD=("$CAPACITY_BIN" clickbench "$@")
+    cmd=("$CAPACITY_BIN" clickbench "$@")
   elif [[ -x "${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" ]]; then
-    CAPACITY_CMD=("${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" -- "$CAPACITY_BIN" clickbench "$@")
+    cmd=("${REPO_ROOT}/scripts/postgres/with-test-postgres.sh" -- "$CAPACITY_BIN" clickbench "$@")
   else
     echo "[clickbench] DATABASE_URL is unset and scripts/postgres/with-test-postgres.sh is unavailable." >&2
     echo "[clickbench] Start PostgreSQL and export DATABASE_URL, WYRD_DATABASE_URL, and WYRD_PLATFORM_DATABASE_URL." >&2
     exit 1
   fi
+  "${cmd[@]}"
+}
+
+run_capacity_logged() {
+  local status=0
+  set +e
+  run_capacity "$@" 2>&1 | tee "$OUTPUT_LOG"
+  status="${PIPESTATUS[0]}"
+  set -e
+  return "$status"
 }
 
 emit_clickbench_json() {
@@ -314,48 +279,19 @@ emit_clickbench_json() {
   local machine="$3"
 
   mkdir -p "$(dirname "$dest_json")"
-
-  if command -v python3 >/dev/null 2>&1; then
+  if [[ -n "$machine" ]] && command -v python3 >/dev/null 2>&1; then
     python3 - "$src_json" "$dest_json" "$machine" <<'PY'
-import json
-import sys
-
-src_path, dest_path, machine = sys.argv[1], sys.argv[2], sys.argv[3]
-with open(src_path, "r", encoding="utf-8") as fh:
-    raw = json.load(fh)
-
-tags = list(raw.get("tags") or [])
-if not tags:
-    tags = ["Rust", "Vortex", "Apache Iceberg", "tuned: no"]
-
-out = {
-    "system": raw.get("system") or "Wyrd Bifrost",
-    "date": raw.get("date") or "",
-    "machine": machine or raw.get("machine") or "unknown",
-    "cluster_size": raw.get("cluster_size", 1),
-    "comment": raw.get("comment") or "Wyrd Bifrost (tuned: no)",
-    "tags": tags,
-    "load_time": raw.get("load_time", 0.0),
-    "data_size": raw.get("data_size", 0),
-    "result": raw.get("result") or [],
-}
-
-with open(dest_path, "w", encoding="utf-8") as fh:
-    json.dump(out, fh, indent=2)
+import json, sys
+src, dest, machine = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(src, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+data["machine"] = machine
+with open(dest, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
     fh.write("\n")
 PY
-  elif command -v jq >/dev/null 2>&1; then
-    jq --arg machine "$machine" '{
-      system: (.system // "Wyrd Bifrost"),
-      date: (.date // ""),
-      machine: (if $machine != "" then $machine else (.machine // "unknown") end),
-      cluster_size: (.cluster_size // 1),
-      comment: (.comment // "Wyrd Bifrost (tuned: no)"),
-      tags: (if ((.tags // []) | length) > 0 then .tags else ["Rust", "Vortex", "Apache Iceberg", "tuned: no"] end),
-      load_time: (.load_time // 0),
-      data_size: (.data_size // 0),
-      result: (.result // [])
-    }' "$src_json" > "$dest_json"
+  elif [[ -n "$machine" ]] && command -v jq >/dev/null 2>&1; then
+    jq --arg machine "$machine" '.machine = $machine' "$src_json" > "$dest_json"
   else
     cp "$src_json" "$dest_json"
   fi
@@ -382,26 +318,20 @@ main() {
     esac
   done
 
+  local local_bin_dir="${REPO_ROOT}/target/profiling/dist"
+  local build_task="bench:build"
+  if [[ "$debug_mode" -eq 1 ]]; then
+    local_bin_dir="${REPO_ROOT}/target/debug"
+    build_task="bench:build:debug"
+  fi
   if is_truthy "${WYRD_CLICKBENCH_AUTO_BUILD:-0}"; then
-    if [[ "$debug_mode" -eq 1 ]]; then
-      mise run bench:build:debug
-      export WYRD_SERVER_BIN="${REPO_ROOT}/target/debug/wyrd-server"
-      export WYRD_CAPACITY_BIN="${REPO_ROOT}/target/debug/capacity"
-    else
-      mise run bench:build
-      export WYRD_SERVER_BIN="${REPO_ROOT}/target/profiling/dist/wyrd-server"
-      export WYRD_CAPACITY_BIN="${REPO_ROOT}/target/profiling/dist/capacity"
-    fi
-  elif [[ "$debug_mode" -eq 1 ]]; then
-    export WYRD_SERVER_BIN="${WYRD_SERVER_BIN:-${REPO_ROOT}/target/debug/wyrd-server}"
-    export WYRD_CAPACITY_BIN="${WYRD_CAPACITY_BIN:-${REPO_ROOT}/target/debug/capacity}"
+    mise run "$build_task"
   fi
 
-  resolve_binaries
+  resolve_binaries "$local_bin_dir"
 
-  # Resource limits: official prod mode uses full native host resources
-  # (WYRD_USE_NATIVE_RESOURCES=1); local dev / mise overrides disable native
-  # auto-detection and forward explicit CPU/memory limits.
+  # Official standalone mode uses full native host resources; local mise runs
+  # pass explicit CPU/memory limits.
   if [[ -z "${WYRD_CPU_LIMIT:-}" && -z "${WYRD_MEMORY_LIMIT_BYTES:-}" ]]; then
     export WYRD_USE_NATIVE_RESOURCES=1
   else
@@ -416,63 +346,24 @@ main() {
     fi
   fi
 
-  local data_dir="${CLICKBENCH_DATA_DIR:-${WYRD_CLICKBENCH_DATA_DIR:-${HOME}/.cache/wyrd/clickbench/hits_partitioned}}"
-  export WYRD_CLICKBENCH_DATA_DIR="$data_dir"
+  export WYRD_CLICKBENCH_DATA_DIR="${CLICKBENCH_DATA_DIR:-${WYRD_CLICKBENCH_DATA_DIR:-${HOME}/.cache/wyrd/clickbench/hits_partitioned}}"
 
-  # Assemble arguments from environment overrides (without duplicating explicit CLI flags).
-  local env_args=()
-  if [[ -n "${CLICKBENCH_FILES:-}" ]] && ! has_flag --files "${cli_args[@]}"; then
-    env_args+=(--files "$CLICKBENCH_FILES")
+  local all_args=()
+  if ! has_flag --runs "${cli_args[@]}"; then
+    all_args+=(--runs "${TRIES:-$DEFAULT_TRIES}")
   fi
-  if [[ -n "${CLICKBENCH_QUERIES:-}" ]] && ! has_flag --queries "${cli_args[@]}"; then
-    env_args+=(--queries "$CLICKBENCH_QUERIES")
-  fi
-  local desired_runs="${CLICKBENCH_RUNS:-${TRIES:-$DEFAULT_TRIES}}"
-  if [[ -n "$desired_runs" ]] && ! has_flag --runs "${cli_args[@]}"; then
-    env_args+=(--runs "$desired_runs")
-  fi
-  if [[ -n "${CLICKBENCH_REUSE_STATE:-}" ]] \
-    && ! has_flag --reuse-state "${cli_args[@]}" \
-    && ! has_flag --keep-state "${cli_args[@]}" \
-    && ! has_flag --save-state "${cli_args[@]}"; then
-    env_args+=(--reuse-state "$CLICKBENCH_REUSE_STATE")
-  fi
-  if is_truthy "${CLICKBENCH_VERIFY:-0}" && ! has_flag --verify "${cli_args[@]}"; then
-    env_args+=(--verify)
-  fi
-  if [[ -n "${CLICKBENCH_PROFILE:-}" ]] && ! has_flag --profile "${cli_args[@]}"; then
-    env_args+=(--profile "$CLICKBENCH_PROFILE")
-  fi
-  if is_truthy "${CLICKBENCH_ALLOW_DIRTY:-0}" && ! has_flag --allow-dirty "${cli_args[@]}"; then
-    env_args+=(--allow-dirty)
-  fi
-  if [[ -n "${CLICKBENCH_EXTRA_ARGS:-}" ]]; then
-    local extra=()
-    read -r -a extra <<< "$CLICKBENCH_EXTRA_ARGS"
-    env_args+=("${extra[@]}")
-  fi
-
-  local all_args=("${env_args[@]}" "${cli_args[@]}")
-
-  local target_files="${CLICKBENCH_FILES:-100}"
-  prefetch_partitions_if_requested "$data_dir" "$target_files"
+  all_args+=("${cli_args[@]}")
 
   OUTPUT_LOG="$(mktemp)"
   local run_status=0
 
   if has_flag --reuse-state "${all_args[@]}"; then
-    # Pre-loaded state: drop OS page cache right before measured cold+hot queries.
     if should_drop_caches; then
       drop_os_page_caches
     fi
-    build_capacity_cmd "${all_args[@]}"
-    set +e
-    "${CAPACITY_CMD[@]}" 2>&1 | tee "$OUTPUT_LOG"
-    run_status="${PIPESTATUS[0]}"
-    set -e
+    run_capacity_logged "${all_args[@]}" || run_status=$?
   elif should_drop_caches && ! has_flag --load-only "${all_args[@]}"; then
-    # Fresh load with OS page-cache drop: 2-step sequence so caches are dropped
-    # AFTER load writes finish and BEFORE measured cold queries start.
+    # Fresh load with OS page-cache drop: load -> drop caches -> measured queries.
     local state_dir=""
     if state_dir="$(extract_flag_value --save-state "${all_args[@]}")"; then
       :
@@ -521,28 +412,16 @@ main() {
       esac
     done
 
-    load_args+=(--load-only --keep-state "$state_dir")
-    query_args+=(--reuse-state "$state_dir")
-
     echo "[clickbench] step 1/3: loading dataset and saving state to ${state_dir}..." >&2
-    build_capacity_cmd "${load_args[@]}"
-    "${CAPACITY_CMD[@]}"
+    run_capacity "${load_args[@]}" --load-only --keep-state "$state_dir"
 
     echo "[clickbench] step 2/3: dropping OS page cache after load..." >&2
     drop_os_page_caches
 
     echo "[clickbench] step 3/3: running measured cold+hot queries from ${state_dir}..." >&2
-    build_capacity_cmd "${query_args[@]}"
-    set +e
-    "${CAPACITY_CMD[@]}" 2>&1 | tee "$OUTPUT_LOG"
-    run_status="${PIPESTATUS[0]}"
-    set -e
+    run_capacity_logged "${query_args[@]}" --reuse-state "$state_dir" || run_status=$?
   else
-    build_capacity_cmd "${all_args[@]}"
-    set +e
-    "${CAPACITY_CMD[@]}" 2>&1 | tee "$OUTPUT_LOG"
-    run_status="${PIPESTATUS[0]}"
-    set -e
+    run_capacity_logged "${all_args[@]}" || run_status=$?
   fi
 
   local result_json_path

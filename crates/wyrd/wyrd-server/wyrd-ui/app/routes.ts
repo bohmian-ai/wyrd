@@ -50,6 +50,8 @@ export default [
     route('t/:tenantKey/rum/applications', 'routes/tenant-rum-applications.tsx'),
     route('t/:tenantKey/rum/explorer', 'routes/tenant-rum-explorer.tsx'),
     route('t/:tenantKey/verify', 'routes/tenant-verify.tsx'),
+    // A resource route: the Verify board reads its charts and facet counts here, and only this loader answers.
+    route('t/:tenantKey/verify/support', 'routes/tenant-verify-support.tsx'),
     route('t/:tenantKey/verify/executions/:executionId', 'routes/tenant-verify-execution.tsx'),
     route('t/:tenantKey/query', 'routes/tenant-query.tsx'),
     // A resource route: the workbench posts run, save, tables and describe here, and only this action answers.

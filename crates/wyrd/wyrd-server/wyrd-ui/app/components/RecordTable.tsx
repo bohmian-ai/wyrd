@@ -15,6 +15,7 @@ import {
   sortColumns,
   type ListSort,
   type PullRequestRef,
+  type QueryParam,
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
 import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
@@ -28,7 +29,8 @@ interface LiveRecordTableProps {
   onOpenPullRequest?: (ref: PullRequestRef) => void;
   onSort?: (sort: ListSort) => void;
   onColumns?: (columns: readonly string[]) => void;
-  onPage?: (cursor: string | undefined) => void;
+  /** Newer and Older: the page before the first row or after the last, by the server's cursors; absent, no pager renders. */
+  onPage?: (page: { readonly after: readonly QueryParam[] } | { readonly before: readonly QueryParam[] }) => void;
   /** Where Wrap lines, Columns and CSV render, such as the host's list bar, instead of a bar above the table; `null` while the host mounts it. */
   controls?: HTMLElement | null;
   /** A results grid: 30px rows, tabular numerals, and a header pinned over a body that scrolls both ways. */
@@ -56,6 +58,7 @@ export function LiveRecordTable({
   onOpenPullRequest,
   onSort,
   onColumns,
+  onPage,
   controls,
   dense,
 }: LiveRecordTableProps) {
@@ -70,7 +73,8 @@ export function LiveRecordTable({
   const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map());
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
 
-  const loaded = result.state === 'populated' ? result.data : result.state === 'empty' ? { rows: result.data.rows, counts: undefined } : undefined;
+  const loaded = result.state === 'populated' ? result.data : result.state === 'empty' ? { rows: result.data.rows, counts: undefined, page: undefined } : undefined;
+  const page = onPage && loaded?.page;
   const rows = loaded?.rows;
 
   const projection = useMemo(() => ('signal' in input ? shownColumns(input) : undefined), [input]);
@@ -597,6 +601,19 @@ export function LiveRecordTable({
           </tbody>
         </table>
       </div>
+      {page && (page.newer || page.older) && (
+        <nav aria-label="Pages" className="flex items-center justify-between gap-2 border-t border-[var(--border)] px-3.5 py-2 font-mono text-[12px] text-[var(--muted)]">
+          <span>Showing {counted(rows.rows.length)}</span>
+          <span className="inline-flex gap-1.5">
+            <button type="button" disabled={!page.newer} onClick={() => page.newer && onPage?.({ before: page.newer })} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)] disabled:opacity-50')}>
+              ‹ Newer
+            </button>
+            <button type="button" disabled={!page.older} onClick={() => page.older && onPage?.({ after: page.older })} className={cn(toolButton, 'border-[var(--border)] text-[var(--text)] disabled:opacity-50')}>
+              Older ›
+            </button>
+          </span>
+        </nav>
+      )}
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLoaderData, useNavigate } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
@@ -10,15 +10,17 @@ import {
   resolveRange,
   validatePanel,
   type ChartProps,
-  type FacetRailInput,
   type FacetRailProps,
   type LoadContext,
   type RecordTableProps,
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
-import { verifySupport } from '$lib/server/support';
-import { PRESETS, appliedRange, moved, readState, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+import type { VerifyCharts, VerifyFacets } from '$lib/server/support';
+import { PRESETS, appliedRange, moved, population, readState, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+import { pullHref } from '$lib/repositories-host';
 import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs } from '$lib/verify-host';
+import { exceptParams } from '~/lib/revalidate';
+import { useFacetReads, useLive, useSupport } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
@@ -50,45 +52,29 @@ function counted(chart: ChartProps) {
   return { value: chart.result.data.rows.reduce((sum, row) => sum + Number(row[at] ?? 0), 0).toLocaleString('en-US') };
 }
 
+/** Opening or closing a facet changes only `facets`, which the board reads on its own; the list is not read again. */
+export const shouldRevalidate = exceptParams('facets');
+
+/**
+ * The Verify list as this tenant's browser session: one page of executions
+ * under the URL's range, WHERE, grouping, order and cursor. Its inputs pass
+ * their catalog schemas first; a malformed range or refused input issues no
+ * read. The charts, facet counts and Verifier names count the population, so
+ * the page reads them from `verify/support` only when the population changes
+ * or Live refreshes: paging, sorting and grouping read this list alone.
+ */
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const state = readState(url.searchParams);
+  const openFacets = VERIFY_FACETS.filter((facet) => !(VERIFY_OPEN as readonly string[]).includes(facet) && (url.searchParams.get('facets')?.split(',') ?? []).includes(facet));
   const applied = RangeSchema.safeParse(appliedRange(state));
-  if (!applied.success) {
-    return {
-      tenantKey,
-      state,
-      range: undefined,
-      problem: inputProblem('Verify', applied.error.issues[0]),
-      list: undefined,
-      support: undefined,
-    };
-  }
+  if (!applied.success) return { tenantKey, state, openFacets, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
   const range = resolveRange(applied.data);
-  const context: LoadContext = {
-    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
-    range,
-    signal: request.signal,
-  };
-  const extraFacets = url.searchParams.get('facets')?.split(',').filter(Boolean) ?? [];
-  const openFacets = [...new Set([...VERIFY_OPEN, ...extraFacets])];
-  const inputs = verifyInputs(state, openFacets);
-  const rails: FacetRailInput[] = [];
-  for (const facet of inputs.facets) {
-    const rail = validatePanel('FacetRail', facet);
-    if ('code' in rail) return { tenantKey, state, range, problem: rail, list: undefined, support: undefined, openFacets };
-    rails.push(rail.input as FacetRailInput);
-  }
-  const listed = validatePanel('RecordTable', inputs.list);
-  if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined, support: undefined, openFacets };
-
-  const [list, support] = await Promise.all([
-    loadPanel('RecordTable', listed.input, context) as Promise<RecordTableProps>,
-    verifySupport(state.where, rails, context),
-  ]);
-
-  return { tenantKey, state, range, problem: undefined, list, support, openFacets };
+  const listed = validatePanel('RecordTable', verifyInputs(state).list);
+  if ('code' in listed) return { tenantKey, state, openFacets, range, problem: listed, list: undefined };
+  const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
+  return { tenantKey, state, openFacets, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
 }
 
 export default function TenantVerify() {
@@ -100,7 +86,7 @@ export default function TenantVerify() {
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
 
-  const openFacets = data.openFacets ?? [...VERIFY_OPEN];
+  const openFacets: readonly string[] = [...VERIFY_OPEN, ...data.openFacets];
   const extraVerifyFacets = VERIFY_FACETS.filter((f) => !(VERIFY_OPEN as readonly string[]).includes(f));
 
   const href = (next: ObserveState, facetsList = openFacets) => {
@@ -110,9 +96,32 @@ export default function TenantVerify() {
     return `${base}/verify${search.size ? `?${search}` : ''}`;
   };
   const go = (next: ObserveState) => navigate(href(next));
+
+  // The population's support: read when its params change, never for a page, sort or group.
+  const key = data.range && !data.problem ? writeState(population(current)).toString() : undefined;
+  const supportHref = (facets?: string) => {
+    if (!data.range) return undefined;
+    const search = writeState({ ...population(current), from: data.range.from, to: data.range.to });
+    if (facets) {
+      search.set('facets', facets);
+      search.set('charts', '0');
+    }
+    return `${base}/verify/support?${search}`;
+  };
+  const support = useSupport<VerifyFacets & { charts: VerifyCharts }>(key, () => supportHref());
+  const extras = useFacetReads<VerifyFacets>((column) => supportHref(column));
+  const opened = useRef(data.openFacets);
+  opened.current = data.openFacets;
+  useEffect(() => {
+    void extras.reload(opened.current);
+  }, [key]);
+  useLive(current.live, data, () => Promise.all([support.reload(), extras.reload(opened.current)]));
+
   const toggleExtraFacet = (col: string) => {
-    const next = openFacets.includes(col) ? openFacets.filter((c) => c !== col) : [...openFacets, col];
-    navigate(href(current, next));
+    const open = openFacets.includes(col);
+    navigate(href(current, open ? openFacets.filter((c) => c !== col) : [...openFacets, col]), { replace: true, preventScrollReset: true });
+    if (open) extras.close(col);
+    else void extras.open(col);
   };
 
   const zoom = (factor: number) => {
@@ -121,6 +130,7 @@ export default function TenantVerify() {
     const [centre, half] = [(from + to) / 2, ((to - from) * factor) / 2];
     go(zoomed(current, centre - half, centre + half));
   };
+  const brushed = ({ from, to }: { from: string; to: string }) => go(zoomed(current, Date.parse(from), Date.parse(to)));
 
   const toggleWhere = (column: string, value: string | number | boolean | null) => {
     const exists = current.where.some((w) => w.column === column && w.value === value && !w.not);
@@ -130,27 +140,38 @@ export default function TenantVerify() {
     go({ ...current, where: nextWhere });
   };
 
+  const facetsRead = useMemo(() => {
+    const all: Record<string, FacetRailProps> = { ...support.value?.facets };
+    for (const read of Object.values(extras.reads)) if (read.value) Object.assign(all, read.value.facets);
+    return all;
+  }, [support.value, extras.reads]);
+  const labels = useMemo(
+    () => Object.assign({}, support.value?.labels, ...Object.values(extras.reads).map((read) => read.value?.labels)) as Record<string, string>,
+    [support.value, extras.reads],
+  );
+
   const combinedRail = useMemo<FacetRailProps | undefined>(() => {
-    if (!data.support) return undefined;
-    const read = VERIFY_OPEN.map((col) => data.support!.facets[col]).filter(
+    const read = openFacets.map((col) => facetsRead[col]).filter(
       (f): f is FacetRailProps => f?.result.state === 'populated' || f?.result.state === 'empty'
     );
     if (!read.length) return undefined;
     const facets = read.flatMap((f) => ('data' in f.result ? f.result.data.facets : []));
     const input = { ...read[0].input, facets: facets.map((f) => f.column) };
     return { input, result: { state: 'populated', data: { facets } } };
-  }, [data.support]);
+  }, [facetsRead, openFacets.join(',')]);
 
   const totalExecutions = useMemo(() => {
-    const statuses = data.support?.facets.status?.result;
+    const statuses = support.value?.facets.status?.result;
     if (!statuses || !('data' in statuses)) return undefined;
     return statuses.data.facets[0]?.values.rows.reduce((sum, row) => sum + Number(row[1]), 0);
-  }, [data.support]);
+  }, [support.value]);
 
   const verifierColors = useMemo(() => {
-    const order = data.support?.charts.verifierSeries ?? [];
+    const order = support.value?.charts.verifierSeries ?? [];
     return Object.fromEntries(order.map((name, i) => [name, SERIES[i % SERIES.length]]));
-  }, [data.support]);
+  }, [support.value]);
+  const charts = support.value?.charts;
+  const facetProblems = [support.problem, ...Object.values(extras.reads).map((read) => read.problem)].filter((p) => p !== undefined);
 
   return (
     <div>
@@ -241,29 +262,36 @@ export default function TenantVerify() {
         ) : (
           <>
             {/* 2 Compact Stacked Bar Charts — 1:1 with Svelte */}
-            {data.support && (
-              <section className="grid gap-2" aria-label="Timelines">
-                <p className="m-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
+            {charts && (
+              <section className="grid gap-2" aria-label="Timelines" aria-busy={support.pending}>
+                <p className="m-0 flex items-center gap-3 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
                   Drag across either chart to zoom both
+                  {current.from && (
+                    <button
+                      type="button"
+                      onClick={() => go({ ...current, from: undefined, to: undefined })}
+                      className="border-0 bg-transparent p-0 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--declare)] hover:underline cursor-pointer"
+                    >
+                      Reset zoom
+                    </button>
+                  )}
                 </p>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                  <WyrdChart
-                    chart={data.support.charts.verdicts}
-                    bars
-                    colors={VERDICTS}
-                    headline={counted(data.support.charts.verdicts)}
-                    themeMode={themeMode}
-                  />
-                  <WyrdChart
-                    chart={data.support.charts.verifiers}
-                    bars
-                    colors={verifierColors}
-                    headline={counted(data.support.charts.verifiers)}
-                    themeMode={themeMode}
-                  />
+                  <WyrdChart chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
+                  <WyrdChart chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
                 </div>
               </section>
             )}
+            {!charts && !support.problem && key && (
+              <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
+                Reading timelines…
+              </p>
+            )}
+            {facetProblems.map((issue, i) => (
+              <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger)]">
+                {issue.title}: {issue.detail}
+              </p>
+            ))}
 
             {/* Listbar — 1:1 with Svelte */}
             <div className="flex flex-wrap items-center gap-3 font-mono text-[12px]">
@@ -309,7 +337,7 @@ export default function TenantVerify() {
                 {combinedRail && (
                   <LiveFacetRail
                     rail={combinedRail}
-                    labels={data.support?.labels}
+                    labels={labels}
                     onFilter={toggleWhere}
                   />
                 )}
@@ -335,8 +363,10 @@ export default function TenantVerify() {
               {data.list && (
                 <LiveRecordTable
                   table={data.list}
-                  labels={data.support?.labels}
+                  labels={labels}
                   onSort={(sort) => go({ ...current, sort })}
+                  onPage={(page) => go({ ...current, page: 'after' in page ? { after: [...page.after] } : { before: [...page.before] } })}
+                  onOpenPullRequest={(ref) => navigate(pullHref(base, ref))}
                   onOpen={({ execution_id }) => {
                     if (execution_id) navigate(`${base}/verify/executions/${encodeURIComponent(execution_id)}`);
                   }}

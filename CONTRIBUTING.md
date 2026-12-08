@@ -64,7 +64,7 @@ inspect and give feedback on. No model and no github.com reads anything.
 To review real pull requests instead, connect your own App:
 
 1. Create your own GitHub App as in
-   [Connect GitHub](docs/src/content/docs/operate/connect-github.md), with the
+   [Connect GitHub](docs/src/content/docs/operate/connect-github.mdx), with the
    same permissions (Contents read-only, Pull requests and Checks read and
    write) and events (Pull request, Push), installed on
    `bohmian-ai/wyrd-example-py`. Use the loopback server for the browser

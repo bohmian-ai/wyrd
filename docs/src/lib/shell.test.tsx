@@ -138,7 +138,7 @@ describe('publication closure', () => {
       'get-started/introduction.md': page('Get started', 'Fixture start', 'Published quokkafern text. [Kept](/understand/kept/)'),
       'understand/kept.md': page('Understand', 'Kept concept', 'Retained concept.'),
       // A withdrawn page whose embed names an application file absent from the fixture.
-      'get-started/withdrawn.md': page(
+      'get-started/withdrawn.mdx': page(
         'Get started',
         'Withdrawn page',
         'Deferred zebracorn prose.\n\n<CodeFromFile file="examples/support-desk-app/service/ticket-complete.yaml" lang="yaml" />',
@@ -198,5 +198,32 @@ describe('publication closure', () => {
 
     // Search finds published text and nothing withdrawn (checked above).
     expect(read('search.json')).toContain('quokkafern');
+  }, 180_000);
+
+  it('built pages render their components, and twins carry the embedded source', () => {
+    const authored = ['get-started/setup.mdx', 'get-started/quickstart.mdx', 'get-started/introduction.mdx'];
+    const build = buildFixtureSite(
+      Object.fromEntries(authored.map((name) => [name, readFileSync(path.join(DOCS, 'src/content/docs', name), 'utf8')]))
+    );
+    const read = (file: string) => readFileSync(path.join(build, file), 'utf8');
+    // The text a reader sees: markup removed, entities decoded.
+    const text = (markup: string) =>
+      markup
+        .replace(/<[^>]+>/g, '')
+        .replace(/&(lt|gt|quot|#x27|#39|amp);/g, (_, e: string) => ({ lt: '<', gt: '>', quot: '"', '#x27': "'", '#39': "'", amp: '&' })[e]!);
+    const rust = readFileSync(path.join(DOCS, '../examples/setup-check/check.rs'), 'utf8').trimEnd();
+
+    for (const slug of ['get-started/setup', 'get-started/quickstart']) {
+      const page = read(`${slug}/index.html`);
+      const tabs = [...page.matchAll(/role="tab"[^>]*>([^<]*)</g)].map((m) => m[1]);
+      expect(tabs, slug).toEqual(expect.arrayContaining(['Python', 'Rust', 'TypeScript']));
+      expect(page, slug).not.toMatch(/&lt;\/?(LangTabs?|CodeFromFile)\b/);
+    }
+    expect(text(read('get-started/setup/index.html'))).toContain(rust);
+    expect(read('get-started/introduction/index.html')).toMatch(/role="img" aria-label="[^"]+"/);
+
+    const twin = read('get-started/setup.md');
+    expect(twin).toContain(rust);
+    expect(twin).not.toMatch(/<\/?(CodeFromFile|LangTabs?)\b/);
   }, 180_000);
 });

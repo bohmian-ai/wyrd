@@ -163,7 +163,7 @@ describe('page update date', () => {
 
   it('dates a committed page from its source file, whatever its frontmatter says', () => {
     const slug = 'get-started/introduction';
-    const source = `${docsRoot}src/content/docs/${slug}.md`;
+    const source = `${docsRoot}src/content/docs/${slug}.mdx`;
     expect(getEntry(slug)!.metadata.updated).toBe(gitDate(source) || undefined);
   });
 });

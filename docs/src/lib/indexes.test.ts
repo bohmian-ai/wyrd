@@ -87,20 +87,20 @@ function fixtureCorpus(omit: string[], drafts: string[] = []): string {
 
 // The routes a fixture corpus serves in production: every non-draft page.
 function publishedRoutes(dir: string): Set<string> {
-  const pages = execFileSync('find', [dir, '-name', '*.md'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+  const pages = execFileSync('find', [dir, '-name', '*.md', '-o', '-name', '*.mdx'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   return new Set([
     '/',
     ...pages
       .filter((file) => !/^draft: true$/m.test(readFileSync(file, 'utf8').split('\n---')[0]))
-      .map((file) => `/${path.relative(dir, file).replace(/\.md$/, '')}/`)
+      .map((file) => `/${path.relative(dir, file).replace(/\.mdx?$/, '')}/`)
   ]);
 }
 
 describe('machine-readable indexes follow published pages', () => {
   it('tolerates omitted onboarding and reference pages', () => {
     const cases = [
-      fixtureCorpus(['get-started/setup.md', 'get-started/quickstart.md', 'get-started/what-can-i-build.md', 'api/errors.md']),
-      fixtureCorpus([], ['get-started/setup.md', 'get-started/quickstart.md', 'get-started/what-can-i-build.md', 'api/errors.md'])
+      fixtureCorpus(['get-started/setup.mdx', 'get-started/quickstart.mdx', 'get-started/what-can-i-build.md', 'api/errors.md']),
+      fixtureCorpus([], ['get-started/setup.mdx', 'get-started/quickstart.mdx', 'get-started/what-can-i-build.md', 'api/errors.md'])
     ];
     const empty = mkdtempSync(path.join(tmpdir(), 'wyrd-docs-'));
     for (const dir of [...cases, empty]) {

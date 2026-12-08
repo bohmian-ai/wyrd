@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { pageText } from './page-text.js';
 
 const page = (slug: string) =>
-  readFileSync(new URL(`../../content/docs/${slug}.md`, import.meta.url), 'utf8');
+  readFileSync(new URL(`../../content/docs/${slug}.mdx`, import.meta.url), 'utf8');
 
 // llms-full.txt and each page's `.md` twin carry what a reader of the rendered
 // page sees, as plain Markdown: the embedded source itself, not the tag that

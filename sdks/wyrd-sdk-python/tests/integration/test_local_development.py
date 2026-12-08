@@ -1307,10 +1307,10 @@ def test_guided_manual_setup(language: str, tmp_path: Path) -> None:
     sql = (root / "examples/finance-release/stored-verdicts.sql").read_text()
     assert sql.splitlines()[-1] == prompt.split("```sql\n", 1)[1].split("```", 1)[0].strip()
     docs = root / "docs/src/content/docs/get-started"
-    quickstart = (docs / "quickstart.md").read_text()
+    quickstart = (docs / "quickstart.mdx").read_text()
     assert QUERY_VERDICTS in quickstart
     assert 'file="examples/finance-release/stored-verdicts.sql"' in quickstart
-    assert 'file="examples/setup-check/check.py"' in (docs / "setup.md").read_text()
+    assert 'file="examples/setup-check/check.py"' in (docs / "setup.mdx").read_text()
     with local_deployment() as (home, env), installed_local_cli(cli_path, home, env, ""):
         ran = subprocess.run(
             SETUP_CHECK_RUNNERS[language](root), cwd=reader, env=env, capture_output=True, text=True

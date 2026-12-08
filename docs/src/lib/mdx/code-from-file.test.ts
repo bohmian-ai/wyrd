@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { embedCodeFromFile } from './code-from-file.js';
-import { metaHighlight, remarkBodyHeadings, remarkCodeFromFile } from './plugins.js';
+import { metaHighlight, remarkBodyHeadings, remarkCodeFromFile, remarkComponentsNeedMdx } from './plugins.js';
 
 // One example file stands in for an anchored source; every other path reads
 // the real repository.
@@ -108,5 +108,14 @@ describe('remarkBodyHeadings', () => {
     const check = remarkBodyHeadings();
     expect(() => check({ type: 'root', children: [{ type: 'heading', depth: 1 } as never] }, { path: 'docs/x.md' })).toThrow(/docs\/x\.md/);
     expect(() => check({ type: 'root', children: [{ type: 'heading', depth: 2 } as never] }, { path: 'docs/x.md' })).not.toThrow();
+  });
+});
+
+describe('remarkComponentsNeedMdx', () => {
+  it('fails the build for a component tag in a plain Markdown page, naming the file and tag', () => {
+    const check = remarkComponentsNeedMdx();
+    const page = (value: string) => ({ type: 'root', children: [{ type: 'paragraph', children: [{ type: 'html', value }] }] }) as never;
+    expect(() => check(page('<LangTabs langs={["python"]}>'), { path: 'docs/x.md' })).toThrow(/docs\/x\.md: <LangTabs>/);
+    expect(() => check(page('<br />'), { path: 'docs/x.md' })).not.toThrow();
   });
 });

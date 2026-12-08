@@ -40,6 +40,24 @@ export function remarkBodyHeadings() {
 }
 
 /**
+ * The compiler picks a page's format from its extension: `.mdx` compiles as
+ * MDX, `.md` as plain Markdown, where a component tag is raw HTML and would
+ * publish as literal text. Fail instead, so a page that uses a component is
+ * always `.mdx`.
+ * @returns {(tree: MdNode, file: MdFile) => void}
+ * @throws failing the build, for a component tag in a `.md` page
+ */
+export function remarkComponentsNeedMdx() {
+  /** @param {MdNode} node @param {MdFile} file */
+  const visit = (node, file) => {
+    const tag = node.type === 'html' && typeof node.value === 'string' ? node.value.match(/^<\/?([A-Z]\w*)/)?.[1] : undefined;
+    if (tag) throw new Error(`${file.path}: <${tag}> is a component, which only an .mdx page compiles; rename the page to .mdx.`);
+    node.children?.forEach((child) => visit(child, file));
+  };
+  return visit;
+}
+
+/**
  * Replace every `<CodeFromFile file lang [title] [region|range] [highlight] />`
  * with a fenced code node holding that repository source, so an embed is
  * highlighted, titled, and copied exactly like an authored fence.

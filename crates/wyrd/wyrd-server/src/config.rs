@@ -7420,7 +7420,7 @@ provider = "anthropic"
     #[test]
     fn github_guide_settings_configure_a_production_server() {
         const GUIDE: &str =
-            include_str!("../../../../docs/src/content/docs/operate/connect-github.md");
+            include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
         let block = include_str!("../../../../examples/connect-github/server.sh");
         assert!(
             GUIDE.contains(

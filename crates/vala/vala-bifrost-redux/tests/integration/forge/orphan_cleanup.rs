@@ -2596,8 +2596,22 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    // Wait until the short PostgreSQL deadline has elapsed while publication is blocked on the lock.
-    while chrono::Utc::now() <= short_deadline {
+    // Wait until the short PostgreSQL deadline has elapsed on PostgreSQL's own
+    // clock while publication is blocked on the lock.
+    let expiry_wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let expired: bool = sqlx::query_scalar("SELECT statement_timestamp() > $1")
+            .bind(short_deadline)
+            .fetch_one(fixture.operator_pool.pool())
+            .await
+            .expect("query PostgreSQL statement_timestamp() against short_deadline");
+        if expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < expiry_wait_deadline,
+            "PostgreSQL clock did not advance past short_deadline"
+        );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     store.release_stat();

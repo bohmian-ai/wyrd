@@ -614,6 +614,7 @@ run = "scripts/benchmarks/l1.sh bifrost-reads"
 
 [tasks."benchmark:bifrost:clickbench"]
 description = "Standardized ClickHouse ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on the standard 16 vCPU / 32 GiB wyrd-server pod under a fresh repository PostgreSQL. Pass `-- --debug` to build and run fast debug binaries (`bench:build:debug`) instead of dist/LTO (`bench:build`). Flags: `-- --debug`, `-- --files <1..=100>` (default 100; use 1 for a ~1M-row smoke), `-- --queries 0,20,42`, `-- --runs <N>`, `-- --data-dir <path>`, `-- --verify` (cross-checks outputs against local DataFusion), `-- --tuned`, `-- --keep-state <dir>`, `-- --reuse-state <dir>`, `-- --profile [cpu|heap|both]`, `-- --allow-dirty`. Opt-in benchmark; part of no gate, CI or verify lane."
+shell = "bash -c"
 env = { WYRD_CPU_LIMIT = "16", WYRD_MEMORY_LIMIT_BYTES = "34359738368" }
 run = """
 debug_mode=0
@@ -639,6 +640,7 @@ exec benchmarks/clickbench/benchmark.sh "${args[@]}"
 
 [tasks."benchmark:bifrost:clickbench:32c64g"]
 description = "Tier-2 scaling ClickBench benchmark against Bifrost via benchmarks/clickbench/benchmark.sh on a 32 vCPU / 64 GiB wyrd-server pod (emulating c6a.8xlarge). Accepts `-- --debug` and the exact same flags as benchmark:bifrost:clickbench. Opt-in benchmark; part of no gate, CI or verify lane."
+shell = "bash -c"
 env = { WYRD_CPU_LIMIT = "32", WYRD_MEMORY_LIMIT_BYTES = "68719476736" }
 run = """
 debug_mode=0

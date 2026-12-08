@@ -53,11 +53,13 @@ use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
-    GranuleStats, ImmutableFileCache, ObjectIdentity, PreparedColumnStats, PreparedFileIndex,
-    PreparedIndexKey, StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
+    CacheAdmissionError, CacheOutcome, ChargedEntry, GranuleStats, ImmutableFileCache,
+    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, StatScalar,
+    UnwrappedSegment, UnwrappedSegmentKey,
 };
 use crate::storage::{
-    RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_storage_origin,
+    RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
+    buffer_storage_origin,
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
@@ -238,45 +240,151 @@ struct CachedSegments {
     cache_writes: bool,
 }
 
-impl CachedSegments {
-    /// Tags `buffer` with stable [`SegmentIdentity`] provenance when `tenant`
-    /// is known, preserving its existing byte alignment and warehouse
-    /// [`StorageOrigin`] if already attached.
-    fn tag_with_identity(&self, id: SegmentId, buffer: ByteBuffer) -> ByteBuffer {
-        let Some(tenant_id) = self.tenant else {
-            return buffer;
-        };
-        if buffer.is_empty() {
-            return buffer;
+/// Wraps a cached [`ChargedEntry<UnwrappedSegment>`] in a zero-copy
+/// [`ByteBuffer`] whose external owner pins the `Arc<ChargedEntry<...>>` so
+/// its [`MetadataReservation`] stays live until the last borrower drops even
+/// after LRU eviction.
+fn pin_charged_unwrapped_segment(
+    entry: Arc<ChargedEntry<UnwrappedSegment>>,
+    tenant_id: DataTenantId,
+    object: ObjectIdentity,
+    segment_id: u32,
+) -> ByteBuffer {
+    let bytes = &entry.value().bytes;
+    if bytes.is_empty() {
+        return bytes.clone();
+    }
+    let align = bytes.alignment();
+    let (path_hash, file_offset) = buffer_storage_origin(bytes).unwrap_or((object.to_bytes(), 0));
+    let origin = StorageOrigin {
+        path_hash,
+        file_offset,
+        base_ptr: bytes.as_ptr().addr(),
+        base_len: bytes.len(),
+    };
+    let identity = SegmentIdentity {
+        tenant_id,
+        object,
+        segment_id,
+    };
+    ByteBuffer::from_external_owner(
+        SegmentExternalOwner::from_charged_unwrapped(entry, origin, identity),
+        align,
+    )
+}
+
+/// Session-scoped Layer-1 segment unwrapper shared across V1 (`FlatReader`),
+/// V2 (`segment_scan::execute`), and follower-bound Vortex scans.
+///
+/// Reserves `uncompressed_len` before calling `zstd_unwrap_segment`, caches
+/// post-wrapper Layer-1 bytes once per `(DataTenantId, ObjectIdentity, SegmentId)`
+/// with single-flight coalescing and attempt cancellation propagation, and
+/// falls back cleanly to uncached unwrap on namespace refusal.
+struct ImmutableSegmentUnwrapCache {
+    /// Unified tenant-isolated Layer-1 cache.
+    immutable_file_cache: Arc<ImmutableFileCache>,
+    /// Attempt cancellation token propagated to single-flight waits.
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl fmt::Debug for ImmutableSegmentUnwrapCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImmutableSegmentUnwrapCache")
+            .field("is_cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwrapCache {
+    fn unwrap_segment(
+        &self,
+        segment: BufferHandle,
+        uncompressed_len: u64,
+    ) -> VortexResult<BufferHandle> {
+        let target_len = usize::try_from(uncompressed_len).map_err(|_| {
+            vortex::error::vortex_err!("Zstd uncompressed length {uncompressed_len} exceeds usize")
+        })?;
+        // Already-unwrapped segment from Layer-1 cache: return untouched so
+        // its borrower-pinned owner stays intact without re-entering Zstd.
+        if segment.len() == target_len {
+            return Ok(segment);
         }
-        let align = buffer.alignment();
-        let (path_hash, file_offset) =
-            buffer_storage_origin(&buffer).unwrap_or((self.object.to_bytes(), 0));
-        let base_ptr = buffer.as_ptr().addr();
-        let base_len = buffer.len();
-        let origin = StorageOrigin {
-            path_hash,
-            file_offset,
-            base_ptr,
-            base_len,
+        let host = segment.to_host_sync();
+        let Some((identity, _)) = buffer_segment_identity(&host) else {
+            return vortex::layout::layouts::flat::zstd_unwrap_segment(
+                BufferHandle::new_host(host),
+                uncompressed_len,
+            );
         };
-        let identity = SegmentIdentity {
-            tenant_id,
-            object: self.object,
-            segment_id: *id,
+        let origin_pair = buffer_storage_origin(&host).unwrap_or((identity.object.to_bytes(), 0));
+        let key = UnwrappedSegmentKey {
+            tenant_id: identity.tenant_id,
+            object: identity.object,
+            segment_id: identity.segment_id,
         };
-        ByteBuffer::from_external_owner(
-            SegmentExternalOwner::from_byte_buffer_with_identity(buffer, origin, identity),
-            align,
-        )
+        let estimated = target_len.saturating_add(std::mem::size_of::<UnwrappedSegment>());
+        let outcome = match self
+            .immutable_file_cache
+            .get_or_insert_unwrapped_segment_cancellable(
+                key,
+                estimated,
+                &self.cancel,
+                || -> VortexResult<UnwrappedSegment> {
+                    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment(
+                        BufferHandle::new_host(host.clone()),
+                        uncompressed_len,
+                    )?;
+                    let unwrapped_buf = unwrapped.to_host_sync();
+                    let align = unwrapped_buf.alignment();
+                    let origin = StorageOrigin {
+                        path_hash: origin_pair.0,
+                        file_offset: origin_pair.1,
+                        base_ptr: unwrapped_buf.as_ptr().addr(),
+                        base_len: unwrapped_buf.len(),
+                    };
+                    let tagged = if unwrapped_buf.is_empty() {
+                        unwrapped_buf
+                    } else {
+                        ByteBuffer::from_external_owner(
+                            SegmentExternalOwner::from_byte_buffer_with_identity(
+                                unwrapped_buf,
+                                origin,
+                                identity,
+                            ),
+                            align,
+                        )
+                    };
+                    Ok(UnwrappedSegment { bytes: tagged })
+                },
+            ) {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(vortex::error::vortex_err!(
+                    "segment unwrap cancelled for segment {}",
+                    identity.segment_id
+                ));
+            }
+            Err(CacheAdmissionError::Build(err)) => return Err(err),
+        };
+        match outcome {
+            CacheOutcome::Cached(entry) => {
+                Ok(BufferHandle::new_host(pin_charged_unwrapped_segment(
+                    entry,
+                    identity.tenant_id,
+                    identity.object,
+                    identity.segment_id,
+                )))
+            }
+            CacheOutcome::Uncached(seg) => Ok(BufferHandle::new_host(seg.bytes)),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl SegmentCache for CachedSegments {
-    /// Returns segment `id` from [`ImmutableFileCache`] (Layer-1 unwrapped
-    /// segment cache) or falls back to [`RangeCache`], at the alignment it was
-    /// stored at.
+    /// Returns segment `id` from [`ImmutableFileCache`] (Layer-1 post-wrapper
+    /// segment cache, pinning its `ChargedEntry`) or falls back to
+    /// [`RangeCache`], at the alignment it was stored at.
     ///
     /// # Errors
     ///
@@ -289,7 +397,12 @@ impl SegmentCache for CachedSegments {
                 segment_id: *id,
             })
         {
-            return Ok(Some(entry.value().bytes.clone()));
+            return Ok(Some(pin_charged_unwrapped_segment(
+                entry,
+                tenant_id,
+                self.object,
+                *id,
+            )));
         }
         Ok(self
             .cache
@@ -327,9 +440,9 @@ impl SegmentCache for CachedSegments {
             }))
     }
 
-    /// Caches segment `id` at its alignment in [`ImmutableFileCache`] and
-    /// [`RangeCache`] when `cache_writes` is enabled, transferring ownership
-    /// without copying when the buffer is uniquely owned and aligned.
+    /// Caches raw segment `id` in [`RangeCache`] when `cache_writes` is
+    /// enabled. Post-wrapper Layer-1 segments are admitted exclusively after
+    /// Zstd unwrap inside [`ImmutableSegmentUnwrapCache`].
     ///
     /// # Errors
     ///
@@ -337,21 +450,6 @@ impl SegmentCache for CachedSegments {
     /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         if self.cache_writes {
-            if let (Some(file_cache), Some(tenant_id)) = (&self.immutable_file_cache, self.tenant) {
-                let tagged = self.tag_with_identity(id, buffer.clone());
-                let estimated = tagged
-                    .len()
-                    .saturating_add(std::mem::size_of::<UnwrappedSegment>());
-                let _ = file_cache.get_or_insert_unwrapped_segment(
-                    UnwrappedSegmentKey {
-                        tenant_id,
-                        object: self.object,
-                        segment_id: *id,
-                    },
-                    estimated,
-                    || Ok::<_, ()>(UnwrappedSegment { bytes: tagged }),
-                );
-            }
             self.cache.put_segment_buffer_arc(&self.path, *id, buffer);
         }
         Ok(())
@@ -387,8 +485,13 @@ impl SegmentSource for CacheOnlySegments {
                 segment_id: *id,
             })
         {
-            return std::future::ready(Ok(BufferHandle::new_host(entry.value().bytes.clone())))
-                .boxed();
+            return std::future::ready(Ok(BufferHandle::new_host(pin_charged_unwrapped_segment(
+                entry,
+                tenant_id,
+                self.object,
+                *id,
+            ))))
+            .boxed();
         }
         let hit = self.cache.peek_segment_arc(&self.path, *id);
         let result = match hit {
@@ -820,28 +923,49 @@ struct TenantVortexReaderFactory {
 }
 
 impl TenantVortexReaderFactory {
-    /// Ensures `path`'s [`PreparedFileIndex`] (including `GranuleStats::sum_i128`
-    /// from `vortex.sum_i128` / `vortex.sum_v2` stats when present) is populated
-    /// in [`ImmutableFileCache`] for `self.tenant`.
-    fn ensure_prepared_index(&self, path: &str, footer: &vortex::file::Footer) {
-        let Some(file_cache) = &self.immutable_file_cache else {
-            return;
-        };
+    /// Ensures `path`'s [`PreparedFileIndex`] (populating real per-granule
+    /// zoned auxiliary statistics, `sum_i128`/`sum_overflow`, `null_count`,
+    /// `nan_count`, `dict_code_range`, and stable Iceberg field IDs) is
+    /// populated in [`ImmutableFileCache`] for `self.tenant` via async
+    /// single-flight admission.
+    async fn ensure_prepared_index(
+        &self,
+        path: &str,
+        vortex_file: &VortexFile,
+        sealed_schema: Option<&arrow::datatypes::Schema>,
+    ) -> Option<Arc<ChargedEntry<PreparedFileIndex>>> {
+        let file_cache = self.immutable_file_cache.as_ref()?;
         let key = PreparedIndexKey {
             tenant_id: self.tenant,
             object: ObjectIdentity::from_path(path, None),
         };
-        if file_cache.get_prepared_index(&key).is_some() {
-            return;
+        if let Some(hit) = file_cache.get_prepared_index(&key) {
+            return Some(hit);
         }
-        let col_count = footer
+        let col_count = vortex_file
+            .footer()
             .statistics()
             .map_or(0, |stats| stats.aggregates().len());
-        let estimated = std::mem::size_of::<PreparedFileIndex>()
-            .saturating_add(col_count.saturating_mul(std::mem::size_of::<PreparedColumnStats>()));
-        let _ = file_cache.get_or_insert_prepared_index(key, estimated, || {
-            Ok::<_, ()>(build_prepared_file_index(footer))
-        });
+        let est_granules = usize::try_from(vortex_file.row_count().div_ceil(8_192)).unwrap_or(1);
+        let estimated =
+            std::mem::size_of::<PreparedFileIndex>().saturating_add(col_count.saturating_mul(
+                std::mem::size_of::<PreparedColumnStats>().saturating_add(
+                    est_granules.saturating_mul(std::mem::size_of::<GranuleStats>()),
+                ),
+            ));
+        let session = oracle_vortex_session();
+        let outcome = file_cache
+            .get_or_insert_prepared_index_async(key, estimated, None, || async {
+                Ok::<_, ()>(
+                    build_prepared_file_index_from_file(vortex_file, sealed_schema, &session).await,
+                )
+            })
+            .await
+            .ok()?;
+        match outcome {
+            CacheOutcome::Cached(entry) => Some(entry),
+            CacheOutcome::Uncached(_) => None,
+        }
     }
 }
 
@@ -931,7 +1055,13 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 file.object_meta.size,
             )
         {
-            self.ensure_prepared_index(file.path().as_ref(), cached.file().footer());
+            let _ = self
+                .ensure_prepared_index(
+                    file.path().as_ref(),
+                    cached.file(),
+                    Some(cached.storage_schema().as_ref()),
+                )
+                .await;
             return Ok(Some(Arc::clone(cached.storage_schema())));
         }
         let schema =
@@ -947,7 +1077,9 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
             })?;
         let storage_schema = storage_schema(&schema);
-        self.ensure_prepared_index(file.path().as_ref(), vortex_file.footer());
+        let _ = self
+            .ensure_prepared_index(file.path().as_ref(), vortex_file, Some(schema.as_ref()))
+            .await;
         if let Some(cache) = &self.metadata_cache {
             let sizing_file = match &self.ranges {
                 Some(ranges) => {
@@ -1203,10 +1335,23 @@ fn tenant_reads(
         store,
         metadata_cache: cache.clone(),
         ranges,
-        immutable_file_cache,
+        immutable_file_cache: immutable_file_cache.clone(),
         metadata_resources,
         cache_writes,
         tenant,
+    };
+    let source = if let Some(file_cache) = immutable_file_cache {
+        let session = oracle_vortex_session().fork().with_some(
+            vortex::layout::layouts::flat::SegmentUnwrapSession::new(Arc::new(
+                ImmutableSegmentUnwrapCache {
+                    immutable_file_cache: file_cache,
+                    cancel: tokio_util::sync::CancellationToken::new(),
+                },
+            )),
+        );
+        source.with_session(session)
+    } else {
+        source
     };
     let source = source
         .with_expression_converter(oracle_expression_converter())
@@ -1495,11 +1640,12 @@ fn extract_i128_from_scalar(scalar: &vortex::array::scalar::Scalar) -> Option<i1
     None
 }
 
-/// Builds a [`PreparedFileIndex`] from a validated Vortex [`vortex::file::Footer`],
-/// populating per-column [`GranuleStats`] (including `sum_i128` and
-/// `sum_overflow` from `vortex.sum_i128` / `vortex.sum_v2` / `vortex.sum`
-/// aggregates when present).
-pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> PreparedFileIndex {
+/// Builds file-level [`PreparedFileIndex`] entries using optional Iceberg
+/// `PARQUET:field_id` metadata from `sealed_schema` for stable `col_id` mapping.
+fn build_prepared_file_index_with_schema(
+    footer: &vortex::file::Footer,
+    sealed_schema: Option<&arrow::datatypes::Schema>,
+) -> PreparedFileIndex {
     let row_count = footer.row_count();
     let mut columns = Vec::new();
     if let Some(file_stats) = footer.statistics() {
@@ -1508,6 +1654,7 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
             let mut min = None;
             let mut max = None;
             let mut null_count = 0_u64;
+            let mut nan_count = 0_u64;
             let mut sum_i128 = None;
             let mut sum_overflow = false;
             let mut exact = true;
@@ -1555,6 +1702,13 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
                             null_count = nc;
                         }
                     }
+                    "vortex.nan_count" => {
+                        if let vortex::array::stats::Precision::Exact(s) = stat.value()
+                            && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
+                        {
+                            nan_count = nc;
+                        }
+                    }
                     "vortex.sum_i128" | "vortex.sum_v2" | "vortex.sum" => {
                         let priority = match id.as_ref() {
                             "vortex.sum_i128" => 3,
@@ -1564,7 +1718,6 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
                         if priority < sum_priority {
                             continue;
                         }
-                        // Inspect partial struct `(sum, is_overflow, is_empty)` first when present.
                         if let Some(partial) = stat.partial()
                             && let Some(struct_scalar) = partial.as_struct_opt()
                         {
@@ -1572,9 +1725,20 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
                                 .field_by_idx(1)
                                 .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
                                 .unwrap_or(false);
+                            let is_empty = struct_scalar
+                                .field_by_idx(2)
+                                .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
+                                .unwrap_or(false);
                             if overflow_flag {
                                 sum_priority = priority;
                                 sum_overflow = true;
+                                sum_i128 = None;
+                                exact = false;
+                                continue;
+                            }
+                            if is_empty {
+                                sum_priority = priority;
+                                sum_overflow = false;
                                 sum_i128 = None;
                                 continue;
                             }
@@ -1596,6 +1760,7 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
                                 sum_priority = priority;
                                 sum_overflow = true;
                                 sum_i128 = None;
+                                exact = false;
                             }
                         }
                     }
@@ -1603,13 +1768,25 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
                 }
             }
 
+            let col_id = sealed_schema
+                .and_then(|schema| schema.fields().get(idx))
+                .and_then(|field| {
+                    field
+                        .metadata()
+                        .get(crate::tables::fields::PARQUET_FIELD_ID)
+                })
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX));
             let non_null = u32::try_from(row_count.saturating_sub(null_count)).unwrap_or(u32::MAX);
             columns.push(PreparedColumnStats {
-                col_id: u32::try_from(idx).unwrap_or(u32::MAX),
+                col_id,
                 file_stats: GranuleStats {
+                    row_range: (0, row_count),
                     min,
                     max,
                     non_null,
+                    null_count: u32::try_from(null_count).unwrap_or(u32::MAX),
+                    nan_count: u32::try_from(nan_count).unwrap_or(u32::MAX),
                     sum_i128,
                     sum_overflow,
                     dict_code_range: None,
@@ -1624,6 +1801,282 @@ pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> Prepar
         granule_rows: 8_192,
         columns,
     }
+}
+
+/// Reads the per-granule stats `StructArray` from a `Zoned` layout's auxiliary
+/// child layout (slot 1).
+async fn read_zoned_stats_struct(
+    file: &VortexFile,
+    zoned_layout: &vortex::layout::LayoutRef,
+    session: &VortexSession,
+) -> Option<(usize, vortex::array::arrays::StructArray)> {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::layout::LayoutReaderContext;
+    use vortex::layout::layouts::zoned::Zoned;
+    use vortex::mask::Mask;
+
+    let zoned = zoned_layout.as_opt::<Zoned>()?;
+    let zone_len = zoned.zone_len();
+    let nzones = zoned.nzones();
+    if zone_len == 0 || nzones == 0 {
+        return None;
+    }
+    let children = zoned_layout.children().ok()?;
+    let stats_layout = children.get(1)?;
+    let reader = stats_layout
+        .new_reader(
+            Arc::from("prepared_zones"),
+            file.segment_source(),
+            session,
+            &LayoutReaderContext::default(),
+        )
+        .ok()?;
+    let expr = vortex::expr::root().bind(stats_layout.dtype()).ok()?;
+    let arr = reader
+        .projection_evaluation(
+            &(0..nzones as u64),
+            &expr,
+            vortex::array::MaskFuture::ready(Mask::new_true(nzones)),
+        )
+        .ok()?
+        .await
+        .ok()?;
+    let mut exec = session.create_execution_ctx();
+    let struct_arr = arr
+        .execute::<vortex::array::arrays::StructArray>(&mut exec)
+        .ok()?;
+    Some((zone_len, struct_arr))
+}
+
+/// Extracts per-granule `[min_code, max_code]` ranges from any `Dict` child's
+/// `Zoned` codes layout inside `col_layout`.
+async fn read_dict_code_ranges(
+    file: &VortexFile,
+    col_layout: &vortex::layout::LayoutRef,
+    session: &VortexSession,
+) -> Vec<Option<(u32, u32)>> {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::layout::layouts::dict::Dict;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    fn collect_dict_codes_zoned(
+        layout: &vortex::layout::LayoutRef,
+        out: &mut Vec<vortex::layout::LayoutRef>,
+    ) {
+        if layout.is::<Dict>()
+            && let Ok(children) = layout.children()
+            && let Some(codes) = children.get(1)
+            && codes.is::<Zoned>()
+        {
+            out.push(codes.clone());
+            return;
+        }
+        if let Ok(children) = layout.children() {
+            for child in children {
+                collect_dict_codes_zoned(&child, out);
+            }
+        }
+    }
+
+    let mut codes_zoned = Vec::new();
+    collect_dict_codes_zoned(col_layout, &mut codes_zoned);
+    let mut ranges = Vec::new();
+    let mut exec = session.create_execution_ctx();
+    for zoned_layout in &codes_zoned {
+        let Some((_, stats)) = read_zoned_stats_struct(file, zoned_layout, session).await else {
+            continue;
+        };
+        let fields = stats.names();
+        let min_col = fields
+            .iter()
+            .position(|n| n.as_ref() == "min" || n.as_ref().starts_with("vortex.min"));
+        let max_col = fields
+            .iter()
+            .position(|n| n.as_ref() == "max" || n.as_ref().starts_with("vortex.max"));
+        let (Some(min_idx), Some(max_idx)) = (min_col, max_col) else {
+            continue;
+        };
+        let min_arr = stats.unmasked_field(min_idx);
+        let max_arr = stats.unmasked_field(max_idx);
+        for z in 0..stats.len() {
+            let min_c = min_arr
+                .execute_scalar(z, &mut exec)
+                .ok()
+                .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()));
+            let max_c = max_arr
+                .execute_scalar(z, &mut exec)
+                .ok()
+                .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()));
+            ranges.push(min_c.zip(max_c));
+        }
+    }
+    ranges
+}
+
+/// Builds a [`PreparedFileIndex`] from an opened [`VortexFile`], populating
+/// both footer totals and real per-granule (`8,192`-parent-row) auxiliary
+/// statistics (including partial final granules, `null_count`, `nan_count`,
+/// `sum_i128`/`sum_overflow`, `dict_code_range`, and stable Iceberg field IDs).
+pub(crate) async fn build_prepared_file_index_from_file(
+    file: &VortexFile,
+    sealed_schema: Option<&arrow::datatypes::Schema>,
+    session: &VortexSession,
+) -> PreparedFileIndex {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    let mut index = build_prepared_file_index_with_schema(file.footer(), sealed_schema);
+    let row_count = file.row_count();
+    let Ok(root_children) = file.footer().layout().children() else {
+        return index;
+    };
+    let mut exec = session.create_execution_ctx();
+
+    for (col_idx, col_layout) in root_children.iter().enumerate() {
+        if col_idx >= index.columns.len() {
+            break;
+        }
+        // Locate the top-level `Zoned` layout for this column (skipping Bloom
+        // wrappers when present).
+        let zoned_layout = if col_layout.is::<Zoned>() {
+            Some(col_layout.clone())
+        } else {
+            col_layout
+                .children()
+                .ok()
+                .and_then(|ch| ch.into_iter().find(|c| c.is::<Zoned>()))
+        };
+        let Some(zoned_layout) = zoned_layout else {
+            continue;
+        };
+        let Some((zone_len, stats)) = read_zoned_stats_struct(file, &zoned_layout, session).await
+        else {
+            continue;
+        };
+        index.granule_rows = u32::try_from(zone_len).unwrap_or(8_192);
+
+        let dict_ranges = read_dict_code_ranges(file, &zoned_layout, session).await;
+        let names = stats.names();
+        let find_col = |prefixes: &[&str]| -> Option<usize> {
+            names.iter().position(|n| {
+                let s = n.as_ref();
+                prefixes.iter().any(|p| s == *p || s.starts_with(p))
+            })
+        };
+        let min_idx = find_col(&["min", "vortex.min", "vortex.bounded_min"]);
+        let max_idx = find_col(&["max", "vortex.max", "vortex.bounded_max"]);
+        let min_trunc_idx = find_col(&["min_is_truncated"]);
+        let max_trunc_idx = find_col(&["max_is_truncated"]);
+        let null_idx = find_col(&["null_count", "vortex.null_count"]);
+        let nan_idx = find_col(&["nan_count", "vortex.nan_count"]);
+        let sum_i128_idx = find_col(&["vortex.sum_i128"]);
+        let sum_v2_idx = find_col(&["vortex.sum_v2"]);
+
+        let nzones = stats.len();
+        let mut granules = Vec::with_capacity(nzones);
+        for z in 0..nzones {
+            let start = (z as u64).saturating_mul(zone_len as u64);
+            let end = start.saturating_add(zone_len as u64).min(row_count);
+            let zone_rows = end.saturating_sub(start);
+
+            let mut exact = true;
+            let min = min_idx.and_then(|i| {
+                let s = stats.unmasked_field(i).execute_scalar(z, &mut exec).ok()?;
+                stat_scalar_from_vortex(&s)
+            });
+            let max = max_idx.and_then(|i| {
+                let s = stats.unmasked_field(i).execute_scalar(z, &mut exec).ok()?;
+                stat_scalar_from_vortex(&s)
+            });
+            if let Some(i) = min_trunc_idx
+                && stats
+                    .unmasked_field(i)
+                    .execute_scalar(z, &mut exec)
+                    .ok()
+                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
+                    .unwrap_or(false)
+            {
+                exact = false;
+            }
+            if let Some(i) = max_trunc_idx
+                && stats
+                    .unmasked_field(i)
+                    .execute_scalar(z, &mut exec)
+                    .ok()
+                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
+                    .unwrap_or(false)
+            {
+                exact = false;
+            }
+            let null_count = null_idx
+                .and_then(|i| {
+                    stats
+                        .unmasked_field(i)
+                        .execute_scalar(z, &mut exec)
+                        .ok()
+                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
+                })
+                .unwrap_or(0);
+            let nan_count = nan_idx
+                .and_then(|i| {
+                    stats
+                        .unmasked_field(i)
+                        .execute_scalar(z, &mut exec)
+                        .ok()
+                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
+                })
+                .unwrap_or(0);
+
+            let mut sum_i128 = None;
+            let mut sum_overflow = false;
+            let sum_col = sum_i128_idx.or(sum_v2_idx);
+            if let Some(i) = sum_col
+                && let Ok(s) = stats.unmasked_field(i).execute_scalar(z, &mut exec)
+            {
+                if let Some(st) = s.as_struct_opt() {
+                    let overflow_flag = st
+                        .field_by_idx(1)
+                        .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
+                        .unwrap_or(false);
+                    let is_empty = st
+                        .field_by_idx(2)
+                        .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
+                        .unwrap_or(false);
+                    if overflow_flag {
+                        sum_overflow = true;
+                        exact = false;
+                    } else if !is_empty && let Some(sum_field) = st.field_by_idx(0) {
+                        sum_i128 = extract_i128_from_scalar(&sum_field);
+                    }
+                } else if let Some(v) = extract_i128_from_scalar(&s) {
+                    sum_i128 = Some(v);
+                } else if s.is_null() && zone_rows > null_count {
+                    sum_overflow = true;
+                    exact = false;
+                }
+            }
+
+            let dict_code_range = dict_ranges.get(z).copied().flatten();
+            let non_null = u32::try_from(zone_rows.saturating_sub(null_count)).unwrap_or(u32::MAX);
+            granules.push(GranuleStats {
+                row_range: (start, end),
+                min,
+                max,
+                non_null,
+                null_count: u32::try_from(null_count).unwrap_or(u32::MAX),
+                nan_count: u32::try_from(nan_count).unwrap_or(u32::MAX),
+                sum_i128,
+                sum_overflow,
+                dict_code_range,
+                exact,
+            });
+        }
+        index.columns[col_idx].granules = granules;
+    }
+
+    index
 }
 
 #[cfg(test)]
@@ -3354,5 +3807,326 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// S3 proof: post-wrapper Layer-1 cache unwraps once across repeated scans,
+    /// pins its `MetadataReservation` across LRU eviction while a borrower
+    /// holds the `ByteBuffer`, isolates tenants with identical object labels,
+    /// and executes uncached cleanly on namespace refusal.
+    #[tokio::test]
+    async fn s3_post_wrapper_layer1_cache_pins_charge_across_eviction_and_isolates_tenants() {
+        let oracle = crate::resources::OracleResources::for_test();
+        let metadata = oracle.metadata();
+        let file_cache = Arc::new(ImmutableFileCache::new(4 << 20, Some(metadata.clone())));
+        let tenant_a = DataTenantId::new_v7();
+        let tenant_b = DataTenantId::new_v7();
+        let object = ObjectIdentity::from_path("warehouse/same-label.vortex", None);
+
+        // Insert a Layer-1 segment for tenant A and borrow it via `pin_charged_unwrapped_segment`.
+        let payload = ByteBuffer::from(vec![0x5Au8; 64 * 1024]);
+        let key_a = UnwrappedSegmentKey {
+            tenant_id: tenant_a,
+            object,
+            segment_id: 7,
+        };
+        let outcome = file_cache
+            .get_or_insert_unwrapped_segment(key_a, payload.len(), || {
+                Ok::<_, ()>(UnwrappedSegment {
+                    bytes: payload.clone(),
+                })
+            })
+            .expect("admit segment");
+        let CacheOutcome::Cached(entry) = outcome else {
+            panic!("expected cached admission");
+        };
+        let borrowed = pin_charged_unwrapped_segment(entry, tenant_a, object, 7);
+        let borrowed_clone = borrowed.clone();
+        assert_eq!(borrowed.len(), 64 * 1024);
+
+        // Tenant B with the exact same object path/segment_id must NOT see tenant A's entry.
+        assert!(
+            file_cache
+                .get_unwrapped_segment(&UnwrappedSegmentKey {
+                    tenant_id: tenant_b,
+                    object,
+                    segment_id: 7,
+                })
+                .is_none(),
+            "tenant B must be isolated from tenant A's unwrapped segment"
+        );
+
+        // Evict all entries from the cache; `borrowed` + `borrowed_clone` must
+        // keep the reservation alive until the final borrower drops.
+        let oracle_mem = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let reserved_before_evict = oracle_mem();
+        assert!(reserved_before_evict >= 64 * 1024);
+        file_cache.clear();
+        assert!(
+            oracle_mem() >= 64 * 1024,
+            "eviction with live borrower must keep its MetadataReservation alive (got {})",
+            oracle_mem()
+        );
+        drop(borrowed);
+        assert!(
+            oracle_mem() >= 64 * 1024,
+            "dropping first clone must keep reservation alive for second clone"
+        );
+        drop(borrowed_clone);
+        assert_eq!(
+            oracle_mem(),
+            0,
+            "dropping final borrower must release reservation to 0"
+        );
+
+        // Zero-ceiling namespace refusal executes uncached without error or leak.
+        let zero_cache = Arc::new(ImmutableFileCache::new(0, Some(metadata)));
+        let refused = zero_cache
+            .get_or_insert_unwrapped_segment(key_a, payload.len(), || {
+                Ok::<_, ()>(UnwrappedSegment {
+                    bytes: payload.clone(),
+                })
+            })
+            .expect("zero-ceiling refusal must not error");
+        assert!(matches!(refused, CacheOutcome::Uncached(_)));
+        assert_eq!(oracle_mem(), 0);
+    }
+
+    /// S4 proof: cancelling a follower waiting at `get_or_insert_prepared_index_async`
+    /// exits promptly with `CacheAdmissionError::Cancelled` without starting
+    /// uncached work, while the held leader still delivers the cached result to
+    /// an active sibling follower.
+    #[tokio::test]
+    async fn s4_cancelled_follower_exits_while_leader_serves_sibling_follower() {
+        use tokio::sync::Notify;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let file_cache = Arc::new(ImmutableFileCache::new(4 << 20, Some(oracle.metadata())));
+        let key = PreparedIndexKey {
+            tenant_id: DataTenantId::new_v7(),
+            object: ObjectIdentity::from_path("warehouse/s4-cancel.vortex", None),
+        };
+        let leader_entered = Arc::new(Notify::new());
+        let leader_release = Arc::new(Notify::new());
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let leader = {
+            let cache = Arc::clone(&file_cache);
+            let entered = Arc::clone(&leader_entered);
+            let release = Arc::clone(&leader_release);
+            let builds = Arc::clone(&builds);
+            tokio::spawn(async move {
+                cache
+                    .get_or_insert_prepared_index_async(key, 256, None, || async move {
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok::<_, ()>(PreparedFileIndex {
+                            row_count: 100,
+                            granule_rows: 8_192,
+                            columns: Vec::new(),
+                        })
+                    })
+                    .await
+            })
+        };
+        leader_entered.notified().await;
+
+        // Spawn a follower that gets cancelled while the leader is still held.
+        let cancel_token = tokio_util::sync::CancellationToken::new();
+        let cancelled_follower = {
+            let cache = Arc::clone(&file_cache);
+            let token = cancel_token.clone();
+            let builds = Arc::clone(&builds);
+            tokio::spawn(async move {
+                cache
+                    .get_or_insert_prepared_index_async(key, 256, Some(&token), || async move {
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<_, ()>(PreparedFileIndex {
+                            row_count: 999,
+                            granule_rows: 8_192,
+                            columns: Vec::new(),
+                        })
+                    })
+                    .await
+            })
+        };
+
+        // Spawn an active sibling follower that must receive the leader's result.
+        let active_follower = {
+            let cache = Arc::clone(&file_cache);
+            let builds = Arc::clone(&builds);
+            tokio::spawn(async move {
+                cache
+                    .get_or_insert_prepared_index_async(key, 256, None, || async move {
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<_, ()>(PreparedFileIndex {
+                            row_count: 999,
+                            granule_rows: 8_192,
+                            columns: Vec::new(),
+                        })
+                    })
+                    .await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        cancel_token.cancel();
+        let cancelled_res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), cancelled_follower)
+                .await
+                .expect("cancelled follower must exit promptly while leader is held")
+                .expect("task joined");
+        assert!(
+            matches!(cancelled_res, Err(CacheAdmissionError::Cancelled)),
+            "expected Cancelled, got {cancelled_res:?}"
+        );
+
+        // Release the leader; both leader and active follower must observe row_count == 100
+        // and only 1 build must have executed.
+        leader_release.notify_one();
+        let leader_res = leader.await.expect("leader joins").expect("leader ok");
+        let active_res = active_follower
+            .await
+            .expect("follower joins")
+            .expect("follower ok");
+        assert_eq!(leader_res.value().row_count, 100);
+        assert_eq!(active_res.value().row_count, 100);
+        assert_eq!(
+            builds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "single-flight must run build exactly once"
+        );
+    }
+
+    /// S5 proof: `build_prepared_file_index_from_file` reads real per-granule
+    /// zoned auxiliary statistics (including partial final granule, exact i128
+    /// sums > i64::MAX, null/NaN counts, dict code bounds, and stable Iceberg
+    /// `PARQUET:field_id` mapping).
+    #[tokio::test]
+    async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_code_ranges() {
+        use arrow::array::{Float64Array, TimestampMicrosecondArray};
+        use arrow::datatypes::TimeUnit;
+        use std::collections::HashMap;
+        use vortex::file::OpenOptionsSessionExt as _;
+
+        use crate::tables::fields::PARQUET_FIELD_ID;
+        use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+        let n = 10_000_usize; // 8,192 full granule + 1,808 partial final granule
+        let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
+            Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID.to_owned(),
+                id.to_string(),
+            )]))
+        };
+        let schema = Arc::new(Schema::new(vec![
+            field_with_id(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+                101,
+            ),
+            field_with_id("big_id", DataType::Int64, false, 202),
+            field_with_id("metric", DataType::Float64, true, 303),
+            field_with_id("category", DataType::Utf8, false, 404),
+        ]));
+        let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000_000_000 + i).collect();
+        // Each row is ~2e15 so 8,192 rows sum to ~1.6e19 > i64::MAX (~9.2e18).
+        let big_ids: Vec<i64> = (0..n as i64).map(|i| 2_000_000_000_000_000 + i).collect();
+        let metrics: Vec<Option<f64>> = (0..n)
+            .map(|i| {
+                if i % 10 == 0 {
+                    None
+                } else if i % 10 == 1 {
+                    Some(f64::NAN)
+                } else {
+                    Some(i as f64 * 0.5)
+                }
+            })
+            .collect();
+        let categories: Vec<String> = (0..n).map(|i| format!("cat-{:02}", i % 16)).collect();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+                Arc::new(Int64Array::from(big_ids.clone())),
+                Arc::new(Float64Array::from(metrics)),
+                Arc::new(StringArray::from(categories)),
+            ],
+        )
+        .expect("build s5 batch");
+
+        let mut writer = BifrostVortexWriter::try_new_with_options(
+            Vec::new(),
+            schema.as_ref(),
+            "test-s5-prepared-index",
+            VortexWriterOptions {
+                time_column: Some("wyrd_ingested_at"),
+                two_layer_compact: true,
+                ..VortexWriterOptions::default()
+            },
+        )
+        .expect("open s5 writer");
+        writer.write(&batch).expect("write s5 batch");
+        let (_, _, raw_bytes) = writer
+            .finish(*FIXTURE_TENANT, None)
+            .expect("finish s5 file");
+
+        let session = oracle_vortex_session();
+        let file = session
+            .open_options()
+            .include_metadata()
+            .open_buffer(ByteBuffer::from(raw_bytes))
+            .expect("open s5 vortex file");
+
+        let index =
+            build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
+        assert_eq!(index.row_count, n as u64);
+        assert_eq!(index.granule_rows, 8_192);
+        assert_eq!(index.columns.len(), 4);
+        assert_eq!(
+            index.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(),
+            vec![101, 202, 303, 404],
+            "PreparedFileIndex must map stable Iceberg field IDs"
+        );
+
+        // big_id (field 202): 2 granules (0..8192 and 8192..10000), exact i128 sum > i64::MAX.
+        let big_col = &index.columns[1];
+        assert_eq!(big_col.granules.len(), 2);
+        assert_eq!(big_col.granules[0].row_range, (0, 8_192));
+        assert_eq!(big_col.granules[1].row_range, (8_192, 10_000));
+        let expected_g0_sum: i128 = big_ids[..8_192].iter().map(|&v| i128::from(v)).sum();
+        let expected_g1_sum: i128 = big_ids[8_192..].iter().map(|&v| i128::from(v)).sum();
+        assert!(expected_g0_sum > i128::from(i64::MAX));
+        assert_eq!(big_col.granules[0].sum_i128, Some(expected_g0_sum));
+        assert!(!big_col.granules[0].sum_overflow);
+        assert_eq!(big_col.granules[1].sum_i128, Some(expected_g1_sum));
+        assert!(!big_col.granules[1].sum_overflow);
+
+        // metric (field 303): real per-granule null_count and nan_count.
+        let metric_col = &index.columns[2];
+        assert_eq!(metric_col.granules.len(), 2);
+        assert!(metric_col.granules[0].null_count > 0);
+        assert!(metric_col.granules[0].nan_count > 0);
+        assert_eq!(
+            metric_col.granules[0].non_null + metric_col.granules[0].null_count,
+            8_192
+        );
+        assert_eq!(
+            metric_col.granules[1].non_null + metric_col.granules[1].null_count,
+            1_808
+        );
+
+        // category (field 404): sorted front-coded DictLayout -> real dict_code_range per granule.
+        let cat_col = &index.columns[3];
+        assert_eq!(cat_col.granules.len(), 2);
+        assert_eq!(cat_col.granules[0].dict_code_range, Some((0, 15)));
+        assert_eq!(cat_col.granules[1].dict_code_range, Some((0, 15)));
     }
 }

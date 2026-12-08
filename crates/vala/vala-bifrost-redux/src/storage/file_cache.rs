@@ -161,15 +161,21 @@ impl StatScalar {
 /// Decoded statistics for one `8,192`-row granule (or file aggregate).
 #[derive(Debug, Clone, PartialEq)]
 pub struct GranuleStats {
+    /// Half-open parent-row range `[start, end)` covered by this granule or file.
+    pub row_range: (u64, u64),
     /// Minimum non-null value in the granule, when known.
     pub min: Option<StatScalar>,
     /// Maximum non-null value in the granule, when known.
     pub max: Option<StatScalar>,
     /// Count of non-null rows in the granule.
     pub non_null: u32,
+    /// Count of null rows in the granule.
+    pub null_count: u32,
+    /// Count of IEEE-754 NaN values in the granule (floating-point columns).
+    pub nan_count: u32,
     /// Exact `i128` sum for integer columns when `sum_overflow == false`.
     pub sum_i128: Option<i128>,
-    /// Whether integer `SumV2` overflowed in this granule.
+    /// Whether integer `SumI128`/`SumV2` overflowed in this granule.
     pub sum_overflow: bool,
     /// Inclusive `[min_code, max_code]` dictionary code range, when applicable.
     pub dict_code_range: Option<(u32, u32)>,
@@ -1555,6 +1561,46 @@ impl ImmutableFileCache {
             .get_or_try_insert(key, estimated_bytes, build)
     }
 
+    /// Looks up or admits a prepared file/granule stats index, cancelling a
+    /// waiting follower promptly if `cancel` fires while a leader is computing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `build`.
+    pub fn get_or_insert_prepared_index_cancellable<E>(
+        &self,
+        key: PreparedIndexKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<PreparedFileIndex, E>,
+    ) -> Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<E>> {
+        self.prepared_indexes
+            .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
+    }
+
+    /// Async single-flight lookup or admission for a prepared file/granule
+    /// stats index, awaiting leader completion without blocking a Tokio worker
+    /// thread and honouring `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `build` or returns
+    /// [`CacheAdmissionError::Cancelled`] when `cancel` fires.
+    pub async fn get_or_insert_prepared_index_async<E, Fut>(
+        &self,
+        key: PreparedIndexKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<PreparedFileIndex, E>>,
+    {
+        self.prepared_indexes
+            .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+            .await
+    }
+
     /// Looks up a contiguous [`FlatDict`] if resident.
     #[must_use]
     pub fn get_flat_dict(&self, key: &FlatDictKey) -> Option<Arc<ChargedEntry<FlatDict>>> {
@@ -1574,6 +1620,23 @@ impl ImmutableFileCache {
     ) -> Result<CacheOutcome<FlatDict>, E> {
         self.flat_dicts
             .get_or_try_insert(key, estimated_bytes, build)
+    }
+
+    /// Looks up or admits a contiguous [`FlatDict`], cancelling a waiting
+    /// follower promptly if `cancel` fires while a leader is computing.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `build`.
+    pub fn get_or_insert_flat_dict_cancellable<E>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<FlatDict, E>,
+    ) -> Result<CacheOutcome<FlatDict>, CacheAdmissionError<E>> {
+        self.flat_dicts
+            .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
     }
 
     /// Looks up a cached dictionary filter/transform entry if resident.
@@ -1725,9 +1788,12 @@ mod tests {
                         columns: vec![PreparedColumnStats {
                             col_id: 0,
                             file_stats: GranuleStats {
+                                row_range: (0, 8_192),
                                 min: Some(StatScalar::I64(1)),
                                 max: Some(StatScalar::I64(100)),
                                 non_null: 8_192,
+                                null_count: 0,
+                                nan_count: 0,
                                 sum_i128: Some(42_000),
                                 sum_overflow: false,
                                 dict_code_range: None,

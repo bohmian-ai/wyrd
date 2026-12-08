@@ -332,7 +332,10 @@ async function asKey(apiKey: string, method: string, path: string): Promise<Resp
 
 /** The tenant keys Account's workspace switch offers. */
 function chooserTenants(html: string): string[] {
-  return [...html.matchAll(/<button[^>]*name="tenantKey"[^>]*value="([^"]+)"/g)].map(([, key]) => key).sort();
+  return [...html.matchAll(/<button\b[^>]*>/g)]
+    .filter(([tag]) => tag.includes('name="tenantKey"'))
+    .map(([tag]) => /value="([^"]+)"/.exec(tag)![1])
+    .sort();
 }
 
 /** Account's session form, posted from `tenant`'s own account page. */
@@ -471,10 +474,12 @@ test('production SSO crosses replicas', async () => {
   const sessionless = await alice.go(0, `/t/${journey.apiKeyTenant}/settings/sign-in`, { form: { intent: 'deactivate' } });
   expect(sessionless.headers.get('location')).toBe(`/t/${journey.apiKeyTenant}/login`);
 
-  // A cross-site form post is refused before any session is read.
+  // A cross-site form post is refused before any session is read or the action runs.
+  // React Router's own action check answers a page form post first, as a bare 400.
   const crossSite = await alice.go(1, settings, { form: { intent: 'deactivate' }, origin: 'http://evil.test' });
-  expect(crossSite.status).toBe(403);
-  expect(((await crossSite.json()) as { code: string }).code).toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
+  expect(crossSite.status).toBe(400);
+  expect(crossSite.headers.getSetCookie()).toEqual([]);
+  expect(await crossSite.text()).not.toContain('Danger zone');
 
   // A reader signs in on the same connection and is denied the admin action.
   const bob = new Browser();
@@ -545,10 +550,11 @@ test('production SSO crosses replicas', async () => {
     expect((await browser.go(replica, `/t/${sso}`)).status).toBe(200);
 
   // Confirmed, the admin deactivates; every session signed in through that connection ends at once.
+  // The page rendered for alice's own action already sends her to sign-in and clears her cookie.
   const deactivated = await alice.go(1, settings, { form: { intent: 'deactivate' } });
-  expect(deactivated.status).not.toBe(403);
-  expect(deactivated.status).toBeLessThan(500);
-  await expectSessionEnded(alice, 0, sso);
+  expect(deactivated.headers.get('location')).toBe(`/t/${sso}/login`);
+  expectCleared(deactivated, sso);
+  expect(alice.cookies.has(sessionCookie(sso))).toBe(false);
   await expectSessionEnded(bob, 1, sso);
   await expectSessionEnded(second, 0, sso);
   // The operator's recovery session rests on its key, not the connection, and stays live,
@@ -587,8 +593,10 @@ test('OIDC-off credential UI', async () => {
   const refused = await browser.go(1, recovery, { form: { apiKey: 'wyrd_not_a_key' } });
   expect(refused.status).toBe(401);
   expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
-  // A cross-site sign-in post is refused.
-  expect((await browser.go(0, recovery, { form: { apiKey: journey.offReaderKey }, origin: 'http://evil.test' })).status).toBe(403);
+  // A cross-site sign-in post is refused; React Router's own action check answers it first.
+  const crossSite = await browser.go(0, recovery, { form: { apiKey: journey.offReaderKey }, origin: 'http://evil.test' });
+  expect(crossSite.status).toBe(400);
+  expect(crossSite.headers.getSetCookie()).toEqual([]);
   expect(browser.cookies.has(sessionCookie(tenant))).toBe(false);
 
   // A reader signs in with its key and is denied connection administration.
@@ -973,7 +981,8 @@ test('production required company SSO settings', async () => {
   expect(after.required).toBe(true);
   expect(after.fields.require).toBe('false');
   expect(Number(after.fields.revision)).toBe(Number(before.fields.revision) + 1);
-  const login = await (await alice.go(1, `/t/${tenant}/login`)).text();
+  // A signed-out visitor's sign-in page offers company SSO alone.
+  const login = await (await new Browser().go(1, `/t/${tenant}/login`)).text();
   expect(login).not.toContain('name="password"');
   expect(login).toContain('Sign in with SSO');
 

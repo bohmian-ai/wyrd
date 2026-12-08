@@ -3,11 +3,12 @@
  * `wyrd-ai-ui/layout`, drawn from the one execution the page read. Editing
  * moves and resizes panels by whole cells; the page owns the draft.
  */
-import { useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import type { ChartProps } from 'wyrd-ai-ui/loaders';
 import { fmtNumber } from 'wyrd-ai-ui/format';
-import { COLUMNS, GAP, ROW, edit, place } from 'wyrd-ai-ui/layout';
+import { GAP, NARROW, ROW, place, readingOrder } from 'wyrd-ai-ui/layout';
+import { useLayoutEdit } from 'wyrd-ai-ui/layout-edit';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { panelInput, panelProps, type Panel, type PanelRun } from '$lib/dashboards-host';
 import { WyrdChart } from '~/components/CompactChart';
@@ -31,13 +32,14 @@ const TITLE = 'm-0 truncate font-mono text-[11px] font-normal uppercase tracking
 const PLOT = 'min-h-0 flex-1 overflow-auto px-3 pb-2';
 /** What a panel says in place of a plot. */
 const SAID = 'm-0 grid h-full min-h-14 place-items-center text-center font-mono text-[11px] text-[var(--muted)]';
-const GRIP = 'touch-none border-0 bg-transparent p-0 focus-visible:outline-2 focus-visible:outline-[var(--declare)] @max-[719px]:hidden';
+const GRIP = 'touch-none border-0 bg-transparent p-0 focus-visible:outline-2 focus-visible:outline-[var(--declare)]';
 
 /**
  * One chart of any type, framed and titled, from props alone; `queryHref`
  * builds its Open in Query link. A timeseries of several series names each
  * under the plot in its colour; `colors` fixes a colour token per series
- * label, and `note` names the chart's source under a drawn plot.
+ * label, and `note` names the chart's source under a drawn plot. `onBrush`
+ * receives a range dragged across a timeseries.
  */
 export function PanelChart({
   chart,
@@ -45,11 +47,13 @@ export function PanelChart({
   queryHref,
   colors,
   note,
+  onBrush,
   children,
 }: {
   chart: ChartProps;
   height: number;
   queryHref?: (sql: string, params: readonly unknown[]) => string;
+  onBrush?: (range: { from: string; to: string }) => void;
   colors?: Readonly<Record<string, string>>;
   note?: string;
   children?: ReactNode;
@@ -68,7 +72,7 @@ export function PanelChart({
         {result.state === 'denied' ? '⊘' : '✕'} {result.problem.title} · {result.problem.code}
       </p>
     );
-  else if (input.type === 'timeseries') plot = <WyrdChart chart={chart} bare full legend colors={colors} height={height} themeMode={themeMode} />;
+  else if (input.type === 'timeseries') plot = <WyrdChart chart={chart} bare full legend colors={colors} height={height} themeMode={themeMode} onRangeSelect={onBrush} />;
   else if (input.type === 'bar') plot = <BarPlot result={result.data} x={input.x} y={input.y} unit={unit} height={height} />;
   else if (input.type === 'stat') {
     const column = input.y?.[0];
@@ -104,99 +108,93 @@ export function PanelChart({
 /**
  * Every panel of `panels` at its layout. `runs` is the execution's panels; a
  * panel without one is a draft's addition and says so. `onLayout` set makes
- * the grid editable: the handle moves, the corner resizes, arrow keys move and
- * Shift+arrows resize, each by whole cells.
+ * the grid editable through the shared view-grid editing: the handle drags to
+ * move and the corner to resize; arrows move, Shift+arrows resize, Enter or
+ * leaving the handle keeps the edit and Escape cancels it, and only a kept
+ * edit reaches `onLayout`. `onBrush` receives a range dragged across a
+ * timeseries panel while not editing. Under 720px panels stack in reading order and
+ * editing stops.
  */
-export function DashboardGrid({ panels, runs, pending, queryHref, onLayout }: { panels: readonly Panel[]; runs: readonly PanelRun[]; pending: boolean; queryHref: (sql: string, params: readonly unknown[]) => string; onLayout?: (id: string, layout: Layout) => void }) {
+export function DashboardGrid({ panels, runs, pending, queryHref, onBrush, onLayout }: { panels: readonly Panel[]; runs: readonly PanelRun[]; pending: boolean; queryHref: (sql: string, params: readonly unknown[]) => string; onBrush?: (range: { from: string; to: string }) => void; onLayout?: (id: string, layout: Layout) => void }) {
   const grid = useRef<HTMLDivElement>(null);
-  /** The drag under way: its panel, where it began, and the layout it would commit. */
-  const [drag, setDrag] = useState<{ id: string; x: number; y: number; from: Layout; resize: boolean; to: Layout }>();
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = grid.current;
+    if (!element) return;
+    setWidth(element.clientWidth);
+    const observer = new ResizeObserver(() => setWidth(element.clientWidth));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  const narrow = width > 0 && width < NARROW;
+  const editable = Boolean(onLayout) && !narrow;
   const byId = new Map(runs.map((run) => [run.id, run]));
-  const layouts = panels.map((panel) => (drag?.id === panel.id ? drag.to : panel.layout));
-  const placed = place(layouts);
-
-  const begin = (panel: Panel, resize: boolean) => (event: PointerEvent<HTMLButtonElement>) => {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setDrag({ id: panel.id, x: event.clientX, y: event.clientY, from: panel.layout, resize, to: panel.layout });
-  };
-  const move = (event: PointerEvent<HTMLButtonElement>) => {
-    if (!drag || !grid.current) return;
-    const cell = (grid.current.clientWidth + GAP) / COLUMNS;
-    setDrag({ ...drag, to: edit(drag.from, Math.round((event.clientX - drag.x) / cell), Math.round((event.clientY - drag.y) / (ROW + GAP)), drag.resize) });
-  };
-  const end = () => {
-    if (drag) onLayout?.(drag.id, drag.to);
-    setDrag(undefined);
-  };
-  const keys = (panel: Panel) => (event: KeyboardEvent<HTMLButtonElement>) => {
-    const step = ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] } as Record<string, [number, number]>)[event.key];
-    if (!step) return;
-    event.preventDefault();
-    onLayout?.(panel.id, edit(panel.layout, step[0], step[1], event.shiftKey));
-  };
+  const saved = place(panels.map((panel) => panel.layout));
+  const { draft, key, drag, commit, cancel } = useLayoutEdit((id) => saved[panels.findIndex((panel) => panel.id === id)], width, (id, layout) => onLayout?.(id, layout));
+  useLayoutEffect(() => {
+    if (!editable) cancel();
+  }, [editable]);
+  const placed = place(panels.map((panel) => (draft?.id === panel.id ? draft.layout : panel.layout)));
+  const order = narrow ? readingOrder(placed) : panels.map((_, at) => at);
 
   return (
-    <div className="@container">
-      {/* The 12 columns, 40px rows and 12px gap are COLUMNS, ROW and GAP of `wyrd-ai-ui/layout`; keep them in step. Under 720px panels stack at their own height. */}
-      <div ref={grid} className="grid auto-rows-[40px] grid-cols-12 gap-3 @max-[719px]:auto-rows-auto">
-        {panels.map((panel, at) => {
-          const run = byId.get(panel.id);
-          const box = placed[at];
-          const chart: ChartProps | undefined = run && (pending ? { input: panelInput(run), result: { state: 'loading' } } : panelProps(run));
-          const title = chart?.input.title ?? panel.title ?? `${panel.id} (unsaved)`;
-          const handle = onLayout && (
-            <button
-              type="button"
-              className={cn(GRIP, 'cursor-grab px-1 font-mono text-[12px] leading-4 text-[var(--muted)] hover:text-[var(--text)]')}
-              aria-label={`Move ${title}; arrow keys move, Shift and arrow keys resize`}
-              onPointerDown={begin(panel, false)}
-              onPointerMove={move}
-              onPointerUp={end}
-              onPointerCancel={() => setDrag(undefined)}
-              onKeyDown={keys(panel)}
-            >
-              ⠿
-            </button>
-          );
-          return (
-            <article
-              key={panel.id}
-              className={cn(PANEL, '@max-[719px]:col-span-full! @max-[719px]:row-auto!', drag?.id === panel.id && 'outline-1 outline-offset-2 outline-[var(--declare)] outline-dashed')}
-              data-testid={`panel-${panel.id}`}
-              data-dragging={drag?.id === panel.id ? '' : undefined}
-              style={{ gridColumn: `${box.x + 1} / span ${box.w}`, gridRow: `${box.y + 1} / span ${box.h}` }}
-            >
-              {chart ? (
-                <PanelChart chart={chart} height={Math.max(56, box.h * (ROW + GAP) - GAP - CHROME)} queryHref={queryHref}>
+    <div ref={grid} className={cn('grid gap-3', narrow ? 'grid-cols-1' : 'auto-rows-[40px] grid-cols-12')}>
+      {/* The 12 columns, 40px rows and 12px gap are COLUMNS, ROW and GAP of `wyrd-ai-ui/layout`; keep them in step. */}
+      {order.map((at) => {
+        const panel = panels[at];
+        const run = byId.get(panel.id);
+        const box = placed[at];
+        const chart: ChartProps | undefined = run && (pending ? { input: panelInput(run), result: { state: 'loading' } } : panelProps(run));
+        const title = chart?.input.title ?? panel.title ?? `${panel.id} (unsaved)`;
+        const editing = draft?.id === panel.id;
+        const handle = editable && (
+          <button
+            type="button"
+            className={cn(GRIP, 'cursor-grab px-1 font-mono text-[12px] leading-4 text-[var(--muted)] hover:text-[var(--text)]')}
+            aria-label={`Move ${title}`}
+            title="Drag to move. Arrows move, Shift+arrows resize, Enter keeps, Escape cancels."
+            onPointerDown={(event) => drag(panel.id, false, event)}
+            onKeyDown={(event) => key(panel.id, event)}
+            onBlur={commit}
+          >
+            ⠿
+          </button>
+        );
+        const height = Math.max(56, box.h * (ROW + GAP) - GAP - CHROME);
+        return (
+          <article
+            key={panel.id}
+            className={cn(PANEL, editing && 'outline-1 outline-offset-2 outline-[var(--declare)] outline-dashed')}
+            data-testid={`panel-${panel.id}`}
+            data-dragging={editing ? '' : undefined}
+            style={narrow ? undefined : { gridColumn: `${box.x + 1} / span ${box.w}`, gridRow: `${box.y + 1} / span ${box.h}` }}
+          >
+            {chart ? (
+              <PanelChart chart={chart} height={height} queryHref={queryHref} onBrush={editable ? undefined : onBrush}>
+                {handle}
+              </PanelChart>
+            ) : (
+              <>
+                <header className={HEAD}>
                   {handle}
-                </PanelChart>
-              ) : (
-                <>
-                  <header className={HEAD}>
-                    {handle}
-                    <h3 className={TITLE}>{title}</h3>
-                  </header>
-                  <div className={PLOT}>
-                    <p className={SAID}>Save the dashboard to run this panel.</p>
-                  </div>
-                </>
-              )}
-              {onLayout && (
-                <button
-                  type="button"
-                  className={cn(GRIP, 'absolute right-0.5 bottom-0.5 h-3 w-3 cursor-nwse-resize border-r-2 border-b-2 border-[var(--muted)]')}
-                  tabIndex={-1}
-                  aria-label={`Resize ${title}`}
-                  onPointerDown={begin(panel, true)}
-                  onPointerMove={move}
-                  onPointerUp={end}
-                  onPointerCancel={() => setDrag(undefined)}
-                />
-              )}
-            </article>
-          );
-        })}
-      </div>
+                  <h3 className={TITLE}>{title}</h3>
+                </header>
+                <div className={PLOT}>
+                  <p className={SAID}>Save the dashboard to run this panel.</p>
+                </div>
+              </>
+            )}
+            {editable && (
+              <span
+                role="presentation"
+                title="Drag to resize"
+                className={cn(GRIP, 'absolute right-0.5 bottom-0.5 h-3 w-3 cursor-nwse-resize border-r-2 border-b-2 border-[var(--muted)]')}
+                onPointerDown={(event) => drag(panel.id, true, event)}
+              />
+            )}
+          </article>
+        );
+      })}
     </div>
   );
 }

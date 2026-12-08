@@ -223,25 +223,32 @@ function Board({ tenant, asset, dashboard, execution: loadedExecution, loadedRan
   }, [editing]);
 
   /** The viewer's range and selections; the load's execution answers the ones it ran with, `run` every other. */
-  const ran = ranWith(here);
+  const urlRan = ranWith(here);
+  /** A range dragged across a chart: transient, never in the URL, dropped when the URL's range or selections change. */
+  const [brush, setBrush] = useState<{ from: string; to: string; over: string }>();
+  const brushed = brush?.over === urlRan ? brush : undefined;
+  const ran = brushed ? `${urlRan}#${brushed.from}/${brushed.to}` : urlRan;
   const loaded = ran === loadedRan;
-  const selections = useMemo(() => readSelections(new URLSearchParams(ran), dashboard), [ran, dashboard]);
-  const picked = useMemo(() => urlRange(new URLSearchParams(ran)), [ran]);
+  const selections = useMemo(() => readSelections(new URLSearchParams(urlRan), dashboard), [urlRan, dashboard]);
+  const picked = useMemo(() => urlRange(new URLSearchParams(urlRan)), [urlRan]);
   const [reran, setReran] = useState<{ ran: string; execution: DashboardExecution | Problem }>();
   /** A rerun that never answered, by network or an unreadable body, and the Retry that runs it again. */
   const [rerunFailed, setRerunFailed] = useState<{ ran: string; message: string }>();
   const [attempt, setAttempt] = useState(0);
+  // Every panel reruns through one execution; a newer range or selection aborts the running one.
   useEffect(() => {
     if (loaded) return;
     const controller = new AbortController();
     setRerunFailed(undefined);
-    fetch(`${pathname}/run`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(executeBody(picked, selections)), signal: controller.signal })
+    const body = executeBody(brushed ? { from: brushed.from, to: brushed.to } : picked, selections);
+    fetch(`${pathname}/run`, { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify(body), signal: controller.signal })
       .then(async (response) => setReran({ ran, execution: (await response.json()) as DashboardExecution | Problem }))
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) setRerunFailed({ ran, message: cause instanceof Error ? cause.message : 'The run did not answer.' });
       });
     return () => controller.abort();
   }, [ran, loaded, pathname, attempt]);
+  const onBrush = ({ from, to }: { from: string; to: string }) => setBrush({ from, to, over: urlRan });
   const current = loaded ? loadedExecution : reran?.ran === ran ? reran.execution : undefined;
   const unanswered = !loaded && rerunFailed?.ran === ran ? rerunFailed.message : undefined;
   const refused: ShownProblem | undefined = current && ('problem' in current ? current.problem : 'code' in current ? current : undefined);
@@ -421,8 +428,11 @@ function Board({ tenant, asset, dashboard, execution: loadedExecution, loadedRan
         )}
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          <TimePicker range={picked ?? range} zone="utc" presets={RANGES} onApply={applyRange} />
-          <form className="flex flex-wrap items-center gap-x-3 gap-y-2" key={ran} onSubmit={applySelections}>
+          <TimePicker range={brushed ?? picked ?? range} zone="utc" presets={RANGES} onApply={applyRange} />
+          {brushed && (
+            <Button onClick={() => setBrush(undefined)}>Reset zoom</Button>
+          )}
+          <form className="flex flex-wrap items-center gap-x-3 gap-y-2" key={urlRan} onSubmit={applySelections}>
             <label className={SELECTION}>
               Service <Input className={SELECTION_INPUT} name="service" defaultValue={selections.service ?? ''} placeholder="any" autoComplete="off" />
             </label>
@@ -461,7 +471,7 @@ function Board({ tenant, asset, dashboard, execution: loadedExecution, loadedRan
                 <Button onClick={() => setAttempt(attempt + 1)}>Retry</Button>
               </Notice>
             ) : panels.length ? (
-              <DashboardGrid panels={panels} runs={runs} pending={!execution} queryHref={queryHref} onLayout={editing ? (panel, layout) => setDraft(panels.map((each) => (each.id === panel ? { ...each, layout } : each))) : undefined} />
+              <DashboardGrid panels={panels} runs={runs} pending={!execution} queryHref={queryHref} onBrush={onBrush} onLayout={editing ? (panel, layout) => setDraft(panels.map((each) => (each.id === panel ? { ...each, layout } : each))) : undefined} />
             ) : (
               <Section>
                 <EmptyState title="No panels yet" description={summary.access.edit ? 'Edit the dashboard and add a saved chart, or make a new one.' : 'Nobody has placed a chart on this dashboard yet.'} />

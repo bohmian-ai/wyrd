@@ -86,6 +86,10 @@
     "./layout": {
       "types": "./dist/layout.d.ts",
       "default": "./dist/layout.js"
+    },
+    "./layout-edit": {
+      "types": "./dist/layout-edit.d.ts",
+      "default": "./dist/layout-edit.js"
     }
   },
   "scripts": {

@@ -12,8 +12,6 @@ import {
   useState,
   type ComponentType,
   type CSSProperties,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type PointerEvent as ReactPointerEvent,
   type RefObject
 } from 'react';
 import { fmtInstant, parseInstant } from './format.js';
@@ -29,7 +27,8 @@ import {
   type ValidPanel
 } from './loaders.js';
 import { ViewDocumentSchema, type AbsoluteRange, type Layout, type Range } from './schemas.js';
-import { COLUMNS, GAP, NARROW, ROW, edit, place, rowsHeight, type Placement } from './layout.js';
+import { NARROW, place, rowsHeight, type Placement } from './layout.js';
+import { useLayoutEdit } from './layout-edit.js';
 import ActionButton from './components/ActionButton.js';
 import CardHeader from './components/CardHeader.js';
 import CardInventory from './components/CardInventory.js';
@@ -95,8 +94,6 @@ const VIEWS: Record<ComponentName, ComponentType<any>> = {
 };
 /** How often a live panel re-reads. */
 const LIVE_MS = 5_000;
-
-const KEYS: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
 /**
  * State that load callbacks and pointer gestures read after the render that
@@ -169,10 +166,26 @@ export default function WyrdView({ doc, executor, load, onaction, mode, onlayout
 
   /** Completed edits, shown and reported until the host passes a new document. */
   const [kept, keptNow, setKept] = useLive<Record<string, Layout>>({});
-  /** The edit in progress, previewed but not yet reported. */
-  const [draft, draftNow, setDraft] = useLive<{ id: string; layout: Layout } | undefined>(undefined);
-  /** Ends the held pointer gesture, if any, without completing it. */
-  const release = useRef<(() => void) | undefined>(undefined);
+  /**
+   * The edit in progress, previewed but not yet reported. A completed edit is
+   * kept and reported with every earlier one, so a host that never passes the
+   * document back still holds all of them. Collision and measured heights are
+   * rendering only and never reported.
+   */
+  const { draft, key, drag, commit, cancel } = useLayoutEdit(
+    // An unplaced panel's edit starts from the rows its content occupies.
+    (id) => {
+      const { x, y, w, h } = placements.get(id)!;
+      return { x, y, w, h: Math.min(48, h) };
+    },
+    width,
+    (id, layout) => {
+      if (!parsed.success) return;
+      const done = { ...keptNow.current, [id]: layout };
+      setKept(done);
+      onlayout?.({ ...parsed.data, panels: parsed.data.panels.map((panel) => (Object.hasOwn(done, panel.id) ? { ...panel, layout: done[panel.id] } : panel)) });
+    }
+  );
 
   /** Its authored values, layout included; re-parsing or re-rendering unchanged values keeps local edits. */
   const authored = useMemo(() => (parsed.success ? JSON.stringify(parsed.data) : undefined), [parsed]);
@@ -181,7 +194,6 @@ export default function WyrdView({ doc, executor, load, onaction, mode, onlayout
     cancel();
     if (Object.keys(keptNow.current).length > 0) setKept({});
   }, [doc, authored]);
-  useEffect(() => () => release.current?.(), []);
   // Narrowing or a host dropping its handler ends editing: the preview goes before its controls do.
   useLayoutEffect(() => {
     if (!editable) cancel();
@@ -244,92 +256,6 @@ export default function WyrdView({ doc, executor, load, onaction, mode, onlayout
       // An unplaced panel keeps its content height inside the rows it occupies.
       ...(at.auto ? { alignSelf: 'start' } : { height: rowsHeight(at.h) })
     };
-  }
-
-  /** The layout an edit of `id` starts from; an unplaced panel starts from the rows its content occupies. */
-  function current(id: string): Layout {
-    const held = draftNow.current;
-    if (held?.id === id) return held.layout;
-    const { x, y, w, h } = placements.get(id)!;
-    return { x, y, w, h: Math.min(48, h) };
-  }
-
-  /**
-   * Ends any held pointer gesture, keeps the draft on screen and reports the
-   * document with every completed edit, so a host that never passes it back
-   * still holds all of them.
-   * Collision and measured heights are rendering only and never reported.
-   */
-  function commit() {
-    release.current?.();
-    const held = draftNow.current;
-    if (!held || !parsed.success) return;
-    const done = { ...keptNow.current, [held.id]: held.layout };
-    setDraft(undefined);
-    setKept(done);
-    onlayout?.({
-      ...parsed.data,
-      panels: parsed.data.panels.map((panel) => (Object.hasOwn(done, panel.id) ? { ...panel, layout: done[panel.id] } : panel))
-    });
-  }
-
-  /** Drops the edit in progress, ending a held pointer gesture so it cannot complete later. */
-  function cancel() {
-    release.current?.();
-    if (draftNow.current) setDraft(undefined);
-  }
-
-  /** Arrows move, Shift+arrows resize, Enter completes and Escape cancels the edit. */
-  function key(id: string, event: ReactKeyboardEvent) {
-    const step = KEYS[event.key];
-    if (step) {
-      event.preventDefault();
-      setDraft({ id, layout: edit(current(id), step[0], step[1], event.shiftKey) });
-    } else if (event.key === 'Enter') {
-      event.preventDefault();
-      commit();
-    } else if (event.key === 'Escape') {
-      cancel();
-    }
-  }
-
-  /**
-   * A pointer drag: the handle moves, the corner resizes, both snapped to
-   * whole cells. Release completes it; pointercancel or Escape anywhere ends
-   * it with nothing reported, whatever has focus.
-   */
-  function drag(id: string, resize: boolean, event: ReactPointerEvent<HTMLElement>) {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    cancel();
-    const target = event.currentTarget;
-    const from = current(id);
-    const column = (width + GAP) / COLUMNS;
-    const [pointer, startX, startY] = [event.pointerId, event.clientX, event.clientY];
-    target.setPointerCapture(pointer);
-    const move = (next: PointerEvent) =>
-      setDraft({ id, layout: edit(from, Math.round((next.clientX - startX) / column), Math.round((next.clientY - startY) / (ROW + GAP)), resize) });
-    const escape = (next: KeyboardEvent) => {
-      if (next.key === 'Escape') cancel();
-    };
-    const stop = () => {
-      release.current = undefined;
-      target.removeEventListener('pointermove', move);
-      target.removeEventListener('pointerup', end);
-      target.removeEventListener('pointercancel', end);
-      window.removeEventListener('keydown', escape);
-      if (target.hasPointerCapture?.(pointer)) target.releasePointerCapture(pointer);
-    };
-    const end = (last: PointerEvent) => {
-      stop();
-      if (last.type === 'pointerup') commit();
-      else setDraft(undefined);
-    };
-    release.current = stop;
-    target.addEventListener('pointermove', move);
-    target.addEventListener('pointerup', end);
-    target.addEventListener('pointercancel', end);
-    window.addEventListener('keydown', escape);
   }
 
   function abortAll() {

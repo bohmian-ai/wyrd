@@ -50,3 +50,8 @@ export function edit(from: Layout, dx: number, dy: number, resize: boolean): Lay
 
 /** The fixed CSS height of `h` rows, gaps included. */
 export const rowsHeight = (h: number) => `${h * ROW + (h - 1) * GAP}px`;
+
+/** Indexes of `placed` in reading order, top to bottom then left to right: the order a stacked grid shows them in. */
+export function readingOrder(placed: readonly Layout[]): number[] {
+  return placed.map((_, index) => index).sort((a, b) => placed[a].y - placed[b].y || placed[a].x - placed[b].x);
+}

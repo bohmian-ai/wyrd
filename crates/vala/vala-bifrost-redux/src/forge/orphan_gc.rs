@@ -160,19 +160,27 @@ pub(crate) enum GcEligibility {
 
 impl MaintenanceProtection {
     /// Constructs one complete protection snapshot from bounded durable evidence.
+    ///
+    /// Forge outputs evaluate against Forge's captured tick (`now` and
+    /// `object_age_cutoff`). Canonical BulkIngest outputs evaluate against
+    /// PostgreSQL wall time (`bulk_now` and `bulk_cutoff_candidate`) clamped to
+    /// [`BULK_ORPHAN_GC_GRACE_FLOOR`] before `bulk_now` so Forge host clock steps
+    /// cannot weaken the bulk grace window.
     fn new(
         live_set: ProtectedLiveSet,
         blocked: bool,
         now: DateTime<Utc>,
         object_age_cutoff: DateTime<Utc>,
+        bulk_now: DateTime<Utc>,
+        bulk_cutoff_candidate: DateTime<Utc>,
         enable_bulk_orphan_gc: bool,
     ) -> Self {
-        let bulk_floor = now
+        let bulk_floor = bulk_now
             .checked_sub_signed(chrono::Duration::hours(24))
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
         // OC-1: `max(forge.orphan_gc_ttl, 24h)` means the bulk cutoff is never
-        // newer than `now - 24h`, and moves further back when `orphan_gc_ttl > 24h`.
-        let bulk_age_cutoff = object_age_cutoff.min(bulk_floor);
+        // newer than `bulk_now - 24h`, and moves further back when `orphan_gc_ttl > 24h`.
+        let bulk_age_cutoff = bulk_cutoff_candidate.min(bulk_floor);
         Self {
             live_set,
             destructive_maintenance: if blocked {
@@ -321,9 +329,17 @@ pub(crate) struct BulkOutputIdentity {
 impl BulkOutputIdentity {
     /// Parses `normalized` strictly beneath `bulk_root` (no trailing slash).
     ///
+    /// Enforces the exact grammar emitted by `bulk::writer::bulk_object_uri`:
+    /// positive canonical `table_version`, canonical lowercase hyphenated UUIDs
+    /// for `bulk_op_id` and `file_uuid`, valid calendar `YYYY-MM-DDTHHZ` hour/day
+    /// partition validated via [`crate::catalog::layout::TimePartition::new`],
+    /// optional 16-hex `dims=...`, and canonical zero-padded `{ordinal:05}`
+    /// non-overpadded ordinal.
+    ///
     /// # Errors
     /// Returns `Err(())` for any path outside `bulk_root`, malformed version,
-    /// UUID, partition segment, dimension hash, ordinal, or non-`.vortex` suffix.
+    /// noncanonical UUID, invalid calendar/non-midnight partition segment,
+    /// dimension hash, overpadded or malformed ordinal, or non-`.vortex` suffix.
     pub(crate) fn parse(normalized: &str, bulk_root: &str) -> Result<Self, ()> {
         let rest = normalized
             .strip_prefix(bulk_root)
@@ -348,16 +364,15 @@ impl BulkOutputIdentity {
             return Err(());
         }
         let bulk_op_id = Uuid::parse_str(op_str).map_err(|_| ())?;
-        if gran_str != "partition_granularity=hour" && gran_str != "partition_granularity=day" {
+        let mut op_buf = Uuid::encode_buffer();
+        if bulk_op_id.hyphenated().encode_lower(&mut op_buf) != op_str {
             return Err(());
         }
+        let gran_token = gran_str.strip_prefix("partition_granularity=").ok_or(())?;
+        let granularity =
+            crate::catalog::layout::TimeGranularity::from_str_token(gran_token).ok_or(())?;
         let start_val = start_str.strip_prefix("partition_start=").ok_or(())?;
-        if chrono::NaiveDateTime::parse_from_str(start_val, "%Y-%m-%dT%HZ").is_err()
-            && start_val.len() != 14
-        {
-            return Err(());
-        }
-        // Strict 14-char `YYYY-MM-DDTHHZ` check.
+        // Strict 14-char `YYYY-MM-DDTHHZ` check + valid calendar date + boundary check.
         let start_bytes = start_val.as_bytes();
         if start_bytes.len() != 14
             || start_bytes[4] != b'-'
@@ -369,6 +384,17 @@ impl BulkOutputIdentity {
             || !start_bytes[8..10].iter().all(u8::is_ascii_digit)
             || !start_bytes[11..13].iter().all(u8::is_ascii_digit)
         {
+            return Err(());
+        }
+        let year: i32 = start_val[0..4].parse().map_err(|_| ())?;
+        let month: u32 = start_val[5..7].parse().map_err(|_| ())?;
+        let day: u32 = start_val[8..10].parse().map_err(|_| ())?;
+        let hour: u32 = start_val[11..13].parse().map_err(|_| ())?;
+        let date = chrono::NaiveDate::from_ymd_opt(year, month, day).ok_or(())?;
+        let start_utc = date.and_hms_opt(hour, 0, 0).ok_or(())?.and_utc();
+        let partition =
+            crate::catalog::layout::TimePartition::new(granularity, start_utc).map_err(|_| ())?;
+        if partition.as_path_components() != format!("{gran_str}/{start_str}") {
             return Err(());
         }
         if let Some(dims) = dims_opt {
@@ -387,7 +413,14 @@ impl BulkOutputIdentity {
             return Err(());
         }
         let ordinal: u32 = ordinal_str.parse().map_err(|_| ())?;
+        if format!("{ordinal:05}") != ordinal_str {
+            return Err(());
+        }
         let file_uuid = Uuid::parse_str(file_uuid_str).map_err(|_| ())?;
+        let mut file_buf = Uuid::encode_buffer();
+        if file_uuid.hyphenated().encode_lower(&mut file_buf) != file_uuid_str {
+            return Err(());
+        }
         Ok(Self {
             table_version,
             bulk_op_id,
@@ -999,6 +1032,9 @@ impl Forge {
             self.core.config.lease_ttl,
         )
         .await?;
+        let _bulk_guard = self
+            .bulk_orphan_gc_active()
+            .then(|| self.core.config.bulk_orphan_gc_control.enter_in_flight());
         let outcome = self
             .run_orphan_gc_for_table(
                 &mut lease,
@@ -1062,6 +1098,76 @@ pub struct OrphanGcReport {
 }
 
 impl Forge {
+    /// Returns whether BulkIngest orphan cleanup is currently enabled and not paused.
+    #[must_use]
+    pub fn bulk_orphan_gc_active(&self) -> bool {
+        self.core.config.enable_bulk_orphan_gc
+            && !self.core.config.bulk_orphan_gc_control.is_paused()
+    }
+
+    /// Returns whether operational pause has halted new bulk orphan cleanup.
+    #[must_use]
+    pub fn is_bulk_orphan_gc_paused(&self) -> bool {
+        self.core.config.bulk_orphan_gc_control.is_paused()
+    }
+
+    /// Returns the number of currently in-flight bulk orphan cleanup executions.
+    #[must_use]
+    pub fn in_flight_bulk_orphan_gc_count(&self) -> usize {
+        self.core.config.bulk_orphan_gc_control.in_flight()
+    }
+
+    /// Pauses new bulk orphan cleanup planning and queued worker admission.
+    ///
+    /// Ordinary Forge compaction, snapshot expiration, and `/data/forge/`
+    /// orphan cleanup continue unaffected.
+    pub fn pause_bulk_orphan_gc(&self) {
+        self.core.config.bulk_orphan_gc_control.pause();
+    }
+
+    /// Resumes bulk orphan cleanup planning and worker admission when enabled.
+    pub fn resume_bulk_orphan_gc(&self) {
+        self.core.config.bulk_orphan_gc_control.resume();
+    }
+
+    /// Pauses new bulk orphan cleanup and waits for in-flight bulk deletions
+    /// to finish settling before rolling back workers or writers.
+    pub async fn pause_and_settle_bulk_orphan_gc(&self) {
+        self.core
+            .config
+            .bulk_orphan_gc_control
+            .pause_and_settle()
+            .await;
+    }
+
+    /// Reads PostgreSQL's authoritative transaction timestamp (`statement_timestamp()`).
+    ///
+    /// Bulk orphan cleanup ages unreferenced BulkIngest outputs strictly against
+    /// PostgreSQL time rather than the Forge host clock so host clock steps
+    /// cannot prematurely reclaim active writer outputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns SQL or connection errors when PostgreSQL cannot return `statement_timestamp()`.
+    pub(super) async fn postgres_statement_timestamp(
+        &self,
+        tenant: wyrd_spec::DataTenantId,
+    ) -> Result<DateTime<Utc>, ForgeError> {
+        let mut conn = self
+            .core
+            .vala
+            .tenant_conn(tenant)
+            .await
+            .map_err(ForgeError::Sql)?;
+        let pg_now: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .map_err(vala_sql::SqlError::from)
+            .map_err(ForgeError::Sql)?;
+        conn.rollback().await.map_err(ForgeError::Sql)?;
+        Ok(pg_now)
+    }
+
     async fn run_orphan_gc_for_table_inner(
         &self,
         lease: &mut ForgeLease,
@@ -1230,7 +1336,7 @@ impl Forge {
             live,
             table_location,
         } = self.load_catalog_protection(table_context.binding).await?;
-        let durable = self
+        let (durable, pg_now) = self
             .load_durable_protection_roots(&request, &table_location)
             .await?;
         require_running(table_context.stop)?;
@@ -1252,20 +1358,40 @@ impl Forge {
             }
             None => self.gc_object_age_cutoff(table_context.now)?,
         };
+        let bulk_prefix = bulk_data_prefix(table_context.binding);
+        let is_bulk_task_scan = table_context.scan_prefix == Some(bulk_prefix.as_str());
+        let is_forge_task_scan =
+            table_context.scan_prefix == Some(forge_data_prefix(table_context.binding).as_str());
+        let bulk_cutoff_candidate = match (is_bulk_task_scan, table_context.age_cutoff_ms) {
+            (true, Some(_)) => object_age_cutoff,
+            _ => self.gc_bulk_age_cutoff(pg_now)?,
+        };
+        let allow_bulk_in_protection = if is_bulk_task_scan {
+            // Task already passed active admission (or recovery); keep enabled
+            // unless `enable_bulk_orphan_gc` was disabled across restart/rollback.
+            self.core.config.enable_bulk_orphan_gc
+        } else if is_forge_task_scan {
+            false
+        } else {
+            self.bulk_orphan_gc_active()
+        };
         Ok(MaintenanceProtection::new(
             composed.live_set,
             composed.blocked,
             table_context.now,
             object_age_cutoff,
-            self.core.config.enable_bulk_orphan_gc,
+            pg_now,
+            bulk_cutoff_candidate,
+            allow_bulk_in_protection,
         ))
     }
 
-    /// Reads every durable root class in one bounded tenant transaction.
+    /// Reads every durable root class and PostgreSQL's `statement_timestamp()`
+    /// in one bounded tenant transaction.
     ///
     /// Catalog reachability is loaded separately because it needs manifest IO;
     /// everything here is Postgres evidence, and it is read under one snapshot
-    /// so the classes cannot disagree about which operations were open.
+    /// so the classes and PostgreSQL wall clock cannot disagree.
     ///
     /// # Errors
     ///
@@ -1275,7 +1401,7 @@ impl Forge {
         &self,
         request: &ProtectionRequest<'_>,
         table_location: &str,
-    ) -> Result<DurableProtectionRoots, ForgeError> {
+    ) -> Result<(DurableProtectionRoots, DateTime<Utc>), ForgeError> {
         let key = request.table.key;
         let binding = request.table.binding;
         let normalize = |path: &str| {
@@ -1369,8 +1495,13 @@ impl Forge {
                 .open_outputs
                 .push(normalize(prepared.candidate.path.as_str())?);
         }
+        let pg_now: DateTime<Utc> = sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .map_err(vala_sql::SqlError::from)
+            .map_err(ForgeError::Sql)?;
         conn.commit().await.map_err(ForgeError::Sql)?;
-        Ok(roots)
+        Ok((roots, pg_now))
     }
 
     /// Loads bounded terminal Reset outputs for test inspection of durable lineage.
@@ -1502,6 +1633,32 @@ impl Forge {
             detail: "orphan GC age cutoff overflows UTC".to_owned(),
         })
     }
+
+    /// Derives the inclusive bulk-object age cutoff from PostgreSQL's current
+    /// time and `max(orphan_gc_ttl, 24h)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::InvalidConfig`] when the effective TTL or timestamp overflows.
+    pub(super) fn gc_bulk_age_cutoff(
+        &self,
+        pg_now: DateTime<Utc>,
+    ) -> Result<DateTime<Utc>, ForgeError> {
+        let ttl = self
+            .core
+            .config
+            .orphan_gc_ttl
+            .max(BULK_ORPHAN_GC_GRACE_FLOOR);
+        pg_now
+            .checked_sub_signed(chrono::Duration::from_std(ttl).map_err(|_| {
+                ForgeError::InvalidConfig {
+                    detail: "bulk orphan GC TTL cannot be represented by chrono".to_owned(),
+                }
+            })?)
+            .ok_or_else(|| ForgeError::InvalidConfig {
+                detail: "bulk orphan GC age cutoff overflows UTC".to_owned(),
+            })
+    }
 }
 
 impl Forge {
@@ -1545,7 +1702,7 @@ impl Forge {
         if let Some(ref only) = explicit_prefix {
             prefixes.push((only.as_str(), table.start_after));
         } else {
-            if self.core.config.enable_bulk_orphan_gc
+            if self.bulk_orphan_gc_active()
                 && table
                     .start_after
                     .is_none_or(|cursor| cursor < forge_prefix.as_str())
@@ -2256,7 +2413,7 @@ mod tests {
         let mut live = ProtectedLiveSet::default();
         live.insert(protected_path.clone());
         let now = DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time");
-        let protection = MaintenanceProtection::new(live, false, now, cutoff, true);
+        let protection = MaintenanceProtection::new(live, false, now, cutoff, now, cutoff, true);
         let old_metadata = object_meta(old);
         let young_metadata = object_meta(young);
 
@@ -2284,6 +2441,8 @@ mod tests {
         let blocked = MaintenanceProtection::new(
             ProtectedLiveSet::default(),
             true,
+            protection.now,
+            cutoff,
             protection.now,
             cutoff,
             true,
@@ -2354,7 +2513,7 @@ mod tests {
         let mut live = ProtectedLiveSet::default();
         live.insert(rereferenced.clone());
         let now = DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time");
-        let protection = MaintenanceProtection::new(live, false, now, cutoff, true);
+        let protection = MaintenanceProtection::new(live, false, now, cutoff, now, cutoff, true);
         let old_metadata = object_meta(old);
         let young_metadata = object_meta(young);
 
@@ -2376,8 +2535,15 @@ mod tests {
             GcEligibility::Protected,
             "a candidate a retained head still reaches must survive its own prepared set"
         );
-        let blocked =
-            MaintenanceProtection::new(ProtectedLiveSet::default(), true, now, cutoff, true);
+        let blocked = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            true,
+            now,
+            cutoff,
+            now,
+            cutoff,
+            true,
+        );
         assert_eq!(
             blocked.expired_cleanup_eligibility(
                 &binding,
@@ -2491,11 +2657,16 @@ mod tests {
     /// being a representable timestamp.
     fn orphan_matrix_protection(roots: OrphanProtectionRoots) -> MaintenanceProtection {
         let composed = roots.compose();
+        let cutoff =
+            DateTime::<Utc>::from_timestamp_millis(24 * 60 * 60 * 1_000).expect("timestamp");
+        let now = DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time");
         MaintenanceProtection::new(
             composed.live_set,
             composed.blocked,
-            DateTime::<Utc>::from_timestamp_millis(48 * 60 * 60 * 1_000).expect("time"),
-            DateTime::<Utc>::from_timestamp_millis(24 * 60 * 60 * 1_000).expect("timestamp"),
+            now,
+            cutoff,
+            now,
+            cutoff,
             true,
         )
     }
@@ -2828,6 +2999,23 @@ mod tests {
                 "{}/data/forge/1/{op_id}-00000-{file_id}.vortex",
                 binding.object_prefix
             ),
+            format!(
+                "{bulk_root}/1/{op_id}/partition_granularity=day/partition_start=2026-02-30T00Z/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{bulk_root}/1/{op_id}/partition_granularity=day/partition_start=2026-01-02T05Z/00000-{file_id}.vortex"
+            ),
+            format!(
+                "{bulk_root}/1/{}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex",
+                op_id.to_string().to_uppercase()
+            ),
+            format!(
+                "{bulk_root}/1/{}/partition_granularity=hour/partition_start=2026-01-02T03Z/00000-{file_id}.vortex",
+                op_id.simple()
+            ),
+            format!(
+                "{bulk_root}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/000001-{file_id}.vortex"
+            ),
         ] {
             assert!(
                 BulkOutputIdentity::parse(&bad, &bulk_root).is_err(),
@@ -2835,21 +3023,25 @@ mod tests {
             );
         }
 
-        // OC-1: Even if `orphan_gc_ttl` is lowered to 1 second (`cutoff = now - 1s`),
-        // bulk objects must still wait the full 24-hour grace floor.
-        let now = DateTime::<Utc>::from_timestamp(72 * 3600, 0).expect("now");
-        let short_ttl_cutoff = now - chrono::Duration::seconds(1);
+        // OC-1 + R2-02: Even if `orphan_gc_ttl` is lowered to 1 second (`cutoff = bulk_now - 1s`)
+        // and the Forge host clock steps forward by 48h, bulk objects use `bulk_now` and wait the
+        // full 24-hour grace floor.
+        let bulk_now = DateTime::<Utc>::from_timestamp(72 * 3600, 0).expect("bulk_now");
+        let stepped_forge_now = bulk_now + chrono::Duration::hours(48);
+        let short_ttl_bulk_cutoff = bulk_now - chrono::Duration::seconds(1);
         let protection_short_ttl = MaintenanceProtection::new(
             ProtectedLiveSet::default(),
             false,
-            now,
-            short_ttl_cutoff,
+            stepped_forge_now,
+            stepped_forge_now - chrono::Duration::seconds(1),
+            bulk_now,
+            short_ttl_bulk_cutoff,
             true,
         );
 
-        let young_12h = object_meta(now - chrono::Duration::hours(12));
-        let young_23h = object_meta(now - chrono::Duration::hours(23));
-        let aged_25h = object_meta(now - chrono::Duration::hours(25));
+        let young_12h = object_meta(bulk_now - chrono::Duration::hours(12));
+        let young_23h = object_meta(bulk_now - chrono::Duration::hours(23));
+        let aged_25h = object_meta(bulk_now - chrono::Duration::hours(25));
         let unknown_epoch = object_meta(DateTime::<Utc>::from_timestamp(0, 0).expect("epoch"));
 
         assert_eq!(
@@ -2890,11 +3082,13 @@ mod tests {
         );
 
         // Raising `orphan_gc_ttl` to 48h delays bulk cleanup to 48h.
-        let long_ttl_cutoff = now - chrono::Duration::hours(48);
+        let long_ttl_cutoff = bulk_now - chrono::Duration::hours(48);
         let protection_long_ttl = MaintenanceProtection::new(
             ProtectedLiveSet::default(),
             false,
-            now,
+            bulk_now,
+            long_ttl_cutoff,
+            bulk_now,
             long_ttl_cutoff,
             true,
         );
@@ -2911,7 +3105,15 @@ mod tests {
         // Retained/live-set protection preserves aged bulk files.
         let mut live = ProtectedLiveSet::default();
         live.insert(canonical.clone());
-        let protection_live = MaintenanceProtection::new(live, false, now, short_ttl_cutoff, true);
+        let protection_live = MaintenanceProtection::new(
+            live,
+            false,
+            bulk_now,
+            short_ttl_bulk_cutoff,
+            bulk_now,
+            short_ttl_bulk_cutoff,
+            true,
+        );
         assert_eq!(
             protection_live.gc_eligibility(
                 &binding,
@@ -2925,8 +3127,10 @@ mod tests {
         let protection_disabled = MaintenanceProtection::new(
             ProtectedLiveSet::default(),
             false,
-            now,
-            short_ttl_cutoff,
+            bulk_now,
+            short_ttl_bulk_cutoff,
+            bulk_now,
+            short_ttl_bulk_cutoff,
             false,
         );
         assert_eq!(

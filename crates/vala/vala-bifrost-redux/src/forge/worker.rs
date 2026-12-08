@@ -4081,6 +4081,7 @@ impl ForgeWorker {
         // after a lease and a catalog load; the binding already names this
         // task's own table, so the mismatch is refused here, before any lease,
         // catalog, listing, stat, or delete happens at all.
+        let mut _bulk_guard = None;
         if matches!(stage, ForgeExecutionStage::OrphanGc) {
             let prefix = claim
                 .plan
@@ -4088,9 +4089,26 @@ impl ForgeWorker {
                 .map_err(ForgeError::Sql)?;
             let owned_forge = super::orphan_gc::forge_data_prefix(&binding);
             let owned_bulk = super::orphan_gc::bulk_data_prefix(&binding);
-            let allowed = prefix == owned_forge
-                || (self.forge.core.config.enable_bulk_orphan_gc && prefix == owned_bulk);
-            if !allowed {
+            if prefix == owned_bulk {
+                // Enter the in-flight guard before inspecting active state so
+                // concurrent `pause_and_settle_bulk_orphan_gc` cannot observe
+                // zero active work while this attempt is about to execute.
+                let guard = self
+                    .forge
+                    .core
+                    .config
+                    .bulk_orphan_gc_control
+                    .enter_in_flight();
+                if !self.forge.bulk_orphan_gc_active() {
+                    drop(guard);
+                    self.cancel_superseded(task).await?;
+                    return Ok(AttemptStart::Settled(ForgeSettledAttempt::committed(
+                        false,
+                        ForgeTaskResult::Cancelled,
+                    )));
+                }
+                _bulk_guard = Some(guard);
+            } else if prefix != owned_forge {
                 return Err(ForgeError::Invariant {
                     detail: format!(
                         "orphan cleanup plan prefix {prefix} is not an enabled table orphan root ({owned_forge} or {owned_bulk})"

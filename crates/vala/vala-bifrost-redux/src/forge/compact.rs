@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -72,6 +73,104 @@ const DEFAULT_ORPHAN_GC_RUN_BUDGET: Duration = Duration::from_mins(2);
 /// configured retention, so a query always finishes before its snapshot can
 /// expire.
 const DEFAULT_SNAPSHOT_RETENTION: Duration = Duration::from_hours(6);
+
+/// Shared runtime pause and in-flight settlement control for bulk orphan cleanup.
+///
+/// Operators or tests can pause new bulk orphan GC planning and queued worker
+/// admission without disabling ordinary Forge compaction, snapshot expiration,
+/// or `/data/forge/` orphan cleanup, and wait until all already-admitted
+/// in-flight bulk deletions settle before rolling back workers or writers.
+#[derive(Clone, Default)]
+pub struct BulkOrphanGcControl {
+    inner: Arc<BulkOrphanGcState>,
+}
+
+#[derive(Default)]
+struct BulkOrphanGcState {
+    paused: AtomicBool,
+    in_flight: AtomicUsize,
+    settled: tokio::sync::Notify,
+}
+
+impl std::fmt::Debug for BulkOrphanGcControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BulkOrphanGcControl")
+            .field("paused", &self.is_paused())
+            .field("in_flight", &self.in_flight())
+            .finish()
+    }
+}
+
+impl PartialEq for BulkOrphanGcControl {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_paused() == other.is_paused()
+    }
+}
+
+impl Eq for BulkOrphanGcControl {}
+
+impl BulkOrphanGcControl {
+    /// Pauses new bulk orphan cleanup planning and queued worker admission.
+    pub fn pause(&self) {
+        self.inner.paused.store(true, Ordering::SeqCst);
+    }
+
+    /// Resumes bulk orphan cleanup planning and queued worker admission when
+    /// `enable_bulk_orphan_gc` is enabled.
+    pub fn resume(&self) {
+        self.inner.paused.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns whether bulk orphan cleanup is currently paused.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.inner.paused.load(Ordering::SeqCst)
+    }
+
+    /// Returns the count of currently admitted in-flight bulk orphan cleanup executions.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.inner.in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Pauses bulk orphan cleanup and waits until every in-flight bulk cleanup
+    /// attempt has settled.
+    ///
+    /// Safe for operational rollback sequencing: new bulk tasks are neither
+    /// planned nor admitted while paused, and the returned future resolves only
+    /// once the active in-flight deletion counter reaches zero.
+    pub async fn pause_and_settle(&self) {
+        self.pause();
+        loop {
+            let notified = self.inner.settled.notified();
+            if self.inner.in_flight.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Enters one in-flight bulk orphan cleanup guard.
+    pub(super) fn enter_in_flight(&self) -> BulkOrphanGcInFlightGuard {
+        self.inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        BulkOrphanGcInFlightGuard {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// RAII guard keeping one admitted bulk orphan cleanup attempt counted until settlement.
+pub(super) struct BulkOrphanGcInFlightGuard {
+    inner: Arc<BulkOrphanGcState>,
+}
+
+impl Drop for BulkOrphanGcInFlightGuard {
+    fn drop(&mut self) {
+        if self.inner.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inner.settled.notify_waiters();
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Limits and durability windows for one Forge maintenance loop.
@@ -168,10 +267,12 @@ pub struct ForgeConfig {
     pub orphan_gc_run_budget: Duration,
     /// Whether orphan maintenance scans and reclaims canonical BulkIngest data
     /// outputs (`data/bulk/...`) in addition to Forge outputs (OC-4, OC-6).
-    /// Keep `false` during rolling upgrades until pre-policy writers without
-    /// the 12-hour publication fence have drained, and disable before rolling
-    /// back to an unbounded writer.
+    /// Defaults to `false` in production until the bounded-writer rollout is
+    /// complete, and should be disabled before rolling back to an unbounded writer.
     pub enable_bulk_orphan_gc: bool,
+    /// Runtime operational pause and in-flight settlement control for bulk
+    /// orphan cleanup.
+    pub bulk_orphan_gc_control: BulkOrphanGcControl,
 }
 
 impl Default for ForgeConfig {
@@ -200,7 +301,8 @@ impl Default for ForgeConfig {
             max_retained_snapshots_per_table: DEFAULT_MAX_RETAINED_SNAPSHOTS_PER_TABLE,
             orphan_gc_max_list_pages: DEFAULT_ORPHAN_GC_MAX_LIST_PAGES,
             orphan_gc_run_budget: DEFAULT_ORPHAN_GC_RUN_BUDGET,
-            enable_bulk_orphan_gc: true,
+            enable_bulk_orphan_gc: false,
+            bulk_orphan_gc_control: BulkOrphanGcControl::default(),
         }
     }
 }

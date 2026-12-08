@@ -557,13 +557,15 @@ impl Forge {
 
     /// Runs one never-published orphan sweep for one table.
     ///
-    /// The cutoff is fixed once here from the pass's clock, and the scan
-    /// prefix is the table's current Forge data root, so the attempt checks
-    /// current Iceberg, Scribe and Oracle roots before each deletion.
+    /// Forge's cutoff is fixed once here from the pass's clock, and the scan
+    /// prefix is the table's current Forge data root. When bulk orphan cleanup is
+    /// active (enabled for rollout and not operationally paused), a second
+    /// sweep targets the table's BulkIngest data root using PostgreSQL's
+    /// `statement_timestamp()` and `max(orphan_gc_ttl, 24h)`.
     ///
     /// # Errors
     ///
-    /// Returns identity, catalog, clock, plan and attempt errors.
+    /// Returns identity, catalog, clock, SQL, plan, and attempt errors.
     async fn clean_orphans(
         &self,
         executor: &ForgeWorker,
@@ -592,7 +594,7 @@ impl Forge {
         executor
             .execute_accepted(Uuid::now_v7(), &task, stop)
             .await?;
-        if self.core.config.enable_bulk_orphan_gc {
+        if self.bulk_orphan_gc_active() {
             let bulk_scan_prefix = catalog_path_to_object_key(
                 &location,
                 &binding,
@@ -604,13 +606,9 @@ impl Forge {
                 .config
                 .orphan_gc_ttl
                 .max(super::orphan_gc::BULK_ORPHAN_GC_GRACE_FLOOR);
-            let bulk_task = orphan_cleanup_task(
-                key,
-                base_snapshot_id,
-                bulk_scan_prefix,
-                self.core.clock.now()?,
-                bulk_ttl,
-            )?;
+            let pg_now = self.postgres_statement_timestamp(key.tenant).await?;
+            let bulk_task =
+                orphan_cleanup_task(key, base_snapshot_id, bulk_scan_prefix, pg_now, bulk_ttl)?;
             executor
                 .execute_accepted(Uuid::now_v7(), &bulk_task, stop)
                 .await?;

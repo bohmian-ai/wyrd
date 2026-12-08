@@ -309,9 +309,13 @@ async fn seed_ready_orphan_task_at(
         "inputs": [prefix],
         "parameters": {"version": 1, "kind": "orphan_cleanup", "age_cutoff_ms": cutoff_ms},
     });
+    let plan_hash = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(plan.to_string().as_bytes()).to_vec()
+    };
     sqlx::query(
         "INSERT INTO vala.forge_tasks (task_id,data_tenant_id,catalog_name,namespace_name,table_name,strategy,base_snapshot_id,plan,plan_hash,estimated_files,estimated_bytes,state,ready_at) \
-         VALUES ($1,$2,'wyrd-redux',$3,$4,'orphan_cleanup',$5,$6,decode(repeat('71',32),'hex'),1,1,'ready',now())",
+         VALUES ($1,$2,'wyrd-redux',$3,$4,'orphan_cleanup',$5,$6,$7,1,1,'ready',now())",
     )
     .bind(task_id)
     .bind(fixture.tenant.as_uuid())
@@ -319,6 +323,7 @@ async fn seed_ready_orphan_task_at(
     .bind(&fixture.binding.table_ref.name)
     .bind(0_i64)
     .bind(plan)
+    .bind(plan_hash)
     .execute(fixture.operator_pool.pool())
     .await
     .expect("ready orphan-cleanup task seeds");
@@ -484,7 +489,7 @@ async fn bounded_retry_resumes_after_cursor_without_starvation() {
         &promoted.fixture,
         Arc::clone(&catalog) as Arc<dyn Catalog>,
         Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock,
+        clock.clone(),
     );
     supervisor.run_one_success().await;
     supervisor.restart_worker();
@@ -699,7 +704,7 @@ async fn cross_table_plan_refuses_before_catalog_or_io() {
         &promoted.fixture,
         Arc::clone(&catalog) as Arc<dyn Catalog>,
         Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock,
+        clock.clone(),
     );
     supervisor.run_one_success().await;
     let forge = supervisor.forge();
@@ -1217,7 +1222,7 @@ async fn one_eligible_orphan(name: &str) -> OrphanBatch {
         &promoted.fixture,
         Arc::clone(&catalog) as Arc<dyn Catalog>,
         Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock,
+        clock.clone(),
     );
     supervisor.run_one_success().await;
     let orphan = seed_object(
@@ -1637,9 +1642,13 @@ async fn s9_bulk_orphan_cleanup_grace_floor_and_sql_publication_deadline_fence()
 
     // Controlled fixture clock starting at the object's creation time.
     let (clock, control) = manual_clock();
+    let young_bulk_mtime = std::time::SystemTime::now() - Duration::from_hours(12);
+    set_object_mtime(&fixture, &canonical_bulk, young_bulk_mtime);
+    let aged_bulk_mtime = std::time::SystemTime::now() - Duration::from_hours(25);
+    set_object_mtime(&fixture, &malformed_bulk, aged_bulk_mtime);
 
     // 1. Lower `orphan_gc_ttl` to 1s and advance only 12h: OC-1 24h floor must
-    //    protect canonical bulk crash residue.
+    //    protect canonical bulk crash residue under PostgreSQL wall clock.
     control
         .advance(ChronoDuration::hours(12))
         .expect("advance 12h");
@@ -1667,8 +1676,9 @@ async fn s9_bulk_orphan_cleanup_grace_floor_and_sql_publication_deadline_fence()
         "malformed bulk path must survive"
     );
 
-    // 2. Advance past 24h (to +25h total), but with `enable_bulk_orphan_gc = false`
+    // 2. Age canonical bulk object past 24h (to +25h total), but with `enable_bulk_orphan_gc = false`
     //    (OC-6 rollout/rollback guard): canonical bulk file must still survive.
+    set_object_mtime(&fixture, &canonical_bulk, aged_bulk_mtime);
     control
         .advance(ChronoDuration::hours(13))
         .expect("advance 13h");
@@ -1847,10 +1857,7 @@ fn set_object_mtime(
 }
 
 /// Counts `orphan_cleanup` task rows in `vala.forge_tasks` for `prefix`.
-async fn count_orphan_tasks_for_prefix(
-    fixture: &PromotionIntegrationFixture,
-    prefix: &str,
-) -> i64 {
+async fn count_orphan_tasks_for_prefix(fixture: &PromotionIntegrationFixture, prefix: &str) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM vala.forge_tasks \
          WHERE data_tenant_id = $1 \
@@ -1891,7 +1898,7 @@ async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
         &promoted.fixture,
         Arc::clone(&catalog) as Arc<dyn Catalog>,
         Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock,
+        clock.clone(),
     );
     // Promote Scribe hot objects and complete initial compaction so the table owes no compaction.
     supervisor.run_one_success().await;
@@ -1918,7 +1925,7 @@ async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
         ),
     )
     .await;
-    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(26 * 3600);
+    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_hours(26);
     set_object_mtime(&promoted.fixture, &aged_bulk, old_mtime);
     set_object_mtime(&promoted.fixture, &aged_forge, old_mtime);
     control
@@ -1975,6 +1982,202 @@ async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
         forge_reclaimed,
         "ordinary Forge cleanup must continue functioning while bulk cleanup is off"
     );
+
+    // Phase 2: After rollout enablement (`enable_bulk_orphan_gc = true`),
+    // aged bulk orphan becomes eligible and is reclaimed; pause stops new
+    // planning & queued execution, settles in-flight deletion before rollback,
+    // and leaves ordinary Forge cleanup active.
+    let mut enabled = PromotedRewriteFixture::start_unpromoted("r3_bulk_rollout_on").await;
+    enabled.fixture.config = vala_bifrost_redux::forge::ForgeConfig {
+        snapshot_retention: std::time::Duration::ZERO,
+        enable_bulk_orphan_gc: true,
+        ..vala_bifrost_redux::forge::ForgeConfig::default()
+    };
+    let store_enabled = CountingObjectStore::new(&enabled.fixture.storage);
+    let catalog_enabled = PromotionCatalogSeam::new(
+        enabled.fixture.catalog.iceberg_catalog(),
+        store_enabled.read_counter(),
+    );
+    let (clock_enabled, control_enabled) = manual_clock();
+    let mut sup_enabled = SupervisedPromotion::start(
+        &enabled.fixture,
+        Arc::clone(&catalog_enabled) as Arc<dyn Catalog>,
+        Arc::clone(&store_enabled) as Arc<dyn ForgeObjectStore>,
+        clock_enabled,
+    );
+    sup_enabled.run_one_success().await;
+    sup_enabled.restart_worker();
+    sup_enabled.run_one_success().await;
+    let forge_enabled = sup_enabled.forge();
+
+    let enabled_bulk = seed_object(
+        &enabled.fixture,
+        format!(
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{}.vortex",
+            bulk_root(&enabled.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    set_object_mtime(&enabled.fixture, &enabled_bulk, old_mtime);
+    control_enabled
+        .advance(ChronoDuration::hours(26))
+        .expect("advance enabled Forge clock");
+    sup_enabled.restart_worker();
+    sup_enabled.start_worker();
+    sup_enabled.maintain_only().await;
+    assert!(
+        !object_exists(&enabled.fixture, &enabled_bulk).await,
+        "aged bulk object must be reclaimed once rollout enables bulk orphan GC"
+    );
+
+    // Seed an aged bulk orphan to hold in-flight on delete, then verify pause
+    // waits for in-flight settlement while blocking new selection and queued tasks.
+    let in_flight_bulk = seed_object(
+        &enabled.fixture,
+        format!(
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00001-{}.vortex",
+            bulk_root(&enabled.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    set_object_mtime(&enabled.fixture, &in_flight_bulk, old_mtime);
+    store_enabled.pause_delete_at(1);
+    let in_flight_cutoff = (chrono::Utc::now() - ChronoDuration::hours(25)).timestamp_millis();
+    let in_flight_task_id = seed_ready_orphan_task_at(
+        &enabled.fixture,
+        in_flight_cutoff,
+        bulk_root(&enabled.fixture),
+    )
+    .await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        store_enabled.delete_paused(),
+    )
+    .await
+    .expect("in-flight bulk deletion pauses at object store delete");
+    assert_eq!(
+        forge_enabled.in_flight_bulk_orphan_gc_count(),
+        1,
+        "in-flight bulk deletion must be tracked before pause settlement"
+    );
+
+    let settle_handle = tokio::spawn({
+        let f = Arc::clone(&forge_enabled);
+        async move {
+            f.pause_and_settle_bulk_orphan_gc().await;
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !forge_enabled.is_bulk_orphan_gc_paused() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pause flag becomes visible immediately");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        !settle_handle.is_finished(),
+        "pause_and_settle must wait until the in-flight bulk deletion finishes"
+    );
+
+    // Release the held delete -> in-flight task succeeds and pause_and_settle completes.
+    store_enabled.release_delete();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        settle_handle.await.expect("settle task succeeds");
+        loop {
+            let (state, _) = orphan_task_row(&enabled.fixture, in_flight_task_id).await;
+            if state == "succeeded" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("in-flight bulk deletion settles cleanly");
+    assert_eq!(forge_enabled.in_flight_bulk_orphan_gc_count(), 0);
+    assert!(
+        !object_exists(&enabled.fixture, &in_flight_bulk).await,
+        "in-flight deletion completed cleanly during settle"
+    );
+
+    // A queued bulk task presented while paused settles without touching storage.
+    let post_pause_bulk = seed_object(
+        &enabled.fixture,
+        format!(
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00002-{}.vortex",
+            bulk_root(&enabled.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    set_object_mtime(&enabled.fixture, &post_pause_bulk, old_mtime);
+    let paused_queued_task_id = seed_ready_orphan_task_at(
+        &enabled.fixture,
+        in_flight_cutoff - 1_000,
+        bulk_root(&enabled.fixture),
+    )
+    .await;
+    let cancel_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (state, _) = orphan_task_row(&enabled.fixture, paused_queued_task_id).await;
+        if state == "cancelled" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < cancel_deadline,
+            "queued bulk task must settle as cancelled while paused; state={state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // While still paused, a maintenance pass plans no new bulk task, preserves
+    // `post_pause_bulk`, and still reclaims ordinary Forge orphans.
+    let post_pause_forge = seed_object(
+        &enabled.fixture,
+        format!(
+            "{}/1/{}-00000-{}.parquet",
+            forge_root(&enabled.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    set_object_mtime(&enabled.fixture, &post_pause_forge, old_mtime);
+    control_enabled
+        .advance(ChronoDuration::hours(26))
+        .expect("advance Forge clock while bulk paused");
+    let bulk_tasks_before_paused_pass =
+        count_orphan_tasks_for_prefix(&enabled.fixture, &bulk_root(&enabled.fixture)).await;
+    sup_enabled.maintain_only().await;
+    let bulk_tasks_after_paused_pass =
+        count_orphan_tasks_for_prefix(&enabled.fixture, &bulk_root(&enabled.fixture)).await;
+    assert_eq!(
+        bulk_tasks_after_paused_pass, bulk_tasks_before_paused_pass,
+        "paused bulk orphan GC must not plan new bulk tasks"
+    );
+    assert!(
+        object_exists(&enabled.fixture, &post_pause_bulk).await,
+        "paused bulk orphan GC must preserve aged bulk objects"
+    );
+    assert!(
+        !object_exists(&enabled.fixture, &post_pause_forge).await,
+        "ordinary Forge orphan cleanup must still run while bulk GC is paused"
+    );
+
+    // Resuming restores bulk orphan planning & reclamation.
+    forge_enabled.resume_bulk_orphan_gc();
+    sup_enabled.maintain_only().await;
+    assert!(
+        !object_exists(&enabled.fixture, &post_pause_bulk).await,
+        "resuming bulk orphan GC must reclaim aged bulk orphans again"
+    );
+
+    sup_enabled.shutdown().await;
 }
 
 /// Proves FIND-R2-02: bulk orphan eligibility pins its age cutoff from PostgreSQL
@@ -2001,7 +2204,7 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
         &promoted.fixture,
         Arc::clone(&catalog) as Arc<dyn Catalog>,
         Arc::clone(&store) as Arc<dyn ForgeObjectStore>,
-        clock,
+        clock.clone(),
     );
     supervisor.run_one_success().await;
     supervisor.restart_worker();
@@ -2070,8 +2273,8 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
     .await;
 
     let now_sys = std::time::SystemTime::now();
-    let young_mtime = now_sys - std::time::Duration::from_secs(3600);
-    let aged_mtime = now_sys - std::time::Duration::from_secs(25 * 3600);
+    let young_mtime = now_sys - std::time::Duration::from_hours(1);
+    let aged_mtime = now_sys - std::time::Duration::from_hours(25);
     set_object_mtime(&promoted.fixture, &young_bulk, young_mtime);
     set_object_mtime(&promoted.fixture, &aged_bulk, aged_mtime);
     set_object_mtime(&promoted.fixture, &unknown_age_bulk, std::time::UNIX_EPOCH);
@@ -2164,6 +2367,100 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
     );
 }
 
+/// Minimal in-memory catalog shim that stages one Iceberg snapshot commit.
+#[derive(Debug)]
+struct CaptureStagedCommitCatalog {
+    /// Base table snapshot to clone and stage new metadata from.
+    base: iceberg::table::Table,
+}
+
+#[async_trait::async_trait]
+impl Catalog for CaptureStagedCommitCatalog {
+    async fn list_namespaces(
+        &self,
+        _parent: Option<&iceberg::NamespaceIdent>,
+    ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
+        unreachable!()
+    }
+    async fn create_namespace(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+        _properties: std::collections::HashMap<String, String>,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        unreachable!()
+    }
+    async fn get_namespace(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<iceberg::Namespace> {
+        unreachable!()
+    }
+    async fn namespace_exists(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<bool> {
+        unreachable!()
+    }
+    async fn update_namespace(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+        _properties: std::collections::HashMap<String, String>,
+    ) -> iceberg::Result<()> {
+        unreachable!()
+    }
+    async fn drop_namespace(&self, _namespace: &iceberg::NamespaceIdent) -> iceberg::Result<()> {
+        unreachable!()
+    }
+    async fn list_tables(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+    ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
+        unreachable!()
+    }
+    async fn create_table(
+        &self,
+        _namespace: &iceberg::NamespaceIdent,
+        _creation: iceberg::TableCreation,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        unreachable!()
+    }
+    async fn load_table(
+        &self,
+        _table: &iceberg::TableIdent,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        Ok(self.base.clone())
+    }
+    async fn drop_table(&self, _table: &iceberg::TableIdent) -> iceberg::Result<()> {
+        unreachable!()
+    }
+    async fn purge_table(&self, _table: &iceberg::TableIdent) -> iceberg::Result<()> {
+        unreachable!()
+    }
+    async fn table_exists(&self, _table: &iceberg::TableIdent) -> iceberg::Result<bool> {
+        unreachable!()
+    }
+    async fn rename_table(
+        &self,
+        _src: &iceberg::TableIdent,
+        _dest: &iceberg::TableIdent,
+    ) -> iceberg::Result<()> {
+        unreachable!()
+    }
+    async fn register_table(
+        &self,
+        _table: &iceberg::TableIdent,
+        _metadata_location: String,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        unreachable!()
+    }
+    async fn update_table(
+        &self,
+        commit: iceberg::TableCommit,
+    ) -> iceberg::Result<iceberg::table::Table> {
+        commit.apply(self.base.clone())
+    }
+}
+
 /// Proves FIND-R2-03 SQL lock-order serialization for both winners:
 /// 1. Collector acquires `ExclusiveTableAuthority` (`FOR NO KEY UPDATE`) first;
 ///    a bulk publication waiting on `FOR SHARE` past its deadline is rejected
@@ -2199,7 +2496,7 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     sup.shutdown().await;
 
     let prefix = fixture.binding.object_prefix.clone();
-    let aged_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(26 * 3600);
+    let aged_mtime = std::time::SystemTime::now() - std::time::Duration::from_hours(26);
 
     // --- Winner Case 1: Collector wins first, delayed publication expires ---
     let orphan_path = seed_object(
@@ -2284,13 +2581,12 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     let pub_pid = pid_rx.await.expect("receive publication backend pid");
     let lock_wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        let blocked: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted",
-        )
-        .bind(pub_pid)
-        .fetch_one(fixture.operator_pool.pool())
-        .await
-        .expect("query pg_locks");
+        let blocked: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted")
+                .bind(pub_pid)
+                .fetch_one(fixture.operator_pool.pool())
+                .await
+                .expect("query pg_locks");
         if blocked > 0 {
             break;
         }
@@ -2309,7 +2605,10 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         .await
         .expect("gc task joins")
         .expect("collector succeeds");
-    assert_eq!(deleted, 1, "collector deletes aged unreferenced bulk orphan");
+    assert_eq!(
+        deleted, 1,
+        "collector deletes aged unreferenced bulk orphan"
+    );
     assert!(
         !object_exists(&fixture, &orphan_path).await,
         "deleted bulk orphan must be absent"
@@ -2322,101 +2621,6 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     );
 
     // --- Winner Case 2: Publication wins first, collector waits and preserves committed file ---
-    #[derive(Debug)]
-    struct CaptureStagedCommitCatalog {
-        base: iceberg::table::Table,
-    }
-
-    #[async_trait::async_trait]
-    impl Catalog for CaptureStagedCommitCatalog {
-        async fn list_namespaces(
-            &self,
-            _parent: Option<&iceberg::NamespaceIdent>,
-        ) -> iceberg::Result<Vec<iceberg::NamespaceIdent>> {
-            unreachable!()
-        }
-        async fn create_namespace(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-            _properties: std::collections::HashMap<String, String>,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            unreachable!()
-        }
-        async fn get_namespace(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<iceberg::Namespace> {
-            unreachable!()
-        }
-        async fn namespace_exists(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<bool> {
-            unreachable!()
-        }
-        async fn update_namespace(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-            _properties: std::collections::HashMap<String, String>,
-        ) -> iceberg::Result<()> {
-            unreachable!()
-        }
-        async fn drop_namespace(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<()> {
-            unreachable!()
-        }
-        async fn list_tables(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-        ) -> iceberg::Result<Vec<iceberg::TableIdent>> {
-            unreachable!()
-        }
-        async fn create_table(
-            &self,
-            _namespace: &iceberg::NamespaceIdent,
-            _creation: iceberg::TableCreation,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            unreachable!()
-        }
-        async fn load_table(
-            &self,
-            _table: &iceberg::TableIdent,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            Ok(self.base.clone())
-        }
-        async fn drop_table(&self, _table: &iceberg::TableIdent) -> iceberg::Result<()> {
-            unreachable!()
-        }
-        async fn purge_table(&self, _table: &iceberg::TableIdent) -> iceberg::Result<()> {
-            unreachable!()
-        }
-        async fn table_exists(&self, _table: &iceberg::TableIdent) -> iceberg::Result<bool> {
-            unreachable!()
-        }
-        async fn rename_table(
-            &self,
-            _src: &iceberg::TableIdent,
-            _dest: &iceberg::TableIdent,
-        ) -> iceberg::Result<()> {
-            unreachable!()
-        }
-        async fn register_table(
-            &self,
-            _table: &iceberg::TableIdent,
-            _metadata_location: String,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            unreachable!()
-        }
-        async fn update_table(
-            &self,
-            commit: iceberg::TableCommit,
-        ) -> iceberg::Result<iceberg::table::Table> {
-            commit.apply(self.base.clone())
-        }
-    }
-
     let committed_bulk_key = format!(
         "{prefix}/data/bulk/1/{}/partition_granularity=day/partition_start=2026-01-01T00Z/00000-{}.vortex",
         Uuid::now_v7(),
@@ -2426,8 +2630,7 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     set_object_mtime(&fixture, &committed_bulk_key, aged_mtime);
     let committed_bulk_uri = format!(
         "{}/{}",
-        vala_bifrost_redux::catalog::warehouse_uri(fixture.storage.backend())
-            .trim_end_matches('/'),
+        vala_bifrost_redux::catalog::warehouse_uri(fixture.storage.backend()).trim_end_matches('/'),
         committed_bulk_key
     );
 
@@ -2479,7 +2682,7 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         .await
         .expect("pub conn 2");
     let (_, valid_deadline) =
-        bulk_admission_window(&mut pub_conn, std::time::Duration::from_secs(60))
+        bulk_admission_window(&mut pub_conn, std::time::Duration::from_mins(1))
             .await
             .expect("valid deadline");
     let pub_outcome = publish_snapshot(
@@ -2520,7 +2723,9 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
     loop {
         if gc_task2.is_finished() {
             let early = gc_task2.await.expect("gc task 2 joins");
-            panic!("collector exited early instead of blocking on maintenance authority: {early:?}");
+            panic!(
+                "collector exited early instead of blocking on maintenance authority: {early:?}"
+            );
         }
         let blocked: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_locks \

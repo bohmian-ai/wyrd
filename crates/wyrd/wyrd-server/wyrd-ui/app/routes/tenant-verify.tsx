@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useLoaderData, useNavigate } from 'react-router';
+import { Link, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
   NO_VERDICT,
@@ -67,14 +67,13 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const state = readState(url.searchParams);
-  const openFacets = VERIFY_FACETS.filter((facet) => !(VERIFY_OPEN as readonly string[]).includes(facet) && (url.searchParams.get('facets')?.split(',') ?? []).includes(facet));
   const applied = RangeSchema.safeParse(appliedRange(state));
-  if (!applied.success) return { tenantKey, state, openFacets, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
+  if (!applied.success) return { tenantKey, state, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
   const range = resolveRange(applied.data);
   const listed = validatePanel('RecordTable', verifyInputs(state).list);
-  if ('code' in listed) return { tenantKey, state, openFacets, range, problem: listed, list: undefined };
+  if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined };
   const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
-  return { tenantKey, state, openFacets, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
+  return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
 }
 
 export default function TenantVerify() {
@@ -86,8 +85,11 @@ export default function TenantVerify() {
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const current = data.state;
 
-  const openFacets: readonly string[] = [...VERIFY_OPEN, ...data.openFacets];
   const extraVerifyFacets = VERIFY_FACETS.filter((f) => !(VERIFY_OPEN as readonly string[]).includes(f));
+  // Opened facets live in the URL, which a toggle changes without rerunning the loader.
+  const [search] = useSearchParams();
+  const openedExtras = extraVerifyFacets.filter((facet) => (search.get('facets')?.split(',') ?? []).includes(facet));
+  const openFacets: readonly string[] = [...VERIFY_OPEN, ...openedExtras];
 
   const href = (next: ObserveState, facetsList = openFacets) => {
     const search = writeState(moved(current, next));
@@ -110,8 +112,8 @@ export default function TenantVerify() {
   };
   const support = useSupport<VerifyFacets & { charts: VerifyCharts }>(key, () => supportHref());
   const extras = useFacetReads<VerifyFacets>((column) => supportHref(column));
-  const opened = useRef(data.openFacets);
-  opened.current = data.openFacets;
+  const opened = useRef(openedExtras);
+  opened.current = openedExtras;
   useEffect(() => {
     void extras.reload(opened.current);
   }, [key]);

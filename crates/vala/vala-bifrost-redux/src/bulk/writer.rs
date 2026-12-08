@@ -1515,10 +1515,6 @@ mod tests {
     /// Builds a test [`TableDefinition`] with `(group_key: Int64, payload: Utf8)`
     /// plus managed columns and `sort_keys = [group_key ASC]`.
     fn sorted_test_table_definition() -> Arc<TableDefinition> {
-        let user_schema = Arc::new(Schema::new(vec![
-            Field::new("group_key", DataType::Int64, false),
-            Field::new("payload", DataType::Utf8, false),
-        ]));
         let wire = PhysicalLayoutWire {
             time_column: None,
             partition_by: vec![PartitionFieldWire {
@@ -1534,8 +1530,15 @@ mod tests {
             }],
             bloom_columns: Vec::new(),
         };
-        let iceberg_schema =
-            crate::tables::build_iceberg_schema(&user_schema).expect("build iceberg schema");
+        let iceberg_schema = Arc::new(
+            crate::tables::iceberg_schema_for(&Schema::new(
+                crate::tables::managed_columns::ensure_managed_columns(vec![
+                    Field::new("group_key", DataType::Int64, false),
+                    Field::new("payload", DataType::Utf8, false),
+                ]),
+            ))
+            .expect("build iceberg schema"),
+        );
         let arrow_schema =
             iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema");
         let layout =
@@ -1575,15 +1578,15 @@ mod tests {
         let table_location = format!("{warehouse}/tables/direct_sorted");
 
         let params = BulkWriterParams {
-            tenant: DataTenantId::new_random(),
+            tenant: DataTenantId::new_v7(),
             table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
             table_location,
             warehouse_prefix: warehouse,
             definition,
             bulk_op_id,
-            attribution: Attribution::default(),
+            attribution: Attribution::unresolved(),
             workload: None,
-            request_id: RequestId::new("req-direct-sorted-test").expect("valid request id"),
+            request_id: RequestId::now_v7(),
             receipt_micros: 1_700_000_000_000_000,
             // Tiny roll threshold so multiple Vortex files roll during the
             // Direct sorted write.
@@ -1720,15 +1723,15 @@ mod tests {
         let warehouse = format!("file://{}", dir.path().display());
 
         let params = BulkWriterParams {
-            tenant: DataTenantId::new_random(),
+            tenant: DataTenantId::new_v7(),
             table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
             table_location: format!("{warehouse}/tables/cancel_abort"),
             warehouse_prefix: warehouse,
             definition,
             bulk_op_id: Uuid::now_v7(),
-            attribution: Attribution::default(),
+            attribution: Attribution::unresolved(),
             workload: None,
-            request_id: RequestId::new("req-cancel-abort").expect("valid request id"),
+            request_id: RequestId::now_v7(),
             receipt_micros: 1_700_000_000_000_000,
             roll_target_bytes: 1 << 20,
             max_open_partitions: 8,

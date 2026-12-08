@@ -9,8 +9,10 @@
 //! when its last owner drops, as [`ProfileFamily::ORACLE_QUERY`].
 //!
 //! When neither `DEBUG` tracing nor a global `metrics` recorder is active,
-//! [`QueryProfile::new`] records a disabled profile so warm query execution
-//! pays zero clock reads, zero mutex locks, and zero heap allocations.
+//! [`QueryProfile::new_if_enabled`] returns `None` (with
+//! [`QueryProfile::disabled_shared`] supplying a shared no-op instance) so
+//! warm query execution pays zero clock reads, zero mutex locks, and zero heap
+//! allocations.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -406,10 +408,12 @@ mod tests {
     /// Recording `metrics::Recorder` used to prove enabled `QueryProfile`
     /// emission without mutating the process-global recorder.
     struct RecordingMetrics {
+        /// Shared map accumulating increments by formatted metric key.
         counts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     }
 
     impl RecordingMetrics {
+        /// Creates a fresh [`RecordingMetrics`] recorder and its shared counter map.
         fn new() -> (Self, Arc<std::sync::Mutex<BTreeMap<String, u64>>>) {
             let counts = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
             (
@@ -421,17 +425,30 @@ mod tests {
         }
     }
 
+    /// Per-key counter handle backed by [`RecordingMetrics::counts`].
     struct RecordingCounter {
+        /// Formatted metric name and sorted labels for this counter.
         key: String,
+        /// Shared map updated on [`Self::increment`] and [`Self::absolute`].
         counts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     }
 
     impl metrics::CounterFn for RecordingCounter {
+        /// Adds `value` to this counter's recorded total.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the shared counts mutex is poisoned.
         fn increment(&self, value: u64) {
             let mut guard = self.counts.lock().expect("counts lock");
             *guard.entry(self.key.clone()).or_insert(0) += value;
         }
 
+        /// Sets this counter's recorded value to `value`.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the shared counts mutex is poisoned.
         fn absolute(&self, value: u64) {
             let mut guard = self.counts.lock().expect("counts lock");
             guard.insert(self.key.clone(), value);
@@ -439,6 +456,7 @@ mod tests {
     }
 
     impl metrics::Recorder for RecordingMetrics {
+        /// Ignores counter descriptions in this test recorder.
         fn describe_counter(
             &self,
             _: metrics::KeyName,
@@ -446,6 +464,7 @@ mod tests {
             _: metrics::SharedString,
         ) {
         }
+        /// Ignores gauge descriptions in this test recorder.
         fn describe_gauge(
             &self,
             _: metrics::KeyName,
@@ -453,6 +472,7 @@ mod tests {
             _: metrics::SharedString,
         ) {
         }
+        /// Ignores histogram descriptions in this test recorder.
         fn describe_histogram(
             &self,
             _: metrics::KeyName,
@@ -460,6 +480,7 @@ mod tests {
             _: metrics::SharedString,
         ) {
         }
+        /// Registers a [`RecordingCounter`] writing into [`Self::counts`].
         fn register_counter(
             &self,
             key: &metrics::Key,
@@ -480,9 +501,11 @@ mod tests {
                 counts: Arc::clone(&self.counts),
             }))
         }
+        /// Returns a noop gauge handle.
         fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
             metrics::Gauge::noop()
         }
+        /// Returns a noop histogram handle.
         fn register_histogram(
             &self,
             _: &metrics::Key,
@@ -495,6 +518,12 @@ mod tests {
     /// Disabled profiling avoids per-query allocation, timing, and operator
     /// folding; an installed recorder allocates an enabled profile and emits it
     /// once only after its last descendant owner drops.
+    ///
+    /// # Panics
+    ///
+    /// Panics when disabled queries allocate distinct profiles or fold metrics,
+    /// when an enabled profile emits before its last descendant drops, or when
+    /// expected profile counters are missing after settlement.
     #[tokio::test]
     async fn s10_disabled_profile_avoids_allocation_and_enabled_emits_once_after_settlement() {
         // 1. Disabled path: no local/global metrics recorder and no DEBUG subscriber.

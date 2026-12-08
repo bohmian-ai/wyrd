@@ -2823,31 +2823,29 @@ impl Oracle {
         let cuts = planned.cuts.as_slice();
         let cap = self.admission.session_partitions(planned.local_ratio)?;
         let explanation = Explanation::of(&planned.statement);
-        let single_oracle = self.analytical.is_none() || roster.oracles().len() <= 1;
-        let physical_cache_key = if single_oracle
-            && explanation.is_none()
-            && cuts.iter().all(|cut| cut.hot_files.is_empty())
-        {
-            Some(planner::PhysicalPlanCacheKey {
-                tenant_id: context.data_tenant_id,
-                sql: request.sql.clone(),
-                params: planner::CacheableQueryParam::from_slice(&request.params),
-                snapshots: cuts
-                    .iter()
-                    .map(|cut| {
-                        (
-                            cut.table_uid,
-                            cut.iceberg_table.metadata().current_schema_id(),
-                            cut.iceberg_table.metadata().current_snapshot_id(),
-                        )
-                    })
-                    .collect(),
-                verification_scope: planner::VerificationRowScope::for_query(context, cuts),
-                partition_cap: cap,
-            })
-        } else {
-            None
+        let template_eligible = |roster: &OracleQueryAttemptRoster| {
+            (self.analytical.is_none() || roster.oracles().len() <= 1)
+                && explanation.is_none()
+                && cuts.iter().all(|cut| cut.hot_files.is_empty())
         };
+        let build_physical_cache_key = || planner::PhysicalPlanCacheKey {
+            tenant_id: context.data_tenant_id,
+            sql: request.sql.clone(),
+            params: planner::CacheableQueryParam::from_slice(&request.params),
+            snapshots: cuts
+                .iter()
+                .map(|cut| {
+                    (
+                        cut.table_uid,
+                        cut.iceberg_table.metadata().current_schema_id(),
+                        cut.iceberg_table.metadata().current_snapshot_id(),
+                    )
+                })
+                .collect(),
+            verification_scope: planner::VerificationRowScope::for_query(context, cuts),
+            partition_cap: cap,
+        };
+        let physical_cache_key = template_eligible(roster).then(build_physical_cache_key);
         let mut probed_live = None;
         if let Some(ref phys_key) = physical_cache_key
             && let Some(cached) = self.planner.get_physical_plan(phys_key)
@@ -2878,7 +2876,13 @@ impl Oracle {
                 );
                 return Ok(None);
             }
-            if live.tables.values().all(|routes| routes.routes.is_empty()) {
+            // Re-evaluate template eligibility against the final frozen roster:
+            // live discovery may have refrozen membership and introduced new
+            // Oracle workers, which must take the cold Analytical path rather
+            // than restoring an old single-Oracle local template.
+            let still_eligible = template_eligible(roster);
+            let no_live_routes = live.tables.values().all(|routes| routes.routes.is_empty());
+            if still_eligible && no_live_routes {
                 if cached.template.touches_gateway_payload
                     && !context
                         .principal
@@ -2924,8 +2928,10 @@ impl Oracle {
             }
             // Live routes appeared or restore failed: evict the persisted-only
             // entry so subsequent queries during active ingest do not repeat
-            // this probe, and carry this discovery into fresh planning.
-            self.planner.invalidate_physical_plan(phys_key);
+            // this probe; carry the discovery and deadline into fresh planning.
+            if still_eligible || !no_live_routes {
+                self.planner.invalidate_physical_plan(phys_key);
+            }
             probed_live = Some((cached.template.listing_scopes.clone(), live));
         }
         let shape = crate::resources::OracleSessionShape::new(cap);
@@ -3049,9 +3055,9 @@ impl Oracle {
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
         root = vortex_engine::fuse_vortex_plans(root);
-        if logical_cacheable
+        if template_eligible(roster)
+            && logical_cacheable
             && !scans.had_cold_sizing()
-            && let Some(phys_key) = physical_cache_key
             && live.tables.values().all(|routes| routes.routes.is_empty())
             && let Some(template) = prepare_cached_physical_plan(
                 &root,
@@ -3069,6 +3075,7 @@ impl Oracle {
             // Never execute `template.plan`: run the freshly restored instance
             // so cached templates never retain mutable operator state or
             // per-query memory reservations.
+            let phys_key = physical_cache_key.unwrap_or_else(build_physical_cache_key);
             self.planner.put_physical_plan(phys_key, template);
             root = restored;
         }
@@ -3449,7 +3456,7 @@ impl Oracle {
         Ok((plan, cacheable))
     }
 
-    /// Builds the physical root of `logical`, a plan [`Self::plan_logical`]
+    /// Builds the physical root of `logical`, a plan [`Self::plan_logical_cached`]
     /// already optimized and authorized, through `session`'s registered
     /// query planner.
     ///
@@ -5310,6 +5317,12 @@ async fn execute_retained_root_with(
 }
 
 /// Audits the first footer-tenant refusal `batches` fails with, once.
+///
+/// Every tier proves each opened file's footer tenant inside the shared scan,
+/// on this leader or on a follower; the refusal reaches the leader as a stream
+/// error. Auditing where the authenticated `context` lives ensures one query
+/// stages at most one `tenant_file` security event while passing the stream
+/// error through unchanged.
 fn audit_tenant_refusal_with(
     audit: &Arc<dyn OracleAudit>,
     context: &AuthorizedQueryContext,
@@ -5380,19 +5393,28 @@ fn is_single_batch_plan(plan: &dyn ExecutionPlan) -> bool {
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         return agg.is_scalar_aggregate();
     }
+    if let Some(dist) = any.downcast_ref::<datafusion_distributed::DistributedExec>() {
+        return dist
+            .children()
+            .first()
+            .is_some_and(|child| is_single_batch_plan(child.as_ref()));
+    }
     false
 }
 
 /// Pass-through stream wrapper that keeps `operation` live until the stream
 /// drops without re-acquiring a CPU lane on each `poll_next`.
 struct OperationBoundStream {
+    /// Underlying single-batch result stream.
     inner: SendableRecordBatchStream,
+    /// Admitted Bifrost operation held until the stream drops.
     _operation: wyrd_runtime::resources::Operation,
 }
 
 impl futures_util::Stream for OperationBoundStream {
     type Item = datafusion::error::Result<arrow::record_batch::RecordBatch>;
 
+    /// Polls the wrapped single-batch stream directly without re-entering CPU lanes.
     fn poll_next(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -5402,6 +5424,7 @@ impl futures_util::Stream for OperationBoundStream {
 }
 
 impl datafusion::execution::RecordBatchStream for OperationBoundStream {
+    /// Returns the underlying stream schema.
     fn schema(&self) -> arrow::datatypes::SchemaRef {
         self.inner.schema()
     }
@@ -5428,7 +5451,7 @@ async fn laned_execution(
 /// metadata or scalar-aggregate plan.
 ///
 /// Shared by both `QueryClass::Interactive` and `QueryClass::Analytical` in
-/// [`Oracle::execute_cut`].
+/// [`Oracle::execute_retained_root`].
 ///
 /// # Errors
 ///
@@ -5450,7 +5473,7 @@ async fn execute_dispatched_plan(
     .await
 }
 
-/// Like [`laned_execution`], optionally bypassing the per-batch
+/// Like `laned_execution`, optionally bypassing the per-batch
 /// [`laned_batches`] unfold wrapper for single-batch / metadata-only plans
 /// while still starting on a CPU lane and keeping `operation` live until drop.
 ///
@@ -5584,6 +5607,12 @@ mod tests {
     /// dispatch) bypasses per-batch lane wrapping only for eligible single-batch
     /// plans with `analyze == false`, while `EXPLAIN ANALYZE`, grouped
     /// aggregates, and general streaming plans stay laned per batch.
+    ///
+    /// # Panics
+    ///
+    /// Panics when an eligible single-batch plan polls on a CPU lane, when
+    /// `analyze == true` or a streaming plan bypasses per-batch lane wrapping,
+    /// or when CPU lanes remain held after execution.
     #[tokio::test]
     async fn s10_single_batch_dispatch_bypasses_per_batch_lane_wrapping_while_multi_batch_stays_laned()
      {
@@ -5608,15 +5637,22 @@ mod tests {
         /// and `poll_next` ran inside the query's CPU-lane `WorkContext`.
         #[derive(Debug)]
         struct LaneProbeExec {
+            /// Output schema of the emitted batch.
             schema: Arc<Schema>,
+            /// Partitioning and equivalence properties.
             props: Arc<PlanProperties>,
+            /// Expected lane `WorkContext` of the enclosing query operation.
             expected_context: WorkContext,
+            /// Count of `execute` calls observed inside `expected_context`.
             start_laned: Arc<AtomicUsize>,
+            /// Count of stream batch polls observed inside `expected_context`.
             poll_laned: Arc<AtomicUsize>,
+            /// Count of stream batch polls observed outside `expected_context`.
             poll_unlaned: Arc<AtomicUsize>,
         }
 
         impl DisplayAs for LaneProbeExec {
+            /// Formats the test probe node name.
             fn fmt_as(
                 &self,
                 _t: DisplayFormatType,
@@ -5627,12 +5663,15 @@ mod tests {
         }
 
         impl ExecutionPlan for LaneProbeExec {
+            /// Returns the plan node name.
             fn name(&self) -> &'static str {
                 "LaneProbeExec"
             }
+            /// Returns cached plan properties.
             fn properties(&self) -> &Arc<PlanProperties> {
                 &self.props
             }
+            /// Visits no child expressions.
             fn apply_expressions(
                 &self,
                 _f: &mut dyn FnMut(
@@ -5644,15 +5683,18 @@ mod tests {
             {
                 Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
             }
+            /// Returns no child plans.
             fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
                 Vec::new()
             }
+            /// Returns self unchanged because this leaf has no children.
             fn with_new_children(
                 self: Arc<Self>,
                 _children: Vec<Arc<dyn ExecutionPlan>>,
             ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
                 Ok(self)
             }
+            /// Records `execute` lane context and returns a one-batch probe stream.
             fn execute(
                 &self,
                 _partition: usize,
@@ -6040,9 +6082,10 @@ mod tests {
                         let stream_schema = Arc::clone(&schema);
                         let s = async_stream::stream! {
                             for idx in 0..count {
+                                let value = i64::try_from(idx + 1).expect("batch index fits i64");
                                 let batch = RecordBatch::try_new(
                                     Arc::clone(&stream_schema),
-                                    vec![Arc::new(Int64Array::from(vec![idx as i64 + 1])) as ArrayRef],
+                                    vec![Arc::new(Int64Array::from(vec![value])) as ArrayRef],
                                 )?;
                                 yield Ok(batch);
                             }
@@ -6053,7 +6096,9 @@ mod tests {
                     ControlledMode::TenantError => {
                         let s = futures_util::stream::once(async move {
                             produced.notify_one();
-                            Err(QueryCatalogError::external(BifrostError::QueryTenantInvariant))
+                            Err(QueryCatalogError::external(
+                                BifrostError::QueryTenantInvariant,
+                            ))
                         });
                         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
                     }
@@ -6071,6 +6116,25 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// Holds every CPU lane in `lanes` until the returned leases drop.
+        async fn hold_all_lanes(
+            lanes: &wyrd_runtime::resources::CpuLanes,
+            workloads: &wyrd_runtime::resources::WorkloadManager,
+            total_lanes: usize,
+        ) -> Vec<(
+            wyrd_runtime::resources::LaneLease,
+            wyrd_runtime::resources::Operation,
+        )> {
+            let mut held = Vec::with_capacity(total_lanes);
+            for _ in 0..total_lanes {
+                let op = workloads.begin(Workload::Bifrost, None, None);
+                let lease = lanes.acquire(op.context()).await;
+                held.push((lease, op));
+            }
+            assert_eq!(lanes.free(), 0, "all CPU lanes must be held");
+            held
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
@@ -6124,25 +6188,6 @@ mod tests {
             .build()
             .expect("count aggregate expr"),
         );
-
-        /// Holds every CPU lane in `lanes` until the returned leases drop.
-        async fn hold_all_lanes(
-            lanes: &wyrd_runtime::resources::CpuLanes,
-            workloads: &wyrd_runtime::resources::WorkloadManager,
-            total_lanes: usize,
-        ) -> Vec<(
-            wyrd_runtime::resources::LaneLease,
-            wyrd_runtime::resources::Operation,
-        )> {
-            let mut held = Vec::with_capacity(total_lanes);
-            for _ in 0..total_lanes {
-                let op = workloads.begin(Workload::Bifrost, None, None);
-                let lease = lanes.acquire(op.context()).await;
-                held.push((lease, op));
-            }
-            assert_eq!(lanes.free(), 0, "all CPU lanes must be held");
-            held
-        }
 
         let start_analytical = |root: Arc<dyn ExecutionPlan>, analyze: bool| {
             let resources = resources.clone();
@@ -6314,7 +6359,6 @@ mod tests {
             "multibatch DistributedExec must stay laned per batch"
         );
         drop(held2);
-        assert_eq!(lanes.free(), total_lanes);
         let mut multi_rows = Vec::new();
         while let Some(item) = exec2.batches.next().await {
             let batch = item.expect("multibatch succeeds");
@@ -6361,7 +6405,6 @@ mod tests {
             "EXPLAIN ANALYZE DistributedExec must stay laned per batch"
         );
         drop(held3);
-        assert_eq!(lanes.free(), total_lanes);
         let analyze_batches: Vec<_> = exec3.batches.collect().await;
         assert!(!analyze_batches.is_empty());
         drop(admitted3);

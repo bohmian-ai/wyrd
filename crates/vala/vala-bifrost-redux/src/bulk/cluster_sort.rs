@@ -638,14 +638,6 @@ impl PartitionSortBuffer {
         self
     }
 
-    /// Overrides the in-memory run buffer spill threshold (used by spill and
-    /// memory-accounting tests).
-    #[cfg(test)]
-    pub(crate) fn with_max_buffer_bytes(mut self, bytes: usize) -> Self {
-        self.max_buffer_bytes = bytes.max(1);
-        self
-    }
-
     /// Feeds one non-empty conformed [`ReservedBatch`], transferring ownership
     /// of its [`MemoryReservation`] into the sort buffer, verifying local order
     /// in `O(N)`, and spilling an `8,192`-row block-indexed run whenever

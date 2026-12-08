@@ -5198,11 +5198,12 @@ dependencies = [
 [[package]]
 name = "iceberg-compaction-core"
 version = "0.1.0"
-source = "git+file:///home/thorrester/Documents/GitHub/iceberg-compaction?rev=f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196#f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-compaction?rev=be6db90f44f0f9488c7f987815cf40ee560a4686#be6db90f44f0f9488c7f987815cf40ee560a4686"
 dependencies = [
  "async-stream",
  "async-trait",
  "backon",
+ "bytes",
  "ctor 0.2.9",
  "datafusion 56.0.0 (git+file:///home/thorrester/Documents/GitHub/datafusion?rev=95ef4d64504438dd8544b81df2b266b5d9ed9825)",
  "derive_builder",
@@ -7653,7 +7654,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03da047801ff44bb6a4d407d4860c05fd70bb81714e6b2f3812603d5b145b042"
 dependencies = [
  "heck",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "log",
  "multimap",
  "petgraph 0.8.3",
@@ -7674,7 +7675,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.118",

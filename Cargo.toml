@@ -279,7 +279,7 @@ iceberg-datafusion = { git = "file:///home/thorrester/Documents/GitHub/iceberg-r
 # workspace, so embedding it adds no second native universe. The revision is
 # literal and must never be a branch: a moved core would silently change
 # selection, grouping, delete application, and output identity underneath Forge.
-iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceberg-compaction", rev = "f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196" }
+iceberg-compaction-core = { git = "file:///home/thorrester/Documents/GitHub/iceberg-compaction", rev = "be6db90f44f0f9488c7f987815cf40ee560a4686" }
 # Oracle's distributed query planner and worker runtime over the one shared
 # native DataFusion 56 universe. The Wyrd fork carries the DataFusion 56 and
 # Arrow 60.2 port plus its worker cleanup and metrics changes.

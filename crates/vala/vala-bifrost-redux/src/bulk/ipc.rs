@@ -1795,4 +1795,191 @@ mod tests {
             "pool.reserved() must return to 0 after Vortex drops its array"
         );
     }
+
+    /// Real uncompressed IPC frames and two nonzero-offset views of the same
+    /// underlying Arrow allocation must receive a single full backing charge,
+    /// keep it alive until the last view/Vortex array releases it, and return
+    /// to zero on final drop.
+    #[tokio::test]
+    async fn r3_same_ipc_backing_is_charged_once() {
+        use arrow::array::ArrayDataBuilder;
+        use arrow::buffer::Buffer;
+        use vortex::VortexSessionDefault as _;
+        use vortex::arrow::ArrowSessionExt as _;
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // 1. Real uncompressed Arrow IPC stream with multiple columns (each column
+        //    buffer is a nonzero-offset slice into the same decoded IPC frame).
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let n = 512_usize;
+        let ids: Vec<i64> = (0..i64::try_from(n).expect("n fits i64")).collect();
+        let labels: Vec<String> = (0..n)
+            .map(|i| format!("lbl-{i:04}-{}", "l".repeat(64)))
+            .collect();
+        let payloads: Vec<String> = (0..n)
+            .map(|i| format!("pay-{i:04}-{}", "p".repeat(128)))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(labels)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .expect("build multi-column batch");
+        let wire = encode_ipc_stream(std::slice::from_ref(&batch), None);
+
+        let pool = bounded_memory_pool(32 << 20);
+        let (tx, mut rx) = mpsc::channel(4);
+        let config = BulkIngestConfig::default();
+        let reader_pool = Arc::clone(&pool);
+        let wire_len = wire.len();
+        let reader_task = tokio::spawn(async move {
+            stream_ipc_to_channel(
+                chunked_stream(wire, 4096),
+                tx,
+                reader_pool,
+                &config,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        let received = rx.recv().await.expect("decoded IPC batch arrives");
+        assert!(rx.recv().await.is_none());
+        reader_task
+            .await
+            .expect("reader joins")
+            .expect("uncompressed IPC stream finishes");
+
+        // All column buffers of the single uncompressed RecordBatch share the
+        // same decoded IPC frame allocation (<= `wire_len`).
+        let live_reserved = pool.reserved();
+        let measured_backing = batch_backing_bytes(&received.batch);
+        if live_reserved > wire_len {
+            failures.push(format!(
+                "uncompressed IPC frame charged {live_reserved} bytes (> wire_len {wire_len}), indicating multi-column offset-view overcounting"
+            ));
+        }
+        if measured_backing > wire_len {
+            failures.push(format!(
+                "batch_backing_bytes reported {measured_backing} bytes (> wire_len {wire_len})"
+            ));
+        }
+
+        // Cursor-style slice advance + Vortex handoff must retain that exact
+        // single charge until Vortex drops its array.
+        let (head, tail) = received.split_at(16);
+        drop(head);
+        if pool.reserved() != live_reserved {
+            failures.push(format!(
+                "dropping head slice changed reserved bytes from {live_reserved} to {}",
+                pool.reserved()
+            ));
+        }
+        let session = vortex::session::VortexSession::default();
+        let vortex_array = session
+            .arrow()
+            .from_arrow_record_batch(tail.batch.clone(), &schema)
+            .expect("convert IPC slice to Vortex array");
+        drop(tail);
+        if pool.reserved() != live_reserved {
+            failures.push(format!(
+                "Vortex handoff changed reserved bytes from {live_reserved} to {}",
+                pool.reserved()
+            ));
+        }
+        drop(vortex_array);
+        if pool.reserved() != 0 {
+            failures.push(format!(
+                "pool.reserved() did not return to 0 after Vortex drop: {}",
+                pool.reserved()
+            ));
+        }
+
+        // 2. Two explicit nonzero-offset views of the exact same raw Arrow
+        //    Buffer allocation governed as separate RecordBatches.
+        let backing_len = 256 * 1024_usize;
+        let backing_bytes = vec![42_u8; backing_len];
+        let backing = Buffer::from_vec(backing_bytes);
+        let backing_cap = backing.capacity();
+        let view1_buf = backing.slice_with_length(64, 4096);
+        let view2_buf = backing.slice_with_length(128 * 1024, 4096);
+        drop(backing);
+
+        let view_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::UInt8, false)]));
+        let make_view_batch = |buf: Buffer| -> RecordBatch {
+            let data = ArrayDataBuilder::new(DataType::UInt8)
+                .len(4096)
+                .add_buffer(buf)
+                .build()
+                .expect("view ArrayData");
+            RecordBatch::try_new(Arc::clone(&view_schema), vec![make_array(data)])
+                .expect("view RecordBatch")
+        };
+        let batch1 = make_view_batch(view1_buf);
+        let batch2 = make_view_batch(view2_buf);
+
+        let combined_measured = batches_backing_bytes(&[batch1.clone(), batch2.clone()]);
+        if combined_measured != backing_cap {
+            failures.push(format!(
+                "batches_backing_bytes across two nonzero-offset views reported {combined_measured}, expected {backing_cap}"
+            ));
+        }
+
+        let alias_pool = bounded_memory_pool(16 << 20);
+        let rb1 = ReservedBatch::try_new(batch1, &alias_pool, "r3-view-1").expect("reserve view1");
+        let after_first = alias_pool.reserved();
+        if after_first != backing_cap {
+            failures.push(format!(
+                "first nonzero-offset view charged {after_first}, expected {backing_cap}"
+            ));
+        }
+        let rb2 = ReservedBatch::try_new(batch2, &alias_pool, "r3-view-2").expect("reserve view2");
+        let after_second = alias_pool.reserved();
+        if after_second != backing_cap {
+            failures.push(format!(
+                "second nonzero-offset view of same allocation overcharged to {after_second} (expected {backing_cap})"
+            ));
+        }
+        drop(rb1);
+        if alias_pool.reserved() != backing_cap {
+            failures.push(format!(
+                "dropping first view dropped charge to {} instead of keeping {backing_cap} while second view lives",
+                alias_pool.reserved()
+            ));
+        }
+        let (rb2_head, rb2_tail) = rb2.split_at(8);
+        drop(rb2_head);
+        let vortex_view = session
+            .arrow()
+            .from_arrow_record_batch(rb2_tail.batch.clone(), &view_schema)
+            .expect("convert surviving offset view to Vortex");
+        drop(rb2_tail);
+        if alias_pool.reserved() != backing_cap {
+            failures.push(format!(
+                "Vortex handoff of second offset view left {} reserved instead of {backing_cap}",
+                alias_pool.reserved()
+            ));
+        }
+        drop(vortex_view);
+        if alias_pool.reserved() != 0 {
+            failures.push(format!(
+                "alias_pool.reserved() did not return to 0 after last Vortex view dropped: {}",
+                alias_pool.reserved()
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "r3_same_ipc_backing_is_charged_once failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }

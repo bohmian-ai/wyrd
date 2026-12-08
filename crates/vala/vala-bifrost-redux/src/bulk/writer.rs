@@ -1925,4 +1925,596 @@ mod tests {
             "pool.reserved() must return to 0 after in-flight cancellation settles"
         );
     }
+
+    /// Pauses real streaming sealer and parallel merge sealer workers after they
+    /// accept work, and verifies success, cancellation, worker error, and
+    /// worker panic controls: live charges stay observable while paused,
+    /// descendant workers settle completely before uncommitted object cleanup
+    /// starts, and `pool.reserved()` returns to `0`.
+    #[test]
+    fn r3_bulk_workers_settle_before_cleanup() {
+        use std::fmt;
+        use std::ops::Range;
+        use std::sync::atomic::AtomicUsize;
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures_util::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+            path::Path as ObjPath,
+        };
+        use tokio::sync::Notify;
+
+        #[derive(Clone, Copy)]
+        enum WorkerAction {
+            PauseThenSucceed,
+            PauseForCancel,
+            PauseThenError,
+            PauseThenPanic,
+        }
+
+        struct GatedState {
+            inner: Arc<dyn ObjectStore>,
+            action_by_ordinal: Mutex<Vec<(String, WorkerAction)>>,
+            gate: Notify,
+            entered: Notify,
+            entered_count: AtomicUsize,
+            active_uploads: AtomicUsize,
+            cleanup_saw_active: AtomicUsize,
+            cleanup_calls: AtomicUsize,
+            cancel: CancellationToken,
+        }
+
+        struct GatedStore {
+            state: Arc<GatedState>,
+        }
+
+        impl fmt::Debug for GatedStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("GatedStore").finish()
+            }
+        }
+
+        impl fmt::Display for GatedStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("GatedStore")
+            }
+        }
+
+        struct GatedUpload {
+            inner: Box<dyn MultipartUpload>,
+            state: Arc<GatedState>,
+            action: WorkerAction,
+            counted_active: bool,
+        }
+
+        impl fmt::Debug for GatedUpload {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("GatedUpload").finish()
+            }
+        }
+
+        impl Drop for GatedUpload {
+            fn drop(&mut self) {
+                if self.counted_active {
+                    self.state.active_uploads.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        }
+
+        #[async_trait]
+        impl MultipartUpload for GatedUpload {
+            fn put_part(&mut self, data: PutPayload) -> UploadPart {
+                self.inner.put_part(data)
+            }
+
+            async fn complete(&mut self) -> object_store::Result<PutResult> {
+                // Worker has finished encoding and sealing Vortex buffers and is
+                // now committing the multipart upload.
+                self.state.entered_count.fetch_add(1, Ordering::AcqRel);
+                self.state.entered.notify_waiters();
+                match self.action {
+                    WorkerAction::PauseThenSucceed => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.gate.notified(),
+                        )
+                        .await;
+                        self.inner.complete().await
+                    }
+                    WorkerAction::PauseForCancel => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.cancel.cancelled(),
+                        )
+                        .await;
+                        Err(object_store::Error::Generic {
+                            store: "gated",
+                            source: "cancelled during multipart complete".into(),
+                        })
+                    }
+                    WorkerAction::PauseThenError => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.gate.notified(),
+                        )
+                        .await;
+                        Err(object_store::Error::Generic {
+                            store: "gated",
+                            source: "injected worker upload error".into(),
+                        })
+                    }
+                    WorkerAction::PauseThenPanic => {
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            self.state.gate.notified(),
+                        )
+                        .await;
+                        panic!("injected worker panic during multipart complete");
+                    }
+                }
+            }
+
+            async fn abort(&mut self) -> object_store::Result<()> {
+                self.inner.abort().await
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for GatedStore {
+            async fn put_opts(
+                &self,
+                location: &ObjPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.state.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                let inner = self
+                    .state
+                    .inner
+                    .put_multipart_opts(location, opts)
+                    .await?;
+                let action = {
+                    let loc = location.to_string();
+                    let rules = self.state.action_by_ordinal.lock().expect("action lock");
+                    rules
+                        .iter()
+                        .find(|(needle, _)| loc.contains(needle))
+                        .map_or(WorkerAction::PauseThenSucceed, |(_, act)| *act)
+                };
+                self.state.active_uploads.fetch_add(1, Ordering::AcqRel);
+                Ok(Box::new(GatedUpload {
+                    inner,
+                    state: Arc::clone(&self.state),
+                    action,
+                    counted_active: true,
+                }))
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.state.inner.get_opts(location, options).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+                let active = self.state.active_uploads.load(Ordering::Acquire);
+                if active > 0 {
+                    self.state
+                        .cleanup_saw_active
+                        .fetch_add(active, Ordering::AcqRel);
+                }
+                self.state.cleanup_calls.fetch_add(1, Ordering::AcqRel);
+                self.state.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.state.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> object_store::Result<ListResult> {
+                self.state.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjPath,
+                to: &ObjPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.state.inner.copy_opts(from, to, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &ObjPath,
+                ranges: &[Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                self.state.inner.get_ranges(location, ranges).await
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let mut failures: Vec<String> = Vec::new();
+        let definition = sorted_test_table_definition();
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+
+        // Part 1: StreamingSealer controls (success, cancellation, error, panic).
+        for (name, action, expect_ok) in [
+            ("sealer-success", WorkerAction::PauseThenSucceed, true),
+            ("sealer-cancel", WorkerAction::PauseForCancel, false),
+            ("sealer-error", WorkerAction::PauseThenError, false),
+            ("sealer-panic", WorkerAction::PauseThenPanic, false),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let base_store: Arc<dyn ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                    .expect("local store"),
+            );
+            let pool = crate::resources::bounded_memory_pool(128 << 20);
+            let cancel = CancellationToken::new();
+            let state = Arc::new(GatedState {
+                inner: Arc::clone(&base_store),
+                action_by_ordinal: Mutex::new(vec![("/00000-".to_owned(), action)]),
+                gate: Notify::new(),
+                entered: Notify::new(),
+                entered_count: AtomicUsize::new(0),
+                active_uploads: AtomicUsize::new(0),
+                cleanup_saw_active: AtomicUsize::new(0),
+                cleanup_calls: AtomicUsize::new(0),
+                cancel: cancel.clone(),
+            });
+            let gated_store: Arc<dyn ObjectStore> = Arc::new(GatedStore {
+                state: Arc::clone(&state),
+            });
+            let uploaded_keys = Arc::new(Mutex::new(Vec::new()));
+            let warehouse = format!("file://{}", dir.path().display());
+            let params = BulkWriterParams {
+                tenant: DataTenantId::new_v7(),
+                table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
+                table_location: format!("{warehouse}/tables/{name}"),
+                warehouse_prefix: warehouse,
+                definition: Arc::clone(&definition),
+                bulk_op_id: Uuid::now_v7(),
+                attribution: Attribution::unresolved(),
+                workload: None,
+                request_id: RequestId::now_v7(),
+                receipt_micros: 1_700_000_000_000_000,
+                roll_target_bytes: 1 << 20,
+                max_open_partitions: 8,
+                objects: Arc::clone(&gated_store),
+                runtime: rt.handle().clone(),
+                memory_pool: Arc::clone(&pool),
+                uploaded_keys: Arc::clone(&uploaded_keys),
+                cancel: cancel.clone(),
+            };
+
+            let batch = RecordBatch::try_new(
+                Arc::clone(&user_schema),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(vec![1_i64; 256])),
+                    Arc::new(arrow::array::StringArray::from(vec![
+                        "worker-check".to_owned();
+                        256
+                    ])),
+                ],
+            )
+            .expect("build batch");
+            let reserved =
+                ReservedBatch::try_new(batch, &pool, "r3-worker-test").expect("reserve");
+            let (tx, rx) = mpsc::channel(4);
+            tx.blocking_send(reserved).expect("send batch");
+            drop(tx);
+
+            let writer_handle = std::thread::spawn(move || run_bulk_writer(rx, params));
+
+            // Wait until the real sealer worker enters `complete()` after encoding.
+            rt.block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while state.entered_count.load(Ordering::Acquire) == 0 {
+                        state.entered.notified().await;
+                    }
+                })
+                .await;
+            });
+
+            if state.entered_count.load(Ordering::Acquire) == 0 {
+                failures.push(format!("{name}: worker never entered paused complete()"));
+            }
+            let peak_while_live = pool.reserved();
+            if peak_while_live == 0 {
+                failures.push(format!(
+                    "{name}: pool.reserved() was 0 while sealer worker was live"
+                ));
+            }
+            if state.active_uploads.load(Ordering::Acquire) == 0 {
+                failures.push(format!(
+                    "{name}: active_uploads was 0 while sealer worker was paused"
+                ));
+            }
+
+            match action {
+                WorkerAction::PauseForCancel => cancel.cancel(),
+                WorkerAction::PauseThenSucceed
+                | WorkerAction::PauseThenError
+                | WorkerAction::PauseThenPanic => state.gate.notify_waiters(),
+            }
+
+            let writer_result = writer_handle.join().expect("writer thread joins cleanly");
+            if expect_ok && writer_result.is_err() {
+                failures.push(format!("{name}: expected Ok, got {writer_result:?}"));
+            } else if !expect_ok && writer_result.is_ok() {
+                failures.push(format!("{name}: expected Err, got Ok"));
+            }
+
+            if state.active_uploads.load(Ordering::Acquire) != 0 {
+                failures.push(format!(
+                    "{name}: active_uploads = {} after run_bulk_writer returned",
+                    state.active_uploads.load(Ordering::Acquire)
+                ));
+            }
+            if !expect_ok {
+                let keys = std::mem::take(&mut *uploaded_keys.lock().expect("keys"));
+                rt.block_on(cleanup_uncommitted_objects(gated_store, keys));
+                if state.cleanup_saw_active.load(Ordering::Acquire) != 0 {
+                    failures.push(format!(
+                        "{name}: cleanup observed {} still-active worker upload(s)",
+                        state.cleanup_saw_active.load(Ordering::Acquire)
+                    ));
+                }
+            }
+            if pool.reserved() != 0 {
+                failures.push(format!(
+                    "{name}: pool.reserved() = {} after settlement/cleanup",
+                    pool.reserved()
+                ));
+            }
+        }
+
+        // Part 2: Parallel merge sealer siblings (`MergeWorkerGuard` +
+        // `spawn_parallel_merge_sealer`). When Worker 0 is paused awaiting
+        // cancellation and Worker 1 errors or panics, Worker 1 must wake/cancel
+        // Worker 0 and both must settle before returning or running cleanup.
+        for (name, sibling_action) in [
+            ("merge-sibling-error", WorkerAction::PauseThenError),
+            ("merge-sibling-panic", WorkerAction::PauseThenPanic),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let base_store: Arc<dyn ObjectStore> = Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                    .expect("local store"),
+            );
+            let pool = crate::resources::bounded_memory_pool(128 << 20);
+            let cancel = CancellationToken::new();
+            let state = Arc::new(GatedState {
+                inner: Arc::clone(&base_store),
+                action_by_ordinal: Mutex::new(vec![
+                    ("/00000-".to_owned(), WorkerAction::PauseForCancel),
+                    ("/00001-".to_owned(), sibling_action),
+                ]),
+                gate: Notify::new(),
+                entered: Notify::new(),
+                entered_count: AtomicUsize::new(0),
+                active_uploads: AtomicUsize::new(0),
+                cleanup_saw_active: AtomicUsize::new(0),
+                cleanup_calls: AtomicUsize::new(0),
+                cancel: cancel.clone(),
+            });
+            let gated_store: Arc<dyn ObjectStore> = Arc::new(GatedStore {
+                state: Arc::clone(&state),
+            });
+            let uploaded_keys = Arc::new(Mutex::new(Vec::new()));
+            let warehouse = format!("file://{}", dir.path().display());
+            let params = Arc::new(BulkWriterParams {
+                tenant: DataTenantId::new_v7(),
+                table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
+                table_location: format!("{warehouse}/tables/{name}"),
+                warehouse_prefix: warehouse,
+                definition: Arc::clone(&definition),
+                bulk_op_id: Uuid::now_v7(),
+                attribution: Attribution::unresolved(),
+                workload: None,
+                request_id: RequestId::now_v7(),
+                receipt_micros: 1_700_000_000_000_000,
+                roll_target_bytes: 1 << 20,
+                max_open_partitions: 8,
+                objects: Arc::clone(&gated_store),
+                runtime: rt.handle().clone(),
+                memory_pool: Arc::clone(&pool),
+                uploaded_keys: Arc::clone(&uploaded_keys),
+                cancel: cancel.clone(),
+            });
+
+            // Build two real spilled runs and two disjoint shards.
+            let stamped_schema = Arc::new(
+                iceberg::arrow::schema_to_arrow_schema(&definition.schema).expect("stamped schema"),
+            );
+            let make_stamped_batch = |keys: &[i64], pad_len: usize| -> RecordBatch {
+                let pad = "m".repeat(pad_len);
+                let user_batch = RecordBatch::try_new(
+                    Arc::clone(&user_schema),
+                    vec![
+                        Arc::new(arrow::array::Int64Array::from(keys.to_vec())),
+                        Arc::new(arrow::array::StringArray::from(vec![pad; keys.len()])),
+                    ],
+                )
+                .expect("user batch");
+                let conform = ConformPlan::build(user_batch.schema().as_ref(), &definition.schema)
+                    .expect("conform");
+                let conformed = conform.apply(&user_batch).expect("apply");
+                let decode_ctx = DecodeContext {
+                    attribution: StampedAttribution::Frame(Attribution::unresolved()),
+                    workload: None,
+                    card_scope: None,
+                    dimensions: None,
+                    expected_schema_fingerprint: None,
+                    request_id: &params.request_id,
+                    receipt_micros: params.receipt_micros,
+                    definition: None,
+                    registered_schema: Some(&definition.schema),
+                    conform: None,
+                };
+                let stamped = stamp_correlation_columns(&conformed, &decode_ctx).expect("stamp");
+                crate::tables::stamp_registered_field_ids(&stamped, &definition.schema)
+                    .expect("field ids")
+            };
+            let sort_keys = definition.layout.sort_keys();
+            let spec = SortKeySpec::try_new(&params.table_fqn, &stamped_schema, sort_keys)
+                .expect("sort spec");
+            let mut sort_buf = PartitionSortBuffer::new(
+                spec,
+                Arc::clone(&stamped_schema),
+                Arc::clone(&pool),
+                1 << 20,
+            );
+            // Make each batch > 1 MiB so `push()` automatically spills two
+            // overlapping sorted runs without touching private `spill_buffered_run`.
+            let run1_keys: Vec<i64> = (0..512_i64).map(|i| i * 2).collect();
+            let run2_keys: Vec<i64> = (0..512_i64).map(|i| i * 2 + 1).collect();
+            let b1 = ReservedBatch::try_new(make_stamped_batch(&run1_keys, 2200), &pool, "m1")
+                .expect("m1");
+            let b2 = ReservedBatch::try_new(make_stamped_batch(&run2_keys, 2200), &pool, "m2")
+                .expect("m2");
+            sort_buf.push(b1).expect("push m1 auto-spills run 1");
+            sort_buf.push(b2).expect("push m2 auto-spills run 2");
+            let plan = sort_buf
+                .into_finish_plan(1, &AtomicBool::new(false))
+                .expect("finish plan");
+            let (spec, runs) = match plan {
+                PartitionFinishPlan::ParallelDisjoint { spec, runs, .. } => (spec, runs),
+                PartitionFinishPlan::Direct { .. } => panic!("expected ParallelDisjoint"),
+            };
+
+            let sample_stamped = make_stamped_batch(&[1], 16);
+            let partition = definition
+                .partition_scheme
+                .rows(&sample_stamped)
+                .expect("partition rows")
+                .partition(0)
+                .expect("partition 0");
+
+            // Two disjoint shards [..500) and [500..) so both workers run concurrently.
+            let boundary = spec
+                .last_key(&make_stamped_batch(&[500], 16))
+                .expect("boundary")
+                .expect("non-empty");
+            let shards = vec![
+                KeyRangeShard {
+                    lo: None,
+                    hi: Some(boundary.clone()),
+                },
+                KeyRangeShard {
+                    lo: Some(boundary),
+                    hi: None,
+                },
+            ];
+
+            let mut guard = MergeWorkerGuard::new(cancel.clone());
+            for (ord, shard) in shards.into_iter().enumerate() {
+                let handle = spawn_parallel_merge_sealer(ParallelMergeWorkerArgs {
+                    params: Arc::clone(&params),
+                    partition: partition.clone(),
+                    ordinal: u32::try_from(ord).expect("ord fits u32"),
+                    schema: Arc::clone(&stamped_schema),
+                    spec: spec.clone_for_worker().expect("clone spec"),
+                    runs: runs.clone(),
+                    shard,
+                    worker_cancel: guard.cancel_flag(),
+                })
+                .expect("spawn merge sealer");
+                guard.push(handle);
+            }
+
+            // Wait until both merge workers have accepted work and paused in `complete()`.
+            rt.block_on(async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while state.entered_count.load(Ordering::Acquire) < 2 {
+                        state.entered.notified().await;
+                    }
+                })
+                .await;
+            });
+
+            if state.entered_count.load(Ordering::Acquire) < 2 {
+                failures.push(format!(
+                    "{name}: expected 2 merge workers in complete(), saw {}",
+                    state.entered_count.load(Ordering::Acquire)
+                ));
+            }
+            if pool.reserved() == 0 {
+                failures.push(format!("{name}: pool.reserved() == 0 while merge workers paused"));
+            }
+
+            // Trigger Worker 1 to fail/panic while Worker 0 is waiting on cancel!
+            state.gate.notify_waiters();
+
+            let start = std::time::Instant::now();
+            let mut join_err = None;
+            while guard.len() > 0 {
+                if let Err(err) = guard.join_oldest() {
+                    join_err = Some(err);
+                    break;
+                }
+            }
+            let elapsed = start.elapsed();
+            if join_err.is_none() {
+                failures.push(format!("{name}: expected merge worker error/panic"));
+            }
+            if elapsed >= std::time::Duration::from_millis(1500) {
+                failures.push(format!(
+                    "{name}: sibling failure took {elapsed:?} to settle Worker 0 (did not cancel promptly)"
+                ));
+            }
+            if state.active_uploads.load(Ordering::Acquire) != 0 {
+                failures.push(format!(
+                    "{name}: active_uploads = {} after guard settled",
+                    state.active_uploads.load(Ordering::Acquire)
+                ));
+            }
+            let keys = std::mem::take(&mut *uploaded_keys.lock().expect("keys"));
+            rt.block_on(cleanup_uncommitted_objects(gated_store, keys));
+            if state.cleanup_saw_active.load(Ordering::Acquire) != 0 {
+                failures.push(format!(
+                    "{name}: cleanup saw {} active uploads",
+                    state.cleanup_saw_active.load(Ordering::Acquire)
+                ));
+            }
+            if pool.reserved() != 0 {
+                failures.push(format!("{name}: pool.reserved() = {} after cleanup", pool.reserved()));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "r3_bulk_workers_settle_before_cleanup failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }

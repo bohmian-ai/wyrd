@@ -2335,4 +2335,497 @@ mod tests {
         drop(retained);
         assert_eq!(pool.reserved(), 0);
     }
+
+    /// Drives actual spill write/read, sorted rollover, and multi-partition
+    /// scatter routes with skewed strings, verifying pre-allocation admission
+    /// and simultaneous live reservation of outputs and scratch.
+    #[test]
+    fn r3_spill_admits_before_work() {
+        use std::sync::Mutex;
+
+        use datafusion::execution::memory_pool::{MemoryConsumer, MemoryLimit};
+        use object_store::ObjectStore;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+        use uuid::Uuid;
+        use wyrd_spec::auth::Attribution;
+        use wyrd_spec::ids::DataTenantId;
+        use wyrd_spec::request_id::RequestId;
+        use wyrd_spec::vala::WYRD_INGESTED_AT;
+        use wyrd_spec::vala::api::{
+            NullOrderWire, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
+            SortDirectionWire, SortKeyWire,
+        };
+        use wyrd_spec::vala::ids::TableVersion;
+
+        use super::super::writer::{BulkWriterParams, run_bulk_writer};
+        use crate::catalog::PartitionScheme;
+        use crate::catalog::TableDefinition;
+        use crate::catalog::layout::PhysicalLayout;
+
+        #[derive(Debug, Clone)]
+        struct PoolOp {
+            consumer: String,
+            delta: isize,
+            ok: bool,
+        }
+
+        #[derive(Debug)]
+        struct RecordingPool {
+            inner: Arc<dyn MemoryPool>,
+            ops: Mutex<Vec<PoolOp>>,
+            peak: AtomicUsize,
+        }
+
+        impl RecordingPool {
+            fn new(limit: usize) -> Arc<Self> {
+                Arc::new(Self {
+                    inner: bounded_memory_pool(limit),
+                    ops: Mutex::new(Vec::new()),
+                    peak: AtomicUsize::new(0),
+                })
+            }
+
+            fn snapshot_ops(&self) -> Vec<PoolOp> {
+                self.ops.lock().expect("ops lock").clone()
+            }
+
+            fn take_ops(&self) -> Vec<PoolOp> {
+                std::mem::take(&mut *self.ops.lock().expect("ops lock"))
+            }
+
+            fn peak(&self) -> usize {
+                self.peak.load(AtomicOrdering::Acquire)
+            }
+        }
+
+        impl std::fmt::Display for RecordingPool {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("RecordingPool")
+            }
+        }
+
+        impl MemoryPool for RecordingPool {
+            fn name(&self) -> &str {
+                "recording-pool"
+            }
+
+            fn register(&self, consumer: &MemoryConsumer) {
+                self.inner.register(consumer);
+            }
+
+            fn unregister(&self, consumer: &MemoryConsumer) {
+                self.inner.unregister(consumer);
+            }
+
+            fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+                self.inner.grow(reservation, additional);
+                let after = self.inner.reserved();
+                self.peak.fetch_max(after, AtomicOrdering::AcqRel);
+                self.ops.lock().expect("ops lock").push(PoolOp {
+                    consumer: reservation.consumer().name().to_owned(),
+                    delta: isize::try_from(additional).unwrap_or(isize::MAX),
+                    ok: true,
+                });
+            }
+
+            fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+                self.inner.shrink(reservation, shrink);
+                self.ops.lock().expect("ops lock").push(PoolOp {
+                    consumer: reservation.consumer().name().to_owned(),
+                    delta: -isize::try_from(shrink).unwrap_or(isize::MAX),
+                    ok: true,
+                });
+            }
+
+            fn try_grow(
+                &self,
+                reservation: &MemoryReservation,
+                additional: usize,
+            ) -> datafusion::error::Result<()> {
+                let res = self.inner.try_grow(reservation, additional);
+                let after = self.inner.reserved();
+                if res.is_ok() {
+                    self.peak.fetch_max(after, AtomicOrdering::AcqRel);
+                }
+                self.ops.lock().expect("ops lock").push(PoolOp {
+                    consumer: reservation.consumer().name().to_owned(),
+                    delta: isize::try_from(additional).unwrap_or(isize::MAX),
+                    ok: res.is_ok(),
+                });
+                res
+            }
+
+            fn reserved(&self) -> usize {
+                self.inner.reserved()
+            }
+
+            fn memory_limit(&self) -> MemoryLimit {
+                self.inner.memory_limit()
+            }
+        }
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // Skewed string schema: small rows mixed with giant 64 KiB rows.
+        let skew_schema = Arc::new(Schema::new(vec![
+            Field::new("sort_key", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let skew_sort_keys = vec![LayoutSortKey {
+            column: "sort_key".to_owned(),
+            direction: SortDirection::Asc,
+            null_order: NullOrder::Last,
+        }];
+        let make_skew_batch = |prefix: &str, giant_rows: usize| -> RecordBatch {
+            let mut keys = Vec::new();
+            let mut payloads = Vec::new();
+            for i in 0..giant_rows {
+                keys.push(format!("{prefix}-{i:04}-{}", "k".repeat(32 * 1024)));
+                payloads.push(format!("p-{i:04}-{}", "v".repeat(32 * 1024)));
+            }
+            for i in 0..32_usize {
+                keys.push(format!("{prefix}-small-{i:04}"));
+                payloads.push("tiny".to_owned());
+            }
+            RecordBatch::try_new(
+                Arc::clone(&skew_schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("skew batch builds")
+        };
+
+        // Case 1: Spill write + bound inspection with skewed strings must reserve
+        // spill writer/scratch/keys/footer/metadata alongside live input batches,
+        // and refuse before spill work when headroom is insufficient.
+        let batch_a = make_skew_batch("a", 8);
+        let input_bytes = batch_buffer_bytes(&batch_a);
+        assert!(input_bytes >= 512 * 1024);
+
+        let normal_rec = RecordingPool::new(32 << 20);
+        let normal_pool: Arc<dyn MemoryPool> = normal_rec.clone();
+        let spec = SortKeySpec::try_new("test.skew", &skew_schema, &skew_sort_keys).expect("spec");
+        let mut buf = PartitionSortBuffer::new(
+            spec,
+            Arc::clone(&skew_schema),
+            Arc::clone(&normal_pool),
+            1 << 20,
+        );
+        let rb_a = ReservedBatch::try_new(batch_a.clone(), &normal_pool, "input-a")
+            .expect("reserve batch_a");
+        buf.push(rb_a).expect("push batch_a");
+        let _ = normal_rec.take_ops();
+        buf.spill_buffered_run().expect("normal spill succeeds");
+        let spill_ops = normal_rec.snapshot_ops();
+        let spill_grows: Vec<&PoolOp> = spill_ops
+            .iter()
+            .filter(|op| op.delta > 0 && op.ok && op.consumer.contains("spill"))
+            .collect();
+        if spill_grows.is_empty() {
+            failures.push(
+                "Case 1a: spill_buffered_run performed zero memory_pool reservations for spill writer/scratch/footer/metadata"
+                    .to_owned(),
+            );
+        }
+        if normal_rec.peak() <= input_bytes {
+            failures.push(format!(
+                "Case 1b: spill peak ({}) did not exceed input batch bytes ({input_bytes}); scratch and live input must be charged together",
+                normal_rec.peak()
+            ));
+        }
+        drop(buf);
+        if normal_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 1c: normal_pool.reserved() = {} after spill drop",
+                normal_pool.reserved()
+            ));
+        }
+
+        // Tight spill pool: allows reserving the input batch + 4 KiB headroom,
+        // far less than the skewed block write/inspect workspace (~512 KiB).
+        let tight_limit = input_bytes + 4096;
+        let tight_rec = RecordingPool::new(tight_limit);
+        let tight_pool: Arc<dyn MemoryPool> = tight_rec.clone();
+        let spec_tight =
+            SortKeySpec::try_new("test.skew", &skew_schema, &skew_sort_keys).expect("spec");
+        let mut tight_buf = PartitionSortBuffer::new(
+            spec_tight,
+            Arc::clone(&skew_schema),
+            Arc::clone(&tight_pool),
+            1 << 20,
+        );
+        let rb_tight = ReservedBatch::try_new(batch_a, &tight_pool, "tight-input")
+            .expect("input batch fits tight limit");
+        // Verify sorted order won't trigger sort workspace; push succeeds then
+        // spill_buffered_run must refuse BEFORE spill scratch/body/footer/meta.
+        tight_buf.buffered.push(rb_tight);
+        let spill_err = tight_buf.spill_buffered_run();
+        match spill_err {
+            Err(BulkIngestError::CapacityExceeded { .. }) => {}
+            other => {
+                failures.push(format!(
+                    "Case 1d: tight spill_buffered_run expected CapacityExceeded, got {other:?}"
+                ));
+            }
+        }
+        drop(tight_buf);
+        if tight_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 1e: tight_pool.reserved() = {} after spill refusal",
+                tight_pool.reserved()
+            ));
+        }
+
+        // Case 2: Direct sorted rollover with skewed string sort keys must
+        // reserve converted keys in memory_pool before converting them.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("local store"),
+        );
+        let roll_wire = PhysicalLayoutWire {
+            time_column: None,
+            partition_by: vec![PartitionFieldWire {
+                column: WYRD_INGESTED_AT.to_owned(),
+                transform: PartitionTransformWire::Day,
+                buckets: None,
+                width: None,
+            }],
+            sort_keys: vec![SortKeyWire {
+                column: "sort_key".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            }],
+            bloom_columns: Vec::new(),
+        };
+        let roll_iceberg = Arc::new(
+            crate::tables::iceberg_schema_for(&Schema::new(
+                crate::tables::managed_columns::ensure_managed_columns(vec![
+                    Field::new("sort_key", DataType::Utf8, false),
+                    Field::new("payload", DataType::Utf8, false),
+                ]),
+            ))
+            .expect("iceberg schema"),
+        );
+        let roll_arrow =
+            iceberg::arrow::schema_to_arrow_schema(&roll_iceberg).expect("arrow schema");
+        let roll_layout =
+            PhysicalLayout::resolve("bifrost.datasets.r3_roll", &roll_arrow, Some(&roll_wire))
+                .expect("layout");
+        let roll_scheme = PartitionScheme::of_wire(&roll_wire, 0).expect("scheme");
+        let roll_def = Arc::new(TableDefinition {
+            table_version: TableVersion::INITIAL,
+            spec_id: 0,
+            sort_order_id: 1,
+            schema: roll_iceberg,
+            layout: roll_layout,
+            partition_scheme: roll_scheme,
+        });
+
+        let roll_rec = RecordingPool::new(128 << 20);
+        let roll_pool: Arc<dyn MemoryPool> = roll_rec.clone();
+        let warehouse = format!("file://{}", dir.path().display());
+        let roll_params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.r3_roll".to_owned(),
+            table_location: format!("{warehouse}/tables/r3_roll"),
+            warehouse_prefix: warehouse.clone(),
+            definition: Arc::clone(&roll_def),
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&roll_pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
+        };
+        let (roll_tx, roll_rx) = mpsc::channel(4);
+        let rb_r1 = ReservedBatch::try_new(make_skew_batch("a", 4), &roll_pool, "roll-1")
+            .expect("reserve roll-1");
+        let rb_r2 = ReservedBatch::try_new(
+            RecordBatch::try_new(
+                Arc::clone(&skew_schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(vec![
+                        format!("a-0000-{}", "k".repeat(32 * 1024)),
+                        format!("b-0001-{}", "k".repeat(32 * 1024)),
+                    ])),
+                    Arc::new(arrow::array::StringArray::from(vec!["p1", "p2"])),
+                ],
+            )
+            .expect("roll-2"),
+            &roll_pool,
+            "roll-2",
+        )
+        .expect("reserve roll-2");
+        roll_tx.blocking_send(rb_r1).expect("send roll-1");
+        roll_tx.blocking_send(rb_r2).expect("send roll-2");
+        drop(roll_tx);
+
+        run_bulk_writer(roll_rx, roll_params).expect("rollover bulk write succeeds");
+        let roll_ops = roll_rec.snapshot_ops();
+        let has_rollover_key_res = roll_ops
+            .iter()
+            .any(|op| op.delta > 0 && op.ok && op.consumer.contains("rollover"));
+        if !has_rollover_key_res {
+            failures.push(
+                "Case 2a: Direct sorted rollover converted keys without reserving in memory_pool (expected bifrost-bulk-rollover-keys)"
+                    .to_owned(),
+            );
+        }
+        if roll_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 2b: roll_pool.reserved() = {} after rollover completion",
+                roll_pool.reserved()
+            ));
+        }
+
+        // Case 3: Multi-partition scatter with skewed strings must NOT drop
+        // `bifrost-bulk-writer-partition` remainder while sibling outputs are
+        // still live and ungoverned, and must reserve before partition output.
+        let part_wire = PhysicalLayoutWire {
+            time_column: None,
+            partition_by: vec![
+                PartitionFieldWire {
+                    column: WYRD_INGESTED_AT.to_owned(),
+                    transform: PartitionTransformWire::Day,
+                    buckets: None,
+                    width: None,
+                },
+                PartitionFieldWire {
+                    column: "part_col".to_owned(),
+                    transform: PartitionTransformWire::Identity,
+                    buckets: None,
+                    width: None,
+                },
+            ],
+            sort_keys: vec![SortKeyWire {
+                column: "sort_key".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            }],
+            bloom_columns: Vec::new(),
+        };
+        let part_iceberg = Arc::new(
+            crate::tables::iceberg_schema_for(&Schema::new(
+                crate::tables::managed_columns::ensure_managed_columns(vec![
+                    Field::new("part_col", DataType::Utf8, false),
+                    Field::new("sort_key", DataType::Utf8, false),
+                    Field::new("payload", DataType::Utf8, false),
+                ]),
+            ))
+            .expect("part iceberg schema"),
+        );
+        let part_arrow =
+            iceberg::arrow::schema_to_arrow_schema(&part_iceberg).expect("part arrow schema");
+        let part_layout =
+            PhysicalLayout::resolve("bifrost.datasets.r3_part", &part_arrow, Some(&part_wire))
+                .expect("part layout");
+        let part_scheme = PartitionScheme::of_wire(&part_wire, 0).expect("part scheme");
+        let part_def = Arc::new(TableDefinition {
+            table_version: TableVersion::INITIAL,
+            spec_id: 0,
+            sort_order_id: 1,
+            schema: part_iceberg,
+            layout: part_layout,
+            partition_scheme: part_scheme,
+        });
+        let part_user_schema = Arc::new(Schema::new(vec![
+            Field::new("part_col", DataType::Utf8, false),
+            Field::new("sort_key", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let mut p_cols = Vec::new();
+        let mut s_cols = Vec::new();
+        let mut v_cols = Vec::new();
+        for p in ["p0", "p1", "p2"] {
+            for i in 0..4_usize {
+                p_cols.push(p.to_owned());
+                s_cols.push(format!("{p}-{i:02}"));
+                v_cols.push(format!("val-{p}-{i:02}-{}", "x".repeat(32 * 1024)));
+            }
+        }
+        let part_batch = RecordBatch::try_new(
+            part_user_schema,
+            vec![
+                Arc::new(arrow::array::StringArray::from(p_cols)),
+                Arc::new(arrow::array::StringArray::from(s_cols)),
+                Arc::new(arrow::array::StringArray::from(v_cols)),
+            ],
+        )
+        .expect("part batch");
+
+        let part_rec = RecordingPool::new(128 << 20);
+        let part_pool: Arc<dyn MemoryPool> = part_rec.clone();
+        let part_params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.r3_part".to_owned(),
+            table_location: format!("{warehouse}/tables/r3_part"),
+            warehouse_prefix: warehouse,
+            definition: part_def,
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1 << 20,
+            max_open_partitions: 8,
+            objects: store,
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&part_pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
+        };
+        let (part_tx, part_rx) = mpsc::channel(2);
+        let rb_part = ReservedBatch::try_new(part_batch, &part_pool, "part-input")
+            .expect("reserve part input");
+        part_tx.blocking_send(rb_part).expect("send part batch");
+        drop(part_tx);
+        run_bulk_writer(part_rx, part_params).expect("partition scatter bulk write succeeds");
+
+        let part_ops = part_rec.snapshot_ops();
+        // Look at the sequence around `bifrost-bulk-writer-partition` shrink/drop:
+        // On R2 baseline, `bifrost-bulk-writer-partition` drops its remainder
+        // right after governing slice 0, and subsequent siblings then grow a
+        // fresh `bifrost-bulk-writer-slice` reservation from 0.
+        if let Some(first_part_shrink_idx) = part_ops
+            .iter()
+            .position(|op| op.consumer == "bifrost-bulk-writer-partition" && op.delta < 0)
+        {
+            let slice_grows_after_shrink = part_ops[first_part_shrink_idx + 1..]
+                .iter()
+                .filter(|op| op.consumer == "bifrost-bulk-writer-slice" && op.delta > 0)
+                .count();
+            if slice_grows_after_shrink > 0 {
+                failures.push(format!(
+                    "Case 3a: partition scatter released bifrost-bulk-writer-partition balance while {slice_grows_after_shrink} sibling slice(s) remained to be governed"
+                ));
+            }
+        }
+        if part_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 3b: part_pool.reserved() = {} after partition scatter completion",
+                part_pool.reserved()
+            ));
+        }
+
+        assert!(
+            failures.is_empty(),
+            "r3_spill_admits_before_work failures:\n{}",
+            failures.join("\n")
+        );
+    }
 }

@@ -86,4 +86,6 @@ export default [
       route('expiration', 'routes/tenant-settings-expiration.tsx'),
     ]),
   ]),
+  // The component gallery and the canvas boards it links exist only in development; a production build never registers them.
+  ...(process.env.NODE_ENV === 'production' ? [] : [route('_gallery', 'routes/gallery.tsx'), route('_gallery/board/:name', 'routes/gallery-board.tsx')]),
 ] satisfies RouteConfig;

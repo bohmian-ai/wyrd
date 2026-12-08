@@ -2,7 +2,7 @@ import { data, redirect, type MiddlewareFunction } from 'react-router';
 import { isHttpError } from '$lib/server/http';
 import { browserSessions, type BrowserSession } from '$lib/server/auth/browser-sessions';
 import { problem, retryAfter, safeProblem, type WyrdProblem } from '$lib/server/problem';
-import { createCookieJar, oncePerRequest, withRequestScope } from './cookies';
+import { createCookieJar, forgetRequestReads, oncePerRequest, withRequestScope } from './cookies';
 
 type CookieJar = ReturnType<typeof createCookieJar>;
 
@@ -114,7 +114,8 @@ export async function requireApiSession(tenantKey: string | undefined, request: 
  * session lookup or a `/v1` call is returned as `{ problem }` under its status
  * with nothing assumed changed, and a throttle names when to retry; a thrown
  * redirect passes through. `jar` is the request's, so every cookie an auth
- * operation answers reaches the response.
+ * operation answers reaches the response. The action may end or change the
+ * session, so the loaders that render its answer read the session again.
  */
 export async function tenantAction<T>(tenantKey: string | undefined, request: Request, run: (form: FormData, session: BrowserSession, url: URL, jar: CookieJar) => Promise<T>) {
   try {
@@ -122,6 +123,8 @@ export async function tenantAction<T>(tenantKey: string | undefined, request: Re
     return await run(await request.formData(), session, url, jar);
   } catch (cause) {
     return refusedAction(cause);
+  } finally {
+    forgetRequestReads();
   }
 }
 

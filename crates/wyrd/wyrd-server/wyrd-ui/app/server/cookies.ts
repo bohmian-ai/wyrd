@@ -83,6 +83,14 @@ export function oncePerRequest<T>(key: string, read: () => Promise<T>): Promise<
 }
 
 /**
+ * Forget every read made once so far in this request, so the loaders that
+ * revalidate after an action read the authority that action left.
+ */
+export function forgetRequestReads(): void {
+  scope.getStore()?.once.clear();
+}
+
+/**
  * Run `next` with one shared jar and once-per-request reads, then answer its
  * response with every cookie Rust set or cleared during the request.
  */

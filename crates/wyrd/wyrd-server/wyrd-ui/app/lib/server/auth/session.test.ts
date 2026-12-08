@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { expect, test, vi } from 'vitest';
-import { requestGate, requireApiSession, requireTenantSession } from '~/server/session';
+import { requestGate, requireApiSession, requireTenantSession, tenantAction } from '~/server/session';
 import { LocalSessions, reject } from './session';
 
 /** The server's answer to each session lookup the request helpers make. */
@@ -79,4 +79,22 @@ test('without a live session a page goes to sign-in and a resource read answers 
 
   read.mockImplementationOnce(() => reject('expired'));
   await expect(requireTenantSession('acme', page)).rejects.toMatchObject({ init: { status: 401 }, data: { code: 'WYRD_AUTH_401_TOKEN_EXPIRED' } });
+});
+
+test('a request reads its session once, and the loaders after an action read it again', async () => {
+  read.mockReset();
+  const live = { tenantKey: 'acme' };
+  read.mockResolvedValueOnce(live).mockResolvedValueOnce(null);
+  const request = new Request('http://localhost/t/acme/settings/sign-in', { method: 'POST', headers: { origin: 'http://localhost' }, body: new FormData() });
+  const answer = await requestGate({ request, params: {}, context: {} as never, unstable_pattern: '' } as never, async () => {
+    expect((await requireTenantSession('acme', request)).session).toBe(live);
+    expect((await requireTenantSession('acme', request)).session).toBe(live);
+    expect(read).toHaveBeenCalledOnce();
+    // The action ends the session; the page rendered for its answer sends the browser to sign-in.
+    await tenantAction('acme', request, async () => ({ done: true }));
+    return thrown(requireTenantSession('acme', request));
+  });
+  expect(answer).toBeInstanceOf(Response);
+  expect([(answer as Response).status, (answer as Response).headers.get('location')]).toEqual([302, '/t/acme/login']);
+  expect(read).toHaveBeenCalledTimes(2);
 });

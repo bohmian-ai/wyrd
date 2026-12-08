@@ -2090,7 +2090,7 @@ mod tests {
             ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
             path::Path as ObjPath,
         };
-        use tokio::sync::Notify;
+        use tokio::sync::watch;
 
         #[derive(Clone, Copy)]
         enum WorkerAction {
@@ -2103,9 +2103,8 @@ mod tests {
         struct GatedState {
             inner: Arc<dyn ObjectStore>,
             action_by_ordinal: Mutex<Vec<(String, WorkerAction)>>,
-            gate: Notify,
-            entered: Notify,
-            entered_count: AtomicUsize,
+            gate: CancellationToken,
+            entered: watch::Sender<usize>,
             active_uploads: AtomicUsize,
             cleanup_saw_active: AtomicUsize,
             cleanup_calls: AtomicUsize,
@@ -2158,13 +2157,12 @@ mod tests {
             async fn complete(&mut self) -> object_store::Result<PutResult> {
                 // Worker has finished encoding and sealing Vortex buffers and is
                 // now committing the multipart upload.
-                self.state.entered_count.fetch_add(1, Ordering::AcqRel);
-                self.state.entered.notify_waiters();
+                self.state.entered.send_modify(|count| *count += 1);
                 match self.action {
                     WorkerAction::Succeed => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            self.state.gate.notified(),
+                            self.state.gate.cancelled(),
                         )
                         .await;
                         self.inner.complete().await
@@ -2183,7 +2181,7 @@ mod tests {
                     WorkerAction::Fail => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            self.state.gate.notified(),
+                            self.state.gate.cancelled(),
                         )
                         .await;
                         Err(object_store::Error::Generic {
@@ -2194,7 +2192,7 @@ mod tests {
                     WorkerAction::Panic => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
-                            self.state.gate.notified(),
+                            self.state.gate.cancelled(),
                         )
                         .await;
                         panic!("injected worker panic during multipart complete");
@@ -2324,9 +2322,8 @@ mod tests {
             let state = Arc::new(GatedState {
                 inner: Arc::clone(&base_store),
                 action_by_ordinal: Mutex::new(vec![("/00000-".to_owned(), action)]),
-                gate: Notify::new(),
-                entered: Notify::new(),
-                entered_count: AtomicUsize::new(0),
+                gate: CancellationToken::new(),
+                entered: watch::channel(0).0,
                 active_uploads: AtomicUsize::new(0),
                 cleanup_saw_active: AtomicUsize::new(0),
                 cleanup_calls: AtomicUsize::new(0),
@@ -2377,16 +2374,16 @@ mod tests {
             let writer_handle = std::thread::spawn(move || run_bulk_writer(rx, params));
 
             // Wait until the real sealer worker enters `complete()` after encoding.
+            let mut entered_rx = state.entered.subscribe();
             rt.block_on(async {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while state.entered_count.load(Ordering::Acquire) == 0 {
-                        state.entered.notified().await;
-                    }
-                })
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    entered_rx.wait_for(|&count| count >= 1),
+                )
                 .await;
             });
 
-            if state.entered_count.load(Ordering::Acquire) == 0 {
+            if *state.entered.borrow() == 0 {
                 failures.push(format!("{name}: worker never entered paused complete()"));
             }
             let peak_while_live = pool.reserved();
@@ -2404,7 +2401,7 @@ mod tests {
             match action {
                 WorkerAction::WaitForCancel => cancel.cancel(),
                 WorkerAction::Succeed | WorkerAction::Fail | WorkerAction::Panic => {
-                    state.gate.notify_waiters();
+                    state.gate.cancel();
                 }
             }
 
@@ -2460,9 +2457,8 @@ mod tests {
                     ("/00000-".to_owned(), WorkerAction::WaitForCancel),
                     ("/00001-".to_owned(), sibling_action),
                 ]),
-                gate: Notify::new(),
-                entered: Notify::new(),
-                entered_count: AtomicUsize::new(0),
+                gate: CancellationToken::new(),
+                entered: watch::channel(0).0,
                 active_uploads: AtomicUsize::new(0),
                 cleanup_saw_active: AtomicUsize::new(0),
                 cleanup_calls: AtomicUsize::new(0),
@@ -2594,19 +2590,19 @@ mod tests {
             }
 
             // Wait until both merge workers have accepted work and paused in `complete()`.
+            let mut entered_rx = state.entered.subscribe();
             rt.block_on(async {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                    while state.entered_count.load(Ordering::Acquire) < 2 {
-                        state.entered.notified().await;
-                    }
-                })
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    entered_rx.wait_for(|&count| count >= 2),
+                )
                 .await;
             });
 
-            if state.entered_count.load(Ordering::Acquire) < 2 {
+            if *state.entered.borrow() < 2 {
                 failures.push(format!(
                     "{name}: expected 2 merge workers in complete(), saw {}",
-                    state.entered_count.load(Ordering::Acquire)
+                    *state.entered.borrow()
                 ));
             }
             if pool.reserved() == 0 {
@@ -2616,7 +2612,7 @@ mod tests {
             }
 
             // Trigger Worker 1 to fail/panic while Worker 0 is waiting on cancel!
-            state.gate.notify_waiters();
+            state.gate.cancel();
 
             let start = std::time::Instant::now();
             let mut join_err = None;

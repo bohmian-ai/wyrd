@@ -527,7 +527,7 @@ impl RemoteObjectSink {
             Err(error) => {
                 // The completion may or may not have landed; either way the
                 // key is unpublished and the claim's retry rewrites it.
-                drop(self.runtime.spawn(async move { upload.abort().await }));
+                self.abort_pending(Some(upload));
                 return Err(failed(&error));
             }
         };
@@ -538,6 +538,28 @@ impl RemoteObjectSink {
             )));
         }
         Ok((hex::encode(self.hasher.clone().finalize()), self.length))
+    }
+
+    /// Aborts any remaining in-flight part tasks and `upload` off the CPU lane,
+    /// waiting until they settle so no live upload outlives the sink.
+    fn abort_pending(&mut self, upload: Option<Box<dyn object_store::MultipartUpload>>) {
+        let in_flight: Vec<_> = self.in_flight.drain(..).collect();
+        for part in &in_flight {
+            part.abort();
+        }
+        if in_flight.is_empty() && upload.is_none() {
+            return;
+        }
+        wyrd_runtime::resources::CpuLanes::off_lane(|| {
+            self.runtime.block_on(async move {
+                for part in in_flight {
+                    let _ = part.await;
+                }
+                if let Some(mut upload) = upload {
+                    let _ = upload.abort().await;
+                }
+            });
+        });
     }
 }
 
@@ -573,12 +595,8 @@ impl Write for RemoteObjectSink {
 impl Drop for RemoteObjectSink {
     /// Aborts an upload that never completed, so no partial object remains.
     fn drop(&mut self) {
-        for part in self.in_flight.drain(..) {
-            part.abort();
-        }
-        if let Some(mut upload) = self.upload.take() {
-            drop(self.runtime.spawn(async move { upload.abort().await }));
-        }
+        let upload = self.upload.take();
+        self.abort_pending(upload);
     }
 }
 

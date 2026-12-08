@@ -258,6 +258,9 @@ pub(crate) fn col_is_valid_row(
     match col {
         VortexColumn::Primitive {
             validity, offset, ..
+        }
+        | VortexColumn::PackedPrimitive {
+            validity, offset, ..
         } => Ok(validity.value(*offset + row)),
         VortexColumn::RunEnd {
             ends,
@@ -387,7 +390,9 @@ pub(crate) fn read_str_col_row(
                 hash_opt_bytes(scratch.hasher, opt),
             ))
         }
-        VortexColumn::Primitive { .. } | VortexColumn::RunEnd { .. } => {
+        VortexColumn::Primitive { .. }
+        | VortexColumn::PackedPrimitive { .. }
+        | VortexColumn::RunEnd { .. } => {
             Ok((GermanStr::NULL, hash_opt_bytes(scratch.hasher, None)))
         }
     }
@@ -515,7 +520,9 @@ pub(crate) fn resolve_str_segment(
                 scratch.shared_dicts.mark_non_compressed_seen();
             }
         }
-        VortexColumn::Primitive { .. } | VortexColumn::RunEnd { .. } => {
+        VortexColumn::Primitive { .. }
+        | VortexColumn::PackedPrimitive { .. }
+        | VortexColumn::RunEnd { .. } => {
             let null_h = hash_opt_bytes(scratch.hasher, None);
             out.resize(len, (GermanStr::NULL, null_h));
         }
@@ -760,6 +767,23 @@ fn read_typed_col_row<T: ScalarSegmentCodec>(
                 .then(|| T::read_prim(array, idx))
                 .flatten())
         }
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let idx = *offset + row;
+            if !validity.value(idx) {
+                return Ok(None);
+            }
+            let prim = array
+                .slice(idx..idx + 1)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            Ok(T::read_prim(&prim, 0))
+        }
         VortexColumn::RunEnd {
             ends,
             values,
@@ -930,6 +954,88 @@ pub(crate) fn resolve_i64_segment(
                         }
                         Ok(any_null)
                     }
+                }
+            }
+        }
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let sliced = if off == 0 && len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(off..off + len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            let all_valid = validity.all_true();
+            let mut any_null = false;
+            if !all_valid {
+                out_valid.reserve(len);
+            }
+            macro_rules! unpack_i64 {
+                ($ty:ty, $conv:expr) => {{
+                    let mut scratch = [<$ty>::default(); FL_CHUNK_SIZE];
+                    let mut row_idx = 0usize;
+                    unpack_primitive_chunks(&sliced, &mut scratch, ctx, |chunk| {
+                        if all_valid {
+                            for &v in chunk {
+                                out_vals.push(($conv)(v));
+                            }
+                        } else {
+                            for &v in chunk {
+                                if validity.value(off + row_idx) {
+                                    out_vals.push(($conv)(v));
+                                    out_valid.push(1);
+                                } else {
+                                    out_vals.push(0);
+                                    out_valid.push(0);
+                                    any_null = true;
+                                }
+                                row_idx += 1;
+                            }
+                        }
+                    })
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+                }};
+            }
+            let handled = match sliced.dtype() {
+                DType::Primitive(PType::I8, _) => unpack_i64!(i8, i64::from),
+                DType::Primitive(PType::I16, _) => unpack_i64!(i16, i64::from),
+                DType::Primitive(PType::I32, _) => unpack_i64!(i32, i64::from),
+                DType::Primitive(PType::I64, _) => unpack_i64!(i64, |v: i64| v),
+                DType::Primitive(PType::U8, _) => unpack_i64!(u8, i64::from),
+                DType::Primitive(PType::U16, _) => unpack_i64!(u16, i64::from),
+                DType::Primitive(PType::U32, _) => unpack_i64!(u32, i64::from),
+                DType::Primitive(PType::U64, _) => unpack_i64!(u64, u64::cast_signed),
+                _ => false,
+            };
+            if handled {
+                Ok(any_null)
+            } else {
+                let prim = sliced
+                    .execute::<PrimitiveArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                if all_valid {
+                    for r in 0..len {
+                        out_vals.push(i64::read_prim(&prim, r).unwrap_or(0));
+                    }
+                    Ok(false)
+                } else {
+                    for r in 0..len {
+                        if validity.value(off + r) {
+                            out_vals.push(i64::read_prim(&prim, r).unwrap_or(0));
+                            out_valid.push(1);
+                        } else {
+                            out_vals.push(0);
+                            out_valid.push(0);
+                            any_null = true;
+                        }
+                    }
+                    Ok(any_null)
                 }
             }
         }
@@ -1120,6 +1226,44 @@ fn resolve_typed_prim_segment<T: ScalarSegmentCodec>(
                 Ok(any_null)
             }
         }
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            let off = *offset;
+            let sliced = if off == 0 && len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(off..off + len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            let prim = sliced
+                .execute::<PrimitiveArray>(ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            if validity.all_true() {
+                for r in 0..len {
+                    out_vals.push(T::read_prim(&prim, r).unwrap_or(T::ZERO));
+                }
+                Ok(false)
+            } else {
+                out_valid.reserve(len);
+                let mut any_null = false;
+                for r in 0..len {
+                    if validity.value(off + r) {
+                        out_vals.push(T::read_prim(&prim, r).unwrap_or(T::ZERO));
+                        out_valid.push(1);
+                    } else {
+                        out_vals.push(T::ZERO);
+                        out_valid.push(0);
+                        any_null = true;
+                    }
+                }
+                Ok(any_null)
+            }
+        }
         VortexColumn::Dict {
             codes,
             codes_validity,
@@ -1276,6 +1420,9 @@ pub(crate) fn resolve_valid_segment(
     out_valid.reserve(len);
     match col {
         VortexColumn::Primitive {
+            validity, offset, ..
+        }
+        | VortexColumn::PackedPrimitive {
             validity, offset, ..
         } => {
             let off = *offset;

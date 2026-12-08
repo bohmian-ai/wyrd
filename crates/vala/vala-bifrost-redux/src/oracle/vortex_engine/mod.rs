@@ -231,6 +231,35 @@ impl VortexAggregateExec {
         &self.spec.file_scan_config
     }
 
+    /// Returns the underlying [`VortexSource`] for physical-plan cache
+    /// inspection and in-memory rebinding.
+    #[inline]
+    pub(crate) fn vortex_source(&self) -> &VortexSource {
+        self.spec.vortex_source.as_ref()
+    }
+
+    /// Returns the operator's physical key layout is empty (single-batch scalar aggregate).
+    #[inline]
+    pub(crate) fn is_scalar_aggregate(&self) -> bool {
+        matches!(self.spec.layout, KeyLayout::Empty)
+    }
+
+    /// Rebinds this fused operator for a fresh query execution with a newly
+    /// bound tenant [`VortexSource`], fresh metrics, and an empty ingest cell.
+    #[must_use]
+    pub(crate) fn rebind_vortex_source(&self, bound: Arc<VortexSource>) -> Arc<Self> {
+        let mut spec = (*self.spec).clone();
+        spec.file_scan_config.file_source =
+            Arc::clone(&bound) as Arc<dyn datafusion::datasource::physical_plan::FileSource>;
+        spec.vortex_source = bound;
+        Arc::new(Self {
+            spec: Arc::new(spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            ingest: Arc::new(OnceCell::new()),
+        })
+    }
+
     /// Executes the ingest stage once across `W = target_partitions` work-stealing workers.
     async fn run_ingest(
         spec: Arc<VortexAggregateSpec>,

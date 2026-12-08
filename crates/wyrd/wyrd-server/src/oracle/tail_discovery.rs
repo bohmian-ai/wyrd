@@ -286,6 +286,27 @@ impl RegistryTailStreamDiscovery {
 
 #[async_trait::async_trait]
 impl TailStreamDiscovery for RegistryTailStreamDiscovery {
+    fn has_no_active_routes_fast(&self, scribes: &[OracleQueryParticipant]) -> bool {
+        #[cfg(feature = "test-support")]
+        if self.unavailable.load(Ordering::Acquire) || STALE_LISTINGS.load(Ordering::Acquire) > 0 {
+            return false;
+        }
+        if scribes.is_empty() {
+            return true;
+        }
+        if self.tls.is_none()
+            && let Some(local) = &self.local
+            && local.has_no_live_data_fast()
+            && scribes.iter().all(|scribe| {
+                scribe.node_id.as_uuid() == local.stream().node_id.as_uuid()
+                    && i64::try_from(scribe.fencing_token).ok()
+                        == Some(local.stream().writer_epoch.as_i64())
+            })
+        {
+            return true;
+        }
+        false
+    }
     /// Captures every frozen Scribe concurrently and returns the routes of
     /// those captures.
     ///

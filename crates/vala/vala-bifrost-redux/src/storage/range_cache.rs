@@ -6,18 +6,20 @@ use std::fmt::Write as _;
 use std::hash::{Hash as _, Hasher as _};
 #[cfg(test)]
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::{Bytes, BytesMut};
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use lru::LruCache;
 #[cfg(test)]
 use object_store::path::Path;
 use vortex::array::arrays::bool::BoolArrayExt as _;
 use vortex::array::arrays::dict::DictArrayExt as _;
 use vortex::array::arrays::runend::RunEndArrayExt as _;
-use vortex::array::arrays::{Bool, Constant, Dict, Masked, Primitive, RunEnd, Slice};
+use vortex::array::arrays::{
+    Bool, Constant, Dict, Masked, Primitive, RunEnd, Slice, VarBin, VarBinView, VarBinViewArray,
+};
 use vortex::array::buffer::BufferHandle;
 use vortex::array::validity::Validity;
 use vortex::array::vtable::VTable;
@@ -28,6 +30,7 @@ use vortex::encodings::elias_fano::{EliasFano, EliasFanoArrayExt as _};
 use vortex::encodings::fastlanes::{
     BitPacked, BitPackedArrayExt as _, Delta, DeltaArrayExt as _, FoR, FoRArrayExt as _, RLE,
 };
+use vortex::encodings::fsst::FSST;
 use vortex::encodings::sequence::Sequence;
 use vortex::encodings::sparse::{Sparse, SparseExt as _};
 use vortex::encodings::zigzag::ZigZag;
@@ -35,6 +38,8 @@ use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::oracle::vortex_engine::german_str::CompressedOnPairDict;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
+use crate::storage::file_cache::{FlatDict, FlatDictKey, ImmutableFileCache, ObjectIdentity};
+use wyrd_spec::DataTenantId;
 
 /// Maximum single byte range or Vortex segment admitted to [`RangeCache`] (`32 MiB`).
 ///
@@ -133,6 +138,22 @@ pub(crate) struct StorageOrigin {
     pub(crate) base_len: usize,
 }
 
+/// Stable tenant-scoped identity of one immutable warehouse Vortex segment.
+///
+/// Keying decoded dictionaries and segments by `(tenant_id, object, segment_id)`
+/// avoids recursive array-tree hashing and enables caching of any Layer-1
+/// unwrapped encoding (including `Pco`, `Zstd`, `FSST`, and `OnPair`) with
+/// strict tenant isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct SegmentIdentity {
+    /// Owning tenant isolating every cache lookup.
+    pub(crate) tenant_id: DataTenantId,
+    /// Immutable warehouse object identity (32-byte BLAKE3 digest).
+    pub(crate) object: ObjectIdentity,
+    /// Vortex segment identifier within `object`.
+    pub(crate) segment_id: u32,
+}
+
 /// Underlying byte storage held by a [`SegmentExternalOwner`].
 enum SegmentExternalBacking {
     /// Shared bytes served from [`RangeCache`].
@@ -142,7 +163,7 @@ enum SegmentExternalBacking {
 }
 
 /// External [`ByteBuffer`] owner pairing immutable segment bytes with their
-/// warehouse [`StorageOrigin`].
+/// warehouse [`StorageOrigin`] and optional stable [`SegmentIdentity`].
 ///
 /// Attached via [`ByteBuffer::from_external_owner`] so zero-copy clones,
 /// slices, and typed Vortex buffer conversions preserve exact storage
@@ -152,6 +173,9 @@ pub(crate) struct SegmentExternalOwner {
     backing: SegmentExternalBacking,
     /// Immutable warehouse provenance of `backing`.
     origin: StorageOrigin,
+    /// Optional stable `(DataTenantId, ObjectIdentity, SegmentId)` identity
+    /// for O(1) cache keying without recursive array-tree hashing.
+    identity: Option<SegmentIdentity>,
 }
 
 impl SegmentExternalOwner {
@@ -161,6 +185,22 @@ impl SegmentExternalOwner {
         Self {
             backing: SegmentExternalBacking::Bytes(bytes),
             origin,
+            identity: None,
+        }
+    }
+
+    /// Wraps a cached [`Bytes`] segment with its warehouse [`StorageOrigin`]
+    /// and stable [`SegmentIdentity`].
+    #[must_use]
+    pub(crate) const fn from_bytes_with_identity(
+        bytes: Bytes,
+        origin: StorageOrigin,
+        identity: SegmentIdentity,
+    ) -> Self {
+        Self {
+            backing: SegmentExternalBacking::Bytes(bytes),
+            origin,
+            identity: Some(identity),
         }
     }
 
@@ -170,6 +210,22 @@ impl SegmentExternalOwner {
         Self {
             backing: SegmentExternalBacking::ByteBuffer(buffer),
             origin,
+            identity: None,
+        }
+    }
+
+    /// Wraps a host [`ByteBuffer`] with its warehouse [`StorageOrigin`] and
+    /// stable [`SegmentIdentity`].
+    #[must_use]
+    pub(crate) const fn from_byte_buffer_with_identity(
+        buffer: ByteBuffer,
+        origin: StorageOrigin,
+        identity: SegmentIdentity,
+    ) -> Self {
+        Self {
+            backing: SegmentExternalBacking::ByteBuffer(buffer),
+            origin,
+            identity: Some(identity),
         }
     }
 }
@@ -188,6 +244,20 @@ impl AsRef<[u8]> for SegmentExternalOwner {
 /// Resolved warehouse provenance `(path_hash, file_offset)` for one host
 /// buffer slice.
 pub(crate) type SegmentOrigin = ([u8; 32], u64);
+
+/// Derives the exact `(SegmentIdentity, relative_offset)` of `buf` in O(1)
+/// when `buf` is backed by a [`SegmentExternalOwner`] carrying a
+/// [`SegmentIdentity`].
+#[must_use]
+pub(crate) fn buffer_segment_identity(buf: &ByteBuffer) -> Option<(SegmentIdentity, u64)> {
+    let owner = buf.external_owner::<SegmentExternalOwner>()?;
+    let identity = owner.identity?;
+    let rel = buf.as_ptr().addr().checked_sub(owner.origin.base_ptr)?;
+    if rel.checked_add(buf.len())? > owner.origin.base_len {
+        return None;
+    }
+    Some((identity, u64::try_from(rel).ok()?))
+}
 
 /// Derives the exact `(path_hash, file_offset)` of `buf` in O(1) when `buf` is
 /// backed by a [`SegmentExternalOwner`].
@@ -883,12 +953,14 @@ impl std::fmt::Debug for RangeCache {
     }
 }
 
-/// Default upper bound for [`DecodedOnPairCache`] (`3 GiB` on 32+ GiB pods).
+/// Default upper bound for [`DecodedOnPairCache`] (`4.5 GiB` on large pods).
 ///
-/// Actual cache ceiling is `min(data_cache_bytes, MAX_DECODED_ONPAIR_CACHE_BYTES)`
-/// so smaller pods scale proportionally and every cached entry is dynamically
+/// Actual cache ceiling is `min(managed_memory_bytes / 6, MAX_DECODED_ONPAIR_CACHE_BYTES)`
+/// (when `data_cache_bytes > 0`) so a 32 GiB pod (`managed = 31 GiB`) reaches the
+/// full `4.5 GiB` ceiling without being clamped by `data_cache_bytes` (`3.875 GiB`),
+/// smaller pods scale proportionally, and every cached entry stays dynamically
 /// charged to [`OracleMetadataResources`].
-pub(crate) const MAX_DECODED_ONPAIR_CACHE_BYTES: usize = 3 * 1024 * 1024 * 1024;
+pub(crate) const MAX_DECODED_ONPAIR_CACHE_BYTES: usize = 9 * 512 * 1024 * 1024;
 
 /// Number of independent LRU shards in [`DecodedOnPairCache`] to eliminate lock
 /// contention across parallel scan/ingest workers.
@@ -900,31 +972,302 @@ const MAX_ONPAIR_KEY_NODES: usize = 64;
 /// Maximum host buffer handles hashed by one [`DecodedOnPairKey`].
 const MAX_ONPAIR_KEY_BUFFERS: usize = 32;
 
-/// Content-addressed 32-byte BLAKE3 key identifying an immutable host-resident
-/// `OnPair` Vortex array across distinct buffer allocations.
-///
-/// Hashes the canonical tree structure, audited encoding metadata, and exact
-/// raw bytes of the children read by [`CompressedOnPairDict::try_new`]
-/// (`dict_bytes`, `dict_offsets`, `codes`, `codes_offsets`, and optional
-/// `validity`), skipping unused `uncompressed_lengths` (slot 3). Zero heap
-/// allocations and zero retained source buffer pins.
+/// Explicit representation discriminator stored in [`DecodedOnPairKey`] so
+/// compressed [`CompressedOnPairDict`] entries and canonical decoded
+/// [`VarBinViewArray`] entries for the same source array never collide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct DecodedOnPairKey([u8; 32]);
+#[repr(u8)]
+enum DecodedDictRepr {
+    /// Unpacked compressed [`CompressedOnPairDict`] (for token-domain `OnPair`
+    /// evaluation such as `Q28` `Referer` prefix extraction, `LIKE`, and
+    /// `SingleCompressed`).
+    Compressed = 1,
+    /// Canonical decoded [`VarBinViewArray`] (for heterogeneous `OnPair`/`FSST`
+    /// dictionaries in `GROUP BY`, `COUNT(DISTINCT)`, and `MIN`/`MAX`).
+    Decoded = 2,
+}
+
+/// Content- and storage-provenance-addressed key identifying an immutable
+/// host-resident string dictionary array and its cached representation.
+///
+/// The 32-byte BLAKE3 digest encodes the canonical tree structure, audited
+/// encoding metadata, and either O(1) tenant-isolated warehouse [`StorageOrigin`]
+/// `(path_hash, file_offset, len)` or raw buffer bytes. Pairing the digest with
+/// [`DecodedDictRepr`] guarantees compressed and decoded entries never collide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DecodedOnPairKey {
+    /// 32-byte BLAKE3 digest over the source Vortex array's identity.
+    digest: [u8; 32],
+    /// Explicit representation discriminator (`Compressed = 1`, `Decoded = 2`).
+    repr: DecodedDictRepr,
+}
 
 /// Estimated per-entry `LruCache` node overhead (linked-list pointers + map bucket).
 const LRU_NODE_OVERHEAD_BYTES: usize = 64;
 
-/// Cache-owned structural overhead (excluding `CompressedOnPairDict::allocated_bytes`)
-/// for one [`DecodedOnPairEntry`].
+/// Cache-owned structural overhead (excluding payload bytes) for one
+/// [`DecodedOnPairEntry`].
 const ENTRY_STRUCTURAL_BYTES: usize =
     size_of::<DecodedOnPairKey>() + size_of::<DecodedOnPairEntry>() + LRU_NODE_OVERHEAD_BYTES;
 
-/// One cached unpacked [`CompressedOnPairDict`] entry inside a [`DecodedOnPairShard`].
-struct DecodedOnPairEntry {
+/// Records a retained host allocation span `(ptr, size)` into `seen_allocs`,
+/// deduplicating identical or subsumed spans so shared backing buffers or
+/// overlapping slices are neither double-counted nor undercounted.
+fn record_retained_span(seen_allocs: &mut Vec<(usize, usize)>, ptr: usize, size: usize) {
+    if size == 0 {
+        return;
+    }
+    let end = ptr.saturating_add(size);
+    for &(existing_ptr, existing_size) in seen_allocs.iter() {
+        let existing_end = existing_ptr.saturating_add(existing_size);
+        if existing_ptr <= ptr && end <= existing_end {
+            return;
+        }
+    }
+    seen_allocs.retain(|&(existing_ptr, existing_size)| {
+        let existing_end = existing_ptr.saturating_add(existing_size);
+        !(ptr <= existing_ptr && existing_end <= end)
+    });
+    seen_allocs.push((ptr, size));
+}
+
+/// Compacts a host [`ByteBuffer`] into a tight allocation of exact known size
+/// (unless it is backed by a [`SegmentExternalOwner`], which stays zero-copy
+/// with its full `(base_ptr, base_len)` recorded), recording its exact retained
+/// backing span into `seen_allocs`.
+///
+/// Compacting non-segment host buffers drops hidden parent slices, nonzero
+/// slice prefixes, shared-buffer retention, and decoder trailing padding so the
+/// recorded byte count is guaranteed to equal actual retained host memory.
+fn compact_and_record_byte_buffer(
+    buf: ByteBuffer,
+    seen_allocs: &mut Vec<(usize, usize)>,
+) -> ByteBuffer {
+    if let Some(owner) = buf.external_owner::<SegmentExternalOwner>() {
+        record_retained_span(seen_allocs, owner.origin.base_ptr, owner.origin.base_len);
+        return buf;
+    }
+    let alignment = buf.alignment();
+    if buf.is_empty() {
+        return ByteBuffer::empty_aligned(alignment);
+    }
+    let mut mut_buf = vortex::buffer::ByteBufferMut::with_capacity_aligned(buf.len(), alignment);
+    mut_buf.extend_from_slice(buf.as_slice());
+    let ptr = mut_buf.as_ptr().addr();
+    let cap = mut_buf.capacity();
+    let compacted = mut_buf.freeze();
+    record_retained_span(seen_allocs, ptr, cap);
+    compacted
+}
+
+/// Compacts and measures one [`BufferHandle`], returning the resulting handle
+/// and any non-host byte count.
+fn compact_and_record_buffer_handle(
+    handle: BufferHandle,
+    seen_allocs: &mut Vec<(usize, usize)>,
+) -> (BufferHandle, usize) {
+    if !handle.is_on_host() {
+        let len = handle.len();
+        return (handle, len);
+    }
+    let compacted = compact_and_record_byte_buffer(handle.unwrap_host(), seen_allocs);
+    (BufferHandle::new_host(compacted), 0)
+}
+
+/// Compacts non-segment host buffers of `values` into tight allocations of
+/// exact known size and measures the full retained backing-allocation memory in
+/// bytes.
+///
+/// Accounts for:
+/// - `views` backing allocation (compacted to exact tight size, or full
+///   [`SegmentExternalOwner`] backing when segment-backed);
+/// - every deduplicated data payload buffer's exact retained allocation (plus
+///   the `Arc<[BufferHandle]>` handle slice);
+/// - validity buffer backing allocation when present (compacted when not
+///   segment-backed); and
+/// - fixed [`VarBinViewArray`] struct overhead.
+#[must_use]
+pub(crate) fn measure_varbinview_retained_bytes(
+    values: VarBinViewArray,
+) -> (VarBinViewArray, usize) {
+    let row_count = values.len();
+    let mut parts = values.into_data_parts();
+    let mut seen_allocs: Vec<(usize, usize)> = Vec::with_capacity(parts.buffers.len() + 2);
+    let (views, mut non_host_bytes) =
+        compact_and_record_buffer_handle(parts.views, &mut seen_allocs);
+    parts.views = views;
+
+    let handle_slice_bytes = parts
+        .buffers
+        .len()
+        .saturating_mul(size_of::<BufferHandle>());
+    if let Some(slice) = Arc::get_mut(&mut parts.buffers) {
+        for handle in slice.iter_mut() {
+            let placeholder = BufferHandle::new_host(ByteBuffer::empty());
+            let owned = std::mem::replace(handle, placeholder);
+            let (compacted, non_host) = compact_and_record_buffer_handle(owned, &mut seen_allocs);
+            *handle = compacted;
+            non_host_bytes = non_host_bytes.saturating_add(non_host);
+        }
+    } else {
+        let mut compacted_handles = Vec::with_capacity(parts.buffers.len());
+        for handle in parts.buffers.iter() {
+            let (compacted, non_host) =
+                compact_and_record_buffer_handle(handle.clone(), &mut seen_allocs);
+            compacted_handles.push(compacted);
+            non_host_bytes = non_host_bytes.saturating_add(non_host);
+        }
+        parts.buffers = Arc::from(compacted_handles);
+    }
+
+    let extra_validity_bytes = match parts.validity {
+        Validity::NonNullable | Validity::AllValid | Validity::AllInvalid => 0,
+        Validity::Array(arr) => {
+            if let Some(bool_arr) = arr.as_opt::<Bool>() {
+                let (bit_offset, bit_len, raw_buf) = bool_arr.to_bit_buffer().into_inner();
+                let compacted_buf = compact_and_record_byte_buffer(raw_buf, &mut seen_allocs);
+                let compacted_bits =
+                    vortex::buffer::BitBuffer::new_with_offset(compacted_buf, bit_len, bit_offset);
+                let rebuilt_bool =
+                    vortex::array::arrays::BoolArray::new(compacted_bits, Validity::NonNullable);
+                parts.validity =
+                    Validity::Array(vortex::array::IntoArray::into_array(rebuilt_bool));
+                0
+            } else {
+                let min_bitmap = row_count.div_ceil(8);
+                let bytes = usize::try_from(arr.nbytes())
+                    .unwrap_or(min_bitmap)
+                    .max(min_bitmap);
+                parts.validity = Validity::Array(arr);
+                bytes
+            }
+        }
+    };
+
+    let host_bytes: usize = seen_allocs
+        .iter()
+        .map(|&(_, size)| size)
+        .fold(0usize, usize::saturating_add);
+    let total = size_of::<VarBinViewArray>()
+        .saturating_add(host_bytes)
+        .saturating_add(non_host_bytes)
+        .saturating_add(handle_slice_bytes)
+        .saturating_add(extra_validity_bytes);
+
+    let rebuilt =
+        VarBinViewArray::new_handle(parts.views, parts.buffers, parts.dtype, parts.validity);
+    (rebuilt, total)
+}
+
+/// Owned, immutable canonical decoded [`VarBinViewArray`] paired with its full
+/// retained-memory byte size and optional [`DecodedOnPairCache`]
+/// [`MetadataReservation`].
+///
+/// Mirrors [`CompressedOnPairDict`] ownership: when cached in
+/// [`DecodedOnPairCache`], the single [`MetadataReservation`] lives inside the
+/// `Arc<CachedDecodedVarBinView>` so it stays charged on
+/// [`OracleMetadataResources`] for as long as the cache OR any active query
+/// holds a clone (even after LRU eviction), and releases automatically on final
+/// drop without double-charging query memory pools.
+pub(crate) struct CachedDecodedVarBinView {
+    /// Canonical decoded string dictionary.
+    array: VarBinViewArray,
+    /// Full retained backing-allocation bytes of [`Self::array`].
+    retained_bytes: usize,
+    /// Optional Oracle metadata-memory reservation owned by this `Arc`.
+    cache_reservation: Option<MetadataReservation>,
+}
+
+impl CachedDecodedVarBinView {
+    /// Wraps an uncached [`VarBinViewArray`], measuring its full retained
+    /// backing-allocation bytes.
+    #[must_use]
+    pub(crate) fn new_uncached(array: VarBinViewArray) -> Self {
+        let (array, retained_bytes) = measure_varbinview_retained_bytes(array);
+        Self {
+            array,
+            retained_bytes,
+            cache_reservation: None,
+        }
+    }
+
+    /// Wraps an uncached [`VarBinViewArray`] with an explicit byte estimate
+    /// (used only by unit tests exercising custom decode closures).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn new_uncached_with_bytes(
+        array: VarBinViewArray,
+        retained_bytes: usize,
+    ) -> Self {
+        Self {
+            array,
+            retained_bytes,
+            cache_reservation: None,
+        }
+    }
+
+    /// Wraps a measured [`VarBinViewArray`] with an optional cache reservation.
+    #[must_use]
+    const fn with_reservation(
+        array: VarBinViewArray,
+        retained_bytes: usize,
+        cache_reservation: Option<MetadataReservation>,
+    ) -> Self {
+        Self {
+            array,
+            retained_bytes,
+            cache_reservation,
+        }
+    }
+
+    /// Returns the underlying canonical decoded [`VarBinViewArray`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn array(&self) -> &VarBinViewArray {
+        &self.array
+    }
+
+    /// Returns the full retained backing-allocation bytes of [`Self::array`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// Returns `true` when this decoded dictionary is already charged against
+    /// the node-wide [`OracleMetadataResources`] ledger via [`DecodedOnPairCache`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_cache_charged(&self) -> bool {
+        self.cache_reservation.is_some()
+    }
+}
+
+impl std::ops::Deref for CachedDecodedVarBinView {
+    type Target = VarBinViewArray;
+
+    /// Borrows the underlying canonical decoded [`VarBinViewArray`].
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.array
+    }
+}
+
+/// Cached dictionary payload stored inside a [`DecodedOnPairEntry`].
+enum CachedDictValue {
     /// Shared immutable zero-copy unpacked `OnPair` dictionary (carrying its
     /// own [`MetadataReservation`] until the final `Arc` drops).
-    dict: Arc<CompressedOnPairDict>,
-    /// Exact retained byte charge (`dict.allocated_bytes() + ENTRY_STRUCTURAL_BYTES`)
+    Compressed(Arc<CompressedOnPairDict>),
+    /// Shared immutable canonical decoded [`VarBinViewArray`] (carrying its
+    /// own [`MetadataReservation`] until the final `Arc` drops).
+    Decoded(Arc<CachedDecodedVarBinView>),
+}
+
+/// One cached dictionary entry inside a [`DecodedOnPairShard`].
+struct DecodedOnPairEntry {
+    /// Cached compressed or decoded dictionary payload.
+    value: CachedDictValue,
+    /// Exact retained byte charge (`payload_bytes + ENTRY_STRUCTURAL_BYTES`)
     /// accounted against the owning shard's byte ceiling.
     charged_bytes: usize,
     /// Optional Oracle memory-root reservation for this cache entry's structural
@@ -940,15 +1283,33 @@ struct DecodedOnPairShard {
     bytes: usize,
 }
 
-/// Bounded, sharded, ledger-charged LRU cache of immutable unpacked
-/// [`CompressedOnPairDict`] segments.
+/// Snapshot of [`DecodedOnPairCache`] hit, miss, and eviction counters.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedOnPairCacheStats {
+    /// Hits for [`DecodedDictRepr::Compressed`] lookups.
+    pub(crate) compressed_hits: u64,
+    /// Misses for [`DecodedDictRepr::Compressed`] lookups.
+    pub(crate) compressed_misses: u64,
+    /// Hits for [`DecodedDictRepr::Decoded`] lookups.
+    pub(crate) decoded_hits: u64,
+    /// Misses for [`DecodedDictRepr::Decoded`] lookups.
+    pub(crate) decoded_misses: u64,
+    /// Total LRU evictions across all shards.
+    pub(crate) evictions: u64,
+}
+
+/// Bounded, sharded, ledger-charged LRU cache of immutable string dictionaries
+/// in both unpacked compressed ([`CompressedOnPairDict`]) and canonical decoded
+/// ([`VarBinViewArray`]) representations.
 ///
-/// Eliminates repeated FastLanes BitPacked `u16` code and `u32` offset unpacks
-/// across cold and hot queries by content-addressing each `OnPair` array with a
-/// stack-allocated BLAKE3 digest over its used subtrees (zero heap allocation,
-/// zero source-buffer pinning, independent per-shard LRU eviction).
+/// Eliminates repeated FastLanes BitPacked unpacks and `OnPair`/`FSST`
+/// dictionary decompressions across cold and hot queries by keying each source
+/// array on its tenant-isolated warehouse [`StorageOrigin`] (falling back to
+/// BLAKE3 content hashing for synthetic buffers) paired with an explicit
+/// [`DecodedDictRepr`] discriminator.
 pub(crate) struct DecodedOnPairCache {
-    /// Independent LRU shards indexed by `key.0[0] & (SHARDS - 1)`.
+    /// Independent LRU shards indexed by `(key.digest[0] ^ key.repr as u8) & (SHARDS - 1)`.
     shards: [Mutex<DecodedOnPairShard>; DECODED_ONPAIR_SHARDS],
     /// Configured global byte ceiling across all shards combined.
     limit_bytes: usize,
@@ -958,6 +1319,19 @@ pub(crate) struct DecodedOnPairCache {
     total_bytes: AtomicUsize,
     /// Optional Oracle metadata-memory root charging every cached entry.
     resources: Option<OracleMetadataResources>,
+    /// Optional unified [`ImmutableFileCache`] receiving contiguous [`FlatDict`]
+    /// entries for tenant-scoped warehouse dictionaries.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Total hits for compressed `OnPair` dictionary lookups.
+    compressed_hits: AtomicU64,
+    /// Total misses for compressed `OnPair` dictionary lookups.
+    compressed_misses: AtomicU64,
+    /// Total hits for canonical decoded `VarBinViewArray` dictionary lookups.
+    decoded_hits: AtomicU64,
+    /// Total misses for canonical decoded `VarBinViewArray` dictionary lookups.
+    decoded_misses: AtomicU64,
+    /// Total LRU evictions across all shards.
+    evictions: AtomicU64,
 }
 
 impl DecodedOnPairCache {
@@ -982,7 +1356,32 @@ impl DecodedOnPairCache {
             shard_limit,
             total_bytes: AtomicUsize::new(0),
             resources,
+            immutable_file_cache: None,
+            compressed_hits: AtomicU64::new(0),
+            compressed_misses: AtomicU64::new(0),
+            decoded_hits: AtomicU64::new(0),
+            decoded_misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the node-wide [`ImmutableFileCache`] so decoded warehouse
+    /// string dictionaries also populate the tenant-isolated [`FlatDict`]
+    /// namespace.
+    #[must_use]
+    pub(crate) fn with_immutable_file_cache(
+        mut self,
+        immutable_file_cache: Arc<ImmutableFileCache>,
+    ) -> Self {
+        self.immutable_file_cache = Some(immutable_file_cache);
+        self
+    }
+
+    /// Returns the configured global byte ceiling across all shards combined.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn limit_bytes(&self) -> usize {
+        self.limit_bytes
     }
 
     /// Returns the total retained bytes currently cached across all shards.
@@ -1002,7 +1401,20 @@ impl DecodedOnPairCache {
             .sum()
     }
 
-    /// Drops every cached unpacked `OnPair` entry and releases all associated
+    /// Returns a snapshot of atomic hit, miss, and eviction counters.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn stats(&self) -> DecodedOnPairCacheStats {
+        DecodedOnPairCacheStats {
+            compressed_hits: self.compressed_hits.load(AtomicOrdering::Relaxed),
+            compressed_misses: self.compressed_misses.load(AtomicOrdering::Relaxed),
+            decoded_hits: self.decoded_hits.load(AtomicOrdering::Relaxed),
+            decoded_misses: self.decoded_misses.load(AtomicOrdering::Relaxed),
+            evictions: self.evictions.load(AtomicOrdering::Relaxed),
+        }
+    }
+
+    /// Drops every cached dictionary entry and releases all associated
     /// memory-ledger reservations.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn clear(&self) {
@@ -1017,18 +1429,56 @@ impl DecodedOnPairCache {
         }
     }
 
-    /// Computes the shard index for `key` directly from its uniform BLAKE3 digest.
+    /// Computes the shard index for `key` directly from its uniform BLAKE3 digest
+    /// and representation tag.
     #[inline]
     fn shard_index(key: DecodedOnPairKey) -> usize {
-        usize::from(key.0[0]) & (DECODED_ONPAIR_SHARDS - 1)
+        usize::from(key.digest[0] ^ (key.repr as u8)) & (DECODED_ONPAIR_SHARDS - 1)
     }
 
-    /// Looks up `key` in its owning shard, promoting its LRU recency on hit.
-    fn get(&self, key: DecodedOnPairKey) -> Option<Arc<CompressedOnPairDict>> {
+    /// Looks up a compressed `OnPair` entry in its owning shard, promoting its
+    /// LRU recency on hit.
+    fn get_compressed(&self, key: DecodedOnPairKey) -> Option<Arc<CompressedOnPairDict>> {
         let idx = Self::shard_index(key);
         let mut guard = self.shards[idx].lock().ok()?;
         let entry = guard.lru.get(&key)?;
-        Some(Arc::clone(&entry.dict))
+        match &entry.value {
+            CachedDictValue::Compressed(dict) => Some(Arc::clone(dict)),
+            CachedDictValue::Decoded { .. } => None,
+        }
+    }
+
+    /// Looks up a canonical decoded [`CachedDecodedVarBinView`] entry in its
+    /// owning shard, promoting its LRU recency on hit.
+    fn get_decoded(&self, key: DecodedOnPairKey) -> Option<Arc<CachedDecodedVarBinView>> {
+        let idx = Self::shard_index(key);
+        let mut guard = self.shards[idx].lock().ok()?;
+        let entry = guard.lru.get(&key)?;
+        match &entry.value {
+            CachedDictValue::Decoded(decoded) => Some(Arc::clone(decoded)),
+            CachedDictValue::Compressed(_) => None,
+        }
+    }
+
+    /// Fast O(1) non-mutating check for whether a canonical decoded
+    /// [`VarBinViewArray`] entry for `source` is already resident in the cache.
+    ///
+    /// Allows [`crate::oracle::vortex_engine::german_str::SharedBorrowedDictRegistry`]
+    /// to skip speculative compressed registration and avoid retroactive
+    /// `redecode_dirty_workers` passes on hot heterogeneous queries.
+    #[must_use]
+    pub(crate) fn peek_decoded(&self, source: &VortexArrayRef) -> bool {
+        if self.shard_limit == 0 {
+            return false;
+        }
+        let Some(key) = extract_decoded_dict_key(source) else {
+            return false;
+        };
+        let idx = Self::shard_index(key);
+        let Ok(guard) = self.shards[idx].lock() else {
+            return false;
+        };
+        guard.lru.contains(&key)
     }
 
     /// Evicts the single oldest LRU entry strictly within shard `idx`.
@@ -1041,6 +1491,8 @@ impl DecodedOnPairCache {
             guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
             self.total_bytes
                 .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+            self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+            metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
             return true;
         }
         false
@@ -1054,7 +1506,7 @@ impl DecodedOnPairCache {
     /// is attached directly to [`CompressedOnPairDict`] so it stays charged until
     /// the final `Arc` drops (even if evicted while a query still borrows it),
     /// while structural cache overhead is charged on [`DecodedOnPairEntry`].
-    fn insert_or_get(
+    fn insert_or_get_compressed(
         &self,
         key: DecodedOnPairKey,
         mut dict: CompressedOnPairDict,
@@ -1069,8 +1521,9 @@ impl DecodedOnPairCache {
         // Fast check before reserving metadata bytes in case a peer already inserted.
         if let Ok(mut guard) = self.shards[idx].lock()
             && let Some(existing) = guard.lru.get(&key)
+            && let CachedDictValue::Compressed(existing_dict) = &existing.value
         {
-            return Arc::clone(&existing.dict);
+            return Arc::clone(existing_dict);
         }
         let (dict_reservation, structural_reservation) = if let Some(resources) = &self.resources {
             let dict_res = loop {
@@ -1105,14 +1558,18 @@ impl DecodedOnPairCache {
         let Ok(mut guard) = self.shards[idx].lock() else {
             return arc;
         };
-        if let Some(existing) = guard.lru.get(&key) {
-            return Arc::clone(&existing.dict);
+        if let Some(existing) = guard.lru.get(&key)
+            && let CachedDictValue::Compressed(existing_dict) = &existing.value
+        {
+            return Arc::clone(existing_dict);
         }
         while guard.bytes.saturating_add(charged_bytes) > self.shard_limit {
             if let Some((_, evicted)) = guard.lru.pop_lru() {
                 guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
                 self.total_bytes
                     .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+                self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+                metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
             } else {
                 break;
             }
@@ -1120,7 +1577,112 @@ impl DecodedOnPairCache {
         guard.lru.put(
             key,
             DecodedOnPairEntry {
-                dict: Arc::clone(&arc),
+                value: CachedDictValue::Compressed(Arc::clone(&arc)),
+                charged_bytes,
+                _structural_reservation: structural_reservation,
+            },
+        );
+        guard.bytes = guard.bytes.saturating_add(charged_bytes);
+        self.total_bytes
+            .fetch_add(charged_bytes, AtomicOrdering::AcqRel);
+        arc
+    }
+
+    /// Inserts `(key, decoded)` into its owning shard if its full retained size
+    /// fits within `shard_limit` and the Oracle memory ledger, evicting strictly
+    /// within that shard's mutex and returning the canonical
+    /// `Arc<CachedDecodedVarBinView>`.
+    ///
+    /// When `resources` is configured, the payload [`MetadataReservation`] is
+    /// attached directly to [`CachedDecodedVarBinView`] so it stays charged
+    /// until the final `Arc` drops (even if evicted while a query still borrows
+    /// it), while structural cache overhead is charged on [`DecodedOnPairEntry`].
+    fn insert_or_get_decoded(
+        &self,
+        key: DecodedOnPairKey,
+        decoded: VarBinViewArray,
+        payload_bytes: usize,
+    ) -> Arc<CachedDecodedVarBinView> {
+        let structural_bytes = ENTRY_STRUCTURAL_BYTES;
+        let charged_bytes = payload_bytes.saturating_add(structural_bytes);
+        if self.shard_limit == 0 || payload_bytes == 0 || charged_bytes > self.shard_limit {
+            return Arc::new(CachedDecodedVarBinView::with_reservation(
+                decoded,
+                payload_bytes,
+                None,
+            ));
+        }
+        let idx = Self::shard_index(key);
+        // Fast check before reserving metadata bytes in case a peer already inserted.
+        if let Ok(mut guard) = self.shards[idx].lock()
+            && let Some(existing) = guard.lru.get(&key)
+            && let CachedDictValue::Decoded(existing_decoded) = &existing.value
+        {
+            return Arc::clone(existing_decoded);
+        }
+        let (payload_reservation, structural_reservation) = if let Some(resources) = &self.resources
+        {
+            let payload_res = loop {
+                match resources.try_reserve_metadata(payload_bytes) {
+                    Ok(res) => break res,
+                    Err(_) => {
+                        if !self.evict_one_in_shard(idx) {
+                            return Arc::new(CachedDecodedVarBinView::with_reservation(
+                                decoded,
+                                payload_bytes,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            };
+            let struct_res = loop {
+                match resources.try_reserve_metadata(structural_bytes) {
+                    Ok(res) => break res,
+                    Err(_) => {
+                        if !self.evict_one_in_shard(idx) {
+                            drop(payload_res);
+                            return Arc::new(CachedDecodedVarBinView::with_reservation(
+                                decoded,
+                                payload_bytes,
+                                None,
+                            ));
+                        }
+                    }
+                }
+            };
+            (Some(payload_res), Some(struct_res))
+        } else {
+            (None, None)
+        };
+        let arc = Arc::new(CachedDecodedVarBinView::with_reservation(
+            decoded,
+            payload_bytes,
+            payload_reservation,
+        ));
+        let Ok(mut guard) = self.shards[idx].lock() else {
+            return arc;
+        };
+        if let Some(existing) = guard.lru.get(&key)
+            && let CachedDictValue::Decoded(existing_decoded) = &existing.value
+        {
+            return Arc::clone(existing_decoded);
+        }
+        while guard.bytes.saturating_add(charged_bytes) > self.shard_limit {
+            if let Some((_, evicted)) = guard.lru.pop_lru() {
+                guard.bytes = guard.bytes.saturating_sub(evicted.charged_bytes);
+                self.total_bytes
+                    .fetch_sub(evicted.charged_bytes, AtomicOrdering::AcqRel);
+                self.evictions.fetch_add(1, AtomicOrdering::Relaxed);
+                metrics::counter!("bifrost_decoded_dict_cache_evictions_total").increment(1);
+            } else {
+                break;
+            }
+        }
+        guard.lru.put(
+            key,
+            DecodedOnPairEntry {
+                value: CachedDictValue::Decoded(Arc::clone(&arc)),
                 charged_bytes,
                 _structural_reservation: structural_reservation,
             },
@@ -1135,8 +1697,9 @@ impl DecodedOnPairCache {
     ///
     /// Returns `Ok(None)` when `source` is not an [`OnPair`] array. Host-resident
     /// `OnPair` arrays with audited child encodings are cached by their BLAKE3
-    /// content digest; non-host, unaudited, or oversized arrays bypass caching
-    /// and unpack directly.
+    /// content/storage-origin digest under [`DecodedDictRepr::Compressed`];
+    /// non-host, unaudited, or oversized arrays bypass caching and unpack
+    /// directly.
     ///
     /// # Errors
     ///
@@ -1155,22 +1718,102 @@ impl DecodedOnPairCache {
             None
         };
         if let Some(key) = key_opt
-            && let Some(hit) = self.get(key)
+            && let Some(hit) = self.get_compressed(key)
         {
+            self.compressed_hits.fetch_add(1, AtomicOrdering::Relaxed);
+            metrics::counter!("bifrost_decoded_dict_cache_hits_total", "repr" => "compressed")
+                .increment(1);
             return Ok(Some(hit));
         }
+        self.compressed_misses.fetch_add(1, AtomicOrdering::Relaxed);
+        metrics::counter!("bifrost_decoded_dict_cache_misses_total", "repr" => "compressed")
+            .increment(1);
         let Some(dict) = CompressedOnPairDict::try_new(source, ctx)? else {
             return Ok(None);
         };
         if let Some(key) = key_opt {
-            return Ok(Some(self.insert_or_get(key, dict)));
+            return Ok(Some(self.insert_or_get_compressed(key, dict)));
         }
         Ok(Some(Arc::new(dict)))
+    }
+
+    /// Looks up or decodes `source` into a [`CachedDecodedVarBinView`].
+    ///
+    /// Already-decoded [`VarBinView`] arrays are returned directly without
+    /// occupying cache space. Compressed `OnPair` and `FSST` dictionaries are
+    /// cached under [`DecodedDictRepr::Decoded`] ONLY when every non-empty
+    /// payload buffer carries tenant-isolated warehouse [`StorageOrigin`]
+    /// provenance; origin-free dictionaries bypass caching so distinct tenants
+    /// can never alias a cache entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex decoding to `VarBinViewArray` fails.
+    pub(crate) fn get_or_decode_varbinview(
+        &self,
+        source: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<Arc<CachedDecodedVarBinView>> {
+        if let Some(vbv) = source.as_opt::<VarBinView>() {
+            return Ok(Arc::new(CachedDecodedVarBinView::new_uncached(
+                vbv.into_owned(),
+            )));
+        }
+        let (key_opt, stable_identity) = if self.shard_limit > 0 {
+            if let Some((key, identity)) =
+                extract_stable_segment_dict_key(source, DecodedDictRepr::Decoded)
+            {
+                (Some(key), Some(identity))
+            } else {
+                (extract_decoded_dict_key(source), None)
+            }
+        } else {
+            (None, None)
+        };
+        if let Some(key) = key_opt
+            && let Some(hit) = self.get_decoded(key)
+        {
+            self.decoded_hits.fetch_add(1, AtomicOrdering::Relaxed);
+            metrics::counter!("bifrost_decoded_dict_cache_hits_total", "repr" => "decoded")
+                .increment(1);
+            return Ok(hit);
+        }
+        self.decoded_misses.fetch_add(1, AtomicOrdering::Relaxed);
+        metrics::counter!("bifrost_decoded_dict_cache_misses_total", "repr" => "decoded")
+            .increment(1);
+        let decoded = source
+            .clone()
+            .execute::<VarBinViewArray>(ctx)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?;
+        if let (Some(file_cache), Some(identity)) = (&self.immutable_file_cache, stable_identity) {
+            let flat_key = FlatDictKey {
+                tenant_id: identity.tenant_id,
+                object: identity.object,
+                col_id: 0,
+                dict_slice_id: identity.segment_id,
+            };
+            if file_cache.get_flat_dict(&flat_key).is_none()
+                && let Some(flat) = build_flat_dict_from_varbinview(&decoded)
+            {
+                let est = flat.retained_bytes();
+                let _ = file_cache.get_or_insert_flat_dict(flat_key, est, || Ok::<_, ()>(flat));
+            }
+        }
+        let (decoded, payload_bytes) = measure_varbinview_retained_bytes(decoded);
+        if let Some(key) = key_opt {
+            return Ok(self.insert_or_get_decoded(key, decoded, payload_bytes));
+        }
+        Ok(Arc::new(CachedDecodedVarBinView::with_reservation(
+            decoded,
+            payload_bytes,
+            None,
+        )))
     }
 }
 
 impl std::fmt::Debug for DecodedOnPairCache {
-    /// Shows the cache's byte usage and ceiling, never its dictionary contents.
+    /// Shows the cache's byte usage, ceiling, and telemetry counters, never its
+    /// dictionary contents.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("DecodedOnPairCache")
@@ -1180,6 +1823,23 @@ impl std::fmt::Debug for DecodedOnPairCache {
                 "total_bytes",
                 &self.total_bytes.load(AtomicOrdering::Relaxed),
             )
+            .field(
+                "compressed_hits",
+                &self.compressed_hits.load(AtomicOrdering::Relaxed),
+            )
+            .field(
+                "compressed_misses",
+                &self.compressed_misses.load(AtomicOrdering::Relaxed),
+            )
+            .field(
+                "decoded_hits",
+                &self.decoded_hits.load(AtomicOrdering::Relaxed),
+            )
+            .field(
+                "decoded_misses",
+                &self.decoded_misses.load(AtomicOrdering::Relaxed),
+            )
+            .field("evictions", &self.evictions.load(AtomicOrdering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -1254,12 +1914,20 @@ impl std::fmt::Display for NodeMetaDisplay<'_> {
 ///
 /// When `buf` is non-empty and carries warehouse [`StorageOrigin`] provenance,
 /// hashes only its 48-byte `(path_hash, file_offset, len)` identity in O(1)
-/// without scanning raw buffer bytes. Otherwise falls back to length-framed
-/// BLAKE3 content hashing over `buf.as_slice()`.
+/// without scanning raw buffer bytes. When `require_origin` is `true`, any
+/// non-empty buffer lacking [`StorageOrigin`] returns `false` so origin-free
+/// dictionaries bypass caching and preserve structural tenant isolation.
+/// Otherwise falls back to length-framed BLAKE3 content hashing over
+/// `buf.as_slice()`.
 ///
 /// Returns `false` if `buf_count` has reached [`MAX_ONPAIR_KEY_BUFFERS`].
 #[inline]
-fn hash_host_buffer(buf: &ByteBuffer, hasher: &mut blake3::Hasher, buf_count: &mut usize) -> bool {
+fn hash_host_buffer(
+    buf: &ByteBuffer,
+    hasher: &mut blake3::Hasher,
+    buf_count: &mut usize,
+    require_origin: bool,
+) -> bool {
     if *buf_count >= MAX_ONPAIR_KEY_BUFFERS {
         return false;
     }
@@ -1271,6 +1939,8 @@ fn hash_host_buffer(buf: &ByteBuffer, hasher: &mut blake3::Hasher, buf_count: &m
         hasher.update(&path_hash);
         hasher.update(&file_offset.to_le_bytes());
         hasher.update(&(buf.len() as u64).to_le_bytes());
+    } else if require_origin && !buf.is_empty() {
+        return false;
     } else {
         hasher.update(b"\x1dbuf:");
         hasher.update(&(buf.len() as u64).to_le_bytes());
@@ -1280,38 +1950,42 @@ fn hash_host_buffer(buf: &ByteBuffer, hasher: &mut blake3::Hasher, buf_count: &m
 }
 
 /// Hashes one host-resident [`BufferHandle`] without allocating, returning
-/// `false` if the buffer is non-host or `buf_count` exceeds the cap.
+/// `false` if the buffer is non-host, lacks required [`StorageOrigin`], or
+/// `buf_count` exceeds the cap.
 #[inline]
 fn hash_buffer_handle(
     handle: &BufferHandle,
     hasher: &mut blake3::Hasher,
     buf_count: &mut usize,
+    require_origin: bool,
 ) -> bool {
     let Some(host) = handle.as_host_opt() else {
         return false;
     };
-    hash_host_buffer(host, hasher, buf_count)
+    hash_host_buffer(host, hasher, buf_count, require_origin)
 }
 
 /// Hashes explicit semantic metadata and host buffer bytes (zero-allocation)
-/// for every audited Vortex encoding allowed inside a cached `OnPair` child
-/// subtree, returning `false` (fail-closed) for any unknown, non-host, or
-/// incompletely exposed encoding (such as `Pco` or `Zstd`).
+/// for every audited Vortex encoding allowed inside a cached dictionary
+/// subtree (including `vortex.pco` and `vortex.zstd`), returning `false`
+/// (fail-closed) for any unknown, non-host, or origin-free (when
+/// `require_origin` is `true`) encoding.
 fn hash_audited_node_metadata_and_buffers(
     node: &VortexArrayRef,
     hasher: &mut blake3::Hasher,
     buf_count: &mut usize,
+    require_origin: bool,
 ) -> bool {
     if let Some(onpair) = node.as_opt::<OnPair>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fonpair:{}", NodeMetaDisplay(node));
         w.finish_frame(b"\x1cmeta");
-        hash_host_buffer(onpair.dict_bytes(), hasher, buf_count)
+        hash_host_buffer(onpair.dict_bytes(), hasher, buf_count, require_origin)
     } else if let Some(prim) = node.as_opt::<Primitive>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fprim:{:?}", prim.ptype());
         w.finish_frame(b"\x1cmeta");
-        hash_buffer_handle(prim.buffer_handle(), hasher, buf_count)
+        hash_buffer_handle(prim.buffer_handle(), hasher, buf_count, require_origin)
     } else if let Some(bp) = node.as_opt::<BitPacked>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(
@@ -1330,7 +2004,7 @@ fn hash_audited_node_metadata_and_buffers(
             );
         }
         w.finish_frame(b"\x1cmeta");
-        hash_buffer_handle(bp.packed(), hasher, buf_count)
+        hash_buffer_handle(bp.packed(), hasher, buf_count, require_origin)
     } else if let Some(for_arr) = node.as_opt::<FoR>() {
         if node.nbuffers() != 0 {
             return false;
@@ -1452,12 +2126,12 @@ fn hash_audited_node_metadata_and_buffers(
             NodeMetaDisplay(node),
         );
         w.finish_frame(b"\x1cmeta");
-        hash_host_buffer(host, hasher, buf_count)
+        hash_host_buffer(host, hasher, buf_count, require_origin)
     } else if let Some(bytebool) = node.as_opt::<ByteBool>() {
         let mut w = Blake3WriteHasher::new(hasher);
         let _ = write!(w, "\x1fbytebool:meta={}", NodeMetaDisplay(node));
         w.finish_frame(b"\x1cmeta");
-        hash_buffer_handle(bytebool.buffer(), hasher, buf_count)
+        hash_buffer_handle(bytebool.buffer(), hasher, buf_count, require_origin)
     } else if let Some(constant) = node.as_opt::<Constant>() {
         if node.nbuffers() != 0 {
             return false;
@@ -1490,6 +2164,43 @@ fn hash_audited_node_metadata_and_buffers(
         let _ = write!(w, "\x1fslice:{:?}", slice.slice_range());
         w.finish_frame(b"\x1cmeta");
         true
+    } else if let Some(fsst) = node.as_opt::<FSST>() {
+        let mut w = Blake3WriteHasher::new(hasher);
+        let _ = write!(
+            w,
+            "\x1ffsst:nsym={},meta={}",
+            fsst.n_symbols(),
+            NodeMetaDisplay(node),
+        );
+        w.finish_frame(b"\x1cmeta");
+        hasher.update(b"\x1dsym:");
+        for sym in fsst.symbols() {
+            hasher.update(&sym.to_u64().to_le_bytes());
+        }
+        hasher.update(b"\x1dsymlen:");
+        hasher.update(fsst.symbol_lengths());
+        hash_buffer_handle(fsst.codes_bytes_handle(), hasher, buf_count, require_origin)
+    } else if let Some(varbin) = node.as_opt::<VarBin>() {
+        let mut w = Blake3WriteHasher::new(hasher);
+        let _ = write!(w, "\x1fvarbin:meta={}", NodeMetaDisplay(node));
+        w.finish_frame(b"\x1cmeta");
+        hash_buffer_handle(varbin.bytes_handle(), hasher, buf_count, require_origin)
+    } else if matches!(node.encoding_id().as_ref(), "vortex.zstd" | "vortex.pco") {
+        let mut w = Blake3WriteHasher::new(hasher);
+        let _ = write!(
+            w,
+            "\x1f{}:nbuf={},meta={}",
+            node.encoding_id().as_ref(),
+            node.nbuffers(),
+            NodeMetaDisplay(node),
+        );
+        w.finish_frame(b"\x1cmeta");
+        for handle in node.buffer_handles() {
+            if !hash_buffer_handle(&handle, hasher, buf_count, require_origin) {
+                return false;
+            }
+        }
+        true
     } else {
         false
     }
@@ -1497,15 +2208,18 @@ fn hash_audited_node_metadata_and_buffers(
 
 /// Recursively hashes a Vortex child subtree's canonical structure, complete
 /// [`vortex::dtype::DType`], audited encoding metadata, and exact host buffer
-/// bytes into `hasher` with zero heap allocations.
+/// bytes (or O(1) [`StorageOrigin`] provenance) into `hasher` with zero heap
+/// allocations.
 ///
-/// Returns `false` if any node is unaudited, any buffer is non-host, or the
-/// bounded node/buffer cap is exceeded.
+/// Returns `false` if any node is unaudited, any buffer is non-host, any
+/// non-empty payload buffer lacks [`StorageOrigin`] when `require_origin` is
+/// `true`, or the bounded node/buffer cap is exceeded.
 fn hash_audited_subtree(
     node: &VortexArrayRef,
     hasher: &mut blake3::Hasher,
     node_count: &mut usize,
     buf_count: &mut usize,
+    require_origin: bool,
 ) -> bool {
     if *node_count >= MAX_ONPAIR_KEY_NODES {
         return false;
@@ -1535,27 +2249,35 @@ fn hash_audited_subtree(
     hasher.update(&slot_mask.to_le_bytes());
     hasher.update(&(node.nbuffers() as u64).to_le_bytes());
 
-    if !hash_audited_node_metadata_and_buffers(node, hasher, buf_count) {
+    if !hash_audited_node_metadata_and_buffers(node, hasher, buf_count, require_origin) {
         return false;
     }
 
     for child in slots.iter().flatten() {
-        if !hash_audited_subtree(child, hasher, node_count, buf_count) {
+        if !hash_audited_subtree(child, hasher, node_count, buf_count, require_origin) {
             return false;
         }
     }
     true
 }
 
-/// Computes a zero-allocation 32-byte BLAKE3 content key from an [`OnPair`]
-/// array, traversing only the children read by [`CompressedOnPairDict::try_new`]
-/// (`dict_bytes`, `dict_offsets`, `codes`, `codes_offsets`, and optional
-/// `validity`) and skipping unused `uncompressed_lengths` (slot 3).
+/// Computes a zero-allocation 32-byte BLAKE3 digest from an [`OnPair`] array.
 ///
-/// Returns `None` if `source` is not an `OnPair` array, contains non-host
-/// buffers, contains an unaudited child encoding, or exceeds the bounded
-/// node/buffer cap.
-fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
+/// When `include_decoded_fields` is `false` (for [`DecodedDictRepr::Compressed`]),
+/// traverses only the children read by [`CompressedOnPairDict::try_new`]
+/// (`dict_bytes`, `dict_offsets`, `codes`, `codes_offsets`, and optional
+/// `validity`), skipping unused `uncompressed_lengths` (slot 3).
+///
+/// When `include_decoded_fields` is `true` (for [`DecodedDictRepr::Decoded`]),
+/// additionally hashes the source [`vortex::dtype::DType`] (`Utf8` vs `Binary`
+/// and nullability) and `uncompressed_lengths` (slot 3), and enforces
+/// `require_origin = true` on every non-empty payload buffer for strict
+/// structural tenant isolation.
+fn extract_onpair_digest(
+    source: &VortexArrayRef,
+    include_decoded_fields: bool,
+    require_origin: bool,
+) -> Option<[u8; 32]> {
     let onpair = source.as_opt::<OnPair>()?;
     let (validity_tag, validity_child) = match onpair.array().validity().ok()? {
         Validity::NonNullable => (0u8, None),
@@ -1565,14 +2287,29 @@ fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
     };
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"wyrd.decoded_onpair.v2\0");
+    if include_decoded_fields {
+        hasher.update(b"wyrd.decoded_dict_onpair.v1\0");
+        hasher.update(b"\x1ddtype:");
+        {
+            let mut w = Blake3WriteHasher::new(&mut hasher);
+            onpair.dtype().hash(&mut w);
+            w.finish_frame(b"\x1cdtype");
+        }
+    } else {
+        hasher.update(b"wyrd.decoded_onpair.v2\0");
+    }
     hasher.update(&(onpair.len() as u64).to_le_bytes());
     hasher.update(&[validity_tag]);
 
     let mut node_count = 1usize;
     let mut buf_count = 0usize;
 
-    if !hash_host_buffer(onpair.dict_bytes(), &mut hasher, &mut buf_count) {
+    if !hash_host_buffer(
+        onpair.dict_bytes(),
+        &mut hasher,
+        &mut buf_count,
+        require_origin,
+    ) {
         return None;
     }
 
@@ -1582,11 +2319,18 @@ fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
         &mut hasher,
         &mut node_count,
         &mut buf_count,
+        require_origin,
     ) {
         return None;
     }
     hasher.update(b"\x1dcodes\0");
-    if !hash_audited_subtree(onpair.codes(), &mut hasher, &mut node_count, &mut buf_count) {
+    if !hash_audited_subtree(
+        onpair.codes(),
+        &mut hasher,
+        &mut node_count,
+        &mut buf_count,
+        require_origin,
+    ) {
         return None;
     }
     hasher.update(b"\x1dcodes_offsets\0");
@@ -1595,21 +2339,220 @@ fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
         &mut hasher,
         &mut node_count,
         &mut buf_count,
+        require_origin,
     ) {
         return None;
     }
+    if include_decoded_fields {
+        hasher.update(b"\x1duncompressed_lengths\0");
+        if !hash_audited_subtree(
+            onpair.uncompressed_lengths(),
+            &mut hasher,
+            &mut node_count,
+            &mut buf_count,
+            require_origin,
+        ) {
+            return None;
+        }
+    }
     if let Some(validity_arr) = &validity_child {
         hasher.update(b"\x1dvalidity\0");
-        if !hash_audited_subtree(validity_arr, &mut hasher, &mut node_count, &mut buf_count) {
+        if !hash_audited_subtree(
+            validity_arr,
+            &mut hasher,
+            &mut node_count,
+            &mut buf_count,
+            require_origin,
+        ) {
             return None;
         }
     }
 
-    Some(DecodedOnPairKey(*hasher.finalize().as_bytes()))
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// Builds a contiguous [`FlatDict`] from a decoded [`VarBinViewArray`] when
+/// all entries are non-null and total byte length fits in `u32`.
+fn build_flat_dict_from_varbinview(array: &VarBinViewArray) -> Option<FlatDict> {
+    let n = array.len();
+    let mut offsets = Vec::with_capacity(n.saturating_add(1));
+    offsets.push(0_u32);
+    let mut bytes = Vec::new();
+    let mut is_sorted = true;
+    let mut empty_code = None;
+    let mut prev_start = 0_usize;
+    let mut prev_end = 0_usize;
+    for idx in 0..n {
+        let slice = array.bytes_at(idx);
+        if idx > 0 && is_sorted && bytes[prev_start..prev_end] >= *slice.as_slice() {
+            is_sorted = false;
+        }
+        if slice.is_empty() && empty_code.is_none() {
+            empty_code = u32::try_from(idx).ok();
+        }
+        prev_start = bytes.len();
+        bytes.extend_from_slice(slice.as_slice());
+        prev_end = bytes.len();
+        offsets.push(u32::try_from(prev_end).ok()?);
+    }
+    Some(FlatDict {
+        offsets,
+        bytes,
+        is_sorted,
+        empty_code,
+    })
+}
+
+/// Collects stable `(DataTenantId, ObjectIdentity, SegmentId, rel_offset, len)`
+/// buffer identities across `node`'s host buffers without formatting encoding
+/// metadata or excluding `Pco`/`Zstd` encodings.
+///
+/// Returns `None` if any non-empty host buffer lacks a [`SegmentIdentity`],
+/// if any buffer is non-host, or if the bounded node/buffer cap is exceeded.
+fn collect_stable_segment_identities(
+    node: &VortexArrayRef,
+    hasher: &mut blake3::Hasher,
+    primary: &mut Option<SegmentIdentity>,
+    node_count: &mut usize,
+    buf_count: &mut usize,
+) -> bool {
+    if *node_count >= MAX_ONPAIR_KEY_NODES {
+        return false;
+    }
+    *node_count += 1;
+    for handle in node.buffer_handles() {
+        let Some(host) = handle.as_host_opt() else {
+            return false;
+        };
+        if *buf_count >= MAX_ONPAIR_KEY_BUFFERS {
+            return false;
+        }
+        *buf_count += 1;
+        if host.is_empty() {
+            continue;
+        }
+        let Some((identity, rel_offset)) = buffer_segment_identity(host) else {
+            return false;
+        };
+        if let Some(first) = *primary {
+            if first.tenant_id != identity.tenant_id {
+                return false;
+            }
+        } else {
+            *primary = Some(identity);
+        }
+        hasher.update(b"\x1dseg:");
+        hasher.update(identity.tenant_id.as_uuid().as_bytes());
+        hasher.update(&identity.object.to_bytes());
+        hasher.update(&identity.segment_id.to_le_bytes());
+        hasher.update(&rel_offset.to_le_bytes());
+        hasher.update(&(host.len() as u64).to_le_bytes());
+    }
+    for child in node.slots().iter().flatten() {
+        if !collect_stable_segment_identities(child, hasher, primary, node_count, buf_count) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Derives a [`DecodedOnPairKey`] directly from stable warehouse
+/// `(DataTenantId, ObjectIdentity, SegmentId)` provenance without recursive
+/// array-tree metadata formatting or encoding allow-list rejections.
+///
+/// Works uniformly for `OnPair`, `FSST`, `Zstd`, `Pco`, and any Layer-1
+/// unwrapped dictionary encoding carrying [`SegmentIdentity`].
+fn extract_stable_segment_dict_key(
+    source: &VortexArrayRef,
+    repr: DecodedDictRepr,
+) -> Option<(DecodedOnPairKey, SegmentIdentity)> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wyrd.stable_seg_dict.v1\0");
+    hasher.update(&[repr as u8]);
+    let enc_id = source.encoding_id();
+    hasher.update(&(enc_id.as_ref().len() as u64).to_le_bytes());
+    hasher.update(enc_id.as_ref().as_bytes());
+    hasher.update(&(source.len() as u64).to_le_bytes());
+    hasher.update(b"\x1ddtype:");
+    {
+        let mut w = Blake3WriteHasher::new(&mut hasher);
+        source.dtype().hash(&mut w);
+        w.finish_frame(b"\x1cdtype");
+    }
+    let mut primary = None;
+    let mut node_count = 0_usize;
+    let mut buf_count = 0_usize;
+    if !collect_stable_segment_identities(
+        source,
+        &mut hasher,
+        &mut primary,
+        &mut node_count,
+        &mut buf_count,
+    ) {
+        return None;
+    }
+    let identity = primary?;
+    Some((
+        DecodedOnPairKey {
+            digest: *hasher.finalize().as_bytes(),
+            repr,
+        },
+        identity,
+    ))
+}
+
+/// Computes a [`DecodedOnPairKey`] for an [`OnPair`] array in
+/// [`DecodedDictRepr::Compressed`] representation.
+fn extract_onpair_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
+    if let Some((key, _)) = extract_stable_segment_dict_key(source, DecodedDictRepr::Compressed) {
+        return Some(key);
+    }
+    let digest = extract_onpair_digest(source, false, false)?;
+    Some(DecodedOnPairKey {
+        digest,
+        repr: DecodedDictRepr::Compressed,
+    })
+}
+
+/// Computes a [`DecodedOnPairKey`] for a compressed string dictionary array
+/// (`OnPair`, `FSST`, `Zstd`, `Pco`, or any segment-identified Layer-1
+/// unwrapped encoding) in [`DecodedDictRepr::Decoded`] representation.
+///
+/// Prefers O(1) stable `(DataTenantId, ObjectIdentity, SegmentId)` keying when
+/// present; falls back to [`StorageOrigin`] provenance for synthetic test
+/// arrays (returning `None` for origin-free arrays so distinct tenants can
+/// never alias a cache entry).
+fn extract_decoded_dict_key(source: &VortexArrayRef) -> Option<DecodedOnPairKey> {
+    if let Some((key, _)) = extract_stable_segment_dict_key(source, DecodedDictRepr::Decoded) {
+        return Some(key);
+    }
+    if source.as_opt::<OnPair>().is_some() {
+        let digest = extract_onpair_digest(source, true, true)?;
+        return Some(DecodedOnPairKey {
+            digest,
+            repr: DecodedDictRepr::Decoded,
+        });
+    }
+    if source.as_opt::<FSST>().is_some()
+        || matches!(source.encoding_id().as_ref(), "vortex.zstd" | "vortex.pco")
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"wyrd.decoded_dict_encoded.v1\0");
+        let mut node_count = 0usize;
+        let mut buf_count = 0usize;
+        if !hash_audited_subtree(source, &mut hasher, &mut node_count, &mut buf_count, true) {
+            return None;
+        }
+        return Some(DecodedOnPairKey {
+            digest: *hasher.finalize().as_bytes(),
+            repr: DecodedDictRepr::Decoded,
+        });
+    }
+    None
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Proves a cached range is served back as written and other ranges or
@@ -3159,5 +4102,724 @@ mod tests {
             "untagged synthetic buffers must still hit via BLAKE3 content fallback"
         );
         assert_eq!(cache.entry_count(), 4);
+    }
+
+    /// Tags a raw byte slice with a [`SegmentExternalOwner`] carrying
+    /// [`StorageOrigin`] provenance `(path_hash, file_offset)`.
+    fn tag_bytes_with_origin(bytes: &[u8], path_hash: [u8; 32], file_offset: u64) -> ByteBuffer {
+        let owned = ByteBuffer::copy_from(bytes);
+        let alignment = owned.alignment();
+        let base_ptr = owned.as_ptr().addr();
+        let base_len = owned.len();
+        ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer(
+                owned,
+                StorageOrigin {
+                    path_hash,
+                    file_offset,
+                    base_ptr,
+                    base_len,
+                },
+            ),
+            alignment,
+        )
+    }
+
+    /// Rebuilds every non-empty payload buffer of an [`OnPair`] array
+    /// (`dict_bytes`, `dict_offsets`, `codes`, `codes_offsets`,
+    /// `uncompressed_lengths`, and optional `validity` array) backed by
+    /// [`SegmentExternalOwner`] provenance under `(path_hash, base_offset)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if executing child arrays to canonical form or rebuilding the
+    /// `OnPair` array fails.
+    pub(crate) fn tag_onpair_with_origin(
+        source: &VortexArrayRef,
+        path_hash: [u8; 32],
+        base_offset: u64,
+        ctx: &mut ExecutionCtx,
+    ) -> VortexArrayRef {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::{BoolArray, PrimitiveArray};
+        use vortex::buffer::BitBuffer;
+
+        let view = source.as_opt::<OnPair>().expect("onpair");
+        let mut cursor = base_offset;
+        let mut next_tagged = |bytes: &[u8]| -> ByteBuffer {
+            let off = cursor;
+            cursor = cursor.saturating_add(bytes.len() as u64 + 64);
+            tag_bytes_with_origin(bytes, path_hash, off)
+        };
+        let dict_bytes = BufferHandle::new_host(next_tagged(view.dict_bytes().as_slice()));
+        let mut tag_prim = |child: &VortexArrayRef| -> VortexArrayRef {
+            let prim = child
+                .clone()
+                .execute::<PrimitiveArray>(ctx)
+                .expect("execute primitive child");
+            let tagged = next_tagged(prim.buffer_handle().as_host().as_slice());
+            PrimitiveArray::from_byte_buffer(tagged, prim.ptype(), Validity::NonNullable)
+                .into_array()
+        };
+
+        let dict_offsets = tag_prim(view.dict_offsets());
+        let codes = tag_prim(view.codes());
+        let codes_offsets = tag_prim(view.codes_offsets());
+        let uncompressed_lengths = tag_prim(view.uncompressed_lengths());
+        let validity = match view.array().validity().expect("validity") {
+            Validity::Array(arr) => {
+                let bool_arr = arr.execute::<BoolArray>(ctx).expect("execute validity");
+                let bit_buf = bool_arr.to_bit_buffer();
+                let raw = bit_buf.inner().as_slice();
+                let tagged = next_tagged(raw);
+                let bits = BitBuffer::new(tagged, bool_arr.len());
+                Validity::Array(BoolArray::new(bits, Validity::NonNullable).into_array())
+            }
+            other => other,
+        };
+        OnPair::try_new(
+            view.dtype().clone(),
+            dict_bytes,
+            dict_offsets,
+            codes,
+            codes_offsets,
+            uncompressed_lengths,
+            validity,
+        )
+        .expect("rebuild tagged onpair")
+        .into_array()
+    }
+
+    /// Verifies [`DecodedOnPairCache::get_or_decode_varbinview`] hit/miss
+    /// behavior, [`DecodedOnPairCache::peek_decoded`], single-charge concurrent
+    /// borrowing, LRU eviction while a live borrower holds an `Arc`, OOM
+    /// refusal, and final-drop ledger release against a real
+    /// [`OracleMetadataResources`] ledger.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `OnPair` compression, decoding, byte accounting, ledger
+    /// tracking, or LRU eviction fails.
+    #[test]
+    fn decoded_onpair_cache_varbinview_hit_miss_accounting_and_lru_eviction() {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let cache = DecodedOnPairCache::new(16 * 1024 * 1024, Some(oracle.metadata()));
+        let tenant = *blake3::hash(b"tenants/t1/hits/00001.vortex").as_bytes();
+
+        let raw0 = make_test_onpair(0, 96, false, &mut ctx);
+        let arr0 = tag_onpair_with_origin(&raw0, tenant, 4096, &mut ctx);
+        assert!(!cache.peek_decoded(&arr0), "cold array must not peek-hit");
+
+        let dec0_a = cache
+            .get_or_decode_varbinview(&arr0, &mut ctx)
+            .expect("first decode");
+        assert!(
+            dec0_a.is_cache_charged(),
+            "cached entry must carry reservation"
+        );
+        assert!(cache.peek_decoded(&arr0), "cached array must peek-hit");
+        let bytes0 = dec0_a.retained_bytes();
+        let min_views = 96 * 16;
+        let data_sum: usize = dec0_a.data_buffers().iter().map(BufferHandle::len).sum();
+        assert!(
+            bytes0 >= min_views + data_sum + size_of::<VarBinViewArray>(),
+            "retained bytes ({bytes0}) must never undercount views + data + struct"
+        );
+        assert_eq!(
+            cache.total_bytes(),
+            bytes0 + ENTRY_STRUCTURAL_BYTES,
+            "cache total_bytes must equal retained payload + structural overhead"
+        );
+        assert_eq!(
+            used(),
+            idle + bytes0 + ENTRY_STRUCTURAL_BYTES,
+            "Oracle ledger must reflect exact single payload + structural charge"
+        );
+        let st1 = cache.stats();
+        assert_eq!(st1.decoded_misses, 1);
+        assert_eq!(st1.decoded_hits, 0);
+
+        // Repeat/concurrent borrow returns Arc::clone with ZERO additional ledger charge.
+        let dec0_b = cache
+            .get_or_decode_varbinview(&arr0, &mut ctx)
+            .expect("second decode");
+        assert!(
+            Arc::ptr_eq(&dec0_a, &dec0_b),
+            "repeat get_or_decode_varbinview must return Arc::clone hit"
+        );
+        assert_eq!(
+            used(),
+            idle + bytes0 + ENTRY_STRUCTURAL_BYTES,
+            "second borrower must not duplicate ledger charge"
+        );
+        let st2 = cache.stats();
+        assert_eq!(st2.decoded_hits, 1);
+        assert_eq!(st2.decoded_misses, 1);
+        drop(dec0_b);
+
+        // Evict from cache while `dec0_a` is still borrowed: structural charge
+        // drops immediately, while payload reservation stays held until `dec0_a` drops!
+        cache.clear();
+        assert_eq!(cache.entry_count(), 0);
+        assert_eq!(
+            used(),
+            idle + bytes0,
+            "evicted entry with live borrower must keep payload charged until final Arc drops"
+        );
+        drop(dec0_a);
+        assert_eq!(
+            used(),
+            idle,
+            "final Arc drop must release payload reservation back to idle"
+        );
+
+        // Nullable array must also charge its validity bitmap.
+        let raw_null = make_test_onpair(1, 96, true, &mut ctx);
+        let arr_null = tag_onpair_with_origin(&raw_null, tenant, 65_536, &mut ctx);
+        let dec_null = cache
+            .get_or_decode_varbinview(&arr_null, &mut ctx)
+            .expect("nullable decode");
+        let null_data_sum: usize = dec_null.data_buffers().iter().map(BufferHandle::len).sum();
+        assert!(
+            dec_null.retained_bytes()
+                >= 96 * 16 + null_data_sum + 96usize.div_ceil(8) + size_of::<VarBinViewArray>(),
+            "nullable retained bytes ({}) must include validity bitmap",
+            dec_null.retained_bytes()
+        );
+        drop(dec_null);
+        cache.clear();
+        assert_eq!(used(), idle);
+
+        // OOM refusal: exhaust Oracle metadata budget so caching is refused
+        // cleanly while decoding still succeeds uncached (`is_cache_charged() == false`).
+        {
+            let snap = oracle.snapshot().expect("snapshot");
+            let remaining = snap
+                .plan
+                .managed_memory_bytes
+                .saturating_sub(snap.oracle_memory_used_bytes);
+            let _exhaust = oracle
+                .metadata()
+                .try_reserve_metadata(remaining)
+                .expect("reserve remaining budget");
+            let uncached = cache
+                .get_or_decode_varbinview(&arr0, &mut ctx)
+                .expect("OOM decode still succeeds uncached");
+            assert!(
+                !uncached.is_cache_charged(),
+                "OOM refusal must return uncached entry"
+            );
+            assert_eq!(
+                cache.entry_count(),
+                0,
+                "OOM refusal must not insert into cache"
+            );
+        }
+        assert_eq!(used(), idle);
+
+        // Find 3 distinct origin-tagged arrays landing in the exact same shard and test LRU eviction.
+        let mut same_shard: Vec<VortexArrayRef> = Vec::new();
+        let mut target_shard: Option<usize> = None;
+        for seed in 10..2000 {
+            let raw = make_test_onpair(seed, 96, false, &mut ctx);
+            let candidate = tag_onpair_with_origin(
+                &raw,
+                tenant,
+                u64::try_from(seed).expect("fits u64") * 1_000_000,
+                &mut ctx,
+            );
+            let key = extract_decoded_dict_key(&candidate).expect("decoded key");
+            let shard = DecodedOnPairCache::shard_index(key);
+            if target_shard.is_none() {
+                target_shard = Some(shard);
+            }
+            if target_shard == Some(shard) {
+                same_shard.push(candidate);
+                if same_shard.len() == 3 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_shard.len(), 3, "must find 3 arrays in the same shard");
+
+        let single_entry_bytes = {
+            let probe = DecodedOnPairCache::new(16 * 1024 * 1024, None);
+            let d = probe
+                .get_or_decode_varbinview(&same_shard[0], &mut ctx)
+                .expect("probe");
+            d.retained_bytes() + ENTRY_STRUCTURAL_BYTES
+        };
+        // Per-shard ceiling fits 2 entries, not 3.
+        let tight_shard_limit = single_entry_bytes * 2 + single_entry_bytes / 2;
+        let tight_cache = DecodedOnPairCache::new(
+            tight_shard_limit * DECODED_ONPAIR_SHARDS,
+            Some(oracle.metadata()),
+        );
+
+        let a0 = tight_cache
+            .get_or_decode_varbinview(&same_shard[0], &mut ctx)
+            .expect("insert 0");
+        let a1 = tight_cache
+            .get_or_decode_varbinview(&same_shard[1], &mut ctx)
+            .expect("insert 1");
+        // Touch a0 so a1 becomes LRU.
+        let a0_hit = tight_cache
+            .get_or_decode_varbinview(&same_shard[0], &mut ctx)
+            .expect("touch 0");
+        assert!(Arc::ptr_eq(&a0, &a0_hit));
+
+        // Inserting a2 must evict a1 (LRU), keeping a0 and a2.
+        let a2 = tight_cache
+            .get_or_decode_varbinview(&same_shard[2], &mut ctx)
+            .expect("insert 2");
+        assert!(
+            tight_cache.peek_decoded(&same_shard[0]),
+            "MRU entry a0 must remain"
+        );
+        assert!(
+            !tight_cache.peek_decoded(&same_shard[1]),
+            "LRU entry a1 must be evicted"
+        );
+        assert!(
+            tight_cache.peek_decoded(&same_shard[2]),
+            "new entry a2 must be resident"
+        );
+        assert_eq!(tight_cache.entry_count(), 2);
+        assert!(tight_cache.stats().evictions >= 1);
+        // Evicted a1 still held by borrower keeps its payload charged on the ledger!
+        assert_eq!(
+            used(),
+            idle + a0.retained_bytes()
+                + a1.retained_bytes()
+                + a2.retained_bytes()
+                + 2 * ENTRY_STRUCTURAL_BYTES
+        );
+        drop(a1);
+        assert_eq!(
+            used(),
+            idle + a0.retained_bytes() + a2.retained_bytes() + 2 * ENTRY_STRUCTURAL_BYTES
+        );
+        drop(a0_hit);
+        drop(a0);
+        drop(a2);
+        tight_cache.clear();
+        assert_eq!(used(), idle);
+    }
+
+    /// Verifies that:
+    /// 1. [`DecodedDictRepr::Compressed`] and [`DecodedDictRepr::Decoded`]
+    ///    never collide;
+    /// 2. Distinct tenant [`StorageOrigin`] paths remain structurally isolated;
+    /// 3. Origin-free (synthetic) arrays bypass [`DecodedOnPairCache`] for
+    ///    decoded entries so distinct tenants can never alias;
+    /// 4. Varying `uncompressed_lengths` and varying source `DType` (`Utf8` vs
+    ///    `Binary`, `NonNullable` vs `Nullable`) independently produce distinct
+    ///    decoded cache keys.
+    ///
+    /// # Panics
+    ///
+    /// Panics if keys collide, origin-free arrays are cached, or tenant
+    /// isolation fails.
+    #[test]
+    fn decoded_onpair_cache_repr_origin_dtype_lengths_and_tenant_isolation() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::PrimitiveArray;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::session::VortexSession;
+
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+        let base_untagged = make_test_onpair(88, 64, false, &mut ctx);
+
+        // 1. Origin-free arrays MUST bypass Decoded caching completely.
+        assert!(
+            extract_decoded_dict_key(&base_untagged).is_none(),
+            "origin-free OnPair array must not produce a Decoded cache key"
+        );
+        let cache = DecodedOnPairCache::new(16 * 1024 * 1024, None);
+        let uncached_1 = cache
+            .get_or_decode_varbinview(&base_untagged, &mut ctx)
+            .expect("uncached 1");
+        let uncached_2 = cache
+            .get_or_decode_varbinview(&base_untagged, &mut ctx)
+            .expect("uncached 2");
+        assert!(
+            !Arc::ptr_eq(&uncached_1, &uncached_2),
+            "origin-free arrays must bypass cache and return distinct Arcs"
+        );
+        assert!(!cache.peek_decoded(&base_untagged));
+        assert_eq!(cache.entry_count(), 0);
+
+        // 2. Same tenant StorageOrigin across distinct allocations hits; distinct
+        //    tenant StorageOrigin paths stay isolated; Compressed vs Decoded stay isolated.
+        let tenant_a = *blake3::hash(b"tenants/tenant-a/hits/00001.vortex").as_bytes();
+        let tenant_b = *blake3::hash(b"tenants/tenant-b/hits/00001.vortex").as_bytes();
+        let arr_a1 = tag_onpair_with_origin(&base_untagged, tenant_a, 4096, &mut ctx);
+        let arr_a2 = tag_onpair_with_origin(&base_untagged, tenant_a, 4096, &mut ctx);
+        let arr_b = tag_onpair_with_origin(&base_untagged, tenant_b, 4096, &mut ctx);
+
+        let k_a_comp = extract_onpair_key(&arr_a1).expect("comp key a");
+        let k_a_dec = extract_decoded_dict_key(&arr_a1).expect("dec key a");
+        let k_b_dec = extract_decoded_dict_key(&arr_b).expect("dec key b");
+        assert_ne!(k_a_comp, k_a_dec);
+        assert_ne!(k_a_dec, k_b_dec);
+
+        let comp_a = cache
+            .get_or_try_build(&arr_a1, &mut ctx)
+            .expect("comp a")
+            .expect("onpair");
+        let dec_a1 = cache
+            .get_or_decode_varbinview(&arr_a1, &mut ctx)
+            .expect("dec a1");
+        let dec_a2 = cache
+            .get_or_decode_varbinview(&arr_a2, &mut ctx)
+            .expect("dec a2");
+        let dec_b = cache
+            .get_or_decode_varbinview(&arr_b, &mut ctx)
+            .expect("dec b");
+
+        assert!(Arc::ptr_eq(&dec_a1, &dec_a2));
+        assert!(!Arc::ptr_eq(&dec_a1, &dec_b));
+        let comp_a2 = cache
+            .get_or_try_build(&arr_a2, &mut ctx)
+            .expect("comp a2")
+            .expect("onpair");
+        assert!(Arc::ptr_eq(&comp_a, &comp_a2));
+        assert_eq!(cache.entry_count(), 3);
+
+        // 3. Varying source DType (Utf8 vs Binary, NonNullable vs Nullable)
+        //    with identical buffers/origins must produce distinct Decoded keys.
+        let a1_view = arr_a1.as_opt::<OnPair>().expect("onpair");
+        let arr_binary = OnPair::try_new(
+            DType::Binary(Nullability::NonNullable),
+            BufferHandle::new_host(a1_view.dict_bytes().clone()),
+            a1_view.dict_offsets().clone(),
+            a1_view.codes().clone(),
+            a1_view.codes_offsets().clone(),
+            a1_view.uncompressed_lengths().clone(),
+            Validity::NonNullable,
+        )
+        .expect("binary onpair")
+        .into_array();
+        let arr_nullable_utf8 = OnPair::try_new(
+            DType::Utf8(Nullability::Nullable),
+            BufferHandle::new_host(a1_view.dict_bytes().clone()),
+            a1_view.dict_offsets().clone(),
+            a1_view.codes().clone(),
+            a1_view.codes_offsets().clone(),
+            a1_view.uncompressed_lengths().clone(),
+            Validity::AllValid,
+        )
+        .expect("nullable utf8 onpair")
+        .into_array();
+        let k_bin = extract_decoded_dict_key(&arr_binary).expect("binary key");
+        let k_null_utf8 = extract_decoded_dict_key(&arr_nullable_utf8).expect("nullable utf8 key");
+        assert_ne!(
+            k_a_dec, k_bin,
+            "Binary vs Utf8 must produce distinct Decoded keys"
+        );
+        assert_ne!(
+            k_a_dec, k_null_utf8,
+            "Nullable vs NonNullable must produce distinct Decoded keys"
+        );
+        assert_ne!(k_bin, k_null_utf8);
+
+        // 4. Varying uncompressed_lengths independently must produce a distinct Decoded key.
+        let orig_lengths = a1_view
+            .uncompressed_lengths()
+            .clone()
+            .execute::<PrimitiveArray>(&mut ctx)
+            .expect("lengths prim");
+        let alt_lengths_buf = tag_bytes_with_origin(
+            orig_lengths.buffer_handle().as_host().as_slice(),
+            tenant_a,
+            999_999,
+        );
+        let alt_lengths = PrimitiveArray::from_byte_buffer(
+            alt_lengths_buf,
+            orig_lengths.ptype(),
+            Validity::NonNullable,
+        )
+        .into_array();
+        let arr_alt_lengths = OnPair::try_new(
+            DType::Utf8(Nullability::NonNullable),
+            BufferHandle::new_host(a1_view.dict_bytes().clone()),
+            a1_view.dict_offsets().clone(),
+            a1_view.codes().clone(),
+            a1_view.codes_offsets().clone(),
+            alt_lengths,
+            Validity::NonNullable,
+        )
+        .expect("alt lengths onpair")
+        .into_array();
+        let k_alt_len = extract_decoded_dict_key(&arr_alt_lengths).expect("alt lengths key");
+        assert_ne!(
+            k_a_dec, k_alt_len,
+            "distinct uncompressed_lengths must produce distinct Decoded keys"
+        );
+    }
+
+    /// Verifies that [`measure_varbinview_retained_bytes`] accurately accounts
+    /// for trailing spare capacity on uniquely owned buffers, sliced
+    /// [`VarBinViewArray`] allocations, and shared backing buffers without
+    /// undercounting or double-counting.
+    ///
+    /// # Panics
+    ///
+    /// Panics if constructing test arrays or byte accounting assertions fail.
+    #[test]
+    fn measure_varbinview_retained_bytes_accounts_for_spare_capacity_slices_and_shared_buffers() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::varbinview::BinaryView;
+        use vortex::buffer::ByteBufferMut;
+        use vortex::dtype::{DType, Nullability};
+        use vortex::session::VortexSession;
+
+        // 1. Buffer with large trailing spare capacity (64 KiB allocated, 64 B used),
+        //    both uniquely owned AND shared with an external clone, is compacted to
+        //    its exact tight allocation so the 64 KiB backing is released and exact
+        //    retained bytes match payload + views + overhead.
+        let mut spare_buf = ByteBufferMut::with_capacity(64 * 1024);
+        let payload = b"https://spare-capacity.wyrd.example/resource/long-path-segment-01";
+        spare_buf.extend_from_slice(payload);
+        let frozen_data = spare_buf.freeze();
+        let _shared_clone = frozen_data.clone();
+        assert_eq!(frozen_data.len(), payload.len());
+        let view = BinaryView::make_view(payload, 0, 0);
+        let views_buf = vortex::buffer::Buffer::from_iter([view]).into_byte_buffer();
+        let vbv_spare = VarBinViewArray::new_handle(
+            BufferHandle::new_host(views_buf),
+            Arc::from([BufferHandle::new_host(frozen_data)]),
+            DType::Utf8(Nullability::NonNullable),
+            Validity::NonNullable,
+        );
+        let (compacted_spare, spare_bytes) = measure_varbinview_retained_bytes(vbv_spare);
+        // Verify the compacted buffers dropped the 64 KiB parent allocation and
+        // recorded exact backing capacities (including Vortex allocator rounding).
+        let compacted_parts = compacted_spare.into_data_parts();
+        let compacted_views = compacted_parts.views.unwrap_host();
+        let compacted_data = compacted_parts.buffers[0].as_host().clone();
+        drop(compacted_parts.buffers);
+        let views_cap = compacted_views
+            .try_into_mut()
+            .expect("uniquely owned views")
+            .capacity();
+        let data_cap = compacted_data
+            .try_into_mut()
+            .expect("uniquely owned data")
+            .capacity();
+        assert!(
+            data_cap < 1024,
+            "compacted buffer must drop 64 KiB parent allocation, got capacity {data_cap}"
+        );
+        let expected_spare =
+            size_of::<VarBinViewArray>() + size_of::<BufferHandle>() + views_cap + data_cap;
+        assert_eq!(
+            spare_bytes, expected_spare,
+            "compacted spare/shared buffer must retain exact backing capacity"
+        );
+
+        // 2. Nonzero-offset sliced VarBinViewArray compacts its views to drop the
+        //    retained 4-element prefix so retained bytes equal exact backing capacities.
+        let session = VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let rows: Vec<String> = (0..64)
+            .map(|i| format!("https://sliced-array.wyrd.example/v1/items/{i:04}/payload-body"))
+            .collect();
+        let full = VarBinViewArray::from_iter_str(rows.iter().map(String::as_str));
+        let sliced = full
+            .into_array()
+            .slice(4..12)
+            .expect("slice")
+            .execute::<VarBinViewArray>(&mut ctx)
+            .expect("execute sliced vbv");
+        let (compacted_sliced, sliced_bytes) = measure_varbinview_retained_bytes(sliced);
+        let n_data_bufs = compacted_sliced.data_buffers().len();
+        let sliced_parts = compacted_sliced.into_data_parts();
+        let sliced_views_cap = sliced_parts
+            .views
+            .unwrap_host()
+            .try_into_mut()
+            .expect("uniquely owned views")
+            .capacity();
+        let sliced_data_bufs: Vec<ByteBuffer> = sliced_parts
+            .buffers
+            .iter()
+            .map(|h| h.as_host().clone())
+            .collect();
+        drop(sliced_parts.buffers);
+        let sliced_data_cap: usize = sliced_data_bufs
+            .into_iter()
+            .map(|b| b.try_into_mut().expect("uniquely owned data").capacity())
+            .sum();
+        assert!(
+            sliced_views_cap < 64 * 16,
+            "compacted views buffer must drop the 4-element slice prefix, got {sliced_views_cap}"
+        );
+        let expected_sliced = size_of::<VarBinViewArray>()
+            + n_data_bufs * size_of::<BufferHandle>()
+            + sliced_views_cap
+            + sliced_data_cap;
+        assert_eq!(
+            sliced_bytes, expected_sliced,
+            "compacted nonzero-offset slice must drop retained prefix and match exact backing capacities"
+        );
+
+        // 3. Shared backing buffers (two handles referencing the same SegmentExternalOwner)
+        //    must be deduplicated and never double-counted.
+        let backing_raw = vec![b'x'; 16 * 1024];
+        let tenant = *blake3::hash(b"tenants/t1/shared.vortex").as_bytes();
+        let shared_buf = tag_bytes_with_origin(&backing_raw, tenant, 0);
+        let sub_a = shared_buf.slice(0..4096);
+        let sub_b = shared_buf.slice(4096..8192);
+        let v_a = BinaryView::make_view(&backing_raw[..32], 0, 0);
+        let v_b = BinaryView::make_view(&backing_raw[..32], 1, 0);
+        let views_shared = vortex::buffer::Buffer::from_iter([v_a, v_b]).into_byte_buffer();
+        let vbv_shared = VarBinViewArray::new_handle(
+            BufferHandle::new_host(views_shared),
+            Arc::from([BufferHandle::new_host(sub_a), BufferHandle::new_host(sub_b)]),
+            DType::Utf8(Nullability::NonNullable),
+            Validity::NonNullable,
+        );
+        let (_vbv_shared, shared_bytes) = measure_varbinview_retained_bytes(vbv_shared);
+        assert!(
+            (16 * 1024..24 * 1024).contains(&shared_bytes),
+            "shared backing SegmentExternalOwner must be counted once (~16 KiB), got {shared_bytes}"
+        );
+    }
+
+    /// Proves that stable `(DataTenantId, ObjectIdentity, SegmentId)` keying
+    /// caches decoded dictionaries in O(1) without array-tree metadata
+    /// formatting, isolates distinct tenants with identical object/segment
+    /// identities, and populates [`ImmutableFileCache::flat_dicts`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if tenant isolation fails, stable-key lookup misses, or
+    /// `FlatDict` admission fails.
+    #[test]
+    fn stable_segment_identity_caches_decoded_dict_and_populates_flat_dict() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::VarBinArray;
+        use vortex::dtype::{DType, Nullability};
+
+        let session = vortex::session::VortexSession::empty();
+        let mut ctx = session.create_execution_ctx();
+        let tenant_a = DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant a");
+        let tenant_b = DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant b");
+        let object = ObjectIdentity::from_path("warehouse/hits/part-000.vortex", None);
+
+        let mut tag_varbin = |tenant_id: DataTenantId, segment_id: u32| -> VortexArrayRef {
+            let raw_bytes = b"alphabeta".to_vec();
+            let raw_offsets: Vec<u32> = vec![0, 5, 9];
+            let offsets_bytes: Vec<u8> = raw_offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let tag = |data: &[u8], file_offset: u64| -> ByteBuffer {
+                let buf = ByteBuffer::copy_from(data);
+                let align = buf.alignment();
+                let origin = StorageOrigin {
+                    path_hash: object.to_bytes(),
+                    file_offset,
+                    base_ptr: buf.as_ptr().addr(),
+                    base_len: buf.len(),
+                };
+                let identity = SegmentIdentity {
+                    tenant_id,
+                    object,
+                    segment_id,
+                };
+                ByteBuffer::from_external_owner(
+                    SegmentExternalOwner::from_byte_buffer_with_identity(buf, origin, identity),
+                    align,
+                )
+            };
+            let offsets_prim = vortex::array::arrays::PrimitiveArray::from_byte_buffer(
+                tag(&offsets_bytes, 0),
+                vortex::dtype::PType::U32,
+                Validity::NonNullable,
+            );
+            VarBinArray::try_new(
+                offsets_prim.into_array(),
+                tag(&raw_bytes, 64),
+                DType::Utf8(Nullability::NonNullable),
+                Validity::NonNullable,
+                &mut ctx,
+            )
+            .expect("valid VarBinArray")
+            .into_array()
+        };
+
+        let arr_a1 = tag_varbin(tenant_a, 7);
+        let arr_a2 = tag_varbin(tenant_a, 7);
+        let arr_b = tag_varbin(tenant_b, 7);
+
+        let (key_a1, id_a1) =
+            extract_stable_segment_dict_key(&arr_a1, DecodedDictRepr::Decoded).expect("key a1");
+        let (key_a2, _) =
+            extract_stable_segment_dict_key(&arr_a2, DecodedDictRepr::Decoded).expect("key a2");
+        let (key_b, _) =
+            extract_stable_segment_dict_key(&arr_b, DecodedDictRepr::Decoded).expect("key b");
+        assert_eq!(
+            key_a1, key_a2,
+            "same (tenant, object, segment_id) must match"
+        );
+        assert_ne!(
+            key_a1, key_b,
+            "distinct tenants must never share a cache key"
+        );
+        assert_eq!(id_a1.tenant_id, tenant_a);
+        assert_eq!(id_a1.segment_id, 7);
+
+        let file_cache = Arc::new(ImmutableFileCache::new(4 << 20, None));
+        let onpair_cache = DecodedOnPairCache::new(4 << 20, None)
+            .with_immutable_file_cache(Arc::clone(&file_cache));
+        let first = onpair_cache
+            .get_or_decode_varbinview(&arr_a1, &mut ctx)
+            .expect("first decode");
+        let second = onpair_cache
+            .get_or_decode_varbinview(&arr_a2, &mut ctx)
+            .expect("second decode");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second lookup must hit DecodedOnPairCache via stable SegmentIdentity"
+        );
+        let flat = file_cache
+            .get_flat_dict(&FlatDictKey {
+                tenant_id: tenant_a,
+                object,
+                col_id: 0,
+                dict_slice_id: 7,
+            })
+            .expect("ImmutableFileCache flat_dicts must be populated");
+        assert_eq!(flat.value().get_bytes(0), Some(b"alpha".as_slice()));
+        assert_eq!(flat.value().get_bytes(1), Some(b"beta".as_slice()));
+        assert!(
+            file_cache
+                .get_flat_dict(&FlatDictKey {
+                    tenant_id: tenant_b,
+                    object,
+                    col_id: 0,
+                    dict_slice_id: 7,
+                })
+                .is_none(),
+            "tenant B must never see tenant A's FlatDict"
+        );
     }
 }

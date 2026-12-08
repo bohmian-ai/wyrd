@@ -10,6 +10,7 @@
 //! sequentially at `target_file_size_bytes * 7 / 8`.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
@@ -34,20 +35,15 @@ use crate::scribe::parquet_writer::RemoteObjectSink;
 use crate::tables::managed_columns::is_reserved_column;
 use crate::vortex::evidence::iceberg_data_file;
 use crate::vortex::{
-    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, SharedOnPairParsers, VORTEX_EXTENSION,
-    VortexWriterOptions,
+    BULK_ROW_BLOCK_SIZE, BifrostVortexWriter, VORTEX_EXTENSION, VortexWriterOptions,
 };
 
 use super::BulkIngestError;
+use super::cluster_sort::{
+    DEFAULT_SORT_BUFFER_BYTES, KeyRangeShard, PartitionFinishPlan, PartitionSortBuffer,
+    SPILL_BLOCK_ROWS, SortKeySpec, SpilledBlockRun, merge_key_range,
+};
 use super::ipc::ReservedBatch;
-
-/// Maximum number of incoming non-empty batches buffered before one-shot
-/// stratified [`SharedOnPairParsers::train_from_batches`] pre-training runs.
-const PRETRAIN_WINDOW_MAX_BATCHES: usize = 32;
-
-/// Maximum cumulative reserved batch bytes buffered before one-shot stratified
-/// [`SharedOnPairParsers::train_from_batches`] pre-training runs (`64 MiB`).
-const PRETRAIN_WINDOW_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Computes the sequential file-rolling threshold (`target * 7 / 8`), keeping
 /// full-sized bulk files safely above Forge's `75%` small-file threshold while
@@ -60,33 +56,38 @@ pub(crate) const fn roll_target_bytes(target_file_size_bytes: u64) -> u64 {
     if scaled == 0 { 1 } else { scaled }
 }
 
+/// Returns `true` when `definition` requires active sort verification /
+/// run-merge sorting (non-empty `sort_keys` other than a single constant
+/// `wyrd_ingested_at` key).
+#[must_use]
+fn requires_active_sort(definition: &TableDefinition) -> bool {
+    let sort_keys = definition.layout.sort_keys();
+    !(sort_keys.is_empty()
+        || (sort_keys.len() == 1 && sort_keys[0].column == wyrd_spec::vala::WYRD_INGESTED_AT))
+}
+
 /// Validates that `definition` satisfies bulk-load physical policy rules.
 ///
-/// Bulk load streams batches directly into Vortex without sorting rows. A table
-/// whose sort order is empty or sorts solely on [`wyrd_spec::vala::WYRD_INGESTED_AT`]
-/// (which bulk load stamps with one constant `PostgreSQL`-anchored instant per
-/// load, making every output file trivially sorted by construction) is
-/// accepted. Any other `sort_keys` declaration is rejected with
-/// [`BulkIngestError::UnsupportedPolicy`] so bulk load never silently writes
-/// unsorted data tagged with a sorted table's `sort_order_id`.
+/// Bulk load honors declared `sort_keys` (verifying already-sorted streams in
+/// `O(N)` or sorting unsorted streams via bounded-memory run merges) and
+/// custom `time_column` declarations, refusing only sort keys whose column is
+/// absent from the pinned table schema.
 ///
 /// # Errors
 ///
-/// Returns [`BulkIngestError::UnsupportedPolicy`] when `definition` declares
-/// non-trivial `sort_keys` (any sort key other than a single
-/// [`wyrd_spec::vala::WYRD_INGESTED_AT`] key).
+/// Returns [`BulkIngestError::UnsupportedPolicy`] when a declared sort key
+/// column is missing from `definition.schema`.
 pub(crate) fn validate_bulk_table_policy(
     table_fqn: &str,
     definition: &TableDefinition,
 ) -> Result<(), BulkIngestError> {
-    let sort_keys = definition.layout.sort_keys();
-    let trivially_sorted = sort_keys.is_empty()
-        || (sort_keys.len() == 1 && sort_keys[0].column == wyrd_spec::vala::WYRD_INGESTED_AT);
-    if !trivially_sorted {
-        return Err(BulkIngestError::UnsupportedPolicy {
-            table: table_fqn.to_owned(),
-            detail: "bulk load does not support tables declaring custom sort_keys".to_owned(),
-        });
+    for key in definition.layout.sort_keys() {
+        if definition.schema.field_by_name(&key.column).is_none() {
+            return Err(BulkIngestError::UnsupportedPolicy {
+                table: table_fqn.to_owned(),
+                detail: format!("sort key column '{}' not found in table schema", key.column),
+            });
+        }
     }
     Ok(())
 }
@@ -196,6 +197,22 @@ pub(crate) struct BulkWriteOutput {
     pub(crate) bytes_written: u64,
 }
 
+/// Bounded channel depth feeding one background [`StreamingSealer`] worker.
+const SEALER_CHANNEL_CAPACITY: usize = 16;
+
+/// Returns the core-scaled concurrent Vortex file sealer count (`[2, 8]`).
+#[must_use]
+fn max_concurrent_sealers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    (cores / 4).clamp(2, 8)
+}
+
+/// Completed file result returned by a background Vortex sealer worker.
+type SealerOutcome = Result<(PhysicalPartition, u32, DataFile, u64), BulkIngestError>;
+
+/// Completed file result returned by a parallel key-range merge sealer worker.
+type MergeSealerOutcome = Result<Option<(PhysicalPartition, u32, DataFile, u64)>, BulkIngestError>;
+
 /// One active partition's open [`BifrostVortexWriter`] and metadata.
 struct OpenPartitionWriter {
     /// Iceberg URI of the object being written.
@@ -208,24 +225,306 @@ struct OpenPartitionWriter {
     rows: u64,
 }
 
+/// Asynchronous background handle to one active [`BifrostVortexWriter`] thread.
+///
+/// Dropping `tx` signals EOF and triggers background sealing (`writer.finish()`,
+/// `sink.complete()`, `seal.verify()`, and Iceberg `DataFile` construction)
+/// while the coordinator immediately continues feeding the next file.
+struct StreamingSealer {
+    /// Bounded channel carrying memory-reserved batches into the sealer thread.
+    tx: std::sync::mpsc::SyncSender<ReservedBatch>,
+    /// Latest `writer.estimated_size()` published by the sealer thread.
+    estimated_bytes: Arc<AtomicU64>,
+    /// Join handle for the background sealer thread.
+    handle: std::thread::JoinHandle<SealerOutcome>,
+}
+
+/// Spawns one background [`StreamingSealer`] worker for `(partition, ordinal)`.
+///
+/// Each [`ReservedBatch`] sent over the sealer channel retains its
+/// [`MemoryPool`](datafusion::execution::memory_pool::MemoryPool) reservation
+/// until the sealer thread finishes encoding it and drops it.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError`] if spawning the sealer thread or opening the
+/// underlying Vortex writer / multipart sink fails.
+fn spawn_streaming_sealer(
+    params: Arc<BulkWriterParams>,
+    partition: PhysicalPartition,
+    ordinal: u32,
+    schema: arrow::datatypes::SchemaRef,
+) -> Result<StreamingSealer, BulkIngestError> {
+    let (open_tx, open_rx) = std::sync::mpsc::sync_channel::<Result<(), BulkIngestError>>(1);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ReservedBatch>(SEALER_CHANNEL_CAPACITY);
+    let estimated_bytes = Arc::new(AtomicU64::new(0));
+    let est_writer = Arc::clone(&estimated_bytes);
+    let handle = std::thread::Builder::new()
+        .name(format!("bifrost-sealer-{ordinal}"))
+        .spawn(move || {
+            let mut open_writer = match open_partition_writer(&params, &partition, ordinal, schema)
+            {
+                Ok(writer) => {
+                    let _ = open_tx.send(Ok(()));
+                    writer
+                }
+                Err(error) => {
+                    let _ = open_tx.send(Err(error));
+                    return Err(BulkIngestError::Internal {
+                        detail: "sealer open failed".to_owned(),
+                    });
+                }
+            };
+            while let Ok(reserved) = rx.recv() {
+                if params.cancel.is_cancelled() {
+                    return Err(BulkIngestError::ShuttingDown);
+                }
+                let batch_rows = u64::try_from(reserved.batch.num_rows()).unwrap_or(u64::MAX);
+                open_writer.writer.write(&reserved.batch).map_err(|error| {
+                    BulkIngestError::Internal {
+                        detail: format!("Vortex encode failed for {}: {error}", params.table_fqn),
+                    }
+                })?;
+                drop(reserved);
+                open_writer.rows = open_writer.rows.saturating_add(batch_rows);
+                est_writer.store(open_writer.writer.estimated_size(), Ordering::Release);
+            }
+            if params.cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let (data_file, file_size) = seal_partition_writer(&params, &partition, open_writer)?;
+            Ok((partition, ordinal, data_file, file_size))
+        })
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("spawn bulk Vortex sealer thread: {error}"),
+        })?;
+    match open_rx.recv() {
+        Ok(Ok(())) => Ok(StreamingSealer {
+            tx,
+            estimated_bytes,
+            handle,
+        }),
+        Ok(Err(error)) => {
+            drop(tx);
+            let _ = handle.join();
+            Err(error)
+        }
+        Err(_) => {
+            drop(tx);
+            let _ = handle.join();
+            Err(BulkIngestError::Internal {
+                detail: "bulk Vortex sealer thread exited before opening writer".to_owned(),
+            })
+        }
+    }
+}
+
+/// RAII cancellation-and-join guard for parallel key-range merge worker threads.
+///
+/// Guarantees that on any error, panic, or early return, every spawned sibling
+/// merge worker is signalled via `cancel` (and `parent_cancel`) and joined to
+/// completion before `finish()` returns or the caller runs uncommitted object
+/// cleanup.
+struct MergeWorkerGuard {
+    /// Shared cancellation flag polled inside merge loops and emit callbacks.
+    cancel: Arc<AtomicBool>,
+    /// Parent request cancellation token also cancelled on abnormal teardown.
+    parent_cancel: CancellationToken,
+    /// In-flight parallel merge worker handles not yet harvested.
+    handles: Vec<std::thread::JoinHandle<MergeSealerOutcome>>,
+}
+
+impl MergeWorkerGuard {
+    /// Creates an empty [`MergeWorkerGuard`] bound to `parent_cancel`.
+    fn new(parent_cancel: CancellationToken) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            parent_cancel,
+            handles: Vec::new(),
+        }
+    }
+
+    /// Returns a cloned handle to the shared worker cancellation flag.
+    fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    /// Registers one spawned parallel merge worker handle under this guard.
+    fn push(&mut self, handle: std::thread::JoinHandle<MergeSealerOutcome>) {
+        self.handles.push(handle);
+    }
+
+    /// Returns the number of currently unharvested worker handles.
+    fn len(&self) -> usize {
+        self.handles.len()
+    }
+
+    /// Joins the oldest in-flight worker handle and returns its outcome.
+    ///
+    /// If the worker returns an error or panics, immediately sets the shared
+    /// cancellation flag and joins every remaining sibling worker before
+    /// returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the worker's [`BulkIngestError`] or returns
+    /// [`BulkIngestError::Internal`] if the worker thread panicked.
+    fn join_oldest(&mut self) -> MergeSealerOutcome {
+        let handle = self.handles.remove(0);
+        match handle.join() {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(error)) => {
+                self.cancel_and_join_all();
+                Err(error)
+            }
+            Err(_) => {
+                self.cancel_and_join_all();
+                Err(BulkIngestError::Internal {
+                    detail: "parallel merge sealer thread panicked".to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Signals cancellation and joins every remaining worker thread.
+    fn cancel_and_join_all(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.parent_cancel.cancel();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for MergeWorkerGuard {
+    fn drop(&mut self) {
+        if !self.handles.is_empty() {
+            self.cancel_and_join_all();
+        }
+    }
+}
+
+/// Inputs for spawning one parallel key-range merge sealer worker thread.
+struct ParallelMergeWorkerArgs {
+    /// Shared bulk writer parameters.
+    params: Arc<BulkWriterParams>,
+    /// Target physical partition.
+    partition: PhysicalPartition,
+    /// Sequential output file ordinal within `partition`.
+    ordinal: u32,
+    /// Stamped Arrow schema of the partition.
+    schema: arrow::datatypes::SchemaRef,
+    /// Thread-local sort specification.
+    spec: SortKeySpec,
+    /// Spilled sorted runs to merge.
+    runs: Vec<Arc<SpilledBlockRun>>,
+    /// Strictly disjoint key-range shard assigned to this worker.
+    shard: KeyRangeShard,
+    /// Shared cancellation flag owned by [`MergeWorkerGuard`].
+    worker_cancel: Arc<AtomicBool>,
+}
+
+/// Spawns one parallel key-range k-way merge + Vortex sealer worker for one
+/// disjoint [`KeyRangeShard`].
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::Internal`] if the OS thread cannot be spawned.
+fn spawn_parallel_merge_sealer(
+    args: ParallelMergeWorkerArgs,
+) -> Result<std::thread::JoinHandle<MergeSealerOutcome>, BulkIngestError> {
+    let ParallelMergeWorkerArgs {
+        params,
+        partition,
+        ordinal,
+        schema,
+        spec,
+        runs,
+        shard,
+        worker_cancel,
+    } = args;
+    std::thread::Builder::new()
+        .name(format!("bifrost-merge-sealer-{ordinal}"))
+        .spawn(move || {
+            let mut open_writer: Option<OpenPartitionWriter> = None;
+            merge_key_range(
+                &runs,
+                &shard,
+                &spec,
+                &schema,
+                &params.memory_pool,
+                &worker_cancel,
+                |reserved| {
+                    if worker_cancel.load(Ordering::Acquire) || params.cancel.is_cancelled() {
+                        worker_cancel.store(true, Ordering::Release);
+                        return Err(BulkIngestError::ShuttingDown);
+                    }
+                    if reserved.batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    let entry = if let Some(existing) = open_writer.as_mut() {
+                        existing
+                    } else {
+                        let opened = open_partition_writer(
+                            &params,
+                            &partition,
+                            ordinal,
+                            Arc::clone(&schema),
+                        )?;
+                        open_writer.insert(opened)
+                    };
+                    let batch_rows = u64::try_from(reserved.batch.num_rows()).unwrap_or(u64::MAX);
+                    entry.writer.write(&reserved.batch).map_err(|error| {
+                        BulkIngestError::Internal {
+                            detail: format!(
+                                "Vortex encode failed for {}: {error}",
+                                params.table_fqn
+                            ),
+                        }
+                    })?;
+                    drop(reserved);
+                    entry.rows = entry.rows.saturating_add(batch_rows);
+                    Ok(())
+                },
+            )?;
+            let Some(writer) = open_writer else {
+                return Ok(None);
+            };
+            if worker_cancel.load(Ordering::Acquire) || params.cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let (data_file, file_size) = seal_partition_writer(&params, &partition, writer)?;
+            Ok(Some((partition, ordinal, data_file, file_size)))
+        })
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("spawn parallel merge sealer thread: {error}"),
+        })
+}
+
 /// Stateful bulk-load write pipeline executing on a blocking thread.
 ///
-/// Owns schema conformance state, the job-wide [`SharedOnPairParsers`] cache,
-/// active per-partition Vortex writers, and accumulated output statistics.
+/// Owns schema conformance state, active per-partition streaming Vortex
+/// sealers, bounded background sealing handles, and accumulated output
+/// statistics.
 struct BulkWriterState {
-    /// Immutable parameters for this bulk-load invocation.
-    params: BulkWriterParams,
+    /// Immutable parameters shared across concurrent Vortex sealer threads.
+    params: Arc<BulkWriterParams>,
+    /// Maximum concurrent background Vortex file sealers.
+    sealer_limit: usize,
     /// Cached schema conformance plan keyed by incoming batch schema.
     conform_plan: Option<(arrow::datatypes::SchemaRef, ConformPlan)>,
-    /// Shared per-job `OnPair` parser registry reused across all partitions and
-    /// rolled output files.
-    shared_onpair_parsers: Arc<SharedOnPairParsers>,
-    /// Active per-partition streaming Vortex writers.
-    open_writers: BTreeMap<PhysicalPartition, OpenPartitionWriter>,
+    /// Active per-partition background streaming Vortex sealers.
+    open_sealers: BTreeMap<PhysicalPartition, StreamingSealer>,
+    /// Rolled files currently finishing Vortex encoding/sealing in the background.
+    sealing_handles: Vec<std::thread::JoinHandle<SealerOutcome>>,
+    /// Per-partition sort verifiers / run-merge buffers when the table
+    /// declares non-trivial `sort_keys`.
+    sort_buffers: BTreeMap<PhysicalPartition, PartitionSortBuffer>,
     /// Next sequential file ordinal per physical partition.
     next_ordinals: BTreeMap<PhysicalPartition, u32>,
-    /// Completed Iceberg `DataFile` entries from rolled and sealed writers.
-    data_files: Vec<DataFile>,
+    /// Completed Iceberg `DataFile` entries keyed by `(partition, ordinal)`
+    /// for deterministic commit ordering.
+    completed_files: Vec<(PhysicalPartition, u32, DataFile)>,
     /// Total rows written across all partitions and files.
     total_rows: u64,
     /// Total encoded bytes written across all sealed files.
@@ -236,72 +535,254 @@ impl BulkWriterState {
     /// Initializes an empty writer state for `params`.
     fn new(params: BulkWriterParams) -> Self {
         Self {
-            params,
+            params: Arc::new(params),
+            sealer_limit: max_concurrent_sealers(),
             conform_plan: None,
-            shared_onpair_parsers: Arc::new(SharedOnPairParsers::new()),
-            open_writers: BTreeMap::new(),
+            open_sealers: BTreeMap::new(),
+            sealing_handles: Vec::new(),
+            sort_buffers: BTreeMap::new(),
             next_ordinals: BTreeMap::new(),
-            data_files: Vec::new(),
+            completed_files: Vec::new(),
             total_rows: 0,
             total_bytes: 0,
         }
     }
 
-    /// Runs one-shot stratified `OnPair` pre-training across `pretrain_window`,
-    /// then drains and writes every buffered batch in arrival order.
-    ///
-    /// On error or cancellation, `Drain::drop` drops any remaining buffered
-    /// batches so their [`MemoryPool`] reservations are released immediately.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BulkIngestError`] on cancellation or if writing any buffered
-    /// batch fails.
-    fn flush_pretrain_window(
-        &mut self,
-        pretrain_window: &mut Vec<ReservedBatch>,
-    ) -> Result<(), BulkIngestError> {
-        let batches: Vec<RecordBatch> = pretrain_window
-            .iter()
-            .map(|reserved| reserved.batch.clone())
-            .collect();
-        self.shared_onpair_parsers.train_from_batches(&batches);
-        drop(batches);
-        for reserved in pretrain_window.drain(..) {
-            if self.params.cancel.is_cancelled() {
-                return Err(BulkIngestError::ShuttingDown);
-            }
-            self.write_batch(reserved)?;
+    /// Joins completed background sealers until active background sealers are
+    /// below `target_max`.
+    fn drain_sealing_handles(&mut self, target_max: usize) -> Result<(), BulkIngestError> {
+        while self.sealing_handles.len() > target_max {
+            let handle = self.sealing_handles.remove(0);
+            let outcome = handle.join().map_err(|_| BulkIngestError::Internal {
+                detail: "bulk Vortex sealer thread panicked".to_owned(),
+            })??;
+            let (partition, ordinal, data_file, file_size) = outcome;
+            self.total_bytes = self.total_bytes.saturating_add(file_size);
+            self.completed_files.push((partition, ordinal, data_file));
         }
         Ok(())
     }
 
-    /// Validates, conforms, stamps, partitions, and writes one non-empty
-    /// `reserved` batch, releasing its [`MemoryPool`] reservation on return.
+    /// Closes an active streaming sealer for `partition` and moves its handle
+    /// into `sealing_handles` for background completion.
+    fn retire_streaming_sealer(
+        &mut self,
+        partition: &PhysicalPartition,
+    ) -> Result<(), BulkIngestError> {
+        if let Some(sealer) = self.open_sealers.remove(partition) {
+            let StreamingSealer { tx, handle, .. } = sealer;
+            // Dropping `tx` signals EOF to the background sealer thread.
+            drop(tx);
+            let next_ord = self.next_ordinals.entry(partition.clone()).or_insert(0);
+            *next_ord = next_ord.saturating_add(1);
+            self.sealing_handles.push(handle);
+            self.drain_sealing_handles(self.sealer_limit)?;
+        }
+        Ok(())
+    }
+
+    /// Sends one memory-reserved `slice` to `partition`'s active background
+    /// Vortex sealer (spawning one if none is open) and returns `true` when
+    /// `sealer.estimated_bytes >= roll_target_bytes`.
+    ///
+    /// Does **not** retire the sealer so sorted callers can defer rolling until
+    /// the next strict key change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on cancellation, partition cap overflow, or
+    /// sealer thread failure.
+    fn send_to_partition_sealer(
+        &mut self,
+        partition: &PhysicalPartition,
+        slice: ReservedBatch,
+    ) -> Result<bool, BulkIngestError> {
+        if slice.batch.num_rows() == 0 {
+            return Ok(false);
+        }
+        if self.params.cancel.is_cancelled() {
+            return Err(BulkIngestError::ShuttingDown);
+        }
+        if !self.open_sealers.contains_key(partition) {
+            if self.open_sealers.len() >= self.params.max_open_partitions {
+                return Err(BulkIngestError::CapacityExceeded {
+                    detail: format!(
+                        "bulk load exceeded maximum open partition writers ({})",
+                        self.params.max_open_partitions
+                    ),
+                });
+            }
+            let ordinal = *self.next_ordinals.entry(partition.clone()).or_insert(0);
+            let sealer = spawn_streaming_sealer(
+                Arc::clone(&self.params),
+                partition.clone(),
+                ordinal,
+                slice.batch.schema(),
+            )?;
+            self.open_sealers.insert(partition.clone(), sealer);
+        }
+
+        let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
+        let send_failed_or_roll = {
+            let sealer = self
+                .open_sealers
+                .get(partition)
+                .expect("partition sealer was just inserted or existed");
+            if sealer.tx.send(slice).is_err() {
+                None
+            } else {
+                Some(
+                    sealer.estimated_bytes.load(Ordering::Acquire) >= self.params.roll_target_bytes,
+                )
+            }
+        };
+        let Some(should_roll) = send_failed_or_roll else {
+            if let Some(failed) = self.open_sealers.remove(partition) {
+                let _ = failed
+                    .handle
+                    .join()
+                    .map_err(|_| BulkIngestError::Internal {
+                        detail: "bulk Vortex sealer thread panicked".to_owned(),
+                    })??;
+            }
+            return Err(BulkIngestError::Internal {
+                detail: format!(
+                    "bulk Vortex sealer closed unexpectedly for {}",
+                    self.params.table_fqn
+                ),
+            });
+        };
+
+        self.total_rows = self.total_rows.saturating_add(slice_rows);
+        Ok(should_roll)
+    }
+
+    /// Writes one unsorted-table `slice` into `partition`'s active background
+    /// Vortex sealer, rolling to a new concurrent sealer whenever
+    /// `estimated_size() >= roll_target_bytes`.
+    fn write_partition_slice(
+        &mut self,
+        partition: &PhysicalPartition,
+        slice: ReservedBatch,
+    ) -> Result<(), BulkIngestError> {
+        if self.send_to_partition_sealer(partition, slice)? {
+            self.retire_streaming_sealer(partition)?;
+        }
+        Ok(())
+    }
+
+    /// Writes globally sorted `batches` for `partition` in the in-memory
+    /// `Direct` sorted path without ever cutting an output Vortex file in the
+    /// middle of an equal-key run.
+    ///
+    /// Whenever the active file reaches `roll_target_bytes`, records the
+    /// current boundary key and defers retiring the file until the first row
+    /// strictly greater than that boundary key (splitting the incoming
+    /// [`ReservedBatch`] cleanly at that key change so sibling files have
+    /// strictly disjoint `[min_key, max_key]` ranges).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on sort-key inspection, cancellation, or
+    /// sealer failure.
+    fn write_direct_sorted_batches(
+        &mut self,
+        partition: &PhysicalPartition,
+        spec: &SortKeySpec,
+        batches: Vec<ReservedBatch>,
+    ) -> Result<(), BulkIngestError> {
+        let mut pending_roll_boundary: Option<arrow::row::OwnedRow> = None;
+
+        for mut batch in batches {
+            if batch.batch.num_rows() == 0 {
+                continue;
+            }
+            // Chunk oversized single-batch Direct outputs (e.g., after
+            // in-memory sort of an unsorted small load) into granule-aligned
+            // slices so small roll targets can still roll cleanly at key
+            // changes without splitting equal-key groups.
+            let mut work = std::collections::VecDeque::new();
+            while batch.batch.num_rows() > SPILL_BLOCK_ROWS {
+                let (head, tail) = batch.split_at(SPILL_BLOCK_ROWS);
+                work.push_back(head);
+                batch = tail;
+            }
+            work.push_back(batch);
+
+            while let Some(current) = work.pop_front() {
+                if current.batch.num_rows() == 0 {
+                    continue;
+                }
+                if let Some(boundary) = pending_roll_boundary.as_ref() {
+                    let split_idx =
+                        spec.first_row_strictly_greater_than(&current.batch, boundary)?;
+                    if split_idx == 0 {
+                        // Every row in `current` is strictly greater than
+                        // `boundary`; safe to retire the current file now.
+                        self.retire_streaming_sealer(partition)?;
+                        pending_roll_boundary = None;
+                        let last_key = spec.last_key(&current.batch)?;
+                        if self.send_to_partition_sealer(partition, current)? {
+                            pending_roll_boundary = last_key;
+                        }
+                    } else if split_idx == current.batch.num_rows() {
+                        // Entire batch continues the equal-key run; keep in
+                        // the current file and keep the roll pending.
+                        let _ = self.send_to_partition_sealer(partition, current)?;
+                    } else {
+                        // Equal-key run terminates mid-batch: keep `head`
+                        // (`0..split_idx`) in the current file, retire it, and
+                        // send `tail` (`split_idx..`) to a fresh file.
+                        let (head, tail) = current.split_at(split_idx);
+                        let _ = self.send_to_partition_sealer(partition, head)?;
+                        self.retire_streaming_sealer(partition)?;
+                        pending_roll_boundary = None;
+                        let tail_last_key = spec.last_key(&tail.batch)?;
+                        if self.send_to_partition_sealer(partition, tail)? {
+                            pending_roll_boundary = tail_last_key;
+                        }
+                    }
+                } else {
+                    let last_key = spec.last_key(&current.batch)?;
+                    if self.send_to_partition_sealer(partition, current)? {
+                        pending_roll_boundary = last_key;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates, conforms, stamps, partitions, and transfers ownership of
+    /// `reserved`'s [`MemoryPool`] reservation into either the per-partition
+    /// sort buffer or the active streaming Vortex sealer.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError`] on reserved columns, schema mismatch,
-    /// variant contract violation, partition cap overflow, Vortex encoding or
-    /// object-store upload failure, or cancellation.
+    /// variant contract violation, memory pool refusal, partition cap overflow,
+    /// Vortex encoding or object-store upload failure, or cancellation.
     fn write_batch(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
-        let batch = reserved.batch;
-        reject_caller_reserved_columns(batch.schema().as_ref())?;
+        reject_caller_reserved_columns(reserved.batch.schema().as_ref())?;
 
         // Build or reuse the schema conformance plan for this batch shape.
         let conformed = match &self.conform_plan {
-            Some((cached_schema, plan)) if cached_schema.as_ref() == batch.schema().as_ref() => {
-                plan.apply(&batch)
+            Some((cached_schema, plan))
+                if cached_schema.as_ref() == reserved.batch.schema().as_ref() =>
+            {
+                plan.apply(&reserved.batch)
                     .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?
             }
             _ => {
-                let plan =
-                    ConformPlan::build(batch.schema().as_ref(), &self.params.definition.schema)
-                        .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+                let plan = ConformPlan::build(
+                    reserved.batch.schema().as_ref(),
+                    &self.params.definition.schema,
+                )
+                .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
                 let applied = plan
-                    .apply(&batch)
+                    .apply(&reserved.batch)
                     .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
-                self.conform_plan = Some((batch.schema(), plan));
+                self.conform_plan = Some((reserved.batch.schema(), plan));
                 applied
             }
         };
@@ -323,113 +804,202 @@ impl BulkWriterState {
         };
         let stamped = stamp_correlation_columns(&conformed, &decode_ctx)
             .map_err(|error| map_scribe_error(&self.params.table_fqn, error))?;
+        drop(conformed);
         let stamped =
             crate::tables::stamp_registered_field_ids(&stamped, &self.params.definition.schema)
                 .map_err(|_| BulkIngestError::SchemaMismatch {
                     table: self.params.table_fqn.clone(),
                 })?;
 
-        let slices = split_batch_by_physical_partition(&stamped, &self.params.definition)?;
-        for (partition, slice) in slices {
+        let raw_slices = split_batch_by_physical_partition(&stamped, &self.params.definition)?;
+        drop(stamped);
+
+        // Transfer reservation ownership to every retained partition slice
+        // before releasing the incoming IPC batch reservation.
+        let reserved_slices: Vec<(PhysicalPartition, ReservedBatch)> = if raw_slices.len() == 1 {
+            let (partition, slice) = raw_slices
+                .into_iter()
+                .next()
+                .expect("single-element slice vec");
+            let transferred = reserved.replace_batch(slice, "bifrost-bulk-writer-batch")?;
+            vec![(partition, transferred)]
+        } else {
+            let mut out = Vec::with_capacity(raw_slices.len());
+            for (partition, slice) in raw_slices {
+                let slice_reserved = ReservedBatch::try_new(
+                    slice,
+                    &self.params.memory_pool,
+                    "bifrost-bulk-writer-slice",
+                )?;
+                out.push((partition, slice_reserved));
+            }
+            drop(reserved);
+            out
+        };
+
+        let active_sort = requires_active_sort(&self.params.definition);
+        for (partition, slice) in reserved_slices {
             if self.params.cancel.is_cancelled() {
                 return Err(BulkIngestError::ShuttingDown);
             }
-            if !self.open_writers.contains_key(&partition) {
-                if self.open_writers.len() >= self.params.max_open_partitions {
-                    return Err(BulkIngestError::CapacityExceeded {
-                        detail: format!(
-                            "bulk load exceeded maximum open partition writers ({})",
-                            self.params.max_open_partitions
+            if active_sort {
+                if !self.sort_buffers.contains_key(&partition) {
+                    if self.sort_buffers.len() >= self.params.max_open_partitions {
+                        return Err(BulkIngestError::CapacityExceeded {
+                            detail: format!(
+                                "bulk load exceeded maximum open partition writers ({})",
+                                self.params.max_open_partitions
+                            ),
+                        });
+                    }
+                    let spec = SortKeySpec::try_new(
+                        &self.params.table_fqn,
+                        &slice.batch.schema(),
+                        self.params.definition.layout.sort_keys(),
+                    )?;
+                    self.sort_buffers.insert(
+                        partition.clone(),
+                        PartitionSortBuffer::new(
+                            spec,
+                            slice.batch.schema(),
+                            Arc::clone(&self.params.memory_pool),
+                            DEFAULT_SORT_BUFFER_BYTES,
                         ),
-                    });
+                    );
                 }
-                let ordinal = *self.next_ordinals.entry(partition.clone()).or_insert(0);
-                let opened = open_partition_writer(
-                    &self.params,
-                    &partition,
-                    ordinal,
-                    slice.schema(),
-                    &self.shared_onpair_parsers,
-                )?;
-                self.open_writers.insert(partition.clone(), opened);
-            }
-
-            let writer_entry = self
-                .open_writers
-                .get_mut(&partition)
-                .expect("partition writer was just inserted or existed");
-            let slice_rows = u64::try_from(slice.num_rows()).unwrap_or(u64::MAX);
-            writer_entry
-                .writer
-                .write(&slice)
-                .map_err(|error| BulkIngestError::Internal {
-                    detail: format!(
-                        "Vortex encode failed for {}: {error}",
-                        self.params.table_fqn
-                    ),
-                })?;
-            writer_entry.rows = writer_entry.rows.saturating_add(slice_rows);
-            self.total_rows = self.total_rows.saturating_add(slice_rows);
-
-            if writer_entry.writer.estimated_size() >= self.params.roll_target_bytes {
-                let finished = self
-                    .open_writers
-                    .remove(&partition)
-                    .expect("open partition writer exists");
-                let next_ord = self.next_ordinals.entry(partition.clone()).or_insert(0);
-                *next_ord = next_ord.saturating_add(1);
-                let (data_file, file_size) =
-                    seal_partition_writer(&self.params, &partition, finished)?;
-                self.total_bytes = self.total_bytes.saturating_add(file_size);
-                self.data_files.push(data_file);
+                self.sort_buffers
+                    .get_mut(&partition)
+                    .expect("sort buffer just inserted")
+                    .push(slice)?;
+            } else {
+                self.write_partition_slice(&partition, slice)?;
             }
         }
-        // `reserved` drops here, immediately returning batch memory to `memory_pool`.
         Ok(())
     }
 
-    /// Seals all remaining open partition writers at EOF and returns the
-    /// finalized [`BulkWriteOutput`].
+    /// Flushes all remaining sorted runs (executing interval-depth-planned
+    /// parallel k-way merges across core-scaled concurrent Vortex file sealers
+    /// whenever runs spilled), seals all remaining open partition writers at
+    /// EOF, and returns the finalized [`BulkWriteOutput`].
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::ShuttingDown`] on cancellation,
     /// [`BulkIngestError::InvalidStream`] when zero rows were written, or
-    /// [`BulkIngestError::Internal`] when sealing fails.
+    /// [`BulkIngestError::Internal`] when sorting or sealing fails.
     fn finish(mut self) -> Result<BulkWriteOutput, BulkIngestError> {
-        for (partition, open_writer) in self.open_writers {
+        let sort_buffers = std::mem::take(&mut self.sort_buffers);
+        let plan_cancel = AtomicBool::new(false);
+        for (partition, buffer) in sort_buffers {
+            if self.params.cancel.is_cancelled() {
+                plan_cancel.store(true, Ordering::Release);
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            match buffer.into_finish_plan(self.sealer_limit, &plan_cancel)? {
+                PartitionFinishPlan::Direct { spec, batches } => {
+                    self.write_direct_sorted_batches(&partition, &spec, batches)?;
+                }
+                PartitionFinishPlan::ParallelDisjoint {
+                    spec,
+                    schema,
+                    runs,
+                    shards,
+                } => {
+                    self.retire_streaming_sealer(&partition)?;
+
+                    let mut merge_guard = MergeWorkerGuard::new(self.params.cancel.clone());
+                    for shard in shards {
+                        if self.params.cancel.is_cancelled() {
+                            merge_guard.cancel_and_join_all();
+                            return Err(BulkIngestError::ShuttingDown);
+                        }
+                        let next_ord = self.next_ordinals.entry(partition.clone()).or_insert(0);
+                        let ordinal = *next_ord;
+                        *next_ord = next_ord.saturating_add(1);
+
+                        let worker_spec = spec.clone_for_worker()?;
+                        let handle = spawn_parallel_merge_sealer(ParallelMergeWorkerArgs {
+                            params: Arc::clone(&self.params),
+                            partition: partition.clone(),
+                            ordinal,
+                            schema: Arc::clone(&schema),
+                            spec: worker_spec,
+                            runs: runs.clone(),
+                            shard,
+                            worker_cancel: merge_guard.cancel_flag(),
+                        })?;
+                        merge_guard.push(handle);
+
+                        if merge_guard.len() >= self.sealer_limit
+                            && let Some((part, ord, df, size)) = merge_guard.join_oldest()?
+                        {
+                            self.total_rows = self.total_rows.saturating_add(df.record_count());
+                            self.total_bytes = self.total_bytes.saturating_add(size);
+                            self.completed_files.push((part, ord, df));
+                        }
+                    }
+                    while merge_guard.len() > 0 {
+                        if let Some((part, ord, df, size)) = merge_guard.join_oldest()? {
+                            self.total_rows = self.total_rows.saturating_add(df.record_count());
+                            self.total_bytes = self.total_bytes.saturating_add(size);
+                            self.completed_files.push((part, ord, df));
+                        }
+                    }
+                }
+            }
+        }
+
+        let open_partitions: Vec<PhysicalPartition> = self.open_sealers.keys().cloned().collect();
+        for partition in open_partitions {
             if self.params.cancel.is_cancelled() {
                 return Err(BulkIngestError::ShuttingDown);
             }
-            let (data_file, file_size) =
-                seal_partition_writer(&self.params, &partition, open_writer)?;
-            self.total_bytes = self.total_bytes.saturating_add(file_size);
-            self.data_files.push(data_file);
+            self.retire_streaming_sealer(&partition)?;
         }
+        self.drain_sealing_handles(0)?;
 
-        if self.total_rows == 0 || self.data_files.is_empty() {
+        self.completed_files
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let data_files: Vec<DataFile> = std::mem::take(&mut self.completed_files)
+            .into_iter()
+            .map(|(_, _, df)| df)
+            .collect();
+
+        if self.total_rows == 0 || data_files.is_empty() {
             return Err(BulkIngestError::InvalidStream {
                 detail: "Arrow IPC stream contained zero rows".to_owned(),
             });
         }
 
         Ok(BulkWriteOutput {
-            data_files: self.data_files,
+            data_files,
             rows_loaded: self.total_rows,
             bytes_written: self.total_bytes,
         })
     }
 }
 
+impl Drop for BulkWriterState {
+    fn drop(&mut self) {
+        if !self.open_sealers.is_empty() || !self.sealing_handles.is_empty() {
+            self.params.cancel.cancel();
+            let open = std::mem::take(&mut self.open_sealers);
+            for (_, sealer) in open {
+                drop(sealer.tx);
+                let _ = sealer.handle.join();
+            }
+            for handle in std::mem::take(&mut self.sealing_handles) {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// Runs the synchronous bulk-load write pipeline on a blocking thread.
 ///
-/// Buffers the leading non-empty batches into a bounded pre-training window
-/// (capped at [`PRETRAIN_WINDOW_MAX_BATCHES`] and [`PRETRAIN_WINDOW_MAX_BYTES`]
-/// using each batch's existing [`MemoryPool`] reservation), trains
-/// [`SharedOnPairParsers`] across the window via
-/// [`SharedOnPairParsers::train_from_batches`], drains those batches in order,
-/// and streams all subsequent batches directly to per-partition Vortex writers,
-/// rolling files sequentially when
+/// Streams incoming non-empty batches directly to per-partition Vortex writers
+/// with local cost-based BtrBlocks codecs, rolling files sequentially when
 /// `writer.estimated_size() >= params.roll_target_bytes` and sealing all open
 /// writers at EOF.
 ///
@@ -443,67 +1013,19 @@ pub(crate) fn run_bulk_writer(
     params: BulkWriterParams,
 ) -> Result<BulkWriteOutput, BulkIngestError> {
     let mut state = BulkWriterState::new(params);
-    let mut pretrain_window: Vec<ReservedBatch> = Vec::new();
-    let mut pretrain_window_bytes: usize = 0;
-    let mut pretrain_done = false;
 
     while let Some(reserved) = rx.blocking_recv() {
         if state.params.cancel.is_cancelled() {
-            drop(pretrain_window);
             return Err(BulkIngestError::ShuttingDown);
         }
         if reserved.batch.num_rows() == 0 {
             continue;
         }
-
-        if !pretrain_done {
-            let reserved_bytes = reserved.reservation.size();
-            let tracked_bytes = if reserved_bytes > 0 {
-                reserved_bytes
-            } else {
-                reserved.batch.get_array_memory_size()
-            };
-
-            if pretrain_window.is_empty() && tracked_bytes >= PRETRAIN_WINDOW_MAX_BYTES {
-                state
-                    .shared_onpair_parsers
-                    .train_from_batches(std::slice::from_ref(&reserved.batch));
-                pretrain_done = true;
-                state.write_batch(reserved)?;
-                continue;
-            }
-
-            if !pretrain_window.is_empty()
-                && pretrain_window_bytes.saturating_add(tracked_bytes) > PRETRAIN_WINDOW_MAX_BYTES
-            {
-                state.flush_pretrain_window(&mut pretrain_window)?;
-                pretrain_done = true;
-                state.write_batch(reserved)?;
-                continue;
-            }
-
-            pretrain_window_bytes = pretrain_window_bytes.saturating_add(tracked_bytes);
-            pretrain_window.push(reserved);
-
-            if pretrain_window.len() >= PRETRAIN_WINDOW_MAX_BATCHES
-                || pretrain_window_bytes >= PRETRAIN_WINDOW_MAX_BYTES
-            {
-                state.flush_pretrain_window(&mut pretrain_window)?;
-                pretrain_done = true;
-            }
-            continue;
-        }
-
         state.write_batch(reserved)?;
     }
 
     if state.params.cancel.is_cancelled() {
-        drop(pretrain_window);
         return Err(BulkIngestError::ShuttingDown);
-    }
-
-    if !pretrain_done && !pretrain_window.is_empty() {
-        state.flush_pretrain_window(&mut pretrain_window)?;
     }
 
     state.finish()
@@ -522,6 +1044,29 @@ fn split_batch_by_physical_partition(
     batch: &RecordBatch,
     definition: &TableDefinition,
 ) -> Result<Vec<(PhysicalPartition, RecordBatch)>, BulkIngestError> {
+    if batch.num_rows() == 0 {
+        return Ok(Vec::new());
+    }
+    // O(1) fast path when the table partitions solely by the server-stamped
+    // constant `wyrd_ingested_at` column: every row in the batch shares row 0's
+    // physical partition with zero per-row BTreeMap/Vec<u32> allocation.
+    if definition.layout.time_column() == wyrd_spec::vala::WYRD_INGESTED_AT
+        && definition.layout.partition_by().len() == 1
+    {
+        let first_row = batch.slice(0, 1);
+        let row_parts = definition
+            .partition_scheme
+            .rows(&first_row)
+            .map_err(|error| BulkIngestError::InvalidStream {
+                detail: format!("partition column evaluation failed: {error}"),
+            })?;
+        let partition = row_parts
+            .partition(0)
+            .ok_or_else(|| BulkIngestError::InvalidStream {
+                detail: "null or out-of-range partition timestamp in Arrow IPC batch".to_owned(),
+            })?;
+        return Ok(vec![(partition, batch.clone())]);
+    }
     let row_parts = definition.partition_scheme.rows(batch).map_err(|error| {
         BulkIngestError::InvalidStream {
             detail: format!("partition column evaluation failed: {error}"),
@@ -582,7 +1127,6 @@ fn open_partition_writer(
     partition: &PhysicalPartition,
     ordinal: u32,
     schema: arrow::datatypes::SchemaRef,
-    shared_onpair_parsers: &Arc<SharedOnPairParsers>,
 ) -> Result<OpenPartitionWriter, BulkIngestError> {
     let file_uuid = Uuid::now_v7();
     let uri = bulk_object_uri(
@@ -609,18 +1153,26 @@ fn open_partition_writer(
         guard.push(object_key);
     }
 
+    let sort_key_names: Vec<String> = params
+        .definition
+        .layout
+        .sort_keys()
+        .iter()
+        .map(|k| k.column.clone())
+        .collect();
     let writer = BifrostVortexWriter::try_new_with_options(
         sink,
         schema.as_ref(),
         &uri,
         VortexWriterOptions {
             time_column: Some(params.definition.layout.time_column()),
-            sort_keys: &[],
+            sort_keys: &sort_key_names,
             bloom_columns: params.definition.layout.bloom_columns(),
             row_block_size: Some(BULK_ROW_BLOCK_SIZE),
             compression_preset: None,
             parallel_encode: true,
-            shared_onpair_parsers: Some(Arc::clone(shared_onpair_parsers)),
+            shared_onpair_parsers: None,
+            two_layer_compact: true,
         },
     )
     .map_err(|error| BulkIngestError::Internal {
@@ -802,10 +1354,10 @@ mod tests {
         assert_eq!(roll_target_bytes(0), 1);
     }
 
-    /// Non-trivial `sort_keys` are explicitly rejected with `UnsupportedPolicy`,
-    /// while the default `wyrd_ingested_at` layout passes validation.
+    /// Custom `sort_keys` and the default `wyrd_ingested_at` layout both pass
+    /// bulk-load policy validation when every referenced column exists.
     #[test]
-    fn non_empty_sort_keys_rejected() {
+    fn custom_sort_keys_accepted() {
         let iceberg_schema = Arc::new(
             iceberg::spec::Schema::builder()
                 .with_schema_id(0)
@@ -862,9 +1414,7 @@ mod tests {
             direction: SortDirectionWire::Asc,
             null_order: NullOrderWire::Last,
         }]);
-        let err = validate_bulk_table_policy("bifrost.datasets.events", &sorted)
-            .expect_err("sorted table must be rejected");
-        assert!(matches!(err, BulkIngestError::UnsupportedPolicy { .. }));
+        assert!(validate_bulk_table_policy("bifrost.datasets.events", &sorted).is_ok());
     }
 
     /// Caller-supplied `wyrd_*` or managed columns are rejected with
@@ -903,25 +1453,72 @@ mod tests {
         assert!(matches!(err, BulkIngestError::InvalidStream { .. }));
     }
 
-    /// Builds a registered user-table [`TableDefinition`] carrying `id` and
-    /// `url` plus all managed columns, partitioned by `wyrd_ingested_at` day.
-    ///
-    /// # Panics
-    ///
-    /// Panics if converting the fixture Arrow schema to Iceberg or resolving
-    /// its physical layout/partition scheme fails.
-    fn make_url_table_definition() -> Arc<TableDefinition> {
-        let user_fields = vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("url", DataType::Utf8, true),
-        ];
-        let full_arrow = Schema::new(crate::tables::managed_columns::ensure_managed_columns(
-            user_fields,
-        ));
-        let iceberg_schema =
-            Arc::new(crate::tables::iceberg_schema_for(&full_arrow).expect("iceberg schema"));
-        let arrow_schema =
-            iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema");
+    /// When one parallel merge worker returns an error, [`MergeWorkerGuard`]
+    /// signals cancellation to every sibling worker and joins all of them
+    /// before returning the error.
+    #[test]
+    fn merge_worker_guard_cancels_and_joins_all_siblings_on_error() {
+        let parent_cancel = CancellationToken::new();
+        let mut guard = MergeWorkerGuard::new(parent_cancel.clone());
+        let cancel_flag = guard.cancel_flag();
+
+        // Worker 0 fails immediately.
+        let failing = std::thread::spawn(|| -> MergeSealerOutcome {
+            Err(BulkIngestError::Internal {
+                detail: "simulated merge worker failure".to_owned(),
+            })
+        });
+        guard.push(failing);
+
+        // Sibling workers 1..=3 spin on `cancel_flag` and record when they exit.
+        let mut sibling_exited = Vec::new();
+        for _ in 0..3 {
+            let flag = Arc::clone(&cancel_flag);
+            let exited = Arc::new(AtomicBool::new(false));
+            let exited_clone = Arc::clone(&exited);
+            let handle = std::thread::spawn(move || -> MergeSealerOutcome {
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                // Brief work after observing cancel to prove the guard actually
+                // waits for join rather than returning immediately after setting
+                // the flag.
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                exited_clone.store(true, Ordering::Release);
+                Err(BulkIngestError::ShuttingDown)
+            });
+            guard.push(handle);
+            sibling_exited.push(exited);
+        }
+
+        let err = guard
+            .join_oldest()
+            .expect_err("failing worker error must propagate");
+        assert!(matches!(err, BulkIngestError::Internal { .. }));
+        assert!(
+            cancel_flag.load(Ordering::Acquire),
+            "guard must set worker cancel flag"
+        );
+        assert!(
+            parent_cancel.is_cancelled(),
+            "guard must cancel parent token"
+        );
+        assert_eq!(guard.len(), 0, "all sibling handles must be drained");
+        for (idx, exited) in sibling_exited.iter().enumerate() {
+            assert!(
+                exited.load(Ordering::Acquire),
+                "sibling worker {idx} must have been joined before join_oldest() returned"
+            );
+        }
+    }
+
+    /// Builds a test [`TableDefinition`] with `(group_key: Int64, payload: Utf8)`
+    /// plus managed columns and `sort_keys = [group_key ASC]`.
+    fn sorted_test_table_definition() -> Arc<TableDefinition> {
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
         let wire = PhysicalLayoutWire {
             time_column: None,
             partition_by: vec![PartitionFieldWire {
@@ -930,385 +1527,243 @@ mod tests {
                 buckets: None,
                 width: None,
             }],
-            sort_keys: Vec::new(),
+            sort_keys: vec![SortKeyWire {
+                column: "group_key".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            }],
             bloom_columns: Vec::new(),
         };
-        let layout = PhysicalLayout::resolve("bifrost.datasets.urls", &arrow_schema, Some(&wire))
-            .expect("layout builds");
-        let partition_scheme = PartitionScheme::of_wire(&wire, 0).expect("scheme builds");
+        let iceberg_schema =
+            crate::tables::build_iceberg_schema(&user_schema).expect("build iceberg schema");
+        let arrow_schema =
+            iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema");
+        let layout =
+            PhysicalLayout::resolve("bifrost.datasets.direct_sorted", &arrow_schema, Some(&wire))
+                .expect("resolve layout");
+        let partition_scheme = PartitionScheme::of_wire(&wire, 0).expect("partition scheme");
         Arc::new(TableDefinition {
             table_version: TableVersion::INITIAL,
             spec_id: 0,
-            sort_order_id: 0,
+            sort_order_id: 1,
             schema: iceberg_schema,
             layout,
             partition_scheme,
         })
     }
 
-    /// Verifies that [`run_bulk_writer`]'s bounded pre-training window works
-    /// losslessly for both small loads (`< 32` batches, EOF flush) and large
-    /// loads (`> 32` batches, window flush + streaming continuation), releases
-    /// all `MemoryPool` reservations, and produces byte-identical `OnPair`
-    /// dictionary tables across batches and rolled output files.
-    ///
-    /// # Panics
-    ///
-    /// Panics if running the writer, opening written `.vortex` files, or
-    /// decoding/verifying rows fails.
+    /// In the `Direct` sorted path, rolling a Vortex file must never split an
+    /// equal-key run across sibling files: equal keys stay together in one file,
+    /// sibling files have strictly disjoint `[min_key, max_key]` ranges, and
+    /// `pool.reserved()` returns to `0` on completion.
     #[test]
-    fn pretrain_window_small_eof_and_large_window_flush_lossless_shared_onpair() {
-        use arrow::array::{Int64Array, StringArray};
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
-        use object_store::memory::InMemory;
-        use wyrd_spec::auth::PrincipalId;
-
+    fn direct_sorted_path_preserves_equal_key_runs_across_file_roll_boundaries() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("test runtime");
+            .expect("build tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("local object store"),
+        );
+        let pool = crate::resources::bounded_memory_pool(64 << 20);
+        let definition = sorted_test_table_definition();
+        let bulk_op_id = Uuid::now_v7();
+        let warehouse = format!("file://{}", dir.path().display());
+        let table_location = format!("{warehouse}/tables/direct_sorted");
 
-        let definition = make_url_table_definition();
-        let input_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("url", DataType::Utf8, true),
-        ]));
-
-        let run_case = |num_batches: usize, rows_per_batch: usize, roll_target: u64| {
-            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let memory_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 << 20));
-            let tenant = DataTenantId::new_v7();
-            let warehouse = "memory://warehouse";
-            let table_location = format!("{warehouse}/bifrost/datasets/urls");
-            let (tx, rx) = mpsc::channel::<ReservedBatch>(64);
-
-            let mut expected_ids: Vec<i64> = Vec::with_capacity(num_batches * rows_per_batch);
-            let mut expected_urls: Vec<String> = Vec::with_capacity(num_batches * rows_per_batch);
-
-            for b in 0..num_batches {
-                let mut ids = Vec::with_capacity(rows_per_batch);
-                let mut urls = Vec::with_capacity(rows_per_batch);
-                for r in 0..rows_per_batch {
-                    let row_id = i64::try_from(b * rows_per_batch + r).expect("row id fits i64");
-                    let url = format!(
-                        "https://shard-{:02}.wyrd-bulk-test.example.com/v1/catalog/item-{:03}/details?env=prod&batch={b:02}",
-                        b % 8,
-                        r % 32
-                    );
-                    ids.push(row_id);
-                    urls.push(url.clone());
-                    expected_ids.push(row_id);
-                    expected_urls.push(url);
-                }
-                let batch = RecordBatch::try_new(
-                    Arc::clone(&input_schema),
-                    vec![
-                        Arc::new(Int64Array::from(ids)),
-                        Arc::new(StringArray::from(urls)),
-                    ],
-                )
-                .expect("valid input batch");
-                let reservation = MemoryConsumer::new("test-bulk-batch").register(&memory_pool);
-                reservation
-                    .try_grow(batch.get_array_memory_size())
-                    .expect("reserve batch");
-                tx.try_send(ReservedBatch { batch, reservation })
-                    .expect("send batch");
-            }
-            drop(tx);
-
-            let params = BulkWriterParams {
-                tenant,
-                table_fqn: "bifrost.datasets.urls".to_owned(),
-                table_location,
-                warehouse_prefix: warehouse.to_owned(),
-                definition: Arc::clone(&definition),
-                bulk_op_id: Uuid::now_v7(),
-                attribution: Attribution::direct(PrincipalId::new(Uuid::now_v7())),
-                workload: None,
-                request_id: RequestId::now_v7(),
-                receipt_micros: 1_750_000_000_000_000,
-                roll_target_bytes: roll_target,
-                max_open_partitions: 8,
-                objects: Arc::clone(&objects),
-                runtime: rt.handle().clone(),
-                memory_pool: Arc::clone(&memory_pool),
-                uploaded_keys: Arc::new(Mutex::new(Vec::new())),
-                cancel: CancellationToken::new(),
-            };
-
-            let output = run_bulk_writer(rx, params).expect("run_bulk_writer succeeds");
-            assert_eq!(
-                output.rows_loaded,
-                u64::try_from(expected_ids.len()).expect("row count fits u64")
-            );
-            assert_eq!(
-                memory_pool.reserved(),
-                0,
-                "all batch memory reservations must be released after writer finishes"
-            );
-
-            let dir = tempfile::tempdir().expect("tempdir");
-            let mut decoded_ids: Vec<i64> = Vec::new();
-            let mut decoded_urls: Vec<String> = Vec::new();
-            let mut onpair_dict_bytes: Vec<Vec<u8>> = Vec::new();
-
-            for (idx, df) in output.data_files.iter().enumerate() {
-                let rel_key = relativize_uri(warehouse, df.file_path()).expect("relativize uri");
-                let bytes = rt.block_on(async {
-                    objects
-                        .get(&object_store::path::Path::from(rel_key.as_str()))
-                        .await
-                        .expect("get object")
-                        .bytes()
-                        .await
-                        .expect("read bytes")
-                });
-                let file_path = dir.path().join(format!("out_{idx}.vortex"));
-                std::fs::write(&file_path, &bytes).expect("write temp vortex");
-                let run = crate::vortex::SealedRun::open(&file_path, tenant).expect("open vortex");
-
-                for onpair in crate::vortex::tests::collect_column_onpair_arrays(&run, "url") {
-                    onpair_dict_bytes.push(onpair.dict_bytes().as_slice().to_vec());
-                }
-
-                let batches: Vec<RecordBatch> = run
-                    .into_batches(None, 4096)
-                    .expect("plan batches")
-                    .collect::<Result<Vec<_>, _>>()
-                    .expect("decode batches");
-                for batch in batches {
-                    let id_col = batch
-                        .column_by_name("id")
-                        .expect("id column")
-                        .as_any()
-                        .downcast_ref::<Int64Array>()
-                        .expect("id is Int64");
-                    let url_col = batch
-                        .column_by_name("url")
-                        .expect("url column")
-                        .as_any()
-                        .downcast_ref::<StringArray>()
-                        .expect("url is Utf8");
-                    for row in 0..batch.num_rows() {
-                        decoded_ids.push(id_col.value(row));
-                        decoded_urls.push(url_col.value(row).to_owned());
-                    }
-                }
-            }
-
-            assert_eq!(
-                decoded_ids, expected_ids,
-                "id column must round-trip losslessly"
-            );
-            assert_eq!(
-                decoded_urls, expected_urls,
-                "url column must round-trip losslessly"
-            );
-            assert!(
-                !onpair_dict_bytes.is_empty(),
-                "url column must emit OnPair-encoded chunks"
-            );
-            for dict in &onpair_dict_bytes[1..] {
-                assert_eq!(
-                    dict, &onpair_dict_bytes[0],
-                    "all OnPair chunks across batches/files must share byte-identical dict_bytes"
-                );
-            }
-            output.data_files.len()
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_random(),
+            table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
+            table_location,
+            warehouse_prefix: warehouse,
+            definition,
+            bulk_op_id,
+            attribution: Attribution::default(),
+            workload: None,
+            request_id: RequestId::new("req-direct-sorted-test").expect("valid request id"),
+            receipt_micros: 1_700_000_000_000_000,
+            // Tiny roll threshold so multiple Vortex files roll during the
+            // Direct sorted write.
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
         };
 
-        // Case 1: Small load (< 32 batches, EOF flush).
-        let small_files = run_case(6, 256, 64 * 1024 * 1024);
-        assert_eq!(small_files, 1, "small load should produce 1 file");
-
-        // Case 2: Large load (> 32 batches, window flush at 32 + streaming remainder,
-        // rolling across >= 2 files to verify shared OnPair fingerprint across files).
-        let large_files = run_case(36, 512, 64 * 1024);
-        assert!(
-            large_files >= 2,
-            "large load with small roll target should roll across >= 2 files, got {large_files}"
-        );
-    }
-
-    /// Verifies that populated pre-training window failure paths — cancellation
-    /// (`ShuttingDown`), drain/write error (`ReservedColumn`) with remaining
-    /// buffered batches, and tight-pool OOM (`CapacityExceeded`) when opening
-    /// the partition sink — each return the expected error and release every
-    /// [`MemoryPool`] reservation (`reserved() == 0`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if constructing test fixtures or starting the test runtime fails.
-    #[test]
-    fn pretrain_window_cancel_drain_error_and_oom_release_all_reservations() {
-        use arrow::array::{Int64Array, StringArray};
-        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryConsumer};
-        use object_store::memory::InMemory;
-        use wyrd_spec::auth::PrincipalId;
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test runtime");
-
-        let definition = make_url_table_definition();
-        let input_schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("url", DataType::Utf8, true),
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
         ]));
-
-        let make_valid_batch = |tag: usize, pool: &Arc<dyn MemoryPool>| -> ReservedBatch {
-            let ids: Vec<i64> = (0..64)
-                .map(|r| i64::try_from(tag * 64 + r).expect("fits i64"))
-                .collect();
-            let urls: Vec<String> = (0..64)
-                .map(|r| format!("https://wyrd.example.com/item/{tag}/{r}"))
+        let make_batch = |keys: &[i64]| -> ReservedBatch {
+            let payloads: Vec<String> = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| format!("k{k}-row-{i:04}-{}", "x".repeat(48)))
                 .collect();
             let batch = RecordBatch::try_new(
-                Arc::clone(&input_schema),
+                Arc::clone(&user_schema),
                 vec![
-                    Arc::new(Int64Array::from(ids)),
-                    Arc::new(StringArray::from(urls)),
+                    Arc::new(arrow::array::Int64Array::from(keys.to_vec())),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
                 ],
             )
-            .expect("valid batch");
-            let reservation = MemoryConsumer::new("test-bulk-batch").register(pool);
-            reservation
-                .try_grow(batch.get_array_memory_size())
-                .expect("reserve batch");
-            ReservedBatch { batch, reservation }
+            .expect("build test batch");
+            ReservedBatch::try_new(batch, &pool, "test-direct-sorted").expect("reserve batch")
         };
 
-        let make_params = |pool: &Arc<dyn MemoryPool>, cancel: CancellationToken| {
-            let objects: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-            let warehouse = "memory://warehouse";
-            BulkWriterParams {
-                tenant: DataTenantId::new_v7(),
-                table_fqn: "bifrost.datasets.urls".to_owned(),
-                table_location: format!("{warehouse}/bifrost/datasets/urls"),
-                warehouse_prefix: warehouse.to_owned(),
-                definition: Arc::clone(&definition),
-                bulk_op_id: Uuid::now_v7(),
-                attribution: Attribution::direct(PrincipalId::new(Uuid::now_v7())),
-                workload: None,
-                request_id: RequestId::now_v7(),
-                receipt_micros: 1_750_000_000_000_000,
-                roll_target_bytes: 64 * 1024 * 1024,
-                max_open_partitions: 8,
-                objects,
-                runtime: rt.handle().clone(),
-                memory_pool: Arc::clone(pool),
-                uploaded_keys: Arc::new(Mutex::new(Vec::new())),
-                cancel,
+        // Construct sorted multi-batch input where equal-key runs intentionally
+        // span batch boundaries (key 10 spans batches 0..2, key 20 spans 2..4,
+        // key 30 spans 4..5).
+        let (tx, rx) = mpsc::channel(16);
+        let batches = vec![
+            make_batch(&[10; 256]),
+            make_batch(&[10; 256]),
+            make_batch(&[&[10; 128][..], &[20; 128][..]].concat()),
+            make_batch(&[20; 256]),
+            make_batch(&[&[20; 128][..], &[30; 128][..]].concat()),
+            make_batch(&[&[30; 128][..], &[40; 128][..]].concat()),
+            make_batch(&[50; 256]),
+        ];
+        for b in batches {
+            tx.blocking_send(b).expect("send batch");
+        }
+        drop(tx);
+
+        let output = run_bulk_writer(rx, params).expect("direct sorted bulk write succeeds");
+        assert_eq!(output.rows_loaded, 256 * 7);
+        assert!(
+            output.data_files.len() >= 2,
+            "expected multiple rolled files, got {}",
+            output.data_files.len()
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool.reserved() must return to 0 after Direct sorted completion"
+        );
+
+        // Read every written Vortex file directly and verify physical sort order
+        // and strict sibling disjointness (`file[i].max_key < file[i+1].min_key`).
+        let mut file_ranges: Vec<(i64, i64, usize)> = Vec::new();
+        for df in &output.data_files {
+            let rel = relativize_uri(&format!("file://{}", dir.path().display()), df.file_path())
+                .expect("relativize");
+            let full_path = dir.path().join(rel);
+            let run = crate::vortex::SealedRun::open_recovered(&full_path)
+                .expect("open written vortex file");
+            let mut file_keys = Vec::new();
+            for batch in run.into_batches(None, 1024).expect("plan vortex scan") {
+                let batch = batch.expect("decode vortex batch");
+                let idx = batch
+                    .schema()
+                    .index_of("group_key")
+                    .expect("group_key column");
+                let col = batch
+                    .column(idx)
+                    .as_any()
+                    .downcast_ref::<arrow::array::Int64Array>()
+                    .expect("Int64Array");
+                for i in 0..col.len() {
+                    file_keys.push(col.value(i));
+                }
             }
+            assert!(!file_keys.is_empty(), "written file must be non-empty");
+            for w in file_keys.windows(2) {
+                assert!(
+                    w[0] <= w[1],
+                    "physical rows inside file must be non-decreasing: {} > {}",
+                    w[0],
+                    w[1]
+                );
+            }
+            file_ranges.push((
+                *file_keys.first().expect("non-empty"),
+                *file_keys.last().expect("non-empty"),
+                file_keys.len(),
+            ));
+        }
+
+        file_ranges.sort_by_key(|(lo, _, _)| *lo);
+        for w in file_ranges.windows(2) {
+            assert!(
+                w[0].1 < w[1].0,
+                "sibling files must be strictly disjoint (equal keys must never split): prev_max={} vs next_min={}",
+                w[0].1,
+                w[1].0
+            );
+        }
+    }
+
+    /// Mid-stream cancellation of `run_bulk_writer` releases all held
+    /// [`MemoryReservation`]s back to `pool.reserved() == 0`.
+    #[test]
+    fn writer_releases_memory_reservations_on_cancel_abort() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("local object store"),
+        );
+        let pool = crate::resources::bounded_memory_pool(64 << 20);
+        let definition = sorted_test_table_definition();
+        let cancel = CancellationToken::new();
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_random(),
+            table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
+            table_location: format!("{warehouse}/tables/cancel_abort"),
+            warehouse_prefix: warehouse,
+            definition,
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::default(),
+            workload: None,
+            request_id: RequestId::new("req-cancel-abort").expect("valid request id"),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1 << 20,
+            max_open_partitions: 8,
+            objects: store,
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: cancel.clone(),
         };
 
-        // 1. Populated-window cancellation: buffer 3 batches, then trigger
-        // cancel before EOF; writer must return ShuttingDown and leak 0 bytes.
-        {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-            let cancel = CancellationToken::new();
-            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
-            for i in 0..3 {
-                tx.try_send(make_valid_batch(i, &pool)).expect("send batch");
-            }
-            let cancel_for_sender = cancel.clone();
-            let writer_params = make_params(&pool, cancel);
-            let handle = std::thread::spawn(move || run_bulk_writer(rx, writer_params));
-            // Wait briefly for the 3 batches to be pulled into pretrain_window,
-            // then cancel and close the channel.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while tx.capacity() < 16 && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            cancel_for_sender.cancel();
-            drop(tx);
-            let err = handle
-                .join()
-                .expect("writer thread joined")
-                .expect_err("cancelled writer must fail");
-            assert!(
-                matches!(err, BulkIngestError::ShuttingDown),
-                "expected ShuttingDown, got {err:?}"
-            );
-            assert_eq!(
-                pool.reserved(),
-                0,
-                "cancelled populated window must release all reservations"
-            );
-        }
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            user_schema,
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![3, 1, 2])),
+                Arc::new(arrow::array::StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .expect("build batch");
+        let reserved = ReservedBatch::try_new(batch, &pool, "test-abort").expect("reserve");
 
-        // 2. Drain/write error during flush_pretrain_window: batch 0 valid,
-        // batch 1 carries a reserved column, batch 2 valid (still inside Drain).
-        {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
-            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
-            tx.try_send(make_valid_batch(0, &pool))
-                .expect("send batch 0");
+        let (tx, rx) = mpsc::channel(4);
+        tx.blocking_send(reserved).expect("send");
+        cancel.cancel();
+        drop(tx);
 
-            let bad_schema = Arc::new(Schema::new(vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new(WYRD_REQUEST_ID, DataType::Utf8, true),
-            ]));
-            let bad_batch = RecordBatch::try_new(
-                bad_schema,
-                vec![
-                    Arc::new(Int64Array::from(vec![1_i64])),
-                    Arc::new(StringArray::from(vec!["spoofed"])),
-                ],
-            )
-            .expect("bad batch");
-            let bad_res = MemoryConsumer::new("test-bad-batch").register(&pool);
-            bad_res
-                .try_grow(bad_batch.get_array_memory_size())
-                .expect("reserve bad batch");
-            tx.try_send(ReservedBatch {
-                batch: bad_batch,
-                reservation: bad_res,
-            })
-            .expect("send bad batch");
-
-            tx.try_send(make_valid_batch(2, &pool))
-                .expect("send batch 2");
-            drop(tx);
-
-            let err = run_bulk_writer(rx, make_params(&pool, CancellationToken::new()))
-                .expect_err("reserved column in window must fail drain");
-            assert!(
-                matches!(err, BulkIngestError::ReservedColumn { ref column } if column == WYRD_REQUEST_ID),
-                "expected ReservedColumn({WYRD_REQUEST_ID}), got {err:?}"
-            );
-            assert_eq!(
-                pool.reserved(),
-                0,
-                "drain error must release all remaining buffered reservations"
-            );
-        }
-
-        // 3. Tight-pool OOM: pool fits the 3 small buffered batches (< 64 KiB)
-        // but cannot satisfy RemoteObjectSink's multipart buffer reservation.
-        {
-            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(512 * 1024));
-            let (tx, rx) = mpsc::channel::<ReservedBatch>(16);
-            for i in 0..3 {
-                tx.try_send(make_valid_batch(i, &pool)).expect("send batch");
-            }
-            drop(tx);
-
-            let err = run_bulk_writer(rx, make_params(&pool, CancellationToken::new()))
-                .expect_err("tight pool must fail with CapacityExceeded");
-            assert!(
-                matches!(err, BulkIngestError::CapacityExceeded { .. }),
-                "expected CapacityExceeded, got {err:?}"
-            );
-            assert_eq!(
-                pool.reserved(),
-                0,
-                "tight-pool OOM must release all buffered reservations"
-            );
-        }
+        let err = run_bulk_writer(rx, params).expect_err("cancelled writer must fail");
+        assert!(matches!(err, BulkIngestError::ShuttingDown));
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool.reserved() must return to 0 after cancel/abort"
+        );
     }
 }

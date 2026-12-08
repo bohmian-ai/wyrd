@@ -181,3 +181,572 @@ async fn test_unknown_or_disabled_edition_is_rejected() -> VortexResult<()> {
     );
     Ok(())
 }
+
+/// A file written under frozen `WYRD_2026_11_0` (without `WYRD_2026_12_0`)
+/// remains readable by a session initialized with `WYRD_2026_12_0`.
+#[tokio::test]
+async fn test_wyrd_2026_11_0_backward_read_under_2026_12_0() -> VortexResult<()> {
+    use crate::vortex::bloom::WyrdBloomV1;
+    use crate::vortex::edition::{DECLARATION, FAMILY, WYRD_2026_11_0};
+    use crate::vortex::variant::get::WyrdVariantGet;
+    use vortex::array::scalar_fn::session::ScalarFnSessionExt;
+    use vortex::layout::LayoutPlugin;
+    use vortex::layout::session::LayoutSessionExt;
+
+    let legacy_writer = VortexSession::default();
+    {
+        let layouts = legacy_writer.layouts();
+        layouts.register(&WyrdBloom as &dyn LayoutPlugin);
+        layouts.register(&WyrdBloomV1 as &dyn LayoutPlugin);
+        layouts.register(&WyrdVariant as &dyn LayoutPlugin);
+    }
+    legacy_writer.scalar_fns().register(WyrdVariantGet);
+    crate::vortex::variant::register_kernels(&legacy_writer);
+    legacy_writer.editions().declare_family(&FAMILY)?;
+    legacy_writer.register_edition(&DECLARATION)?;
+    legacy_writer.enable_edition(WYRD_2026_11_0)?;
+
+    let array = table(&legacy_writer)?;
+    let bytes = write(&legacy_writer, array.clone()).await?;
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = reader
+        .open_options()
+        .include_metadata()
+        .open_buffer(bytes)?;
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    let mut exec = reader.create_execution_ctx();
+    for field in ["id", "tags"] {
+        let column = |a: &ArrayRef| a.clone().apply(&get_item(field, root()));
+        assert_arrays_eq(&column(&read)?, &column(&array)?, &mut exec);
+    }
+    Ok(())
+}
+
+fn inspect_phase2_layouts(
+    layout: &LayoutRef,
+    found_sorted_front_coded_dict_with_zoned_codes: &mut bool,
+    ids: &mut Vec<String>,
+) -> VortexResult<()> {
+    use vortex::layout::layouts::dict::Dict;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    ids.push(layout.encoding_id().to_string());
+    let children = layout.children()?;
+    if let Some(dict) = layout.as_opt::<Dict>()
+        && dict.is_sorted()
+        && dict.is_front_coded()
+        && children.iter().any(|child| child.is::<Zoned>())
+    {
+        *found_sorted_front_coded_dict_with_zoned_codes = true;
+    }
+    for child in children {
+        inspect_phase2_layouts(&child, found_sorted_front_coded_dict_with_zoned_codes, ids)?;
+    }
+    Ok(())
+}
+
+/// Phase 2 `WYRD_2026_12_0` `two_layer_compact` file round-trips sorted
+/// front-coded `u32` `DictLayout` (with per-granule `Zoned` dict codes),
+/// `SumV2` integer statistics, and full Bifrost complex types (`Struct`,
+/// `List`, `Map`, `WyrdVariant`, `WyrdBloom`).
+#[tokio::test]
+async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() -> VortexResult<()> {
+    use arrow::array::{
+        Int32Array, ListBuilder, MapBuilder, RecordBatch, StringBuilder, StructArray,
+    };
+    use arrow::datatypes::{DataType, Field, Fields, Schema};
+    use std::collections::HashMap;
+    use wyrd_spec::DataTenantId;
+
+    use crate::tables::fields::PARQUET_FIELD_ID;
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    let rows = 512usize;
+    let counter_ids: Vec<i32> = (0..rows)
+        .map(|i| i32::try_from(i % 17).unwrap_or(0))
+        .collect();
+    let urls: Vec<String> = (0..rows)
+        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
+        .collect();
+
+    let mut list_builder = ListBuilder::new(arrow::array::Int32Builder::new());
+    for i in 0..rows {
+        list_builder
+            .values()
+            .append_value(i32::try_from(i).unwrap_or(0));
+        list_builder
+            .values()
+            .append_value(i32::try_from(i + 1).unwrap_or(0));
+        list_builder.append(true);
+    }
+    let list_col: ArrowArrayRef = Arc::new(list_builder.finish());
+
+    let mut map_builder = MapBuilder::new(
+        None,
+        StringBuilder::new(),
+        arrow::array::Int64Builder::new(),
+    );
+    for i in 0..rows {
+        map_builder.keys().append_value(format!("k{}", i % 4));
+        map_builder
+            .values()
+            .append_value(i64::try_from(i).unwrap_or(0));
+        map_builder.append(true)?;
+    }
+    let map_col: ArrowArrayRef = Arc::new(map_builder.finish());
+
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let struct_col: ArrowArrayRef = Arc::new(StructArray::try_new(
+        struct_fields.clone(),
+        vec![
+            Arc::new(Int32Array::from(counter_ids.clone())),
+            Arc::new(StringArray::from(urls.clone())),
+        ],
+        None,
+    )?);
+
+    let json: ArrowArrayRef = Arc::new(StringArray::from_iter(
+        (0..rows).map(|i| Some(format!(r#"{{"score":{i}}}"#))),
+    ));
+    let variant_arr = json_to_variant(&json)?;
+    let variant_field = wyrd_types::variant::variant_field("v", true);
+    let variant_struct = StructArray::from(variant_arr);
+    let variant_cast = arrow::compute::cast(&variant_struct, variant_field.data_type())?;
+
+    let id_field =
+        Field::new("counter_id", DataType::Int32, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID.to_owned(),
+            "1".to_owned(),
+        )]));
+    let schema = Arc::new(Schema::new(vec![
+        id_field,
+        Field::new("url", DataType::Utf8, false),
+        Field::new("nested", DataType::Struct(struct_fields), false),
+        Field::new("tags", list_col.data_type().clone(), true),
+        Field::new("attrs", map_col.data_type().clone(), true),
+        variant_field,
+    ]));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from(counter_ids.clone())),
+            Arc::new(StringArray::from(urls.clone())),
+            struct_col,
+            list_col,
+            map_col,
+            variant_cast,
+        ],
+    )?;
+
+    let bloom_cols = vec!["counter_id".to_owned()];
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::<u8>::new(),
+        &schema,
+        "test-phase2-object",
+        VortexWriterOptions {
+            bloom_columns: &bloom_cols,
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open compact writer");
+    writer.write(&batch).expect("write batch");
+    let (_, _, raw_bytes) = writer
+        .finish(DataTenantId::new_v7(), None)
+        .expect("finish compact file");
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = reader
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))?;
+
+    let mut found_dict = false;
+    let mut ids = Vec::new();
+    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
+    assert!(
+        found_dict,
+        "expected sorted, front-coded DictLayout with Zoned codes; layouts={ids:?}"
+    );
+    for owned in [WyrdBloom.id(), WyrdVariant.id(), "vortex.list".into()] {
+        assert!(ids.contains(&owned.to_string()), "{owned} not in {ids:?}");
+    }
+
+    let read = file.scan()?.into_array_stream()?.read_all().await?;
+    assert_eq!(read.len(), rows);
+    let mut exec = reader.create_execution_ctx();
+    let expected_ids = PrimitiveArray::from_iter(counter_ids).into_array();
+    let actual_ids = read.clone().apply(&get_item("counter_id", root()))?;
+    assert_arrays_eq(&actual_ids, &expected_ids, &mut exec);
+    let expected_urls = vortex::array::arrays::VarBinViewArray::from_iter_str(urls).into_array();
+    let actual_urls = read.apply(&get_item("url", root()))?;
+    assert_arrays_eq(&actual_urls, &expected_urls, &mut exec);
+    Ok(())
+}
+
+/// Collects leaf segment row counts for a column layout, unwrapping `Zoned`,
+/// `Dict` (via codes child), and `List` (via parent-row offsets child).
+fn leaf_segment_row_counts(layout: &LayoutRef) -> VortexResult<Vec<u64>> {
+    use vortex::layout::layouts::chunked::Chunked;
+    use vortex::layout::layouts::dict::Dict;
+    use vortex::layout::layouts::flat::Flat;
+    use vortex::layout::layouts::list::List;
+    use vortex::layout::layouts::zoned::Zoned;
+
+    if layout.is::<Flat>() {
+        return Ok(vec![layout.row_count()]);
+    }
+    if layout.is::<Chunked>() {
+        let mut counts = Vec::new();
+        for child in layout.children()? {
+            counts.extend(leaf_segment_row_counts(&child)?);
+        }
+        return Ok(counts);
+    }
+    if layout.is::<Zoned>() {
+        let children = layout.children()?;
+        return leaf_segment_row_counts(&children[0]);
+    }
+    if layout.is::<Dict>() {
+        let children = layout.children()?;
+        // Child 0 is dict values; child 1 is per-row codes.
+        return leaf_segment_row_counts(&children[1]);
+    }
+    if let Some(list) = layout.as_opt::<List>() {
+        return leaf_segment_row_counts(&list.offsets()?);
+    }
+    let children = layout.children()?;
+    if let Some(first) = children.first() {
+        return leaf_segment_row_counts(first);
+    }
+    Ok(vec![layout.row_count()])
+}
+
+/// Runs a V2 planner-driven scan over `file` with optional `filter` and
+/// concatenates all output batches into one array.
+async fn scan_v2_file(
+    session: &VortexSession,
+    file: &vortex::file::VortexFile,
+    filter: Option<vortex::expr::Expression>,
+) -> VortexResult<ArrayRef> {
+    use futures_util::TryStreamExt;
+    use vortex::array::arrays::ChunkedArray;
+    use vortex::io::session::RuntimeSessionExt;
+    use vortex::layout::scan::v2::ScanBuilder as V2ScanBuilder;
+    use vortex::scan::execution::driver::ScanDriver;
+
+    let bound_proj = root().bind(file.dtype())?;
+    let out_dtype = bound_proj.dtype().clone();
+    let bound_filter = filter.map(|expr| expr.bind(file.dtype())).transpose()?;
+    let builder = V2ScanBuilder::new(session.clone(), file.scan_file())
+        .with_projection(bound_proj)
+        .with_some_filter(bound_filter);
+    let batches: Vec<ArrayRef> = ScanDriver::new(session.handle(), 1, true)
+        .run(builder)
+        .try_collect()
+        .await?;
+    Ok(ChunkedArray::try_new(batches, out_dtype)?.into_array())
+}
+
+/// Under `two_layer_compact: true`, every column — numeric, `time_column`
+/// (`wyrd_ingested_at` via `no_dict_leaf`), sorted front-coded dictionary, and
+/// nested `Struct`/`List` parent-row streams — shares identical segment row
+/// boundaries (`segment_rows`, e.g. `16_384` = 2 x `8_192`-row granules).
+#[tokio::test]
+async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() -> VortexResult<()>
+{
+    use arrow::array::{
+        Int32Array, Int64Array, ListBuilder, RecordBatch, StructArray, TimestampMicrosecondArray,
+    };
+    use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
+    use wyrd_spec::DataTenantId;
+
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    let segment_rows = 16_384usize;
+    let total_rows = 40_000usize;
+    let expected_boundaries = vec![16_384u64, 16_384u64, 7_232u64];
+
+    let timestamps: Vec<i64> = (0..total_rows)
+        .map(|i| 1_700_000_000_000_000i64 + i64::try_from(i).unwrap_or(0) * 1_000)
+        .collect();
+    let counters: Vec<i64> = (0..total_rows)
+        .map(|i| i64::try_from(i * 3).unwrap_or(0))
+        .collect();
+    let urls: Vec<String> = (0..total_rows)
+        .map(|i| {
+            format!(
+                "https://wyrd.example.com/v1/resource/segment/{:02}/item",
+                i % 24
+            )
+        })
+        .collect();
+
+    let struct_fields = Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let nested_a: Vec<i32> = (0..total_rows)
+        .map(|i| i32::try_from(i % 1024).unwrap_or(0))
+        .collect();
+    let struct_col: ArrowArrayRef = Arc::new(StructArray::try_new(
+        struct_fields.clone(),
+        vec![
+            Arc::new(Int32Array::from(nested_a)),
+            Arc::new(StringArray::from(urls.clone())),
+        ],
+        None,
+    )?);
+
+    let mut list_builder = ListBuilder::new(arrow::array::Int32Builder::new());
+    for i in 0..total_rows {
+        list_builder
+            .values()
+            .append_value(i32::try_from(i % 100).unwrap_or(0));
+        list_builder.append(true);
+    }
+    let list_col: ArrowArrayRef = Arc::new(list_builder.finish());
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("counter_id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+        Field::new("nested", DataType::Struct(struct_fields), false),
+        Field::new("tags", list_col.data_type().clone(), false),
+    ]));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")),
+            Arc::new(Int64Array::from(counters)),
+            Arc::new(StringArray::from(urls)),
+            struct_col,
+            list_col,
+        ],
+    )?;
+
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::<u8>::new(),
+        &schema,
+        "test-uniform-segment-alignment",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            row_block_size: Some(segment_rows),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open compact writer");
+    writer.write(&batch).expect("write batch");
+    let (_, _, raw_bytes) = writer
+        .finish(DataTenantId::new_v7(), None)
+        .expect("finish compact file");
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = reader
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))?;
+
+    let root_children = file.footer().layout().children()?;
+    assert_eq!(root_children.len(), 5, "expected 5 top-level columns");
+
+    let time_bounds = leaf_segment_row_counts(&root_children[0])?;
+    let numeric_bounds = leaf_segment_row_counts(&root_children[1])?;
+    let dict_bounds = leaf_segment_row_counts(&root_children[2])?;
+    let nested_struct_children = root_children[3].children()?;
+    let nested_a_bounds = leaf_segment_row_counts(&nested_struct_children[0])?;
+    let nested_b_bounds = leaf_segment_row_counts(&nested_struct_children[1])?;
+    let list_parent_bounds = leaf_segment_row_counts(&root_children[4])?;
+
+    assert_eq!(
+        time_bounds, expected_boundaries,
+        "wyrd_ingested_at segments"
+    );
+    assert_eq!(numeric_bounds, expected_boundaries, "counter_id segments");
+    assert_eq!(dict_bounds, expected_boundaries, "dict url segments");
+    assert_eq!(nested_a_bounds, expected_boundaries, "nested.a segments");
+    assert_eq!(nested_b_bounds, expected_boundaries, "nested.b segments");
+    assert_eq!(
+        list_parent_bounds, expected_boundaries,
+        "tags parent segments"
+    );
+    Ok(())
+}
+
+/// Differential parity between V1 (`file.scan()`) and V2 (`ScanBuilder` +
+/// `ScanDriver`) on a `WYRD_2026_12_0` front-coded `two_layer_compact` file
+/// for full projections and pushed-down predicates (`=`, `LIKE`, and `>=`
+/// comparison), plus exact `SumI128` file and zoned statistics when the sum
+/// exceeds `i64::MAX`.
+#[tokio::test]
+async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> VortexResult<()> {
+    use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+    use vortex::array::aggregate_fn::fns::sum_i128::{SumI128, sum_i128_decimal_dtype};
+    use vortex::array::aggregate_fn::{AggregateFnVTableExt, EmptyOptions};
+    use vortex::array::dtype::Nullability;
+    use vortex::array::scalar::{DecimalValue, Scalar};
+    use vortex::array::stats::Precision;
+    use vortex::expr::{gt_eq, like};
+    use vortex::layout::layouts::zoned::Zoned;
+    use wyrd_spec::DataTenantId;
+
+    use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+    let rows = 512usize;
+    let big_val = i64::MAX / 2;
+    let big_ids: Vec<i64> = (0..rows)
+        .map(|i| big_val + i64::try_from(i % 7).unwrap_or(0))
+        .collect();
+    let expected_sum_i128: i128 = big_ids.iter().map(|&v| i128::from(v)).sum();
+    assert!(
+        expected_sum_i128 > i128::from(i64::MAX),
+        "test fixture sum must exceed i64::MAX"
+    );
+
+    let urls: Vec<String> = (0..rows)
+        .map(|i| format!("https://wyrd.example.com/path/segment/{:02}/item", i % 16))
+        .collect();
+    let timestamps: Vec<i64> = (0..rows)
+        .map(|i| 1_700_000_000_000_000i64 + i64::try_from(i).unwrap_or(0))
+        .collect();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("big_id", DataType::Int64, false),
+        Field::new("url", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(timestamps).with_timezone("UTC")),
+            Arc::new(Int64Array::from(big_ids)),
+            Arc::new(StringArray::from(urls)),
+        ],
+    )?;
+
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::<u8>::new(),
+        &schema,
+        "test-v1-v2-parity-sum-i128",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open compact writer");
+    writer.write(&batch).expect("write batch");
+    let (_, _, raw_bytes) = writer
+        .finish(DataTenantId::new_v7(), None)
+        .expect("finish compact file");
+
+    let reader = VortexSession::default();
+    initialize(&reader)?;
+    let file = reader
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(raw_bytes))?;
+
+    let mut found_dict = false;
+    let mut ids = Vec::new();
+    inspect_phase2_layouts(file.footer().layout(), &mut found_dict, &mut ids)?;
+    assert!(
+        found_dict,
+        "expected sorted, front-coded DictLayout; layouts={ids:?}"
+    );
+
+    // Verify `vortex.sum_i128` is persisted in both zoned stats and file stats
+    // with exact 128-bit precision (> i64::MAX).
+    let root_children = file.footer().layout().children()?;
+    let big_id_zoned = root_children[1]
+        .as_opt::<Zoned>()
+        .expect("big_id column should have ZonedLayout");
+    assert!(
+        big_id_zoned
+            .present_aggregates()
+            .iter()
+            .any(|name| name == "vortex.sum_i128"),
+        "big_id zoned aggregates missing vortex.sum_i128: {:?}",
+        big_id_zoned.present_aggregates()
+    );
+
+    let file_stats = file.file_stats().expect("file stats must be present");
+    let (big_id_stats, _) = file_stats
+        .get_by_path(&FieldPath::from_name("big_id"))
+        .expect("big_id file stats must be present");
+    let exact_sum = big_id_stats.get(&SumI128.bind(EmptyOptions));
+    assert_eq!(
+        exact_sum,
+        Precision::Exact(Scalar::decimal(
+            DecimalValue::I128(expected_sum_i128),
+            sum_i128_decimal_dtype(),
+            Nullability::Nullable,
+        )),
+        "file-level SumI128 must match exact 128-bit sum > i64::MAX"
+    );
+
+    // V1 vs V2 differential parity on full projection and pushed-down predicates.
+    let cases = [
+        ("full_projection", None),
+        (
+            "eq_predicate",
+            Some(eq(
+                get_item("url", root()),
+                lit("https://wyrd.example.com/path/segment/07/item"),
+            )),
+        ),
+        (
+            "like_predicate",
+            Some(like(get_item("url", root()), lit("%/segment/0_/item"))),
+        ),
+        (
+            "order_comparison_predicate",
+            Some(gt_eq(
+                get_item("url", root()),
+                lit("https://wyrd.example.com/path/segment/10/item"),
+            )),
+        ),
+    ];
+
+    let mut exec = reader.create_execution_ctx();
+    for (name, filter) in cases {
+        let mut v1_scan = file.scan()?;
+        if let Some(ref expr) = filter {
+            v1_scan = v1_scan.with_filter(expr.clone().bind(file.dtype())?);
+        }
+        let v1_out = v1_scan.into_array_stream()?.read_all().await?;
+        let v2_out = scan_v2_file(&reader, &file, filter).await?;
+
+        assert_eq!(
+            v1_out.len(),
+            v2_out.len(),
+            "{name}: V1 vs V2 row count mismatch"
+        );
+        assert!(v1_out.len() > 0, "{name}: expected non-empty result");
+        for field in ["wyrd_ingested_at", "big_id", "url"] {
+            let v1_col = v1_out.clone().apply(&get_item(field, root()))?;
+            let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
+            assert_arrays_eq(&v1_col, &v2_col, &mut exec);
+        }
+    }
+    Ok(())
+}

@@ -475,12 +475,23 @@ impl<K: GroupKey> WorkerKeyState<K> {
     /// additional rows without reallocating and matches `with_rle` mode, archiving
     /// the previous block into `completed_scatter_parts[p]` when full or switching
     /// between RLE and non-RLE scatter.
+    ///
+    /// Uses progressive block sizing (`SCATTER_BLOCK_CAP * {1, 2, 4, 8}` up to
+    /// `65_536` rows) so small/moderate queries keep low per-partition overhead
+    /// while 100M-row scatter queries cut block-roll allocations and mimalloc
+    /// page-extension churn by 4x–8x.
     #[inline]
     fn roll_scatter_block(&mut self, p: usize, needed: usize, with_rle: bool) {
         let cur = &mut self.scatter_parts[p];
         let mode_mismatch = !cur.keys.is_empty() && (cur.run_lens.is_empty() == with_rle);
         if mode_mismatch || cur.keys.len().saturating_add(needed) > cur.keys.capacity() {
-            let cap = SCATTER_BLOCK_CAP.max(needed);
+            let block_cap = match self.completed_scatter_parts[p].len() {
+                0 => SCATTER_BLOCK_CAP,
+                1 => SCATTER_BLOCK_CAP * 2,
+                2 => SCATTER_BLOCK_CAP * 4,
+                _ => SCATTER_BLOCK_CAP * 8,
+            };
+            let cap = block_cap.max(needed);
             let fresh = PartitionScatter::with_capacity_like(cur, cap, with_rle);
             let prev = std::mem::replace(cur, fresh);
             if !prev.keys.is_empty() {

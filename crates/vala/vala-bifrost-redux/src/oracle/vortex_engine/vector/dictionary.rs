@@ -1,16 +1,13 @@
 //! Per-worker decoded string and primitive dictionary caches.
 
-use std::sync::Arc;
-
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
-use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
+use vortex::array::arrays::PrimitiveArray;
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::mask::Mask;
 
 use super::super::german_str::{
-    BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes,
-    varbinview_allocated_bytes, varbinview_bytes_at,
+    BorrowedDict, GermanStr, SharedBorrowedDictRegistry, hash_opt_bytes, varbinview_bytes_at,
 };
 use super::read::{read_prim_f64, read_prim_i64, read_prim_u64};
 
@@ -360,22 +357,7 @@ impl DictValuesCache {
             return Ok((&mut self.str_entries[0], false));
         }
 
-        let (dict_slot, values) = shared_dicts.get_or_register_decoded(values_arr, || {
-            let decoded = Arc::new(
-                values_arr
-                    .clone()
-                    .execute::<VarBinViewArray>(ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
-            );
-            let validity = decoded
-                .as_ref()
-                .validity()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute_mask(decoded.len(), ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
-            Ok((decoded, decoded_bytes))
-        })?;
+        let (dict_slot, values) = shared_dicts.get_or_decode_varbinview(values_arr, ctx)?;
         let validity = values
             .as_ref()
             .validity()

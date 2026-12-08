@@ -4094,19 +4094,21 @@ fn shared_dict_registry_single_flight_dedup_concurrent() {
                 let (slot, dec) = reg
                     .get_or_register_decoded(&arr, || {
                         cnt.fetch_add(1, Ordering::SeqCst);
-                        let decoded = Arc::new(
-                            arr.clone()
-                                .execute::<VarBinViewArray>(&mut local_ctx)
-                                .expect("decode"),
-                        );
+                        let decoded = arr
+                            .clone()
+                            .execute::<VarBinViewArray>(&mut local_ctx)
+                            .expect("decode");
                         let validity = decoded
-                            .as_ref()
                             .validity()
                             .expect("validity")
                             .execute_mask(decoded.len(), &mut local_ctx)
                             .expect("mask");
                         let bytes = varbinview_allocated_bytes(&decoded, &validity);
-                        Ok((decoded, bytes))
+                        Ok(Arc::new(
+                            crate::storage::CachedDecodedVarBinView::new_uncached_with_bytes(
+                                decoded, bytes,
+                            ),
+                        ))
                     })
                     .expect("decoded register");
                 (slot, Arc::as_ptr(&dec) as usize)
@@ -5970,12 +5972,13 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     let vbv2 = VarBinViewArray::from_iter_str(dict2_strs.iter().map(String::as_str)).into_array();
     let (slot2, dec2) = reg
         .get_or_register_decoded(&vbv2, || {
-            let v = Arc::new(
-                vbv2.clone()
-                    .execute::<VarBinViewArray>(&mut vx_ctx)
-                    .expect("vbv2"),
-            );
-            Ok((v, 65_536))
+            let v = vbv2
+                .clone()
+                .execute::<VarBinViewArray>(&mut vx_ctx)
+                .expect("vbv2");
+            Ok(Arc::new(
+                crate::storage::CachedDecodedVarBinView::new_uncached_with_bytes(v, 65_536),
+            ))
         })
         .expect("reg2");
 

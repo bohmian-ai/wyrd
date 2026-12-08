@@ -1048,6 +1048,20 @@ pub(crate) fn vortex_col_to_arrow_slice(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?;
             arr.slice(*offset, *len)
         }
+        VortexColumn::PackedPrimitive {
+            array, offset, len, ..
+        } => {
+            let sliced = if *offset == 0 && *len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(*offset..*offset + *len)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?
+            };
+            sliced
+                .execute_arrow(None, ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+        }
         VortexColumn::RunEnd {
             source,
             source_offset,

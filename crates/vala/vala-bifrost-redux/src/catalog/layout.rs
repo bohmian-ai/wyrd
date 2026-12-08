@@ -50,13 +50,6 @@ pub const BUCKET_COUNT_RANGE: std::ops::RangeInclusive<u32> = 2..=1024;
 /// limit.
 pub const MAX_BLOOM_COLUMNS: usize = 16;
 
-/// Largest number of sort keys one declaration may carry.
-///
-/// Each additional key costs write-side sort time and buys progressively less
-/// clustering, so the contract caps the declaration rather than accepting an
-/// unbounded list and silently truncating it.
-pub const MAX_SORT_KEYS: usize = 4;
-
 /// Partition spec id table creation installs.
 ///
 /// Iceberg numbers a table's first spec `0`. A later revision adds a spec under
@@ -1338,22 +1331,14 @@ fn canonical_partition_by(
 ///
 /// # Errors
 /// Returns [`BifrostError::InvalidPhysicalLayout`] with
-/// [`PhysicalLayoutViolation::TooManyKeys`], `UnknownColumn`,
-/// `UnsupportedColumn`, or `Duplicate`.
+/// [`PhysicalLayoutViolation::UnknownColumn`], `UnsupportedColumn`, or
+/// `Duplicate`.
 fn canonical_sort_keys(
     table: &str,
     schema: &Schema,
     time_column: &str,
     declared: &[SortKeyWire],
 ) -> Result<Vec<LayoutSortKey>, BifrostError> {
-    if declared.len() > MAX_SORT_KEYS {
-        return Err(invalid(
-            table,
-            PhysicalLayoutField::SortKey,
-            PhysicalLayoutViolation::TooManyKeys,
-            None,
-        ));
-    }
     let mut seen = BTreeSet::new();
     let mut keys = Vec::with_capacity(declared.len().max(1));
     for key in declared {
@@ -1747,8 +1732,8 @@ pub enum TimePartitionError {
 #[cfg(test)]
 mod tests {
     use super::{
-        LayoutSortKey, MAX_BLOOM_COLUMNS, MAX_SORT_KEYS, NullOrder, PartitionTransform,
-        PhysicalLayout, SortDirection, TimeGranularity,
+        LayoutSortKey, MAX_BLOOM_COLUMNS, NullOrder, PartitionTransform, PhysicalLayout,
+        SortDirection, TimeGranularity,
     };
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
     use wyrd_spec::vala::api::{
@@ -2299,41 +2284,32 @@ mod tests {
         assert_eq!(managed.bloom_columns(), [RUN_ID, "region"]);
     }
 
-    /// The sort-key cap admits exactly `MAX_SORT_KEYS` and refuses the next
-    /// one before any per-key validation; unknown and duplicate keys stay
-    /// refused.
+    /// Composite sort keys have no arbitrary count cap; unknown, nested, and
+    /// duplicate sort keys stay refused.
     ///
     /// # Panics
     ///
-    /// Panics when a declaration at the cap is refused or a faulty one is
-    /// accepted or refused for a different field or column.
+    /// Panics when a valid composite sort-key list is refused or a faulty one
+    /// is accepted or refused for a different field or column.
     #[test]
     fn canonical_layout_refuses_shape_and_column_faults() {
         let schema = fixture_schema();
-        let four = vec![
+        let composite = vec![
             asc(WYRD_INGESTED_AT),
             asc(RUN_ID),
             asc("region"),
             asc("customer"),
+            asc("shard"),
+            asc("account"),
         ];
-        assert_eq!(four.len(), MAX_SORT_KEYS);
         assert!(
             PhysicalLayout::resolve(
                 TABLE,
                 &schema,
-                Some(&declaration(Vec::new(), four.clone(), Vec::new()))
+                Some(&declaration(Vec::new(), composite, Vec::new()))
             )
             .is_ok(),
-            "four declared keys are admitted"
-        );
-        let mut five = four;
-        five.push(asc("absent"));
-        assert_refused(
-            &schema,
-            &declaration(Vec::new(), five, Vec::new()),
-            PhysicalLayoutField::SortKey,
-            PhysicalLayoutViolation::TooManyKeys,
-            None,
+            "composite sort-key declarations with 5+ columns are admitted"
         );
         assert_refused(
             &schema,

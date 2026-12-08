@@ -23,7 +23,7 @@ use vortex::mask::Mask;
 use vortex_onpair::{OnPair, OnPairArraySlotsExt as _};
 
 use crate::resources::MetadataReservation;
-use crate::storage::DecodedOnPairCache;
+use crate::storage::{CachedDecodedVarBinView, DecodedOnPairCache};
 
 /// Fixed seed shared across all workers' [`LocalByteHasher`] instances so
 /// identical keys always route to the same partition and sub-bucket.
@@ -1121,8 +1121,10 @@ fn prim_usize_at_checked(arr: &PrimitiveArray, idx: usize) -> DataFusionResult<u
 /// [`SharedBorrowedDictRegistry`].
 #[derive(Clone)]
 pub(crate) enum BorrowedDict {
-    /// Decoded `VarBinViewArray` dictionary holding raw UTF-8/binary bytes.
-    Decoded(Arc<VarBinViewArray>),
+    /// Decoded `VarBinViewArray` dictionary holding raw UTF-8/binary bytes
+    /// (carrying its own [`MetadataReservation`] when backed by
+    /// [`DecodedOnPairCache`]).
+    Decoded(Arc<CachedDecodedVarBinView>),
     /// Compressed `OnPair` dictionary holding little-endian `u16` token bytes.
     Compressed(Arc<CompressedOnPairDict>),
 }
@@ -1301,7 +1303,7 @@ impl SharedBorrowedDictRegistry {
     pub(crate) fn get_decoded_with_slot(
         &self,
         source_values: &VortexArrayRef,
-    ) -> DataFusionResult<Option<(u32, Arc<VarBinViewArray>)>> {
+    ) -> DataFusionResult<Option<(u32, Arc<CachedDecodedVarBinView>)>> {
         let guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
         })?;
@@ -1481,6 +1483,12 @@ impl SharedBorrowedDictRegistry {
     /// Single-flight lookup-or-unpack for a compressed `OnPair` dictionary,
     /// consulting the node-wide [`DecodedOnPairCache`] before unpacking.
     ///
+    /// When [`DecodedOnPairCache`] already holds a canonical decoded
+    /// [`VarBinViewArray`] for `source_values` (from a prior heterogeneous
+    /// query), immediately switches the registry out of compressed mode and
+    /// returns `Ok(None)` so workers use the cached decoded dictionary without
+    /// triggering retroactive `redecode_dirty_workers` passes.
+    ///
     /// # Errors
     ///
     /// Returns a [`DataFusionError`] if unpacking `OnPair` buffers fails,
@@ -1490,6 +1498,15 @@ impl SharedBorrowedDictRegistry {
         source_values: &VortexArrayRef,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<Option<(u32, Arc<CompressedOnPairDict>)>> {
+        if !self.allow_compressed() {
+            return Ok(None);
+        }
+        if let Some(cache) = &self.onpair_cache
+            && cache.peek_decoded(source_values)
+        {
+            self.mark_non_compressed_seen();
+            return Ok(None);
+        }
         self.get_or_try_register_compressed(source_values, || {
             if let Some(cache) = &self.onpair_cache {
                 cache.get_or_try_build(source_values, ctx)
@@ -1499,11 +1516,38 @@ impl SharedBorrowedDictRegistry {
         })
     }
 
-    /// Single-flight lookup-or-decode for a UTF-8 `VarBinViewArray` dictionary.
+    /// Single-flight lookup-or-decode for a canonical UTF-8 `VarBinViewArray`
+    /// dictionary, consulting the node-wide [`DecodedOnPairCache`] before
+    /// decompressing `OnPair`/`FSST` arrays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if Vortex decoding, memory reservation, or
+    /// registry locking fails.
+    pub(crate) fn get_or_decode_varbinview(
+        &self,
+        source_values: &VortexArrayRef,
+        ctx: &mut ExecutionCtx,
+    ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
+        self.get_or_register_decoded(source_values, || {
+            if let Some(cache) = &self.onpair_cache {
+                cache.get_or_decode_varbinview(source_values, ctx)
+            } else {
+                let decoded = source_values
+                    .clone()
+                    .execute::<VarBinViewArray>(ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                Ok(Arc::new(CachedDecodedVarBinView::new_uncached(decoded)))
+            }
+        })
+    }
+
+    /// Single-flight lookup-or-decode for a UTF-8 [`CachedDecodedVarBinView`]
+    /// dictionary.
     ///
     /// At most one concurrent worker decompresses `source_values` while peers
     /// wait on a per-key gate (never holding the registry mutex during `decode`),
-    /// then reuse the registered `(dict_slot, Arc<VarBinViewArray>)`.
+    /// then reuse the registered `(dict_slot, Arc<CachedDecodedVarBinView>)`.
     ///
     /// # Errors
     ///
@@ -1512,8 +1556,8 @@ impl SharedBorrowedDictRegistry {
     pub(crate) fn get_or_register_decoded(
         &self,
         source_values: &VortexArrayRef,
-        decode: impl FnOnce() -> DataFusionResult<(Arc<VarBinViewArray>, usize)>,
-    ) -> DataFusionResult<(u32, Arc<VarBinViewArray>)> {
+        decode: impl FnOnce() -> DataFusionResult<Arc<CachedDecodedVarBinView>>,
+    ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
         let gate = {
             let mut guard = self.inner.lock().map_err(|_| {
                 DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
@@ -1549,29 +1593,29 @@ impl SharedBorrowedDictRegistry {
         if let Some(hit) = self.get_decoded_with_slot(source_values)? {
             return Ok(hit);
         }
-        let (decoded, decoded_bytes) = decode()?;
-        self.register(source_values, &decoded, decoded_bytes)
+        let decoded = decode()?;
+        self.register(source_values, &decoded)
     }
 
     /// Registers a decoded `(source_values, values)` dictionary if absent (by
     /// [`VortexArrayRef::ptr_eq`] among [`BorrowedDict::Decoded`] slots only)
     /// and returns `(dict_slot, registered_values)`.
     ///
-    /// Keeping decoded and compressed slots strictly disjoint ensures that
-    /// revisiting an evicted compressed dictionary after mixed mode disables
-    /// compression never aliases a compressed slot with a decoded [`GermanStr`].
+    /// When `values` is already charged against [`OracleMetadataResources`] via
+    /// [`DecodedOnPairCache`] (`values.is_cache_charged()`), skips charging the
+    /// query [`MemoryPool`] so the allocation is accounted once across its full
+    /// lifetime without double-charging.
     ///
     /// # Errors
     ///
-    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving `decoded_bytes`
-    /// exceeds the query memory pool, or [`DataFusionError::Execution`] if the
-    /// internal mutex is poisoned.
+    /// Returns [`DataFusionError::ResourcesExhausted`] if reserving uncached
+    /// `values.retained_bytes()` exceeds the query memory pool, or
+    /// [`DataFusionError::Execution`] if the internal mutex is poisoned.
     pub(crate) fn register(
         &self,
         source_values: &VortexArrayRef,
-        values: &Arc<VarBinViewArray>,
-        decoded_bytes: usize,
-    ) -> DataFusionResult<(u32, Arc<VarBinViewArray>)> {
+        values: &Arc<CachedDecodedVarBinView>,
+    ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
         let mut guard = self.inner.lock().map_err(|_| {
             DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
         })?;
@@ -1604,7 +1648,9 @@ impl SharedBorrowedDictRegistry {
                 "shared dictionary count exceeds 31-bit GermanStr limit".to_owned(),
             ));
         }
-        guard.reservation.try_grow(decoded_bytes)?;
+        if !values.is_cache_charged() {
+            guard.reservation.try_grow(values.retained_bytes())?;
+        }
         guard.dicts.push((
             source_values.clone(),
             BorrowedDict::Decoded(Arc::clone(values)),
@@ -2058,5 +2104,216 @@ mod tests {
                 );
             });
         }
+    }
+
+    /// Verifies that heterogeneous local `OnPair` dictionaries sharing equal
+    /// strings merge accurately, skip speculative compressed registration
+    /// (zero `redecode_dirty_workers`) on hot queries once canonical decoded
+    /// [`CachedDecodedVarBinView`] entries are cached in [`DecodedOnPairCache`],
+    /// and do not double-charge the query [`MemoryPool`] when cache-charged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `OnPair` compression, dictionary registration, pool charge
+    /// checks, or string equality checks fail.
+    #[test]
+    fn shared_borrowed_dict_registry_cached_decoded_skips_redecode_on_heterogeneous_onpair() {
+        use datafusion::execution::memory_pool::GreedyMemoryPool;
+        use vortex::array::buffer::BufferHandle;
+        use vortex::array::validity::Validity;
+        use vortex_onpair::OnPairArraySlotsExt as _;
+
+        let session = VortexSession::empty();
+        vortex_onpair::initialize(&session);
+        let mut ctx = session.create_execution_ctx();
+
+        let tag_onpair = |source: &VortexArrayRef,
+                          path_hash: [u8; 32],
+                          base_offset: u64,
+                          ctx: &mut ExecutionCtx| {
+            let view = source.as_opt::<OnPair>().expect("onpair");
+            let mut cursor = base_offset;
+            let mut next_tagged = |bytes: &[u8]| -> ByteBuffer {
+                let owned = ByteBuffer::copy_from(bytes);
+                let alignment = owned.alignment();
+                let off = cursor;
+                cursor = cursor.saturating_add(bytes.len() as u64 + 64);
+                let origin = crate::storage::StorageOrigin {
+                    path_hash,
+                    file_offset: off,
+                    base_ptr: owned.as_ptr().addr(),
+                    base_len: owned.len(),
+                };
+                ByteBuffer::from_external_owner(
+                    crate::storage::SegmentExternalOwner::from_byte_buffer(owned, origin),
+                    alignment,
+                )
+            };
+            let dict_bytes = BufferHandle::new_host(next_tagged(view.dict_bytes().as_slice()));
+            let mut tag_prim = |child: &VortexArrayRef| -> VortexArrayRef {
+                let prim = child
+                    .clone()
+                    .execute::<PrimitiveArray>(ctx)
+                    .expect("prim child");
+                let tagged = next_tagged(prim.buffer_handle().as_host().as_slice());
+                PrimitiveArray::from_byte_buffer(tagged, prim.ptype(), Validity::NonNullable)
+                    .into_array()
+            };
+            OnPair::try_new(
+                view.dtype().clone(),
+                dict_bytes,
+                tag_prim(view.dict_offsets()),
+                tag_prim(view.codes()),
+                tag_prim(view.codes_offsets()),
+                tag_prim(view.uncompressed_lengths()),
+                Validity::NonNullable,
+            )
+            .expect("rebuild tagged onpair")
+            .into_array()
+        };
+
+        let shared_url = "https://common.wyrd.example.com/shared/analytics/path?id=42";
+        let mut rows_a: Vec<String> = (0..64)
+            .map(|i| format!("https://alpha-corpus-{i:02}.example.org/segment/alpha/{i}"))
+            .collect();
+        rows_a.push(shared_url.to_owned());
+
+        let mut rows_b: Vec<String> = (0..64)
+            .map(|i| format!("https://omega-corpus-{i:02}.different.net/bucket/omega/{i}"))
+            .collect();
+        rows_b.push(shared_url.to_owned());
+
+        let vbv_a = VarBinViewArray::from_iter_str(rows_a.iter().map(String::as_str)).into_array();
+        let vbv_b = VarBinViewArray::from_iter_str(rows_b.iter().map(String::as_str)).into_array();
+        let raw_a =
+            vortex_onpair::onpair_compress(&vbv_a, vortex_onpair::Config::default(), &mut ctx)
+                .expect("compress onpair_a");
+        let raw_b =
+            vortex_onpair::onpair_compress(&vbv_b, vortex_onpair::Config::default(), &mut ctx)
+                .expect("compress onpair_b");
+
+        let tenant = *blake3::hash(b"tenants/t1/hits/00001.vortex").as_bytes();
+        let onpair_a = tag_onpair(&raw_a, tenant, 4096, &mut ctx);
+        let onpair_b = tag_onpair(&raw_b, tenant, 1_048_576, &mut ctx);
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let cache = Arc::new(DecodedOnPairCache::new(
+            16 * 1024 * 1024,
+            Some(oracle.metadata()),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+
+        // Cold query: onpair_a registers compressed, onpair_b forces Mixed and
+        // populates Decoded entries in DecodedOnPairCache.
+        let reg_cold =
+            SharedBorrowedDictRegistry::with_onpair_cache(&pool, true, Some(Arc::clone(&cache)));
+        assert!(
+            reg_cold
+                .get_or_try_build_compressed(&onpair_a, &mut ctx)
+                .expect("cold comp a")
+                .is_some()
+        );
+        assert!(
+            reg_cold
+                .get_or_try_build_compressed(&onpair_b, &mut ctx)
+                .expect("cold comp b")
+                .is_none(),
+            "heterogeneous onpair_b must reject compressed mode"
+        );
+        let (_, dec_b_cold) = reg_cold
+            .get_or_decode_varbinview(&onpair_b, &mut ctx)
+            .expect("cold decode b");
+        let (_, dec_a_cold) = reg_cold
+            .get_or_decode_varbinview(&onpair_a, &mut ctx)
+            .expect("cold decode a");
+        assert!(dec_a_cold.is_cache_charged());
+        assert!(dec_b_cold.is_cache_charged());
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "cache-charged decoded dicts must not double-charge query MemoryPool"
+        );
+        let frozen_cold = reg_cold.freeze().expect("freeze cold registry");
+        assert!(
+            frozen_cold.has_mixed_compressed(),
+            "cold query had dirty compressed slot"
+        );
+        assert!(cache.peek_decoded(&onpair_a));
+        assert!(cache.peek_decoded(&onpair_b));
+
+        // Hot query: fresh registry with allow_compressed_onpair = true sees
+        // peek_decoded == true on first access, skips compressed mode entirely,
+        // hits cached Arc<CachedDecodedVarBinView>s, and requires zero redecode_dirty_workers.
+        let reg_hot =
+            SharedBorrowedDictRegistry::with_onpair_cache(&pool, true, Some(Arc::clone(&cache)));
+        assert!(
+            reg_hot
+                .get_or_try_build_compressed(&onpair_a, &mut ctx)
+                .expect("hot comp a")
+                .is_none(),
+            "cached decoded entry must fast-skip compressed registration"
+        );
+        assert!(
+            !reg_hot.allow_compressed(),
+            "registry must immediately disable compressed mode"
+        );
+        let (slot_a, dec_a_hot) = reg_hot
+            .get_or_decode_varbinview(&onpair_a, &mut ctx)
+            .expect("hot decode a");
+        let (slot_b, dec_b_hot) = reg_hot
+            .get_or_decode_varbinview(&onpair_b, &mut ctx)
+            .expect("hot decode b");
+        assert!(
+            Arc::ptr_eq(&dec_a_cold, &dec_a_hot),
+            "onpair_a must hit Decoded cache"
+        );
+        assert!(
+            Arc::ptr_eq(&dec_b_cold, &dec_b_hot),
+            "onpair_b must hit Decoded cache"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "hot query borrowing cache-charged decoded dicts must not double-charge query MemoryPool"
+        );
+
+        let frozen = reg_hot.freeze().expect("freeze hot registry");
+        assert!(
+            !frozen.has_mixed_compressed(),
+            "hot query must require zero redecode_dirty_workers"
+        );
+        assert!(
+            !frozen.has_any_compressed(),
+            "hot query must register zero compressed slots"
+        );
+        let store = StrStore::single(frozen.as_slice(), &[]);
+        let shared_idx = rows_a.len() - 1;
+        let gs_a = GermanStr::from_dict_entry(
+            varbinview_bytes_at(&dec_a_hot, shared_idx),
+            slot_a,
+            u32::try_from(shared_idx).expect("fits u32"),
+        );
+        let gs_b = GermanStr::from_dict_entry(
+            varbinview_bytes_at(&dec_b_hot, shared_idx),
+            slot_b,
+            u32::try_from(shared_idx).expect("fits u32"),
+        );
+        assert!(
+            store.eq(gs_a, gs_b),
+            "equal strings across heterogeneous OnPair dicts must compare equal"
+        );
+
+        // Uncached origin-free dictionary MUST charge the query MemoryPool.
+        let reg_uncached =
+            SharedBorrowedDictRegistry::with_onpair_cache(&pool, false, Some(Arc::clone(&cache)));
+        let (_, dec_uncached) = reg_uncached
+            .get_or_decode_varbinview(&raw_a, &mut ctx)
+            .expect("uncached decode");
+        assert!(!dec_uncached.is_cache_charged());
+        assert_eq!(
+            pool.reserved(),
+            dec_uncached.retained_bytes(),
+            "uncached decoded dict must charge query MemoryPool"
+        );
     }
 }

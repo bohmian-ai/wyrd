@@ -53,7 +53,7 @@ use vortex_onpair::OnPair;
 
 use super::german_str::{
     BYTE_HASHER_SEED, CompressedOnPairDict, SharedBorrowedDictRegistry, TokenDelimMeta, table_hash,
-    varbinview_allocated_bytes, varbinview_bytes_at,
+    varbinview_bytes_at,
 };
 use super::key_layout::{is_str_or_bin_type, vortex_col_to_arrow_slice};
 use super::vector::{DecodedSegment, DictCodes, VortexColumn};
@@ -952,24 +952,9 @@ impl DictEvalCache {
         let (arrow_vals, backed_by_shared_dict) = if is_str_or_bin_type(expected_dt)
             && let Some(registry) = shared_dicts
         {
-            let (_, vbv) = registry.get_or_register_decoded(source_values, || {
-                let decoded = Arc::new(
-                    source_values
-                        .clone()
-                        .execute::<VarBinViewArray>(ctx)
-                        .map_err(|e| DataFusionError::External(Box::new(e)))?,
-                );
-                let validity = decoded
-                    .as_ref()
-                    .validity()
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?
-                    .execute_mask(decoded.len(), ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
-                let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
-                Ok((decoded, decoded_bytes))
-            })?;
+            let (_, vbv) = registry.get_or_decode_varbinview(source_values, ctx)?;
             let arr = vbv
-                .as_ref()
+                .array()
                 .clone()
                 .into_array()
                 .execute_arrow(Some(expected_field), ctx)
@@ -1099,22 +1084,45 @@ fn eval_computed_col(
 ) -> DataFusionResult<VortexColumn> {
     if let Some(NativeKernel::TimestampSecondsPart(part)) = spec.native_kernel
         && spec.input_proj_cols.len() == 1
-        && let VortexColumn::Primitive {
-            array,
-            validity,
-            offset,
-            len,
-        } = &seg.columns[spec.input_proj_cols[0]]
-        && let Some(col) = try_eval_native_timestamp_part(
-            array,
-            validity,
-            *offset,
-            *len,
-            part,
-            spec.output_field.data_type(),
-        )
     {
-        return Ok(col);
+        match &seg.columns[spec.input_proj_cols[0]] {
+            VortexColumn::Primitive {
+                array,
+                validity,
+                offset,
+                len,
+            } => {
+                if let Some(col) = try_eval_native_timestamp_part(
+                    array,
+                    validity,
+                    *offset,
+                    *len,
+                    part,
+                    spec.output_field.data_type(),
+                ) {
+                    return Ok(col);
+                }
+            }
+            VortexColumn::PackedPrimitive {
+                array,
+                validity,
+                offset,
+                len,
+            } => {
+                if let Some(col) = try_eval_native_timestamp_part_packed(
+                    array,
+                    validity,
+                    *offset,
+                    *len,
+                    part,
+                    spec.output_field.data_type(),
+                    eval_ctx.ctx,
+                )? {
+                    return Ok(col);
+                }
+            }
+            _ => {}
+        }
     }
     if spec.input_proj_cols.len() == 1
         && !matches!(spec.output_field.data_type(), DataType::Boolean)
@@ -1241,6 +1249,114 @@ fn try_eval_native_timestamp_part(
         PType::I64 => build_prim!(array.as_slice::<i64>(), |v: i64| v),
         _ => None,
     }
+}
+
+/// Evaluates `date_part('second' | 'minute' | 'hour', to_timestamp_seconds(col))`
+/// over a FastLanes [`VortexColumn::PackedPrimitive`] `i32`/`i64` column by
+/// streaming 1,024-element L1 stack chunks with zero intermediate array allocation.
+fn try_eval_native_timestamp_part_packed(
+    array: &VortexArrayRef,
+    validity: &Mask,
+    offset: usize,
+    len: usize,
+    part: TimePart,
+    output_dt: &DataType,
+    ctx: &mut ExecutionCtx,
+) -> DataFusionResult<Option<VortexColumn>> {
+    let sliced = if offset == 0 && len == array.len() {
+        array.clone()
+    } else {
+        array
+            .slice(offset..offset + len)
+            .map_err(|e| DataFusionError::External(Box::new(e)))?
+    };
+    let sliced_validity = validity.slice(offset..(offset + len));
+    let vx_validity = vortex::array::validity::Validity::from_mask(
+        sliced_validity.clone(),
+        vortex::dtype::Nullability::Nullable,
+    );
+    macro_rules! stream_ts {
+        ($ty:ty, $to_i64:expr) => {{
+            let mut scratch = [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+            match output_dt {
+                DataType::Int32 => {
+                    let mut out = Vec::with_capacity(len);
+                    let ok = vortex::encodings::fastlanes::unpack_primitive_chunks(
+                        &sliced,
+                        &mut scratch,
+                        ctx,
+                        |chunk| {
+                            for &v in chunk {
+                                out.push(part.extract_seconds(($to_i64)(v)));
+                            }
+                        },
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if !ok {
+                        return Ok(None);
+                    }
+                    Some(PrimitiveArray::new(
+                        vortex::buffer::Buffer::from(out),
+                        vx_validity,
+                    ))
+                }
+                DataType::Int64 => {
+                    let mut out = Vec::with_capacity(len);
+                    let ok = vortex::encodings::fastlanes::unpack_primitive_chunks(
+                        &sliced,
+                        &mut scratch,
+                        ctx,
+                        |chunk| {
+                            for &v in chunk {
+                                out.push(i64::from(part.extract_seconds(($to_i64)(v))));
+                            }
+                        },
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if !ok {
+                        return Ok(None);
+                    }
+                    Some(PrimitiveArray::new(
+                        vortex::buffer::Buffer::from(out),
+                        vx_validity,
+                    ))
+                }
+                DataType::Float64 => {
+                    let mut out = Vec::with_capacity(len);
+                    let ok = vortex::encodings::fastlanes::unpack_primitive_chunks(
+                        &sliced,
+                        &mut scratch,
+                        ctx,
+                        |chunk| {
+                            for &v in chunk {
+                                out.push(f64::from(part.extract_seconds(($to_i64)(v))));
+                            }
+                        },
+                    )
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                    if !ok {
+                        return Ok(None);
+                    }
+                    Some(PrimitiveArray::new(
+                        vortex::buffer::Buffer::from(out),
+                        vx_validity,
+                    ))
+                }
+                _ => None,
+            }
+        }};
+    }
+    let prim = match sliced.dtype() {
+        vortex::dtype::DType::Primitive(PType::I32, _) => stream_ts!(i32, i64::from),
+        vortex::dtype::DType::Primitive(PType::I64, _) => stream_ts!(i64, |v: i64| v),
+        _ => None,
+    };
+    Ok(prim.map(|array| VortexColumn::Primitive {
+        array,
+        validity: sliced_validity,
+        offset: 0,
+        len,
+    }))
 }
 
 /// Converts a [`CachedEvalResult`] into a [`VortexColumn`] sharing the

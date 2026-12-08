@@ -1015,13 +1015,13 @@ async fn bulk_load_rejects_stale_and_post_alter_table_version() {
 }
 
 /// Physical policy enforcement: tables with custom non-empty `sort_keys` are
-/// rejected with HTTP 422 (`WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY`),
-/// while tables declaring a time partition plus an extra partition dimension
-/// write partitioned files and serve exact per-partition SQL queries.
+/// sorted by `BulkIngest` and stamped with Iceberg `sort_order_id`, while
+/// tables declaring a time partition plus an extra partition dimension write
+/// partitioned files and serve exact per-partition SQL queries.
 ///
 /// # Panics
 ///
-/// Panics if policy rejection or partitioned query verification fails.
+/// Panics if sorted bulk load or partitioned query verification fails.
 #[tokio::test]
 async fn bulk_load_sort_policy_rejection_and_multi_partition_writes() {
     let server = WyrdTestServer::start_bound()
@@ -1030,7 +1030,7 @@ async fn bulk_load_sort_policy_rejection_and_multi_partition_writes() {
     let (owner_client, _) =
         bootstrap_service_client(&server, None, "bulk-policy-owner", &["admin"]).await;
 
-    // 1. Custom non-empty sort_keys -> 422 WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY.
+    // 1. Custom non-empty sort_keys -> bulk_load sorts unsorted batches and commits.
     let sorted_fqn = format!("bifrost.datasets.bulk_sorted_{}", Uuid::now_v7().simple());
     let sorted_schema = basic_schema();
     let sorted_layout = PhysicalLayoutWire {
@@ -1054,25 +1054,20 @@ async fn bulk_load_sort_policy_rejection_and_multi_partition_writes() {
     )
     .await;
 
-    let policy_err = sorted_bifrost
+    let receipt = sorted_bifrost
         .bulk_load(
             &sorted_table,
             &sorted_schema,
-            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(basic_batch(
-                &sorted_schema,
-                1,
-                5,
-                "sorted",
-            ))]),
+            stream::iter(vec![
+                Ok::<RecordBatch, std::io::Error>(basic_batch(&sorted_schema, 10, 5, "hi")),
+                Ok::<RecordBatch, std::io::Error>(basic_batch(&sorted_schema, 1, 5, "lo")),
+            ]),
             BulkLoadOptions::default(),
         )
         .await
-        .expect_err("custom sort_keys table must reject bulk_load with 422");
-    assert_eq!(
-        policy_err.code(),
-        "WYRD_VALA_422_BIFROST_BULK_LOAD_UNSUPPORTED_POLICY"
-    );
-    assert_eq!(query_row_count(&sorted_bifrost, &sorted_fqn).await, 0);
+        .expect("custom sort_keys table must succeed via sorted bulk_load");
+    assert_eq!(receipt.rows_loaded, 10);
+    assert_eq!(query_row_count(&sorted_bifrost, &sorted_fqn).await, 10);
 
     // 2. Time partition + extra identity partition column -> writes one file per
     //    partition and queries return exact rows for each partition.
@@ -2027,6 +2022,355 @@ async fn bulk_load_fault_injected_landed_unacked_and_indeterminate_commit_journe
         27,
         "table must contain 15 + 12 = 27 rows (zero duplicates) after indeterminate recovery"
     );
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}
+
+/// Reads every `.vortex` file in `paths` directly via [`SealedRun`] and asserts:
+/// 1. Every file is non-empty and its physical rows are strictly non-decreasing
+///    in `(group_key ASC, seq ASC)` order.
+/// 2. Across all sibling files ordered by their minimum key, every adjacent
+///    pair satisfies `file[i].max_key < file[i + 1].min_key` (strictly disjoint,
+///    zero equal-key splits across sibling files).
+///
+/// Returns the total decoded row count across all files.
+///
+/// # Panics
+///
+/// Panics if any `.vortex` file fails to decode, is empty, is physically out
+/// of order, or overlaps a sibling file's `[min_key, max_key]` range.
+fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
+    let mut file_ranges: Vec<((i64, i64), (i64, i64), PathBuf)> = Vec::with_capacity(paths.len());
+    let mut total_rows: u64 = 0;
+
+    for path in paths {
+        let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
+            .expect("open committed bulk Vortex file");
+        let mut keys: Vec<(i64, i64)> = Vec::new();
+        for batch in run.into_batches(None, 2_048).expect("plan Vortex scan") {
+            let batch = batch.expect("decode Vortex batch");
+            let g_idx = batch
+                .schema()
+                .index_of("group_key")
+                .expect("group_key column");
+            let s_idx = batch.schema().index_of("seq").expect("seq column");
+            let groups = batch
+                .column(g_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("group_key is Int64");
+            let seqs = batch
+                .column(s_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("seq is Int64");
+            for i in 0..batch.num_rows() {
+                keys.push((groups.value(i), seqs.value(i)));
+            }
+        }
+        assert!(
+            !keys.is_empty(),
+            "committed Vortex file {} must contain at least one row",
+            path.display()
+        );
+        for pair in keys.windows(2) {
+            assert!(
+                pair[0] <= pair[1],
+                "physical rows inside {} are out of declared sort_keys order: {:?} > {:?}",
+                path.display(),
+                pair[0],
+                pair[1]
+            );
+        }
+        total_rows = total_rows.saturating_add(u64::try_from(keys.len()).expect("len fits u64"));
+        file_ranges.push((
+            *keys.first().expect("non-empty"),
+            *keys.last().expect("non-empty"),
+            path.clone(),
+        ));
+    }
+
+    file_ranges.sort_by_key(|(min_k, _, _)| *min_k);
+    for pair in file_ranges.windows(2) {
+        assert!(
+            pair[0].1 < pair[1].0,
+            "sibling Vortex files must have strictly disjoint [min_key, max_key] ranges \
+             (equal keys must not split across files): {} max={:?} vs {} min={:?}",
+            pair[0].2.display(),
+            pair[0].1,
+            pair[1].2.display(),
+            pair[1].0
+        );
+    }
+
+    total_rows
+}
+
+/// Physical sort-order and strict sibling file-disjointness journey test.
+///
+/// Ingests both multi-batch already-sorted data (exercising the `Direct` sorted
+/// path with equal-key runs spanning file roll boundaries) and multi-batch
+/// unsorted data (with repeated equal-key groups across batches) into tables
+/// declaring `sort_keys = [group_key ASC, seq ASC]`, reads back every committed
+/// `.vortex` file directly from storage, and verifies:
+/// - Every file's physical rows are strictly sorted in declared `sort_keys` order.
+/// - Sibling files have strictly disjoint `[min_key, max_key]` ranges
+///   (`file[i].max_key < file[i + 1].min_key`).
+///
+/// # Panics
+///
+/// Panics if bulk load fails, fewer than 2 files roll on the equal-key boundary
+/// load, any physical file is unsorted, or any sibling files overlap.
+#[tokio::test]
+async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
+    use iceberg::spec::TableProperties;
+    use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
+    use vala_bifrost_redux::catalog::TenantTableBinding;
+
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-sort-disjoint-owner", &["admin"]).await;
+    let tenant_id = server.pg_fixture().data_tenant_id();
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("group_key", DataType::Int64, false),
+        Field::new("seq", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let sorted_layout = PhysicalLayoutWire {
+        time_column: None,
+        partition_by: vec![PartitionFieldWire::new(
+            "wyrd_ingested_at",
+            PartitionTransformWire::Day,
+        )],
+        sort_keys: vec![
+            SortKeyWire {
+                column: "group_key".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            },
+            SortKeyWire {
+                column: "seq".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            },
+        ],
+        bloom_columns: Vec::new(),
+    };
+
+    let make_keyed_batch = |keys: &[(i64, i64)], tag: &str| -> RecordBatch {
+        let groups: Vec<i64> = keys.iter().map(|(g, _)| *g).collect();
+        let seqs: Vec<i64> = keys.iter().map(|(_, s)| *s).collect();
+        let payloads: Vec<String> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, (g, s))| format!("{tag}-g{g}-s{s}-r{i:05}-{}", "v".repeat(64)))
+            .collect();
+        RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(groups)),
+                Arc::new(Int64Array::from(seqs)),
+                Arc::new(StringArray::from(payloads)),
+            ],
+        )
+        .expect("construct keyed RecordBatch")
+    };
+
+    let catalog = Arc::clone(
+        server
+            .state()
+            .bifrost_catalog()
+            .expect("server exposes BifrostCatalog"),
+    );
+
+    // 1. Multi-batch ALREADY-SORTED load with equal-key runs spanning file roll
+    //    boundaries (Direct sorted path).
+    let sorted_fqn = format!(
+        "bifrost.datasets.bulk_phys_sorted_{}",
+        Uuid::now_v7().simple()
+    );
+    let (sorted_bifrost, sorted_table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&sorted_fqn, Arc::clone(&schema))
+            .expect("valid sorted TableConfig")
+            .with_layout(sorted_layout.clone()),
+    )
+    .await;
+
+    // Lower the Iceberg table's target file size so multi-batch loads roll
+    // across multiple real Vortex files inside the journey test.
+    let (sorted_ns, sorted_name) = split_table_fqn(&sorted_fqn);
+    let sorted_binding = TenantTableBinding::resolve((
+        tenant_id,
+        TableRef::new(
+            BifrostNamespace::from_wire(sorted_ns).expect("valid sorted namespace"),
+            sorted_name,
+        ),
+    ))
+    .expect("resolve sorted binding");
+    let iceberg_cat = catalog.iceberg_catalog();
+    let tbl = iceberg_cat
+        .load_table(&sorted_binding.table_ident())
+        .await
+        .expect("load sorted iceberg table");
+    let tx = Transaction::new(&tbl);
+    let update = tx.update_table_properties().set(
+        TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.to_owned(),
+        "16384".to_owned(),
+    );
+    update
+        .apply(tx)
+        .expect("apply target file size property")
+        .commit(iceberg_cat.as_ref())
+        .await
+        .expect("commit target file size property");
+
+    // Equal-key runs `(10, 1)`, `(20, 2)`, `(30, 3)` span across consecutive
+    // batches so file rolling must advance past each equal-key run without
+    // splitting it across sibling files.
+    let mut sorted_batches = Vec::new();
+    sorted_batches.push(make_keyed_batch(&vec![(10, 1); 400], "s0"));
+    sorted_batches.push(make_keyed_batch(&vec![(10, 1); 400], "s1"));
+    sorted_batches.push(make_keyed_batch(
+        &[&vec![(10, 1); 200][..], &vec![(20, 2); 200][..]].concat(),
+        "s2",
+    ));
+    sorted_batches.push(make_keyed_batch(&vec![(20, 2); 400], "s3"));
+    sorted_batches.push(make_keyed_batch(
+        &[&vec![(20, 2); 200][..], &vec![(30, 3); 200][..]].concat(),
+        "s4",
+    ));
+    sorted_batches.push(make_keyed_batch(&vec![(30, 3); 400], "s5"));
+    sorted_batches.push(make_keyed_batch(
+        &[&vec![(30, 3); 200][..], &vec![(40, 4); 200][..]].concat(),
+        "s6",
+    ));
+    sorted_batches.push(make_keyed_batch(&vec![(50, 5); 400], "s7"));
+
+    let op_sorted = Uuid::now_v7();
+    let sorted_receipt = sorted_bifrost
+        .bulk_load(
+            &sorted_table,
+            &schema,
+            stream::iter(
+                sorted_batches
+                    .into_iter()
+                    .map(Ok::<RecordBatch, std::io::Error>),
+            ),
+            BulkLoadOptions::default().with_bulk_op_id(op_sorted),
+        )
+        .await
+        .expect("sorted multi-batch bulk_load succeeds");
+    assert_eq!(sorted_receipt.rows_loaded, 400 * 8);
+    assert_eq!(query_row_count(&sorted_bifrost, &sorted_fqn).await, 3_200);
+
+    let sorted_vortex_files: Vec<PathBuf> =
+        find_files_containing(&storage_root, &op_sorted.to_string())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
+            .collect();
+    assert!(
+        sorted_vortex_files.len() >= 2,
+        "expected multiple rolled Vortex files on sorted equal-key load, got {}",
+        sorted_vortex_files.len()
+    );
+    let sorted_decoded_rows =
+        assert_vortex_files_sorted_and_strictly_disjoint(&sorted_vortex_files);
+    assert_eq!(sorted_decoded_rows, sorted_receipt.rows_loaded);
+
+    // 2. Multi-batch UNSORTED load with interleaved equal-key runs spanning
+    //    batches and file roll boundaries.
+    let unsorted_fqn = format!(
+        "bifrost.datasets.bulk_phys_unsorted_{}",
+        Uuid::now_v7().simple()
+    );
+    let (unsorted_bifrost, unsorted_table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&unsorted_fqn, Arc::clone(&schema))
+            .expect("valid unsorted TableConfig")
+            .with_layout(sorted_layout),
+    )
+    .await;
+
+    let (unsorted_ns, unsorted_name) = split_table_fqn(&unsorted_fqn);
+    let unsorted_binding = TenantTableBinding::resolve((
+        tenant_id,
+        TableRef::new(
+            BifrostNamespace::from_wire(unsorted_ns).expect("valid unsorted namespace"),
+            unsorted_name,
+        ),
+    ))
+    .expect("resolve unsorted binding");
+    let tbl2 = iceberg_cat
+        .load_table(&unsorted_binding.table_ident())
+        .await
+        .expect("load unsorted iceberg table");
+    let tx2 = Transaction::new(&tbl2);
+    let update2 = tx2.update_table_properties().set(
+        TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.to_owned(),
+        "16384".to_owned(),
+    );
+    update2
+        .apply(tx2)
+        .expect("apply target file size property")
+        .commit(iceberg_cat.as_ref())
+        .await
+        .expect("commit target file size property");
+
+    // Generate 12,000 unsorted rows (> SPILL_BLOCK_ROWS = 8,192) across 4
+    // batches with repeated equal `(group_key, seq)` groups so the Direct
+    // chunking + boundary-preserving roller exercises multi-file splitting on
+    // unsorted input too.
+    let mut unsorted_batches = Vec::new();
+    for batch_idx in 0..4_i64 {
+        let mut keys = Vec::with_capacity(3_000);
+        for i in 0..3_000_i64 {
+            let group_key = ((i * 7 + batch_idx * 3) % 15) * 10;
+            let seq = (i * 5 + batch_idx) % 4;
+            keys.push((group_key, seq));
+        }
+        unsorted_batches.push(make_keyed_batch(&keys, &format!("u{batch_idx}")));
+    }
+
+    let op_unsorted = Uuid::now_v7();
+    let unsorted_receipt = unsorted_bifrost
+        .bulk_load(
+            &unsorted_table,
+            &schema,
+            stream::iter(
+                unsorted_batches
+                    .into_iter()
+                    .map(Ok::<RecordBatch, std::io::Error>),
+            ),
+            BulkLoadOptions::default().with_bulk_op_id(op_unsorted),
+        )
+        .await
+        .expect("unsorted multi-batch bulk_load succeeds");
+    assert_eq!(unsorted_receipt.rows_loaded, 12_000);
+    assert_eq!(
+        query_row_count(&unsorted_bifrost, &unsorted_fqn).await,
+        12_000
+    );
+
+    let unsorted_vortex_files: Vec<PathBuf> =
+        find_files_containing(&storage_root, &op_unsorted.to_string())
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
+            .collect();
+    assert!(
+        !unsorted_vortex_files.is_empty(),
+        "expected at least one committed Vortex file on unsorted load"
+    );
+    let unsorted_decoded_rows =
+        assert_vortex_files_sorted_and_strictly_disjoint(&unsorted_vortex_files);
+    assert_eq!(unsorted_decoded_rows, unsorted_receipt.rows_loaded);
 
     server.shutdown().await.expect("server shuts down cleanly");
 }

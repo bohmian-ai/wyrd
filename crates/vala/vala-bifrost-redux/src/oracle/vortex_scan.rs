@@ -52,7 +52,13 @@ use super::exec::{HotObjects, mark_vortex_stale};
 use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
-use crate::storage::{RangeCache, SegmentExternalOwner, StorageOrigin};
+use crate::storage::file_cache::{
+    GranuleStats, ImmutableFileCache, ObjectIdentity, PreparedColumnStats, PreparedFileIndex,
+    PreparedIndexKey, StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
+};
+use crate::storage::{
+    RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_storage_origin,
+};
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
 
 /// One object's Vortex reads, failing as stale when the object is gone and
@@ -214,6 +220,14 @@ impl VortexReadAt for StaleMarkingReads {
 struct CachedSegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
+    /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
+    /// segments.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Owning tenant scoping [`ImmutableFileCache`] lookups and
+    /// [`SegmentIdentity`] provenance tagging.
+    tenant: Option<DataTenantId>,
+    /// Immutable 32-byte object identity derived from `path`.
+    object: ObjectIdentity,
     /// The object's normalized path in the cache, shared across segment lookups
     /// to avoid cloning a `String` per segment.
     path: Arc<str>,
@@ -224,15 +238,59 @@ struct CachedSegments {
     cache_writes: bool,
 }
 
+impl CachedSegments {
+    /// Tags `buffer` with stable [`SegmentIdentity`] provenance when `tenant`
+    /// is known, preserving its existing byte alignment and warehouse
+    /// [`StorageOrigin`] if already attached.
+    fn tag_with_identity(&self, id: SegmentId, buffer: ByteBuffer) -> ByteBuffer {
+        let Some(tenant_id) = self.tenant else {
+            return buffer;
+        };
+        if buffer.is_empty() {
+            return buffer;
+        }
+        let align = buffer.alignment();
+        let (path_hash, file_offset) =
+            buffer_storage_origin(&buffer).unwrap_or((self.object.to_bytes(), 0));
+        let base_ptr = buffer.as_ptr().addr();
+        let base_len = buffer.len();
+        let origin = StorageOrigin {
+            path_hash,
+            file_offset,
+            base_ptr,
+            base_len,
+        };
+        let identity = SegmentIdentity {
+            tenant_id,
+            object: self.object,
+            segment_id: *id,
+        };
+        ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer_with_identity(buffer, origin, identity),
+            align,
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl SegmentCache for CachedSegments {
-    /// Returns segment `id` from the cache, at the alignment it was stored
-    /// at.
+    /// Returns segment `id` from [`ImmutableFileCache`] (Layer-1 unwrapped
+    /// segment cache) or falls back to [`RangeCache`], at the alignment it was
+    /// stored at.
     ///
     /// # Errors
     ///
     /// Never fails; a segment not cached is `None`.
     async fn get(&self, id: SegmentId) -> VortexResult<Option<ByteBuffer>> {
+        if let (Some(file_cache), Some(tenant_id)) = (&self.immutable_file_cache, self.tenant)
+            && let Some(entry) = file_cache.get_unwrapped_segment(&UnwrappedSegmentKey {
+                tenant_id,
+                object: self.object,
+                segment_id: *id,
+            })
+        {
+            return Ok(Some(entry.value().bytes.clone()));
+        }
         Ok(self
             .cache
             .get_segment_arc(&self.path, *id)
@@ -244,27 +302,34 @@ impl SegmentCache for CachedSegments {
                 {
                     let base_ptr = bytes.as_ptr().addr();
                     let base_len = bytes.len();
-                    ByteBuffer::from_external_owner(
-                        SegmentExternalOwner::from_bytes(
+                    let storage_origin = StorageOrigin {
+                        path_hash,
+                        file_offset,
+                        base_ptr,
+                        base_len,
+                    };
+                    let owner = match self.tenant {
+                        Some(tenant_id) => SegmentExternalOwner::from_bytes_with_identity(
                             bytes,
-                            StorageOrigin {
-                                path_hash,
-                                file_offset,
-                                base_ptr,
-                                base_len,
+                            storage_origin,
+                            SegmentIdentity {
+                                tenant_id,
+                                object: self.object,
+                                segment_id: *id,
                             },
                         ),
-                        align,
-                    )
+                        None => SegmentExternalOwner::from_bytes(bytes, storage_origin),
+                    };
+                    ByteBuffer::from_external_owner(owner, align)
                 } else {
                     ByteBuffer::from(bytes).aligned(align)
                 }
             }))
     }
 
-    /// Caches segment `id` at its alignment when `cache_writes` is enabled,
-    /// transferring ownership without copying when the buffer is uniquely
-    /// owned and aligned.
+    /// Caches segment `id` at its alignment in [`ImmutableFileCache`] and
+    /// [`RangeCache`] when `cache_writes` is enabled, transferring ownership
+    /// without copying when the buffer is uniquely owned and aligned.
     ///
     /// # Errors
     ///
@@ -272,13 +337,29 @@ impl SegmentCache for CachedSegments {
     /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
         if self.cache_writes {
+            if let (Some(file_cache), Some(tenant_id)) = (&self.immutable_file_cache, self.tenant) {
+                let tagged = self.tag_with_identity(id, buffer.clone());
+                let estimated = tagged
+                    .len()
+                    .saturating_add(std::mem::size_of::<UnwrappedSegment>());
+                let _ = file_cache.get_or_insert_unwrapped_segment(
+                    UnwrappedSegmentKey {
+                        tenant_id,
+                        object: self.object,
+                        segment_id: *id,
+                    },
+                    estimated,
+                    || Ok::<_, ()>(UnwrappedSegment { bytes: tagged }),
+                );
+            }
             self.cache.put_segment_buffer_arc(&self.path, *id, buffer);
         }
         Ok(())
     }
 }
 
-/// A cache-only [`SegmentSource`] backed strictly by [`RangeCache::peek_segment_arc`].
+/// A cache-only [`SegmentSource`] backed by [`ImmutableFileCache`] and
+/// [`RangeCache::peek_segment_arc`].
 ///
 /// Used during single-pass `ScanSizer` pruning so speculative zone-map and
 /// `wyrd.bloom.v2` probes never trigger remote object-store IO or inflate
@@ -287,12 +368,28 @@ impl SegmentCache for CachedSegments {
 struct CacheOnlySegments {
     /// The node's byte cache.
     cache: Arc<RangeCache>,
+    /// Optional unified [`ImmutableFileCache`] checked before `cache`.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Owning tenant scoping [`ImmutableFileCache`] lookups.
+    tenant: Option<DataTenantId>,
+    /// Immutable 32-byte object identity derived from `path`.
+    object: ObjectIdentity,
     /// The object's normalized path in the cache.
     path: Arc<str>,
 }
 
 impl SegmentSource for CacheOnlySegments {
     fn request(&self, id: SegmentId) -> SegmentFuture {
+        if let (Some(file_cache), Some(tenant_id)) = (&self.immutable_file_cache, self.tenant)
+            && let Some(entry) = file_cache.get_unwrapped_segment(&UnwrappedSegmentKey {
+                tenant_id,
+                object: self.object,
+                segment_id: *id,
+            })
+        {
+            return std::future::ready(Ok(BufferHandle::new_host(entry.value().bytes.clone())))
+                .boxed();
+        }
         let hit = self.cache.peek_segment_arc(&self.path, *id);
         let result = match hit {
             Some((bytes, alignment)) => Ok(BufferHandle::new_host(
@@ -711,12 +808,41 @@ struct TenantVortexReaderFactory {
     /// The node's byte cache, for warehouse objects only: a staged scratch
     /// path can be reused, so staged scans read uncached.
     ranges: Option<Arc<RangeCache>>,
+    /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
+    /// segments and prepared footer/granule statistics indexes.
+    immutable_file_cache: Option<Arc<ImmutableFileCache>>,
     /// Oracle metadata memory root for charging cached opened-file entries.
     metadata_resources: Option<OracleMetadataResources>,
     /// Whether newly read segments should be admitted into `ranges`.
     cache_writes: bool,
     /// Authenticated tenant every seal must name.
     tenant: DataTenantId,
+}
+
+impl TenantVortexReaderFactory {
+    /// Ensures `path`'s [`PreparedFileIndex`] (including `GranuleStats::sum_i128`
+    /// from `vortex.sum_i128` / `vortex.sum_v2` stats when present) is populated
+    /// in [`ImmutableFileCache`] for `self.tenant`.
+    fn ensure_prepared_index(&self, path: &str, footer: &vortex::file::Footer) {
+        let Some(file_cache) = &self.immutable_file_cache else {
+            return;
+        };
+        let key = PreparedIndexKey {
+            tenant_id: self.tenant,
+            object: ObjectIdentity::from_path(path, None),
+        };
+        if file_cache.get_prepared_index(&key).is_some() {
+            return;
+        }
+        let col_count = footer
+            .statistics()
+            .map_or(0, |stats| stats.aggregates().len());
+        let estimated = std::mem::size_of::<PreparedFileIndex>()
+            .saturating_add(col_count.saturating_mul(std::mem::size_of::<PreparedColumnStats>()));
+        let _ = file_cache.get_or_insert_prepared_index(key, estimated, || {
+            Ok::<_, ()>(build_prepared_file_index(footer))
+        });
+    }
 }
 
 impl fmt::Debug for TenantVortexReaderFactory {
@@ -759,9 +885,13 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     /// warehouse objects; staged runs read every segment from disk.
     fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
         let cache = self.ranges.as_ref()?;
+        let path_str = file.path().as_ref();
         Some(Arc::new(CachedSegments {
             cache: Arc::clone(cache),
-            path: Arc::from(file.path().as_ref()),
+            immutable_file_cache: self.immutable_file_cache.clone(),
+            tenant: Some(self.tenant),
+            object: ObjectIdentity::from_path(path_str, None),
+            path: Arc::from(path_str),
             cache_writes: self.cache_writes,
         }))
     }
@@ -801,6 +931,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 file.object_meta.size,
             )
         {
+            self.ensure_prepared_index(file.path().as_ref(), cached.file().footer());
             return Ok(Some(Arc::clone(cached.storage_schema())));
         }
         let schema =
@@ -816,14 +947,19 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
             })?;
         let storage_schema = storage_schema(&schema);
+        self.ensure_prepared_index(file.path().as_ref(), vortex_file.footer());
         if let Some(cache) = &self.metadata_cache {
             let sizing_file = match &self.ranges {
                 Some(ranges) => {
+                    let path_str = file.path().as_ref();
                     vortex_file
                         .clone()
                         .with_segment_source(Arc::new(CacheOnlySegments {
                             cache: Arc::clone(ranges),
-                            path: Arc::from(file.path().as_ref()),
+                            immutable_file_cache: self.immutable_file_cache.clone(),
+                            tenant: Some(self.tenant),
+                            object: ObjectIdentity::from_path(path_str, None),
+                            path: Arc::from(path_str),
                         }))
                 }
                 None => vortex_file.clone(),
@@ -988,6 +1124,28 @@ pub(super) fn bind_warehouse_source_with_options(
     .with_batch_size(8_192)
 }
 
+/// Clones `source` with fresh DataFusion/Vortex metric registries and scan
+/// caches and binds tenant-proving warehouse reads in-memory, avoiding a
+/// `datafusion_proto` round-trip on physical-plan cache hits.
+pub(super) fn bind_warehouse_vortex_source_fresh(
+    source: &VortexSource,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    cache_writes: bool,
+) -> Arc<VortexSource> {
+    let bound = tenant_reads(
+        source.clone_with_fresh_metrics(),
+        &HotObjects::Warehouse(Arc::clone(storage)),
+        tenant,
+        cache_writes,
+    )
+    .with_batch_size(8_192);
+    bound.downcast_ref::<VortexSource>().map_or_else(
+        || Arc::new(source.clone_with_fresh_metrics()),
+        |vx| Arc::new(vx.clone()),
+    )
+}
+
 /// Internal Vortex metrics-registry marker recording the `RangeCache`
 /// write-admission decision bound to a [`VortexSource`].
 const RANGE_CACHE_WRITES_METRIC: &str = "wyrd.range_cache.writes";
@@ -1025,15 +1183,17 @@ fn tenant_reads(
     vortex::metrics::MetricBuilder::new(source.metrics_registry().as_ref())
         .counter(RANGE_CACHE_WRITES_METRIC)
         .add(u64::from(cache_writes));
-    let (store, cache, ranges, metadata_resources) = match objects {
+    let (store, cache, ranges, immutable_file_cache, metadata_resources) = match objects {
         HotObjects::Warehouse(storage) => (
             Arc::clone(storage.storage().objects()),
             storage.storage().metadata_cache().cloned(),
             storage.storage().data_cache().cloned(),
+            storage.storage().immutable_file_cache().cloned(),
             storage.storage().metadata_resources().cloned(),
         ),
         HotObjects::Staged(_) => (
             Arc::new(LocalFileSystem::new()) as Arc<dyn ObjectStore>,
+            None,
             None,
             None,
             None,
@@ -1043,6 +1203,7 @@ fn tenant_reads(
         store,
         metadata_cache: cache.clone(),
         ranges,
+        immutable_file_cache,
         metadata_resources,
         cache_writes,
         tenant,
@@ -1139,12 +1300,18 @@ pub(super) async fn open_cached_vortex_file(
         })?;
     let storage_schema = storage_schema(&schema);
     let sizing_file = match ranges {
-        Some(ranges) => vortex_file
-            .clone()
-            .with_segment_source(Arc::new(CacheOnlySegments {
-                cache: Arc::clone(ranges),
-                path: Arc::from(meta.location.as_ref()),
-            })),
+        Some(ranges) => {
+            let path_str = meta.location.as_ref();
+            vortex_file
+                .clone()
+                .with_segment_source(Arc::new(CacheOnlySegments {
+                    cache: Arc::clone(ranges),
+                    immutable_file_cache: None,
+                    tenant: Some(tenant),
+                    object: ObjectIdentity::from_path(path_str, None),
+                    path: Arc::from(path_str),
+                }))
+        }
         None => vortex_file.clone(),
     };
     let cached_metadata = Arc::new(CachedVortexMetadata::new(&vortex_file));
@@ -1230,9 +1397,13 @@ pub(super) async fn cache_footer(
     });
     let mut options = session.open_options().with_file_size(size);
     if let Some(ranges) = ranges {
+        let path_str = meta.location.as_ref();
         options = options.with_segment_cache(Arc::new(CachedSegments {
             cache: Arc::clone(ranges),
-            path: Arc::from(meta.location.as_ref()),
+            immutable_file_cache: None,
+            tenant: None,
+            object: ObjectIdentity::from_path(path_str, None),
+            path: Arc::from(path_str),
             cache_writes: true,
         }));
     }
@@ -1252,6 +1423,207 @@ pub(super) async fn cache_footer(
         CachedFileMetadataEntry::new(meta, Arc::new(CachedVortexMetadata::new(&file))),
     );
     Ok(file)
+}
+
+/// Extracts a [`StatScalar`] bound from a Vortex [`vortex::array::scalar::Scalar`].
+fn stat_scalar_from_vortex(scalar: &vortex::array::scalar::Scalar) -> Option<StatScalar> {
+    if scalar.is_null() {
+        return None;
+    }
+    if let Some(prim) = scalar.as_primitive_opt() {
+        if let Some(v) = prim.as_::<i64>() {
+            return Some(StatScalar::I64(v));
+        }
+        if let Some(v) = prim.as_::<u64>() {
+            return Some(StatScalar::U64(v));
+        }
+        if let Some(v) = prim.as_::<f64>() {
+            return Some(StatScalar::F64(v));
+        }
+    }
+    if let Some(b) = scalar.as_bool_opt().and_then(|b| b.value()) {
+        return Some(StatScalar::Bool(b));
+    }
+    if let Some(s) = scalar.as_utf8_opt().and_then(|u| u.value()) {
+        return Some(StatScalar::Bytes(s.as_bytes().to_vec()));
+    }
+    if let Some(b) = scalar.as_binary_opt().and_then(|b| b.value()) {
+        return Some(StatScalar::Bytes(b.to_vec()));
+    }
+    None
+}
+
+/// Extracts an exact signed 128-bit integer sum from a Vortex scalar
+/// (supporting `i64`/`u64` primitives, `Decimal` `i128` values, and 16-byte
+/// little-endian binary payloads).
+fn extract_i128_from_scalar(scalar: &vortex::array::scalar::Scalar) -> Option<i128> {
+    if scalar.is_null() {
+        return None;
+    }
+    if let Some(prim) = scalar.as_primitive_opt() {
+        if let Some(v) = prim.typed_value::<i64>() {
+            return Some(i128::from(v));
+        }
+        if let Some(v) = prim.typed_value::<u64>() {
+            return Some(i128::from(v));
+        }
+        if let Some(v) = prim.as_::<i64>() {
+            return Some(i128::from(v));
+        }
+        if let Some(v) = prim.as_::<u64>() {
+            return Some(i128::from(v));
+        }
+    }
+    if let Some(dec) = scalar.as_decimal_opt()
+        && let Some(val) = dec.decimal_value()
+    {
+        return match val {
+            vortex::array::scalar::DecimalValue::I8(v) => Some(i128::from(v)),
+            vortex::array::scalar::DecimalValue::I16(v) => Some(i128::from(v)),
+            vortex::array::scalar::DecimalValue::I32(v) => Some(i128::from(v)),
+            vortex::array::scalar::DecimalValue::I64(v) => Some(i128::from(v)),
+            vortex::array::scalar::DecimalValue::I128(v) => Some(v),
+            vortex::array::scalar::DecimalValue::I256(_) => None,
+        };
+    }
+    if let Some(bin) = scalar.as_binary_opt().and_then(|b| b.value())
+        && bin.len() == 16
+        && let Ok(arr) = <[u8; 16]>::try_from(bin.as_slice())
+    {
+        return Some(i128::from_le_bytes(arr));
+    }
+    None
+}
+
+/// Builds a [`PreparedFileIndex`] from a validated Vortex [`vortex::file::Footer`],
+/// populating per-column [`GranuleStats`] (including `sum_i128` and
+/// `sum_overflow` from `vortex.sum_i128` / `vortex.sum_v2` / `vortex.sum`
+/// aggregates when present).
+pub(crate) fn build_prepared_file_index(footer: &vortex::file::Footer) -> PreparedFileIndex {
+    let row_count = footer.row_count();
+    let mut columns = Vec::new();
+    if let Some(file_stats) = footer.statistics() {
+        columns.reserve(file_stats.aggregates().len());
+        for (idx, agg_stats) in file_stats.aggregates().iter().enumerate() {
+            let mut min = None;
+            let mut max = None;
+            let mut null_count = 0_u64;
+            let mut sum_i128 = None;
+            let mut sum_overflow = false;
+            let mut exact = true;
+            let mut sum_priority = 0_u8;
+
+            for stat in agg_stats.iter() {
+                let id = stat.aggregate_fn().id();
+                match id.as_ref() {
+                    "vortex.min" | "vortex.bounded_min" | "vortex.bounded_min_v2" => {
+                        match stat.value() {
+                            vortex::array::stats::Precision::Exact(s) => {
+                                if min.is_none() {
+                                    min = stat_scalar_from_vortex(s);
+                                }
+                            }
+                            vortex::array::stats::Precision::Inexact(s) => {
+                                if min.is_none() {
+                                    min = stat_scalar_from_vortex(s);
+                                    exact = false;
+                                }
+                            }
+                            vortex::array::stats::Precision::Absent => {}
+                        }
+                    }
+                    "vortex.max" | "vortex.bounded_max" | "vortex.bounded_max_v2" => {
+                        match stat.value() {
+                            vortex::array::stats::Precision::Exact(s) => {
+                                if max.is_none() {
+                                    max = stat_scalar_from_vortex(s);
+                                }
+                            }
+                            vortex::array::stats::Precision::Inexact(s) => {
+                                if max.is_none() {
+                                    max = stat_scalar_from_vortex(s);
+                                    exact = false;
+                                }
+                            }
+                            vortex::array::stats::Precision::Absent => {}
+                        }
+                    }
+                    "vortex.null_count" => {
+                        if let vortex::array::stats::Precision::Exact(s) = stat.value()
+                            && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
+                        {
+                            null_count = nc;
+                        }
+                    }
+                    "vortex.sum_i128" | "vortex.sum_v2" | "vortex.sum" => {
+                        let priority = match id.as_ref() {
+                            "vortex.sum_i128" => 3,
+                            "vortex.sum_v2" => 2,
+                            _ => 1,
+                        };
+                        if priority < sum_priority {
+                            continue;
+                        }
+                        // Inspect partial struct `(sum, is_overflow, is_empty)` first when present.
+                        if let Some(partial) = stat.partial()
+                            && let Some(struct_scalar) = partial.as_struct_opt()
+                        {
+                            let overflow_flag = struct_scalar
+                                .field_by_idx(1)
+                                .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
+                                .unwrap_or(false);
+                            if overflow_flag {
+                                sum_priority = priority;
+                                sum_overflow = true;
+                                sum_i128 = None;
+                                continue;
+                            }
+                            if let Some(sum_field) = struct_scalar.field_by_idx(0)
+                                && let Some(v) = extract_i128_from_scalar(&sum_field)
+                            {
+                                sum_priority = priority;
+                                sum_overflow = false;
+                                sum_i128 = Some(v);
+                                continue;
+                            }
+                        }
+                        if let vortex::array::stats::Precision::Exact(s) = stat.value() {
+                            if let Some(v) = extract_i128_from_scalar(s) {
+                                sum_priority = priority;
+                                sum_overflow = false;
+                                sum_i128 = Some(v);
+                            } else if s.is_null() && row_count > null_count {
+                                sum_priority = priority;
+                                sum_overflow = true;
+                                sum_i128 = None;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let non_null = u32::try_from(row_count.saturating_sub(null_count)).unwrap_or(u32::MAX);
+            columns.push(PreparedColumnStats {
+                col_id: u32::try_from(idx).unwrap_or(u32::MAX),
+                file_stats: GranuleStats {
+                    min,
+                    max,
+                    non_null,
+                    sum_i128,
+                    sum_overflow,
+                    dict_code_range: None,
+                    exact,
+                },
+                granules: Vec::new(),
+            });
+        }
+    }
+    PreparedFileIndex {
+        row_count,
+        granule_rows: 8_192,
+        columns,
+    }
 }
 
 #[cfg(test)]
@@ -1818,6 +2190,9 @@ pub(crate) mod tests {
         }
         let segments = CachedSegments {
             cache,
+            immutable_file_cache: None,
+            tenant: None,
+            object: ObjectIdentity::from_path(path.as_ref(), None),
             path: Arc::from(path.as_ref()),
             cache_writes: true,
         };
@@ -2081,6 +2456,9 @@ pub(crate) mod tests {
         let path = Path::from("tenant/spans/hot.vortex");
         let hot_writer = CachedSegments {
             cache: Arc::clone(&cache),
+            immutable_file_cache: None,
+            tenant: None,
+            object: ObjectIdentity::from_path(path.as_ref(), None),
             path: Arc::from(path.as_ref()),
             cache_writes: true,
         };
@@ -2091,6 +2469,9 @@ pub(crate) mod tests {
 
         let bulk_reader = CachedSegments {
             cache: Arc::clone(&cache),
+            immutable_file_cache: None,
+            tenant: None,
+            object: ObjectIdentity::from_path(path.as_ref(), None),
             path: Arc::from(path.as_ref()),
             cache_writes: false,
         };
@@ -2824,6 +3205,9 @@ pub(crate) mod tests {
         let adapter = SegmentCacheSourceAdapter::new(
             Arc::new(CachedSegments {
                 cache: Arc::clone(&cache),
+                immutable_file_cache: None,
+                tenant: None,
+                object: ObjectIdentity::from_path(path.as_ref(), None),
                 path: Arc::from(path.as_ref()),
                 cache_writes: true,
             }),

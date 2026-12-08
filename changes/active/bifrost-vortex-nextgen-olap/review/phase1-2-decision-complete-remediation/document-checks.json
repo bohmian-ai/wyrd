@@ -1,0 +1,16 @@
+{
+  "source_immutability": [
+    {
+      "root": "/home/thorrester/Documents/GitHub/wyrd-worktrees/wyrd-vortex",
+      "source_and_build_unchanged": true
+    },
+    {
+      "root": "/home/thorrester/Documents/GitHub/vortex",
+      "source_and_build_unchanged": true
+    }
+  ],
+  "documents_checked": 9,
+  "missing_links": [],
+  "whitespace_errors": [],
+  "runtime_checks": "not run; document authoring only"
+}

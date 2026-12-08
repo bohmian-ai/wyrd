@@ -1,0 +1,6 @@
+{"exp_id":"ref-serenedb-1b","stage":"reference","engine":"SereneDB","scale":"1B","mode":"ssd","load_time_s":310.0,"total_disk_gb":112.0,"geomean_vs_fastest":1.11,"queries_passed":92,"source":"serenedb/searchbench"}
+{"exp_id":"ref-clickhouse-sorted-1b","stage":"reference","engine":"ClickHouse-sorted","scale":"1B","mode":"ssd","load_time_s":401.0,"total_disk_gb":167.0,"geomean_vs_fastest":2.24,"queries_passed":92,"source":"serenedb/searchbench"}
+{"exp_id":"ref-quickwit-1b","stage":"reference","engine":"Quickwit","scale":"1B","mode":"ssd","load_time_s":6735.0,"total_disk_gb":128.0,"geomean_vs_fastest":2.65,"queries_passed":92,"source":"serenedb/searchbench"}
+{"exp_id":"ref-elasticsearch-1b","stage":"reference","engine":"Elasticsearch","scale":"1B","mode":"ssd","load_time_s":11911.0,"total_disk_gb":153.0,"geomean_vs_fastest":3.45,"queries_passed":92,"source":"serenedb/searchbench"}
+{"exp_id":"ref-clickhouse-unsorted-1b","stage":"reference","engine":"ClickHouse-unsorted","scale":"1B","mode":"ssd","load_time_s":395.0,"total_disk_gb":190.0,"geomean_vs_fastest":9.60,"queries_passed":92,"source":"serenedb/searchbench"}
+{"exp_id":"ref-victorialogs-1b","stage":"reference","engine":"VictoriaLogs","scale":"1B","mode":"ssd","load_time_s":5565.0,"total_disk_gb":50.2,"geomean_vs_fastest":26.51,"queries_passed":92,"source":"serenedb/searchbench"}

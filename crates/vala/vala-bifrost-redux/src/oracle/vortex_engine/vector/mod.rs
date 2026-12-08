@@ -21,7 +21,7 @@ use vortex::array::arrays::runend::{RunEndArrayExt as _, RunEndArraySlotsExt as 
 use vortex::array::arrays::slice::SliceArraySlotsExt as _;
 use vortex::array::arrays::struct_::StructArrayExt as _;
 use vortex::array::arrays::{
-    Chunked, Constant, Dict, Extension, PrimitiveArray, RunEnd, Slice, StructArray, VarBinViewArray,
+    Chunked, Constant, Dict, Extension, PrimitiveArray, RunEnd, Slice, StructArray,
 };
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx, IntoArray as _};
 use vortex::arrow::ExecuteArrowExt as _;
@@ -33,9 +33,7 @@ use vortex::scalar::Scalar;
 use vortex_datafusion::VortexScanBatch;
 
 use super::dict_eval::{CompactedDict, SharedDictEvalRegistry};
-use super::german_str::{
-    BorrowedDict, SharedBorrowedDictRegistry, StrArena, varbinview_allocated_bytes,
-};
+use super::german_str::{BorrowedDict, SharedBorrowedDictRegistry, StrArena};
 
 mod dictionary;
 mod packing;
@@ -173,6 +171,19 @@ pub(crate) enum VortexColumn {
         /// Segment row count.
         len: usize,
     },
+    /// Lazy FastLanes-packed integer primitive column (`BitPacked` / `FoR`,
+    /// optionally sliced) streamed in 1,024-element L1 stack chunks with zero
+    /// heap allocation on key-packing and numeric-segment-resolution hot paths.
+    PackedPrimitive {
+        /// Underlying FastLanes-encoded primitive Vortex array.
+        array: VortexArrayRef,
+        /// Validity mask aligned with `array`.
+        validity: Mask,
+        /// Start row offset inside `array`.
+        offset: usize,
+        /// Segment row count.
+        len: usize,
+    },
     /// Native run-end encoded primitive column (`ends` + `values` kept compressed,
     /// bypassing `runend_decode_slice` dense materialization).
     RunEnd {
@@ -290,22 +301,9 @@ impl WorkerScratch<'_> {
             let validity = comp.validity().clone();
             return Ok((dict_slot, BorrowedDict::Compressed(comp), validity));
         }
-        let (dict_slot, values) = self.shared_dicts.get_or_register_decoded(values_arr, || {
-            let decoded = Arc::new(
-                values_arr
-                    .clone()
-                    .execute::<VarBinViewArray>(self.ctx)
-                    .map_err(|e| DataFusionError::External(Box::new(e)))?,
-            );
-            let validity = decoded
-                .as_ref()
-                .validity()
-                .map_err(|e| DataFusionError::External(Box::new(e)))?
-                .execute_mask(decoded.len(), self.ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let decoded_bytes = varbinview_allocated_bytes(&decoded, &validity);
-            Ok((decoded, decoded_bytes))
-        })?;
+        let (dict_slot, values) = self
+            .shared_dicts
+            .get_or_decode_varbinview(values_arr, self.ctx)?;
         if (dict_slot as usize) >= self.local_dicts.len() {
             *self.local_dicts = self.shared_dicts.snapshot();
         }
@@ -376,6 +374,33 @@ fn unwrap_ext_scalar(mut scalar: Scalar) -> Scalar {
         scalar = ext.to_storage_scalar();
     }
     scalar
+}
+
+/// Returns `true` when `arr` (after peeling outer `Slice` wrappers) is a
+/// FastLanes `BitPacked` or `FoR` integer array eligible for zero-allocation
+/// streaming chunk unpack via [`vortex::encodings::fastlanes::unpack_primitive_chunks`].
+fn is_streamable_packed_int(arr: &VortexArrayRef) -> bool {
+    let DType::Primitive(ptype, _) = arr.dtype() else {
+        return false;
+    };
+    if !matches!(
+        ptype,
+        PType::I8
+            | PType::I16
+            | PType::I32
+            | PType::I64
+            | PType::U8
+            | PType::U16
+            | PType::U32
+            | PType::U64
+    ) {
+        return false;
+    }
+    let mut cur = arr;
+    while let Some(sliced) = cur.as_opt::<Slice>() {
+        cur = sliced.child();
+    }
+    cur.as_opt::<BitPacked>().is_some() || cur.as_opt::<FoR>().is_some()
 }
 
 /// Unwraps a primitive-backed `vortex.ext` array (e.g., `vortex.date` or
@@ -645,6 +670,19 @@ fn build_vortex_column(
         });
     }
     if storage.dtype().is_primitive() {
+        if is_streamable_packed_int(&storage) {
+            let validity = storage
+                .validity()
+                .map_err(|e| DataFusionError::External(Box::new(e)))?
+                .execute_mask(storage.len(), ctx)
+                .map_err(|e| DataFusionError::External(Box::new(e)))?;
+            return Ok(VortexColumn::PackedPrimitive {
+                array: storage,
+                validity,
+                offset: unwrapped_off,
+                len,
+            });
+        }
         let prim = storage
             .execute::<PrimitiveArray>(ctx)
             .map_err(|e| DataFusionError::External(Box::new(e)))?;

@@ -80,7 +80,7 @@ use wyrd_types::variant::{is_variant, variant_storage_type};
 use crate::parquet::writer_properties::BLOOM_FPP;
 use crate::tables::fields::PARQUET_FIELD_ID;
 
-use edition::{BloomColumn, WYRD_2026_11_0, wyrd_table_strategy};
+use edition::{BloomColumn, WYRD_2026_11_0, WYRD_2026_12_0, wyrd_table_strategy};
 
 pub use seal::{
     KEY_IDENTITY, KEY_SCHEMA, KEY_TENANT, SealRefusal, StagedMemberFacts, VortexFileIdentityV1,
@@ -97,11 +97,10 @@ pub const VORTEX_COMPRESSION_ENV: &str = "WYRD_BIFROST_VORTEX_COMPRESSION";
 /// The frozen core edition every Bifrost Vortex writer enables.
 const CORE_EDITION: EditionId = CORE_2026_08_3;
 
-/// Maximum uncompressed dictionary size in bytes (`8 MiB`), allowing
-/// high-cardinality string columns such as URLs to fill `u16::MAX` codes per
-/// dictionary instead of flushing early while keeping zero Vortex format
-/// changes.
-pub const VORTEX_DICT_MAX_BYTES: usize = 8 << 20;
+/// Maximum uncompressed dictionary size in bytes (`2 MiB`), matching
+/// `WriteStrategyBuilder`'s default so high-cardinality string columns flush
+/// compact local BtrBlocks dictionaries without inflating file size.
+pub const VORTEX_DICT_MAX_BYTES: usize = 2 << 20;
 
 /// Default row block size for streaming Scribe Vortex writes (`8_192` rows),
 /// keeping per-flush memory bounded when many tenant persistence workers flush
@@ -240,6 +239,12 @@ pub struct VortexWriterOptions<'a> {
     /// avoiding bloat on incompressible payloads). `None` falls back to normal
     /// per-chunk training.
     pub shared_onpair_parsers: Option<Arc<SharedOnPairParsers>>,
+    /// When `true` (bulk loads and Forge compaction), writes `WYRD_2026_12_0`
+    /// two-layer disk-compressed storage: aligned `8,192`-row granules inside
+    /// `65,536`-row segments, sorted `u32` string dictionaries per `1M`-row
+    /// slice (`<= 0.65` NDV/row ratio), and compact `Zstd-3` / `Pco` leaf
+    /// compression. Scribe streaming leaves this `false`.
+    pub two_layer_compact: bool,
 }
 
 /// Per-job cache of shared pre-trained [`vortex_onpair::Parser`] instances
@@ -837,19 +842,20 @@ fn int_dict_scheme_id(session: &VortexSession) -> Option<SchemeId> {
         .find(|id| id.to_string() == "vortex.int.dict")
 }
 
-/// Coalesces chunks up to [`DATA_BLOCK_TARGET_BYTES`] and compresses them with
-/// `compressor` into `buffered`.
+/// Coalesces chunks to `segment_rows` (and optionally `data_block_target_bytes`)
+/// and compresses them with `compressor` into `buffered`.
 fn coalesce_then_compress(
     buffered: BufferedStrategy,
     compressor: Arc<dyn CompressorPlugin>,
-    row_block_size: usize,
+    segment_rows: usize,
+    data_block_target_bytes: Option<u64>,
 ) -> RepartitionStrategy {
     RepartitionStrategy::new(
         CompressingStrategy::new(buffered, compressor),
         RepartitionWriterOptions {
-            block_size_minimum: DATA_BLOCK_TARGET_BYTES,
-            block_len_multiple: row_block_size,
-            block_size_target: Some(DATA_BLOCK_TARGET_BYTES),
+            block_size_minimum: data_block_target_bytes.unwrap_or(0),
+            block_len_multiple: segment_rows,
+            block_size_target: data_block_target_bytes,
             canonicalize: true,
         },
     )
@@ -862,13 +868,23 @@ fn coalesce_then_compress(
 fn build_no_dict_leaf(
     compressor: Arc<dyn CompressorPlugin>,
     row_block_size: usize,
+    segment_rows: usize,
+    data_block_target_bytes: Option<u64>,
+    zstd_wrap: bool,
 ) -> Arc<dyn LayoutStrategy> {
     let row_block_size = row_block_size.max(1);
+    let segment_rows = segment_rows.max(row_block_size);
     let row_block_size_nz = NonZeroUsize::new(row_block_size).expect("row_block_size >= 1");
-    let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
+    let flat: Arc<dyn LayoutStrategy> =
+        Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(zstd_wrap));
     let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
     let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
-    let coalesced = coalesce_then_compress(buffered, Arc::clone(&compressor), row_block_size);
+    let coalesced = coalesce_then_compress(
+        buffered,
+        Arc::clone(&compressor),
+        segment_rows,
+        data_block_target_bytes,
+    );
     let compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), compressor);
     let zoned = ZonedStrategy::new(
         coalesced,
@@ -963,8 +979,18 @@ fn build_column_leaf(
     let flat: Arc<dyn LayoutStrategy> = Arc::new(FlatLayoutStrategy::default());
     let chunked = ChunkedLayoutStrategy::new(Arc::clone(&flat));
     let buffered = BufferedStrategy::new(chunked, BUFFERED_BYTES);
-    let codes = coalesce_then_compress(buffered.clone(), codes_compressor, row_block_size);
-    let fallback = coalesce_then_compress(buffered, fallback_compressor, row_block_size);
+    let codes = coalesce_then_compress(
+        buffered.clone(),
+        codes_compressor,
+        row_block_size,
+        Some(DATA_BLOCK_TARGET_BYTES),
+    );
+    let fallback = coalesce_then_compress(
+        buffered,
+        fallback_compressor,
+        row_block_size,
+        Some(DATA_BLOCK_TARGET_BYTES),
+    );
     let values_compress_then_flat =
         CompressingStrategy::new(Arc::clone(&flat), Arc::clone(&values_and_probe_compressor));
     let stats_compress_then_flat = CompressingStrategy::new(Arc::clone(&flat), stats_compressor);
@@ -978,6 +1004,7 @@ fn build_column_leaf(
                 ..Default::default()
             },
             probe_len: row_block_size,
+            ..Default::default()
         },
         values_and_probe_compressor,
     );
@@ -1049,6 +1076,7 @@ static PROCESS: LazyLock<VortexSession> = LazyLock::new(|| {
     session
         .enable_edition(CORE_EDITION)
         .and_then(|()| session.enable_edition(WYRD_2026_11_0))
+        .and_then(|()| session.enable_edition(WYRD_2026_12_0))
         .expect("a fresh Vortex session enables the frozen core and wyrd editions");
     session.register(PartitionSession::default());
     session
@@ -1422,7 +1450,11 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .time_column
             .filter(|name| schema.field_with_name(name).is_ok())
             .map(str::to_owned);
-        let effective_row_block_size = options.row_block_size.unwrap_or(DEFAULT_ROW_BLOCK_SIZE);
+        let effective_row_block_size = if options.two_layer_compact {
+            options.row_block_size.map_or(8_192, |rbs| rbs.min(8_192))
+        } else {
+            options.row_block_size.unwrap_or(DEFAULT_ROW_BLOCK_SIZE)
+        };
         let compression_preset = options
             .compression_preset
             .unwrap_or_else(VortexCompressionPreset::from_env);
@@ -1433,16 +1465,40 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             CurrentThreadRuntime::new()
         };
         let session = bifrost_session(runtime.handle());
+        let segment_rows = if options.two_layer_compact {
+            options
+                .row_block_size
+                .unwrap_or(BULK_ROW_BLOCK_SIZE)
+                .max(effective_row_block_size)
+        } else {
+            effective_row_block_size
+        };
+        let data_block_target_bytes = if options.two_layer_compact {
+            None
+        } else {
+            Some(DATA_BLOCK_TARGET_BYTES)
+        };
         let mut no_dict_builder = BtrBlocksCompressorBuilder::from_session(&session);
+        if options.two_layer_compact {
+            no_dict_builder = no_dict_builder.with_compact().exclude_zstd();
+        }
         if let Some(int_dict_id) = int_dict_scheme_id(&session) {
             no_dict_builder = no_dict_builder.exclude_schemes([int_dict_id]);
         }
         let no_dict_compressor: Arc<dyn CompressorPlugin> = Arc::new(no_dict_builder.build());
-        let no_dict_leaf = build_no_dict_leaf(no_dict_compressor, effective_row_block_size);
-        let balanced_leaf = (compression_preset == VortexCompressionPreset::Balanced)
+        let no_dict_leaf = build_no_dict_leaf(
+            no_dict_compressor,
+            effective_row_block_size,
+            segment_rows,
+            data_block_target_bytes,
+            options.two_layer_compact,
+        );
+        let balanced_leaf = (!options.two_layer_compact
+            && compression_preset == VortexCompressionPreset::Balanced)
             .then(|| build_balanced_leaf(&session, effective_row_block_size));
         let shared_onpair_parsers = options.shared_onpair_parsers;
         let utf8_paths = if shared_onpair_parsers.is_some()
+            && !options.two_layer_compact
             && compression_preset != VortexCompressionPreset::Compact
         {
             utf8_field_paths(&dtype)
@@ -1454,14 +1510,36 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         let mut strategy = WriteStrategyBuilder::from_session(&session)
             .with_dict_max_bytes(VORTEX_DICT_MAX_BYTES)
             .with_row_block_size(effective_row_block_size);
-        strategy = match compression_preset {
-            VortexCompressionPreset::Balanced | VortexCompressionPreset::Native => {
-                strategy.with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session))
-            }
-            VortexCompressionPreset::Compact => strategy.with_btrblocks_builder(
-                BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
-            ),
-        };
+        if options.two_layer_compact {
+            strategy = strategy
+                .with_data_block_target_bytes(None)
+                .with_segment_row_multiple(segment_rows)
+                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+                .with_dict_options(vortex::layout::layouts::dict::writer::DictLayoutOptions {
+                    constraints: vortex::layout::layouts::dict::writer::DictLayoutConstraints {
+                        max_bytes: 64 << 20,
+                        max_len: 1_048_576,
+                    },
+                    probe_len: 8_192,
+                    strings_only: true,
+                    max_ndv_ratio: Some(0.65),
+                    max_rows: Some(1_048_576),
+                    sort_values: true,
+                })
+                .with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&session)
+                        .with_compact()
+                        .exclude_zstd(),
+                );
+        } else {
+            strategy = match compression_preset {
+                VortexCompressionPreset::Balanced | VortexCompressionPreset::Native => strategy
+                    .with_btrblocks_builder(BtrBlocksCompressorBuilder::from_session(&session)),
+                VortexCompressionPreset::Compact => strategy.with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&session).with_compact(),
+                ),
+            };
+        }
         strategy = strategy.with_table_customizer(move |table| {
             let exempt_leaf = Arc::clone(table.leaf());
             let (time_blooms, other_blooms): (Vec<BloomColumn>, Vec<BloomColumn>) =
@@ -3363,7 +3441,7 @@ pub(crate) mod tests {
         use vortex::array::VortexSessionExecute as _;
         use vortex_onpair::OnPairArraySlotsExt as _;
 
-        assert_eq!(VORTEX_DICT_MAX_BYTES, 8 << 20);
+        assert_eq!(VORTEX_DICT_MAX_BYTES, 2 << 20);
 
         let tenant = DataTenantId::new_v7();
         let shared = Arc::new(SharedOnPairParsers::new());

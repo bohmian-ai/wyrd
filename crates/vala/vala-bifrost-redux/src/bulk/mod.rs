@@ -7,6 +7,7 @@
 //! object storage, atomic Iceberg `fast_append` commits with `wyrd.bulk_op_id`
 //! idempotency reconciliation, and immediate `NOTIFY bifrost_cut` invalidation.
 
+pub(crate) mod cluster_sort;
 pub mod commit;
 pub mod ipc;
 pub mod writer;

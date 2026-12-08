@@ -1066,77 +1066,141 @@ impl WorkerState {
 /// Attempts zero-copy extraction of single-column non-null primitive `u32`
 /// keys directly into `out`, bypassing `pack_segment_u128_with_nulls`.
 ///
-/// Returns `true` when `out` was populated directly (`out.len() == seg.len`).
+/// Streams FastLanes [`VortexColumn::PackedPrimitive`] columns directly into
+/// `out` via 1,024-element L1 stack buffers with zero heap allocation.
+///
+/// Returns `Ok(true)` when `out` was populated directly (`out.len() == seg.len`).
 fn try_extract_u32_keys_direct(
     schema: &FixedKeySchema,
     seg: &DecodedSegment,
+    ctx: &mut vortex::array::ExecutionCtx,
     out: &mut Vec<u32>,
-) -> bool {
+) -> DataFusionResult<bool> {
     if schema.cols.len() != 1 || schema.cols[0].null_bit.is_some() {
-        return false;
+        return Ok(false);
     }
-    let VortexColumn::Primitive {
-        array,
-        validity,
-        offset,
-        ..
-    } = &seg.columns[schema.cols[0].proj_col]
-    else {
-        return false;
-    };
-    if !validity.all_true() {
-        return false;
-    }
-    let off = *offset;
-    let end = off + seg.len;
-    out.clear();
-    out.reserve(seg.len);
-    match array.ptype() {
-        vortex::dtype::PType::I32 => {
-            out.extend(
-                array.as_slice::<i32>()[off..end]
-                    .iter()
-                    .map(|&v| v.cast_unsigned()),
-            );
-            true
+    match &seg.columns[schema.cols[0].proj_col] {
+        VortexColumn::Primitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            if !validity.all_true() {
+                return Ok(false);
+            }
+            let off = *offset;
+            let end = off + seg.len;
+            out.clear();
+            out.reserve(seg.len);
+            match array.ptype() {
+                vortex::dtype::PType::I32 => {
+                    out.extend(
+                        array.as_slice::<i32>()[off..end]
+                            .iter()
+                            .map(|&v| v.cast_unsigned()),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U32 => {
+                    out.extend_from_slice(&array.as_slice::<u32>()[off..end]);
+                    Ok(true)
+                }
+                vortex::dtype::PType::I16 => {
+                    out.extend(
+                        array.as_slice::<i16>()[off..end]
+                            .iter()
+                            .map(|&v| u32::from(v.cast_unsigned())),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U16 => {
+                    out.extend(
+                        array.as_slice::<u16>()[off..end]
+                            .iter()
+                            .map(|&v| u32::from(v)),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::I8 => {
+                    out.extend(
+                        array.as_slice::<i8>()[off..end]
+                            .iter()
+                            .map(|&v| u32::from(v.cast_unsigned())),
+                    );
+                    Ok(true)
+                }
+                vortex::dtype::PType::U8 => {
+                    out.extend(
+                        array.as_slice::<u8>()[off..end]
+                            .iter()
+                            .map(|&v| u32::from(v)),
+                    );
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         }
-        vortex::dtype::PType::U32 => {
-            out.extend_from_slice(&array.as_slice::<u32>()[off..end]);
-            true
+        VortexColumn::PackedPrimitive {
+            array,
+            validity,
+            offset,
+            ..
+        } => {
+            if !validity.all_true() {
+                return Ok(false);
+            }
+            let off = *offset;
+            let sliced = if off == 0 && seg.len == array.len() {
+                array.clone()
+            } else {
+                array
+                    .slice(off..off + seg.len)
+                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+            };
+            out.clear();
+            out.reserve(seg.len);
+            macro_rules! stream_u32 {
+                ($ty:ty, $conv:expr) => {{
+                    let mut scratch =
+                        [<$ty>::default(); vortex::encodings::fastlanes::FL_CHUNK_SIZE];
+                    vortex::encodings::fastlanes::unpack_primitive_chunks(
+                        &sliced,
+                        &mut scratch,
+                        ctx,
+                        |chunk| {
+                            for &v in chunk {
+                                out.push(($conv)(v));
+                            }
+                        },
+                    )
+                    .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?
+                }};
+            }
+            let handled = match sliced.dtype() {
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I32, _) => {
+                    stream_u32!(i32, i32::cast_unsigned)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U32, _) => {
+                    stream_u32!(u32, |v: u32| v)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I16, _) => {
+                    stream_u32!(i16, |v: i16| u32::from(v.cast_unsigned()))
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U16, _) => {
+                    stream_u32!(u16, u32::from)
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::I8, _) => {
+                    stream_u32!(i8, |v: i8| u32::from(v.cast_unsigned()))
+                }
+                vortex::dtype::DType::Primitive(vortex::dtype::PType::U8, _) => {
+                    stream_u32!(u8, u32::from)
+                }
+                _ => false,
+            };
+            Ok(handled)
         }
-        vortex::dtype::PType::I16 => {
-            out.extend(
-                array.as_slice::<i16>()[off..end]
-                    .iter()
-                    .map(|&v| u32::from(v.cast_unsigned())),
-            );
-            true
-        }
-        vortex::dtype::PType::U16 => {
-            out.extend(
-                array.as_slice::<u16>()[off..end]
-                    .iter()
-                    .map(|&v| u32::from(v)),
-            );
-            true
-        }
-        vortex::dtype::PType::I8 => {
-            out.extend(
-                array.as_slice::<i8>()[off..end]
-                    .iter()
-                    .map(|&v| u32::from(v.cast_unsigned())),
-            );
-            true
-        }
-        vortex::dtype::PType::U8 => {
-            out.extend(
-                array.as_slice::<u8>()[off..end]
-                    .iter()
-                    .map(|&v| u32::from(v)),
-            );
-            true
-        }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
@@ -1178,7 +1242,7 @@ fn ingest_fixed_u32_segment(
     khs.clear();
 
     let res = (|| -> DataFusionResult<()> {
-        let has_nulls = if try_extract_u32_keys_direct(schema, seg, &mut u32_keys) {
+        let has_nulls = if try_extract_u32_keys_direct(schema, seg, scratch.ctx, &mut u32_keys)? {
             false
         } else {
             let hn = schema.pack_segment_u128_with_nulls(

@@ -235,6 +235,9 @@ struct StreamingSealer {
     tx: std::sync::mpsc::SyncSender<ReservedBatch>,
     /// Latest `writer.estimated_size()` published by the sealer thread.
     estimated_bytes: Arc<AtomicU64>,
+    /// Uncompressed bytes currently queued in `tx` ahead of the sealer thread's
+    /// first `estimated_size()` update.
+    queued_bytes: Arc<AtomicU64>,
     /// Join handle for the background sealer thread.
     handle: std::thread::JoinHandle<SealerOutcome>,
 }
@@ -259,6 +262,8 @@ fn spawn_streaming_sealer(
     let (tx, rx) = std::sync::mpsc::sync_channel::<ReservedBatch>(SEALER_CHANNEL_CAPACITY);
     let estimated_bytes = Arc::new(AtomicU64::new(0));
     let est_writer = Arc::clone(&estimated_bytes);
+    let queued_bytes = Arc::new(AtomicU64::new(0));
+    let queued_writer = Arc::clone(&queued_bytes);
     let handle = std::thread::Builder::new()
         .name(format!("bifrost-sealer-{ordinal}"))
         .spawn(move || {
@@ -280,6 +285,8 @@ fn spawn_streaming_sealer(
                     return Err(BulkIngestError::ShuttingDown);
                 }
                 let batch_rows = u64::try_from(reserved.batch.num_rows()).unwrap_or(u64::MAX);
+                let batch_bytes =
+                    u64::try_from(reserved.batch.get_array_memory_size()).unwrap_or(u64::MAX);
                 open_writer.writer.write(&reserved.batch).map_err(|error| {
                     BulkIngestError::Internal {
                         detail: format!("Vortex encode failed for {}: {error}", params.table_fqn),
@@ -288,6 +295,7 @@ fn spawn_streaming_sealer(
                 drop(reserved);
                 open_writer.rows = open_writer.rows.saturating_add(batch_rows);
                 est_writer.store(open_writer.writer.estimated_size(), Ordering::Release);
+                queued_writer.fetch_sub(batch_bytes, Ordering::AcqRel);
             }
             if params.cancel.is_cancelled() {
                 return Err(BulkIngestError::ShuttingDown);
@@ -302,6 +310,7 @@ fn spawn_streaming_sealer(
         Ok(Ok(())) => Ok(StreamingSealer {
             tx,
             estimated_bytes,
+            queued_bytes,
             handle,
         }),
         Ok(Err(error)) => {
@@ -613,27 +622,45 @@ impl BulkWriterState {
                 });
             }
             let ordinal = *self.next_ordinals.entry(partition.clone()).or_insert(0);
-            let sealer = spawn_streaming_sealer(
-                Arc::clone(&self.params),
-                partition.clone(),
-                ordinal,
-                slice.batch.schema(),
-            )?;
+            let sealer = loop {
+                match spawn_streaming_sealer(
+                    Arc::clone(&self.params),
+                    partition.clone(),
+                    ordinal,
+                    slice.batch.schema(),
+                ) {
+                    Ok(sealer) => break sealer,
+                    Err(BulkIngestError::CapacityExceeded { .. })
+                        if !self.sealing_handles.is_empty() =>
+                    {
+                        let target = self.sealing_handles.len().saturating_sub(1);
+                        self.drain_sealing_handles(target)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             self.open_sealers.insert(partition.clone(), sealer);
         }
 
         let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
+        let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let send_failed_or_roll = {
             let sealer = self
                 .open_sealers
                 .get(partition)
                 .expect("partition sealer was just inserted or existed");
+            sealer.queued_bytes.fetch_add(slice_bytes, Ordering::AcqRel);
             if sealer.tx.send(slice).is_err() {
+                sealer.queued_bytes.fetch_sub(slice_bytes, Ordering::AcqRel);
                 None
             } else {
-                Some(
-                    sealer.estimated_bytes.load(Ordering::Acquire) >= self.params.roll_target_bytes,
-                )
+                let est = sealer.estimated_bytes.load(Ordering::Acquire);
+                let effective = if est > 0 {
+                    est
+                } else {
+                    sealer.queued_bytes.load(Ordering::Acquire)
+                };
+                Some(effective >= self.params.roll_target_bytes)
             }
         };
         let Some(should_roll) = send_failed_or_roll else {

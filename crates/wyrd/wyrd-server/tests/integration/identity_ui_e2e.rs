@@ -11,7 +11,7 @@
 //! the first in front of replica A over loopback HTTP, the second in front of
 //! replica B only through a Node TLS terminator whose certificate the
 //! repository's test CA issues and the BFF trusts — and runs the Vitest HTTP journey
-//! `src/lib/server/auth/production-auth.integration.test.ts` against them. The
+//! `app/lib/server/auth/production-auth.integration.test.ts` against them. The
 //! journey drives both BFFs over HTTP like a browser behind a TCP load
 //! balancer, reaching every `/auth/*` route only through a BFF's public
 //! origin; no Vitest mock stands in for the BFF or the server. Rust owns every
@@ -190,7 +190,7 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
         origin,
         None,
         // The client-address settings the official entrypoint passes its BFF:
-        // adapter-node reads the visitor from the header the server trusts.
+        // its entry reads the visitor from the header the server trusts.
         &[
             ("WYRD_CLIENT_ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
             ("ADDRESS_HEADER", CLIENT_ADDRESS_HEADER),
@@ -204,11 +204,15 @@ async fn bff_preserves_trusted_sources(srv: &WyrdTestServer, origin: &str) {
         .expect("client builds");
     for visitor in ["198.51.100.31", "198.51.100.32"] {
         client
-            .post(format!("{}/t/{tenant}/login?/password", bff.url))
+            .post(format!("{}/t/{tenant}/login", bff.url))
             .header("origin", origin)
             .header(CLIENT_ADDRESS_HEADER, visitor)
             .header("x-forwarded-for", "203.0.113.9")
-            .form(&[("username", "nobody"), ("password", "not-the-password")])
+            .form(&[
+                ("intent", "password"),
+                ("username", "nobody"),
+                ("password", "not-the-password"),
+            ])
             .send()
             .await
             .expect("the BFF answers the sign-in action");
@@ -619,7 +623,7 @@ async fn production_ui_bff_journey() {
             "exec",
             "vitest",
             "run",
-            "src/lib/server/auth/production-auth.integration.test.ts",
+            "app/lib/server/auth/production-auth.integration.test.ts",
         ])
         .env("WYRD_UI_INTEGRATION", "1")
         .env("WYRD_UI_JOURNEY", fixture.to_string());
@@ -683,7 +687,7 @@ async fn operator_token(srv: &WyrdTestServer, server: &str) -> String {
 ///
 /// A seeded tenant's administrator writes three labels of 6 logical bytes
 /// through the SDK and the pod records their usage. The Vitest journey
-/// `src/lib/server/usage.integration.test.ts` signs in on the tenant's API key
+/// `app/lib/server/usage.integration.test.ts` signs in on the tenant's API key
 /// page as a member holding only `usage:read` and asserts the exact totals and
 /// export, the legend selection across Table and Chart, one page-data load per
 /// month change and none per view change, the refusal of a viewer, and the
@@ -818,7 +822,7 @@ async fn usage_ui_journey() {
                 "exec",
                 "vitest",
                 "run",
-                "src/lib/server/usage.integration.test.ts",
+                "app/lib/server/usage.integration.test.ts",
                 "-t",
                 &format!("^{name}:"),
             ])
@@ -856,7 +860,7 @@ async fn usage_ui_journey() {
 /// fake Google and fake Turnstile Siteverify as the deployment's provider
 /// endpoints.
 ///
-/// The Vitest journey `src/lib/server/auth/onboarding.integration.test.ts`
+/// The Vitest journey `app/lib/server/auth/onboarding.integration.test.ts`
 /// configures the relay and signup through the platform API with the
 /// operator token, then drives the root, signup, email-proof, workspace,
 /// discovery, recovery-contact and reset pages, and Google and challenged
@@ -911,7 +915,7 @@ async fn onboarding_ui_journey() {
             "exec",
             "vitest",
             "run",
-            "src/lib/server/auth/onboarding.integration.test.ts",
+            "app/lib/server/auth/onboarding.integration.test.ts",
         ])
         .env("WYRD_UI_INTEGRATION", "1")
         .env("WYRD_UI_ONBOARDING", fixture.to_string());

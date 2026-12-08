@@ -285,11 +285,23 @@ impl VortexAggregateExec {
         let decoded_onpair_cache = context
             .session_config()
             .get_extension::<crate::storage::DecodedOnPairCache>();
-        let shared_dicts = Arc::new(SharedBorrowedDictRegistry::with_onpair_cache(
+        let attempt_cancel = super::bindings::bindings_for_task(&context)
+            .ok()
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
+        let mut shared_dicts_reg = SharedBorrowedDictRegistry::with_onpair_cache(
             pool,
             allow_compressed_onpair,
             decoded_onpair_cache.clone(),
-        ));
+        );
+        if let Some(cancel) = attempt_cancel.clone() {
+            shared_dicts_reg = shared_dicts_reg.with_cancellation(cancel);
+        }
+        let shared_dicts = Arc::new(shared_dicts_reg);
+        super::vortex_scan::bind_source_attempt_context(
+            &spec.vortex_source,
+            attempt_cancel.unwrap_or_default(),
+            Some(Arc::clone(pool)),
+        );
         let shared_eval = Arc::new(SharedDictEvalRegistry::with_onpair_cache(
             pool,
             decoded_onpair_cache,
@@ -1069,6 +1081,15 @@ impl ExecutionPlan for VortexAggregateExec {
             )));
         }
 
+        let attempt_cancel = super::bindings::bindings_for_task(&context)
+            .ok()
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
+            .unwrap_or_default();
+        super::vortex_scan::bind_plan_attempt_context(
+            self,
+            attempt_cancel,
+            Some(Arc::clone(context.memory_pool())),
+        );
         let ingest_cell = Arc::clone(&self.ingest);
         let spec = Arc::clone(&self.spec);
         let baseline = BaselineMetrics::new(&self.metrics, partition);

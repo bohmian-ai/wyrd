@@ -14,7 +14,7 @@ use super::super::agg_state::{AccSlot, AggKind, PreResolvedDictAgg, TypedScatter
 use super::super::dict_eval::{COMPACT_NULL_ID, CompactedDict};
 use super::super::german_str::{
     BorrowedDict, CompressedOnPairDict, GermanStr, HashedGermanStr, INLINE_STR_MAX, StrArena,
-    StrOutputDecoder, StrStore, hash_opt_bytes, varbinview_bytes_at,
+    StrOutputDecoder, StrStore, hash_opt_bytes,
 };
 use super::super::key_layout::GroupKey;
 use super::super::partitions::{NUM_PARTITIONS, PartitionScatter};
@@ -358,7 +358,7 @@ impl PendingDictPreAgg {
                         let aidx = self.active_codes.len();
                         self.active_codes.push(c32);
                         let (gs, h) = if all_valid || validity.value(c) {
-                            let bytes = varbinview_bytes_at(vbv, c);
+                            let bytes = vbv.bytes_at(c);
                             (
                                 GermanStr::from_dict_entry(bytes, dict_slot, c32),
                                 hash_opt_bytes(hasher, Some(bytes)),
@@ -402,7 +402,7 @@ impl PendingDictPreAgg {
                         let cnt = self.dict_counts[c];
                         self.dict_counts[c] = 0;
                         let (gs, h) = if all_valid || validity.value(c) {
-                            let bytes = varbinview_bytes_at(vbv, c);
+                            let bytes = vbv.bytes_at(c);
                             (
                                 GermanStr::from_dict_entry(bytes, dict_slot, c32),
                                 hash_opt_bytes(hasher, Some(bytes)),
@@ -680,7 +680,7 @@ impl PendingDictPreAgg {
                 for (slot, &cid) in self.active_cids.iter().enumerate() {
                     let c = cid as usize;
                     let (gs, h) = if all_valid || validity.value(c) {
-                        let bytes = varbinview_bytes_at(vbv, c);
+                        let bytes = vbv.bytes_at(c);
                         (
                             GermanStr::from_dict_entry(bytes, dict_slot, cid),
                             hash_opt_bytes(hasher, Some(bytes)),

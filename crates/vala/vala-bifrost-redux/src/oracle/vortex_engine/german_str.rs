@@ -9,11 +9,13 @@
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::{PrimitiveArray, VarBinViewArray};
 use vortex::array::{ArrayRef as VortexArrayRef, ExecutionCtx};
 use vortex::buffer::{Buffer, ByteBuffer};
@@ -1136,15 +1138,7 @@ impl BorrowedDict {
     #[inline]
     pub(crate) fn bytes_at(&self, idx: usize) -> &[u8] {
         match self {
-            Self::Decoded(v) => {
-                if let Some(flat) = v.flat_dict()
-                    && let Ok(code) = u32::try_from(idx)
-                    && let Some(bytes) = flat.value().get_bytes(code)
-                {
-                    return bytes;
-                }
-                varbinview_bytes_at(v, idx)
-            }
+            Self::Decoded(v) => v.bytes_at(idx),
             Self::Compressed(c) => c.token_bytes_at(idx),
         }
     }
@@ -1163,6 +1157,93 @@ enum CompressedDictMode {
     Mixed,
 }
 
+/// Cancellable single-flight condition-variable gate shared by workers
+/// preparing the same dictionary key.
+struct DecodedFlightGate {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl DecodedFlightGate {
+    /// Creates an unfinished single-flight gate.
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Marks this single-flight turn complete (even on error or panic) and
+    /// wakes every waiting follower.
+    fn signal_done(&self) {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *done = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits for `signal_done`, returning a cancellation error promptly if
+    /// `cancel` fires before completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if `cancel` is triggered while waiting.
+    fn wait(&self, cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*done {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution(
+                    "dictionary preparation cancelled".to_owned(),
+                ));
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(done, Duration::from_millis(2))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            done = guard;
+        }
+        Ok(())
+    }
+}
+
+/// Drop guard removing a completed/panicked single-flight leader gate and
+/// notifying waiting followers.
+struct FlightGateGuard<'a> {
+    /// Owning registry mutex guarding the in-flight gate lists.
+    registry: &'a Mutex<BorrowedDictRegistryState>,
+    /// Dictionary array pointer key identifying this single-flight entry.
+    key: VortexArrayRef,
+    /// Shared completion gate signalled when this guard drops.
+    gate: Arc<DecodedFlightGate>,
+    /// Whether this gate belongs to the compressed (`true`) or decoded (`false`) slot list.
+    compressed: bool,
+}
+
+impl Drop for FlightGateGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let slots = if self.compressed {
+                &mut guard.in_flight_compressed
+            } else {
+                &mut guard.in_flight_decoded
+            };
+            slots.retain(|(src, g)| {
+                !(VortexArrayRef::ptr_eq(src, &self.key) && Arc::ptr_eq(g, &self.gate))
+            });
+        }
+        self.gate.signal_done();
+    }
+}
+
 /// Mutable Phase 1 registry collecting unique borrowed string dictionaries
 /// behind a single [`MemoryReservation`].
 ///
@@ -1176,6 +1257,9 @@ pub(crate) struct SharedBorrowedDictRegistry {
     pool: Arc<dyn MemoryPool>,
     /// Optional node-wide LRU cache of immutable unpacked [`CompressedOnPairDict`]s.
     onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    /// Optional query-attempt cancellation token checked on single-flight waits
+    /// and forwarded to [`DecodedOnPairCache`].
+    cancellation: Option<CancellationToken>,
     /// Mutex-protected dictionary table, single-flight gates, and reservation.
     inner: Mutex<BorrowedDictRegistryState>,
 }
@@ -1186,10 +1270,10 @@ struct BorrowedDictRegistryState {
     dicts: Vec<(VortexArrayRef, BorrowedDict)>,
     /// Per-key single-flight gates for compressed `OnPair` unpacking so
     /// concurrent workers never redundantly unpack the same dictionary.
-    in_flight_compressed: Vec<(VortexArrayRef, Arc<Mutex<()>>)>,
+    in_flight_compressed: Vec<(VortexArrayRef, Arc<DecodedFlightGate>)>,
     /// Per-key single-flight gates for full UTF-8 dictionary decoding so
     /// concurrent workers never redundantly decompress the same `OnPair` dict.
-    in_flight_decoded: Vec<(VortexArrayRef, Arc<Mutex<()>>)>,
+    in_flight_decoded: Vec<(VortexArrayRef, Arc<DecodedFlightGate>)>,
     /// Tracks whether compressed `OnPair` dictionaries remain uniform or mixed.
     mode: CompressedDictMode,
     /// `true` if at least one compressed `OnPair` dictionary was registered.
@@ -1222,6 +1306,7 @@ impl SharedBorrowedDictRegistry {
             allow_compressed_fast: AtomicBool::new(allow_compressed_onpair),
             pool: Arc::clone(pool),
             onpair_cache,
+            cancellation: None,
             inner: Mutex::new(BorrowedDictRegistryState {
                 dicts: Vec::new(),
                 in_flight_compressed: Vec::new(),
@@ -1235,6 +1320,14 @@ impl SharedBorrowedDictRegistry {
                 reservation,
             }),
         }
+    }
+
+    /// Attaches the executing query attempt's [`CancellationToken`] so single-flight
+    /// waiters abort promptly on cancellation without starting duplicate work.
+    #[must_use]
+    pub(crate) fn with_cancellation(mut self, cancellation: CancellationToken) -> Self {
+        self.cancellation = Some(cancellation);
+        self
     }
 
     /// Returns the optional node-wide [`DecodedOnPairCache`] backing this registry.
@@ -1330,6 +1423,11 @@ impl SharedBorrowedDictRegistry {
 
     /// Looks up an already-registered compressed `OnPair` dictionary by
     /// [`VortexArrayRef::ptr_eq`] without constructing a new [`CompressedOnPairDict`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if the registry mutex is poisoned
+    /// or the slot index overflows `u32`.
     pub(crate) fn get_compressed(
         &self,
         source_values: &VortexArrayRef,
@@ -1438,53 +1536,80 @@ impl SharedBorrowedDictRegistry {
         if !self.allow_compressed() {
             return Ok(None);
         }
-        let gate = {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
-            })?;
-            if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
-                guard.dicts.iter().enumerate().find(|(_, (src, d))| {
-                    matches!(d, BorrowedDict::Compressed(_))
-                        && VortexArrayRef::ptr_eq(src, source_values)
-                })
-            {
-                let slot = u32::try_from(pos).map_err(|_| {
-                    DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+        loop {
+            enum FlightRole {
+                Existing(Option<(u32, Arc<CompressedOnPairDict>)>),
+                Wait(Arc<DecodedFlightGate>),
+                Lead(Arc<DecodedFlightGate>),
+            }
+            let role = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution(
+                        "SharedBorrowedDictRegistry lock poisoned".to_owned(),
+                    )
                 })?;
-                return Ok(Some((slot, Arc::clone(existing))));
-            }
-            if matches!(
-                guard.mode,
-                CompressedDictMode::Disabled | CompressedDictMode::Mixed
-            ) {
-                return Ok(None);
-            }
-            if let Some((_, existing_gate)) = guard
-                .in_flight_compressed
-                .iter()
-                .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
-            {
-                Arc::clone(existing_gate)
-            } else {
-                let g = Arc::new(Mutex::new(()));
-                guard
+                if let Some((pos, (_, BorrowedDict::Compressed(existing)))) =
+                    guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+                        matches!(d, BorrowedDict::Compressed(_))
+                            && VortexArrayRef::ptr_eq(src, source_values)
+                    })
+                {
+                    let slot = u32::try_from(pos).map_err(|_| {
+                        DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+                    })?;
+                    FlightRole::Existing(Some((slot, Arc::clone(existing))))
+                } else if matches!(
+                    guard.mode,
+                    CompressedDictMode::Disabled | CompressedDictMode::Mixed
+                ) {
+                    FlightRole::Existing(None)
+                } else if let Some((_, existing_gate)) = guard
                     .in_flight_compressed
-                    .push((source_values.clone(), Arc::clone(&g)));
-                g
+                    .iter()
+                    .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+                {
+                    FlightRole::Wait(Arc::clone(existing_gate))
+                } else {
+                    if self
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution(
+                            "dictionary preparation cancelled".to_owned(),
+                        ));
+                    }
+                    let g = Arc::new(DecodedFlightGate::new());
+                    guard
+                        .in_flight_compressed
+                        .push((source_values.clone(), Arc::clone(&g)));
+                    FlightRole::Lead(g)
+                }
+            };
+            match role {
+                FlightRole::Existing(res) => return Ok(res),
+                FlightRole::Wait(gate) => {
+                    gate.wait(self.cancellation.as_ref())?;
+                }
+                FlightRole::Lead(gate) => {
+                    let _guard = FlightGateGuard {
+                        registry: &self.inner,
+                        key: source_values.clone(),
+                        gate,
+                        compressed: true,
+                    };
+                    if let Some(hit) = self.get_compressed(source_values)? {
+                        return Ok(Some(hit));
+                    }
+                    if !self.allow_compressed() {
+                        return Ok(None);
+                    }
+                    return match build()? {
+                        Some(comp) => self.try_register_compressed(source_values, &comp),
+                        None => Ok(None),
+                    };
+                }
             }
-        };
-        let _flight = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = self.get_compressed(source_values)? {
-            return Ok(Some(hit));
-        }
-        if !self.allow_compressed() {
-            return Ok(None);
-        }
-        match build()? {
-            Some(comp) => self.try_register_compressed(source_values, &comp),
-            None => Ok(None),
         }
     }
 
@@ -1539,7 +1664,18 @@ impl SharedBorrowedDictRegistry {
     ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
         self.get_or_register_decoded(source_values, || {
             if let Some(cache) = &self.onpair_cache {
-                cache.get_or_decode_varbinview(source_values, ctx)
+                cache.get_or_decode_varbinview_with_context(
+                    source_values,
+                    ctx,
+                    None,
+                    self.cancellation.as_ref(),
+                )
+            } else if let Some(retained) =
+                crate::storage::file_cache::extract_retained_flat_dict(source_values)
+            {
+                Ok(Arc::new(CachedDecodedVarBinView::from_retained_flat_dict(
+                    retained,
+                )))
             } else {
                 let decoded = source_values
                     .clone()
@@ -1554,55 +1690,89 @@ impl SharedBorrowedDictRegistry {
     /// dictionary.
     ///
     /// At most one concurrent worker decompresses `source_values` while peers
-    /// wait on a per-key gate (never holding the registry mutex during `decode`),
-    /// then reuse the registered `(dict_slot, Arc<CachedDecodedVarBinView>)`.
+    /// wait on a cancellable per-key condition-variable gate (never holding the
+    /// registry mutex during `decode`), then reuse the registered
+    /// `(dict_slot, Arc<CachedDecodedVarBinView>)`.
     ///
     /// # Errors
     ///
     /// Returns any error produced by `decode`, [`DataFusionError::ResourcesExhausted`]
-    /// if reserving memory fails, or [`DataFusionError::Execution`] on lock poisoning.
+    /// if reserving memory fails, or [`DataFusionError::Execution`] on
+    /// cancellation or lock poisoning.
     pub(crate) fn get_or_register_decoded(
         &self,
         source_values: &VortexArrayRef,
         decode: impl FnOnce() -> DataFusionResult<Arc<CachedDecodedVarBinView>>,
     ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
-        let gate = {
-            let mut guard = self.inner.lock().map_err(|_| {
-                DataFusionError::Execution("SharedBorrowedDictRegistry lock poisoned".to_owned())
-            })?;
-            if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
-                guard.dicts.iter().enumerate().find(|(_, (src, d))| {
-                    matches!(d, BorrowedDict::Decoded(_))
-                        && VortexArrayRef::ptr_eq(src, source_values)
-                })
-            {
-                let slot = u32::try_from(pos).map_err(|_| {
-                    DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+        let mut decode = Some(decode);
+        loop {
+            enum FlightRole {
+                Hit(u32, Arc<CachedDecodedVarBinView>),
+                Wait(Arc<DecodedFlightGate>),
+                Lead(Arc<DecodedFlightGate>),
+            }
+            let role = {
+                let mut guard = self.inner.lock().map_err(|_| {
+                    DataFusionError::Execution(
+                        "SharedBorrowedDictRegistry lock poisoned".to_owned(),
+                    )
                 })?;
-                return Ok((slot, Arc::clone(existing)));
-            }
-            if let Some((_, existing_gate)) = guard
-                .in_flight_decoded
-                .iter()
-                .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
-            {
-                Arc::clone(existing_gate)
-            } else {
-                let g = Arc::new(Mutex::new(()));
-                guard
+                if let Some((pos, (_, BorrowedDict::Decoded(existing)))) =
+                    guard.dicts.iter().enumerate().find(|(_, (src, d))| {
+                        matches!(d, BorrowedDict::Decoded(_))
+                            && VortexArrayRef::ptr_eq(src, source_values)
+                    })
+                {
+                    let slot = u32::try_from(pos).map_err(|_| {
+                        DataFusionError::Execution("shared dictionary count exceeds u32".to_owned())
+                    })?;
+                    FlightRole::Hit(slot, Arc::clone(existing))
+                } else if let Some((_, existing_gate)) = guard
                     .in_flight_decoded
-                    .push((source_values.clone(), Arc::clone(&g)));
-                g
+                    .iter()
+                    .find(|(src, _)| VortexArrayRef::ptr_eq(src, source_values))
+                {
+                    FlightRole::Wait(Arc::clone(existing_gate))
+                } else {
+                    if self
+                        .cancellation
+                        .as_ref()
+                        .is_some_and(CancellationToken::is_cancelled)
+                    {
+                        return Err(DataFusionError::Execution(
+                            "dictionary preparation cancelled".to_owned(),
+                        ));
+                    }
+                    let g = Arc::new(DecodedFlightGate::new());
+                    guard
+                        .in_flight_decoded
+                        .push((source_values.clone(), Arc::clone(&g)));
+                    FlightRole::Lead(g)
+                }
+            };
+            match role {
+                FlightRole::Hit(slot, existing) => return Ok((slot, existing)),
+                FlightRole::Wait(gate) => {
+                    gate.wait(self.cancellation.as_ref())?;
+                }
+                FlightRole::Lead(gate) => {
+                    let _guard = FlightGateGuard {
+                        registry: &self.inner,
+                        key: source_values.clone(),
+                        gate,
+                        compressed: false,
+                    };
+                    if let Some(hit) = self.get_decoded_with_slot(source_values)? {
+                        return Ok(hit);
+                    }
+                    let decoded = decode
+                        .take()
+                        .expect("leader decode closure consumed at most once")(
+                    )?;
+                    return self.register(source_values, &decoded);
+                }
             }
-        };
-        let _flight = gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(hit) = self.get_decoded_with_slot(source_values)? {
-            return Ok(hit);
         }
-        let decoded = decode()?;
-        self.register(source_values, &decoded)
     }
 
     /// Registers a decoded `(source_values, values)` dictionary if absent (by

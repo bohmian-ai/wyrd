@@ -9,26 +9,32 @@
 //! decodes its schema after the footer is read and before any data segment
 //! is requested.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, LazyLock, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::common::{HashMap as DfHashMap, TableReference};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::FileSource;
+use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::cache::cache_manager::{
     CachedFileMetadataEntry, FileMetadata, FileMetadataCache,
 };
 use datafusion::execution::cache::{Cache, CacheEntryInfo};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use datafusion::object_store::ObjectStore;
 use datafusion::object_store::local::LocalFileSystem;
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_datasource::TableSchema;
 use futures_util::future::BoxFuture;
 use futures_util::{FutureExt, StreamExt as _};
 use object_store::ObjectMeta;
 use object_store::path::Path;
+use tokio_util::sync::CancellationToken;
+use vortex::array::VortexSessionExecute as _;
 use vortex::array::buffer::BufferHandle;
 use vortex::array::memory::MemorySessionExt;
 use vortex::buffer::{Alignment, ByteBuffer};
@@ -53,15 +59,136 @@ use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
-    CacheAdmissionError, CacheOutcome, ChargedEntry, GranuleStats, ImmutableFileCache,
-    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, StatScalar,
-    UnwrappedSegment, UnwrappedSegmentKey,
+    CacheAdmissionError, CacheOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
+    DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, ObjectIdentity,
+    PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict, StatScalar,
+    UncachedFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
+    varbin_array_from_retained_flat_dict,
 };
 use crate::storage::{
-    RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin, buffer_segment_identity,
-    buffer_storage_origin,
+    DecodedOnPairCache, RangeCache, SegmentExternalOwner, SegmentIdentity, StorageOrigin,
+    buffer_segment_identity, buffer_storage_origin,
 };
 use crate::vortex::{SealRefusal, VortexSeal, bifrost_session, storage_schema};
+
+/// Mutable per-attempt cancellation and governed memory-pool context bound to
+/// a [`VortexSource`], [`ImmutableSegmentUnwrapCache`], [`FrontCodedDictCache`],
+/// and [`TenantVortexReaderFactory`] prior to physical execution.
+#[derive(Debug)]
+pub(crate) struct VortexAttemptContext {
+    /// Active query attempt cancellation token.
+    cancel: RwLock<CancellationToken>,
+    /// Active query execution memory pool for namespace-refusal fallback charging.
+    memory_pool: RwLock<Option<Arc<dyn MemoryPool>>>,
+}
+
+impl VortexAttemptContext {
+    /// Creates an unbound attempt context with a live token and no pool.
+    #[must_use]
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancel: RwLock::new(CancellationToken::new()),
+            memory_pool: RwLock::new(None),
+        })
+    }
+
+    /// Binds `cancel` and `memory_pool` for an executing query attempt.
+    fn bind(&self, cancel: CancellationToken, memory_pool: Option<Arc<dyn MemoryPool>>) {
+        if let Ok(mut guard) = self.cancel.write() {
+            *guard = cancel;
+        }
+        if let Ok(mut guard) = self.memory_pool.write() {
+            *guard = memory_pool;
+        }
+    }
+
+    /// Returns a cheap clone of the current attempt cancellation token.
+    #[must_use]
+    fn cancellation_token(&self) -> CancellationToken {
+        self.cancel
+            .read()
+            .map_or_else(|_| CancellationToken::new(), |g| g.clone())
+    }
+
+    /// Returns the bound query execution memory pool, if any.
+    #[must_use]
+    fn memory_pool(&self) -> Option<Arc<dyn MemoryPool>> {
+        self.memory_pool
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+    }
+}
+
+/// Session variable attaching an [`Arc<VortexAttemptContext>`] to a bound
+/// [`VortexSource`]'s [`VortexSession`].
+#[derive(Debug, Clone)]
+struct VortexAttemptSession(Arc<VortexAttemptContext>);
+
+impl vortex::session::SessionVar for VortexAttemptSession {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Binds an executing query attempt's `cancel` token and `memory_pool` directly
+/// onto `source`'s [`VortexAttemptSession`].
+pub(super) fn bind_source_attempt_context(
+    source: &VortexSource,
+    cancel: CancellationToken,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+) {
+    use vortex::session::SessionExt as _;
+
+    if let Some(session_var) = source.vortex_session().get_opt::<VortexAttemptSession>() {
+        session_var.0.bind(cancel, memory_pool);
+    }
+}
+
+/// Walks `plan` top-down and binds `cancel` and `memory_pool` onto every
+/// embedded [`VortexSource`] leaf (`DataSourceExec`, `VortexAggregateExec`,
+/// and `VortexTopKScanExec`).
+pub(super) fn bind_plan_attempt_context(
+    plan: &dyn ExecutionPlan,
+    cancel: CancellationToken,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+) {
+    if let Some(data_source) = (plan as &dyn std::any::Any).downcast_ref::<DataSourceExec>()
+        && let Some(file_scan) = (data_source.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+        )
+        && let Some(vortex_src) =
+            (file_scan.file_source().as_ref() as &dyn std::any::Any).downcast_ref::<VortexSource>()
+    {
+        bind_source_attempt_context(vortex_src, cancel.clone(), memory_pool.clone());
+    }
+    if let Some(agg) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::vortex_engine::VortexAggregateExec>()
+    {
+        bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+    }
+    if let Some(topk) = (plan as &dyn std::any::Any)
+        .downcast_ref::<super::vortex_engine::top_k_scan::VortexTopKScanExec>()
+    {
+        bind_source_attempt_context(
+            topk.phase1_vortex_source(),
+            cancel.clone(),
+            memory_pool.clone(),
+        );
+        bind_source_attempt_context(
+            topk.phase2_vortex_source(),
+            cancel.clone(),
+            memory_pool.clone(),
+        );
+    }
+    for child in plan.children() {
+        bind_plan_attempt_context(child.as_ref(), cancel.clone(), memory_pool.clone());
+    }
+}
 
 /// One object's Vortex reads, failing as stale when the object is gone and
 /// staging eligible segment reads in [`RangeCache`] for zero-copy admission.
@@ -220,8 +347,8 @@ impl VortexReadAt for StaleMarkingReads {
 /// footer cache confirms the object still exists in
 /// [`TenantVortexReaderFactory::validate_file`], before any lookup here.
 struct CachedSegments {
-    /// The node's byte cache.
-    cache: Arc<RangeCache>,
+    /// The node's byte cache, when configured.
+    cache: Option<Arc<RangeCache>>,
     /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
     /// segments.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
@@ -273,24 +400,124 @@ fn pin_charged_unwrapped_segment(
     )
 }
 
+/// Execution-pool reservation owner keeping an uncached Layer-1 unwrapped
+/// segment charged against the executing query's [`MemoryPool`] on cache
+/// namespace refusal until the last segment handle drops.
+struct UnwrappedPoolReservation {
+    bytes: ByteBuffer,
+    _reservation: MemoryReservation,
+}
+
+impl AsRef<[u8]> for UnwrappedPoolReservation {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+/// Decodes `host` through Zstd-3 and tags the resulting post-wrapper buffer
+/// with `identity` and `origin_pair` for Layer-1 [`ImmutableFileCache`] storage.
+///
+/// # Errors
+///
+/// Propagates any Zstd decompression error from `zstd_unwrap_segment`.
+fn build_unwrapped_segment(
+    host: &ByteBuffer,
+    uncompressed_len: u64,
+    origin_pair: ([u8; 32], u64),
+    identity: SegmentIdentity,
+) -> VortexResult<UnwrappedSegment> {
+    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment(
+        BufferHandle::new_host(host.clone()),
+        uncompressed_len,
+    )?;
+    let unwrapped_buf = unwrapped.to_host_sync();
+    let align = unwrapped_buf.alignment();
+    let origin = StorageOrigin {
+        path_hash: origin_pair.0,
+        file_offset: origin_pair.1,
+        base_ptr: unwrapped_buf.as_ptr().addr(),
+        base_len: unwrapped_buf.len(),
+    };
+    let tagged = if unwrapped_buf.is_empty() {
+        unwrapped_buf
+    } else {
+        ByteBuffer::from_external_owner(
+            SegmentExternalOwner::from_byte_buffer_with_identity(unwrapped_buf, origin, identity),
+            align,
+        )
+    };
+    Ok(UnwrappedSegment { bytes: tagged })
+}
+
+/// Converts a Layer-1 admission [`CacheOutcome`] into a [`BufferHandle`],
+/// pinning cache reservations for admitted segments or charging the executing
+/// query's [`MemoryPool`] on namespace refusal.
+///
+/// # Errors
+///
+/// Returns an error if the bound query [`MemoryPool`] rejects the uncached segment
+/// charge on cache refusal.
+fn finish_unwrapped_outcome(
+    outcome: CacheOutcome<UnwrappedSegment>,
+    identity: SegmentIdentity,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<BufferHandle> {
+    match outcome {
+        CacheOutcome::Cached(entry) => Ok(BufferHandle::new_host(pin_charged_unwrapped_segment(
+            entry,
+            identity.tenant_id,
+            identity.object,
+            identity.segment_id,
+        ))),
+        CacheOutcome::Uncached(seg) => {
+            if seg.bytes.is_empty() {
+                return Ok(BufferHandle::new_host(seg.bytes));
+            }
+            if let Some(pool) = attempt.memory_pool() {
+                let reservation =
+                    MemoryConsumer::new("bifrost-vortex-unwrapped-segment").register(&pool);
+                reservation.try_grow(seg.bytes.len()).map_err(|err| {
+                    vortex::error::vortex_err!(
+                        "query memory pool exhausted unwrapping segment {}: {err}",
+                        identity.segment_id
+                    )
+                })?;
+                let align = seg.bytes.alignment();
+                let owned = ByteBuffer::from_external_owner(
+                    UnwrappedPoolReservation {
+                        bytes: seg.bytes,
+                        _reservation: reservation,
+                    },
+                    align,
+                );
+                return Ok(BufferHandle::new_host(owned));
+            }
+            Ok(BufferHandle::new_host(seg.bytes))
+        }
+    }
+}
+
 /// Session-scoped Layer-1 segment unwrapper shared across V1 (`FlatReader`),
 /// V2 (`segment_scan::execute`), and follower-bound Vortex scans.
 ///
 /// Reserves `uncompressed_len` before calling `zstd_unwrap_segment`, caches
 /// post-wrapper Layer-1 bytes once per `(DataTenantId, ObjectIdentity, SegmentId)`
 /// with single-flight coalescing and attempt cancellation propagation, and
-/// falls back cleanly to uncached unwrap on namespace refusal.
+/// falls back cleanly to query-governed uncached unwrap on namespace refusal.
 struct ImmutableSegmentUnwrapCache {
     /// Unified tenant-isolated Layer-1 cache.
     immutable_file_cache: Arc<ImmutableFileCache>,
-    /// Attempt cancellation token propagated to single-flight waits.
-    cancel: tokio_util::sync::CancellationToken,
+    /// Shared mutable per-attempt cancellation and execution-pool binding.
+    attempt: Arc<VortexAttemptContext>,
 }
 
 impl fmt::Debug for ImmutableSegmentUnwrapCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImmutableSegmentUnwrapCache")
-            .field("is_cancelled", &self.cancel.is_cancelled())
+            .field(
+                "is_cancelled",
+                &self.attempt.cancellation_token().is_cancelled(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -323,40 +550,12 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
             segment_id: identity.segment_id,
         };
         let estimated = target_len.saturating_add(std::mem::size_of::<UnwrappedSegment>());
+        let cancel = self.attempt.cancellation_token();
         let outcome = match self
             .immutable_file_cache
-            .get_or_insert_unwrapped_segment_cancellable(
-                key,
-                estimated,
-                &self.cancel,
-                || -> VortexResult<UnwrappedSegment> {
-                    let unwrapped = vortex::layout::layouts::flat::zstd_unwrap_segment(
-                        BufferHandle::new_host(host.clone()),
-                        uncompressed_len,
-                    )?;
-                    let unwrapped_buf = unwrapped.to_host_sync();
-                    let align = unwrapped_buf.alignment();
-                    let origin = StorageOrigin {
-                        path_hash: origin_pair.0,
-                        file_offset: origin_pair.1,
-                        base_ptr: unwrapped_buf.as_ptr().addr(),
-                        base_len: unwrapped_buf.len(),
-                    };
-                    let tagged = if unwrapped_buf.is_empty() {
-                        unwrapped_buf
-                    } else {
-                        ByteBuffer::from_external_owner(
-                            SegmentExternalOwner::from_byte_buffer_with_identity(
-                                unwrapped_buf,
-                                origin,
-                                identity,
-                            ),
-                            align,
-                        )
-                    };
-                    Ok(UnwrappedSegment { bytes: tagged })
-                },
-            ) {
+            .get_or_insert_unwrapped_segment_cancellable(key, estimated, &cancel, || {
+                build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity)
+            }) {
             Ok(outcome) => outcome,
             Err(CacheAdmissionError::Cancelled) => {
                 return Err(vortex::error::vortex_err!(
@@ -366,17 +565,482 @@ impl vortex::layout::layouts::flat::SegmentUnwrapCache for ImmutableSegmentUnwra
             }
             Err(CacheAdmissionError::Build(err)) => return Err(err),
         };
-        match outcome {
-            CacheOutcome::Cached(entry) => {
-                Ok(BufferHandle::new_host(pin_charged_unwrapped_segment(
-                    entry,
-                    identity.tenant_id,
-                    identity.object,
-                    identity.segment_id,
-                )))
+        finish_unwrapped_outcome(outcome, identity, &self.attempt)
+    }
+
+    fn unwrap_segment_async<'a>(
+        &'a self,
+        segment: BufferHandle,
+        uncompressed_len: u64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = VortexResult<BufferHandle>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let target_len = usize::try_from(uncompressed_len).map_err(|_| {
+                vortex::error::vortex_err!(
+                    "Zstd uncompressed length {uncompressed_len} exceeds usize"
+                )
+            })?;
+            if segment.len() == target_len {
+                return Ok(segment);
             }
-            CacheOutcome::Uncached(seg) => Ok(BufferHandle::new_host(seg.bytes)),
+            let host = segment.into_host().await;
+            let Some((identity, _)) = buffer_segment_identity(&host) else {
+                return vortex::layout::layouts::flat::zstd_unwrap_segment(
+                    BufferHandle::new_host(host),
+                    uncompressed_len,
+                );
+            };
+            let origin_pair =
+                buffer_storage_origin(&host).unwrap_or((identity.object.to_bytes(), 0));
+            let key = UnwrappedSegmentKey {
+                tenant_id: identity.tenant_id,
+                object: identity.object,
+                segment_id: identity.segment_id,
+            };
+            let estimated = target_len.saturating_add(std::mem::size_of::<UnwrappedSegment>());
+            let cancel = self.attempt.cancellation_token();
+            let outcome = match self
+                .immutable_file_cache
+                .get_or_insert_unwrapped_segment_async(key, estimated, Some(&cancel), || async {
+                    build_unwrapped_segment(&host, uncompressed_len, origin_pair, identity)
+                })
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(CacheAdmissionError::Cancelled) => {
+                    return Err(vortex::error::vortex_err!(
+                        "segment unwrap cancelled for segment {}",
+                        identity.segment_id
+                    ));
+                }
+                Err(CacheAdmissionError::Build(err)) => return Err(err),
+            };
+            finish_unwrapped_outcome(outcome, identity, &self.attempt)
+        })
+    }
+}
+
+/// Extracts canonical [`SegmentIdentity`] from any host buffer owned by
+/// `array` before eager `VarBinViewArray` canonicalization drops provenance.
+fn extract_segment_identity_from_array(array: &vortex::array::ArrayRef) -> Option<SegmentIdentity> {
+    let mut stack = vec![array.clone()];
+    let mut visited = 0_usize;
+    while let Some(node) = stack.pop() {
+        visited += 1;
+        if visited > 128 {
+            return None;
         }
+        for handle in node.buffer_handles() {
+            if let Some(host) = handle.as_host_opt()
+                && !host.is_empty()
+                && let Some((identity, _)) = buffer_segment_identity(host)
+            {
+                return Some(identity);
+            }
+        }
+        for child in node.slots().iter().flatten() {
+            stack.push(child.clone());
+        }
+    }
+    None
+}
+
+/// Computes exact expanded UTF-8 payload byte total for a front-coded
+/// `VarBinViewArray` before allocating the target [`FlatDict::bytes`] buffer.
+fn estimate_front_coded_expanded_payload_bytes(
+    vbv: &vortex::array::ArrayView<'_, vortex::array::arrays::VarBinView>,
+    mask: &vortex::mask::Mask,
+) -> Option<usize> {
+    use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+
+    if !matches!(mask, vortex::mask::Mask::AllTrue(_)) {
+        return None;
+    }
+    let views = vbv.views();
+    let buffers: Vec<_> = vbv
+        .data_buffers()
+        .iter()
+        .map(BufferHandle::as_host)
+        .collect();
+    let mut prev_len = 0_usize;
+    let mut total_bytes = 0_usize;
+    for (idx, view) in views.iter().enumerate() {
+        let encoded: &[u8] = if view.is_inlined() {
+            view.as_inlined().value()
+        } else {
+            let vref = view.as_view();
+            &buffers[vref.buffer_index as usize][vref.as_range()]
+        };
+        let cur_len = if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            encoded.len()
+        } else {
+            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_len).ok()?;
+            shared.saturating_add(suffix.len())
+        };
+        total_bytes = total_bytes.saturating_add(cur_len);
+        prev_len = cur_len;
+    }
+    Some(total_bytes)
+}
+
+/// Internal classification for front-coded [`FlatDict`] construction failures
+/// separating recoverable null/overflow fallbacks from actual corrupt streams.
+enum FrontCodedDecodeErr {
+    FallbackToDefault,
+    Vortex(vortex::error::VortexError),
+}
+
+/// Decodes front-coded UTF-8 dictionary `values` directly into one contiguous
+/// [`FlatDict`] without intermediate `VarBinViewArray::from_iter_str` copies.
+///
+/// # Errors
+///
+/// Returns `FrontCodedDecodeErr::FallbackToDefault` if the dictionary is nullable
+/// or overflows `u32` byte offsets, or `FrontCodedDecodeErr::Vortex` on corrupt
+/// front-coded stream data.
+fn build_flat_dict_from_front_coded(
+    values: &vortex::array::ArrayRef,
+    exec_ctx: &mut vortex::array::ExecutionCtx,
+) -> Result<FlatDict, FrontCodedDecodeErr> {
+    use vortex::array::arrays::{VarBinView, VarBinViewArray};
+    use vortex::layout::layouts::dict::{FRONT_CODE_BLOCK_SIZE, parse_front_coded_prefix};
+    use vortex::mask::Mask;
+
+    let vbv = if let Some(existing) = values.as_opt::<VarBinView>() {
+        existing.into_owned()
+    } else {
+        values
+            .clone()
+            .execute::<VarBinViewArray>(exec_ctx)
+            .map_err(FrontCodedDecodeErr::Vortex)?
+    };
+    let n = vbv.len();
+    let mask = vbv
+        .validity()
+        .map_err(FrontCodedDecodeErr::Vortex)?
+        .execute_mask(n, exec_ctx)
+        .map_err(FrontCodedDecodeErr::Vortex)?;
+    if !matches!(mask, Mask::AllTrue(_)) {
+        return Err(FrontCodedDecodeErr::FallbackToDefault);
+    }
+    let estimated_bytes = estimate_front_coded_expanded_payload_bytes(&vbv.as_view(), &mask)
+        .unwrap_or(n.saturating_mul(16));
+    if u32::try_from(estimated_bytes).is_err() {
+        return Err(FrontCodedDecodeErr::FallbackToDefault);
+    }
+
+    let views = vbv.views();
+    let buffers: Vec<_> = vbv
+        .data_buffers()
+        .iter()
+        .map(BufferHandle::as_host)
+        .collect();
+    let mut offsets = Vec::with_capacity(n.saturating_add(1));
+    offsets.push(0_u32);
+    let mut bytes = Vec::with_capacity(estimated_bytes);
+    let mut prev_start = 0_usize;
+    let mut prev_end = 0_usize;
+    let mut is_sorted = true;
+    let mut empty_code = None;
+
+    for (idx, view) in views.iter().enumerate() {
+        let encoded: &[u8] = if view.is_inlined() {
+            view.as_inlined().value()
+        } else {
+            let vref = view.as_view();
+            &buffers[vref.buffer_index as usize][vref.as_range()]
+        };
+        let cur_start = bytes.len();
+        if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+            bytes.extend_from_slice(encoded);
+        } else {
+            let prev_len = prev_end.saturating_sub(prev_start);
+            let (shared, suffix) = parse_front_coded_prefix(encoded, idx, prev_len)
+                .map_err(FrontCodedDecodeErr::Vortex)?;
+            bytes.extend_from_within(prev_start..prev_start + shared);
+            bytes.extend_from_slice(suffix);
+        }
+        let cur_end = bytes.len();
+        if idx > 0 && is_sorted && bytes[prev_start..prev_end] >= bytes[cur_start..cur_end] {
+            is_sorted = false;
+        }
+        if cur_start == cur_end && empty_code.is_none() {
+            empty_code = u32::try_from(idx).ok();
+        }
+        offsets.push(u32::try_from(cur_end).map_err(|_| FrontCodedDecodeErr::FallbackToDefault)?);
+        prev_start = cur_start;
+        prev_end = cur_end;
+    }
+
+    Ok(FlatDict {
+        offsets,
+        bytes,
+        is_sorted,
+        empty_code,
+    })
+}
+
+/// Converts a [`FlatDict`] admission outcome into a zero-copy `VarBinArray`,
+/// pinning `ImmutableFileCache` for cached entries or charging the executing
+/// query's [`MemoryPool`] on namespace refusal.
+///
+/// # Errors
+///
+/// Returns an error if the bound query [`MemoryPool`] refuses the fallback
+/// dictionary byte reservation on cache refusal.
+fn finish_front_coded_outcome(
+    outcome: CacheOutcome<FlatDict>,
+    dtype: vortex::array::dtype::DType,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<vortex::array::ArrayRef> {
+    match outcome {
+        CacheOutcome::Cached(entry) => Ok(varbin_array_from_retained_flat_dict(
+            RetainedFlatDict::Cached(entry),
+            dtype,
+        )),
+        CacheOutcome::Uncached(flat) => {
+            let reservation = if let Some(pool) = attempt.memory_pool() {
+                let res = MemoryConsumer::new("bifrost-vortex-front-coded-dict").register(&pool);
+                res.try_grow(flat.retained_bytes()).map_err(|err| {
+                    vortex::error::vortex_err!(
+                        "query memory pool exhausted decoding front-coded dictionary: {err}"
+                    )
+                })?;
+                Some(res)
+            } else {
+                None
+            };
+            Ok(varbin_array_from_retained_flat_dict(
+                RetainedFlatDict::Uncached(Arc::new(UncachedFlatDictReservation {
+                    flat,
+                    reservation,
+                })),
+                dtype,
+            ))
+        }
+    }
+}
+
+/// Buffer owner keeping a fallback query-pool [`MemoryReservation`] alive for as
+/// long as an uncached `VarBinView` fallback array retains its views buffer.
+struct FallbackChargeOwner {
+    /// Host views buffer backing the fallback array.
+    bytes: ByteBuffer,
+    /// Query-pool reservation dropped when all views references drop.
+    _res: Arc<MemoryReservation>,
+}
+
+impl AsRef<[u8]> for FallbackChargeOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+}
+
+/// Charges an already-decoded default `VarBinViewArray` fallback (nullable or
+/// untagged front-coded dictionary) against the query attempt's [`MemoryPool`]
+/// when bound.
+///
+/// # Errors
+///
+/// Returns an error if the bound query [`MemoryPool`] rejects the fallback charge
+/// or inspecting the decoded array's validity fails.
+fn charge_uncached_fallback_array(
+    array: vortex::array::ArrayRef,
+    attempt: &VortexAttemptContext,
+) -> VortexResult<vortex::array::ArrayRef> {
+    use vortex::array::IntoArray as _;
+
+    if let Some(pool) = attempt.memory_pool() {
+        let charge = usize::try_from(array.nbytes()).unwrap_or(0);
+        if charge > 0 {
+            let res = MemoryConsumer::new("bifrost-vortex-front-coded-fallback").register(&pool);
+            res.try_grow(charge).map_err(|err| {
+                vortex::error::vortex_err!(
+                    "query memory pool exhausted decoding fallback front-coded dictionary: {err}"
+                )
+            })?;
+            // Keep the reservation alive as long as the fallback array's
+            // data/views live by holding `res` in a buffer owner wrapper when
+            // `VarBinView` is returned.
+            if let Some(vbv) = array.as_opt::<vortex::array::arrays::VarBinView>() {
+                let vbv = vbv.into_owned();
+                let owned_res = Arc::new(res);
+                let views_buf = vbv.views_handle().to_host_sync();
+                let align = views_buf.alignment();
+                let tagged_views = ByteBuffer::from_external_owner(
+                    FallbackChargeOwner {
+                        bytes: views_buf,
+                        _res: owned_res,
+                    },
+                    align,
+                );
+                let data_buffers: Arc<[BufferHandle]> = Arc::from(vbv.data_buffers().to_vec());
+                let dtype = vbv.dtype().clone();
+                let validity = vbv.validity()?.clone();
+                let rebuilt = vortex::array::arrays::VarBinViewArray::new_handle(
+                    BufferHandle::new_host(tagged_views),
+                    data_buffers,
+                    dtype,
+                    validity,
+                );
+                return Ok(rebuilt.into_array());
+            }
+        }
+    }
+    Ok(array)
+}
+
+/// Session-scoped front-coded dictionary cache shared across V2 (`SharePlan`)
+/// and V1 (`DictReader`) scans, admitting expanded offsets + payload bytes into
+/// `ImmutableFileCache::flat_dicts` under real `(col_id, dict_slice_id)`
+/// before decoding and exposing a zero-copy `VarBinArray`.
+struct FrontCodedDictCache {
+    /// Node-wide tenant-isolated Layer-1/dict cache.
+    immutable_file_cache: Arc<ImmutableFileCache>,
+    /// Per-attempt cancellation and memory-pool context.
+    attempt: Arc<VortexAttemptContext>,
+    /// Mapping `(object, values_segment_id) -> (col_id, dict_slice_id)`
+    /// populated on file validation.
+    dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
+}
+
+impl fmt::Debug for FrontCodedDictCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrontCodedDictCache")
+            .field(
+                "is_cancelled",
+                &self.attempt.cancellation_token().is_cancelled(),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl FrontCodedDictCache {
+    /// Resolves canonical [`FlatDictKey`] and pre-allocation expanded byte size
+    /// `(offsets + payload)` before entering `flat_dicts` admission.
+    fn prepare_key_and_estimate(
+        &self,
+        values: &vortex::array::ArrayRef,
+        identity: SegmentIdentity,
+    ) -> (FlatDictKey, usize) {
+        let mapped = self
+            .dict_slices
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(&(identity.object, identity.segment_id)).copied());
+        let (col_id, dict_slice_id) = mapped.unwrap_or((identity.segment_id, identity.segment_id));
+        let key = FlatDictKey {
+            tenant_id: identity.tenant_id,
+            object: identity.object,
+            col_id,
+            dict_slice_id,
+        };
+        let n = values.len();
+        let offsets_bytes = n
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<u32>());
+        let payload_bytes = if let Some(vbv) = values.as_opt::<vortex::array::arrays::VarBinView>()
+        {
+            let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+            vbv.validity()
+                .ok()
+                .and_then(|v| v.execute_mask(n, &mut ctx).ok())
+                .and_then(|mask| estimate_front_coded_expanded_payload_bytes(&vbv, &mask))
+                .unwrap_or_else(|| {
+                    usize::try_from(values.nbytes())
+                        .unwrap_or(0)
+                        .saturating_mul(2)
+                })
+        } else {
+            usize::try_from(values.nbytes())
+                .unwrap_or(0)
+                .saturating_mul(2)
+                .max(n.saturating_mul(16))
+        };
+        let estimated_bytes = std::mem::size_of::<FlatDict>()
+            .saturating_add(offsets_bytes)
+            .saturating_add(payload_bytes);
+        (key, estimated_bytes)
+    }
+}
+
+impl vortex::layout::layouts::dict::FrontCodedDictCache for FrontCodedDictCache {
+    fn decode_front_coded(
+        &self,
+        values: vortex::array::ArrayRef,
+        exec_ctx: &mut vortex::array::ExecutionCtx,
+    ) -> VortexResult<vortex::array::ArrayRef> {
+        let dtype = values.dtype().clone();
+        let Some(identity) = extract_segment_identity_from_array(&values) else {
+            let arr =
+                vortex::layout::layouts::dict::decode_front_coded_utf8_default(values, exec_ctx)?;
+            return charge_uncached_fallback_array(arr, &self.attempt);
+        };
+        let (key, estimated) = self.prepare_key_and_estimate(&values, identity);
+        let cancel = self.attempt.cancellation_token();
+        match self
+            .immutable_file_cache
+            .get_or_insert_flat_dict_cancellable(key, estimated, Some(&cancel), || {
+                build_flat_dict_from_front_coded(&values, exec_ctx)
+            }) {
+            Ok(outcome) => finish_front_coded_outcome(outcome, dtype, &self.attempt),
+            Err(CacheAdmissionError::Cancelled) => Err(vortex::error::vortex_err!(
+                "front-coded dictionary preparation cancelled"
+            )),
+            Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
+                let arr = vortex::layout::layouts::dict::decode_front_coded_utf8_default(
+                    values, exec_ctx,
+                )?;
+                charge_uncached_fallback_array(arr, &self.attempt)
+            }
+            Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => Err(err),
+        }
+    }
+
+    fn decode_front_coded_async<'a>(
+        &'a self,
+        values: vortex::array::ArrayRef,
+        session: &'a VortexSession,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = VortexResult<vortex::array::ArrayRef>> + Send + 'a>,
+    > {
+        use vortex::array::VortexSessionExecute as _;
+
+        Box::pin(async move {
+            let dtype = values.dtype().clone();
+            let Some(identity) = extract_segment_identity_from_array(&values) else {
+                let mut exec_ctx = session.create_execution_ctx();
+                let arr = vortex::layout::layouts::dict::decode_front_coded_utf8_default(
+                    values,
+                    &mut exec_ctx,
+                )?;
+                return charge_uncached_fallback_array(arr, &self.attempt);
+            };
+            let (key, estimated) = self.prepare_key_and_estimate(&values, identity);
+            let cancel = self.attempt.cancellation_token();
+            match self
+                .immutable_file_cache
+                .get_or_insert_flat_dict_async(key, estimated, Some(&cancel), || async {
+                    let mut exec_ctx = session.create_execution_ctx();
+                    build_flat_dict_from_front_coded(&values, &mut exec_ctx)
+                })
+                .await
+            {
+                Ok(outcome) => finish_front_coded_outcome(outcome, dtype, &self.attempt),
+                Err(CacheAdmissionError::Cancelled) => Err(vortex::error::vortex_err!(
+                    "front-coded dictionary preparation cancelled"
+                )),
+                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::FallbackToDefault)) => {
+                    let mut exec_ctx = session.create_execution_ctx();
+                    let arr = vortex::layout::layouts::dict::decode_front_coded_utf8_default(
+                        values,
+                        &mut exec_ctx,
+                    )?;
+                    charge_uncached_fallback_array(arr, &self.attempt)
+                }
+                Err(CacheAdmissionError::Build(FrontCodedDecodeErr::Vortex(err))) => Err(err),
+            }
+        })
     }
 }
 
@@ -404,8 +1068,10 @@ impl SegmentCache for CachedSegments {
                 *id,
             )));
         }
-        Ok(self
-            .cache
+        let Some(cache) = &self.cache else {
+            return Ok(None);
+        };
+        Ok(cache
             .get_segment_arc(&self.path, *id)
             .map(|(bytes, alignment, origin)| {
                 let align = Alignment::new(alignment);
@@ -435,7 +1101,19 @@ impl SegmentCache for CachedSegments {
                     };
                     ByteBuffer::from_external_owner(owner, align)
                 } else {
-                    ByteBuffer::from(bytes).aligned(align)
+                    let raw = ByteBuffer::from(bytes).aligned(align);
+                    match self.tenant {
+                        Some(tenant_id) => SegmentExternalOwner::tag_buffer(
+                            raw,
+                            SegmentIdentity {
+                                tenant_id,
+                                object: self.object,
+                                segment_id: *id,
+                            },
+                            path_hash_of(self.path.as_ref()),
+                        ),
+                        None => raw,
+                    }
                 }
             }))
     }
@@ -449,10 +1127,27 @@ impl SegmentCache for CachedSegments {
     /// Never fails; a segment refused by the cache ceiling or Oracle memory
     /// root is left uncached.
     async fn put(&self, id: SegmentId, buffer: ByteBuffer) -> VortexResult<()> {
-        if self.cache_writes {
-            self.cache.put_segment_buffer_arc(&self.path, *id, buffer);
+        if self.cache_writes
+            && let Some(cache) = &self.cache
+        {
+            cache.put_segment_buffer_arc(&self.path, *id, buffer);
         }
         Ok(())
+    }
+
+    fn tag_segment(&self, id: SegmentId, buffer: ByteBuffer) -> ByteBuffer {
+        let Some(tenant_id) = self.tenant else {
+            return buffer;
+        };
+        SegmentExternalOwner::tag_buffer(
+            buffer,
+            SegmentIdentity {
+                tenant_id,
+                object: self.object,
+                segment_id: *id,
+            },
+            path_hash_of(self.path.as_ref()),
+        )
     }
 }
 
@@ -495,9 +1190,22 @@ impl SegmentSource for CacheOnlySegments {
         }
         let hit = self.cache.peek_segment_arc(&self.path, *id);
         let result = match hit {
-            Some((bytes, alignment)) => Ok(BufferHandle::new_host(
-                ByteBuffer::from(bytes).aligned(Alignment::new(alignment)),
-            )),
+            Some((bytes, alignment)) => {
+                let raw = ByteBuffer::from(bytes).aligned(Alignment::new(alignment));
+                let tagged = match self.tenant {
+                    Some(tenant_id) => SegmentExternalOwner::tag_buffer(
+                        raw,
+                        SegmentIdentity {
+                            tenant_id,
+                            object: self.object,
+                            segment_id: *id,
+                        },
+                        path_hash_of(self.path.as_ref()),
+                    ),
+                    None => raw,
+                };
+                Ok(BufferHandle::new_host(tagged))
+            }
             None => Err(vortex::error::vortex_err!(
                 "segment {} not cached in RangeCache",
                 *id
@@ -542,6 +1250,8 @@ pub(crate) struct CachedOpenedVortexFile {
     owner: Weak<FileMetadataCache>,
     /// Retained bytes charged to the Oracle metadata memory ledger.
     charged_bytes: usize,
+    /// Prepared file and granule statistics index retained from real file opening.
+    prepared_index: Option<Arc<ChargedEntry<PreparedFileIndex>>>,
     /// Shared memory ledger reservation held while any `Arc` owner (either
     /// this entry or a handed-out [`ChargedOpenedFileMetadata`]) retains it.
     _reservation: Option<Arc<MetadataReservation>>,
@@ -582,6 +1292,12 @@ impl CachedOpenedVortexFile {
     #[must_use]
     pub(crate) fn storage_schema(&self) -> &SchemaRef {
         &self.storage_schema
+    }
+
+    /// Returns the retained [`PreparedFileIndex`] resolved at file opening, if available.
+    #[must_use]
+    pub(crate) fn prepared_index(&self) -> Option<&Arc<ChargedEntry<PreparedFileIndex>>> {
+        self.prepared_index.as_ref()
     }
 
     /// Returns the precomputed per-column sizing and pruning summary.
@@ -778,6 +1494,8 @@ fn estimate_opened_file_bytes(
 struct ChargedOpenedFileMetadata {
     /// Cached footer and seal metadata segments.
     cached_metadata: Arc<CachedVortexMetadata>,
+    /// Prepared file and granule statistics index exposed to opener consumers.
+    prepared_index: Option<Arc<ChargedEntry<PreparedFileIndex>>>,
     /// Shared memory ledger reservation kept alive until the last owner drops.
     _reservation: Option<Arc<MetadataReservation>>,
 }
@@ -792,7 +1510,14 @@ impl FileMetadata for ChargedOpenedFileMetadata {
     }
 
     fn extra_info(&self) -> datafusion::common::HashMap<String, String> {
-        self.cached_metadata.extra_info()
+        let mut info = self.cached_metadata.extra_info();
+        if let Some(idx) = &self.prepared_index {
+            info.insert(
+                "wyrd.prepared_index.columns".to_owned(),
+                idx.value().columns.len().to_string(),
+            );
+        }
+        info
     }
 }
 
@@ -822,6 +1547,10 @@ impl Cache<Path, CachedFileMetadataEntry> for OpenedFileMetadataCache {
             metrics::counter!("bifrost_vortex_file_cache_exec_hits_total").increment(1);
             #[cfg(test)]
             EXEC_OPENED_FILE_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::trace!(
+                prepared_index_present = entry.prepared_index().is_some(),
+                "reusing cached opened VortexFile metadata"
+            );
             let object_meta = entry.object_meta.clone();
             return Some(CachedFileMetadataEntry::new(
                 object_meta,
@@ -900,6 +1629,60 @@ impl Cache<Path, CachedFileMetadataEntry> for OpenedFileMetadataCache {
     }
 }
 
+/// Collects `(object, values_segment_id) -> (col_id, dict_slice_id)`
+/// coordinates across `root_layout`'s top-level columns using stable Iceberg
+/// `PARQUET:field_id`s when `sealed_schema` is present.
+fn collect_dict_slice_coords(
+    root_layout: &vortex::layout::LayoutRef,
+    sealed_schema: Option<&arrow::datatypes::Schema>,
+    object: ObjectIdentity,
+) -> Vec<DictSliceCoordEntry> {
+    use vortex::layout::layouts::dict::Dict;
+
+    fn walk_col(
+        layout: &vortex::layout::LayoutRef,
+        col_id: u32,
+        object: ObjectIdentity,
+        slice_idx: &mut u32,
+        out: &mut Vec<DictSliceCoordEntry>,
+    ) {
+        if layout.is::<Dict>() {
+            let current_slice = *slice_idx;
+            *slice_idx = slice_idx.saturating_add(1);
+            if let Ok(children) = layout.children()
+                && let Some(values_layout) = children.first()
+            {
+                for leaf in values_layout.depth_first_traversal().flatten() {
+                    for seg_id in leaf.segment_ids() {
+                        out.push(((object, *seg_id), (col_id, current_slice)));
+                    }
+                }
+            }
+            return;
+        }
+        if let Ok(children) = layout.children() {
+            for child in children {
+                walk_col(&child, col_id, object, slice_idx, out);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let Ok(cols) = root_layout.children() else {
+        return out;
+    };
+    for (idx, col_layout) in cols.iter().enumerate() {
+        let col_id = sealed_schema
+            .and_then(|s| s.fields().get(idx))
+            .and_then(|f| f.metadata().get(crate::tables::fields::PARQUET_FIELD_ID))
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX));
+        let mut slice_idx = 0_u32;
+        walk_col(col_layout, col_id, object, &mut slice_idx, &mut out);
+    }
+    out
+}
+
 /// Opens a hot leaf's Vortex objects through one store and proves each
 /// object's seal for the reading tenant.
 struct TenantVortexReaderFactory {
@@ -914,6 +1697,12 @@ struct TenantVortexReaderFactory {
     /// Unified tenant-isolated [`ImmutableFileCache`] for Layer-1 unwrapped
     /// segments and prepared footer/granule statistics indexes.
     immutable_file_cache: Option<Arc<ImmutableFileCache>>,
+    /// Optional legacy dictionary cache also indexing dictionary slice coordinates.
+    decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    /// Shared dictionary value segment -> `(col_id, dict_slice_id)` map.
+    dict_slices: Arc<RwLock<HashMap<DictSliceSegmentKey, DictSliceCoords>>>,
+    /// Per-attempt cancellation and execution-pool context.
+    attempt: Arc<VortexAttemptContext>,
     /// Oracle metadata memory root for charging cached opened-file entries.
     metadata_resources: Option<OracleMetadataResources>,
     /// Whether newly read segments should be admitted into `ranges`.
@@ -923,24 +1712,58 @@ struct TenantVortexReaderFactory {
 }
 
 impl TenantVortexReaderFactory {
+    /// Registers `(object, segment_id) -> (col_id, dict_slice_id)` mappings
+    /// from `vortex_file` before any dictionary segments are decoded.
+    fn register_file_dict_slices(
+        &self,
+        path: &str,
+        vortex_file: &VortexFile,
+        sealed_schema: Option<&arrow::datatypes::Schema>,
+    ) {
+        let object = ObjectIdentity::from_path(path, None);
+        let entries =
+            collect_dict_slice_coords(vortex_file.footer().layout(), sealed_schema, object);
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.dict_slices.write() {
+            if guard.len() > 65_536 {
+                guard.clear();
+            }
+            for &(k, v) in &entries {
+                guard.insert(k, v);
+            }
+        }
+        if let Some(onpair) = &self.decoded_onpair_cache {
+            onpair.register_dict_slices(&entries);
+        }
+    }
+
     /// Ensures `path`'s [`PreparedFileIndex`] (populating real per-granule
     /// zoned auxiliary statistics, `sum_i128`/`sum_overflow`, `null_count`,
     /// `nan_count`, `dict_code_range`, and stable Iceberg field IDs) is
     /// populated in [`ImmutableFileCache`] for `self.tenant` via async
-    /// single-flight admission.
+    /// single-flight admission, respecting the attempt cancellation token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::Execution`] if the query attempt is cancelled
+    /// while awaiting index preparation.
     async fn ensure_prepared_index(
         &self,
         path: &str,
         vortex_file: &VortexFile,
         sealed_schema: Option<&arrow::datatypes::Schema>,
-    ) -> Option<Arc<ChargedEntry<PreparedFileIndex>>> {
-        let file_cache = self.immutable_file_cache.as_ref()?;
+    ) -> DataFusionResult<Option<Arc<ChargedEntry<PreparedFileIndex>>>> {
+        let Some(file_cache) = self.immutable_file_cache.as_ref() else {
+            return Ok(None);
+        };
         let key = PreparedIndexKey {
             tenant_id: self.tenant,
             object: ObjectIdentity::from_path(path, None),
         };
         if let Some(hit) = file_cache.get_prepared_index(&key) {
-            return Some(hit);
+            return Ok(Some(hit));
         }
         let col_count = vortex_file
             .footer()
@@ -954,17 +1777,26 @@ impl TenantVortexReaderFactory {
                 ),
             ));
         let session = oracle_vortex_session();
-        let outcome = file_cache
-            .get_or_insert_prepared_index_async(key, estimated, None, || async {
+        let cancel = self.attempt.cancellation_token();
+        let outcome = match file_cache
+            .get_or_insert_prepared_index_async(key, estimated, Some(&cancel), || async {
                 Ok::<_, ()>(
                     build_prepared_file_index_from_file(vortex_file, sealed_schema, &session).await,
                 )
             })
             .await
-            .ok()?;
+        {
+            Ok(outcome) => outcome,
+            Err(CacheAdmissionError::Cancelled) => {
+                return Err(DataFusionError::Execution(
+                    "prepared index preparation cancelled".to_owned(),
+                ));
+            }
+            Err(CacheAdmissionError::Build(())) => return Ok(None),
+        };
         match outcome {
-            CacheOutcome::Cached(entry) => Some(entry),
-            CacheOutcome::Uncached(_) => None,
+            CacheOutcome::Cached(entry) => Ok(Some(entry)),
+            CacheOutcome::Uncached(_) => Ok(None),
         }
     }
 }
@@ -1008,10 +1840,12 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
     /// The node's byte cache for `file`'s segments when the leaf reads
     /// warehouse objects; staged runs read every segment from disk.
     fn segment_cache(&self, file: &PartitionedFile) -> Option<Arc<dyn SegmentCache>> {
-        let cache = self.ranges.as_ref()?;
+        if self.ranges.is_none() && self.immutable_file_cache.is_none() {
+            return None;
+        }
         let path_str = file.path().as_ref();
         Some(Arc::new(CachedSegments {
-            cache: Arc::clone(cache),
+            cache: self.ranges.clone(),
             immutable_file_cache: self.immutable_file_cache.clone(),
             tenant: Some(self.tenant),
             object: ObjectIdentity::from_path(path_str, None),
@@ -1055,13 +1889,18 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 file.object_meta.size,
             )
         {
+            self.register_file_dict_slices(
+                file.path().as_ref(),
+                cached.file(),
+                Some(cached.storage_schema().as_ref()),
+            );
             let _ = self
                 .ensure_prepared_index(
                     file.path().as_ref(),
                     cached.file(),
                     Some(cached.storage_schema().as_ref()),
                 )
-                .await;
+                .await?;
             return Ok(Some(Arc::clone(cached.storage_schema())));
         }
         let schema =
@@ -1077,9 +1916,10 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                 refusal @ SealRefusal::Invalid(_) => DataFusionError::External(Box::new(refusal)),
             })?;
         let storage_schema = storage_schema(&schema);
-        let _ = self
+        self.register_file_dict_slices(file.path().as_ref(), vortex_file, Some(schema.as_ref()));
+        let prepared_index = self
             .ensure_prepared_index(file.path().as_ref(), vortex_file, Some(schema.as_ref()))
-            .await;
+            .await?;
         if let Some(cache) = &self.metadata_cache {
             let sizing_file = match &self.ranges {
                 Some(ranges) => {
@@ -1114,6 +1954,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
             };
             let file_metadata: Arc<dyn FileMetadata> = Arc::new(ChargedOpenedFileMetadata {
                 cached_metadata,
+                prepared_index: prepared_index.clone(),
                 _reservation: reservation.clone(),
             });
             opened_vortex_file_cache().insert(
@@ -1127,6 +1968,7 @@ impl VortexReaderFactory for TenantVortexReaderFactory {
                     object_meta: file.object_meta.clone(),
                     owner: Arc::downgrade(cache),
                     charged_bytes,
+                    prepared_index,
                     _reservation: reservation,
                 }),
             );
@@ -1315,45 +2157,60 @@ fn tenant_reads(
     vortex::metrics::MetricBuilder::new(source.metrics_registry().as_ref())
         .counter(RANGE_CACHE_WRITES_METRIC)
         .add(u64::from(cache_writes));
-    let (store, cache, ranges, immutable_file_cache, metadata_resources) = match objects {
-        HotObjects::Warehouse(storage) => (
-            Arc::clone(storage.storage().objects()),
-            storage.storage().metadata_cache().cloned(),
-            storage.storage().data_cache().cloned(),
-            storage.storage().immutable_file_cache().cloned(),
-            storage.storage().metadata_resources().cloned(),
-        ),
-        HotObjects::Staged(_) => (
-            Arc::new(LocalFileSystem::new()) as Arc<dyn ObjectStore>,
-            None,
-            None,
-            None,
-            None,
-        ),
-    };
+    let (store, cache, ranges, immutable_file_cache, decoded_onpair_cache, metadata_resources) =
+        match objects {
+            HotObjects::Warehouse(storage) => (
+                Arc::clone(storage.storage().objects()),
+                storage.storage().metadata_cache().cloned(),
+                storage.storage().data_cache().cloned(),
+                storage.storage().immutable_file_cache().cloned(),
+                storage.storage().decoded_onpair_cache().cloned(),
+                storage.storage().metadata_resources().cloned(),
+            ),
+            HotObjects::Staged(_) => (
+                Arc::new(LocalFileSystem::new()) as Arc<dyn ObjectStore>,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
+    let attempt = VortexAttemptContext::new();
+    let dict_slices = Arc::new(RwLock::new(HashMap::new()));
     let factory = TenantVortexReaderFactory {
         store,
         metadata_cache: cache.clone(),
         ranges,
         immutable_file_cache: immutable_file_cache.clone(),
+        decoded_onpair_cache,
+        dict_slices: Arc::clone(&dict_slices),
+        attempt: Arc::clone(&attempt),
         metadata_resources,
         cache_writes,
         tenant,
     };
-    let source = if let Some(file_cache) = immutable_file_cache {
-        let session = oracle_vortex_session().fork().with_some(
-            vortex::layout::layouts::flat::SegmentUnwrapSession::new(Arc::new(
-                ImmutableSegmentUnwrapCache {
+    let mut session = oracle_vortex_session()
+        .fork()
+        .with_some(VortexAttemptSession(Arc::clone(&attempt)));
+    if let Some(file_cache) = immutable_file_cache {
+        session = session
+            .with_some(vortex::layout::layouts::flat::SegmentUnwrapSession::new(
+                Arc::new(ImmutableSegmentUnwrapCache {
+                    immutable_file_cache: Arc::clone(&file_cache),
+                    attempt: Arc::clone(&attempt),
+                }),
+            ))
+            .with_some(vortex::layout::layouts::dict::FrontCodedDictSession::new(
+                Arc::new(FrontCodedDictCache {
                     immutable_file_cache: file_cache,
-                    cancel: tokio_util::sync::CancellationToken::new(),
-                },
-            )),
-        );
-        source.with_session(session)
-    } else {
-        source
-    };
+                    attempt,
+                    dict_slices,
+                }),
+            ));
+    }
     let source = source
+        .with_session(session)
         .with_expression_converter(oracle_expression_converter())
         .with_vortex_reader_factory(Arc::new(factory));
     Arc::new(match cache {
@@ -1477,6 +2334,7 @@ pub(super) async fn open_cached_vortex_file(
     };
     let file_metadata: Arc<dyn FileMetadata> = Arc::new(ChargedOpenedFileMetadata {
         cached_metadata,
+        prepared_index: None,
         _reservation: reservation.clone(),
     });
     let location = meta.location.clone();
@@ -1488,6 +2346,7 @@ pub(super) async fn open_cached_vortex_file(
         object_meta: meta,
         owner: Arc::downgrade(cache),
         charged_bytes,
+        prepared_index: None,
         _reservation: reservation,
     });
     if should_cache {
@@ -1544,7 +2403,7 @@ pub(super) async fn cache_footer(
     if let Some(ranges) = ranges {
         let path_str = meta.location.as_ref();
         options = options.with_segment_cache(Arc::new(CachedSegments {
-            cache: Arc::clone(ranges),
+            cache: Some(Arc::clone(ranges)),
             immutable_file_cache: None,
             tenant: None,
             object: ObjectIdentity::from_path(path_str, None),
@@ -1648,13 +2507,46 @@ fn build_prepared_file_index_with_schema(
 ) -> PreparedFileIndex {
     let row_count = footer.row_count();
     let mut columns = Vec::new();
+    let resolve_col_id = |idx: usize| -> u32 {
+        sealed_schema
+            .and_then(|schema| schema.fields().get(idx))
+            .and_then(|field| {
+                field
+                    .metadata()
+                    .get(crate::tables::fields::PARQUET_FIELD_ID)
+            })
+            .and_then(|raw| raw.parse::<u32>().ok())
+            .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX))
+    };
+    let field_is_float =
+        |idx: usize, dtype_fallback: Option<&vortex::array::dtype::DType>| -> bool {
+            if let Some(f) = sealed_schema.and_then(|s| s.fields().get(idx)) {
+                return matches!(
+                    f.data_type(),
+                    DataType::Float16 | DataType::Float32 | DataType::Float64
+                );
+            }
+            matches!(
+                dtype_fallback,
+                Some(vortex::array::dtype::DType::Primitive(
+                    vortex::array::dtype::PType::F16
+                        | vortex::array::dtype::PType::F32
+                        | vortex::array::dtype::PType::F64,
+                    _
+                ))
+            )
+        };
     if let Some(file_stats) = footer.statistics() {
+        let struct_dtypes = match footer.dtype() {
+            vortex::array::dtype::DType::Struct(st, _) => Some(st),
+            _ => None,
+        };
         columns.reserve(file_stats.aggregates().len());
         for (idx, agg_stats) in file_stats.aggregates().iter().enumerate() {
             let mut min = None;
             let mut max = None;
-            let mut null_count = 0_u64;
-            let mut nan_count = 0_u64;
+            let mut null_count: Option<u64> = None;
+            let mut nan_count: Option<u64> = None;
             let mut sum_i128 = None;
             let mut sum_overflow = false;
             let mut exact = true;
@@ -1695,20 +2587,38 @@ fn build_prepared_file_index_with_schema(
                             vortex::array::stats::Precision::Absent => {}
                         }
                     }
-                    "vortex.null_count" => {
-                        if let vortex::array::stats::Precision::Exact(s) = stat.value()
-                            && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
-                        {
-                            null_count = nc;
+                    "vortex.null_count" => match stat.value() {
+                        vortex::array::stats::Precision::Exact(s) => {
+                            if let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>()) {
+                                null_count = Some(nc);
+                            }
                         }
-                    }
-                    "vortex.nan_count" => {
-                        if let vortex::array::stats::Precision::Exact(s) = stat.value()
-                            && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
-                        {
-                            nan_count = nc;
+                        vortex::array::stats::Precision::Inexact(s) => {
+                            exact = false;
+                            if null_count.is_none()
+                                && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
+                            {
+                                null_count = Some(nc);
+                            }
                         }
-                    }
+                        vortex::array::stats::Precision::Absent => {}
+                    },
+                    "vortex.nan_count" => match stat.value() {
+                        vortex::array::stats::Precision::Exact(s) => {
+                            if let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>()) {
+                                nan_count = Some(nc);
+                            }
+                        }
+                        vortex::array::stats::Precision::Inexact(s) => {
+                            exact = false;
+                            if nan_count.is_none()
+                                && let Some(nc) = s.as_primitive_opt().and_then(|p| p.as_::<u64>())
+                            {
+                                nan_count = Some(nc);
+                            }
+                        }
+                        vortex::array::stats::Precision::Absent => {}
+                    },
                     "vortex.sum_i128" | "vortex.sum_v2" | "vortex.sum" => {
                         let priority = match id.as_ref() {
                             "vortex.sum_i128" => 3,
@@ -1756,7 +2666,7 @@ fn build_prepared_file_index_with_schema(
                                 sum_priority = priority;
                                 sum_overflow = false;
                                 sum_i128 = Some(v);
-                            } else if s.is_null() && row_count > null_count {
+                            } else if s.is_null() && row_count > null_count.unwrap_or(0) {
                                 sum_priority = priority;
                                 sum_overflow = true;
                                 sum_i128 = None;
@@ -1768,29 +2678,54 @@ fn build_prepared_file_index_with_schema(
                 }
             }
 
-            let col_id = sealed_schema
-                .and_then(|schema| schema.fields().get(idx))
-                .and_then(|field| {
-                    field
-                        .metadata()
-                        .get(crate::tables::fields::PARQUET_FIELD_ID)
-                })
-                .and_then(|raw| raw.parse::<u32>().ok())
-                .unwrap_or_else(|| u32::try_from(idx).unwrap_or(u32::MAX));
-            let non_null = u32::try_from(row_count.saturating_sub(null_count)).unwrap_or(u32::MAX);
+            let dtype_fb = struct_dtypes.and_then(|st| st.field_by_index(idx));
+            if null_count.is_none()
+                || (nan_count.is_none() && field_is_float(idx, dtype_fb.as_ref()))
+            {
+                exact = false;
+            }
+            if !field_is_float(idx, dtype_fb.as_ref()) && nan_count.is_none() {
+                nan_count = Some(0);
+            }
+            let non_null = null_count
+                .map(|nc| u32::try_from(row_count.saturating_sub(nc)).unwrap_or(u32::MAX));
             columns.push(PreparedColumnStats {
-                col_id,
+                col_id: resolve_col_id(idx),
                 file_stats: GranuleStats {
                     row_range: (0, row_count),
                     min,
                     max,
                     non_null,
-                    null_count: u32::try_from(null_count).unwrap_or(u32::MAX),
-                    nan_count: u32::try_from(nan_count).unwrap_or(u32::MAX),
+                    null_count: null_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                    nan_count: nan_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
                     sum_i128,
                     sum_overflow,
                     dict_code_range: None,
                     exact,
+                },
+                granules: Vec::new(),
+            });
+        }
+    } else {
+        let col_count = match footer.dtype() {
+            vortex::array::dtype::DType::Struct(st, _) => st.nfields(),
+            _ => 1,
+        };
+        columns.reserve(col_count);
+        for idx in 0..col_count {
+            columns.push(PreparedColumnStats {
+                col_id: resolve_col_id(idx),
+                file_stats: GranuleStats {
+                    row_range: (0, row_count),
+                    min: None,
+                    max: None,
+                    non_null: None,
+                    null_count: None,
+                    nan_count: None,
+                    sum_i128: None,
+                    sum_overflow: false,
+                    dict_code_range: None,
+                    exact: false,
                 },
                 granules: Vec::new(),
             });
@@ -1848,76 +2783,250 @@ async fn read_zoned_stats_struct(
     Some((zone_len, struct_arr))
 }
 
-/// Extracts per-granule `[min_code, max_code]` ranges from any `Dict` child's
-/// `Zoned` codes layout inside `col_layout`.
-async fn read_dict_code_ranges(
+/// Maps per-granule `[min_code, max_code]` bounds onto parent `[start, end)`
+/// row granules by walking `col_layout` with exact parent-row coordinates so
+/// flat/fallback slices leave `None` and later dictionary slices attach strictly
+/// to the parent granules they cover.
+async fn map_dict_code_ranges_by_parent_rows(
     file: &VortexFile,
     col_layout: &vortex::layout::LayoutRef,
+    zone_len: usize,
+    nzones: usize,
     session: &VortexSession,
 ) -> Vec<Option<(u32, u32)>> {
     use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::PrimitiveArray;
     use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::layout::LayoutReaderContext;
+    use vortex::layout::layouts::chunked::Chunked;
     use vortex::layout::layouts::dict::Dict;
     use vortex::layout::layouts::zoned::Zoned;
+    use vortex::mask::Mask;
 
-    fn collect_dict_codes_zoned(
+    struct DictSliceSpan {
+        row_start: u64,
+        row_end: u64,
+        codes_layout: vortex::layout::LayoutRef,
+    }
+
+    fn collect_dict_slices(
         layout: &vortex::layout::LayoutRef,
-        out: &mut Vec<vortex::layout::LayoutRef>,
+        row_cursor: u64,
+        out: &mut Vec<DictSliceSpan>,
     ) {
-        if layout.is::<Dict>()
-            && let Ok(children) = layout.children()
-            && let Some(codes) = children.get(1)
-            && codes.is::<Zoned>()
-        {
-            out.push(codes.clone());
+        let len = layout.row_count();
+        if len == 0 {
+            return;
+        }
+        if layout.is::<Dict>() {
+            if let Ok(children) = layout.children()
+                && let Some(codes) = children.get(1)
+            {
+                out.push(DictSliceSpan {
+                    row_start: row_cursor,
+                    row_end: row_cursor.saturating_add(len),
+                    codes_layout: codes.clone(),
+                });
+            }
+            return;
+        }
+        if layout.is::<Chunked>() {
+            if let Ok(children) = layout.children() {
+                let mut cur = row_cursor;
+                for child in children {
+                    let child_len = child.row_count();
+                    collect_dict_slices(&child, cur, out);
+                    cur = cur.saturating_add(child_len);
+                }
+            }
+            return;
+        }
+        if layout.is::<Zoned>() {
+            if let Ok(children) = layout.children()
+                && let Some(data_child) = children.first()
+            {
+                collect_dict_slices(data_child, row_cursor, out);
+            }
             return;
         }
         if let Ok(children) = layout.children() {
             for child in children {
-                collect_dict_codes_zoned(&child, out);
+                if child.row_count() == len {
+                    collect_dict_slices(&child, row_cursor, out);
+                    break;
+                }
             }
         }
     }
 
-    let mut codes_zoned = Vec::new();
-    collect_dict_codes_zoned(col_layout, &mut codes_zoned);
-    let mut ranges = Vec::new();
+    fn merge_range(slot: &mut Option<(u32, u32)>, bounds: (u32, u32)) {
+        *slot = Some(match *slot {
+            Some((cur_min, cur_max)) => (cur_min.min(bounds.0), cur_max.max(bounds.1)),
+            None => bounds,
+        });
+    }
+
+    let mut out = vec![None; nzones];
+    if zone_len == 0 || nzones == 0 {
+        return out;
+    }
+    let mut slices = Vec::new();
+    collect_dict_slices(col_layout, 0, &mut slices);
+    if slices.is_empty() {
+        return out;
+    }
+    let zone_len_u64 = zone_len as u64;
     let mut exec = session.create_execution_ctx();
-    for zoned_layout in &codes_zoned {
-        let Some((_, stats)) = read_zoned_stats_struct(file, zoned_layout, session).await else {
+
+    for slice in slices {
+        if slice.row_end <= slice.row_start {
+            continue;
+        }
+        if slice.codes_layout.is::<Zoned>()
+            && let Some((code_zone_len, stats)) =
+                read_zoned_stats_struct(file, &slice.codes_layout, session).await
+            && code_zone_len > 0
+        {
+            let fields = stats.names();
+            let min_col = fields
+                .iter()
+                .position(|n| n.as_ref() == "min" || n.as_ref().starts_with("vortex.min"));
+            let max_col = fields
+                .iter()
+                .position(|n| n.as_ref() == "max" || n.as_ref().starts_with("vortex.max"));
+            if let (Some(min_idx), Some(max_idx)) = (min_col, max_col) {
+                let min_arr = stats.unmasked_field(min_idx);
+                let max_arr = stats.unmasked_field(max_idx);
+                for z in 0..stats.len() {
+                    let c_start = slice
+                        .row_start
+                        .saturating_add((z as u64).saturating_mul(code_zone_len as u64));
+                    let c_end = c_start
+                        .saturating_add(code_zone_len as u64)
+                        .min(slice.row_end);
+                    if c_end <= c_start {
+                        continue;
+                    }
+                    let Some(min_c) = min_arr
+                        .execute_scalar(z, &mut exec)
+                        .ok()
+                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()))
+                    else {
+                        continue;
+                    };
+                    let Some(max_c) = max_arr
+                        .execute_scalar(z, &mut exec)
+                        .ok()
+                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()))
+                    else {
+                        continue;
+                    };
+                    let first_g = usize::try_from(c_start / zone_len_u64).unwrap_or(nzones);
+                    let last_g = usize::try_from((c_end - 1) / zone_len_u64).unwrap_or(nzones);
+                    for slot in out
+                        .iter_mut()
+                        .take(last_g.min(nzones.saturating_sub(1)).saturating_add(1))
+                        .skip(first_g)
+                    {
+                        merge_range(slot, (min_c, max_c));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Fallback when `codes_layout` is a direct un-zoned `Flat` codes slice
+        // (e.g. a small <8192-row tail dictionary slice): evaluate codes directly
+        // to map exact `[min_code, max_code]` onto overlapping parent granules.
+        let codes_len = usize::try_from(slice.codes_layout.row_count()).unwrap_or(0);
+        if codes_len == 0 {
+            continue;
+        }
+        let Ok(reader) = slice.codes_layout.new_reader(
+            Arc::from("prepared_dict_codes"),
+            file.segment_source(),
+            session,
+            &LayoutReaderContext::default(),
+        ) else {
             continue;
         };
-        let fields = stats.names();
-        let min_col = fields
-            .iter()
-            .position(|n| n.as_ref() == "min" || n.as_ref().starts_with("vortex.min"));
-        let max_col = fields
-            .iter()
-            .position(|n| n.as_ref() == "max" || n.as_ref().starts_with("vortex.max"));
-        let (Some(min_idx), Some(max_idx)) = (min_col, max_col) else {
+        let Ok(expr) = vortex::expr::root().bind(slice.codes_layout.dtype()) else {
             continue;
         };
-        let min_arr = stats.unmasked_field(min_idx);
-        let max_arr = stats.unmasked_field(max_idx);
-        for z in 0..stats.len() {
-            let min_c = min_arr
-                .execute_scalar(z, &mut exec)
-                .ok()
-                .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()));
-            let max_c = max_arr
-                .execute_scalar(z, &mut exec)
-                .ok()
-                .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()));
-            ranges.push(min_c.zip(max_c));
+        let Ok(eval_fut) = reader.projection_evaluation(
+            &(0..codes_len as u64),
+            &expr,
+            vortex::array::MaskFuture::ready(Mask::new_true(codes_len)),
+        ) else {
+            continue;
+        };
+        let Ok(codes_arr) = eval_fut.await else {
+            continue;
+        };
+        let Ok(prim) = codes_arr.execute::<PrimitiveArray>(&mut exec) else {
+            continue;
+        };
+        let Ok(mask) = prim
+            .validity()
+            .and_then(|v| v.execute_mask(prim.len(), &mut exec))
+        else {
+            continue;
+        };
+        let all_valid = matches!(mask, Mask::AllTrue(_));
+        let first_g = usize::try_from(slice.row_start / zone_len_u64).unwrap_or(nzones);
+        let last_g = usize::try_from((slice.row_end - 1) / zone_len_u64).unwrap_or(nzones);
+        for (g, slot) in out
+            .iter_mut()
+            .enumerate()
+            .take(last_g.min(nzones.saturating_sub(1)).saturating_add(1))
+            .skip(first_g)
+        {
+            let g_start = (g as u64).saturating_mul(zone_len_u64).max(slice.row_start);
+            let g_end = ((g as u64) + 1)
+                .saturating_mul(zone_len_u64)
+                .min(slice.row_end);
+            let local_start = usize::try_from(g_start - slice.row_start).unwrap_or(0);
+            let local_end = usize::try_from(g_end - slice.row_start).unwrap_or(prim.len());
+            let mut min_c = u32::MAX;
+            let mut max_c = u32::MIN;
+            let mut any = false;
+            for i in local_start..local_end.min(prim.len()) {
+                if !all_valid && !mask.value(i) {
+                    continue;
+                }
+                let code_opt = match prim.ptype() {
+                    vortex::array::dtype::PType::U32 => prim.as_slice::<u32>().get(i).copied(),
+                    vortex::array::dtype::PType::U16 => {
+                        prim.as_slice::<u16>().get(i).map(|&v| u32::from(v))
+                    }
+                    vortex::array::dtype::PType::U8 => {
+                        prim.as_slice::<u8>().get(i).map(|&v| u32::from(v))
+                    }
+                    vortex::array::dtype::PType::U64 => prim
+                        .as_slice::<u64>()
+                        .get(i)
+                        .and_then(|&v| u32::try_from(v).ok()),
+                    _ => None,
+                };
+                if let Some(code) = code_opt {
+                    min_c = min_c.min(code);
+                    max_c = max_c.max(code);
+                    any = true;
+                }
+            }
+            if any {
+                merge_range(slot, (min_c, max_c));
+            }
         }
     }
-    ranges
+    out
 }
 
 /// Builds a [`PreparedFileIndex`] from an opened [`VortexFile`], populating
 /// both footer totals and real per-granule (`8,192`-parent-row) auxiliary
 /// statistics (including partial final granules, `null_count`, `nan_count`,
-/// `sum_i128`/`sum_overflow`, `dict_code_range`, and stable Iceberg field IDs).
+/// `sum_i128`/`sum_overflow`, parent-row-mapped `dict_code_range`, unknown/inexact
+/// legacy markers, and stable Iceberg field IDs).
 pub(crate) async fn build_prepared_file_index_from_file(
     file: &VortexFile,
     sealed_schema: Option<&arrow::datatypes::Schema>,
@@ -1929,15 +3038,36 @@ pub(crate) async fn build_prepared_file_index_from_file(
 
     let mut index = build_prepared_file_index_with_schema(file.footer(), sealed_schema);
     let row_count = file.row_count();
-    let Ok(root_children) = file.footer().layout().children() else {
-        return index;
-    };
+    let root_children = file.footer().layout().children().unwrap_or_default();
     let mut exec = session.create_execution_ctx();
 
-    for (col_idx, col_layout) in root_children.iter().enumerate() {
-        if col_idx >= index.columns.len() {
-            break;
-        }
+    for col_idx in 0..index.columns.len() {
+        let Some(col_layout) = root_children.get(col_idx) else {
+            if row_count > 0 {
+                index.columns[col_idx].granules = vec![GranuleStats {
+                    row_range: (0, row_count),
+                    min: None,
+                    max: None,
+                    non_null: None,
+                    null_count: None,
+                    nan_count: None,
+                    sum_i128: None,
+                    sum_overflow: false,
+                    dict_code_range: None,
+                    exact: false,
+                }];
+            }
+            continue;
+        };
+        let is_float_col = matches!(
+            col_layout.dtype(),
+            vortex::array::dtype::DType::Primitive(
+                vortex::array::dtype::PType::F16
+                    | vortex::array::dtype::PType::F32
+                    | vortex::array::dtype::PType::F64,
+                _
+            )
+        );
         // Locate the top-level `Zoned` layout for this column (skipping Bloom
         // wrappers when present).
         let zoned_layout = if col_layout.is::<Zoned>() {
@@ -1949,15 +3079,54 @@ pub(crate) async fn build_prepared_file_index_from_file(
                 .and_then(|ch| ch.into_iter().find(|c| c.is::<Zoned>()))
         };
         let Some(zoned_layout) = zoned_layout else {
+            if row_count > 0 {
+                let dict_ranges = map_dict_code_ranges_by_parent_rows(
+                    file,
+                    col_layout,
+                    usize::try_from(row_count).unwrap_or(8_192),
+                    1,
+                    session,
+                )
+                .await;
+                index.columns[col_idx].granules = vec![GranuleStats {
+                    row_range: (0, row_count),
+                    min: None,
+                    max: None,
+                    non_null: None,
+                    null_count: None,
+                    nan_count: None,
+                    sum_i128: None,
+                    sum_overflow: false,
+                    dict_code_range: dict_ranges.first().copied().flatten(),
+                    exact: false,
+                }];
+            }
             continue;
         };
         let Some((zone_len, stats)) = read_zoned_stats_struct(file, &zoned_layout, session).await
         else {
+            if row_count > 0 {
+                index.columns[col_idx].granules = vec![GranuleStats {
+                    row_range: (0, row_count),
+                    min: None,
+                    max: None,
+                    non_null: None,
+                    null_count: None,
+                    nan_count: None,
+                    sum_i128: None,
+                    sum_overflow: false,
+                    dict_code_range: None,
+                    exact: false,
+                }];
+            }
             continue;
         };
         index.granule_rows = u32::try_from(zone_len).unwrap_or(8_192);
 
-        let dict_ranges = read_dict_code_ranges(file, &zoned_layout, session).await;
+        let nzones = stats.len();
+        let dict_ranges =
+            map_dict_code_ranges_by_parent_rows(file, &zoned_layout, zone_len, nzones, session)
+                .await;
         let names = stats.names();
         let find_col = |prefixes: &[&str]| -> Option<usize> {
             names.iter().position(|n| {
@@ -1974,7 +3143,6 @@ pub(crate) async fn build_prepared_file_index_from_file(
         let sum_i128_idx = find_col(&["vortex.sum_i128"]);
         let sum_v2_idx = find_col(&["vortex.sum_v2"]);
 
-        let nzones = stats.len();
         let mut granules = Vec::with_capacity(nzones);
         for z in 0..nzones {
             let start = (z as u64).saturating_mul(zone_len as u64);
@@ -2010,24 +3178,30 @@ pub(crate) async fn build_prepared_file_index_from_file(
             {
                 exact = false;
             }
-            let null_count = null_idx
-                .and_then(|i| {
-                    stats
-                        .unmasked_field(i)
-                        .execute_scalar(z, &mut exec)
-                        .ok()
-                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
-                })
-                .unwrap_or(0);
-            let nan_count = nan_idx
-                .and_then(|i| {
-                    stats
-                        .unmasked_field(i)
-                        .execute_scalar(z, &mut exec)
-                        .ok()
-                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
-                })
-                .unwrap_or(0);
+            let null_count = null_idx.and_then(|i| {
+                stats
+                    .unmasked_field(i)
+                    .execute_scalar(z, &mut exec)
+                    .ok()
+                    .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
+            });
+            if null_count.is_none() {
+                exact = false;
+            }
+            let mut nan_count = nan_idx.and_then(|i| {
+                stats
+                    .unmasked_field(i)
+                    .execute_scalar(z, &mut exec)
+                    .ok()
+                    .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
+            });
+            if nan_count.is_none() {
+                if is_float_col {
+                    exact = false;
+                } else {
+                    nan_count = Some(0);
+                }
+            }
 
             let mut sum_i128 = None;
             let mut sum_overflow = false;
@@ -2052,21 +3226,22 @@ pub(crate) async fn build_prepared_file_index_from_file(
                     }
                 } else if let Some(v) = extract_i128_from_scalar(&s) {
                     sum_i128 = Some(v);
-                } else if s.is_null() && zone_rows > null_count {
+                } else if s.is_null() && zone_rows > null_count.unwrap_or(0) {
                     sum_overflow = true;
                     exact = false;
                 }
             }
 
             let dict_code_range = dict_ranges.get(z).copied().flatten();
-            let non_null = u32::try_from(zone_rows.saturating_sub(null_count)).unwrap_or(u32::MAX);
+            let non_null = null_count
+                .map(|nc| u32::try_from(zone_rows.saturating_sub(nc)).unwrap_or(u32::MAX));
             granules.push(GranuleStats {
                 row_range: (start, end),
                 min,
                 max,
                 non_null,
-                null_count: u32::try_from(null_count).unwrap_or(u32::MAX),
-                nan_count: u32::try_from(nan_count).unwrap_or(u32::MAX),
+                null_count: null_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                nan_count: nan_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
                 sum_i128,
                 sum_overflow,
                 dict_code_range,
@@ -2642,7 +3817,7 @@ pub(crate) mod tests {
             cache.put_segment(&path, id, &[1; 8], 8);
         }
         let segments = CachedSegments {
-            cache,
+            cache: Some(cache),
             immutable_file_cache: None,
             tenant: None,
             object: ObjectIdentity::from_path(path.as_ref(), None),
@@ -2908,7 +4083,7 @@ pub(crate) mod tests {
         ));
         let path = Path::from("tenant/spans/hot.vortex");
         let hot_writer = CachedSegments {
-            cache: Arc::clone(&cache),
+            cache: Some(Arc::clone(&cache)),
             immutable_file_cache: None,
             tenant: None,
             object: ObjectIdentity::from_path(path.as_ref(), None),
@@ -2921,7 +4096,7 @@ pub(crate) mod tests {
             .expect("hot segment put");
 
         let bulk_reader = CachedSegments {
-            cache: Arc::clone(&cache),
+            cache: Some(Arc::clone(&cache)),
             immutable_file_cache: None,
             tenant: None,
             object: ObjectIdentity::from_path(path.as_ref(), None),
@@ -3657,7 +4832,7 @@ pub(crate) mod tests {
 
         let adapter = SegmentCacheSourceAdapter::new(
             Arc::new(CachedSegments {
-                cache: Arc::clone(&cache),
+                cache: Some(Arc::clone(&cache)),
                 immutable_file_cache: None,
                 tenant: None,
                 object: ObjectIdentity::from_path(path.as_ref(), None),
@@ -4011,11 +5186,99 @@ pub(crate) mod tests {
     async fn s5_prepared_file_index_populates_real_granules_nan_sum_i128_and_dict_code_ranges() {
         use arrow::array::{Float64Array, TimestampMicrosecondArray};
         use arrow::datatypes::TimeUnit;
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
         use std::collections::HashMap;
-        use vortex::file::OpenOptionsSessionExt as _;
+        use vortex::VortexSessionDefault as _;
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::StructArray;
+        use vortex::array::dtype::FieldNames;
+        use vortex::array::validity::Validity;
+        use vortex::file::{OpenOptionsSessionExt as _, WriteOptionsSessionExt as _};
 
         use crate::tables::fields::PARQUET_FIELD_ID;
         use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+        async fn write_sealed_two_layer_sliced(
+            batches: &[RecordBatch],
+            dict_max_rows: usize,
+            object_identity: &str,
+            tenant: DataTenantId,
+        ) -> Bytes {
+            use vortex::arrow::ArrowSessionExt as _;
+            use vortex::compressor::BtrBlocksCompressorBuilder;
+            use vortex::file::WriteStrategyBuilder;
+            use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+
+            let schema = batches[0].schema();
+            let storage = storage_schema(&schema);
+            let session =
+                crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+            let strategy = WriteStrategyBuilder::from_session(&session)
+                .with_row_block_size(8_192)
+                .with_data_block_target_bytes(None)
+                .with_segment_row_multiple(8_192)
+                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+                .with_dict_options(DictLayoutOptions {
+                    constraints: DictLayoutConstraints {
+                        max_bytes: 64 << 20,
+                        max_len: u32::try_from(dict_max_rows).expect("fits u32"),
+                    },
+                    probe_len: 8_192,
+                    strings_only: true,
+                    max_ndv_ratio: Some(0.65),
+                    max_rows: Some(dict_max_rows),
+                    sort_values: true,
+                })
+                .with_btrblocks_builder(
+                    BtrBlocksCompressorBuilder::from_session(&session)
+                        .with_compact()
+                        .exclude_zstd(),
+                )
+                .build();
+            let mut dtype_opt = None;
+            let mut vortex_batches = Vec::with_capacity(batches.len());
+            for b in batches {
+                let cols = b
+                    .columns()
+                    .iter()
+                    .zip(storage.fields())
+                    .map(|(col, field)| {
+                        if col.data_type() == field.data_type() {
+                            Ok(Arc::clone(col))
+                        } else {
+                            arrow::compute::cast(col, field.data_type())
+                        }
+                    })
+                    .collect::<Result<Vec<arrow::array::ArrayRef>, _>>()
+                    .expect("cast batch");
+                let casted = RecordBatch::try_new(Arc::clone(&storage), cols).expect("casted");
+                let arr = session
+                    .arrow()
+                    .from_arrow_record_batch(casted, &storage)
+                    .expect("arrow to vortex");
+                if dtype_opt.is_none() {
+                    dtype_opt = Some(arr.dtype().clone());
+                }
+                vortex_batches.push(arr);
+            }
+            let mut sink = Vec::new();
+            let mut writer = session
+                .write_options()
+                .include_nested_statistics()
+                .with_strategy(strategy)
+                .writer(&mut sink, dtype_opt.expect("dtype"));
+            for arr in vortex_batches {
+                writer.push(arr).await.expect("push batch");
+            }
+            let seal =
+                crate::vortex::VortexSeal::new(&schema, object_identity.to_owned(), tenant, None);
+            let _ = writer
+                .finish_with_metadata(seal.segments().expect("seal segments"))
+                .await
+                .expect("finish sealed");
+            Bytes::from(sink)
+        }
 
         let n = 10_000_usize; // 8,192 full granule + 1,808 partial final granule
         let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
@@ -4113,16 +5376,15 @@ pub(crate) mod tests {
         // metric (field 303): real per-granule null_count and nan_count.
         let metric_col = &index.columns[2];
         assert_eq!(metric_col.granules.len(), 2);
-        assert!(metric_col.granules[0].null_count > 0);
-        assert!(metric_col.granules[0].nan_count > 0);
-        assert_eq!(
-            metric_col.granules[0].non_null + metric_col.granules[0].null_count,
-            8_192
-        );
-        assert_eq!(
-            metric_col.granules[1].non_null + metric_col.granules[1].null_count,
-            1_808
-        );
+        let g0_nulls = metric_col.granules[0].null_count.expect("g0 null_count");
+        let g0_nans = metric_col.granules[0].nan_count.expect("g0 nan_count");
+        let g0_nn = metric_col.granules[0].non_null.expect("g0 non_null");
+        assert!(g0_nulls > 0);
+        assert!(g0_nans > 0);
+        assert_eq!(g0_nn + g0_nulls, 8_192);
+        let g1_nn = metric_col.granules[1].non_null.expect("g1 non_null");
+        let g1_nulls = metric_col.granules[1].null_count.expect("g1 null_count");
+        assert_eq!(g1_nn + g1_nulls, 1_808);
 
         // category (field 404): sorted front-coded DictLayout -> real dict_code_range per granule.
         let cat_col = &index.columns[3];
@@ -4144,12 +5406,14 @@ pub(crate) mod tests {
         ]));
         let flat_len = 8_192_usize;
         let dict_len = 4_096_usize; // partial second granule
+        let flat_i64 = i64::try_from(flat_len).expect("flat_len fits i64");
+        let dict_i64 = i64::try_from(dict_len).expect("dict_len fits i64");
         let batch_flat = RecordBatch::try_new(
             Arc::clone(&mixed_schema),
             vec![
                 Arc::new(
                     TimestampMicrosecondArray::from(
-                        (0..flat_len as i64)
+                        (0..flat_i64)
                             .map(|i| 1_700_000_000_000_000 + i)
                             .collect::<Vec<_>>(),
                     )
@@ -4160,7 +5424,7 @@ pub(crate) mod tests {
                         .map(|i| format!("unique-flat-row-{i:06}"))
                         .collect::<Vec<_>>(),
                 )),
-                Arc::new(Int64Array::from((0..flat_len as i64).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from((0..flat_i64).collect::<Vec<_>>())),
             ],
         )
         .expect("build flat batch");
@@ -4169,7 +5433,7 @@ pub(crate) mod tests {
             vec![
                 Arc::new(
                     TimestampMicrosecondArray::from(
-                        (0..dict_len as i64)
+                        (0..dict_i64)
                             .map(|i| 1_700_000_010_000_000 + i)
                             .collect::<Vec<_>>(),
                     )
@@ -4181,97 +5445,11 @@ pub(crate) mod tests {
                         .collect::<Vec<_>>(),
                 )),
                 Arc::new(Int64Array::from(
-                    (flat_len as i64..(flat_len + dict_len) as i64).collect::<Vec<_>>(),
+                    (flat_i64..(flat_i64 + dict_i64)).collect::<Vec<_>>(),
                 )),
             ],
         )
         .expect("build dict batch");
-        async fn write_sealed_two_layer_sliced(
-            batches: &[RecordBatch],
-            dict_max_rows: usize,
-            object_identity: &str,
-            tenant: DataTenantId,
-        ) -> Bytes {
-            use vortex::arrow::ArrowSessionExt as _;
-            use vortex::compressor::BtrBlocksCompressorBuilder;
-            use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
-            use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
-
-            let schema = batches[0].schema();
-            let storage = storage_schema(&schema);
-            let session = crate::vortex::bifrost_session(
-                vortex::io::runtime::tokio::TokioRuntime::current(),
-            );
-            let strategy = WriteStrategyBuilder::from_session(&session)
-                .with_row_block_size(8_192)
-                .with_data_block_target_bytes(None)
-                .with_segment_row_multiple(8_192)
-                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
-                .with_dict_options(DictLayoutOptions {
-                    constraints: DictLayoutConstraints {
-                        max_bytes: 64 << 20,
-                        max_len: u32::try_from(dict_max_rows).expect("fits u32"),
-                    },
-                    probe_len: 8_192,
-                    strings_only: true,
-                    max_ndv_ratio: Some(0.65),
-                    max_rows: Some(dict_max_rows),
-                    sort_values: true,
-                })
-                .with_btrblocks_builder(
-                    BtrBlocksCompressorBuilder::from_session(&session)
-                        .with_compact()
-                        .exclude_zstd(),
-                )
-                .build();
-            let mut dtype_opt = None;
-            let mut vortex_batches = Vec::with_capacity(batches.len());
-            for b in batches {
-                let cols = b
-                    .columns()
-                    .iter()
-                    .zip(storage.fields())
-                    .map(|(col, field)| {
-                        if col.data_type() == field.data_type() {
-                            Ok(Arc::clone(col))
-                        } else {
-                            arrow::compute::cast(col, field.data_type())
-                        }
-                    })
-                    .collect::<Result<Vec<arrow::array::ArrayRef>, _>>()
-                    .expect("cast batch");
-                let casted = RecordBatch::try_new(Arc::clone(&storage), cols).expect("casted");
-                let arr = session
-                    .arrow()
-                    .from_arrow_record_batch(casted, &storage)
-                    .expect("arrow to vortex");
-                if dtype_opt.is_none() {
-                    dtype_opt = Some(arr.dtype().clone());
-                }
-                vortex_batches.push(arr);
-            }
-            let mut sink = Vec::new();
-            let mut writer = session
-                .write_options()
-                .include_nested_statistics()
-                .with_strategy(strategy)
-                .writer(&mut sink, dtype_opt.expect("dtype"));
-            for arr in vortex_batches {
-                writer.push(arr).await.expect("push batch");
-            }
-            let seal = crate::vortex::VortexSeal::new(
-                &schema,
-                object_identity.to_owned(),
-                tenant,
-                None,
-            );
-            let _ = writer
-                .finish_with_metadata(seal.segments().expect("seal segments"))
-                .await
-                .expect("finish sealed");
-            Bytes::from(sink)
-        }
 
         let mixed_bytes = write_sealed_two_layer_sliced(
             &[batch_flat, batch_dict],
@@ -4326,11 +5504,15 @@ pub(crate) mod tests {
             datafusion::physical_plan::projection::ProjectionExec::try_new(
                 vec![
                     datafusion::physical_expr::projection::ProjectionExpr::new(
-                        Arc::new(datafusion::physical_expr::expressions::Column::new("seq_id", 2)),
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            "seq_id", 2,
+                        )),
                         "seq_id",
                     ),
                     datafusion::physical_expr::projection::ProjectionExpr::new(
-                        Arc::new(datafusion::physical_expr::expressions::Column::new("label", 1)),
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            "label", 1,
+                        )),
                         "label",
                     ),
                 ],
@@ -4338,7 +5520,6 @@ pub(crate) mod tests {
             )
             .expect("projection"),
         );
-        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
         let projected_scan =
             datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
                 .optimize(projected_exec, &opts)
@@ -4362,9 +5543,44 @@ pub(crate) mod tests {
         let mixed_entry = file_cache
             .get_prepared_index(&mixed_key)
             .expect("real opener scan must populate PreparedFileIndex in ImmutableFileCache");
-        let mixed_idx = mixed_entry.value();
+        let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
+        let opened_entry = opened_vortex_file_cache()
+            .get(
+                meta_cache,
+                &mixed_path,
+                *FIXTURE_TENANT,
+                mixed_bytes.len() as u64,
+            )
+            .expect("real opener scan must populate OpenedVortexFileCache");
+        let opener_prepared = opened_entry
+            .prepared_index()
+            .expect("real opener CachedOpenedVortexFile must retain and expose PreparedFileIndex");
+        assert!(
+            Arc::ptr_eq(&mixed_entry, opener_prepared),
+            "opener PreparedFileIndex must point to the exact admitted cache entry"
+        );
+        let exec_meta = OpenedFileMetadataCache {
+            inner: Arc::clone(meta_cache),
+            tenant: *FIXTURE_TENANT,
+        }
+        .get(&mixed_path)
+        .expect("execution metadata cache adapter must surface CachedOpenedVortexFile");
         assert_eq!(
-            mixed_idx.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(),
+            exec_meta
+                .file_metadata
+                .extra_info()
+                .get("wyrd.prepared_index.columns")
+                .map(String::as_str),
+            Some("3"),
+            "execution ChargedOpenedFileMetadata must expose PreparedFileIndex column count"
+        );
+        let mixed_idx = opener_prepared.value();
+        assert_eq!(
+            mixed_idx
+                .columns
+                .iter()
+                .map(|c| c.col_id)
+                .collect::<Vec<_>>(),
             vec![11, 22, 33],
             "PreparedFileIndex must keep stable Iceberg field IDs across projection/reorder"
         );
@@ -4377,8 +5593,7 @@ pub(crate) mod tests {
         assert_eq!(label_col.granules[0].row_range, (0, 8_192));
         assert_eq!(label_col.granules[1].row_range, (8_192, 12_288));
         assert_eq!(
-            label_col.granules[0].dict_code_range,
-            None,
+            label_col.granules[0].dict_code_range, None,
             "flat slice granule 0..8192 must NOT receive later dictionary slice code bounds"
         );
         assert_eq!(
@@ -4389,18 +5604,10 @@ pub(crate) mod tests {
 
         // R3 FIND-R12-07 Case 3: legacy file without zone statistics preserves
         // unavailable / inexact markers rather than fabricating exact zeros.
-        use vortex::VortexSessionDefault as _;
-        use vortex::array::IntoArray as _;
-        use vortex::array::arrays::StructArray;
-        use vortex::array::dtype::FieldNames;
-        use vortex::array::validity::Validity;
-        use vortex::file::WriteOptionsSessionExt as _;
         let vx_session = vortex::session::VortexSession::default();
         let legacy_arr = StructArray::try_new(
             FieldNames::from(["val"]),
-            vec![
-                vortex::array::arrays::PrimitiveArray::from_iter([10_i64, 20, 30]).into_array(),
-            ],
+            vec![vortex::array::arrays::PrimitiveArray::from_iter([10_i64, 20, 30]).into_array()],
             3,
             Validity::NonNullable,
         )
@@ -4409,6 +5616,9 @@ pub(crate) mod tests {
         let mut legacy_bytes = Vec::new();
         vx_session
             .write_options()
+            .with_strategy(Arc::new(
+                vortex::layout::layouts::flat::writer::FlatLayoutStrategy::default(),
+            ))
             .write(&mut legacy_bytes, legacy_arr.to_array_stream())
             .await
             .expect("write raw legacy vortex");
@@ -4428,6 +5638,9 @@ pub(crate) mod tests {
             !legacy_index.columns[0].granules[0].exact,
             "absent legacy stats must mark granule exact = false"
         );
+        assert_eq!(legacy_index.columns[0].granules[0].non_null, None);
+        assert_eq!(legacy_index.columns[0].granules[0].null_count, None);
+        assert_eq!(legacy_index.columns[0].granules[0].nan_count, None);
     }
 
     /// Test-only `MemoryPool` delegating to a [`FairSpillPool`] while
@@ -4453,17 +5666,18 @@ pub(crate) mod tests {
     impl RecordingMemoryPool {
         fn new(limit: usize) -> Arc<Self> {
             Arc::new(Self {
-                inner: Arc::new(datafusion::execution::memory_pool::FairSpillPool::new(limit)),
+                inner: Arc::new(datafusion::execution::memory_pool::FairSpillPool::new(
+                    limit,
+                )),
                 peak_bytes: std::sync::atomic::AtomicUsize::new(0),
             })
         }
 
         fn update_peak(&self) {
             let current = self.inner.reserved();
-            let _ = self.peak_bytes.fetch_max(
-                current,
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            let _ = self
+                .peak_bytes
+                .fetch_max(current, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn peak(&self) -> usize {
@@ -4523,7 +5737,7 @@ pub(crate) mod tests {
             self.inner.memory_limit()
         }
 
-        fn name(&self) -> &str {
+        fn name(&self) -> &'static str {
             "RecordingMemoryPool"
         }
     }
@@ -4534,7 +5748,7 @@ pub(crate) mod tests {
     /// reservations across eviction while a view is borrowed, isolate tenants,
     /// track concurrent distinct-key `resident + in_flight`, and charge query
     /// `MemoryPool` on namespace refusal.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_real_segment_cache_charges_cold_and_borrowed_reads() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = Arc::new(ReadLog::default());
@@ -4559,7 +5773,12 @@ pub(crate) mod tests {
         .expect("storage")
         .with_oracle_caches(&oracle.metadata())
         .expect("oracle caches")
-        .with_objects_for_test(|inner| Arc::new(LoggedStore { inner, log: Arc::clone(&log) }));
+        .with_objects_for_test(|inner| {
+            Arc::new(LoggedStore {
+                inner,
+                log: Arc::clone(&log),
+            })
+        });
         let warehouse = Arc::new(BifrostIcebergStorage::new(
             Arc::new(storage),
             &format!("file://{}", dir.path().display()),
@@ -4569,9 +5788,29 @@ pub(crate) mod tests {
             .immutable_file_cache()
             .expect("immutable file cache");
 
+        let write_two_layer_sealed = |batch: &RecordBatch, name: &str| {
+            let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+                Vec::new(),
+                batch.schema_ref(),
+                name,
+                crate::vortex::VortexWriterOptions {
+                    two_layer_compact: true,
+                    ..crate::vortex::VortexWriterOptions::default()
+                },
+            )
+            .expect("open two-layer writer");
+            writer.write(batch).expect("write two-layer batch");
+            Bytes::from(
+                writer
+                    .finish(*FIXTURE_TENANT, None)
+                    .expect("finish two-layer")
+                    .2,
+            )
+        };
+
         // 1. Range-backed Zstd-wrapped file (> 64 KiB payload).
         let big_batch = large_batch(20_000);
-        let big_bytes = Bytes::from(write_sealed(&big_batch, &[], *FIXTURE_TENANT));
+        let big_bytes = write_two_layer_sealed(&big_batch, "test-r3-cold-range");
         let big_path = Path::from("tenant/r3_cold_range.vortex");
         warehouse
             .storage()
@@ -4582,8 +5821,8 @@ pub(crate) mod tests {
 
         // 2. Footer-seeded Zstd-wrapped file (< 64 KiB total).
         let small_batch = large_batch(300);
-        let small_bytes = Bytes::from(write_sealed(&small_batch, &[], *FIXTURE_TENANT));
-        assert!(small_bytes.len() < FOOTER_WINDOW as usize);
+        let small_bytes = write_two_layer_sealed(&small_batch, "test-r3-cold-footer");
+        assert!(small_bytes.len() < usize::try_from(FOOTER_WINDOW).expect("window fits usize"));
         let small_path = Path::from("tenant/r3_cold_footer.vortex");
         warehouse
             .storage()
@@ -4654,12 +5893,19 @@ pub(crate) mod tests {
                     None,
                 )
                 .expect("plan scan");
+                let grant = super::super::bindings::OracleExecutionGrant::for_test(
+                    crate::oracle::QueryClass::Analytical,
+                );
+                bind_plan_attempt_context(
+                    plan.as_ref(),
+                    grant.cancellation.clone(),
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
                 let task_ctx = super::super::bindings::bind_test_session(
                     datafusion::prelude::SessionConfig::new(),
                     pool,
-                    super::super::bindings::OracleExecutionGrant::for_test(
-                        crate::oracle::QueryClass::Analytical,
-                    ),
+                    grant,
                 );
                 datafusion::physical_plan::collect(plan, task_ctx).await
             }
@@ -4811,7 +6057,7 @@ pub(crate) mod tests {
             .footer()
             .layout()
             .depth_first_traversal()
-            .filter_map(|l| l.ok())
+            .filter_map(Result::ok)
             .flat_map(|l| l.segment_ids())
             .find_map(|seg_id| {
                 file_cache
@@ -4824,12 +6070,8 @@ pub(crate) mod tests {
             })
             .expect("cold scan must admit at least one unwrapped segment");
         let borrowed_charge = admitted_seg.1.retained_bytes();
-        let borrowed_handle = pin_charged_unwrapped_segment(
-            admitted_seg.1,
-            *FIXTURE_TENANT,
-            key_obj,
-            admitted_seg.0,
-        );
+        let borrowed_handle =
+            pin_charged_unwrapped_segment(admitted_seg.1, *FIXTURE_TENANT, key_obj, admitted_seg.0);
         let mem_before_evict = oracle
             .snapshot()
             .expect("snapshot")
@@ -4853,7 +6095,7 @@ pub(crate) mod tests {
         warehouse.storage().clear_data_cache_for_test();
         opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
         let pause_task_handle = tokio::spawn({
-            let run = run_real_scan(
+            run_real_scan(
                 &big_path,
                 big_bytes.len(),
                 &big_batch.schema(),
@@ -4862,8 +6104,7 @@ pub(crate) mod tests {
                 true,
                 *FIXTURE_TENANT,
                 RecordingMemoryPool::new(64 * 1024 * 1024),
-            );
-            run
+            )
         });
         pause.wait_leader_entered().await;
         let (_, in_flight_live) = file_cache.unwrapped_segments_accounted_bytes();
@@ -4918,7 +6159,7 @@ pub(crate) mod tests {
     /// bytes into `ImmutableFileCache::flat_dicts` before build and reuse that
     /// single `FlatDict` across code lookup, pushed predicate, and length
     /// consumers without rebuilding `VarBinViewArray::from_iter_str` copies.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_real_front_coded_dictionary_reuses_flat_dict() {
         use crate::tables::fields::PARQUET_FIELD_ID;
 
@@ -4939,16 +6180,28 @@ pub(crate) mod tests {
                 vec![
                     Arc::new(StringArray::from(
                         (0..len)
-                            .map(|i| format!("alpha-cat-{:02}-long-prefix-for-front-code", (i + offset) % 16))
+                            .map(|i| {
+                                format!(
+                                    "alpha-cat-{:02}-long-prefix-for-front-code",
+                                    (i + offset) % 16
+                                )
+                            })
                             .collect::<Vec<_>>(),
                     )),
                     Arc::new(StringArray::from(
                         (0..len)
-                            .map(|i| format!("beta-dept-{:02}-long-prefix-for-front-code", (i + offset) % 8))
+                            .map(|i| {
+                                format!(
+                                    "beta-dept-{:02}-long-prefix-for-front-code",
+                                    (i + offset) % 8
+                                )
+                            })
                             .collect::<Vec<_>>(),
                     )),
                     Arc::new(Int64Array::from(
-                        (0..len).map(|i| (i + offset) as i64).collect::<Vec<_>>(),
+                        (0..len)
+                            .map(|i| i64::try_from(i + offset).expect("offset fits i64"))
+                            .collect::<Vec<_>>(),
                     )),
                 ],
             )
@@ -4963,9 +6216,8 @@ pub(crate) mod tests {
             use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
             let storage = storage_schema(&schema);
-            let session = crate::vortex::bifrost_session(
-                vortex::io::runtime::tokio::TokioRuntime::current(),
-            );
+            let session =
+                crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
             let strategy = WriteStrategyBuilder::from_session(&session)
                 .with_row_block_size(8_192)
                 .with_data_block_target_bytes(None)
@@ -5045,6 +6297,9 @@ pub(crate) mod tests {
             let path_str = path.to_string();
             let size = file_bytes.len();
             async move {
+                use datafusion::common::tree_node::{Transformed, TreeNode as _};
+                use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+
                 let df_ctx = datafusion::prelude::SessionContext::new();
                 df_ctx
                     .register_table(
@@ -5083,8 +6338,6 @@ pub(crate) mod tests {
                     None,
                 )
                 .expect("base scan");
-                use datafusion::common::tree_node::{Transformed, TreeNode as _};
-                use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
                 let swapped = df_ctx
                     .sql(&sql)
                     .await
@@ -5120,20 +6373,28 @@ pub(crate) mod tests {
                     })
                     .expect("swap")
                     .data;
-                let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
-                    .optimize(swapped, &opts)
-                    .expect("filter pushdown");
+                let filtered =
+                    datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
+                        .optimize(swapped, &opts)
+                        .expect("filter pushdown");
                 let projected =
                     datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
                         .optimize(filtered, &opts)
                         .expect("projection pushdown");
                 let fused = super::super::vortex_engine::planner::fuse_vortex_plans(projected);
+                let grant = super::super::bindings::OracleExecutionGrant::for_test(
+                    crate::oracle::QueryClass::Analytical,
+                );
+                bind_plan_attempt_context(
+                    fused.as_ref(),
+                    grant.cancellation.clone(),
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
                 let task_ctx = super::super::bindings::bind_test_session(
                     datafusion::prelude::SessionConfig::new(),
                     pool,
-                    super::super::bindings::OracleExecutionGrant::for_test(
-                        crate::oracle::QueryClass::Analytical,
-                    ),
+                    grant,
                 );
                 datafusion::physical_plan::collect(fused, task_ctx)
                     .await
@@ -5211,7 +6472,12 @@ pub(crate) mod tests {
         );
         dict_pause.release();
         file_cache.set_flat_dict_pause(None);
-        let leader_rows: usize = leader.await.expect("join").iter().map(RecordBatch::num_rows).sum();
+        let leader_rows: usize = leader
+            .await
+            .expect("join")
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
         assert_eq!(leader_rows, 16);
 
         // 4. Two-tenant isolation: other tenant has zero flat_dict hits under same object path.
@@ -5239,7 +6505,10 @@ pub(crate) mod tests {
         .await;
         file_cache.set_flat_dicts_cap_for_test(None);
         assert_eq!(
-            refused_batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            refused_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
             2
         );
         assert!(
@@ -5253,8 +6522,9 @@ pub(crate) mod tests {
     /// preparation across V2, V1, and follower bindings without starting
     /// duplicate work, while surviving attempts receive the leader's result and
     /// leader errors/panics wake waiters cleanly for subsequent retries.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn r3_query_attempt_cancel_reaches_preparation_waiters() {
+        use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
 
@@ -5267,7 +6537,25 @@ pub(crate) mod tests {
             .expect("immutable file cache");
 
         let batch = large_batch(20_000);
-        let file_bytes = Bytes::from(write_sealed(&batch, &[], *FIXTURE_TENANT));
+        let file_bytes = {
+            let mut writer = crate::vortex::BifrostVortexWriter::try_new_with_options(
+                Vec::new(),
+                batch.schema_ref(),
+                "test-r3-cancel-waiters",
+                crate::vortex::VortexWriterOptions {
+                    two_layer_compact: true,
+                    ..crate::vortex::VortexWriterOptions::default()
+                },
+            )
+            .expect("open cancel writer");
+            writer.write(&batch).expect("write cancel batch");
+            Bytes::from(
+                writer
+                    .finish(*FIXTURE_TENANT, None)
+                    .expect("finish cancel")
+                    .2,
+            )
+        };
         let path = Path::from("tenant/r3_cancel_waiters.vortex");
         warehouse
             .storage()
@@ -5327,12 +6615,19 @@ pub(crate) mod tests {
                 .expect("plan scan");
                 let grant = super::super::bindings::OracleExecutionGrant {
                     query_class: crate::oracle::QueryClass::Analytical,
-                    cancellation: cancel,
+                    cancellation: cancel.clone(),
                     deadline: chrono::Utc::now() + chrono::Duration::hours(1),
                 };
+                let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+                bind_plan_attempt_context(
+                    plan.as_ref(),
+                    cancel,
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
                 let task_ctx = super::super::bindings::bind_test_session(
                     datafusion::prelude::SessionConfig::new(),
-                    RecordingMemoryPool::new(64 * 1024 * 1024),
+                    pool,
                     grant,
                 );
                 datafusion::physical_plan::collect(plan, task_ctx).await
@@ -5366,7 +6661,8 @@ pub(crate) mod tests {
             "cancelled preparation waiter must return cancellation/execution error, not succeed"
         );
         assert_eq!(
-            file_cache.stats()[1].misses, misses_before_cancel,
+            file_cache.stats()[1].misses,
+            misses_before_cancel,
             "cancelled waiter must not trigger duplicate index build"
         );
 
@@ -5390,7 +6686,11 @@ pub(crate) mod tests {
         assert_eq!(survivor_rows, 20_000);
 
         // 2. Segment unwrap wait across V2, V1 (`scan_v2=false`), and follower (`bind_warehouse_source`).
-        for (label, scan_v2, follower) in [("V2", true, false), ("V1", false, false), ("follower", true, true)] {
+        for (label, scan_v2, follower) in [
+            ("V2", true, false),
+            ("V1", false, false),
+            ("follower", true, true),
+        ] {
             warehouse.storage().clear_data_cache_for_test();
             opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
             let seg_pause = crate::storage::file_cache::TestFlightPause::new();
@@ -5404,7 +6704,9 @@ pub(crate) mod tests {
             let seg_survivor = spawn_scan_attempt(CancellationToken::new(), scan_v2, follower);
             tokio::time::timeout(Duration::from_secs(2), seg_pause.wait_for_waiters(2))
                 .await
-                .unwrap_or_else(|_| panic!("{label}: followers must enter unwrapped_segments wait"));
+                .unwrap_or_else(|_| {
+                    panic!("{label}: followers must enter unwrapped_segments wait")
+                });
 
             let seg_misses_before = file_cache.stats()[0].misses;
             cancel_seg.cancel();
@@ -5412,7 +6714,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{label}: cancelled segment waiter must exit promptly"))
                 .expect("seg cancel join");
-            assert!(seg_cancelled_res.is_err(), "{label}: cancelled waiter must error");
+            assert!(
+                seg_cancelled_res.is_err(),
+                "{label}: cancelled waiter must error"
+            );
             assert_eq!(file_cache.stats()[0].misses, seg_misses_before);
 
             seg_pause.release();
@@ -5436,7 +6741,6 @@ pub(crate) mod tests {
         }
 
         // 3. Dictionary preparation wait through real front-coded file + VortexAggregateExec.
-        use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
         let dict_schema = Arc::new(Schema::new(vec![
             Field::new("cat", DataType::Utf8, false),
             Field::new("val", DataType::Int64, false),
@@ -5479,6 +6783,8 @@ pub(crate) mod tests {
             let path_str = dict_path.to_string();
             let size = dict_bytes.len();
             tokio::spawn(async move {
+                use datafusion::common::tree_node::{Transformed, TreeNode as _};
+
                 let df_ctx = datafusion::prelude::SessionContext::new();
                 df_ctx
                     .register_table(
@@ -5517,7 +6823,6 @@ pub(crate) mod tests {
                     None,
                 )
                 .expect("base scan");
-                use datafusion::common::tree_node::{Transformed, TreeNode as _};
                 let swapped = df_ctx
                     .sql("SELECT cat, COUNT(*) FROM t GROUP BY cat")
                     .await
@@ -5556,12 +6861,19 @@ pub(crate) mod tests {
                 let fused = super::super::vortex_engine::planner::fuse_vortex_plans(swapped);
                 let grant = super::super::bindings::OracleExecutionGrant {
                     query_class: crate::oracle::QueryClass::Analytical,
-                    cancellation: cancel,
+                    cancellation: cancel.clone(),
                     deadline: chrono::Utc::now() + chrono::Duration::hours(1),
                 };
+                let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+                bind_plan_attempt_context(
+                    fused.as_ref(),
+                    cancel,
+                    Some(Arc::clone(&pool)
+                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+                );
                 let task_ctx = super::super::bindings::bind_test_session(
                     datafusion::prelude::SessionConfig::new(),
-                    RecordingMemoryPool::new(64 * 1024 * 1024),
+                    pool,
                     grant,
                 );
                 datafusion::physical_plan::collect(fused, task_ctx).await
@@ -5657,9 +6969,13 @@ pub(crate) mod tests {
         let leader_panic = tokio::task::spawn_blocking({
             let fc = Arc::clone(file_cache);
             move || {
-                fc.get_or_insert_unwrapped_segment(key_panic, 64, || -> Result<UnwrappedSegment, &str> {
-                    panic!("simulated leader panic");
-                })
+                fc.get_or_insert_unwrapped_segment(
+                    key_panic,
+                    64,
+                    || -> Result<UnwrappedSegment, &str> {
+                        panic!("simulated leader panic");
+                    },
+                )
             }
         });
         panic_pause.wait_leader_entered().await;

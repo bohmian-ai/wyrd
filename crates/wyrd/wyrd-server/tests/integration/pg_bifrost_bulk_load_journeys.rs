@@ -2374,3 +2374,139 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
 
     server.shutdown().await.expect("server shuts down cleanly");
 }
+
+/// Proves S8 custom-time contract: a distinct declared custom `time_column`
+/// (`event_ts`, UTC timestamp) controls physical partition placement on disk
+/// (`partition_start=2025-03-01T00Z` and `partition_start=2025-03-02T00Z`)
+/// independently of `wyrd_ingested_at`, and persists/queries exact values
+/// through the real SDK and Oracle.
+#[tokio::test]
+async fn bulk_load_custom_time_column_controls_partitions_and_query_values() {
+    use arrow::array::TimestampMicrosecondArray;
+    use arrow::datatypes::TimeUnit;
+
+    let server = WyrdTestServer::start_bound()
+        .await
+        .expect("bound test server starts");
+    let (owner_client, _) =
+        bootstrap_service_client(&server, None, "bulk-custom-time-owner", &["admin"]).await;
+    let storage_root = server
+        .local_storage_root()
+        .expect("local storage root")
+        .to_path_buf();
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "event_ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("id", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let custom_time_layout = PhysicalLayoutWire {
+        time_column: Some("event_ts".to_owned()),
+        partition_by: vec![PartitionFieldWire::new(
+            "event_ts",
+            PartitionTransformWire::Day,
+        )],
+        sort_keys: vec![SortKeyWire {
+            column: "id".to_owned(),
+            direction: SortDirectionWire::Asc,
+            null_order: NullOrderWire::Last,
+        }],
+        bloom_columns: Vec::new(),
+    };
+
+    let fqn = format!(
+        "bifrost.datasets.bulk_custom_time_{}",
+        Uuid::now_v7().simple()
+    );
+    let (bifrost, table) = register_table(
+        &owner_client,
+        TableConfig::from_arrow(&fqn, Arc::clone(&schema))
+            .expect("valid custom-time TableConfig")
+            .with_layout(custom_time_layout),
+    )
+    .await;
+
+    // 2025-03-01T06:00:00Z and 2025-03-02T18:30:00Z in microseconds.
+    let day1_us = chrono::DateTime::parse_from_rfc3339("2025-03-01T06:00:00Z")
+        .expect("day1")
+        .timestamp_micros();
+    let day2_us = chrono::DateTime::parse_from_rfc3339("2025-03-02T18:30:00Z")
+        .expect("day2")
+        .timestamp_micros();
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![day2_us, day1_us, day2_us, day1_us])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(Int64Array::from(vec![40, 10, 30, 20])),
+            Arc::new(StringArray::from(vec!["d2-b", "d1-a", "d2-a", "d1-b"])),
+        ],
+    )
+    .expect("construct custom-time batch");
+
+    let op_id = Uuid::now_v7();
+    let receipt = bifrost
+        .bulk_load(
+            &table,
+            &schema,
+            stream::iter(vec![Ok::<RecordBatch, std::io::Error>(batch)]),
+            BulkLoadOptions::default().with_bulk_op_id(op_id),
+        )
+        .await
+        .expect("custom-time bulk_load succeeds");
+    assert_eq!(receipt.rows_loaded, 4);
+    assert_eq!(
+        receipt.files_written, 2,
+        "two distinct event_ts days must produce two physical partition files"
+    );
+
+    let files: Vec<String> = find_files_containing(&storage_root, &op_id.to_string())
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        files
+            .iter()
+            .any(|p| p.contains("partition_start=2025-03-01T00Z")),
+        "expected day-1 partition under event_ts: {files:?}"
+    );
+    assert!(
+        files
+            .iter()
+            .any(|p| p.contains("partition_start=2025-03-02T00Z")),
+        "expected day-2 partition under event_ts: {files:?}"
+    );
+
+    assert_eq!(query_row_count(&bifrost, &fqn).await, 4);
+    let day2_result = bifrost
+        .sql(
+            &format!(
+                "SELECT id FROM {fqn} WHERE event_ts >= TIMESTAMP '2025-03-02T00:00:00Z' ORDER BY id ASC"
+            ),
+            &[],
+        )
+        .await
+        .expect("custom-time filter query succeeds");
+    let mut ids = Vec::new();
+    for b in day2_result.batches() {
+        let col = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id int64");
+        for i in 0..col.len() {
+            ids.push(col.value(i));
+        }
+    }
+    assert_eq!(ids, vec![30, 40]);
+
+    server.shutdown().await.expect("server shuts down cleanly");
+}

@@ -43,7 +43,9 @@ use super::cluster_sort::{
     DEFAULT_SORT_BUFFER_BYTES, KeyRangeShard, PartitionFinishPlan, PartitionSortBuffer,
     SPILL_BLOCK_ROWS, SortKeySpec, SpilledBlockRun, merge_key_range,
 };
-use super::ipc::ReservedBatch;
+use super::ipc::{
+    ReservedBatch, batch_buffer_bytes, govern_batch_from_workspace, reserve_pool_bytes,
+};
 
 /// Computes the sequential file-rolling threshold (`target * 7 / 8`), keeping
 /// full-sized bulk files safely above Forge's `75%` small-file threshold while
@@ -792,6 +794,19 @@ impl BulkWriterState {
     fn write_batch(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
         reject_caller_reserved_columns(reserved.batch.schema().as_ref())?;
 
+        // Reserve a conservative upper bound for newly allocated conformance
+        // and managed-column stamping output before allocating, while `reserved`
+        // stays charged through overlap.
+        let num_rows = reserved.batch.num_rows();
+        let managed_stamp_bound = num_rows.saturating_mul(256);
+        let transform_bound =
+            batch_buffer_bytes(&reserved.batch).saturating_add(managed_stamp_bound);
+        let transform_ws = reserve_pool_bytes(
+            &self.params.memory_pool,
+            "bifrost-bulk-writer-transform",
+            transform_bound,
+        )?;
+
         // Build or reuse the schema conformance plan for this batch shape.
         let conformed = match &self.conform_plan {
             Some((cached_schema, plan))
@@ -837,32 +852,56 @@ impl BulkWriterState {
                 .map_err(|_| BulkIngestError::SchemaMismatch {
                     table: self.params.table_fqn.clone(),
                 })?;
+        // Attach governed charges to newly allocated transform/stamping buffers
+        // (reusing existing charges on zero-copy caller columns) and release
+        // unused workspace plus the original input batch wrapper.
+        let stamped = govern_batch_from_workspace(
+            stamped,
+            &self.params.memory_pool,
+            "bifrost-bulk-writer-stamped",
+            Some(transform_ws),
+        )?;
+        drop(reserved);
+
+        let needs_partition_copy_ws = !(self.params.definition.layout.time_column()
+            == wyrd_spec::vala::WYRD_INGESTED_AT
+            && self.params.definition.layout.partition_by().len() == 1);
+        let partition_ws = if needs_partition_copy_ws {
+            let take_bound = batch_buffer_bytes(&stamped)
+                .saturating_add(num_rows.saturating_mul(std::mem::size_of::<u32>()));
+            Some(reserve_pool_bytes(
+                &self.params.memory_pool,
+                "bifrost-bulk-writer-partition",
+                take_bound,
+            )?)
+        } else {
+            None
+        };
 
         let raw_slices = split_batch_by_physical_partition(&stamped, &self.params.definition)?;
         drop(stamped);
 
-        // Transfer reservation ownership to every retained partition slice
-        // before releasing the incoming IPC batch reservation.
-        let reserved_slices: Vec<(PhysicalPartition, ReservedBatch)> = if raw_slices.len() == 1 {
-            let (partition, slice) = raw_slices
-                .into_iter()
-                .next()
-                .expect("single-element slice vec");
-            let transferred = reserved.replace_batch(slice, "bifrost-bulk-writer-batch")?;
-            vec![(partition, transferred)]
-        } else {
-            let mut out = Vec::with_capacity(raw_slices.len());
-            for (partition, slice) in raw_slices {
-                let slice_reserved = ReservedBatch::try_new(
+        // Govern every retained partition slice (zero-copy single-partition
+        // slices reuse their existing backing charges without re-charging).
+        let mut reserved_slices = Vec::with_capacity(raw_slices.len());
+        let mut remaining_ws = partition_ws;
+        for (partition, slice) in raw_slices {
+            let slice_reserved = match remaining_ws.take() {
+                Some(ws) => ReservedBatch::try_new_from_workspace(
                     slice,
                     &self.params.memory_pool,
                     "bifrost-bulk-writer-slice",
-                )?;
-                out.push((partition, slice_reserved));
-            }
-            drop(reserved);
-            out
-        };
+                    ws,
+                )?,
+                None => ReservedBatch::try_new(
+                    slice,
+                    &self.params.memory_pool,
+                    "bifrost-bulk-writer-slice",
+                )?,
+            };
+            reserved_slices.push((partition, slice_reserved));
+        }
+        drop(remaining_ws);
 
         let active_sort = requires_active_sort(&self.params.definition);
         for (partition, slice) in reserved_slices {
@@ -1794,6 +1833,96 @@ mod tests {
             pool.reserved(),
             0,
             "pool.reserved() must return to 0 after cancel/abort"
+        );
+    }
+
+    /// Actual in-flight cancellation while a background streaming sealer is
+    /// actively processing batches settles all sealer threads before returning
+    /// `ShuttingDown` and releases all memory reservations back to zero.
+    #[test]
+    fn in_flight_cancellation_settles_sealer_and_releases_reservations() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path())
+                .expect("local object store"),
+        );
+        let pool = crate::resources::bounded_memory_pool(128 << 20);
+        let definition = sorted_test_table_definition();
+        let cancel = CancellationToken::new();
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.direct_sorted".to_owned(),
+            table_location: format!("{warehouse}/tables/in_flight_cancel"),
+            warehouse_prefix: warehouse,
+            definition,
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: store,
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: cancel.clone(),
+        };
+
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let (tx, rx) = mpsc::channel(4);
+        let pool_for_sender = Arc::clone(&pool);
+        let cancel_for_sender = cancel.clone();
+        let writer_handle = std::thread::spawn(move || run_bulk_writer(rx, params));
+
+        // Send first batch so `run_bulk_writer` actively processes it (not pre-cancelled).
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&user_schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1_i64; 512])),
+                Arc::new(arrow::array::StringArray::from(vec![
+                    "in-flight".to_owned();
+                    512
+                ])),
+            ],
+        )
+        .expect("build batch 1");
+        let reserved1 =
+            ReservedBatch::try_new(batch1, &pool_for_sender, "test-in-flight-1").expect("reserve");
+        tx.blocking_send(reserved1).expect("send batch 1");
+
+        // Wait briefly until the writer has consumed batch 1 into its sort buffer
+        // (proving it is genuinely in-flight), then cancel before EOF.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tx.capacity() < 4 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            pool.reserved() > 0,
+            "in-flight writer must retain live memory charges before cancellation"
+        );
+        cancel_for_sender.cancel();
+        drop(tx);
+
+        let err = writer_handle
+            .join()
+            .expect("writer thread joins without panic")
+            .expect_err("in-flight cancelled writer must fail");
+        assert!(matches!(err, BulkIngestError::ShuttingDown));
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "pool.reserved() must return to 0 after in-flight cancellation settles"
         );
     }
 }

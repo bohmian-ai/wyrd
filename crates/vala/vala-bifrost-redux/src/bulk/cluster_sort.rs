@@ -28,7 +28,8 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::path::PathBuf;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
@@ -37,15 +38,18 @@ use arrow::array::RecordBatch;
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
 };
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use arrow::ipc::CompressionType;
 use arrow::ipc::reader::FileReader as IpcFileReader;
 use arrow::ipc::writer::{FileWriter as IpcFileWriter, IpcWriteOptions};
 use arrow::row::{OwnedRow, RowConverter, SortField};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
 
 use super::BulkIngestError;
-use super::ipc::{ReservedBatch, batch_buffer_bytes, reserve_pool_bytes};
+use super::ipc::{
+    ReservedBatch, batch_buffer_bytes, batches_backing_bytes, compressed_buffer_decoded_bytes,
+    govern_batch_from_workspace, reserve_pool_bytes, uncompressed_buffer_bytes,
+};
 
 /// Default memory ceiling for buffered batches before spilling a sorted
 /// `8,192`-row block-indexed Arrow IPC run (`256 MiB`).
@@ -153,6 +157,69 @@ impl SortKeySpec {
         })
     }
 
+    /// Derives a conservative upper bound in bytes for `RowConverter::convert_columns`
+    /// on `batch` directly from the declared sort-field types and input column
+    /// lengths/buffer sizes, without allocating converted keys first.
+    #[must_use]
+    pub(crate) fn estimate_converted_keys_bytes(&self, batch: &RecordBatch) -> usize {
+        let n = batch.num_rows();
+        if n == 0 {
+            return 0;
+        }
+        // `arrow::row::Rows` stores `n + 1` offsets plus contiguous encoded bytes.
+        let mut total = (n.saturating_add(1)).saturating_mul(std::mem::size_of::<usize>());
+        for &col_idx in &self.col_indices {
+            let col = batch.column(col_idx);
+            let col_bound = match col.data_type() {
+                DataType::Boolean | DataType::Int8 | DataType::UInt8 => n.saturating_mul(2),
+                DataType::Int16 | DataType::UInt16 | DataType::Float16 => n.saturating_mul(3),
+                DataType::Int32
+                | DataType::UInt32
+                | DataType::Float32
+                | DataType::Date32
+                | DataType::Time32(_) => n.saturating_mul(5),
+                DataType::Int64
+                | DataType::UInt64
+                | DataType::Float64
+                | DataType::Date64
+                | DataType::Time64(_)
+                | DataType::Timestamp(_, _)
+                | DataType::Duration(_) => n.saturating_mul(9),
+                DataType::Decimal128(_, _) | DataType::Interval(_) => n.saturating_mul(17),
+                DataType::Decimal256(_, _) => n.saturating_mul(33),
+                DataType::FixedSizeBinary(w) => {
+                    let width = usize::try_from(*w).unwrap_or(0);
+                    n.saturating_mul(width.saturating_add(1))
+                }
+                DataType::Utf8
+                | DataType::LargeUtf8
+                | DataType::Utf8View
+                | DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView => {
+                    // Arrow row encoding writes 32-byte blocks with a 1-byte
+                    // continuation marker per block plus up to 33 bytes of
+                    // null/empty/padding overhead per row.
+                    let payload_bytes: usize = col
+                        .to_data()
+                        .buffers()
+                        .iter()
+                        .map(arrow::buffer::Buffer::len)
+                        .fold(0_usize, usize::saturating_add);
+                    payload_bytes
+                        .saturating_add(payload_bytes / 32)
+                        .saturating_add(n.saturating_mul(34))
+                }
+                _ => col
+                    .get_array_memory_size()
+                    .saturating_mul(2)
+                    .saturating_add(n.saturating_mul(34)),
+            };
+            total = total.saturating_add(col_bound);
+        }
+        total
+    }
+
     /// Converts the sort-key columns of `batch` into comparable `Rows`.
     ///
     /// # Errors
@@ -169,6 +236,71 @@ impl SortKeySpec {
             .map_err(|error| BulkIngestError::Internal {
                 detail: format!("sort key conversion failed: {error}"),
             })
+    }
+
+    /// Reserves a conservative converted-key bound from `memory_pool` before
+    /// converting `batch`'s sort keys, returning both the converted `Rows` and
+    /// their live [`MemoryReservation`] shrunk to actual size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the key reservation, or [`BulkIngestError::Internal`] if key conversion
+    /// fails.
+    fn convert_keys_reserved(
+        &self,
+        batch: &RecordBatch,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+    ) -> Result<(arrow::row::Rows, MemoryReservation), BulkIngestError> {
+        let key_bound = self.estimate_converted_keys_bytes(batch);
+        let reservation = reserve_pool_bytes(memory_pool, consumer_name, key_bound)?;
+        let rows = self.convert_keys(batch)?;
+        let actual = rows.size();
+        let held = reservation.size();
+        if actual > held {
+            reservation.try_grow(actual - held).map_err(|error| {
+                BulkIngestError::CapacityExceeded {
+                    detail: format!("{consumer_name} memory limit reached: {error}"),
+                }
+            })?;
+        } else if held > actual {
+            reservation.shrink(held - actual);
+        }
+        Ok((rows, reservation))
+    }
+
+    /// Returns `true` when `batch` is already monotonically non-decreasing in
+    /// sort-key order, along with its `(first_key, last_key)` if non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the converted-key workspace, or [`BulkIngestError::Internal`] if key
+    /// conversion fails.
+    pub(crate) fn inspect_batch_order_reserved(
+        &self,
+        batch: &RecordBatch,
+        memory_pool: &Arc<dyn MemoryPool>,
+    ) -> Result<Option<(bool, OwnedRow, OwnedRow)>, BulkIngestError> {
+        let n = batch.num_rows();
+        if n == 0 {
+            return Ok(None);
+        }
+        let (rows, _key_res) =
+            self.convert_keys_reserved(batch, memory_pool, "bifrost-bulk-inspect-keys")?;
+        let mut is_sorted = true;
+        for i in 1..n {
+            if rows.row(i - 1) > rows.row(i) {
+                is_sorted = false;
+                break;
+            }
+        }
+        Ok(Some((
+            is_sorted,
+            rows.row(0).owned(),
+            rows.row(n - 1).owned(),
+        )))
     }
 
     /// Returns `true` when `batch` is already monotonically non-decreasing in
@@ -201,9 +333,9 @@ impl SortKeySpec {
     }
 
     /// Sorts `batch` in-memory by `self.col_indices` and `self.sort_options`,
-    /// reserving sort index and output batch workspace in `memory_pool` before
-    /// allocation and returning a [`ReservedBatch`] that owns the output
-    /// reservation.
+    /// reserving sort index, key, and output batch workspace in `memory_pool`
+    /// before allocation and returning a [`ReservedBatch`] whose backing
+    /// buffers own the output charge.
     ///
     /// # Errors
     ///
@@ -219,9 +351,13 @@ impl SortKeySpec {
             return ReservedBatch::try_new(batch.clone(), memory_pool, "bifrost-bulk-sort-output");
         }
         let indices_bytes = batch.num_rows().saturating_mul(std::mem::size_of::<u32>());
+        let key_estimate = self.estimate_converted_keys_bytes(batch);
         let output_estimate = batch_buffer_bytes(batch);
-        let indices_res =
-            reserve_pool_bytes(memory_pool, "bifrost-bulk-sort-indices", indices_bytes)?;
+        let scratch_res = reserve_pool_bytes(
+            memory_pool,
+            "bifrost-bulk-sort-workspace",
+            indices_bytes.saturating_add(key_estimate),
+        )?;
         let output_res =
             reserve_pool_bytes(memory_pool, "bifrost-bulk-sort-output", output_estimate)?;
 
@@ -243,23 +379,14 @@ impl SortKeySpec {
                 detail: format!("take_record_batch after sort failed: {error}"),
             })?;
         drop(indices);
-        drop(indices_res);
+        drop(scratch_res);
 
-        let actual_bytes = batch_buffer_bytes(&sorted);
-        let reserved_now = output_res.size();
-        if actual_bytes > reserved_now {
-            output_res
-                .try_grow(actual_bytes - reserved_now)
-                .map_err(|error| BulkIngestError::CapacityExceeded {
-                    detail: format!("bifrost-bulk-sort-output memory limit reached: {error}"),
-                })?;
-        } else if reserved_now > actual_bytes {
-            output_res.shrink(reserved_now - actual_bytes);
-        }
-        Ok(ReservedBatch {
-            batch: sorted,
-            reservation: output_res,
-        })
+        ReservedBatch::try_new_from_workspace(
+            sorted,
+            memory_pool,
+            "bifrost-bulk-sort-output",
+            output_res,
+        )
     }
 
     /// Returns the sort key of the final row in `batch`, or `None` when
@@ -340,6 +467,12 @@ pub(crate) struct BlockKeyRange {
     max_key: OwnedRow,
     /// Exact row count of this block (`<= SPILL_BLOCK_ROWS`).
     row_count: usize,
+    /// Conservative decoded byte bound for reading and decompressing this
+    /// block from the serialized LZ4_FRAME Arrow IPC spill file (including
+    /// encoded body/metadata read buffer, alignment, and decoded buffers).
+    decoded_bound_bytes: usize,
+    /// Conservative converted sort-key byte bound for this block.
+    key_bound_bytes: usize,
 }
 
 /// One spilled temporary Arrow IPC run file written in `8,192`-row blocks with
@@ -351,7 +484,10 @@ pub(crate) struct SpilledBlockRun {
     min_key: OwnedRow,
     /// Maximum sort key across the entire run.
     max_key: OwnedRow,
-    /// Maximum estimated decoded bytes of any single `8,192`-row block.
+    /// Conservative byte bound for `IpcFileReader::try_new` (footer, metadata,
+    /// and any retained dictionary batches).
+    reader_init_bytes: usize,
+    /// Maximum conservative decoded + key bytes of any single block in this run.
     max_block_bytes: usize,
     /// Key-only index of every `8,192`-row block in this run.
     blocks: Vec<BlockKeyRange>,
@@ -448,12 +584,18 @@ impl ResidencyPlan {
         // Sweep-line over run [min_key, max_key] intervals. Order Start (0)
         // before End (1) on equal keys so touching endpoints count as overlap.
         let mut events: Vec<(&OwnedRow, u8)> = Vec::with_capacity(runs.len() * 2);
+        let mut max_cursor_bytes = 1_usize;
         let mut max_block_bytes = 1_usize;
         for run in runs {
             events.push((&run.min_key, 0));
             events.push((&run.max_key, 1));
             max_block_bytes = max_block_bytes.max(run.max_block_bytes);
+            max_cursor_bytes =
+                max_cursor_bytes.max(run.reader_init_bytes.saturating_add(run.max_block_bytes));
         }
+        // Account for one merge emit output workspace per worker alongside
+        // active run cursors (payloads + keys + reader init).
+        let per_worker_emit_bytes = max_block_bytes;
         events.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
 
         let mut depth = 0_usize;
@@ -478,13 +620,16 @@ impl ResidencyPlan {
         }
 
         // Minimum blocks one worker needs simultaneously: 1 for disjoint
-        // depth-1 runs, or at least 2 when overlapping runs must be merged.
-        let min_blocks_per_worker = if max_interval_depth > 1 {
+        // depth-1 runs, or at least 2 when overlapping runs must be merged,
+        // plus one emit output workspace per worker.
+        let min_cursors_per_worker = if max_interval_depth > 1 {
             2_usize
         } else {
             1_usize
         };
-        let min_bytes_per_worker = max_block_bytes.saturating_mul(min_blocks_per_worker);
+        let min_bytes_per_worker = max_cursor_bytes
+            .saturating_mul(min_cursors_per_worker)
+            .saturating_add(per_worker_emit_bytes);
         let budget_capped_workers = (memory_budget_bytes / min_bytes_per_worker.max(1)).max(1);
 
         let desired_by_rows = usize::try_from(total_rows.div_ceil(TARGET_ROWS_PER_SHARD))
@@ -498,7 +643,8 @@ impl ResidencyPlan {
             || total_rows < (SPILL_BLOCK_ROWS as u64) * 2
             || samples.len() < shard_count
         {
-            let max_fan_in = memory_budget_bytes / max_block_bytes.max(1);
+            let cursor_budget = memory_budget_bytes.saturating_sub(per_worker_emit_bytes);
+            let max_fan_in = cursor_budget / max_cursor_bytes.max(1);
             return Self {
                 max_interval_depth,
                 max_fan_in,
@@ -539,7 +685,8 @@ impl ResidencyPlan {
 
         let concurrent_workers = shards.len().min(max_shards.max(1)).max(1);
         let per_worker_budget = memory_budget_bytes / concurrent_workers;
-        let max_fan_in = per_worker_budget / max_block_bytes.max(1);
+        let cursor_budget = per_worker_budget.saturating_sub(per_worker_emit_bytes);
+        let max_fan_in = cursor_budget / max_cursor_bytes.max(1);
 
         Self {
             max_interval_depth,
@@ -649,8 +796,9 @@ impl PartitionSortBuffer {
     /// output reservations fail, or [`BulkIngestError::Internal`] on sort or
     /// spill failure.
     pub(crate) fn push(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
-        let Some((locally_sorted, mut first_key, mut last_key)) =
-            self.spec.inspect_batch_order(&reserved.batch)?
+        let Some((locally_sorted, mut first_key, mut last_key)) = self
+            .spec
+            .inspect_batch_order_reserved(&reserved.batch, &self.memory_pool)?
         else {
             return Ok(());
         };
@@ -662,7 +810,10 @@ impl PartitionSortBuffer {
                 .sort_batch_reserved(&reserved.batch, &self.memory_pool)?;
             // Input batch is no longer needed; release its reservation now.
             drop(reserved);
-            if let Some((_, f, l)) = self.spec.inspect_batch_order(&sorted.batch)? {
+            if let Some((_, f, l)) = self
+                .spec
+                .inspect_batch_order_reserved(&sorted.batch, &self.memory_pool)?
+            {
                 first_key = f;
                 last_key = l;
             }
@@ -934,21 +1085,12 @@ fn concat_reserved_batches(
     })?;
     drop(raw);
     drop(batches);
-    let actual_bytes = batch_buffer_bytes(&combined);
-    let reserved_now = concat_res.size();
-    if actual_bytes > reserved_now {
-        concat_res
-            .try_grow(actual_bytes - reserved_now)
-            .map_err(|error| BulkIngestError::CapacityExceeded {
-                detail: format!("bifrost-bulk-sort-concat memory limit reached: {error}"),
-            })?;
-    } else if reserved_now > actual_bytes {
-        concat_res.shrink(reserved_now - actual_bytes);
-    }
-    Ok(ReservedBatch {
-        batch: combined,
-        reservation: concat_res,
-    })
+    ReservedBatch::try_new_from_workspace(
+        combined,
+        memory_pool,
+        "bifrost-bulk-sort-concat",
+        concat_res,
+    )
 }
 
 /// Builds IPC write options with LZ4 frame compression when supported by the
@@ -959,8 +1101,167 @@ fn spill_ipc_write_options() -> IpcWriteOptions {
         .unwrap_or_default()
 }
 
+/// Per-file conservative decoded bounds inspected from the serialized
+/// LZ4_FRAME Arrow IPC spill file.
+struct SpilledIpcBounds {
+    /// Conservative bytes required by `IpcFileReader::try_new` (footer,
+    /// metadata, and any retained dictionary batches).
+    reader_init_bytes: usize,
+    /// Conservative decoded byte bound for each serialized `RecordBatch` block
+    /// (encoded read buffer + alignment + validated uncompressed lengths).
+    block_decoded_bounds: Vec<usize>,
+}
+
+/// Inspects a completed Arrow IPC spill file on disk to derive conservative
+/// reader-initialization and per-block decoded bounds from its serialized
+/// FlatBuffer metadata and validated uncompressed-length prefixes.
+///
+/// Reuses [`uncompressed_buffer_bytes`] and [`compressed_buffer_decoded_bytes`]
+/// from `bulk/ipc.rs` rather than estimating from compressed sizes or row
+/// averages.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::Internal`] or [`BulkIngestError::InvalidStream`]
+/// when the written spill file cannot be read or has malformed IPC framing.
+fn inspect_spilled_ipc_bounds(path: &Path) -> Result<SpilledIpcBounds, BulkIngestError> {
+    const IPC_ALIGNMENT_PAD_PER_BUFFER: usize = 64;
+    const MIN_READER_INIT_BYTES: usize = 1024;
+    const IPC_CONTINUATION: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+
+    let mut file = File::open(path).map_err(|error| BulkIngestError::Internal {
+        detail: format!(
+            "open spill run for bound inspection {}: {error}",
+            path.display()
+        ),
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("stat spill run {}: {error}", path.display()),
+        })?
+        .len();
+    if file_len < 10 {
+        return Err(BulkIngestError::InvalidStream {
+            detail: "spill run Arrow IPC file truncated before footer".to_owned(),
+        });
+    }
+
+    let mut trailer = [0u8; 10];
+    file.seek(SeekFrom::End(-10))
+        .and_then(|_| file.read_exact(&mut trailer))
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("read spill run IPC trailer: {error}"),
+        })?;
+    if &trailer[4..10] != b"ARROW1" {
+        return Err(BulkIngestError::InvalidStream {
+            detail: "spill run Arrow IPC file missing trailing ARROW1 magic".to_owned(),
+        });
+    }
+    let footer_len = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]) as usize;
+    let footer_offset = file_len
+        .checked_sub(10 + footer_len as u64)
+        .ok_or_else(|| BulkIngestError::InvalidStream {
+            detail: "spill run Arrow IPC footer length exceeds file size".to_owned(),
+        })?;
+    let mut footer_buf = vec![0u8; footer_len];
+    file.seek(SeekFrom::Start(footer_offset))
+        .and_then(|_| file.read_exact(&mut footer_buf))
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("read spill run IPC footer: {error}"),
+        })?;
+    let footer = arrow::ipc::root_as_footer(&footer_buf).map_err(|error| {
+        BulkIngestError::InvalidStream {
+            detail: format!("parse spill run IPC footer: {error}"),
+        }
+    })?;
+
+    let mut inspect_block = |block: &arrow::ipc::Block| -> Result<usize, BulkIngestError> {
+        let offset = u64::try_from(block.offset()).map_err(|_| BulkIngestError::InvalidStream {
+            detail: "negative spill IPC block offset".to_owned(),
+        })?;
+        let meta_len = usize::try_from(block.metaDataLength()).map_err(|_| {
+            BulkIngestError::InvalidStream {
+                detail: "negative spill IPC metadata length".to_owned(),
+            }
+        })?;
+        let body_len =
+            usize::try_from(block.bodyLength()).map_err(|_| BulkIngestError::InvalidStream {
+                detail: "negative spill IPC body length".to_owned(),
+            })?;
+        let mut meta_buf = vec![0u8; meta_len];
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut meta_buf))
+            .map_err(|error| BulkIngestError::Internal {
+                detail: format!("read spill IPC block metadata: {error}"),
+            })?;
+        let meta_slice = if meta_buf.len() >= 8 && meta_buf[..4] == IPC_CONTINUATION {
+            &meta_buf[8..]
+        } else if meta_buf.len() >= 4 {
+            &meta_buf[4..]
+        } else {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "spill IPC block metadata shorter than framing prefix".to_owned(),
+            });
+        };
+        let msg = arrow::ipc::root_as_message(meta_slice).map_err(|error| {
+            BulkIngestError::InvalidStream {
+                detail: format!("parse spill IPC block message: {error}"),
+            }
+        })?;
+        let mut body_buf = vec![0u8; body_len];
+        file.read_exact(&mut body_buf)
+            .map_err(|error| BulkIngestError::Internal {
+                detail: format!("read spill IPC block body: {error}"),
+            })?;
+
+        let rb = msg
+            .header_as_record_batch()
+            .or_else(|| msg.header_as_dictionary_batch().and_then(|d| d.data()));
+        let (decoded_bytes, num_buffers) = if let Some(record_batch) = rb {
+            let nbufs = record_batch.buffers().map_or(0, |b| b.len());
+            let decoded = if record_batch.compression().is_none() {
+                uncompressed_buffer_bytes(&record_batch, body_len)?
+            } else {
+                compressed_buffer_decoded_bytes(&record_batch, &body_buf, usize::MAX)?
+            };
+            (decoded, nbufs)
+        } else {
+            (0, 0)
+        };
+        let alignment = num_buffers.saturating_mul(IPC_ALIGNMENT_PAD_PER_BUFFER);
+        // Bound simultaneous encoded read buffer + metadata + decoded buffers + alignment.
+        Ok(meta_len
+            .saturating_add(body_len)
+            .saturating_add(decoded_bytes)
+            .saturating_add(alignment))
+    };
+
+    let mut reader_init_bytes = footer_len.max(MIN_READER_INIT_BYTES);
+    if let Some(dicts) = footer.dictionaries() {
+        for dict in dicts {
+            let dict_bound = inspect_block(dict)?;
+            reader_init_bytes = reader_init_bytes.saturating_add(dict_bound);
+        }
+    }
+
+    let mut block_decoded_bounds = Vec::new();
+    if let Some(record_batches) = footer.recordBatches() {
+        block_decoded_bounds.reserve(record_batches.len());
+        for rb in record_batches {
+            block_decoded_bounds.push(inspect_block(rb)?);
+        }
+    }
+
+    Ok(SpilledIpcBounds {
+        reader_init_bytes,
+        block_decoded_bounds,
+    })
+}
+
 /// Streams sorted `8,192`-row blocks produced by `producer` into a temporary
-/// Arrow IPC file and records its key-only [`BlockKeyRange`] index.
+/// Arrow IPC file and records its key-only [`BlockKeyRange`] index paired with
+/// conservative decoded bounds inspected from the serialized file.
 fn write_block_indexed_run(
     spec: &SortKeySpec,
     schema: &SchemaRef,
@@ -979,9 +1280,8 @@ fn write_block_indexed_run(
     })?;
 
     let mut blocks = Vec::new();
-    let mut max_block_bytes = 0_usize;
 
-    let write_result = producer(&mut |block: RecordBatch, est_bytes: usize| {
+    let write_result = producer(&mut |block: RecordBatch, _est_bytes: usize| {
         if block.num_rows() == 0 {
             return Ok(());
         }
@@ -992,7 +1292,7 @@ fn write_block_indexed_run(
         let (_, _, last_key) = spec
             .inspect_batch_order(&block.slice(n - 1, 1))?
             .expect("non-empty block");
-        max_block_bytes = max_block_bytes.max(est_bytes);
+        let key_bound_bytes = spec.estimate_converted_keys_bytes(&block);
         writer
             .write(&block)
             .map_err(|error| BulkIngestError::Internal {
@@ -1003,6 +1303,8 @@ fn write_block_indexed_run(
             min_key: first_key,
             max_key: last_key,
             row_count: n,
+            decoded_bound_bytes: 0,
+            key_bound_bytes,
         });
         Ok(())
     });
@@ -1025,12 +1327,36 @@ fn write_block_indexed_run(
         return Ok(None);
     }
 
+    let bounds = match inspect_spilled_ipc_bounds(&path) {
+        Ok(bounds) => bounds,
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(error);
+        }
+    };
+    if bounds.block_decoded_bounds.len() != blocks.len() {
+        let _ = std::fs::remove_file(&path);
+        return Err(BulkIngestError::Internal {
+            detail: format!(
+                "spill run block count mismatch: wrote {}, inspected {}",
+                blocks.len(),
+                bounds.block_decoded_bounds.len()
+            ),
+        });
+    }
+    let mut max_block_bytes = 1_usize;
+    for (block, decoded_bound) in blocks.iter_mut().zip(bounds.block_decoded_bounds) {
+        block.decoded_bound_bytes = decoded_bound;
+        max_block_bytes = max_block_bytes.max(decoded_bound.saturating_add(block.key_bound_bytes));
+    }
+
     let min_key = blocks[0].min_key.clone();
     let max_key = blocks.last().expect("non-empty blocks").max_key.clone();
     Ok(Some(SpilledBlockRun {
         path,
         min_key,
         max_key,
+        reader_init_bytes: bounds.reader_init_bytes,
         max_block_bytes,
         blocks,
     }))
@@ -1163,8 +1489,6 @@ fn merge_key_range_with_stats(
 
     let mut pending_slices: Vec<RecordBatch> = Vec::new();
     let mut pending_rows = 0_usize;
-    let pending_reservation =
-        MemoryConsumer::new("bifrost-bulk-merge-pending").register(memory_pool);
 
     loop {
         if cancel.load(AtomicOrdering::Acquire) {
@@ -1186,6 +1510,13 @@ fn merge_key_range_with_stats(
             let next_run = pending_runs
                 .pop_front()
                 .expect("front checked immediately above");
+            // Admit reader initialization + retained dictionaries BEFORE
+            // `IpcFileReader::try_new` allocates footer/dictionary buffers.
+            let reader_reservation = reserve_pool_bytes(
+                memory_pool,
+                "bifrost-bulk-merge-reader-init",
+                next_run.run.reader_init_bytes,
+            )?;
             let file =
                 File::open(&next_run.run.path).map_err(|error| BulkIngestError::Internal {
                     detail: format!("open spill run {}: {error}", next_run.run.path.display()),
@@ -1194,12 +1525,24 @@ fn merge_key_range_with_stats(
                 IpcFileReader::try_new(file, None).map_err(|error| BulkIngestError::Internal {
                     detail: format!("read spill run IPC header: {error}"),
                 })?;
+            let matching_bounds: Vec<(usize, usize)> = next_run
+                .matching_blocks
+                .into_iter()
+                .map(|blk_idx| {
+                    let bound = next_run
+                        .run
+                        .blocks
+                        .get(blk_idx)
+                        .map_or(next_run.run.max_block_bytes, |b| b.decoded_bound_bytes);
+                    (blk_idx, bound)
+                })
+                .collect();
             let mut cursor = BlockRunCursor::new(
                 reader,
-                next_run.matching_blocks,
+                reader_reservation,
+                matching_bounds,
                 shard.clone(),
                 Arc::clone(memory_pool),
-                next_run.run.max_block_bytes,
             );
             if let Some(key) = cursor.advance_key(spec, cancel)? {
                 let run_idx = if let Some(slot) = free_slots.pop() {
@@ -1256,14 +1599,9 @@ fn merge_key_range_with_stats(
         }
 
         let slice_len = end_row - start_row;
-        let slice_bytes = cursor.estimate_slice_bytes(slice_len);
-        if slice_bytes > 0 {
-            pending_reservation.try_grow(slice_bytes).map_err(|error| {
-                BulkIngestError::CapacityExceeded {
-                    detail: format!("bifrost-bulk-merge-pending memory limit reached: {error}"),
-                }
-            })?;
-        }
+        // Zero-copy slice of `cursor.current_batch`: retains the original
+        // backing allocation's `ChargedAllocation` automatically even after
+        // `cursor.advance_key` drops `cursor.current_batch`.
         let slice = cursor.slice_current(start_row, slice_len);
         pending_rows += slice.num_rows();
         pending_slices.push(slice);
@@ -1282,32 +1620,23 @@ fn merge_key_range_with_stats(
         }
 
         if pending_rows >= MERGE_EMIT_ROWS {
-            let emitted = flush_pending_slices(
-                schema,
-                &mut pending_slices,
-                &pending_reservation,
-                memory_pool,
-            )?;
+            let emitted = flush_pending_slices(schema, &mut pending_slices, memory_pool)?;
             pending_rows = 0;
             emit(emitted)?;
         }
     }
 
     if !pending_slices.is_empty() {
-        let emitted = flush_pending_slices(
-            schema,
-            &mut pending_slices,
-            &pending_reservation,
-            memory_pool,
-        )?;
+        let emitted = flush_pending_slices(schema, &mut pending_slices, memory_pool)?;
         emit(emitted)?;
     }
     Ok(())
 }
 
-/// Concatenates `pending_slices` into one [`ReservedBatch`], reserving the
-/// output buffer in `memory_pool` **before** calling `concat_batches` and
-/// releasing `pending_reservation` once slices are cleared.
+/// Concatenates `pending_slices` into one [`ReservedBatch`], reserving a
+/// conservative output buffer bound in `memory_pool` **before** calling
+/// `concat_batches` and dropping the input slices (releasing their retained
+/// backing blocks once no other borrower holds them) immediately afterward.
 ///
 /// # Errors
 ///
@@ -1317,10 +1646,9 @@ fn merge_key_range_with_stats(
 fn flush_pending_slices(
     schema: &SchemaRef,
     pending_slices: &mut Vec<RecordBatch>,
-    pending_reservation: &MemoryReservation,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Result<ReservedBatch, BulkIngestError> {
-    let estimated_bytes = pending_reservation.size().max(1);
+    let estimated_bytes = batches_backing_bytes(pending_slices.as_slice()).max(1);
     let emit_res = reserve_pool_bytes(memory_pool, "bifrost-bulk-merge-emit", estimated_bytes)?;
     let merged = concat_batches(schema, pending_slices.as_slice()).map_err(|error| {
         BulkIngestError::Internal {
@@ -1328,25 +1656,7 @@ fn flush_pending_slices(
         }
     })?;
     pending_slices.clear();
-    let pending_held = pending_reservation.size();
-    if pending_held > 0 {
-        pending_reservation.shrink(pending_held);
-    }
-    let actual_bytes = batch_buffer_bytes(&merged);
-    let reserved_now = emit_res.size();
-    if actual_bytes > reserved_now {
-        emit_res
-            .try_grow(actual_bytes - reserved_now)
-            .map_err(|error| BulkIngestError::CapacityExceeded {
-                detail: format!("bifrost-bulk-merge-emit memory limit reached: {error}"),
-            })?;
-    } else if reserved_now > actual_bytes {
-        emit_res.shrink(reserved_now - actual_bytes);
-    }
-    Ok(ReservedBatch {
-        batch: merged,
-        reservation: emit_res,
-    })
+    ReservedBatch::try_new_from_workspace(merged, memory_pool, "bifrost-bulk-merge-emit", emit_res)
 }
 
 /// Min-heap entry for k-way run merging.
@@ -1383,28 +1693,30 @@ impl Ord for MergeHeapItem {
 /// On-demand `8,192`-row block reader over one spilled run restricted to a
 /// [`KeyRangeShard`].
 ///
-/// Holds a live [`MemoryReservation`] covering the currently resident decoded
-/// block, pre-reserving `max_block_bytes` before each IPC read and releasing
-/// bytes whenever the block is exhausted or the cursor drops.
+/// Holds a live reader-initialization reservation for `reader` (covering footer
+/// and retained dictionaries), pre-reserves each block's serialized decoded
+/// bound before reading/decompressing it, attaches shared backing-allocation
+/// ownership to every decoded block so downstream slices retain the backing
+/// charge after cursor advance, and reserves converted sort keys separately.
 struct BlockRunCursor {
     /// Random-access Arrow IPC file reader.
     reader: IpcFileReader<File>,
-    /// Ordered list of IPC block indices intersecting `shard`.
-    matching_blocks: Vec<usize>,
+    /// Live reservation covering `reader`'s footer, metadata, and dictionaries.
+    _reader_reservation: MemoryReservation,
+    /// Ordered list of `(block_idx, decoded_bound_bytes)` intersecting `shard`.
+    matching_blocks: Vec<(usize, usize)>,
     /// Next position into `matching_blocks` to decode on demand.
     next_block_pos: usize,
     /// Active key-range filter `[lo, hi)`.
     shard: KeyRangeShard,
-    /// Shared-pool reservation covering the currently resident decoded block.
-    block_reservation: MemoryReservation,
-    /// Pre-reservation upper bound for decoding one block from this run.
-    max_block_bytes: usize,
-    /// Currently resident `8,192`-row block (at most one per active run).
+    /// Shared memory pool governing decoded blocks and converted sort keys.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Currently resident governed `8,192`-row block (at most one per active run).
     current_batch: Option<RecordBatch>,
-    /// Exact decoded buffer bytes of `current_batch`.
-    current_batch_bytes: usize,
     /// Converted sort keys for `current_batch`.
     current_keys: Option<arrow::row::Rows>,
+    /// Live reservation covering `current_keys`.
+    keys_reservation: Option<MemoryReservation>,
     /// Next unconsumed row index inside `current_batch`.
     row_idx: usize,
     /// Exclusive upper row index inside `current_batch` whose keys `< shard.hi`.
@@ -1413,27 +1725,25 @@ struct BlockRunCursor {
 
 impl BlockRunCursor {
     /// Constructs a lazily-positioned [`BlockRunCursor`] over `reader` for the
-    /// `matching_blocks` intersecting `shard`, charging decoded blocks against
-    /// `memory_pool`.
+    /// `matching_blocks` intersecting `shard`, retaining `reader_reservation`
+    /// until the cursor drops.
     fn new(
         reader: IpcFileReader<File>,
-        matching_blocks: Vec<usize>,
+        reader_reservation: MemoryReservation,
+        matching_blocks: Vec<(usize, usize)>,
         shard: KeyRangeShard,
         memory_pool: Arc<dyn MemoryPool>,
-        max_block_bytes: usize,
     ) -> Self {
-        let block_reservation =
-            MemoryConsumer::new("bifrost-bulk-merge-cursor").register(&memory_pool);
         Self {
             reader,
+            _reader_reservation: reader_reservation,
             matching_blocks,
             next_block_pos: 0,
             shard,
-            block_reservation,
-            max_block_bytes: max_block_bytes.max(1),
+            memory_pool,
             current_batch: None,
-            current_batch_bytes: 0,
             current_keys: None,
+            keys_reservation: None,
             row_idx: 0,
             current_batch_end: 0,
         }
@@ -1454,7 +1764,7 @@ impl BlockRunCursor {
     }
 
     /// Returns a zero-copy `RecordBatch` slice of `len` rows starting at
-    /// `offset` inside the currently resident block.
+    /// `offset` inside the currently resident governed block.
     ///
     /// # Panics
     ///
@@ -1467,44 +1777,28 @@ impl BlockRunCursor {
             .slice(offset, len)
     }
 
-    /// Estimates the proportional buffer byte size of a `len`-row slice of the
-    /// currently resident block.
-    #[must_use]
-    fn estimate_slice_bytes(&self, len: usize) -> usize {
-        let total_rows = self
-            .current_batch
-            .as_ref()
-            .map_or(0, RecordBatch::num_rows)
-            .max(1);
-        self.current_batch_bytes
-            .saturating_mul(len)
-            .div_ceil(total_rows)
-    }
-
-    /// Releases the currently resident block and shrinks `block_reservation` to
-    /// zero.
+    /// Releases the currently resident block and converted sort keys.
+    ///
+    /// Any downstream zero-copy slice still referencing `current_batch`'s
+    /// backing buffers keeps its shared backing charge alive until dropped.
     fn clear_current_block(&mut self) {
         self.current_batch = None;
-        self.current_batch_bytes = 0;
         self.current_keys = None;
+        self.keys_reservation = None;
         self.row_idx = 0;
         self.current_batch_end = 0;
-        let held = self.block_reservation.size();
-        if held > 0 {
-            self.block_reservation.shrink(held);
-        }
     }
 
     /// Ensures a valid row inside `shard` is positioned at `self.row_idx`,
     /// decoding the next `8,192`-row block on demand when needed after
-    /// pre-reserving its bytes in `self.block_reservation`.
+    /// pre-reserving its serialized decoded bound in `self.memory_pool`.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
-    /// [`BulkIngestError::CapacityExceeded`] when `block_reservation` cannot
-    /// grow for the next block, or [`BulkIngestError::Internal`] on IPC seek,
-    /// decode, or sort-key conversion failure.
+    /// [`BulkIngestError::CapacityExceeded`] when `self.memory_pool` refuses
+    /// the block decode or key reservation, or [`BulkIngestError::Internal`] on
+    /// IPC seek, decode, or sort-key conversion failure.
     fn advance_key(
         &mut self,
         spec: &SortKeySpec,
@@ -1519,16 +1813,19 @@ impl BlockRunCursor {
             }
             self.clear_current_block();
 
-            let Some(&block_idx) = self.matching_blocks.get(self.next_block_pos) else {
+            let Some(&(block_idx, decoded_bound)) = self.matching_blocks.get(self.next_block_pos)
+            else {
                 return Ok(None);
             };
             self.next_block_pos += 1;
 
-            self.block_reservation
-                .try_grow(self.max_block_bytes)
-                .map_err(|error| BulkIngestError::CapacityExceeded {
-                    detail: format!("bifrost-bulk-merge-cursor memory limit reached: {error}"),
-                })?;
+            // Admit the full serialized decoded bound BEFORE reading or
+            // decompressing the LZ4_FRAME Arrow IPC block.
+            let decode_ws = reserve_pool_bytes(
+                &self.memory_pool,
+                "bifrost-bulk-merge-cursor-decode",
+                decoded_bound.max(1),
+            )?;
 
             self.reader
                 .set_index(block_idx)
@@ -1536,28 +1833,30 @@ impl BlockRunCursor {
                     detail: format!("seek spill run block {block_idx}: {error}"),
                 })?;
             let Some(batch_result) = self.reader.next() else {
-                self.clear_current_block();
+                drop(decode_ws);
                 return Ok(None);
             };
-            let batch = batch_result.map_err(|error| BulkIngestError::Internal {
+            let raw_batch = batch_result.map_err(|error| BulkIngestError::Internal {
                 detail: format!("read spill run block {block_idx}: {error}"),
             })?;
-            if batch.num_rows() == 0 {
+            if raw_batch.num_rows() == 0 {
+                drop(decode_ws);
                 continue;
             }
-            let actual_bytes = batch_buffer_bytes(&batch);
-            let reserved_now = self.block_reservation.size();
-            if actual_bytes > reserved_now {
-                self.block_reservation
-                    .try_grow(actual_bytes - reserved_now)
-                    .map_err(|error| BulkIngestError::CapacityExceeded {
-                        detail: format!("bifrost-bulk-merge-cursor memory limit reached: {error}"),
-                    })?;
-            } else if reserved_now > actual_bytes {
-                self.block_reservation.shrink(reserved_now - actual_bytes);
-            }
+            // Transfer retained backing ownership from `decode_ws` onto the
+            // decoded block's buffers and release unused decode workspace.
+            let batch = govern_batch_from_workspace(
+                raw_batch,
+                &self.memory_pool,
+                "bifrost-bulk-merge-cursor-block",
+                Some(decode_ws),
+            )?;
 
-            let keys = spec.convert_keys(&batch)?;
+            let (keys, keys_res) = spec.convert_keys_reserved(
+                &batch,
+                &self.memory_pool,
+                "bifrost-bulk-merge-cursor-keys",
+            )?;
             let n = batch.num_rows();
 
             let start = if let Some(lo) = &self.shard.lo {
@@ -1593,13 +1892,16 @@ impl BlockRunCursor {
             };
 
             if start >= end {
+                drop(keys);
+                drop(keys_res);
+                drop(batch);
                 continue;
             }
             debug_assert!(self.shard.contains(keys.row(start)));
             self.row_idx = start;
             self.current_batch_end = end;
-            self.current_batch_bytes = actual_bytes;
             self.current_keys = Some(keys);
+            self.keys_reservation = Some(keys_res);
             self.current_batch = Some(batch);
             return Ok(Some(self.key_at(start).owned()));
         }
@@ -1725,7 +2027,7 @@ mod tests {
         let spec = SortKeySpec::try_new("test.hits", &schema, &test_sort_keys()).expect("spec");
         let mut buf =
             PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&pool), 1 << 20)
-                .with_merge_residency_bytes(128 * 1024);
+                .with_merge_residency_bytes(1024 * 1024);
 
         let mut expected = Vec::new();
         for run in 0..6_i32 {
@@ -1932,5 +2234,105 @@ mod tests {
             0,
             "pool.reserved() must return to 0 after OOM during sort"
         );
+    }
+
+    /// Skewed-string spilled runs record conservative LZ4_FRAME decoded bounds
+    /// and key bounds from the serialized file, refuse merge under a too-small
+    /// pool before allocation, and retain backing charges across cursor advance
+    /// and emitted batch lifetimes until released.
+    #[test]
+    fn skewed_string_spill_bounds_refuse_before_allocation_and_retain_charges() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sort_key", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let sort_keys = vec![LayoutSortKey {
+            column: "sort_key".to_owned(),
+            direction: SortDirection::Asc,
+            null_order: NullOrder::Last,
+        }];
+        let pool = bounded_memory_pool(16 << 20);
+        let spec = SortKeySpec::try_new("test.skew", &schema, &sort_keys).expect("spec");
+        let mut buf =
+            PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&pool), 1 << 20);
+
+        // Two overlapping runs with highly compressible long strings so
+        // LZ4_FRAME wire size is tiny while decoded size is > 512 KiB per run.
+        for run_idx in 0..2_usize {
+            let keys: Vec<String> = (0..128_usize)
+                .map(|i| format!("k-{:04}-{run_idx}-{}", i * 2 + run_idx, "a".repeat(2048)))
+                .collect();
+            let payloads: Vec<String> = (0..128_usize)
+                .map(|i| format!("p-{i:04}-{}", "b".repeat(2048)))
+                .collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("build skewed batch");
+            buf.spill_sorted_batch(&batch).expect("spill skewed run");
+        }
+
+        // Serialized decoded bounds must reflect actual uncompressed payload +
+        // key bounds (> 500 KiB), NOT compressed LZ4_FRAME wire bytes (< 20 KiB).
+        for run in &buf.spilled_runs {
+            assert!(
+                run.reader_init_bytes >= 1024,
+                "reader_init_bytes must be recorded"
+            );
+            assert!(
+                run.max_block_bytes >= 512 * 1024,
+                "max_block_bytes ({}) must reflect decoded + key bounds, not compressed size",
+                run.max_block_bytes
+            );
+        }
+
+        // Refusal before allocation under a tiny pool (smaller than decoded bound).
+        let tiny_pool = bounded_memory_pool(64 * 1024);
+        let cancel = AtomicBool::new(false);
+        let full_shard = KeyRangeShard { lo: None, hi: None };
+        let oom = merge_key_range(
+            &buf.spilled_runs,
+            &full_shard,
+            &buf.spec,
+            &schema,
+            &tiny_pool,
+            &cancel,
+            |_| Ok(()),
+        )
+        .expect_err("tiny pool must refuse before decompressing skewed LZ4 spill block");
+        assert!(matches!(oom, BulkIngestError::CapacityExceeded { .. }));
+        assert_eq!(tiny_pool.reserved(), 0);
+
+        // Normal merge retains governed charge on emitted batches until dropped.
+        let mut retained = Vec::new();
+        let mut peak_reserved = 0_usize;
+        merge_key_range(
+            &buf.spilled_runs,
+            &full_shard,
+            &buf.spec,
+            &schema,
+            &pool,
+            &cancel,
+            |reserved| {
+                peak_reserved = peak_reserved.max(pool.reserved());
+                retained.push(reserved);
+                Ok(())
+            },
+        )
+        .expect("skewed string merge succeeds");
+        assert!(
+            peak_reserved >= 512 * 1024,
+            "peak reserved ({peak_reserved}) must cover live merge payload + key + output"
+        );
+        assert!(
+            pool.reserved() >= 512 * 1024,
+            "retained emitted batches must stay charged until dropped"
+        );
+        drop(retained);
+        assert_eq!(pool.reserved(), 0);
     }
 }

@@ -59,11 +59,19 @@ Environment variables:
   WYRD_CPU_LIMIT            Optional vCPU cap (disables native resource auto-detection)
   WYRD_MEMORY_LIMIT_BYTES   Optional memory cap in bytes (disables native resource auto-detection)
   DATABASE_URL              Existing PostgreSQL DSN (if unset, wraps with local Postgres)
-  TRIES                     Tries per query when --runs is omitted (default: 3)
+  TRIES                     Tries per query when CLICKBENCH_RUNS and --runs are omitted (default: 3)
+  CLICKBENCH_RUNS           Equivalent to --runs <N> (overrides TRIES)
   CLICKBENCH_DATA_DIR       Parquet cache directory (default: ~/.cache/wyrd/clickbench/hits_partitioned)
   CLICKBENCH_RESULTS_DIR    Output directory for <machine>.json (default: benchmarks/clickbench/results)
   CLICKBENCH_MACHINE        Machine name for results/<machine>.json (default: auto-detected)
   CLICKBENCH_DROP_CACHES    auto (default: drop when root), 1 (force), or 0 (skip)
+  CLICKBENCH_REUSE_STATE    Equivalent to --reuse-state <dir>
+  CLICKBENCH_FILES          Equivalent to --files <1..=100>
+  CLICKBENCH_QUERIES        Equivalent to --queries <list>
+  CLICKBENCH_VERIFY         Set 1/true to pass --verify
+  CLICKBENCH_PROFILE        Equivalent to --profile <cpu|heap|both>
+  CLICKBENCH_ALLOW_DIRTY    Set 1/true to pass --allow-dirty
+  CLICKBENCH_EXTRA_ARGS     Additional space-separated flags forwarded to `capacity clickbench`
 EOF
 }
 
@@ -348,11 +356,42 @@ main() {
 
   export WYRD_CLICKBENCH_DATA_DIR="${CLICKBENCH_DATA_DIR:-${WYRD_CLICKBENCH_DATA_DIR:-${HOME}/.cache/wyrd/clickbench/hits_partitioned}}"
 
-  local all_args=()
-  if ! has_flag --runs "${cli_args[@]}"; then
-    all_args+=(--runs "${TRIES:-$DEFAULT_TRIES}")
+  local env_args=()
+  if [[ -n "${CLICKBENCH_FILES:-}" ]] && ! has_flag --files "${cli_args[@]}"; then
+    env_args+=(--files "$CLICKBENCH_FILES")
   fi
-  all_args+=("${cli_args[@]}")
+  if [[ -n "${CLICKBENCH_QUERIES:-}" ]] && ! has_flag --queries "${cli_args[@]}"; then
+    env_args+=(--queries "$CLICKBENCH_QUERIES")
+  fi
+  local desired_runs="${CLICKBENCH_RUNS:-${TRIES:-$DEFAULT_TRIES}}"
+  if [[ -n "$desired_runs" ]] && ! has_flag --runs "${cli_args[@]}"; then
+    env_args+=(--runs "$desired_runs")
+  fi
+  if [[ -n "${CLICKBENCH_REUSE_STATE:-}" ]] \
+    && ! has_flag --reuse-state "${cli_args[@]}" \
+    && ! has_flag --keep-state "${cli_args[@]}" \
+    && ! has_flag --save-state "${cli_args[@]}" \
+    && ! has_flag --load-only "${cli_args[@]}"; then
+    env_args+=(--reuse-state "$CLICKBENCH_REUSE_STATE")
+  fi
+  if is_truthy "${CLICKBENCH_VERIFY:-0}" && ! has_flag --verify "${cli_args[@]}"; then
+    env_args+=(--verify)
+  fi
+  if [[ -n "${CLICKBENCH_PROFILE:-}" ]] && ! has_flag --profile "${cli_args[@]}"; then
+    env_args+=(--profile "$CLICKBENCH_PROFILE")
+  fi
+  if is_truthy "${CLICKBENCH_ALLOW_DIRTY:-0}" && ! has_flag --allow-dirty "${cli_args[@]}"; then
+    env_args+=(--allow-dirty)
+  fi
+  if [[ -n "${CLICKBENCH_EXTRA_ARGS:-}" ]]; then
+    local extra=()
+    read -r -a extra <<< "$CLICKBENCH_EXTRA_ARGS"
+    if [[ ${#extra[@]} -gt 0 ]]; then
+      env_args+=("${extra[@]}")
+    fi
+  fi
+
+  local all_args=("${env_args[@]}" "${cli_args[@]}")
 
   OUTPUT_LOG="$(mktemp)"
   local run_status=0

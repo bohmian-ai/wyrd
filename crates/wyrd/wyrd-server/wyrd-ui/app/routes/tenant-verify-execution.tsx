@@ -11,8 +11,10 @@ import { useLoaderData, useNavigate, useRevalidator, useSearchParams } from 'rea
 import type { LoaderFunctionArgs, ShouldRevalidateFunctionArgs } from 'react-router';
 import { failed, type ActionIntent, type ActionState } from 'wyrd-ai-ui/contract';
 import { EXECUTION_PAGE, settled } from 'wyrd-ai-ui/execution';
-import { loadPanel, validateIntent, type ExecutionInput, type Problem, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
+import { loadPanel, validateIntent, type CardRef, type ExecutionInput, type Problem, type PullRequestRef, type VerificationExecutionProps } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
+import { writeDetail } from '$lib/cards-host';
+import { pullHref } from '$lib/repositories-host';
 import { readExecution, writeExecution } from '$lib/verify-host';
 import { ActionButton, ActionNote, EmptyState } from '~/components/verify/parts';
 import { VerificationExecution, type ExecutionSelection, type ExecutionTab, type InspectorView } from '~/components/verify/VerificationExecution';
@@ -58,12 +60,6 @@ const VIEWS: readonly InspectorView[] = ['output', 'inputs', 'artifacts', 'decla
 const among = <T extends string>(all: readonly T[], value: string | null) => all.find((each) => each === value);
 
 export const meta = ({ params }: { params: { executionId?: string } }) => [{ title: `${params.executionId ?? ''} · Verify · Wyrd` }];
-
-/** Host actions with no page in this app yet; the control reports it instead of navigating nowhere. */
-const UNROUTED: Record<string, string> = {
-  'card.open': 'Card pages are not available in this UI yet.',
-  'pull_request.open': 'Pull request reviews are not available in this UI yet.',
-};
 
 export default function TenantVerifyExecution() {
   const data = useLoaderData<typeof loader>();
@@ -224,8 +220,9 @@ export default function TenantVerifyExecution() {
       case 'execution.open':
         return void navigate(valid.name, `${base}/verify/executions/${encodeURIComponent(input.execution_id as string)}`, true);
       case 'card.open':
+        return void navigate(valid.name, `${base}/cards/detail${writeDetail(input.card_ref as CardRef)}`, true);
       case 'pull_request.open':
-        return set(valid.name, { state: 'unavailable', reason: UNROUTED[valid.name] as string });
+        return void navigate(valid.name, pullHref(base, input as unknown as PullRequestRef), true);
       case 'record.open':
         return void navigate(valid.name, `${base}/observe?${new URLSearchParams({ trace: input.trace_id as string, ...(input.span_id ? { span: input.span_id as string } : {}) })}`, true);
       case 'execution.cancel':

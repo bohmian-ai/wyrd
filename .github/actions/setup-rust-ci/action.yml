@@ -77,7 +77,7 @@ runs:
 
     # The key hashes the job's CARGO*/RUST* environment, so no later step may
     # change it. The default workspace mapping caches all of target/, including
-    # napi's target/<triple>/ tree and the image builder's target/ubuntu-22.04/.
+    # napi's target/<triple>/ tree.
     - name: Cache Rust
       id: rust-cache
       uses: Swatinem/rust-cache@v2

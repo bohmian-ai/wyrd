@@ -7,9 +7,9 @@
 # Public ports: HTTP on 8080 (Rust routes to wyrd-server, everything else to
 # the BFF) and gRPC on 50051. wyrd-server and the BFF listen on loopback only.
 
-FROM node:26.2.0-bookworm-slim AS node
+FROM node:26.2.0-trixie-slim AS node
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
   && apt-get install --no-install-recommends --yes ca-certificates tzdata nginx gettext-base libatomic1 libstdc++6 \

@@ -1,6 +1,7 @@
 # The Wyrd application image on Rocky Linux (amd64 only): wyrd-server, the
 # Node BFF, and nginx. It copies the Linux bundle `scripts/build.sh` stages
-# in release/ and compiles nothing:
+# in release/ and compiles nothing. The bundle must be built on Rocky Linux 9,
+# whose glibc it then links:
 #
 #   scripts/build.sh image rocky wyrd:rocky
 #

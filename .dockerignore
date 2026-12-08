@@ -23,6 +23,7 @@ credentials/
 **/credentials/
 
 # Local caches, logs, and review artifacts
+.codegraph/
 .dev/
 **/.dev/
 .cache/

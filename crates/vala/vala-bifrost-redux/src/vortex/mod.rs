@@ -1480,7 +1480,10 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         };
         let mut no_dict_builder = BtrBlocksCompressorBuilder::from_session(&session);
         if options.two_layer_compact {
-            no_dict_builder = no_dict_builder.with_compact().exclude_zstd();
+            no_dict_builder = no_dict_builder
+                .with_compact()
+                .exclude_zstd()
+                .with_numeric_min_shrink_pct(Some(10));
         }
         if let Some(int_dict_id) = int_dict_scheme_id(&session) {
             no_dict_builder = no_dict_builder.exclude_schemes([int_dict_id]);
@@ -1529,7 +1532,8 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 .with_btrblocks_builder({
                     let mut builder = BtrBlocksCompressorBuilder::from_session(&session)
                         .with_compact()
-                        .exclude_zstd();
+                        .exclude_zstd()
+                        .with_numeric_min_shrink_pct(Some(10));
                     if let Some(int_dict_id) = int_dict_scheme_id(&session) {
                         builder = builder.exclude_schemes([int_dict_id]);
                     }

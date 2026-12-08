@@ -247,9 +247,9 @@ fn inspect_phase2_layouts(
     Ok(())
 }
 
-/// Helper to inspect every persisted data [`FlatLayout`] leaf under `layout`
-/// (skipping `Zoned` stats-table children), unwrapping any disk-only Zstd-3
-/// segment wrapper to recover the Layer-1 serialized array and
+/// Inspects every persisted data [`vortex::layout::layouts::flat::FlatLayout`]
+/// leaf under `layout` (skipping `Zoned` stats-table children), unwrapping any
+/// disk-only Zstd-3 segment wrapper to recover the Layer-1 serialized array and
 /// `(raw_segment_bytes, zstd_uncompressed_len)`.
 ///
 /// # Errors
@@ -264,6 +264,11 @@ async fn collect_persisted_flat_leaves(
     use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
     use vortex::layout::layouts::zoned::Zoned;
 
+    /// Collects data `Flat` child layouts while skipping `Zoned` stats tables.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if reading layout children from the footer fails.
     fn collect_data_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> VortexResult<()> {
         if layout.is::<Flat>() {
             flats.push(layout.clone());
@@ -333,6 +338,11 @@ fn find_list_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
 /// `SumV2` integer statistics, and full Bifrost complex types (`Struct`,
 /// `List`, `Map`, `WyrdVariant`, `WyrdBloom`), including empty/null children
 /// and full plus partial granules.
+///
+/// # Errors
+///
+/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
+/// layout inspection, or scan execution fails.
 #[tokio::test]
 async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() -> VortexResult<()> {
     use arrow::array::{
@@ -340,6 +350,8 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
     };
     use arrow::datatypes::{DataType, Field, Fields, Schema};
     use std::collections::HashMap;
+    use vortex::array::arrays::listview::ListViewArraySlotsExt;
+    use vortex::array::arrays::map::MapArraySlotsExt;
     use vortex::layout::layouts::list::List;
     use wyrd_spec::DataTenantId;
 
@@ -425,9 +437,7 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
                 map_builder
                     .values()
                     .append_value(i64::try_from(i).unwrap_or(0));
-                map_builder
-                    .keys()
-                    .append_value(format!("k{}_2", i % 4));
+                map_builder.keys().append_value(format!("k{}_2", i % 4));
                 map_builder
                     .values()
                     .append_value(i64::try_from(i * 2).unwrap_or(0));
@@ -630,8 +640,6 @@ async fn test_wyrd_2026_12_0_two_layer_compact_dict_sumv2_and_complex_types() ->
     }
 
     // Also verify decoded Map entries/offsets/sizes directly against source.
-    use vortex::array::arrays::listview::ListViewArraySlotsExt;
-    use vortex::array::arrays::map::MapArraySlotsExt;
     let v1_map = v1_out
         .clone()
         .apply(&get_item("attrs", root()))?
@@ -881,11 +889,26 @@ async fn test_two_layer_compact_uniform_segment_alignment_across_column_types() 
     Ok(())
 }
 
+/// Differential parity test case pairing a label, optional filter, and source predicate.
+struct ParityCase {
+    /// Case label for failure messages.
+    name: &'static str,
+    /// Optional predicate pushed down to V1/V2 scans.
+    filter: Option<vortex::expr::Expression>,
+    /// Equivalent row predicate evaluated against source URL strings.
+    row_pred: fn(&str) -> bool,
+}
+
 /// Differential parity between V1 (`file.scan()`) and V2 (`ScanBuilder` +
 /// `ScanDriver`) on a `WYRD_2026_12_0` front-coded `two_layer_compact` file
 /// for full projections and pushed-down predicates (`=`, `LIKE`, and `>=`
 /// comparison), plus exact `SumI128` file and zoned statistics when the sum
 /// exceeds `i64::MAX`.
+///
+/// # Errors
+///
+/// Returns an error if batch construction, Arrow/Vortex conversion, file open,
+/// or scan execution fails.
 #[tokio::test]
 async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> VortexResult<()> {
     use arrow::array::{Int64Array, RecordBatch, TimestampMicrosecondArray};
@@ -1000,37 +1023,46 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
 
     // V1 vs V2 vs expected-source differential parity on full projection and
     // pushed-down predicates.
-    let cases: [(&str, Option<vortex::expr::Expression>, Box<dyn Fn(&str) -> bool>); 4] = [
-        ("full_projection", None, Box::new(|_| true)),
-        (
-            "eq_predicate",
-            Some(eq(
+    let cases = [
+        ParityCase {
+            name: "full_projection",
+            filter: None,
+            row_pred: |_| true,
+        },
+        ParityCase {
+            name: "eq_predicate",
+            filter: Some(eq(
                 get_item("url", root()),
                 lit("https://wyrd.example.com/path/segment/07/item"),
             )),
-            Box::new(|u| u == "https://wyrd.example.com/path/segment/07/item"),
-        ),
-        (
-            "like_predicate",
-            Some(like(get_item("url", root()), lit("%/segment/0_/item"))),
-            Box::new(|u| {
+            row_pred: |u| u == "https://wyrd.example.com/path/segment/07/item",
+        },
+        ParityCase {
+            name: "like_predicate",
+            filter: Some(like(get_item("url", root()), lit("%/segment/0_/item"))),
+            row_pred: |u| {
                 u.strip_prefix("https://wyrd.example.com/path/segment/0")
                     .and_then(|rest| rest.strip_suffix("/item"))
                     .is_some_and(|ch| ch.len() == 1)
-            }),
-        ),
-        (
-            "order_comparison_predicate",
-            Some(gt_eq(
+            },
+        },
+        ParityCase {
+            name: "order_comparison_predicate",
+            filter: Some(gt_eq(
                 get_item("url", root()),
                 lit("https://wyrd.example.com/path/segment/10/item"),
             )),
-            Box::new(|u| u >= "https://wyrd.example.com/path/segment/10/item"),
-        ),
+            row_pred: |u| u >= "https://wyrd.example.com/path/segment/10/item",
+        },
     ];
 
     let mut exec = reader.create_execution_ctx();
-    for (name, filter, row_pred) in cases {
+    for ParityCase {
+        name,
+        filter,
+        row_pred,
+    } in cases
+    {
         let mut v1_scan = file.scan()?;
         if let Some(ref expr) = filter {
             v1_scan = v1_scan.with_filter(expr.clone().bind(file.dtype())?);
@@ -1045,7 +1077,8 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
             .collect();
         let expected_ts: Vec<i64> = matching_indices.iter().map(|&i| timestamps[i]).collect();
         let expected_big_ids: Vec<i64> = matching_indices.iter().map(|&i| big_ids[i]).collect();
-        let expected_urls: Vec<String> = matching_indices.iter().map(|&i| urls[i].clone()).collect();
+        let expected_urls: Vec<String> =
+            matching_indices.iter().map(|&i| urls[i].clone()).collect();
         let expected_batch = RecordBatch::try_new(
             Arc::clone(&schema),
             vec![
@@ -1082,11 +1115,18 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
 
 /// S2 contract test:
 /// 1. Shared numeric compressor acceptance enforces >= 10% reduction across
-///    non-Pco numeric candidates (classified by real numeric type, not `.pco`).
-/// 2. Small-NDV sorted front-coded dictionaries keep logical `U32` codes
-///    (never narrowed to `U8`/`U16`) compressed with FastLanes bitpacking.
+///    non-Pco numeric candidates when opted in for the two-layer writer,
+///    while un-gated compressors retain `after < before`.
+/// 2. Small-NDV and uniform-segment sorted front-coded dictionaries keep
+///    logical `U32` codes compressed with physical FastLanes bitpacking
+///    (`Constant` is rejected).
 /// 3. Exact final `NDV / rows <= 0.65` admits a slice even after a unique
 ///    leading prefix, while `> 0.65` falls back to exact flat strings.
+///
+/// # Errors
+///
+/// Returns an error if session initialization, compression, file open, layout
+/// inspection, or scan execution fails.
 #[tokio::test]
 async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_gate()
 -> VortexResult<()> {
@@ -1103,12 +1143,18 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
 
     // 1. Numeric 10% gate on a non-Pco numeric candidate (U32 values needing
     //    30 bits/value -> FastLanes bitpacking saves only ~6.25% < 10%, so
-    //    with Pco excluded, the numeric 10% gate must reject bitpacking and
-    //    leave it uncompressed; whereas 20-bit values save ~37.5% >= 10% and
+    //    with the 10% gate enabled for the current two-layer writer, it must
+    //    reject bitpacking and leave it uncompressed, while an un-gated
+    //    compressor accepts it; whereas 20-bit values save ~37.5% >= 10% and
     //    must be compressed).
     let session = VortexSession::default();
     initialize(&session)?;
-    let compressor = BtrBlocksCompressorBuilder::from_session(&session)
+    let gated_compressor = BtrBlocksCompressorBuilder::from_session(&session)
+        .exclude_pco()
+        .exclude_zstd()
+        .with_numeric_min_shrink_pct(Some(10))
+        .build();
+    let default_compressor = BtrBlocksCompressorBuilder::from_session(&session)
         .exclude_pco()
         .exclude_zstd()
         .build();
@@ -1118,12 +1164,18 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         .collect();
     let arr_30bit = vortex::array::arrays::PrimitiveArray::from_iter(near_full_width).into_array();
     let before_30 = arr_30bit.nbytes();
-    let out_30 = compressor.compress(&arr_30bit, &mut exec_ctx)?;
+    let out_30 = gated_compressor.compress(&arr_30bit, &mut exec_ctx)?;
     assert_eq!(
         out_30.nbytes(),
         before_30,
-        "non-Pco numeric candidate saving <10% (30-bit U32) must not be accepted (before={before_30}, after={})",
+        "gated non-Pco numeric candidate saving <10% (30-bit U32) must not be accepted (before={before_30}, after={})",
         out_30.nbytes()
+    );
+    let out_30_default = default_compressor.compress(&arr_30bit, &mut exec_ctx)?;
+    assert!(
+        out_30_default.nbytes() < before_30,
+        "default un-gated compressor must still accept <10% non-Pco numeric candidate (before={before_30}, after={})",
+        out_30_default.nbytes()
     );
 
     let narrow_20bit: Vec<u32> = (0..8_192_u32)
@@ -1131,7 +1183,7 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         .collect();
     let arr_20bit = vortex::array::arrays::PrimitiveArray::from_iter(narrow_20bit).into_array();
     let before_20 = arr_20bit.nbytes();
-    let out_20 = compressor.compress(&arr_20bit, &mut exec_ctx)?;
+    let out_20 = gated_compressor.compress(&arr_20bit, &mut exec_ctx)?;
     assert!(
         out_20.nbytes().saturating_mul(10) <= before_20.saturating_mul(9),
         "numeric candidate saving >=10% (20-bit U32) must be accepted (before={before_20}, after={})",
@@ -1285,7 +1337,8 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
     // Full V1/V2 readback parity against exact source strings.
     let v1_out = file.scan()?.into_array_stream()?.read_all().await?;
     let v2_out = scan_v2_file(&session, &file, None).await?;
-    let expected_small = vortex::array::arrays::VarBinViewArray::from_iter_str(small_dict).into_array();
+    let expected_small =
+        vortex::array::arrays::VarBinViewArray::from_iter_str(small_dict).into_array();
     let expected_exact65 =
         vortex::array::arrays::VarBinViewArray::from_iter_str(exact_65_dict).into_array();
     let expected_high_ndv =
@@ -1345,7 +1398,9 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         },
     )
     .expect("open uniform writer");
-    uniform_writer.write(&uniform_batch).expect("write uniform batch");
+    uniform_writer
+        .write(&uniform_batch)
+        .expect("write uniform batch");
     let (_, _, uniform_bytes) = uniform_writer
         .finish(DataTenantId::new_v7(), None)
         .expect("finish uniform file");
@@ -1402,6 +1457,11 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
 /// Scribe retains its predecessor acceptance policy (`after < before` for
 /// non-Pco numeric candidates), and the outer Zstd-3 wrapper keeps its
 /// independent 20% shrink gate on serialized Layer-1 bytes.
+///
+/// # Errors
+///
+/// Returns an error if batch construction, file open, layout inspection, or
+/// scan execution fails.
 #[tokio::test]
 async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
     use arrow::array::{RecordBatch, TimestampMicrosecondArray, UInt8Array, UInt32Array};
@@ -1491,7 +1551,9 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
         },
     )
     .expect("open two-layer writer");
-    two_layer_writer.write(&batch).expect("write two-layer batch");
+    two_layer_writer
+        .write(&batch)
+        .expect("write two-layer batch");
     let (_, _, two_layer_bytes) = two_layer_writer
         .finish(DataTenantId::new_v7(), None)
         .expect("finish two-layer file");
@@ -1576,7 +1638,9 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
         },
     )
     .expect("open scribe writer");
-    scribe_writer.write(&scribe_batch).expect("write scribe batch");
+    scribe_writer
+        .write(&scribe_batch)
+        .expect("write scribe batch");
     let (_, _, scribe_bytes) = scribe_writer
         .finish(DataTenantId::new_v7(), None)
         .expect("finish scribe file");
@@ -1601,7 +1665,11 @@ async fn r3_numeric_gate_is_current_edition_only() -> VortexResult<()> {
 
     // Verify exact readback on both files.
     let mut exec = session.create_execution_ctx();
-    let tl_read = two_layer_file.scan()?.into_array_stream()?.read_all().await?;
+    let tl_read = two_layer_file
+        .scan()?
+        .into_array_stream()?
+        .read_all()
+        .await?;
     assert_arrays_eq(
         &tl_read.clone().apply(&get_item("below_10_u8", root()))?,
         &PrimitiveArray::from_iter(below_10_vals.clone()).into_array(),

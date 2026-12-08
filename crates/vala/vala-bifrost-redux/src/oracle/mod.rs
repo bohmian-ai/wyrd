@@ -2333,155 +2333,13 @@ impl Oracle {
         &self,
         input: RetainedExecutionInput<'_>,
     ) -> Result<CutExecution, BifrostError> {
-        let RetainedExecutionInput {
-            retained,
-            query_class,
-            context,
-            admitted,
-            participant_cut,
-            deadline,
-            analytical,
-            running_query,
-            profile,
-        } = input;
-        let RetainedPhysicalPlan {
-            config,
-            root,
-            analyze,
-            ..
-        } = retained;
-        // Process pressure pauses the query before it executes; it then
-        // runs as Bifrost work of its tenant on the shared CPU lanes.
-        let workloads = self.resources.workloads();
-        let operation = tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            workloads.admit(Workload::Bifrost, Some(context.data_tenant_id), None),
+        execute_retained_root_with(
+            &self.resources,
+            self.analytical.as_deref(),
+            &self.audit,
+            input,
         )
         .await
-        .map_err(|_| BifrostError::QueryTimeout)?;
-        let lanes = workloads.lanes().clone();
-        let (handle, attempt) = match query_class {
-            // Only a node that composed the handle plans a distributed root, so
-            // an Analytical class without one is a broken invariant, never a
-            // reason to run the root locally under the wrong class.
-            QueryClass::Analytical => self
-                .analytical
-                .as_ref()
-                .zip(analytical)
-                .ok_or(BifrostError::OracleRoleUnavailable)?,
-            QueryClass::Interactive => {
-                admitted.retain_root(&root, profile);
-                let task = admitted.execution_task(config)?;
-                let scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
-                let schema = Explanation::schema(&root, analyze);
-                let batches =
-                    execute_dispatched_plan(lanes, operation, &root, analyze, task, |batches| {
-                        self.audit_tenant_refusal(context, batches)
-                    })
-                    .await?;
-                return Ok(CutExecution {
-                    schema,
-                    batches,
-                    scan_stats,
-                    degraded_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
-                    query_class: QueryClass::Interactive,
-                });
-            }
-        };
-        let (leader, ownership) = handle.lease_session(analytical::AnalyticalLeaseInputs {
-            attempt,
-            cut: participant_cut,
-            context,
-            admitted,
-            config,
-            deadline: tokio::time::Instant::from_std(deadline),
-        })?;
-        let graph = ownership.key().graph();
-        admitted.analytical = Some(ownership);
-        // Execution moves the public entry onto the graph: from here the graph
-        // is what "running" describes, and only its joined cleanup may retire
-        // it. A refusal leaves the owner on the stream, which still fails it.
-        if let Some(owner) = running_query.take()
-            && let Err(returned) = handle.retain_running_query(graph, owner)
-        {
-            *running_query = Some(*returned);
-        }
-        // Published only after activation and immediately before dispatch, so
-        // no follower is charged for a graph that never opened.
-        if let Some(ownership) = admitted.analytical.as_mut() {
-            ownership.publish_participants().await?;
-        }
-        let mut scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
-        let schema = Explanation::schema(&root, analyze);
-        let batches = execute_dispatched_plan(
-            lanes,
-            operation,
-            &root,
-            analyze,
-            leader.task_ctx(),
-            |batches| self.audit_tenant_refusal(context, batches),
-        )
-        .await?;
-        if let Some(ownership) = admitted.analytical.as_ref() {
-            ownership.retain_metric_fold(analytical::AnalyticalGraphMetricFold::new(
-                root,
-                scan_stats.open_distributed_scan(),
-                Arc::clone(profile),
-            ))?;
-        }
-        Ok(CutExecution {
-            schema,
-            batches,
-            scan_stats,
-            degraded_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
-            query_class: QueryClass::Analytical,
-        })
-    }
-
-    /// Audits the first footer-tenant refusal `batches` fails with, once.
-    ///
-    /// Every tier proves each opened file's footer tenant inside the shared
-    /// Parquet scan, on this leader or on a follower; the refusal then reaches
-    /// the leader as a stream error. Auditing here, where the authenticated
-    /// context lives, is what makes one query produce exactly one
-    /// `tenant_file` security event however many leaves refused. The error
-    /// itself is passed through unchanged, so the query still fails closed
-    /// with `WYRD_VALA_500_QUERY_TENANT_INVARIANT`.
-    fn audit_tenant_refusal(
-        &self,
-        context: &AuthorizedQueryContext,
-        batches: SendableRecordBatchStream,
-    ) -> SendableRecordBatchStream {
-        let schema = batches.schema();
-        let audit = Arc::clone(&self.audit);
-        let mut context = Some(context.clone());
-        let stream = batches.inspect(move |item| {
-            let Err(error) = item else {
-                return;
-            };
-            if QueryCatalogError::find(error) != Some(BifrostError::QueryTenantInvariant) {
-                return;
-            }
-            let Some(query) = context.take() else {
-                return;
-            };
-            metrics::counter!(
-                "bifrost_oracle_security_events_total",
-                "event_class" => "tenant_file"
-            )
-            .increment(1);
-            audit.stage_security_violation(
-                VerifiedSecurityContext {
-                    query,
-                    query_digest: None,
-                },
-                BifrostSecurityViolation {
-                    violation: BifrostSecurityViolationKind::TenantFile,
-                    phase: BifrostSecurityPhase::Source,
-                },
-            );
-        });
-        Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream))
     }
 
     /// Publishes the one binding set every planned leaf resolves through.
@@ -5327,6 +5185,168 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
         .checked_add(remaining)
         .ok_or(BifrostError::QueryTimeout)
 }
+/// Executes one retained root, graphless or on the Analytical graph, against
+/// explicit resource, Analytical handle, and audit owners.
+///
+/// Shared by [`Oracle::execute_retained_root`] and the crate-level
+/// retained-root dispatch tests so tests exercise the exact Interactive and
+/// Analytical admission, leasing, publication, dispatch, and metric-fold path
+/// without needing a live catalog database.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryTimeout`] when process pressure keeps the
+/// query paused past its deadline,
+/// [`BifrostError::OracleRoleUnavailable`] when an Analytical root has no
+/// handle or attempt identity, and otherwise the stable admission, supervisor,
+/// reservation, runtime, or `DataFusion` execution error.
+async fn execute_retained_root_with(
+    resources: &OracleResources,
+    analytical: Option<&analytical::AnalyticalExecutionHandle>,
+    audit: &Arc<dyn OracleAudit>,
+    input: RetainedExecutionInput<'_>,
+) -> Result<CutExecution, BifrostError> {
+    let RetainedExecutionInput {
+        retained,
+        query_class,
+        context,
+        admitted,
+        participant_cut,
+        deadline,
+        analytical: analytical_attempt,
+        running_query,
+        profile,
+    } = input;
+    let RetainedPhysicalPlan {
+        config,
+        root,
+        analyze,
+        ..
+    } = retained;
+    // Process pressure pauses the query before it executes; it then
+    // runs as Bifrost work of its tenant on the shared CPU lanes.
+    let workloads = resources.workloads();
+    let operation = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        workloads.admit(Workload::Bifrost, Some(context.data_tenant_id), None),
+    )
+    .await
+    .map_err(|_| BifrostError::QueryTimeout)?;
+    let lanes = workloads.lanes().clone();
+    let (handle, attempt) = match query_class {
+        // Only a node that composed the handle plans a distributed root, so
+        // an Analytical class without one is a broken invariant, never a
+        // reason to run the root locally under the wrong class.
+        QueryClass::Analytical => analytical
+            .zip(analytical_attempt)
+            .ok_or(BifrostError::OracleRoleUnavailable)?,
+        QueryClass::Interactive => {
+            admitted.retain_root(&root, profile);
+            let task = admitted.execution_task(config)?;
+            let scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
+            let schema = Explanation::schema(&root, analyze);
+            let batches =
+                execute_dispatched_plan(lanes, operation, &root, analyze, task, |batches| {
+                    audit_tenant_refusal_with(audit, context, batches)
+                })
+                .await?;
+            return Ok(CutExecution {
+                schema,
+                batches,
+                scan_stats,
+                degraded_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
+                query_class: QueryClass::Interactive,
+            });
+        }
+    };
+    let (leader, ownership) = handle.lease_session(analytical::AnalyticalLeaseInputs {
+        attempt,
+        cut: participant_cut,
+        context,
+        admitted,
+        config,
+        deadline: tokio::time::Instant::from_std(deadline),
+    })?;
+    let graph = ownership.key().graph();
+    admitted.analytical = Some(ownership);
+    // Execution moves the public entry onto the graph: from here the graph
+    // is what "running" describes, and only its joined cleanup may retire
+    // it. A refusal leaves the owner on the stream, which still fails it.
+    if let Some(owner) = running_query.take()
+        && let Err(returned) = handle.retain_running_query(graph, owner)
+    {
+        *running_query = Some(*returned);
+    }
+    // Published only after activation and immediately before dispatch, so
+    // no follower is charged for a graph that never opened.
+    if let Some(ownership) = admitted.analytical.as_mut() {
+        ownership.publish_participants().await?;
+    }
+    let mut scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
+    let schema = Explanation::schema(&root, analyze);
+    let batches = execute_dispatched_plan(
+        lanes,
+        operation,
+        &root,
+        analyze,
+        leader.task_ctx(),
+        |batches| audit_tenant_refusal_with(audit, context, batches),
+    )
+    .await?;
+    if let Some(ownership) = admitted.analytical.as_ref() {
+        ownership.retain_metric_fold(analytical::AnalyticalGraphMetricFold::new(
+            root,
+            scan_stats.open_distributed_scan(),
+            Arc::clone(profile),
+        ))?;
+    }
+    Ok(CutExecution {
+        schema,
+        batches,
+        scan_stats,
+        degraded_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
+        query_class: QueryClass::Analytical,
+    })
+}
+
+/// Audits the first footer-tenant refusal `batches` fails with, once.
+fn audit_tenant_refusal_with(
+    audit: &Arc<dyn OracleAudit>,
+    context: &AuthorizedQueryContext,
+    batches: SendableRecordBatchStream,
+) -> SendableRecordBatchStream {
+    let schema = batches.schema();
+    let audit = Arc::clone(audit);
+    let mut context = Some(context.clone());
+    let stream = batches.inspect(move |item| {
+        let Err(error) = item else {
+            return;
+        };
+        if QueryCatalogError::find(error) != Some(BifrostError::QueryTenantInvariant) {
+            return;
+        }
+        let Some(query) = context.take() else {
+            return;
+        };
+        metrics::counter!(
+            "bifrost_oracle_security_events_total",
+            "event_class" => "tenant_file"
+        )
+        .increment(1);
+        audit.stage_security_violation(
+            VerifiedSecurityContext {
+                query,
+                query_digest: None,
+            },
+            BifrostSecurityViolation {
+                violation: BifrostSecurityViolationKind::TenantFile,
+                phase: BifrostSecurityPhase::Source,
+            },
+        );
+    });
+    Box::pin(datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(schema, stream))
+}
+
 /// Returns `true` when `plan` is a single-partition metadata-only or
 /// single-batch scalar aggregate/empty plan that can bypass `laned_batches`'s
 /// per-batch lane hop wrapper after starting on a CPU lane.
@@ -5854,6 +5874,555 @@ mod tests {
         let placeholder: Arc<dyn ExecutionPlan> =
             Arc::new(PlaceholderRowExec::new(Arc::clone(&schema)));
         assert!(is_single_batch_plan(placeholder.as_ref()));
+    }
+
+    /// Drives the retained-root execution entry point with `DistributedExec`
+    /// roots and proves eligible single-batch Analytical plans bypass per-batch
+    /// lane wrapping while multibatch, `EXPLAIN ANALYZE`, error, and
+    /// cancellation controls preserve lane, graph, and security-audit cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a `DistributedExec` root does not classify as Analytical,
+    /// when the eligible single-batch root fails to bypass per-batch lane
+    /// wrapping while CPU lanes are held, when multibatch or `analyze`
+    /// bypasses lanes, or when error/cancellation leaves lanes, graphs, or
+    /// audits unsettled.
+    #[tokio::test]
+    async fn r3_analytical_retained_root_selects_bypass() {
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PlanProperties};
+        use datafusion_distributed::DistributedExec;
+
+        /// Stage authority stub for leader-only retained-root tests.
+        struct LeaderOnlyStageAuthority;
+
+        #[async_trait::async_trait]
+        impl peer::OracleStageAuthority for LeaderOnlyStageAuthority {
+            /// Refuses follower stage calls because this unit test runs only
+            /// the leader's local head stage.
+            ///
+            /// # Errors
+            ///
+            /// Always returns [`peer::PeerSecurityError::Claims`].
+            async fn authorize_stage(
+                &self,
+                _context: &wyrd_spec::vala::api::PeerContext,
+                _binding: &peer::StageBinding,
+                _body: &[u8],
+                _now: DateTime<Utc>,
+            ) -> Result<peer::AuthorizedStage, peer::PeerSecurityError> {
+                Err(peer::PeerSecurityError::Claims)
+            }
+        }
+
+        /// Audit recorder verifying tenant-file refusals on `DistributedExec`.
+        #[derive(Default)]
+        struct RecordingOracleAudit {
+            /// Security violations staged by the leader stream wrapper.
+            violations: Mutex<Vec<BifrostSecurityViolation>>,
+        }
+
+        impl OracleAudit for RecordingOracleAudit {
+            /// Ignores read decisions in this execution-boundary test.
+            fn stage_read_decision(
+                &self,
+                _context: &AuthorizedQueryContext,
+                _decision: BifrostQueryReadDecision,
+            ) {
+            }
+
+            /// Records staged security violations for assertion.
+            fn stage_security_violation(
+                &self,
+                _context: VerifiedSecurityContext,
+                violation: BifrostSecurityViolation,
+            ) {
+                self.violations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(violation);
+            }
+        }
+
+        /// Deterministic 1-partition plan yielding configured batch items or
+        /// awaiting cancellation.
+        #[derive(Debug)]
+        struct ControlledExec {
+            /// Output schema of yielded batches.
+            schema: Arc<Schema>,
+            /// Partitioning and execution properties.
+            props: Arc<PlanProperties>,
+            /// Fixed outcome mode for this test instance.
+            mode: ControlledMode,
+            /// Signals once `execute` has started on a CPU lane.
+            started: Arc<tokio::sync::Notify>,
+            /// Signals once all batches have been yielded to the caller stream.
+            produced: Arc<tokio::sync::Notify>,
+        }
+
+        /// Behavior variant for [`ControlledExec`].
+        #[derive(Debug, Clone)]
+        enum ControlledMode {
+            /// Emits the given number of 1-row batches.
+            Batches(usize),
+            /// Fails with a tenant-invariant external error.
+            TenantError,
+            /// Blocks until dropped/cancelled.
+            Pending,
+        }
+
+        impl DisplayAs for ControlledExec {
+            /// Formats the test execution node name.
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "ControlledExec")
+            }
+        }
+
+        impl ExecutionPlan for ControlledExec {
+            /// Returns the plan node name.
+            fn name(&self) -> &'static str {
+                "ControlledExec"
+            }
+            /// Returns cached plan properties.
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            /// Visits no child expressions.
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                ) -> datafusion::error::Result<
+                    datafusion::common::tree_node::TreeNodeRecursion,
+                >,
+            ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>
+            {
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            }
+            /// Returns no child plans.
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                Vec::new()
+            }
+            /// Returns self unchanged because this leaf has no children.
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            /// Produces the configured batch stream and notifies synchronization
+            /// latches.
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::error::Result<SendableRecordBatchStream> {
+                self.started.notify_one();
+                let schema = Arc::clone(&self.schema);
+                let produced = Arc::clone(&self.produced);
+                match self.mode {
+                    ControlledMode::Batches(count) => {
+                        let stream_schema = Arc::clone(&schema);
+                        let s = async_stream::stream! {
+                            for idx in 0..count {
+                                let batch = RecordBatch::try_new(
+                                    Arc::clone(&stream_schema),
+                                    vec![Arc::new(Int64Array::from(vec![idx as i64 + 1])) as ArrayRef],
+                                )?;
+                                yield Ok(batch);
+                            }
+                            produced.notify_one();
+                        };
+                        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                    }
+                    ControlledMode::TenantError => {
+                        let s = futures_util::stream::once(async move {
+                            produced.notify_one();
+                            Err(QueryCatalogError::external(BifrostError::QueryTenantInvariant))
+                        });
+                        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                    }
+                    ControlledMode::Pending => {
+                        let stream_schema = Arc::clone(&schema);
+                        let s = async_stream::stream! {
+                            std::future::pending::<()>().await;
+                            let batch = RecordBatch::try_new(
+                                Arc::clone(&stream_schema),
+                                vec![Arc::new(Int64Array::from(vec![0])) as ArrayRef],
+                            )?;
+                            yield Ok(batch);
+                        };
+                        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resources = crate::resources::OracleResources::for_test();
+        let lanes = resources.workloads().lanes().clone();
+        let total_lanes = lanes.free();
+        assert!(total_lanes >= 1);
+
+        let local_role = lease(1, ClusterRole::Oracle, 1);
+        let registered_role = RegisteredRole {
+            key: local_role.key,
+            fencing_token: local_role.fencing_token,
+            capabilities: local_role.capabilities.clone(),
+        };
+        let node_id = local_role.key.node_id;
+        let snapshot = ClusterSnapshot::observed(vec![local_role], Utc::now());
+        let admission = Arc::new(
+            OracleAdmission::with_config(
+                registered_role,
+                true,
+                admission::OracleAdmissionConfig::from(&OracleConfig::default()),
+                resources.clone(),
+            )
+            .expect("admission"),
+        );
+        admission.refresh(&snapshot);
+        let reservations = Arc::new(dispatcher::ReservationRegistry::new(4, 16));
+        let handle = compose_analytical_handle(AnalyticalCompositionInputs {
+            authority: Arc::new(LeaderOnlyStageAuthority),
+            node_id,
+            fence: 1,
+            reservations,
+            peer_transports: None,
+            peer_tls: dispatcher::BifrostPeerTls::unreachable_for_test(),
+            objects: exec::tests::warehouse_objects(dir.path()),
+            file_scan_bytes_per_task: None,
+            workloads: resources.workloads().clone(),
+        });
+        let recorder = Arc::new(RecordingOracleAudit::default());
+        let audit: Arc<dyn OracleAudit> = Arc::clone(&recorder) as Arc<dyn OracleAudit>;
+        let running_queries = Arc::new(RunningQueryRegistry::new());
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let props = EmptyExec::new(Arc::clone(&schema)).properties().clone();
+        let count_expr = Arc::new(
+            datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+                datafusion::functions_aggregate::count::count_udaf(),
+                vec![lit(1)],
+            )
+            .schema(Arc::clone(&schema))
+            .alias("cnt")
+            .build()
+            .expect("count aggregate expr"),
+        );
+
+        /// Holds every CPU lane in `lanes` until the returned leases drop.
+        async fn hold_all_lanes(
+            lanes: &wyrd_runtime::resources::CpuLanes,
+            workloads: &wyrd_runtime::resources::WorkloadManager,
+            total_lanes: usize,
+        ) -> Vec<(
+            wyrd_runtime::resources::LaneLease,
+            wyrd_runtime::resources::Operation,
+        )> {
+            let mut held = Vec::with_capacity(total_lanes);
+            for _ in 0..total_lanes {
+                let op = workloads.begin(Workload::Bifrost, None, None);
+                let lease = lanes.acquire(op.context()).await;
+                held.push((lease, op));
+            }
+            assert_eq!(lanes.free(), 0, "all CPU lanes must be held");
+            held
+        }
+
+        let start_analytical = |root: Arc<dyn ExecutionPlan>, analyze: bool| {
+            let resources = resources.clone();
+            let handle = Arc::clone(&handle);
+            let audit = Arc::clone(&audit);
+            let admission = Arc::clone(&admission);
+            let snapshot = snapshot.clone();
+            let running_queries = Arc::clone(&running_queries);
+            async move {
+                let context = payload_context(&[]);
+                let query_class = exec::query_class_for_root(root.as_ref());
+                assert_eq!(query_class, QueryClass::Analytical);
+                let attempt_id = QueryId::new(uuid::Uuid::now_v7());
+                let wall_deadline = Utc::now() + chrono::Duration::seconds(30);
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let participant_cut = OracleQueryAttemptCut::try_from_snapshot(
+                    &snapshot,
+                    attempt_id,
+                    node_id,
+                    QueryClass::Analytical,
+                    wall_deadline,
+                    Utc::now(),
+                    Duration::from_secs(30),
+                )
+                .expect("cut");
+                let mut admitted = admission
+                    .admit_for_attempt(
+                        admission::PreparedAdmission {
+                            tenant: context.data_tenant_id,
+                            query_class: QueryClass::Analytical,
+                            target_partitions: 1,
+                            deadline,
+                            cancellation: CancellationToken::new(),
+                        },
+                        attempt_id,
+                    )
+                    .await
+                    .expect("admit");
+                let entry = RunningQueryEntry::with_cancellation(
+                    context.data_tenant_id,
+                    context.request_id.clone(),
+                    QueryClass::Analytical,
+                    Utc::now(),
+                    participant_cut.clone(),
+                    admitted.cancellation.clone(),
+                );
+                assert!(running_queries.insert(entry));
+                let mut running_query = Some(RunningQueryTerminalOwner::new(
+                    Arc::clone(&running_queries),
+                    context.data_tenant_id,
+                    context.request_id.clone(),
+                ));
+                let analytical_attempt = analytical::AnalyticalAttemptContext {
+                    public_query_id: analytical::PublicQueryId::from_uuid(attempt_id.as_uuid()),
+                    datafusion_query_id: analytical::DataFusionQueryId::from_uuid(
+                        uuid::Uuid::now_v7(),
+                    ),
+                    snapshot_digest: "r3-snapshot".to_owned(),
+                    permission_digest: "r3-perms".to_owned(),
+                };
+                let config = crate::resources::OracleSessionShape::for_test()
+                    .session_config()
+                    .with_extension(Arc::new(OracleExecutionLock::new()));
+                let profile = profile::QueryProfile::disabled_shared();
+                let execution = execute_retained_root_with(
+                    &resources,
+                    Some(handle.as_ref()),
+                    &audit,
+                    RetainedExecutionInput {
+                        retained: RetainedPhysicalPlan {
+                            config,
+                            root,
+                            analyze,
+                            live_listing_lost: false,
+                        },
+                        query_class,
+                        context: &context,
+                        admitted: &mut admitted,
+                        participant_cut: &participant_cut,
+                        deadline,
+                        analytical: Some(&analytical_attempt),
+                        running_query: &mut running_query,
+                        profile: &profile,
+                    },
+                )
+                .await
+                .expect("execute_retained_root_with succeeds");
+                assert!(running_query.is_none(), "analytical graph retains owner");
+                (execution, admitted)
+            }
+        };
+
+        // 1. Eligible single-batch DistributedExec (`analyze = false`):
+        //    must bypass `laned_batches` and return its exact batch + EOS even
+        //    while all CPU lanes are held.
+        let started1 = Arc::new(tokio::sync::Notify::new());
+        let produced1 = Arc::new(tokio::sync::Notify::new());
+        let probe1: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
+            schema: Arc::clone(&schema),
+            props: Arc::clone(&props),
+            mode: ControlledMode::Batches(1),
+            started: Arc::clone(&started1),
+            produced: Arc::clone(&produced1),
+        });
+        let scalar_agg: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::default(),
+                vec![Arc::clone(&count_expr)],
+                vec![None],
+                probe1,
+                Arc::clone(&schema),
+            )
+            .expect("scalar agg"),
+        );
+        let dist_single: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(scalar_agg));
+        let (mut exec1, admitted1) = start_analytical(dist_single, false).await;
+        assert_eq!(exec1.query_class, QueryClass::Analytical);
+        assert_eq!(lanes.free(), total_lanes);
+        produced1.notified().await;
+        tokio::task::yield_now().await;
+        let held1 = hold_all_lanes(&lanes, resources.workloads(), total_lanes).await;
+        let first_frame =
+            tokio::time::timeout(Duration::from_millis(150), exec1.batches.next())
+                .await
+                .expect("eligible single-batch DistributedExec must bypass per-batch lane wrapping while CPU lanes are held");
+        let batch1 = first_frame
+            .expect("single-batch stream yields row batch")
+            .expect("single-batch stream succeeds");
+        assert_eq!(batch1.num_rows(), 1);
+        let cnt = batch1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("cnt column")
+            .value(0);
+        assert_eq!(cnt, 1);
+        let eos1 = tokio::time::timeout(Duration::from_millis(150), exec1.batches.next())
+            .await
+            .expect("bypassed DistributedExec EOS must not block on held lanes");
+        assert!(eos1.is_none());
+        drop(held1);
+        assert_eq!(lanes.free(), total_lanes);
+        drop(exec1);
+        drop(admitted1);
+        assert_eq!(handle.worker().live().expect("live").graphs, 0);
+
+        // 2. Multibatch DistributedExec (`analyze = false`): must stay laned.
+        let started2 = Arc::new(tokio::sync::Notify::new());
+        let produced2 = Arc::new(tokio::sync::Notify::new());
+        let probe2: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
+            schema: Arc::clone(&schema),
+            props: Arc::clone(&props),
+            mode: ControlledMode::Batches(2),
+            started: Arc::clone(&started2),
+            produced: Arc::clone(&produced2),
+        });
+        let filter2: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), probe2).expect("filter"));
+        let dist_multi: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(filter2));
+        let (mut exec2, admitted2) = start_analytical(dist_multi, false).await;
+        produced2.notified().await;
+        tokio::task::yield_now().await;
+        let held2 = hold_all_lanes(&lanes, resources.workloads(), total_lanes).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), exec2.batches.next())
+                .await
+                .is_err(),
+            "multibatch DistributedExec must stay laned per batch"
+        );
+        drop(held2);
+        assert_eq!(lanes.free(), total_lanes);
+        let mut multi_rows = Vec::new();
+        while let Some(item) = exec2.batches.next().await {
+            let batch = item.expect("multibatch succeeds");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("int64");
+            multi_rows.extend(col.iter().flatten());
+        }
+        assert_eq!(multi_rows, vec![1, 2]);
+        drop(exec2);
+        drop(admitted2);
+        assert_eq!(lanes.free(), total_lanes);
+
+        // 3. `EXPLAIN ANALYZE` on single-batch DistributedExec: must stay laned.
+        let started3 = Arc::new(tokio::sync::Notify::new());
+        let produced3 = Arc::new(tokio::sync::Notify::new());
+        let probe3: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
+            schema: Arc::clone(&schema),
+            props: Arc::clone(&props),
+            mode: ControlledMode::Batches(1),
+            started: Arc::clone(&started3),
+            produced: Arc::clone(&produced3),
+        });
+        let scalar_agg3: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::default(),
+                vec![count_expr],
+                vec![None],
+                probe3,
+                Arc::clone(&schema),
+            )
+            .expect("scalar agg"),
+        );
+        let dist_analyze: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(scalar_agg3));
+        let (mut exec3, admitted3) = start_analytical(dist_analyze, true).await;
+        let held3 = hold_all_lanes(&lanes, resources.workloads(), total_lanes).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), exec3.batches.next())
+                .await
+                .is_err(),
+            "EXPLAIN ANALYZE DistributedExec must stay laned per batch"
+        );
+        drop(held3);
+        assert_eq!(lanes.free(), total_lanes);
+        let analyze_batches: Vec<_> = exec3.batches.collect().await;
+        assert!(!analyze_batches.is_empty());
+        drop(admitted3);
+        assert_eq!(lanes.free(), total_lanes);
+
+        // 4. Error control: tenant refusal inside DistributedExec audits once
+        //    and settles all resources cleanly.
+        let started4 = Arc::new(tokio::sync::Notify::new());
+        let produced4 = Arc::new(tokio::sync::Notify::new());
+        let err_probe: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
+            schema: Arc::clone(&schema),
+            props: Arc::clone(&props),
+            mode: ControlledMode::TenantError,
+            started: Arc::clone(&started4),
+            produced: Arc::clone(&produced4),
+        });
+        let dist_err: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(err_probe));
+        let (mut exec4, admitted4) = start_analytical(dist_err, false).await;
+        let err = exec4
+            .batches
+            .next()
+            .await
+            .expect("error stream yields item")
+            .expect_err("tenant refusal surfaces");
+        assert_eq!(
+            QueryCatalogError::find(&err),
+            Some(BifrostError::QueryTenantInvariant)
+        );
+        assert_eq!(
+            recorder
+                .violations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            1,
+            "tenant refusal must audit once"
+        );
+        drop(exec4);
+        drop(admitted4);
+        assert_eq!(lanes.free(), total_lanes);
+        assert_eq!(handle.worker().live().expect("live").graphs, 0);
+
+        // 5. Cancellation control: cancelling and dropping a pending
+        //    DistributedExec stream releases lanes and graph ownership cleanly.
+        let started5 = Arc::new(tokio::sync::Notify::new());
+        let produced5 = Arc::new(tokio::sync::Notify::new());
+        let pending_probe: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
+            schema,
+            props,
+            mode: ControlledMode::Pending,
+            started: Arc::clone(&started5),
+            produced: Arc::clone(&produced5),
+        });
+        let dist_pending: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(pending_probe));
+        let (exec5, admitted5) = start_analytical(dist_pending, false).await;
+        started5.notified().await;
+        admitted5.cancellation.cancel();
+        drop(exec5);
+        drop(admitted5);
+        assert_eq!(lanes.free(), total_lanes);
+        assert_eq!(handle.worker().live().expect("live").graphs, 0);
     }
 
     /// Interactive audits one local node; Analytical audits its whole frozen

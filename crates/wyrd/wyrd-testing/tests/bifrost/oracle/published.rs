@@ -2637,21 +2637,76 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
         &[1, 2, 3, 11, 12, 13, 21, 22, 23],
     )?;
     captures_released(&cluster, "published after validation").await?;
+
+    // 4. Cross-shard transition: two Scribes hold live rows, then one shard
+    //    publishes while the other remains live.
+    let second_writer_node = cluster.server(2).ok_or("missing node 2")?;
+    let second_writer = client(second_writer_node, "source-transitions-writer-2").await?;
+    crate::distributed::append_live_row(&writer, &fqn, 31, None).await?;
+    crate::distributed::append_live_row(&second_writer, &fqn, 32, None).await?;
+    expect_exact(
+        "cross-shard live rows",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    captures_released(&cluster, "cross-shard live rows").await?;
+    writer_node.flush_bifrost().await?;
+    expect_exact(
+        "cross-shard partial publication",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    captures_released(&cluster, "cross-shard partial publication").await?;
+
+    // 5. Unrelated-table publication never refuses or evicts this table's cut.
+    let unrelated = unique_table("source_transitions_unrelated");
+    let unrelated_fqn = format!("bifrost.bifrost.{unrelated}");
+    register_table(writer_node, tenant, &unrelated).await?;
+    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
+        loop {
+            vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+            query_ids(&reader, &fqn, None).await?;
+            if vala_bifrost_redux::catalog::reset_cut_reads_for_test() == 0 {
+                return Ok::<_, JourneyError>(());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "unrelated publication: cut never warmed")??;
+    crate::distributed::append_live_row(&writer, &unrelated_fqn, 999, None).await?;
+    writer_node.flush_bifrost().await?;
+    vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    expect_exact(
+        "unrelated-table publication",
+        query_ids(&reader, &fqn, None).await?,
+        &[1, 2, 3, 11, 12, 13, 21, 22, 23, 31, 32],
+    )?;
+    let unrelated_cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
+    if unrelated_cut_reads != 0 {
+        return Err(format!(
+            "unrelated-table publication evicted or reread the queried table's cut: {unrelated_cut_reads}"
+        )
+        .into());
+    }
+    captures_released(&cluster, "unrelated-table publication").await?;
     cluster.shutdown().await?;
     Ok(())
 }
 
 /// Every statement selects its own sources on a TLS node, warm template or not.
 ///
-/// One mixed node with peer TLS owns the Scribe and the Oracle. Published rows
-/// warm the persisted physical template; then:
+/// Two mixed nodes with peer TLS run together (`node 0` owns the queried
+/// Oracle and a co-located Scribe; `node 1` owns a remote Scribe). A bulk-only
+/// starting cut (with zero prior Scribe generations) warms the persisted
+/// physical template; then:
 ///
-/// - one small row is acknowledged and stays writable, and the next query
-///   captures this node's Scribe through the trusted in-process handle (peer
-///   TLS does not divert its own participant onto the transport), returns the
-///   row, and replans instead of restoring the persisted-only template;
-/// - the row is published while a query holds its pinned cut, so its capture
-///   is empty yet reports a newer publication revision: the Oracle evicts the
+/// - the first Scribe appends ever land on both `node 0` (local) and `node 1`
+///   (remote), and the next query on `node 0` captures its local Scribe
+///   through the trusted in-process handle AND `node 1` over authenticated
+///   peer transport in the same TLS statement, returning every row and
+///   replanning instead of restoring the persisted-only template;
+/// - both nodes flush while a query holds its pinned cut, so its captures
+///   are empty yet report a newer publication revision: the Oracle evicts the
 ///   cut, repins once, and returns every identity exactly once.
 ///
 /// Every capture is released when its query ends.
@@ -2659,7 +2714,8 @@ async fn prove_source_transitions() -> Result<(), JourneyError> {
 /// # Panics
 ///
 /// Panics when a statement omits or repeats an identity, a co-located
-/// participant is not captured in-process, or a capture leaks.
+/// participant is not captured in-process, a remote participant is not
+/// captured over authenticated transport, or a capture leaks.
 #[tokio::test]
 #[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
 async fn tls_node_selects_local_sources_per_statement() {
@@ -2675,30 +2731,55 @@ async fn tls_node_selects_local_sources_per_statement() {
 /// Returns a cluster, client, ingest, flush, or query error, or an error
 /// naming the observation that differs.
 async fn prove_tls_local_selection() -> Result<(), JourneyError> {
-    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::one_mixed()).await?;
+    let cluster = WyrdTestCluster::start_spec(BifrostClusterSpec::for_targets(&[
+        ServerTarget::Combined,
+        ServerTarget::BifrostIngest,
+    ]))
+    .await?;
     let tenant = cluster.data_tenant_id();
     let table = unique_table("tls_local_selection");
     let fqn = format!("bifrost.bifrost.{table}");
     let node = cluster.server(0).ok_or("missing node 0")?;
+    let peer = cluster.server(1).ok_or("missing node 1")?;
     register_table(node, tenant, &table).await?;
     let caller = client(node, "tls-local-selection").await?;
+    let peer_writer = client(peer, "tls-local-selection-peer").await?;
+
+    // Seed a bulk-only starting cut before any Scribe generation exists.
+    let bulk_schema = journey_schema();
+    let bulk_batch = RecordBatch::try_new(
+        Arc::clone(&bulk_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(arrow::array::StringArray::from(vec!["one", "two", "three"])),
+            Arc::new(arrow::array::StringArray::from(vec![
+                unused_payload(1),
+                unused_payload(2),
+                unused_payload(3),
+            ])),
+        ],
+    )?;
+    let bifrost = wyrd_client::Bifrost::connect_with(
+        &caller,
+        wyrd_client::bifrost::BifrostOptions {
+            table: Some(wyrd_client::bifrost::TableConfig::from_arrow(
+                &fqn,
+                Arc::clone(&bulk_schema),
+            )?),
+            ..wyrd_client::bifrost::BifrostOptions::default()
+        },
+    )
+    .await?;
+    bifrost
+        .bulk_load(
+            &wyrd_spec::vala::api::BifrostTableName::new(fqn.clone()),
+            &bulk_schema,
+            futures_util::stream::iter([Ok::<_, std::io::Error>(bulk_batch)]),
+            wyrd_client::bifrost::BulkLoadOptions::default(),
+        )
+        .await?;
     cluster.refresh_oracle_snapshots().await?;
-    for id in 1..=3 {
-        crate::distributed::append_live_row(&caller, &fqn, id, None).await?;
-    }
-    node.flush_bifrost().await?;
-    tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
-        loop {
-            let (compacted, hot) = file_tier_counts(&cluster, tenant, &table).await?;
-            if compacted > 0 && hot == 0 {
-                break;
-            }
-            tokio::time::sleep(crate::distributed::SETTLEMENT_INTERVAL).await;
-        }
-        Ok::<_, JourneyError>(())
-    })
-    .await
-    .map_err(|_| "the published file was never promoted")??;
+
     tokio::time::timeout(SOURCE_TRANSITION_BOUND, async {
         vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
         loop {
@@ -2715,16 +2796,35 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
     .await
     .map_err(|_| "the persisted physical template was never restored")??;
 
-    // 1. A first small acknowledged row is read on the warm path.
+    // 1. First Scribe appends ever (local on node 0 + remote on node 1) are
+    //    both read on the warm path in the same TLS statement.
+    let peer_footers_before = peer
+        .state()
+        .bifrost_ingest()
+        .ok_or("node 1 composes no Scribe")?
+        .fragment_inspection()
+        .1;
     wyrd_server::oracle::reset_local_tail_captures_for_test();
     crate::distributed::append_live_row(&caller, &fqn, 4, None).await?;
+    crate::distributed::append_live_row(&peer_writer, &fqn, 5, None).await?;
     expect_exact(
         "first small acknowledged row",
         query_ids(&caller, &fqn, None).await?,
-        &[1, 2, 3, 4],
+        &[1, 2, 3, 4, 5],
     )?;
     if wyrd_server::oracle::reset_local_tail_captures_for_test() == 0 {
         return Err("the co-located Scribe was not captured in-process under TLS".into());
+    }
+    let peer_footers_after = peer
+        .state()
+        .bifrost_ingest()
+        .ok_or("node 1 composes no Scribe")?
+        .fragment_inspection()
+        .1;
+    if peer_footers_after <= peer_footers_before {
+        return Err(
+            "the remote Scribe was not captured over authenticated peer transport under TLS".into(),
+        );
     }
     captures_released(&cluster, "first small acknowledged row").await?;
 
@@ -2761,13 +2861,14 @@ async fn prove_tls_local_selection() -> Result<(), JourneyError> {
         .await
         .map_err(|_| "the query never reached its post-pin hold")?;
         node.flush_bifrost().await?;
+        peer.flush_bifrost().await?;
         pause.release();
         Ok::<_, JourneyError>(())
     };
     let (ids, published) = tokio::join!(held, publish);
     engine.bind_preparation_pause_for_test(None)?;
     published?;
-    expect_exact("empty newer capture", ids?, &[1, 2, 3, 4])?;
+    expect_exact("empty newer capture", ids?, &[1, 2, 3, 4, 5])?;
     let cut_reads = vala_bifrost_redux::catalog::reset_cut_reads_for_test();
     if cut_reads != 1 {
         return Err(format!(

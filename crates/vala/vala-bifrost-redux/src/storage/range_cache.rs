@@ -4936,18 +4936,27 @@ pub(crate) mod tests {
         let second = onpair_cache
             .get_or_decode_varbinview(&arr_a2, &mut ctx)
             .expect("second decode");
+        let flat_first = first
+            .flat_dict
+            .as_ref()
+            .expect("first lookup must borrow from ImmutableFileCache FlatDict");
+        let flat_second = second
+            .flat_dict
+            .as_ref()
+            .expect("second lookup must borrow from ImmutableFileCache FlatDict");
         assert!(
-            Arc::ptr_eq(&first, &second),
-            "second lookup must hit DecodedOnPairCache via stable SegmentIdentity"
+            Arc::ptr_eq(flat_first, flat_second),
+            "second lookup must hit ImmutableFileCache FlatDict via stable SegmentIdentity without duplicate legacy ownership"
         );
         let flat = file_cache
             .get_flat_dict(&FlatDictKey {
                 tenant_id: tenant_a,
                 object,
-                col_id: 0,
+                col_id: 7,
                 dict_slice_id: 7,
             })
             .expect("ImmutableFileCache flat_dicts must be populated");
+        assert!(Arc::ptr_eq(flat_first, &flat));
         assert_eq!(flat.value().get_bytes(0), Some(b"alpha".as_slice()));
         assert_eq!(flat.value().get_bytes(1), Some(b"beta".as_slice()));
         assert!(
@@ -4955,7 +4964,7 @@ pub(crate) mod tests {
                 .get_flat_dict(&FlatDictKey {
                     tenant_id: tenant_b,
                     object,
-                    col_id: 0,
+                    col_id: 7,
                     dict_slice_id: 7,
                 })
                 .is_none(),

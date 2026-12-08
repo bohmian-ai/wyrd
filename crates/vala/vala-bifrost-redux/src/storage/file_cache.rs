@@ -895,6 +895,139 @@ struct ShardedLru<K, V> {
     hasher_builder: std::collections::hash_map::RandomState,
     /// Cache telemetry counters.
     stats: CacheStats,
+    /// Optional test-only hook pausing the single-flight leader after entering
+    /// `in_flight` and signalling waiter arrival without sleeping.
+    #[cfg(test)]
+    flight_pause: Mutex<Option<Arc<TestFlightPause>>>,
+    /// Optional test-only per-shard cap override (`usize::MAX` means inactive).
+    #[cfg(test)]
+    shard_cap_override_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// Deterministic test-only synchronization fixture pausing a single-flight
+/// leader inside `ImmutableFileCache` and observing waiter entry.
+#[cfg(test)]
+pub(crate) struct TestFlightPause {
+    /// Notified when the first leader enters the paused build window.
+    leader_entered: Notify,
+    /// Async release signal for async leaders.
+    release_async: Notify,
+    /// Sync release condition variable for blocking leaders.
+    release_sync: Condvar,
+    /// Release flag guarded by `release_mutex`.
+    release_flag: Mutex<bool>,
+    /// Notified when any follower enters a wait on an in-flight slot.
+    waiter_entered: Notify,
+    /// Total waiters that have entered a wait on an in-flight slot.
+    waiters: std::sync::atomic::AtomicUsize,
+    /// Whether the leader pause has already been claimed by one leader.
+    leader_claimed: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+impl TestFlightPause {
+    /// Creates a new armed pause fixture.
+    #[must_use]
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            leader_entered: Notify::new(),
+            release_async: Notify::new(),
+            release_sync: Condvar::new(),
+            release_flag: Mutex::new(false),
+            waiter_entered: Notify::new(),
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            leader_claimed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Blocks a synchronous leader until [`Self::release`] is called.
+    fn pause_leader_sync(&self) {
+        if self
+            .leader_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.leader_entered.notify_waiters();
+        let mut released = self
+            .release_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*released {
+            released = self
+                .release_sync
+                .wait(released)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Suspends an async leader until [`Self::release`] is called.
+    async fn pause_leader_async(&self) {
+        if self
+            .leader_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        self.leader_entered.notify_waiters();
+        loop {
+            let notified = self.release_async.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if *self
+                .release_flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until the leader has entered its paused window.
+    pub(crate) async fn wait_leader_entered(&self) {
+        loop {
+            let notified = self.leader_entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.leader_claimed.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Records a follower entering a single-flight wait.
+    fn record_waiter(&self) {
+        self.waiters.fetch_add(1, Ordering::AcqRel);
+        self.waiter_entered.notify_waiters();
+    }
+
+    /// Waits until at least `target` followers have entered single-flight waits.
+    pub(crate) async fn wait_for_waiters(&self, target: usize) {
+        loop {
+            let notified = self.waiter_entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.waiters.load(Ordering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Releases the paused leader.
+    pub(crate) fn release(&self) {
+        *self
+            .release_flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.release_sync.notify_all();
+        self.release_async.notify_waiters();
+    }
 }
 
 impl<K: Eq + Hash + Clone, V> std::fmt::Debug for ShardedLru<K, V> {
@@ -928,7 +1061,48 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             resources,
             hasher_builder: std::collections::hash_map::RandomState::new(),
             stats: CacheStats::default(),
+            #[cfg(test)]
+            flight_pause: Mutex::new(None),
+            #[cfg(test)]
+            shard_cap_override_bytes: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }
+    }
+
+    /// Returns the active per-shard cap, respecting any test-only override.
+    fn effective_shard_cap_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            let override_bytes = self.shard_cap_override_bytes.load(Ordering::Acquire);
+            if override_bytes != usize::MAX {
+                return override_bytes;
+            }
+        }
+        self.shard_cap_bytes
+    }
+
+    /// Overrides the per-shard capacity ceiling for tests (`None` restores normal cap).
+    #[cfg(test)]
+    fn set_shard_cap_bytes_for_test(&self, cap: Option<usize>) {
+        self.shard_cap_override_bytes
+            .store(cap.unwrap_or(usize::MAX), Ordering::Release);
+    }
+
+    /// Installs or clears the test-only [`TestFlightPause`] hook.
+    #[cfg(test)]
+    fn set_flight_pause(&self, hook: Option<Arc<TestFlightPause>>) {
+        *self
+            .flight_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Returns the currently installed test-only [`TestFlightPause`] hook.
+    #[cfg(test)]
+    fn flight_pause(&self) -> Option<Arc<TestFlightPause>> {
+        self.flight_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Selects the shard index for `key`.
@@ -987,7 +1161,8 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
         bytes: usize,
         guard: &mut InFlightGuard<'_, K, V>,
     ) -> ReserveOutcome {
-        if self.shard_cap_bytes == 0 || bytes > self.shard_cap_bytes {
+        let cap = self.effective_shard_cap_bytes();
+        if cap == 0 || bytes > cap {
             return ReserveOutcome::Refused;
         }
         // 1. Evict cold entries if needed and atomically claim `in_flight_bytes`
@@ -1003,7 +1178,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 .resident_bytes
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(bytes)
-                > self.shard_cap_bytes
+                > cap
                 && evictions < MAX_EVICTIONS_PER_ADMIT
             {
                 let Some(evicted) = state.pop_coldest() else {
@@ -1016,7 +1191,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 .resident_bytes
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(bytes)
-                > self.shard_cap_bytes
+                > cap
             {
                 drop(state);
                 drop(evicted_batch);
@@ -1055,8 +1230,9 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
         value: V,
         mut guard: InFlightGuard<'_, K, V>,
     ) -> CacheOutcome<V> {
+        let cap = self.effective_shard_cap_bytes();
         let actual_bytes = value.retained_bytes().max(1);
-        if self.shard_cap_bytes == 0 || actual_bytes > self.shard_cap_bytes {
+        if cap == 0 || actual_bytes > cap {
             drop(reservation);
             self.stats.refusals.fetch_add(1, Ordering::Relaxed);
             drop(guard);
@@ -1106,7 +1282,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 .saturating_sub(existing_bytes)
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(actual_bytes)
-                > self.shard_cap_bytes
+                > cap
                 && evictions < MAX_EVICTIONS_PER_ADMIT
             {
                 let Some(evicted) = state.pop_coldest() else {
@@ -1124,7 +1300,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 .saturating_sub(existing_bytes_after)
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(actual_bytes)
-                > self.shard_cap_bytes
+                > cap
             {
                 None
             } else {
@@ -1213,6 +1389,10 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             };
             if let Some(slot) = wait_slot {
                 self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some(hook) = self.flight_pause() {
+                    hook.record_waiter();
+                }
                 match slot.wait_sync(cancel) {
                     SingleFlightWaitOutcome::Cached(entry) => {
                         return Ok(CacheOutcome::Cached(entry));
@@ -1238,6 +1418,10 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             return Ok(CacheOutcome::Uncached(value));
         };
 
+        #[cfg(test)]
+        if let Some(hook) = self.flight_pause() {
+            hook.pause_leader_sync();
+        }
         let value = build().map_err(CacheAdmissionError::Build)?;
         Ok(self.commit_entry(idx, key, charge, reservation, value, guard))
     }
@@ -1292,6 +1476,10 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             };
             if let Some(slot) = wait_slot {
                 self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some(hook) = self.flight_pause() {
+                    hook.record_waiter();
+                }
                 match slot.wait_async(cancel).await {
                     SingleFlightWaitOutcome::Cached(entry) => {
                         return Ok(CacheOutcome::Cached(entry));
@@ -1315,6 +1503,10 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             return Ok(CacheOutcome::Uncached(value));
         };
 
+        #[cfg(test)]
+        if let Some(hook) = self.flight_pause() {
+            hook.pause_leader_async().await;
+        }
         let value = build().await.map_err(CacheAdmissionError::Build)?;
         Ok(self.commit_entry(idx, key, charge, reservation, value, guard))
     }
@@ -1710,6 +1902,52 @@ impl ImmutableFileCache {
         self.flat_dicts.clear();
         self.dict_filters.clear();
         self.conditions.clear();
+    }
+
+    /// Installs a test-only [`TestFlightPause`] hook on `unwrapped_segments`.
+    #[cfg(test)]
+    pub(crate) fn set_unwrapped_segment_pause(&self, hook: Option<Arc<TestFlightPause>>) {
+        self.unwrapped_segments.set_flight_pause(hook);
+    }
+
+    /// Installs a test-only [`TestFlightPause`] hook on `prepared_indexes`.
+    #[cfg(test)]
+    pub(crate) fn set_prepared_index_pause(&self, hook: Option<Arc<TestFlightPause>>) {
+        self.prepared_indexes.set_flight_pause(hook);
+    }
+
+    /// Installs a test-only [`TestFlightPause`] hook on `flat_dicts`.
+    #[cfg(test)]
+    pub(crate) fn set_flat_dict_pause(&self, hook: Option<Arc<TestFlightPause>>) {
+        self.flat_dicts.set_flight_pause(hook);
+    }
+
+    /// Returns `(resident_bytes, in_flight_bytes)` accounted in
+    /// `unwrapped_segments` for test assertions.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn unwrapped_segments_accounted_bytes(&self) -> (usize, usize) {
+        self.unwrapped_segments.accounted_bytes()
+    }
+
+    /// Returns `(resident_bytes, in_flight_bytes)` accounted in `flat_dicts` for
+    /// test assertions.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn flat_dicts_accounted_bytes(&self) -> (usize, usize) {
+        self.flat_dicts.accounted_bytes()
+    }
+
+    /// Overrides the `unwrapped_segments` per-shard capacity ceiling for tests.
+    #[cfg(test)]
+    pub(crate) fn set_unwrapped_segments_cap_for_test(&self, cap: Option<usize>) {
+        self.unwrapped_segments.set_shard_cap_bytes_for_test(cap);
+    }
+
+    /// Overrides the `flat_dicts` per-shard capacity ceiling for tests.
+    #[cfg(test)]
+    pub(crate) fn set_flat_dicts_cap_for_test(&self, cap: Option<usize>) {
+        self.flat_dicts.set_shard_cap_bytes_for_test(cap);
     }
 }
 

@@ -23,6 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BulkIngestConfig, BulkIngestError};
 
+/// Registry mapping allocation base address to `(end_addr, weak_owner)` for
+/// currently live governed backing allocations.
+type LiveAllocationRegistry = Mutex<BTreeMap<usize, (usize, Weak<ChargedAllocation>)>>;
+
 /// Process-wide weak registry of currently live governed backing allocations,
 /// keyed by allocation base address `base -> (end_addr, Weak<ChargedAllocation>)`.
 ///
@@ -30,9 +34,8 @@ use super::{BulkIngestConfig, BulkIngestError};
 /// the owning [`ChargedBufferOwner`] drops its underlying Arrow [`Buffer`],
 /// preventing allocator address-reuse races while allowing zero-copy slices,
 /// aliases, and transforms to reuse the existing charge without duplicating it.
-static LIVE_GOVERNED_ALLOCATIONS: LazyLock<
-    Mutex<BTreeMap<usize, (usize, Weak<ChargedAllocation>)>>,
-> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+static LIVE_GOVERNED_ALLOCATIONS: LazyLock<LiveAllocationRegistry> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 /// One shared [`MemoryPool`] reservation bound to a single immutable backing
 /// allocation.
@@ -1682,7 +1685,7 @@ mod tests {
             Field::new("payload", DataType::Utf8, false),
         ]));
         let n = 1_000_usize;
-        let ids: Vec<i64> = (0..n as i64).collect();
+        let ids: Vec<i64> = (0..i64::try_from(n).expect("n fits i64")).collect();
         let payloads: Vec<String> = (0..n)
             .map(|i| format!("row-{i:04}-{}", "z".repeat(256)))
             .collect();
@@ -1753,7 +1756,7 @@ mod tests {
             Field::new("payload", DataType::Utf8, false),
         ]));
         let n = 512_usize;
-        let ids: Vec<i64> = (0..n as i64).collect();
+        let ids: Vec<i64> = (0..i64::try_from(n).expect("n fits i64")).collect();
         let payloads: Vec<String> = (0..n)
             .map(|i| format!("vtx-{i:04}-{}", "v".repeat(256)))
             .collect();

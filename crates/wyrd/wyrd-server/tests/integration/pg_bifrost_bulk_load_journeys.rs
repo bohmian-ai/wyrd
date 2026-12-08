@@ -2040,7 +2040,8 @@ async fn bulk_load_fault_injected_landed_unacked_and_indeterminate_commit_journe
 /// Panics if any `.vortex` file fails to decode, is empty, is physically out
 /// of order, or overlaps a sibling file's `[min_key, max_key]` range.
 fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
-    let mut file_ranges: Vec<((i64, i64), (i64, i64), PathBuf)> = Vec::with_capacity(paths.len());
+    type KeyPair = (i64, i64);
+    let mut file_ranges: Vec<(KeyPair, KeyPair, PathBuf)> = Vec::with_capacity(paths.len());
     let mut total_rows: u64 = 0;
 
     for path in paths {
@@ -2235,24 +2236,25 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
     // Equal-key runs `(10, 1)`, `(20, 2)`, `(30, 3)` span across consecutive
     // batches so file rolling must advance past each equal-key run without
     // splitting it across sibling files.
-    let mut sorted_batches = Vec::new();
-    sorted_batches.push(make_keyed_batch(&vec![(10, 1); 400], "s0"));
-    sorted_batches.push(make_keyed_batch(&vec![(10, 1); 400], "s1"));
-    sorted_batches.push(make_keyed_batch(
-        &[&vec![(10, 1); 200][..], &vec![(20, 2); 200][..]].concat(),
-        "s2",
-    ));
-    sorted_batches.push(make_keyed_batch(&vec![(20, 2); 400], "s3"));
-    sorted_batches.push(make_keyed_batch(
-        &[&vec![(20, 2); 200][..], &vec![(30, 3); 200][..]].concat(),
-        "s4",
-    ));
-    sorted_batches.push(make_keyed_batch(&vec![(30, 3); 400], "s5"));
-    sorted_batches.push(make_keyed_batch(
-        &[&vec![(30, 3); 200][..], &vec![(40, 4); 200][..]].concat(),
-        "s6",
-    ));
-    sorted_batches.push(make_keyed_batch(&vec![(50, 5); 400], "s7"));
+    let sorted_batches = vec![
+        make_keyed_batch(&vec![(10, 1); 400], "s0"),
+        make_keyed_batch(&vec![(10, 1); 400], "s1"),
+        make_keyed_batch(
+            &[&vec![(10, 1); 200][..], &vec![(20, 2); 200][..]].concat(),
+            "s2",
+        ),
+        make_keyed_batch(&vec![(20, 2); 400], "s3"),
+        make_keyed_batch(
+            &[&vec![(20, 2); 200][..], &vec![(30, 3); 200][..]].concat(),
+            "s4",
+        ),
+        make_keyed_batch(&vec![(30, 3); 400], "s5"),
+        make_keyed_batch(
+            &[&vec![(30, 3); 200][..], &vec![(40, 4); 200][..]].concat(),
+            "s6",
+        ),
+        make_keyed_batch(&vec![(50, 5); 400], "s7"),
+    ];
 
     let op_sorted = Uuid::now_v7();
     let sorted_receipt = sorted_bifrost

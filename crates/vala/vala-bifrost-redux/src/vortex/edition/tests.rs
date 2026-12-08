@@ -752,7 +752,7 @@ async fn test_wyrd_2026_12_0_v1_v2_front_coded_dict_parity_and_sum_i128() -> Vor
             v2_out.len(),
             "{name}: V1 vs V2 row count mismatch"
         );
-        assert!(v1_out.len() > 0, "{name}: expected non-empty result");
+        assert!(!v1_out.is_empty(), "{name}: expected non-empty result");
         for field in ["wyrd_ingested_at", "big_id", "url"] {
             let v1_col = v1_out.clone().apply(&get_item(field, root()))?;
             let v2_col = v2_out.clone().apply(&get_item(field, root()))?;
@@ -835,7 +835,8 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         Field::new("num_col", DataType::UInt32, false),
         Field::new("int_col", DataType::Int64, false),
     ]));
-    let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000_000_000 + i).collect();
+    let n_i64 = i64::try_from(n).expect("n fits i64");
+    let ts: Vec<i64> = (0..n_i64).map(|i| 1_700_000_000_000_000 + i).collect();
     let small_dict: Vec<String> = (0..n).map(|i| format!("tag-{}", i % 4)).collect();
     let exact_65_dict: Vec<String> = (0..n)
         .map(|i| {
@@ -855,8 +856,9 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
             }
         })
         .collect();
-    let nums: Vec<u32> = (0..n as u32).collect();
-    let ints: Vec<i64> = (0..n as i64).collect();
+    let n_u32 = u32::try_from(n).expect("n fits u32");
+    let nums: Vec<u32> = (0..n_u32).collect();
+    let ints: Vec<i64> = (0..n_i64).collect();
 
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -892,20 +894,6 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         .include_metadata()
         .open_buffer(ByteBuffer::from(raw_bytes))?;
     let root_children = file.footer().layout().children()?;
-
-    fn find_dict_layout(
-        layout: &vortex::layout::LayoutRef,
-    ) -> VortexResult<Option<vortex::layout::LayoutRef>> {
-        if layout.is::<Dict>() {
-            return Ok(Some(layout.clone()));
-        }
-        for child in layout.children()? {
-            if let Some(found) = find_dict_layout(&child)? {
-                return Ok(Some(found));
-            }
-        }
-        Ok(None)
-    }
 
     // small_dict (col 1): MUST be sorted front-coded DictLayout with logical U32 codes!
     let small_dict_layout =
@@ -954,4 +942,19 @@ async fn test_wyrd_2026_12_0_s2_u32_fastlanes_dict_threshold_and_numeric_10pct_g
         assert_arrays_eq(&v1_col, &v2_col, &mut exec_ctx);
     }
     Ok(())
+}
+
+/// Recursively finds the first `Dict` layout node in a column layout tree.
+fn find_dict_layout(
+    layout: &vortex::layout::LayoutRef,
+) -> VortexResult<Option<vortex::layout::LayoutRef>> {
+    if layout.is::<vortex::layout::layouts::dict::Dict>() {
+        return Ok(Some(layout.clone()));
+    }
+    for child in layout.children()? {
+        if let Some(found) = find_dict_layout(&child)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }

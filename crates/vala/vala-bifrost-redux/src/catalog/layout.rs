@@ -538,11 +538,26 @@ pub const FORGE_DATA_MARKER: &str = "/data/forge/";
 /// Returned as `{table_location}/data/forge` with any trailing slash on the
 /// table location removed; cleanup scans it across every version.
 #[must_use]
+/// Builds the Forge data root `{table_location}/data/forge` without a trailing slash.
 pub fn forge_data_root(table_location: &str) -> String {
     format!(
         "{}{}",
         table_location.trim_end_matches('/'),
         FORGE_DATA_MARKER.trim_end_matches('/')
+    )
+}
+
+/// Canonical path segment marking BulkIngest data outputs inside a table root.
+pub const BULK_DATA_MARKER: &str = "/data/bulk/";
+
+/// Builds the BulkIngest data root `{table_location}/data/bulk` without a
+/// trailing slash.
+#[must_use]
+pub fn bulk_data_root(table_location: &str) -> String {
+    format!(
+        "{}{}",
+        table_location.trim_end_matches('/'),
+        BULK_DATA_MARKER.trim_end_matches('/')
     )
 }
 

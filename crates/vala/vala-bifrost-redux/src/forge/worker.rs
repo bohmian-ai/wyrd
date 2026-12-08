@@ -4086,11 +4086,14 @@ impl ForgeWorker {
                 .plan
                 .orphan_cleanup_prefix(true)
                 .map_err(ForgeError::Sql)?;
-            let owned = super::orphan_gc::forge_data_prefix(&binding);
-            if prefix != owned {
+            let owned_forge = super::orphan_gc::forge_data_prefix(&binding);
+            let owned_bulk = super::orphan_gc::bulk_data_prefix(&binding);
+            let allowed = prefix == owned_forge
+                || (self.forge.core.config.enable_bulk_orphan_gc && prefix == owned_bulk);
+            if !allowed {
                 return Err(ForgeError::Invariant {
                     detail: format!(
-                        "orphan cleanup plan prefix {prefix} is not this task's table Forge root {owned}"
+                        "orphan cleanup plan prefix {prefix} is not an enabled table orphan root ({owned_forge} or {owned_bulk})"
                     ),
                 });
             }
@@ -7678,16 +7681,24 @@ impl ForgeWorker {
             .plan
             .orphan_cleanup_prefix(true)
             .map_err(ForgeError::Sql)?;
-        let expected = catalog_path_to_object_key(
+        let expected_forge = catalog_path_to_object_key(
             table.metadata().location(),
             binding,
             &self.forge.core.warehouse,
             &forge_data_root(table.metadata().location()),
         )?;
-        if prefix != expected {
+        let expected_bulk = catalog_path_to_object_key(
+            table.metadata().location(),
+            binding,
+            &self.forge.core.warehouse,
+            &crate::catalog::layout::bulk_data_root(table.metadata().location()),
+        )?;
+        let allowed = prefix == expected_forge
+            || (self.forge.core.config.enable_bulk_orphan_gc && prefix == expected_bulk);
+        if !allowed {
             return Err(ForgeError::Invariant {
                 detail: format!(
-                    "orphan cleanup plan prefix {prefix} is not this table's Forge root {expected}"
+                    "orphan cleanup plan prefix {prefix} is not an enabled table orphan root ({expected_forge} or {expected_bulk})"
                 ),
             });
         }
@@ -7715,6 +7726,7 @@ impl ForgeWorker {
                     now: self.forge.core.clock.now()?,
                     age_cutoff_ms: Some(payload.age_cutoff_ms),
                     start_after: start_after.as_deref(),
+                    scan_prefix: Some(prefix),
                     task_id: Some(claim.task_id),
                 },
                 stop,

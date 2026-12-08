@@ -39,6 +39,10 @@ pub(crate) const PROP_BULK_FILES_WRITTEN: &str = "wyrd.bulk_files_written";
 /// Snapshot summary property recording total encoded bytes written by the bulk load.
 pub(crate) const PROP_BULK_BYTES_WRITTEN: &str = "wyrd.bulk_bytes_written";
 
+/// Error message marker used by [`BifrostAtomicCommitCatalog`] to distinguish
+/// a PostgreSQL-enforced publication-deadline expiry from an ambiguous error.
+const BULK_PUBLICATION_EXPIRED_MARKER: &str = "bulk_publication_deadline_expired";
+
 /// Bounded backoff schedule between definite CAS conflict retries.
 const CAS_RETRY_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(50),
@@ -85,6 +89,9 @@ pub(crate) struct BulkCommitParams<'a> {
     pub(crate) max_retries: usize,
     /// Timeout applied to each individual `commit_once` call.
     pub(crate) commit_timeout: Duration,
+    /// Optional monotonic local deadline matching the admitted PostgreSQL
+    /// publication lifetime; stops retries early without renewing the deadline.
+    pub(crate) monotonic_deadline: Option<tokio::time::Instant>,
 }
 
 /// [`Catalog`] adapter for bulk-load commits that atomically fences both
@@ -108,6 +115,8 @@ pub(crate) struct BifrostAtomicCommitCatalog {
     pinned_table_uuid: Uuid,
     /// Table definition version pinned at admission.
     pinned_table_version: TableVersion,
+    /// PostgreSQL-derived publication deadline fixed once at admission (OC-2).
+    publication_deadline: chrono::DateTime<chrono::Utc>,
     /// Exact table snapshot inspected before the current commit attempt.
     last_loaded: std::sync::Mutex<Table>,
 }
@@ -124,7 +133,8 @@ impl std::fmt::Debug for BifrostAtomicCommitCatalog {
 }
 
 impl BifrostAtomicCommitCatalog {
-    /// Creates an atomic commit catalog seeded with `initial_table`.
+    /// Creates an atomic commit catalog seeded with `initial_table` and fixed
+    /// `publication_deadline`.
     #[must_use]
     pub(crate) fn new(
         catalog: Arc<BifrostCatalog>,
@@ -133,6 +143,7 @@ impl BifrostAtomicCommitCatalog {
         initial_table: Table,
         pinned_table_uuid: Uuid,
         pinned_table_version: TableVersion,
+        publication_deadline: chrono::DateTime<chrono::Utc>,
     ) -> Self {
         Self {
             catalog,
@@ -140,6 +151,7 @@ impl BifrostAtomicCommitCatalog {
             binding,
             pinned_table_uuid,
             pinned_table_version,
+            publication_deadline,
             last_loaded: std::sync::Mutex::new(initial_table),
         }
     }
@@ -241,13 +253,16 @@ impl Catalog for BifrostAtomicCommitCatalog {
         let ident = commit.identifier().clone();
         let staged_table = commit.apply(expected)?;
 
-        let swapped = self
+        let outcome = self
             .catalog
             .publish_pinned_snapshot(
                 self.tenant,
                 &self.binding,
-                self.pinned_table_uuid,
-                self.pinned_table_version,
+                (
+                    self.pinned_table_uuid,
+                    self.pinned_table_version,
+                    Some(self.publication_deadline),
+                ),
                 &expected_location,
                 &staged_table,
             )
@@ -261,12 +276,21 @@ impl Catalog for BifrostAtomicCommitCatalog {
                 .with_retryable(true),
             })?;
 
-        if !swapped {
-            return Err(iceberg::Error::new(
-                iceberg::ErrorKind::CatalogCommitConflicts,
-                format!("atomic metadata/version CAS conflicted for {ident}"),
-            )
-            .with_retryable(true));
+        match outcome {
+            vala_sql::queries::olap_catalog::PublishSnapshotOutcome::Published => {}
+            vala_sql::queries::olap_catalog::PublishSnapshotOutcome::Conflict => {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::CatalogCommitConflicts,
+                    format!("atomic metadata/version CAS conflicted for {ident}"),
+                )
+                .with_retryable(true));
+            }
+            vala_sql::queries::olap_catalog::PublishSnapshotOutcome::Expired => {
+                return Err(iceberg::Error::new(
+                    iceberg::ErrorKind::PreconditionFailed,
+                    format!("{BULK_PUBLICATION_EXPIRED_MARKER} for {ident}"),
+                ));
+            }
         }
 
         if let Ok(mut guard) = self.last_loaded.lock() {
@@ -491,6 +515,13 @@ pub(crate) async fn commit_bulk_load(
     let mut attempt = 0usize;
 
     loop {
+        if let Some(deadline) = params.monotonic_deadline
+            && tokio::time::Instant::now() >= deadline
+        {
+            return Err(BulkIngestError::Timeout {
+                detail: format!("bulk load publication lifetime expired before commit on {fqn}"),
+            });
+        }
         let tx = Transaction::new(&current_table);
         let action = tx
             .fast_append()
@@ -554,6 +585,16 @@ pub(crate) async fn commit_bulk_load(
                     files_written,
                     bytes_written: params.bytes_written,
                 }));
+            }
+            Ok(Err(error))
+                if error.kind() == iceberg::ErrorKind::PreconditionFailed
+                    && error.message().contains(BULK_PUBLICATION_EXPIRED_MARKER) =>
+            {
+                return Err(BulkIngestError::Timeout {
+                    detail: format!(
+                        "bulk load publication deadline expired at catalog commit on {fqn}"
+                    ),
+                });
             }
             Ok(Err(error)) if error.kind() == iceberg::ErrorKind::CatalogCommitConflicts => {
                 // Definite CAS conflict: our commit did NOT land. Refresh the
@@ -1100,6 +1141,7 @@ mod tests {
             bytes_written: 4096,
             max_retries: 3,
             commit_timeout: Duration::from_secs(5),
+            monotonic_deadline: None,
         })
         .await
         .expect("reconciliation must recover committed receipt");
@@ -1153,6 +1195,7 @@ mod tests {
             bytes_written: 4096,
             max_retries: 3,
             commit_timeout: Duration::from_secs(5),
+            monotonic_deadline: None,
         })
         .await
         .expect_err("unresolvable ambiguous error must return CommitIndeterminate");
@@ -1222,6 +1265,7 @@ mod tests {
             bytes_written: 4096,
             max_retries: 3,
             commit_timeout: Duration::from_secs(5),
+            monotonic_deadline: None,
         })
         .await
         .expect_err("concurrent definition edit must fail with TableVersionConflict");

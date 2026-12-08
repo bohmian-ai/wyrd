@@ -629,6 +629,13 @@ mod tests {
         };
         use wyrd_spec::vala::error::BifrostError;
 
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
         let make_schema = || {
             Ok(QueryStreamFrame::Schema(QuerySchemaFrame {
                 schema_fingerprint: "fp-s10".to_owned(),
@@ -765,12 +772,6 @@ mod tests {
             let gate_wait = Arc::clone(&gate);
             let dropped = Arc::new(AtomicBool::new(false));
             let dropped_flag = Arc::clone(&dropped);
-            struct DropGuard(Arc<AtomicBool>);
-            impl Drop for DropGuard {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
-            }
             let pending = OracleQueryStream::test_new(
                 "fp-s10".to_owned(),
                 Box::pin(async_stream::stream! {

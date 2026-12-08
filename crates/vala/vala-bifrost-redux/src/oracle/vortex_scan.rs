@@ -4035,9 +4035,10 @@ pub(crate) mod tests {
             field_with_id("metric", DataType::Float64, true, 303),
             field_with_id("category", DataType::Utf8, false, 404),
         ]));
-        let ts: Vec<i64> = (0..n as i64).map(|i| 1_700_000_000_000_000 + i).collect();
+        let n_i64 = i64::try_from(n).expect("n fits i64");
+        let ts: Vec<i64> = (0..n_i64).map(|i| 1_700_000_000_000_000 + i).collect();
         // Each row is ~2e15 so 8,192 rows sum to ~1.6e19 > i64::MAX (~9.2e18).
-        let big_ids: Vec<i64> = (0..n as i64).map(|i| 2_000_000_000_000_000 + i).collect();
+        let big_ids: Vec<i64> = (0..n_i64).map(|i| 2_000_000_000_000_000 + i).collect();
         let metrics: Vec<Option<f64>> = (0..n)
             .map(|i| {
                 if i % 10 == 0 {

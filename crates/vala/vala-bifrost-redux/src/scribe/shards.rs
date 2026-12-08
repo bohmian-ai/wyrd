@@ -997,14 +997,6 @@ pub(crate) struct ScribeShardRuntime {
     shutdown_flush_completions: AtomicUsize,
 }
 
-impl ScribeShardRuntime {
-    /// Returns the number of accepted append commands currently in flight.
-    #[must_use]
-    pub(crate) fn pending_count(&self) -> usize {
-        self.pending.load(Ordering::Acquire)
-    }
-}
-
 /// Configuration supplied to [`ScribeShardRuntime::start`].
 ///
 /// All shard owners are started with this configuration. Committed generations

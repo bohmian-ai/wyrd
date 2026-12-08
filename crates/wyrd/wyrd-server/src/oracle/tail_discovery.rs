@@ -3,8 +3,10 @@
 //! Listing returns partition metadata and retains a query-bound capture on
 //! each Scribe, never rows. It trusts the mutually
 //! authenticated `wyrd-peer` channel alone; row-serving fragments additionally
-//! carry the receiver-validated typed peer context. A process-local node has
-//! no peer channel: its roster names only its own Scribe, listed in-process.
+//! carry the receiver-validated typed peer context. Each frozen participant is
+//! dispatched on its own: this process's Scribe at its frozen writer epoch is
+//! captured in-process, with or without peer TLS, and every other node over
+//! the authenticated peer channel.
 
 use std::collections::HashMap;
 #[cfg(feature = "test-support")]
@@ -39,6 +41,19 @@ static STALE_LISTINGS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(feature = "test-support")]
 static STALL_NEXT_LISTING: AtomicBool = AtomicBool::new(false);
 
+/// In-process captures of this node's own Scribe taken by discovery.
+///
+/// A journey reads it to prove a co-located participant was captured through
+/// the trusted local handle rather than the peer transport, under TLS too.
+#[cfg(feature = "test-support")]
+static LOCAL_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Resets and returns this process's in-process Scribe capture count.
+#[cfg(feature = "test-support")]
+pub fn reset_local_tail_captures_for_test() -> usize {
+    LOCAL_CAPTURES.swap(0, Ordering::SeqCst)
+}
+
 /// Arms the next `count` listings in this process to answer as stale.
 ///
 /// Each armed discovery returns [`TailReadError::StaleIdentity`] without
@@ -62,7 +77,8 @@ pub fn arm_tail_listing_stall_for_test() {
 pub struct RegistryTailStreamDiscovery {
     /// Shared Oracle/Scribe private-service trust material.
     tls: Option<BifrostPeerTls>,
-    /// Co-located Scribe live source, listed in-process when `tls` is absent.
+    /// Co-located Scribe live source, captured and released in-process for
+    /// the participant naming this node.
     local: Option<Arc<FetchLiveTailService>>,
     /// Reusable channel per Scribe node, keyed with the endpoint it dials.
     ///
@@ -77,9 +93,9 @@ pub struct RegistryTailStreamDiscovery {
 impl RegistryTailStreamDiscovery {
     /// Creates a resolver over the private mTLS peer trust.
     ///
-    /// `local` is this process's own Scribe live source. Without `tls` the
-    /// node serves no peer listener, so its own Scribe is listed in-process
-    /// and any other frozen Scribe is unreachable.
+    /// `local` is this process's own Scribe live source, always captured
+    /// in-process. Without `tls` the node has no peer channel, so any other
+    /// frozen Scribe fails with the typed missing-identity state error.
     #[must_use]
     pub fn new(tls: Option<BifrostPeerTls>, local: Option<Arc<FetchLiveTailService>>) -> Self {
         Self {
@@ -91,26 +107,21 @@ impl RegistryTailStreamDiscovery {
         }
     }
 
-    /// Returns the reusable channel for each frozen Scribe, in roster order.
-    ///
-    /// A cached channel is reused while its endpoint matches; otherwise a lazy
-    /// channel is built, so a connect failure surfaces on the listing RPC as
-    /// `Unavailable`. Nodes absent from `scribes` are evicted.
+    /// Drops cached channels of nodes absent from the frozen `scribes`.
     ///
     /// # Errors
-    /// Returns [`TailReadError::State`] when the peer identity is missing, an
-    /// endpoint is invalid, or the channel map lock is poisoned.
-    fn channels_for(
+    /// Returns [`TailReadError::State`] when the channel map lock is poisoned.
+    fn evict_absent_channels(
         &self,
         scribes: &[OracleQueryParticipant],
-    ) -> Result<Vec<Channel>, TailReadError> {
+    ) -> Result<(), TailReadError> {
         self.channels
             .lock()
             .map_err(|_| TailReadError::State {
                 detail: "tail channel map lock is poisoned".to_owned(),
             })?
             .retain(|node_id, _| scribes.iter().any(|scribe| scribe.node_id == *node_id));
-        self.cached_channels(scribes)
+        Ok(())
     }
 
     /// Returns the reusable channel for each named Scribe without evicting
@@ -174,35 +185,58 @@ impl RegistryTailStreamDiscovery {
             })
     }
 
-    /// Captures the frozen roster in-process under `scope` on a node with no
-    /// peer channel, returning each participant's capture in roster order.
+    /// Returns this process's Scribe when `scribe` names its node.
     ///
     /// # Errors
-    /// Returns [`TailReadError::State`] when the roster names a Scribe other
-    /// than this process's own, and the local capture's class otherwise.
-    async fn list_local(
-        local: &FetchLiveTailService,
-        scribes: &[OracleQueryParticipant],
+    /// Returns [`TailReadError::StaleIdentity`] when the participant names
+    /// this node at another writer epoch, so a fenced incarnation is refused
+    /// before any capture is taken, even one that would be empty.
+    fn local_for(
+        &self,
+        scribe: &OracleQueryParticipant,
+    ) -> Result<Option<&FetchLiveTailService>, TailReadError> {
+        let Some(local) = self.local.as_deref() else {
+            return Ok(None);
+        };
+        let stream = local.stream();
+        if scribe.node_id.as_uuid() != stream.node_id.as_uuid() {
+            return Ok(None);
+        }
+        if i64::try_from(scribe.fencing_token).ok() != Some(stream.writer_epoch.as_i64()) {
+            return Err(TailReadError::StaleIdentity);
+        }
+        Ok(Some(local))
+    }
+
+    /// Captures one frozen participant: in-process for this node's Scribe,
+    /// otherwise over its authenticated peer channel.
+    ///
+    /// # Errors
+    /// Returns [`TailReadError::StaleIdentity`] for this node at another
+    /// writer epoch, the missing-identity [`TailReadError::State`] for a
+    /// remote participant without peer TLS, and the listing's class otherwise.
+    async fn list_participant(
+        &self,
+        scribe: &OracleQueryParticipant,
         binding: &TenantTableBinding,
         scope: &ScanScope,
         query_id: uuid::Uuid,
         expires_at: SystemTime,
-    ) -> Vec<Result<TailCapture, TailReadError>> {
-        let mut captures = Vec::with_capacity(scribes.len());
-        for scribe in scribes {
-            if scribe.node_id.as_uuid() != local.stream().node_id.as_uuid() {
-                captures.push(Err(TailReadError::State {
-                    detail: "tail transport requires the Bifrost peer identity".to_owned(),
-                }));
-                continue;
-            }
-            captures.push(
-                local
-                    .capture_active_streams(binding, scope, query_id, expires_at)
-                    .await,
-            );
+    ) -> Result<TailCapture, TailReadError> {
+        if let Some(local) = self.local_for(scribe)? {
+            #[cfg(feature = "test-support")]
+            LOCAL_CAPTURES.fetch_add(1, Ordering::SeqCst);
+            return local
+                .capture_active_streams(binding, scope, query_id, expires_at)
+                .await;
         }
-        captures
+        let channel = self
+            .cached_channels(std::slice::from_ref(scribe))?
+            .pop()
+            .ok_or_else(|| TailReadError::State {
+                detail: "tail channel lookup returned no channel".to_owned(),
+            })?;
+        Self::list_one(scribe, channel, binding, scope, query_id, expires_at).await
     }
 
     /// Admits one listed stream only when it names the frozen incarnation.
@@ -286,27 +320,6 @@ impl RegistryTailStreamDiscovery {
 
 #[async_trait::async_trait]
 impl TailStreamDiscovery for RegistryTailStreamDiscovery {
-    fn has_no_active_routes_fast(&self, scribes: &[OracleQueryParticipant]) -> bool {
-        #[cfg(feature = "test-support")]
-        if self.unavailable.load(Ordering::Acquire) || STALE_LISTINGS.load(Ordering::Acquire) > 0 {
-            return false;
-        }
-        if scribes.is_empty() {
-            return true;
-        }
-        if self.tls.is_none()
-            && let Some(local) = &self.local
-            && local.has_no_live_data_fast()
-            && scribes.iter().all(|scribe| {
-                scribe.node_id.as_uuid() == local.stream().node_id.as_uuid()
-                    && i64::try_from(scribe.fencing_token).ok()
-                        == Some(local.stream().writer_epoch.as_i64())
-            })
-        {
-            return true;
-        }
-        false
-    }
     /// Captures every frozen Scribe concurrently and returns the routes of
     /// those captures.
     ///
@@ -354,21 +367,12 @@ impl TailStreamDiscovery for RegistryTailStreamDiscovery {
             .checked_duration_since(Instant::now())
             .ok_or(TailReadError::DeadlineElapsed)?;
         let expires_at = SystemTime::now() + remaining;
-        if self.tls.is_none()
-            && let Some(local) = &self.local
-        {
-            let listed =
-                Self::list_local(local, scribes, binding, scope, query_id, expires_at).await;
-            return self
-                .admit(binding, scribes, query_id, listed, deadline)
-                .await;
-        }
-        let channels = self.channels_for(scribes)?;
-        let listings = futures_util::future::join_all(scribes.iter().zip(channels).map(
-            |(scribe, channel)| {
-                Self::list_one(scribe, channel, binding, scope, query_id, expires_at)
-            },
-        ));
+        self.evict_absent_channels(scribes)?;
+        let listings = futures_util::future::join_all(
+            scribes
+                .iter()
+                .map(|scribe| self.list_participant(scribe, binding, scope, query_id, expires_at)),
+        );
         #[cfg(feature = "test-support")]
         let listings = async {
             if STALL_NEXT_LISTING.swap(false, Ordering::AcqRel) {
@@ -388,8 +392,8 @@ impl TailStreamDiscovery for RegistryTailStreamDiscovery {
             .await
     }
 
-    /// Releases each capture on its Scribe concurrently, in-process for the
-    /// local Scribe on a node with no peer channel.
+    /// Releases each capture on the Scribe that retained it: in-process for
+    /// this node's Scribe, concurrently over peer channels for the others.
     ///
     /// The peer RPCs share the query `deadline`: a Scribe that has not
     /// answered by then is abandoned, cancelling its in-flight RPC. A failed
@@ -405,16 +409,24 @@ impl TailStreamDiscovery for RegistryTailStreamDiscovery {
         if captures.is_empty() {
             return;
         }
-        if self.tls.is_none()
-            && let Some(local) = &self.local
-        {
-            for (_, capture_id) in captures {
-                if let Err(error) = local.release_capture(binding, query_id, *capture_id) {
-                    tracing::warn!(?error, "local Scribe capture release failed");
+        let mut remote = Vec::with_capacity(captures.len());
+        for (scribe, capture_id) in captures {
+            match self.local_for(scribe) {
+                Ok(Some(local)) => {
+                    if let Err(error) = local.release_capture(binding, query_id, *capture_id) {
+                        tracing::warn!(?error, "local Scribe capture release failed");
+                    }
                 }
+                // A capture is retained only by a participant that passed the
+                // fence, so a stale local identity has nothing to release.
+                Err(_) => {}
+                Ok(None) => remote.push((scribe.clone(), *capture_id)),
             }
+        }
+        if remote.is_empty() {
             return;
         }
+        let captures = remote.as_slice();
         let scribes = captures
             .iter()
             .map(|(scribe, _)| scribe.clone())
@@ -488,6 +500,9 @@ mod tests {
         ListActiveStreamsRequest, ListActiveStreamsResponse, ReleaseTailCaptureRequest,
         ReleaseTailCaptureResponse,
     };
+
+    use vala_bifrost_redux::scan_sizing::ScanScope;
+    use vala_bifrost_redux::scribe::tail_rpc::FetchLiveTailService;
 
     use super::RegistryTailStreamDiscovery;
 
@@ -639,5 +654,85 @@ mod tests {
         .await
         .expect("a detached release settles by the query deadline");
         assert_eq!(peer.received.load(Ordering::Acquire), 2);
+    }
+
+    /// Builds an in-process Scribe at `epoch` on `node` with an empty memtable.
+    fn local_scribe(node: uuid::Uuid, epoch: i64) -> Arc<FetchLiveTailService> {
+        use vala_bifrost_redux::scribe::stream_identity::{
+            NodeId as StreamNodeId, StreamIdentity, WriterEpoch,
+        };
+        Arc::new(FetchLiveTailService::new(
+            StreamIdentity::new(StreamNodeId::new(node), WriterEpoch::new(epoch)),
+            Arc::new(vala_bifrost_redux::scribe::memtable::Memtable::new()),
+        ))
+    }
+
+    /// Proves the co-located participant is dispatched by identity, not by
+    /// TLS: at its own writer epoch it is captured in-process even when peer
+    /// TLS is configured, and its empty capture still reports a revision and
+    /// retains nothing; at another epoch it is refused as stale before any
+    /// capture, although its Scribe holds no data.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either participant is dispatched otherwise.
+    #[tokio::test]
+    async fn the_local_participant_is_routed_by_identity_and_fence() {
+        let ca = BifrostPeerCa::generate("scribe.peer.test").expect("peer CA");
+        let leaf = ca.issue_leaf("oracle").expect("oracle leaf");
+        let node = uuid::Uuid::now_v7();
+        let local = local_scribe(node, 7);
+        let discovery = RegistryTailStreamDiscovery::new(
+            Some(BifrostPeerTls::new(
+                ca.ca_certificate_pem().as_bytes().to_vec(),
+                ca.server_name().to_owned(),
+                leaf.certificate_pem().as_bytes().to_vec(),
+                secrecy::SecretString::from(leaf.private_key_pem().to_owned()),
+            )),
+            Some(Arc::clone(&local)),
+        );
+        let binding = TenantTableBinding {
+            tenant_id: DataTenantId::new_v7(),
+            namespace: "traces".to_owned(),
+            table: "spans".to_owned(),
+        };
+        // An unroutable endpoint: reaching the transport would fail the listing.
+        let participant = |fencing_token| OracleQueryParticipant {
+            node_id: NodeId::new(node),
+            endpoint: "https://127.0.0.1:1".to_owned(),
+            role: ClusterRole::Scribe,
+            fencing_token,
+            capabilities: ClusterCapabilities::ScribeV1(ScribeCapabilitiesV1 {
+                tail_protocol_version: 1,
+            }),
+        };
+        let scope = ScanScope::from_wire(Vec::new(), &[]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let listed = discovery
+            .discover(
+                &binding,
+                &scope,
+                &[participant(7)],
+                uuid::Uuid::now_v7(),
+                deadline,
+            )
+            .await
+            .expect("the co-located Scribe is captured in-process under TLS");
+        assert!(listed.routes.is_empty());
+        assert_eq!(listed.revisions, vec![(node, 0)]);
+        assert_eq!(local.retained_captures_for_test(), 0);
+
+        let stale = discovery
+            .discover(
+                &binding,
+                &scope,
+                &[participant(8)],
+                uuid::Uuid::now_v7(),
+                deadline,
+            )
+            .await;
+        assert!(matches!(stale, Err(TailReadError::StaleIdentity)));
+        assert_eq!(local.retained_captures_for_test(), 0);
     }
 }

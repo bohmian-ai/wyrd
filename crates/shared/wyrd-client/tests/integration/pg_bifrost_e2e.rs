@@ -272,6 +272,111 @@ mod pg_tests {
         srv.shutdown().await.expect("server shutdown");
     }
 
+    /// Collects one `SELECT id, value` result in id order through the SDK.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the query fails or ends without a terminal.
+    async fn select_id_values(bifrost: &Bifrost, fqn: &str) -> Vec<IdValueRow> {
+        let mut stream = bifrost
+            .query(&BifrostQueryRequest {
+                params: Vec::new(),
+                sql: format!("SELECT id, value FROM {fqn} ORDER BY id"),
+                deadline_ms: None,
+            })
+            .await
+            .expect("the Oracle query starts");
+        let mut batches = Vec::new();
+        while let Some(batch) = stream.next_batch().await.expect("valid terminal stream") {
+            batches.push(batch);
+        }
+        assert_eq!(
+            stream.terminal().expect("validated terminal").outcome,
+            QueryTerminalOutcome::Success
+        );
+        id_value_rows(&batches)
+    }
+
+    /// A warm persisted plan never hides a row the caller was just
+    /// acknowledged.
+    ///
+    /// The table is bulk-loaded, so this node's Scribe has never registered a
+    /// generation or publication. Repeating the query restores its cached
+    /// persisted physical template. The caller then writes one row far below
+    /// any freeze threshold and, once its durable ACK settles and before any
+    /// publication, queries again on the node without peer TLS: the statement
+    /// captures the local Scribe, returns the acknowledged row with the bulk
+    /// rows, and replans instead of restoring the persisted-only template.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the template is never restored, or a read after the ACK
+    /// omits the acknowledged row or repeats one.
+    #[tokio::test]
+    async fn warm_template_reads_the_first_acknowledged_small_write() {
+        let srv = WyrdTestServer::start_bound()
+            .await
+            .expect("test server start");
+        let client = service_client(&srv, "sdk-warm-first-write", &["admin"]).await;
+        let fqn = owned_fqn("warm_first_write");
+        let schema = id_value_schema();
+        let bifrost = Bifrost::connect_with(
+            &client,
+            BifrostOptions {
+                table: Some(TableConfig::from_arrow(&fqn, Arc::clone(&schema)).expect("table")),
+                ..BifrostOptions::default()
+            },
+        )
+        .await
+        .expect("the writer connects");
+        bifrost.register().await.expect("register the table");
+        let loaded = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1, 2, 3])),
+                Arc::new(arrow::array::StringArray::from(vec!["one", "two", "three"])),
+            ],
+        )
+        .expect("bulk batch");
+        bifrost
+            .bulk_load(
+                &wyrd_spec::vala::api::BifrostTableName::new(fqn.clone()),
+                &schema,
+                futures_util::stream::iter([Ok::<_, std::io::Error>(loaded)]),
+                wyrd_client::bifrost::BulkLoadOptions::default(),
+            )
+            .await
+            .expect("bulk load commits");
+        let bulk_rows = vec![
+            IdValueRow::new(1, "one"),
+            IdValueRow::new(2, "two"),
+            IdValueRow::new(3, "three"),
+        ];
+
+        vala_bifrost_redux::oracle::reset_physical_template_restores_for_test();
+        for _ in 0..2 {
+            assert_eq!(select_id_values(&bifrost, &fqn).await, bulk_rows);
+        }
+        assert!(
+            vala_bifrost_redux::oracle::reset_physical_template_restores_for_test() > 0,
+            "the repeated persisted-only query must restore its physical template"
+        );
+
+        bifrost
+            .insert(
+                json_row(&IdValueRow::new(4, "four")),
+                Correlation::default(),
+            )
+            .expect("insert a row");
+        bifrost.flush().await.expect("the durable ACK settles");
+        let mut expected = bulk_rows;
+        expected.push(IdValueRow::new(4, "four"));
+        assert_eq!(select_id_values(&bifrost, &fqn).await, expected);
+        assert_eq!(select_id_values(&bifrost, &fqn).await, expected);
+        bifrost.shutdown().await.expect("shutdown drains and stops");
+        srv.shutdown().await.expect("server shutdown");
+    }
+
     /// Owner, foreign-tenant, and role-less callers of one running query.
     struct LifecycleCallers {
         /// Admin of the default tenant, which owns the running query.

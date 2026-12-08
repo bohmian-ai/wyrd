@@ -24,7 +24,7 @@
 //! snapshot for at least the maximum query deadline after it is replaced, so a
 //! cut read no earlier than `deadline - MAX_QUERY_DEADLINE` outlives its query.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Instant;
 
@@ -123,23 +123,11 @@ impl<T: Default> ListenedCache<T> {
     }
 }
 
-/// State protected by [`CutCache`]'s listened-cache fence: cached table cuts
-/// plus the epoch-gated set of tables proven to have zero active Scribe routes.
-#[derive(Default)]
-struct CutCacheState {
-    /// Cached cuts by table.
-    cuts: HashMap<CutKey, CachedCut>,
-    /// Tables proven persisted-only (no active Scribe routes) under the current
-    /// `bifrost_cut` listener epoch. Cleared on any table invalidation,
-    /// eviction, or listener reset.
-    no_live_routes: HashSet<CutKey>,
-}
-
 /// Node-local cut cache; see the module docs for its consistency rule.
 #[derive(Default)]
 pub(crate) struct CutCache {
-    /// Cached cuts and persisted-only flags by table, fenced by the listener lifecycle.
-    state: ListenedCache<CutCacheState>,
+    /// Cached cuts by table, fenced by the listener lifecycle.
+    cuts: ListenedCache<HashMap<CutKey, CachedCut>>,
 }
 
 impl CutCache {
@@ -155,13 +143,13 @@ impl CutCache {
         tables: &[CutTableRef<'_>],
         not_before: Option<Instant>,
     ) -> Option<Vec<TableCut>> {
-        self.state.get(|state| {
+        self.cuts.get(|cuts| {
             let mut found = Vec::with_capacity(tables.len());
             for (index, table) in tables.iter().enumerate() {
                 if tables[..index].contains(table) {
                     return None;
                 }
-                let cached = state.cuts.get(&key(tenant, table))?;
+                let cached = cuts.get(&key(tenant, table))?;
                 if not_before.is_some_and(|bound| cached.read_at < bound) {
                     return None;
                 }
@@ -171,53 +159,20 @@ impl CutCache {
         })
     }
 
-    /// Returns `true` when the listener is live and every requested table is
-    /// marked persisted-only (no active Scribe routes) in the current epoch.
-    pub(crate) fn all_have_no_live_routes(
-        &self,
-        tenant: DataTenantId,
-        tables: &[CutTableRef<'_>],
-    ) -> bool {
-        self.state
-            .get(|state| {
-                Some(
-                    tables
-                        .iter()
-                        .all(|table| state.no_live_routes.contains(&key(tenant, table))),
-                )
-            })
-            .unwrap_or(false)
-    }
-
-    /// Records that every table in `tables` had zero active Scribe routes
-    /// under `generation`, ignored if the listener reset or invalidated since.
-    pub(crate) fn mark_no_live_routes(
-        &self,
-        generation: Option<u64>,
-        tenant: DataTenantId,
-        tables: &[CutTableRef<'_>],
-    ) {
-        self.state.fill(generation, |state| {
-            for table in tables {
-                state.no_live_routes.insert(key(tenant, table));
-            }
-        });
-    }
-
     /// Returns the generation a database read must start under to be cached,
     /// or `None` when the node is not listening.
     pub(crate) fn fill_generation(&self) -> Option<u64> {
-        self.state.fill_generation()
+        self.cuts.fill_generation()
     }
 
     /// Caches `cuts`, read under `generation` and completed at `read_at`,
     /// unless the read began while not listening or an invalidation or lost
     /// connection happened since.
     pub(crate) fn insert(&self, generation: Option<u64>, read_at: Instant, cuts: &[TableCut]) {
-        self.state.fill(generation, |state| {
+        self.cuts.fill(generation, |entries| {
             for cut in cuts {
                 let identity = &cut.identity;
-                state.cuts.insert(
+                entries.insert(
                     (
                         identity.tenant.as_uuid(),
                         identity.namespace_name.clone(),
@@ -238,36 +193,32 @@ impl CutCache {
     /// Bumps the generation exactly as a notification does, so a fill that
     /// began before the eviction cannot reinsert the stale cut.
     pub(crate) fn evict(&self, tenant: DataTenantId, table: &CutTableRef<'_>) {
-        self.state.invalidate(|state| {
-            let k = key(tenant, table);
-            state.cuts.remove(&k);
-            state.no_live_routes.remove(&k);
+        self.cuts.invalidate(|cuts| {
+            cuts.remove(&key(tenant, table));
         });
     }
 
     /// Drops the cut a notification names, or every cut when the payload is
     /// not `tenant|namespace|table`.
     pub(crate) fn invalidate(&self, payload: &str) {
-        self.state.invalidate(|state| {
+        self.cuts.invalidate(|cuts| {
             let mut parts = payload.splitn(3, '|');
-            if let (Some(tenant), Some(namespace), Some(table)) = (
+            match (
                 parts.next().and_then(|tenant| Uuid::parse_str(tenant).ok()),
                 parts.next(),
                 parts.next(),
             ) {
-                let k = (tenant, namespace.to_owned(), table.to_owned());
-                state.cuts.remove(&k);
-                state.no_live_routes.remove(&k);
-            } else {
-                state.cuts.clear();
-                state.no_live_routes.clear();
+                (Some(tenant), Some(namespace), Some(table)) => {
+                    cuts.remove(&(tenant, namespace.to_owned(), table.to_owned()));
+                }
+                _ => cuts.clear(),
             }
         });
     }
 
     /// Clears every cut and records whether the node is now listening.
     pub(crate) fn reset(&self, live: bool) {
-        self.state.reset(live);
+        self.cuts.reset(live);
     }
 }
 

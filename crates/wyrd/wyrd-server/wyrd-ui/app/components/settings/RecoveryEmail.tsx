@@ -88,6 +88,7 @@ export function RecoveryEmail({ tenant }: { tenant: string }) {
   return (
     <Section
       title="Recovery email"
+      aria-label="Recovery email"
       description="Wyrd sends password reset codes for this account to your verified recovery email, and lists this workspace when you ask which workspaces the address can sign in to. Verifying a new address replaces the old one, which is told of the change."
     >
       <div className="grid gap-3">

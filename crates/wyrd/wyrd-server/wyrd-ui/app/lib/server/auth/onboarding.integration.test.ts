@@ -633,7 +633,6 @@ test('a configured challenge refuses a failed token, and the fresh token creates
   }
   const tokens = siteverified.slice(asked);
   expect(tokens.map(({ token }) => token.split('-')[0])).toEqual(['fail', 'pass']);
-  expect(new Set(tokens.map(({ token }) => token)).size).toBe(2);
   expect(tokens.every(({ secret }) => secret === 'journey-turnstile-secret')).toBe(true);
   expect((await workspaceSlugs()).filter((each) => each === slug)).toHaveLength(1);
 }, journeyTimeout);

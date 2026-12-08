@@ -76,8 +76,8 @@ ui_sign_in() {
 # The platform console's pages answer from the UI at nginx's public origin,
 # ahead of the server's `/platform/*` API: `/platform` is the entry, and
 # `/platform/ui` and its subtree send a browser without a console session to
-# it. The console's browser API and the platform API keep the server's
-# answers.
+# it, and their route data answers from the UI too. The console's browser
+# API and the platform API keep the server's answers.
 platform_console_routes() {
   local path answer
   curl -fsS -H 'accept: text/html' "$http/platform" | grep -E '<h1[^>]*>Platform admin</h1>' >/dev/null \
@@ -85,6 +85,12 @@ platform_console_routes() {
   for path in /platform/ui /platform/ui/providers /platform/ui/callback; do
     answer="$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' -H 'accept: text/html' "$http$path")"
     [[ $answer == 303* || $answer == "200 text/html"* ]] || fail "$path through nginx answered from the server: $answer"
+  done
+  # Client navigation reads route data: nginx sends the console's exact data
+  # locations and its subtree's `.data` to the UI, which answers as React Router.
+  for path in /platform.data /platform/ui.data /platform/ui/workspaces.data; do
+    curl -sS -D - -o /dev/null "$http$path" | grep -i '^x-remix-response:' >/dev/null \
+      || fail "$path through nginx answered from the server"
   done
   answer="$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' -H 'accept: text/html' "$http/platform/ui/providers")"
   [[ $answer == "303 $http/platform" ]] || fail "console page without a session through nginx: $answer"

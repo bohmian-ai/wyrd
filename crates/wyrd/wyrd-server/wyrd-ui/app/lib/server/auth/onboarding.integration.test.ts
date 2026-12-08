@@ -9,8 +9,8 @@
  * and its Turnstile Siteverify this file's fake, at the endpoints the server
  * was started with; the browser loads a stand-in Turnstile widget.
  *
- * The platform API, called with the operator token, stands in for the
- * operator's console; every visitor step goes through the pages.
+ * The platform API, called with the operator token, sets the deployment up;
+ * every visitor step, and the console operator's, goes through the pages.
  */
 import { createServer } from 'node:http';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
@@ -181,6 +181,36 @@ async function signedUpWorkspace(label: string): Promise<Workspace> {
   }
   return ws;
 }
+
+test('a platform operator signs in to the console and navigates it by route data', async () => {
+  const slug = `console-${Date.now()}`;
+  await platform('POST', '/platform/tenants', { slug, display_name: slug });
+  const { principal_id } = (await platform('POST', '/platform/admins', { name: 'console-operator' })) as { principal_id: string };
+  const response = await fetch(`${journey.server}/platform/admins/${principal_id}/password`, {
+    method: 'PUT',
+    headers: { 'x-wyrd-access-token': `Bearer ${journey.operator}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ password: 'quartz heron 15' })
+  });
+  expect(response.status).toBe(204);
+  const { context, page } = await visitor();
+  try {
+    await page.goto(`${journey.origin}/platform`);
+    await page.getByLabel('Username').fill('console-operator');
+    await page.getByLabel('Password', { exact: true }).fill('quartz heron 15');
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+    await page.waitForURL(`${journey.origin}/platform/ui`);
+    // The console's nav is a client navigation: one route-data request, no document load.
+    const data = page.waitForResponse((answer) => new URL(answer.url()).pathname === '/platform/ui/workspaces.data');
+    await page.getByRole('link', { name: 'Workspaces', exact: true }).click();
+    expect((await data).status()).toBe(200);
+    await page.getByTestId(`status-${slug}`).waitFor();
+    // Without the console session the same route data lists no workspace.
+    const signedOut = await fetch(`${journey.bff}/platform/ui/workspaces.data`);
+    expect(await signedOut.text()).not.toContain(slug);
+  } finally {
+    await context.close();
+  }
+}, journeyTimeout);
 
 test('the root page offers creation and discovery only when they are usable', async () => {
   const { context, page } = await visitor();

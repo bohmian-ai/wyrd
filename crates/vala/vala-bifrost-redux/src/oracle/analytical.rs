@@ -301,8 +301,9 @@ impl AnalyticalGraphKey {
 /// upstream session construction.
 #[derive(Debug, Default)]
 pub struct AnalyticalRuntimeRegistry {
-    /// Live graphs and the query-owned material each one installs.
-    entries: Mutex<HashMap<AnalyticalGraphKey, OracleExecution>>,
+    /// Live graphs and the query-owned material plus cancellation token each
+    /// one installs on follower stages.
+    entries: Mutex<HashMap<AnalyticalGraphKey, (OracleExecution, CancellationToken)>>,
 }
 
 impl AnalyticalRuntimeRegistry {
@@ -312,7 +313,8 @@ impl AnalyticalRuntimeRegistry {
         Self::default()
     }
 
-    /// Registers the query-owned material for one authorized graph.
+    /// Registers the query-owned material for one authorized graph with a
+    /// standalone cancellation token (convenience wrapper for isolated tests).
     ///
     /// Re-registering the same graph replaces its material, which is what an
     /// authenticated retry does after attempt zero has fully drained.
@@ -327,8 +329,23 @@ impl AnalyticalRuntimeRegistry {
         key: AnalyticalGraphKey,
         runtime: OracleExecution,
     ) -> Result<(), BifrostError> {
+        self.register_with_cancellation(key, runtime, CancellationToken::new())
+    }
+
+    /// Registers the query-owned material and attempt cancellation token for
+    /// one authorized graph so follower stages receive both on session build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::Internal`] when the registry lock is poisoned.
+    pub fn register_with_cancellation(
+        &self,
+        key: AnalyticalGraphKey,
+        runtime: OracleExecution,
+        cancel: CancellationToken,
+    ) -> Result<(), BifrostError> {
         let mut entries = self.entries.lock().map_err(|_| poisoned_registry())?;
-        entries.insert(key, runtime);
+        entries.insert(key, (runtime, cancel));
         Ok(())
     }
 
@@ -340,6 +357,21 @@ impl AnalyticalRuntimeRegistry {
     /// registered — an invalidated attempt, a sibling graph, or a forged
     /// identity — and [`BifrostError::Internal`] on lock poisoning.
     pub fn resolve(&self, key: AnalyticalGraphKey) -> Result<OracleExecution, BifrostError> {
+        self.resolve_with_cancellation(key)
+            .map(|(runtime, _)| runtime)
+    }
+
+    /// Resolves both the query-owned material and its graph cancellation token
+    /// for one authorized graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::QueryExecutionFailed`] when the graph is not
+    /// registered and [`BifrostError::Internal`] on lock poisoning.
+    pub fn resolve_with_cancellation(
+        &self,
+        key: AnalyticalGraphKey,
+    ) -> Result<(OracleExecution, CancellationToken), BifrostError> {
         let entries = self.entries.lock().map_err(|_| poisoned_registry())?;
         entries
             .get(&key)
@@ -494,11 +526,14 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
                 "Oracle analytical stage carries no graph identity: {error}"
             ))
         })?;
-        let graph = self.registry.resolve(key).map_err(|error| {
-            DataFusionError::Execution(format!(
-                "Oracle analytical stage has no query-owned runtime: {error}"
-            ))
-        })?;
+        let (graph, attempt_cancel) =
+            self.registry
+                .resolve_with_cancellation(key)
+                .map_err(|error| {
+                    DataFusionError::Execution(format!(
+                        "Oracle analytical stage has no query-owned runtime: {error}"
+                    ))
+                })?;
         // Parquet pushdown, page indexes, and bloom filters are leader
         // decisions that a follower must repeat: the leader planned the stage
         // graph against them, and a follower that reads without them scans more
@@ -542,9 +577,11 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
         // The leader's only user codec, at the same position: a stage's
         // Vortex scans decode with it and are then bound to this tenant.
         config.set_distributed_user_codec(super::vortex_scan::vortex_stage_codec());
-        config.set_distributed_worker_plan_rewrite_handler(TenantWarehouseReads::new(
+        config.set_distributed_worker_plan_rewrite_handler(TenantWarehouseReads::with_attempt(
             Arc::clone(&self.objects),
             tenant,
+            attempt_cancel,
+            Some(Arc::clone(graph.memory_pool())),
         ));
         config.set_extension(Arc::clone(&self.detached_local_worker));
         if let Some(cache) = self.objects.storage().decoded_onpair_cache() {

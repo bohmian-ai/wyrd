@@ -42,6 +42,7 @@ use datafusion::datasource::physical_plan::{
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::execution::object_store::ObjectStoreUrl;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_expr::expressions::Column;
@@ -79,6 +80,7 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::ParquetError;
 #[cfg(test)]
 use parquet::file::metadata::ParquetMetaData;
+use tokio_util::sync::CancellationToken;
 use vortex_datafusion::VortexSource;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::BifrostError;
@@ -1104,12 +1106,34 @@ pub(crate) struct TenantWarehouseReads {
     objects: Arc<BifrostIcebergStorage>,
     /// Authenticated tenant every footer must name.
     tenant: DataTenantId,
+    /// Follower graph attempt cancellation token wired onto rebound Vortex sources.
+    attempt_cancel: CancellationToken,
+    /// Follower graph execution memory pool wired onto rebound Vortex sources.
+    attempt_pool: Option<Arc<dyn MemoryPool>>,
 }
 
 impl TenantWarehouseReads {
     /// Binds the node's warehouse store to one authenticated tenant.
+    #[cfg(test)]
     pub(crate) fn new(objects: Arc<BifrostIcebergStorage>, tenant: DataTenantId) -> Self {
-        Self { objects, tenant }
+        Self::with_attempt(objects, tenant, CancellationToken::new(), None)
+    }
+
+    /// Binds the node's warehouse store to one authenticated tenant together
+    /// with the follower graph's cancellation token and governed memory pool.
+    #[must_use]
+    pub(crate) fn with_attempt(
+        objects: Arc<BifrostIcebergStorage>,
+        tenant: DataTenantId,
+        attempt_cancel: CancellationToken,
+        attempt_pool: Option<Arc<dyn MemoryPool>>,
+    ) -> Self {
+        Self {
+            objects,
+            tenant,
+            attempt_cancel,
+            attempt_pool,
+        }
     }
 
     /// Builds `DataFusion`'s warehouse reader factory — footer-cached when the
@@ -1150,26 +1174,33 @@ impl TenantWarehouseReads {
     /// Returns a `DataFusion` plan error when a file scan is not a Vortex scan
     /// of warehouse-relative paths, the only file scan Oracle plans.
     fn bind(&self, plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        plan.transform_up(|node| {
-            let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
-                return Ok(Transformed::no(node));
-            };
-            let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>() else {
-                return Ok(Transformed::no(node));
-            };
-            if config.object_store_url != ObjectStoreUrl::local_filesystem() {
-                return plan_err!("Oracle stages read only warehouse-relative files");
-            }
-            let Some(vortex) = config.file_source().downcast_ref::<VortexSource>() else {
-                return plan_err!("Oracle stages read only Vortex file scans");
-            };
-            let mut config = config.clone();
-            config.file_source =
-                super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant);
-            let exec = exec.clone().with_data_source(Arc::new(config));
-            Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
-        })
-        .data()
+        let rebound = plan
+            .transform_up(|node| {
+                let Some(exec) = node.downcast_ref::<DataSourceExec>() else {
+                    return Ok(Transformed::no(node));
+                };
+                let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>() else {
+                    return Ok(Transformed::no(node));
+                };
+                if config.object_store_url != ObjectStoreUrl::local_filesystem() {
+                    return plan_err!("Oracle stages read only warehouse-relative files");
+                }
+                let Some(vortex) = config.file_source().downcast_ref::<VortexSource>() else {
+                    return plan_err!("Oracle stages read only Vortex file scans");
+                };
+                let mut config = config.clone();
+                config.file_source =
+                    super::vortex_scan::bind_warehouse_source(vortex, &self.objects, self.tenant);
+                let exec = exec.clone().with_data_source(Arc::new(config));
+                Ok(Transformed::yes(Arc::new(exec) as Arc<dyn ExecutionPlan>))
+            })
+            .data()?;
+        super::vortex_scan::bind_plan_attempt_context(
+            rebound.as_ref(),
+            self.attempt_cancel.clone(),
+            self.attempt_pool.clone(),
+        );
+        Ok(rebound)
     }
 }
 

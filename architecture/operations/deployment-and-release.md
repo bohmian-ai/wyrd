@@ -368,8 +368,12 @@ not supported. Each release publishes `wyrd-server-<target>.tar.gz` for those
 targets and for `x86_64-unknown-linux-gnu-rocky`, which only the rocky image
 uses, each built by `scripts/build.sh bundle` (Linux bundles through
 `scripts/build.sh bundle-in <builder>`) and holding `wyrd-server` and the
-production UI under `ui/` (its adapter-node build, `package.json`, and
-production `node_modules`; no Node.js executable), plus
+production UI under `ui/`: the React Router v7 build (the Node listener
+`build/index.js`, the server bundle `build/server/index.js`, and client assets
+under `build/client/`), `package.json`, and production `node_modules`,
+including the packed `wyrd-ai` SDK and the target's native addon; no Node.js
+executable. The bundle step loads the server bundle and its runtime
+dependencies once before publishing. The release also publishes
 `checksums.txt` and `checksums.txt.sig`: a raw Ed25519 signature over the
 checksums made with the `WYRD_RELEASE_SIGNING_KEY` release secret.
 Publication refuses a secret whose public half differs from the key the CLI

@@ -226,6 +226,7 @@ function Board({ tenant, asset, dashboard, execution: loadedExecution, loadedRan
   const urlRan = ranWith(here);
   /** A range dragged across a chart: transient, never in the URL, dropped when the URL's range or selections change. */
   const [brush, setBrush] = useState<{ from: string; to: string; over: string }>();
+  if (brush && brush.over !== urlRan) setBrush(undefined);
   const brushed = brush?.over === urlRan ? brush : undefined;
   const ran = brushed ? `${urlRan}#${brushed.from}/${brushed.to}` : urlRan;
   const loaded = ran === loadedRan;

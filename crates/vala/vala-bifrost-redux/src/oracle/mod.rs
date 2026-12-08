@@ -2374,12 +2374,9 @@ impl Oracle {
                 let task = admitted.execution_task(config)?;
                 let scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
                 let schema = Explanation::schema(&root, analyze);
-                let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
                 let batches =
-                    laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
-                        let batches = Explanation::execute(&root, analyze, task)
-                            .map_err(|error| map_datafusion_error(&error))?;
-                        Ok(self.audit_tenant_refusal(context, batches))
+                    execute_dispatched_plan(lanes, operation, &root, analyze, task, |batches| {
+                        self.audit_tenant_refusal(context, batches)
                     })
                     .await?;
                 return Ok(CutExecution {
@@ -2416,12 +2413,14 @@ impl Oracle {
         }
         let mut scan_stats = OracleQueryScanStats::from_plan(root.as_ref());
         let schema = Explanation::schema(&root, analyze);
-        let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
-        let batches = laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
-            let batches = Explanation::execute(&root, analyze, leader.task_ctx())
-                .map_err(|error| map_datafusion_error(&error))?;
-            Ok(self.audit_tenant_refusal(context, batches))
-        })
+        let batches = execute_dispatched_plan(
+            lanes,
+            operation,
+            &root,
+            analyze,
+            leader.task_ctx(),
+            |batches| self.audit_tenant_refusal(context, batches),
+        )
         .await?;
         if let Some(ownership) = admitted.analytical.as_ref() {
             ownership.retain_metric_fold(analytical::AnalyticalGraphMetricFold::new(
@@ -5403,6 +5402,34 @@ async fn laned_execution(
     laned_execution_with_bypass(lanes, operation, false, start).await
 }
 
+/// Executes `root` through Oracle's CPU-lane dispatch boundary, bypassing the
+/// per-batch [`laned_batches`] wrapper only when `!analyze` and
+/// [`is_single_batch_plan`] proves the physical root is a single-partition
+/// metadata or scalar-aggregate plan.
+///
+/// Shared by both `QueryClass::Interactive` and `QueryClass::Analytical` in
+/// [`Oracle::execute_cut`].
+///
+/// # Errors
+///
+/// Returns the mapped DataFusion execution error when starting `root` fails.
+async fn execute_dispatched_plan(
+    lanes: wyrd_runtime::resources::CpuLanes,
+    operation: wyrd_runtime::resources::Operation,
+    root: &Arc<dyn ExecutionPlan>,
+    analyze: bool,
+    task: Arc<datafusion::execution::TaskContext>,
+    wrap: impl FnOnce(SendableRecordBatchStream) -> SendableRecordBatchStream,
+) -> Result<SendableRecordBatchStream, BifrostError> {
+    let bypass_laned_batches = !analyze && is_single_batch_plan(root.as_ref());
+    laned_execution_with_bypass(lanes, operation, bypass_laned_batches, || {
+        let batches = Explanation::execute(root, analyze, task)
+            .map_err(|error| map_datafusion_error(&error))?;
+        Ok(wrap(batches))
+    })
+    .await
+}
+
 /// Like [`laned_execution`], optionally bypassing the per-batch
 /// [`laned_batches`] unfold wrapper for single-batch / metadata-only plans
 /// while still starting on a CPU lane and keeping `operation` live until drop.
@@ -5531,6 +5558,302 @@ mod tests {
             1,
             "no lane is held after the start"
         );
+    }
+
+    /// Proves [`execute_dispatched_plan`] (shared by Interactive and Analytical
+    /// dispatch) bypasses per-batch lane wrapping only for eligible single-batch
+    /// plans with `analyze == false`, while `EXPLAIN ANALYZE`, grouped
+    /// aggregates, and general streaming plans stay laned per batch.
+    #[tokio::test]
+    async fn s10_single_batch_dispatch_bypasses_per_batch_lane_wrapping_while_multi_batch_stays_laned()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use datafusion::arrow::array::{ArrayRef, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::execution::TaskContext;
+        use datafusion::physical_expr::expressions::lit;
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+        use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+        use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PlanProperties};
+        use wyrd_runtime::resources::{ProcessResources, WorkContext, Workload};
+
+        /// Minimal 1-partition `ExecutionPlan` that records whether `execute`
+        /// and `poll_next` ran inside the query's CPU-lane `WorkContext`.
+        #[derive(Debug)]
+        struct LaneProbeExec {
+            schema: Arc<Schema>,
+            props: Arc<PlanProperties>,
+            expected_context: WorkContext,
+            start_laned: Arc<AtomicUsize>,
+            poll_laned: Arc<AtomicUsize>,
+            poll_unlaned: Arc<AtomicUsize>,
+        }
+
+        impl DisplayAs for LaneProbeExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter<'_>,
+            ) -> std::fmt::Result {
+                write!(f, "LaneProbeExec")
+            }
+        }
+
+        impl ExecutionPlan for LaneProbeExec {
+            fn name(&self) -> &'static str {
+                "LaneProbeExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                ) -> datafusion::error::Result<
+                    datafusion::common::tree_node::TreeNodeRecursion,
+                >,
+            ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>
+            {
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                Vec::new()
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::error::Result<SendableRecordBatchStream> {
+                if WorkContext::current() == Some(self.expected_context) {
+                    self.start_laned.fetch_add(1, Ordering::SeqCst);
+                }
+                let schema = Arc::clone(&self.schema);
+                let expected = self.expected_context;
+                let poll_laned = Arc::clone(&self.poll_laned);
+                let poll_unlaned = Arc::clone(&self.poll_unlaned);
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef],
+                )?;
+                let s = futures_util::stream::once(async move {
+                    if WorkContext::current() == Some(expected) {
+                        poll_laned.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        poll_unlaned.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(batch)
+                });
+                Ok(Box::pin(RecordBatchStreamAdapter::new(schema, s)))
+            }
+        }
+
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)]));
+        let empty = EmptyExec::new(Arc::clone(&schema));
+        let props = empty.properties().clone();
+        let count_expr = Arc::new(
+            datafusion::physical_expr::aggregate::AggregateExprBuilder::new(
+                datafusion::functions_aggregate::count::count_udaf(),
+                vec![lit(1)],
+            )
+            .schema(Arc::clone(&schema))
+            .alias("cnt")
+            .build()
+            .expect("count aggregate expr"),
+        );
+
+        let run_case = |plan: Arc<dyn ExecutionPlan>,
+                        analyze: bool,
+                        lanes: wyrd_runtime::resources::CpuLanes,
+                        operation: wyrd_runtime::resources::Operation,
+                        expected_ctx: WorkContext,
+                        outer_poll_laned: Arc<AtomicUsize>,
+                        outer_poll_unlaned: Arc<AtomicUsize>| async move {
+            let stream = execute_dispatched_plan(
+                lanes,
+                operation,
+                &plan,
+                analyze,
+                Arc::new(TaskContext::default()),
+                move |mut b| {
+                    let schema = b.schema();
+                    let observed = futures_util::stream::poll_fn(move |cx| {
+                        let poll = b.as_mut().poll_next(cx);
+                        if matches!(poll, std::task::Poll::Ready(Some(_))) {
+                            if WorkContext::current() == Some(expected_ctx) {
+                                outer_poll_laned.fetch_add(1, Ordering::SeqCst);
+                            } else {
+                                outer_poll_unlaned.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        poll
+                    });
+                    Box::pin(RecordBatchStreamAdapter::new(schema, observed))
+                },
+            )
+            .await
+            .expect("dispatch succeeds");
+            stream
+                .collect::<Vec<_>>()
+                .await
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+                .expect("batches succeed")
+        };
+
+        // 1. Eligible scalar AggregateExec (`analyze = false`): starts laned,
+        //    bypasses per-batch lane wrapping on poll_next.
+        let process = ProcessResources::new(std::num::NonZeroUsize::MIN, 1 << 30, 1 << 30);
+        let op1 = process.workloads().begin(Workload::Bifrost, None, None);
+        let ctx1 = op1.context();
+        let start1 = Arc::new(AtomicUsize::new(0));
+        let poll_laned1 = Arc::new(AtomicUsize::new(0));
+        let poll_unlaned1 = Arc::new(AtomicUsize::new(0));
+        let probe1: Arc<dyn ExecutionPlan> = Arc::new(LaneProbeExec {
+            schema: Arc::clone(&schema),
+            props: props.clone(),
+            expected_context: ctx1,
+            start_laned: Arc::clone(&start1),
+            poll_laned: Arc::clone(&poll_laned1),
+            poll_unlaned: Arc::clone(&poll_unlaned1),
+        });
+        let scalar_agg: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::default(),
+                vec![Arc::clone(&count_expr)],
+                vec![None],
+                probe1,
+                Arc::clone(&schema),
+            )
+            .expect("scalar agg"),
+        );
+        let outer_laned1 = Arc::new(AtomicUsize::new(0));
+        let outer_unlaned1 = Arc::new(AtomicUsize::new(0));
+        let out1 = run_case(
+            scalar_agg,
+            false,
+            process.workloads().lanes().clone(),
+            op1,
+            ctx1,
+            Arc::clone(&outer_laned1),
+            Arc::clone(&outer_unlaned1),
+        )
+        .await;
+        assert_eq!(out1.len(), 1);
+        assert_eq!(start1.load(Ordering::SeqCst), 1, "start ran on a CPU lane");
+        assert_eq!(
+            outer_laned1.load(Ordering::SeqCst),
+            0,
+            "eligible scalar aggregate must bypass per-batch lane wrapping"
+        );
+        assert_eq!(outer_unlaned1.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_laned1.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_unlaned1.load(Ordering::SeqCst), 1);
+        assert_eq!(process.workloads().lanes().free(), 1);
+
+        // 2. Same scalar AggregateExec with `analyze = true` (`EXPLAIN ANALYZE`):
+        //    must NOT bypass per-batch lane wrapping.
+        let op2 = process.workloads().begin(Workload::Bifrost, None, None);
+        let ctx2 = op2.context();
+        let start2 = Arc::new(AtomicUsize::new(0));
+        let poll_laned2 = Arc::new(AtomicUsize::new(0));
+        let poll_unlaned2 = Arc::new(AtomicUsize::new(0));
+        let outer_laned2 = Arc::new(AtomicUsize::new(0));
+        let outer_unlaned2 = Arc::new(AtomicUsize::new(0));
+        let probe2: Arc<dyn ExecutionPlan> = Arc::new(LaneProbeExec {
+            schema: Arc::clone(&schema),
+            props: props.clone(),
+            expected_context: ctx2,
+            start_laned: Arc::clone(&start2),
+            poll_laned: Arc::clone(&poll_laned2),
+            poll_unlaned: Arc::clone(&poll_unlaned2),
+        });
+        let scalar_agg_analyze: Arc<dyn ExecutionPlan> = Arc::new(
+            AggregateExec::try_new(
+                AggregateMode::Single,
+                PhysicalGroupBy::default(),
+                vec![count_expr],
+                vec![None],
+                probe2,
+                Arc::clone(&schema),
+            )
+            .expect("scalar agg"),
+        );
+        let out2 = run_case(
+            scalar_agg_analyze,
+            true,
+            process.workloads().lanes().clone(),
+            op2,
+            ctx2,
+            Arc::clone(&outer_laned2),
+            Arc::clone(&outer_unlaned2),
+        )
+        .await;
+        assert!(!out2.is_empty());
+        assert!(
+            outer_laned2.load(Ordering::SeqCst) >= 1,
+            "EXPLAIN ANALYZE must stay laned per batch"
+        );
+        assert_eq!(outer_unlaned2.load(Ordering::SeqCst), 0);
+
+        // 3. General streaming plan (`FilterExec`, `analyze = false`):
+        //    must NOT bypass per-batch lane wrapping.
+        let op3 = process.workloads().begin(Workload::Bifrost, None, None);
+        let ctx3 = op3.context();
+        let start3 = Arc::new(AtomicUsize::new(0));
+        let poll_laned3 = Arc::new(AtomicUsize::new(0));
+        let poll_unlaned3 = Arc::new(AtomicUsize::new(0));
+        let outer_laned3 = Arc::new(AtomicUsize::new(0));
+        let outer_unlaned3 = Arc::new(AtomicUsize::new(0));
+        let probe3: Arc<dyn ExecutionPlan> = Arc::new(LaneProbeExec {
+            schema: Arc::clone(&schema),
+            props,
+            expected_context: ctx3,
+            start_laned: Arc::clone(&start3),
+            poll_laned: Arc::clone(&poll_laned3),
+            poll_unlaned: Arc::clone(&poll_unlaned3),
+        });
+        let filter_plan: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), probe3).expect("filter plan"));
+        let out3 = run_case(
+            filter_plan,
+            false,
+            process.workloads().lanes().clone(),
+            op3,
+            ctx3,
+            Arc::clone(&outer_laned3),
+            Arc::clone(&outer_unlaned3),
+        )
+        .await;
+        assert_eq!(out3.len(), 1);
+        assert_eq!(out3[0].num_rows(), 2);
+        assert_eq!(
+            outer_laned3.load(Ordering::SeqCst),
+            1,
+            "streaming FilterExec must stay laned per batch"
+        );
+        assert_eq!(outer_unlaned3.load(Ordering::SeqCst), 0);
+        assert_eq!(poll_laned3.load(Ordering::SeqCst), 1);
+        assert_eq!(poll_unlaned3.load(Ordering::SeqCst), 0);
+
+        // Metadata-only PlaceholderRowExec is also eligible.
+        let placeholder: Arc<dyn ExecutionPlan> =
+            Arc::new(PlaceholderRowExec::new(Arc::clone(&schema)));
+        assert!(is_single_batch_plan(placeholder.as_ref()));
     }
 
     /// Interactive audits one local node; Analytical audits its whole frozen

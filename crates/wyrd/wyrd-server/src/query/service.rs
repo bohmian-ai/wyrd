@@ -612,4 +612,218 @@ mod tests {
             );
         }
     }
+
+    /// Proves [`revalidated`] bypasses per-frame authority wrapping for a
+    /// settled single-batch stream while enforcing revocation, pending streams,
+    /// multi-batch streams, errors, and drop/cancellation ownership.
+    #[test]
+    fn s10_revalidated_bypasses_settled_single_batch_and_enforces_pending_revoked_and_multibatch() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use futures_util::StreamExt as _;
+        use tokio::sync::Notify;
+        use wyrd_spec::vala::api::{
+            QueryBatchFrame, QueryClass, QuerySchemaFrame, QueryStreamFrame, QueryTerminalFrame,
+            QueryTerminalOutcome,
+        };
+        use wyrd_spec::vala::error::BifrostError;
+
+        let make_schema = || {
+            Ok(QueryStreamFrame::Schema(QuerySchemaFrame {
+                schema_fingerprint: "fp-s10".to_owned(),
+                arrow_ipc_schema: vec![1, 2, 3],
+            }))
+        };
+        let make_batch = |byte: u8| {
+            Ok(QueryStreamFrame::Batch(QueryBatchFrame {
+                arrow_ipc_batch: vec![byte],
+            }))
+        };
+        let make_terminal = |rows: u64| {
+            Ok(QueryStreamFrame::Terminal(QueryTerminalFrame {
+                outcome: QueryTerminalOutcome::Success,
+                row_count: rows,
+                warnings: Vec::new(),
+                source_completion: Vec::new(),
+                error: None,
+                arrow_ipc_eos: Vec::new(),
+                query_class: QueryClass::Analytical,
+            }))
+        };
+
+        wyrd_runtime::runtime().block_on(async {
+            let state = state_without_oracle().await;
+            let tenant = wyrd_spec::DataTenantId::new(uuid::Uuid::now_v7()).expect("v7 tenant id");
+            let caller = Caller {
+                data_tenant_id: tenant,
+                principal: Principal::new(
+                    PrincipalId::new(uuid::Uuid::now_v7()),
+                    PrincipalKind::User,
+                    tenant,
+                    PermissionSet::from_iter([
+                        Permission::personal_credentials_read(),
+                        Permission::personal_credentials_write(),
+                    ]),
+                ),
+                request_id: RequestId::now_v7(),
+                delegation_chain: Vec::new(),
+                executed_by: None,
+            };
+
+            // 1. Already-revoked caller fails at admission before polling frames.
+            crate::test_support::admit_accounts(&state, tenant, &[], &[]);
+            let polled = Arc::new(AtomicBool::new(false));
+            let polled_probe = Arc::clone(&polled);
+            let unpolled = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(async_stream::stream! {
+                    polled_probe.store(true, Ordering::SeqCst);
+                    yield make_schema();
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let denied = revalidated(&state, caller.clone(), unpolled)
+                .await
+                .expect_err("revoked caller must fail StreamAuthority::admit");
+            assert_eq!(denied.status(), 401);
+            assert!(
+                !polled.load(Ordering::SeqCst),
+                "revoked caller must not poll any frame"
+            );
+
+            // 2. Settled single-batch stream (Schema + Batch + Terminal + None)
+            //    drains under the admitted authority and bypasses per-frame
+            //    authority revalidation once settled.
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+            let settled_stream = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(futures_util::stream::iter(vec![
+                    make_schema(),
+                    make_batch(42),
+                    make_terminal(1),
+                ])),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let out = revalidated(&state, caller.clone(), settled_stream)
+                .await
+                .expect("admitted settled single-batch stream succeeds");
+            // Revoke after `revalidated` returns: the settled bypass already
+            // drained and finalized the single-batch stream without wrapping it
+            // in the per-frame authority loop.
+            crate::test_support::admit_accounts(&state, tenant, &[], &[]);
+            let frames: Vec<_> = out.frames.collect().await;
+            assert_eq!(frames.len(), 3);
+            assert!(matches!(frames[0], Ok(QueryStreamFrame::Schema(_))));
+            assert!(matches!(frames[1], Ok(QueryStreamFrame::Batch(_))));
+            assert!(matches!(frames[2], Ok(QueryStreamFrame::Terminal(_))));
+
+            // 3. Settled error frame preserves the exact error without wrapping.
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+            let err_stream = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(futures_util::stream::iter(vec![Err(
+                    BifrostError::QueryExecutionFailed,
+                )])),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let out = revalidated(&state, caller.clone(), err_stream)
+                .await
+                .expect("admitted error stream opens");
+            let frames: Vec<_> = out.frames.collect().await;
+            assert_eq!(frames.len(), 1);
+            assert!(matches!(frames[0], Err(BifrostError::QueryExecutionFailed)));
+
+            // 4. Multi-batch ready stream (>= 4 frames) does NOT take the
+            //    settled bypass and enforces authority revalidation per frame.
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+            let multibatch = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(futures_util::stream::iter(vec![
+                    make_schema(),
+                    make_batch(1),
+                    make_batch(2),
+                    make_terminal(2),
+                ])),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let out = revalidated(&state, caller.clone(), multibatch)
+                .await
+                .expect("admitted multi-batch stream opens");
+            crate::test_support::admit_accounts(&state, tenant, &[], &[]);
+            let frames: Vec<_> = out.frames.collect().await;
+            assert_eq!(frames.len(), 1);
+            assert!(
+                matches!(frames[0], Err(BifrostError::QueryForbidden)),
+                "multi-batch stream must enforce authority revocation: {frames:?}"
+            );
+
+            // 5. Pending stream retains per-frame authority checks and drop
+            //    ownership when cancelled.
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+            let gate = Arc::new(Notify::new());
+            let gate_wait = Arc::clone(&gate);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_flag = Arc::clone(&dropped);
+            struct DropGuard(Arc<AtomicBool>);
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let pending = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(async_stream::stream! {
+                    let _guard = DropGuard(dropped_flag);
+                    yield make_schema();
+                    gate_wait.notified().await;
+                    yield make_batch(9);
+                    yield make_terminal(1);
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let mut out = revalidated(&state, caller.clone(), pending)
+                .await
+                .expect("admitted pending stream opens");
+            assert!(matches!(
+                out.frames.next().await,
+                Some(Ok(QueryStreamFrame::Schema(_)))
+            ));
+            // Drop while pending: inner stream guard must settle immediately.
+            drop(out);
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "dropping pending revalidated stream must drop inner stream"
+            );
+
+            // 6. Pending stream revoked before second batch stops with QueryForbidden.
+            crate::test_support::admit_accounts(&state, tenant, &[caller.principal.id], &[]);
+            let gate2 = Arc::new(Notify::new());
+            let gate2_wait = Arc::clone(&gate2);
+            let pending2 = OracleQueryStream::test_new(
+                "fp-s10".to_owned(),
+                Box::pin(async_stream::stream! {
+                    yield make_schema();
+                    gate2_wait.notified().await;
+                    yield make_batch(7);
+                    yield make_terminal(1);
+                }),
+                tokio_util::sync::CancellationToken::new(),
+            );
+            let mut out2 = revalidated(&state, caller, pending2)
+                .await
+                .expect("admitted pending stream opens");
+            assert!(matches!(
+                out2.frames.next().await,
+                Some(Ok(QueryStreamFrame::Schema(_)))
+            ));
+            crate::test_support::admit_accounts(&state, tenant, &[], &[]);
+            gate2.notify_one();
+            let after_revoke = out2.frames.next().await;
+            assert!(
+                matches!(after_revoke, Some(Err(BifrostError::QueryForbidden))),
+                "pending stream must stop with QueryForbidden after revocation: {after_revoke:?}"
+            );
+        });
+    }
 }

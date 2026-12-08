@@ -157,15 +157,22 @@ pub(crate) struct QueryProfile {
     operators: Mutex<BTreeMap<String, ProfileValue>>,
 }
 
-/// Returns `true` when a non-noop global `metrics` recorder is installed.
+/// Returns `true` when a non-noop `metrics` recorder is active on this thread
+/// or globally.
+///
+/// `metrics::with_recorder` falls back to its crate-private
+/// `static NOOP_RECORDER: NoopRecorder` (zero-sized static symbol whose
+/// address is not `dangling()`). Real stateful recorders (such as Prometheus)
+/// have `size_of_val > 0`, and global ZST recorders installed via
+/// `set_global_recorder` (`Box::leak`) carry the dangling ZST address.
 #[inline]
 fn metrics_recorder_installed() -> bool {
     metrics::with_recorder(|recorder| {
-        let noop: &dyn metrics::Recorder = &metrics::NoopRecorder;
-        !std::ptr::eq(
-            std::ptr::from_ref(recorder).cast::<()>(),
-            std::ptr::from_ref(noop).cast::<()>(),
-        )
+        std::mem::size_of_val(recorder) > 0
+            || std::ptr::eq(
+                std::ptr::from_ref(recorder).cast::<()>(),
+                std::ptr::dangling::<()>(),
+            )
     })
 }
 
@@ -339,6 +346,7 @@ impl Drop for QueryProfile {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     use arrow::datatypes::{DataType, Field, Schema};
@@ -392,6 +400,177 @@ mod tests {
             events.get("FilterExec.output_rows"),
             Some(&ProfileValue::Count(0)),
             "operator row count missing: {events:?}"
+        );
+    }
+
+    /// Recording `metrics::Recorder` used to prove enabled `QueryProfile`
+    /// emission without mutating the process-global recorder.
+    struct RecordingMetrics {
+        counts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    }
+
+    impl RecordingMetrics {
+        fn new() -> (Self, Arc<std::sync::Mutex<BTreeMap<String, u64>>>) {
+            let counts = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+            (
+                Self {
+                    counts: Arc::clone(&counts),
+                },
+                counts,
+            )
+        }
+    }
+
+    struct RecordingCounter {
+        key: String,
+        counts: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
+    }
+
+    impl metrics::CounterFn for RecordingCounter {
+        fn increment(&self, value: u64) {
+            let mut guard = self.counts.lock().expect("counts lock");
+            *guard.entry(self.key.clone()).or_insert(0) += value;
+        }
+
+        fn absolute(&self, value: u64) {
+            let mut guard = self.counts.lock().expect("counts lock");
+            guard.insert(self.key.clone(), value);
+        }
+    }
+
+    impl metrics::Recorder for RecordingMetrics {
+        fn describe_counter(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_gauge(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn describe_histogram(
+            &self,
+            _: metrics::KeyName,
+            _: Option<metrics::Unit>,
+            _: metrics::SharedString,
+        ) {
+        }
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let label = key
+                .labels()
+                .map(|l| format!("{}={}", l.key(), l.value()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let full = if label.is_empty() {
+                key.name().to_owned()
+            } else {
+                format!("{}[{label}]", key.name())
+            };
+            metrics::Counter::from_arc(Arc::new(RecordingCounter {
+                key: full,
+                counts: Arc::clone(&self.counts),
+            }))
+        }
+        fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+            metrics::Gauge::noop()
+        }
+        fn register_histogram(
+            &self,
+            _: &metrics::Key,
+            _: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    /// Disabled profiling avoids per-query allocation, timing, and operator
+    /// folding; an installed recorder allocates an enabled profile and emits it
+    /// once only after its last descendant owner drops.
+    #[tokio::test]
+    async fn s10_disabled_profile_avoids_allocation_and_enabled_emits_once_after_settlement() {
+        // 1. Disabled path: no local/global metrics recorder and no DEBUG subscriber.
+        let disabled_a =
+            QueryProfile::new_if_enabled().unwrap_or_else(QueryProfile::disabled_shared);
+        let disabled_b =
+            QueryProfile::new_if_enabled().unwrap_or_else(QueryProfile::disabled_shared);
+        assert!(!disabled_a.is_enabled());
+        assert!(
+            Arc::ptr_eq(&disabled_a, &disabled_b),
+            "disabled queries must reuse the shared profile without per-query allocation"
+        );
+        let empty = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![Field::new(
+            "a",
+            DataType::Int64,
+            false,
+        )]))));
+        let root: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(lit(true), empty).expect("filter plan"));
+        let batches = collect(Arc::clone(&root), Arc::new(TaskContext::default()))
+            .await
+            .expect("empty filter executes");
+        assert!(batches.is_empty());
+
+        disabled_a.cut_read.timer().done();
+        disabled_a.fold_root(root.as_ref());
+        assert_eq!(disabled_a.cut_read.value(), 0);
+        assert!(
+            disabled_a
+                .operators
+                .lock()
+                .expect("operators lock")
+                .is_empty(),
+            "disabled profile must skip operator metric folding"
+        );
+
+        // 2. Enabled path: installed metrics recorder allocates a distinct
+        //    profile and emits exactly once when the last descendant drops.
+        let (recorder, counts) = RecordingMetrics::new();
+        metrics::with_local_recorder(&recorder, || {
+            let enabled = QueryProfile::new_if_enabled()
+                .expect("installed metrics recorder must enable QueryProfile");
+            assert!(enabled.is_enabled());
+            assert!(!Arc::ptr_eq(&enabled, &disabled_a));
+
+            enabled.cut_read.timer().done();
+            let descendant = Arc::clone(&enabled);
+            drop(enabled);
+            assert_eq!(
+                counts
+                    .lock()
+                    .expect("counts lock")
+                    .get("oracle_query_profiles_total")
+                    .copied()
+                    .unwrap_or(0),
+                0,
+                "profile must not emit before descendants settle"
+            );
+
+            descendant.fold_root(root.as_ref());
+            drop(descendant);
+        });
+
+        let emitted = counts.lock().expect("counts lock");
+        assert_eq!(
+            emitted.get("oracle_query_profiles_total").copied(),
+            Some(1),
+            "enabled profile must emit exactly once after last owner drops: {emitted:?}"
+        );
+        assert!(
+            emitted.contains_key("oracle_query_profile_nanoseconds_total[event=Oracle.cut_read]"),
+            "Oracle step metric missing from enabled emission: {emitted:?}"
+        );
+        assert!(
+            emitted.contains_key("oracle_query_profile_count_total[event=FilterExec.output_rows]"),
+            "folded operator metric missing from enabled emission: {emitted:?}"
         );
     }
 }

@@ -310,9 +310,7 @@ async fn a_failed_or_degraded_query_answers_nothing_complete() {
     let refused = experiments.search_runs(&complete_only()).await;
     server.set_tail_discovery_unavailable_for_test(false);
     assert_eq!(
-        degraded
-            .expect_err("a degraded read fails")
-            .code(),
+        degraded.expect_err("a degraded read fails").code(),
         "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
     assert_eq!(
@@ -379,9 +377,7 @@ async fn a_later_degraded_read_answers_nothing_complete() {
         "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
     assert_eq!(
-        refused
-            .expect_err("a degraded query refuses")
-            .code(),
+        refused.expect_err("a degraded query refuses").code(),
         "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
     assert_eq!(

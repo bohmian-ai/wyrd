@@ -28,8 +28,9 @@ export async function action({ params, request }: ActionFunctionArgs) {
     const body: unknown = await request.json().catch(() => null);
     const reads = validateExperimentReads(typeof body === 'object' && body !== null ? (body as { reads?: unknown }).reads : undefined);
     if (!Array.isArray(reads)) return refuse(reads);
-    const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
-    const settled = await untilDeparted({ request }, (signal) => executor.run(reads.map(planExperimentRead), signal));
+    const settled = await untilDeparted({ request }, (signal) =>
+      nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body, signal)).run(reads.map(planExperimentRead), signal),
+    );
     return Response.json({ results: settled.map((result) => (result.ok ? { ok: true, data: result.value } : { ok: false, problem: result.problem })) });
   } catch (cause) {
     // The session guard refuses with its problem as a response; anything else thrown is a failed upstream call, answered without its diagnostics.

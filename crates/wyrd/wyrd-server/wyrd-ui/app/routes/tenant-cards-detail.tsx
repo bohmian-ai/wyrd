@@ -12,7 +12,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { useMemo, useState } from 'react';
-import { Link, data as answer, redirect, useLoaderData, useLocation, useNavigate, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
+import { Link, data as answer, redirect, useLoaderData, useLocation, useNavigate, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs, type ShouldRevalidateFunctionArgs } from 'react-router';
 import { Cards, type AnalyticsAsset, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import type { ActionIntent, ActionState, CardRef, Loaded } from 'wyrd-ai-ui/contract';
 import type { CardRelationship, VersionPage } from 'wyrd-ai-ui/cards';
@@ -334,6 +334,33 @@ export function action({ params, request }: ActionFunctionArgs) {
         return refusal(safeProblem({ code: 'WYRD_SPEC_400_VALIDATION' }));
     }
   });
+}
+
+const CARD_OWN_TABS = new Set(['files', 'yaml', 'versions']);
+
+/**
+ * Navigating inside an Experiment workspace (switching Experiment tabs,
+ * selecting/comparing Runs, paging, filtering, or opening artifacts) never
+ * re-runs the Card detail loader: the workspace owns its own closed reads.
+ */
+export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
+  if (formMethod || currentUrl.pathname !== nextUrl.pathname || currentUrl.search === nextUrl.search) return defaultShouldRevalidate;
+  const cur = currentUrl.searchParams;
+  const nxt = nextUrl.searchParams;
+  if (
+    cur.get('kind') === 'Experiment' &&
+    nxt.get('kind') === 'Experiment' &&
+    cur.get('name') === nxt.get('name') &&
+    cur.get('version') === nxt.get('version') &&
+    cur.get('uid') === nxt.get('uid') &&
+    !cur.has('chooser') &&
+    !nxt.has('chooser') &&
+    !CARD_OWN_TABS.has(cur.get('tab') ?? '') &&
+    !CARD_OWN_TABS.has(nxt.get('tab') ?? '')
+  ) {
+    return false;
+  }
+  return defaultShouldRevalidate;
 }
 
 export const meta = ({ data }: { data?: DetailData }) => [{ title: `${data?.cardRef ? `${data.cardRef.name}@${data.cardRef.version}` : 'Card'} · Cards · Wyrd` }];

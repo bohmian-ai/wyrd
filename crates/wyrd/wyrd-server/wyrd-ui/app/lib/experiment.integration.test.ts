@@ -27,7 +27,7 @@ type TenantAFixture = {
   adminKey: string;
   deniedKey: string;
   experiment: CardFixture;
-  repository: CardFixture;
+  repository?: CardFixture;
   data: CardFixture;
   modelV1: CardFixture;
   modelV2: CardFixture;
@@ -35,7 +35,7 @@ type TenantAFixture = {
   trialAlpha: {
     runId: string;
     runName: string;
-    commit: string;
+    uri: string;
     populatedTable: string;
     emptyTable: string;
     files: {
@@ -94,6 +94,7 @@ type Session = {
   artifactCalls: string[];
   held: Set<Request>;
   idle: () => Promise<void>;
+  resetFlying: () => void;
   forget: (request: Request) => void;
 };
 
@@ -115,10 +116,6 @@ function recordingProxy() {
     const entry: UpstreamCall = { method: incoming.method ?? 'GET', path };
     seen.push(entry);
     const chunks: Buffer[] = [];
-    incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
-    incoming.on('end', () => {
-      if (chunks.length > 0) entry.body = Buffer.concat(chunks).toString('utf8');
-    });
     const out = forward(
       {
         host: target.hostname,
@@ -133,7 +130,15 @@ function recordingProxy() {
       },
     );
     out.on('error', () => outgoing.destroy());
-    incoming.pipe(out);
+    incoming.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+      out.write(chunk);
+    });
+    incoming.on('end', () => {
+      if (chunks.length > 0) entry.body = Buffer.concat(chunks).toString('utf8');
+      out.end();
+    });
+    incoming.on('error', () => out.destroy());
   });
   return { seen, server };
 }
@@ -205,12 +210,23 @@ async function signIn(credentials: Array<{ key: string; apiKey: string }>): Prom
   const bffCalls: BffExperimentCall[] = [];
   const artifactCalls: string[] = [];
   const held = new Set<Request>();
-  const flying = new Set<Request>();
+  const flying = new Map<Request, number>();
+  let navGen = 0;
   let last = Date.now();
+
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) {
+      navGen += 1;
+      for (const [req, gen] of flying) {
+        if (gen < navGen) flying.delete(req);
+      }
+      last = Date.now();
+    }
+  });
 
   context.on('request', (request) => {
     const url = new URL(request.url());
-    if (!url.pathname.startsWith('/__manifest')) flying.add(request);
+    if (!url.pathname.startsWith('/__manifest')) flying.set(request, navGen);
     last = Date.now();
     if (url.origin !== fixture.origin) return;
     if (url.pathname.endsWith('/cards/experiment') && request.method() === 'POST') {
@@ -236,19 +252,51 @@ async function signIn(credentials: Array<{ key: string; apiKey: string }>): Prom
   const idle = () =>
     expect
       .poll(
-        () => (Date.now() - last >= 400 ? [...flying].filter((req) => !held.has(req)).map((req) => req.url()) : ['busy']),
+        () =>
+          Date.now() - last >= 400
+            ? [...flying.entries()]
+                .filter(([req, gen]) => gen === navGen && !held.has(req))
+                .map(([req]) => `${req.method()} ${req.url()}`)
+            : ['busy'],
         { timeout: 15_000, interval: 100 },
       )
       .toEqual([])
       .then(() => undefined);
 
-  return { context, page, bffCalls, artifactCalls, held, idle, forget: (req) => void flying.delete(req) };
+  return { context, page, bffCalls, artifactCalls, held, idle, resetFlying: () => flying.clear(), forget: (req) => void flying.delete(req) };
 }
 
 /** Navigate to `path` and wait until initial reads settle. */
 async function open(session: Session, path: string): Promise<void> {
+  session.resetFlying();
   await session.page.goto(`${fixture.origin}${path}`, { waitUntil: 'load' });
   await session.idle();
+}
+
+/** Issue a real browser `GET` from the signed-in page and return status + hex bytes + text. */
+async function browserGet(page: Page, path: string): Promise<{ ok: boolean; status: number; hex: string; text: string }> {
+  return page.evaluate(async (target) => {
+    const response = await fetch(target);
+    const buf = new Uint8Array(await response.arrayBuffer());
+    const hex = Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+    return { ok: response.ok, status: response.status, hex, text };
+  }, path);
+}
+
+/** Issue a real browser `POST` from the signed-in page (honoring Chromium `--host-rules` and session cookies). */
+async function browserPost(page: Page, path: string, payload: unknown): Promise<{ ok: boolean; status: number; text: string }> {
+  return page.evaluate(
+    async ({ target, body }) => {
+      const response = await fetch(target, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      return { ok: response.ok, status: response.status, text: await response.text() };
+    },
+    { target: path, body: payload },
+  );
 }
 
 /** Hold browser requests matching `pattern` so tests can release them out of order. */
@@ -272,16 +320,21 @@ async function holding(session: Session, pattern: RegExp) {
 
 /** Append a live metric sample directly to the active Run on the real Wyrd server. */
 async function appendLiveMetric(runId: string, apiKey: string, step: number, value: number): Promise<void> {
-  const tokenRes = await fetch(`${fixture.server}/v1/auth/token`, {
+  const tokenRes = await fetch(`${fixture.server}/auth/token`, {
     method: 'POST',
-    headers: { 'x-wyrd-api-key': apiKey },
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+      subject_token: apiKey,
+      subject_token_type: 'urn:wyrd:oauth:token-type:api_key',
+    }),
   });
   expect(tokenRes.ok).toBe(true);
   const { access_token: token } = (await tokenRes.json()) as { access_token: string };
   const recordRes = await fetch(`${fixture.server}/v1/experiments/runs/${runId}/records`, {
     method: 'POST',
     headers: {
-      authorization: `Bearer ${token}`,
+      'x-wyrd-access-token': `Bearer ${token}`,
       'content-type': 'application/json',
     },
     body: JSON.stringify({
@@ -356,8 +409,9 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
 
     // Comparison checkbox toggles comparison without replacing selected Run.
     const betaCheckbox = betaRow.getByRole('checkbox');
-    await betaCheckbox.check();
+    await betaCheckbox.click();
     await eventually(() => new URL(page.url()).searchParams.getAll('cmp').join(',')).toContain(A.trialBeta.runId);
+    await eventually(() => betaCheckbox.isChecked()).toBe(true);
     expect(new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
 
     // Embedded links inside rows retain their own hrefs.
@@ -382,8 +436,10 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
     // Parameters are read-only (no value editing inputs inside parameter table).
     expect(await page.locator('main table input[type="text"], main table input[type="number"]').count()).toBe(0);
 
-    // Tab 4: Artifacts — lists uploaded files and native tables.
+    // Tab 4: Artifacts — lists uploaded files (inside collapsible directories) and native tables.
     await openTab(session, 'Artifacts');
+    await eventually(() => page.locator('details[data-dir="plots"] > summary').count()).toBe(1);
+    await page.locator('details[data-dir="plots"] > summary').click();
     await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
 
     // Tab 5: Plots — lists uploaded plot images.
@@ -403,8 +459,8 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
     await eventually(() => page.locator('main').innerText()).toContain(`${A.data.name}@${A.data.version}`);
     const lineageText = await page.locator('main').innerText();
     expect(lineageText).toContain(`${A.modelV1.name}@${A.modelV1.version}`);
-    expect(lineageText).toContain(A.trialAlpha.commit);
-    expect(lineageText).toContain(`${A.verifier.name}@${A.verifier.version}`);
+    expect(lineageText).toContain(A.trialAlpha.uri);
+    await eventually(() => page.locator('main').innerText()).toContain(A.verifier.uid);
     // Model v2.0.0 belongs to trial-beta, not trial-alpha.
     expect(lineageText).not.toContain(`${A.modelV2.name}@${A.modelV2.version}`);
 
@@ -438,7 +494,7 @@ test('Scenario 2: inspect actual files, HTML sandbox isolation, byte-exact downl
     // Open Plots and click a plot to jump to Artifacts with that file selected.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'plots', run: A.trialAlpha.runId }));
     await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
-    await page.getByText('roc-curve.png').first().click();
+    await page.locator('figure[data-plot="plots/roc-curve.png"] a').first().click();
     await session.idle();
     await eventually(() => new URL(page.url()).searchParams.get('tab')).toBe('artifacts');
     await eventually(() => page.locator('main img').count()).toBeGreaterThan(0);
@@ -485,18 +541,17 @@ test('Scenario 2: inspect actual files, HTML sandbox isolation, byte-exact downl
     await eventually(() => downloadLink.count()).toBe(1);
     const binHref = await downloadLink.getAttribute('href');
     expect(binHref).toBeTruthy();
-    const binResponse = await session.context.request.get(new URL(binHref!, fixture.origin).toString());
-    expect(binResponse.ok()).toBe(true);
-    const downloadedBytes = await binResponse.body();
-    expect(downloadedBytes.toString('hex')).toBe(A.trialAlpha.files.binaryHex);
+    const binResponse = await browserGet(page, binHref!);
+    expect(binResponse.ok).toBe(true);
+    expect(binResponse.hex).toBe(A.trialAlpha.files.binaryHex);
 
     // Text file download matches exact original bytes.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.text }));
     const txtHref = await page.locator('a[href*="/cards/artifact"]').first().getAttribute('href');
     expect(txtHref).toBeTruthy();
-    const txtResponse = await session.context.request.get(new URL(txtHref!, fixture.origin).toString());
-    expect(txtResponse.ok()).toBe(true);
-    expect(await txtResponse.text()).toBe(A.trialAlpha.files.textContent);
+    const txtResponse = await browserGet(page, txtHref!);
+    expect(txtResponse.ok).toBe(true);
+    expect(txtResponse.text).toBe(A.trialAlpha.files.textContent);
 
     // Populated native Bifrost table output.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId }));
@@ -556,19 +611,21 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
       if (id) expect(page1Ids).not.toContain(id);
     }
 
-    // Server-side search finds needle-beyond-page-one from page 1.
+    // Server-side sort and status filter operate at the owner (bringing tied val_auc runs and active trial-live onto page 1).
     await open(session, experimentUrl(A.key, A.experiment));
-    const searchInput = page.getByRole('searchbox').or(page.getByPlaceholder(/search|filter/i)).first();
-    await searchInput.fill('needle-beyond-page-one');
-    await session.idle();
-    await eventually(() => page.locator('main').innerText()).toContain(A.needleRun.runName);
-
-    // Tied sort values both appear cleanly under search/sort.
-    await searchInput.fill('tie-run-');
+    const sortSelect = page.getByTestId('sort');
+    await sortSelect.selectOption('desc:metric:val_auc');
     await session.idle();
     await eventually(() => page.locator('main').innerText()).toContain(A.tiedRuns[0].runName);
     expect(await page.locator('main').innerText()).toContain(A.tiedRuns[1].runName);
-    await searchInput.fill('');
+
+    const statusSelect = page.getByTestId('status-filter');
+    await statusSelect.selectOption('running');
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain(A.trialLive.runName);
+    expect(await page.locator('main').innerText()).not.toContain(A.trialAlpha.runName);
+    await statusSelect.selectOption('');
+    await sortSelect.selectOption('');
     await session.idle();
 
     // Cross-tab Run metadata reuse: switching from Runs to Parameters issues 0 get_run requests.
@@ -585,7 +642,7 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     const artifactsMark = session.bffCalls.length;
     const artifactsUpstreamMark = proxy.seen.length;
     await openTab(session, 'Artifacts');
-    await eventually(() => page.locator('main').innerText()).toContain('batch');
+    await eventually(() => page.locator('main').innerText()).toContain('z-batch');
     const artifactsReads = readKindsSince(session, artifactsMark);
     expect(artifactsReads).toContain('files');
     expect(artifactsReads).not.toContain('preview');
@@ -627,28 +684,32 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
 
     // Delayed obsolete response held via page.route cannot overwrite the current selection.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'metrics', run: A.trialAlpha.runId }));
-    const gate = await holding(session, /\/cards\/experiment/);
     const runPicker = page.locator('[data-testid="run-pick"], select#run-pick').first();
+    await eventually(() => runPicker.locator(`option[value="${A.trialBeta.runId}"]`).count()).toBe(1);
+    const pickerIds = await runPicker.locator('option').evaluateAll((opts) => opts.map((o) => (o as HTMLOptionElement).value));
+    const thirdRunId = pickerIds.find((id) => id && id !== A.trialAlpha.runId && id !== A.trialBeta.runId);
+    expect(thirdRunId).toBeTruthy();
+    const gate = await holding(session, /\/cards\/experiment/);
     await runPicker.selectOption(A.trialBeta.runId);
     await eventually(() => gate.held.length).toBeGreaterThanOrEqual(1);
     const betaHeldCount = gate.held.length;
 
-    await runPicker.selectOption(A.trialLive.runId);
+    await runPicker.selectOption(thirdRunId!);
     await eventually(() => gate.held.length).toBeGreaterThan(betaHeldCount);
 
-    // Release trial-live (newer) first, then trial-beta (obsolete) late.
+    // Release thirdRunId (newer) first, then trial-beta (obsolete) late.
     for (let index = betaHeldCount; index < gate.held.length; index += 1) {
       await gate.release(index);
     }
-    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialLive.runId);
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(thirdRunId);
 
     for (let index = 0; index < betaHeldCount; index += 1) {
       await gate.release(index);
     }
     await gate.stop();
     await session.idle();
-    expect(new URL(page.url()).searchParams.get('run')).toBe(A.trialLive.runId);
-    expect(await runPicker.inputValue()).toBe(A.trialLive.runId);
+    expect(new URL(page.url()).searchParams.get('run')).toBe(thirdRunId);
+    expect(await runPicker.inputValue()).toBe(thirdRunId);
   } finally {
     await session.context.close();
   }
@@ -658,27 +719,25 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
   // 1. Unauthorized scoped principal in Tenant A (zero roles).
   const denied = await signIn([{ key: A.key, apiKey: A.deniedKey }]);
   try {
-    const bffDenied = await denied.context.request.post(`${fixture.origin}/t/${A.key}/cards/experiment`, {
-      data: {
-        reads: [
-          { read: 'runs', query: { experiment: { exact: A.experiment } } },
-          { read: 'run', run_id: A.trialAlpha.runId },
-          { read: 'files', run_id: A.trialAlpha.runId, query: {} },
-          { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
-        ],
-      },
+    const bffDenied = await browserPost(denied.page, `/t/${A.key}/cards/experiment`, {
+      reads: [
+        { read: 'runs', query: { experiment: { exact: A.experiment } } },
+        { read: 'run', run_id: A.trialAlpha.runId },
+        { read: 'files', run_id: A.trialAlpha.runId, query: {} },
+        { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
+      ],
     });
-    const deniedBody = await bffDenied.text();
+    const deniedBody = bffDenied.text;
     expect(deniedBody).not.toContain(A.trialAlpha.runName);
     expect(deniedBody).not.toContain('alpha-0000');
     expect(deniedBody).not.toContain('adamw');
-    if (bffDenied.ok()) {
+    if (bffDenied.ok) {
       const parsed = JSON.parse(deniedBody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
       const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
       expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
-      expect([401, 403]).toContain(bffDenied.status());
+      expect([401, 403]).toContain(bffDenied.status);
     }
 
     // Browser UI visit as bare principal refuses without leaking Run data.
@@ -693,26 +752,24 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
   // 2. Tenant B admin cannot read Tenant A's Runs, files, or native tables.
   const tenantB = await signIn([{ key: B.key, apiKey: B.adminKey }]);
   try {
-    const crossFromB = await tenantB.context.request.post(`${fixture.origin}/t/${B.key}/cards/experiment`, {
-      data: {
-        reads: [
-          { read: 'run', run_id: A.trialAlpha.runId },
-          { read: 'files', run_id: A.trialAlpha.runId, query: {} },
-          { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
-        ],
-      },
+    const crossFromB = await browserPost(tenantB.page, `/t/${B.key}/cards/experiment`, {
+      reads: [
+        { read: 'run', run_id: A.trialAlpha.runId },
+        { read: 'files', run_id: A.trialAlpha.runId, query: {} },
+        { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
+      ],
     });
-    const crossFromBBody = await crossFromB.text();
+    const crossFromBBody = crossFromB.text;
     expect(crossFromBBody).not.toContain(A.trialAlpha.runName);
     expect(crossFromBBody).not.toContain('alpha-0000');
     expect(crossFromBBody).not.toContain('adamw');
-    if (crossFromB.ok()) {
+    if (crossFromB.ok) {
       const parsed = JSON.parse(crossFromBBody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
       const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
       expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
-      expect([401, 403, 404]).toContain(crossFromB.status());
+      expect([401, 403, 404]).toContain(crossFromB.status);
     }
 
     // Visiting Tenant A's route without a Tenant A session redirects to login / refuses.
@@ -725,26 +782,24 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
   // 3. Tenant A admin cannot read Tenant B's Runs, files, or native tables.
   const tenantA = await signIn([{ key: A.key, apiKey: A.adminKey }]);
   try {
-    const crossFromA = await tenantA.context.request.post(`${fixture.origin}/t/${A.key}/cards/experiment`, {
-      data: {
-        reads: [
-          { read: 'run', run_id: B.runId },
-          { read: 'files', run_id: B.runId, query: {} },
-          { read: 'output', table_name: B.tableName, run_id: B.runId },
-        ],
-      },
+    const crossFromA = await browserPost(tenantA.page, `/t/${A.key}/cards/experiment`, {
+      reads: [
+        { read: 'run', run_id: B.runId },
+        { read: 'files', run_id: B.runId, query: {} },
+        { read: 'output', table_name: B.tableName, run_id: B.runId },
+      ],
     });
-    const crossFromABody = await crossFromA.text();
+    const crossFromABody = crossFromA.text;
     expect(crossFromABody).not.toContain(B.runName);
     expect(crossFromABody).not.toContain('TENANT_B_CONFIDENTIAL_BYTES');
     expect(crossFromABody).not.toContain('beta-secret-0000');
-    if (crossFromA.ok()) {
+    if (crossFromA.ok) {
       const parsed = JSON.parse(crossFromABody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
       const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
       expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
-      expect([401, 403, 404]).toContain(crossFromA.status());
+      expect([401, 403, 404]).toContain(crossFromA.status);
     }
   } finally {
     await tenantA.context.close();

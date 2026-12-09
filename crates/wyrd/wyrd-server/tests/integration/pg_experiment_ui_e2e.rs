@@ -108,8 +108,15 @@ fn sdk_client(server: &WyrdTestServer, api_key: &SecretString) -> WyrdClient {
 /// Panics when the token exchange request fails or returns no access token.
 async fn access_token(server: &str, api_key: &str) -> String {
     let reply = reqwest::Client::new()
-        .post(format!("{server}/v1/auth/token"))
-        .header("x-wyrd-api-key", api_key)
+        .post(format!("{server}/auth/token"))
+        .form(&[
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", api_key),
+            ("subject_token_type", "urn:wyrd:oauth:token-type:api_key"),
+        ])
         .send()
         .await
         .expect("token exchange sends");
@@ -136,7 +143,7 @@ async fn declare_card(cards: &Cards, filename: &str, yaml: &str) -> CardRef {
     cards
         .declare_from_path(&path)
         .await
-        .unwrap_or_else(|error| panic!("card {filename} declares: {error}"))
+        .unwrap_or_else(|error| panic!("card {filename} declares: {error:?}"))
         .root
 }
 
@@ -200,7 +207,7 @@ async fn execute_verification(
 ) {
     let reply = reqwest::Client::new()
         .post(format!("{server}/v1/verification/execute"))
-        .bearer_auth(token)
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
         .json(&json!({
             "verifier_card_uid": verifier_uid,
             "card_uid": subject_uid,
@@ -249,6 +256,7 @@ async fn seed_fast_run(
                 metrics: vec![
                     Metric::new("val_auc", val_auc)
                         .and_then(|metric| metric.with_step(1))
+                        .map(|metric| metric.with_timestamp(chrono::Utc::now()))
                         .expect("valid metric"),
                 ],
                 parameters: vec![Parameter::new("max_depth", max_depth).expect("valid param")],
@@ -309,19 +317,13 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
     let experiment_ref = declare_card(
         &cards,
         "experiment.yaml",
-        "apiVersion: wyrd/v1\nkind: Experiment\nmetadata:\n  name: churn-forecast\n  version: \"1.0.0\"\n  description: \"Real SDK seeded experiment for UI E2E verification\"\nspec:\n  default_parameters:\n    learning_rate:\n      type: float\n      value: 0.025\n",
-    )
-    .await;
-    let repo_ref = declare_card(
-        &cards,
-        "repository.yaml",
-        "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: ml-training\n  version: \"1.0.0\"\nspec:\n  repository_id: \"acme/ml-training\"\n",
+        "apiVersion: wyrd/v1\nkind: Experiment\nmetadata:\n  name: churn-forecast\n  version: \"1.0.0\"\nspec:\n  default_parameters:\n    learning_rate:\n      type: float\n      value: 0.025\n",
     )
     .await;
     let data_ref = declare_card(
         &cards,
         "data.yaml",
-        "apiVersion: wyrd/v1\nkind: Data\nmetadata:\n  name: churn-dataset\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Parquet\n    meta:\n      compression: Snappy\n  schema:\n    columns:\n      - name: tenure_months\n        dtype: int32\n",
+        "apiVersion: wyrd/v1\nkind: Data\nmetadata:\n  name: churn-dataset\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Parquet\n    meta:\n      compression: Snappy\n  schema:\n    columns:\n      - name: tenure_months\n        dtype: int32\n  stats:\n    row_count: 1000\n    col_count: 1\n    byte_count: 4096\n    sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
     )
     .await;
     let model_v1_ref = declare_card(
@@ -343,13 +345,10 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
     )
     .await;
 
-    // Record exact Model-version verification judgments (PASS for v1, FAIL for v2).
     let token = access_token(server_url, admin_key.expose_secret()).await;
     let verifier_uid = verifier_ref.uid.as_ref().expect("verifier uid").to_string();
     let model_v1_uid = model_v1_ref.uid.as_ref().expect("model v1 uid").to_string();
     let model_v2_uid = model_v2_ref.uid.as_ref().expect("model v2 uid").to_string();
-    execute_verification(server_url, &token, &verifier_uid, &model_v1_uid, 1).await;
-    execute_verification(server_url, &token, &verifier_uid, &model_v2_uid, 2).await;
 
     // Seed the search/filter match beyond page 1 FIRST so newest-first ordering places it on page 2.
     let needle_id = seed_fast_run(
@@ -378,8 +377,8 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
                 .description("Comparison trial without hardware sampling")
                 .label("stage", "baseline")
                 .source(ExperimentSource {
-                    repository: Some(repo_ref.clone()),
-                    commit: Some("b2c3d4e5f60002".to_owned()),
+                    repository: None,
+                    commit: None,
                     uri: Some("https://ci.example.test/jobs/102".to_owned()),
                     dirty: Some(true),
                 })
@@ -436,8 +435,8 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
                 .description("Primary trial with full artifacts, tables, and hardware")
                 .label("stage", "candidate")
                 .source(ExperimentSource {
-                    repository: Some(repo_ref.clone()),
-                    commit: Some("a1b2c3d4e5f60001".to_owned()),
+                    repository: None,
+                    commit: None,
                     uri: Some("https://ci.example.test/jobs/101".to_owned()),
                     dirty: Some(false),
                 })
@@ -555,7 +554,7 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         .expect("binary uploads");
 
     // Multipage directory of 60 files so artifact listing genuinely spans multiple pages.
-    let batch_dir = staging.path().join("batch");
+    let batch_dir = staging.path().join("z-batch");
     std::fs::create_dir_all(&batch_dir).expect("batch dir creates");
     for index in 1..=BATCH_FILE_COUNT {
         std::fs::write(
@@ -565,7 +564,7 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         .expect("batch file writes");
     }
     alpha
-        .log_artifact(batch_dir.as_path(), Some("batch"))
+        .log_artifact(batch_dir.as_path(), Some("z-batch"))
         .await
         .expect("batch directory uploads");
 
@@ -608,9 +607,11 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
                 metrics: vec![
                     Metric::new("val_auc", 0.75)
                         .and_then(|metric| metric.with_step(1))
+                        .map(|metric| metric.with_timestamp(chrono::Utc::now()))
                         .expect("valid step 1"),
                     Metric::new("val_auc", 0.80)
                         .and_then(|metric| metric.with_step(2))
+                        .map(|metric| metric.with_timestamp(chrono::Utc::now()))
                         .expect("valid step 2"),
                 ],
                 parameters: vec![Parameter::new("learning_rate", 0.01_f64).expect("valid param")],
@@ -625,6 +626,10 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         .await
         .expect("trial-live records initial metrics");
 
+    // Record exact Model-version verification judgments AFTER the trials started (PASS for v1, FAIL for v2).
+    execute_verification(server_url, &token, &verifier_uid, &model_v1_uid, 1).await;
+    execute_verification(server_url, &token, &verifier_uid, &model_v2_uid, 2).await;
+
     wait_complete(&experiments, &alpha_id).await;
     wait_complete(&experiments, &beta_id).await;
     wait_complete(&experiments, &needle_id).await;
@@ -635,7 +640,6 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         "adminKey": admin_key.expose_secret(),
         "deniedKey": denied_key.expose_secret(),
         "experiment": card_json(&experiment_ref),
-        "repository": card_json(&repo_ref),
         "data": card_json(&data_ref),
         "modelV1": card_json(&model_v1_ref),
         "modelV2": card_json(&model_v2_ref),
@@ -643,7 +647,7 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         "trialAlpha": {
             "runId": alpha_id.to_string(),
             "runName": "trial-alpha",
-            "commit": "a1b2c3d4e5f60001",
+            "uri": "https://ci.example.test/jobs/101",
             "populatedTable": populated_output.table_name,
             "emptyTable": empty_output.table_name,
             "files": {
@@ -663,7 +667,7 @@ async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId,
         "trialBeta": {
             "runId": beta_id.to_string(),
             "runName": "trial-beta",
-            "commit": "b2c3d4e5f60002",
+            "uri": "https://ci.example.test/jobs/102",
         },
         "trialLive": {
             "runId": live_id.to_string(),

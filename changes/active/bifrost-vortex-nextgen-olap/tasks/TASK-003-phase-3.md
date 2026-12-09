@@ -193,6 +193,15 @@ numeric or display precision. At the computation boundary assert A's selected
 hot time is zero and its raw hot sum is 420 ms. The old scoring code must
 fail the score or zero-preservation assertion.
 
+**Live evidence (Journey 3.1 — COMPLETE on `d3e4270f0`)**
+
+- Assertions: `benchmarks/clickbench/test_leaderboard.py` (`test_acceptance_3_1_computation_boundary`, `test_acceptance_3_1_cli_invocation`, `test_zero_and_sub_millisecond_times_without_1ms_floor`, `test_unequal_hot_runs_and_failed_hot_run_exclusion`, `test_cohort_change_updates_best_and_shifted_ratios`, `test_complete_43_filtering_and_filter_disclosure_cli`, `test_same_host_local_baseline_comparison_cli`).
+- Focused commands:
+  - `mise exec -- uv run --directory sdks/wyrd-sdk-python ruff check ../../benchmarks/clickbench/leaderboard.py ../../benchmarks/clickbench/test_leaderboard.py`
+  - `mise exec -- uv run --directory sdks/wyrd-sdk-python pytest -v ../../benchmarks/clickbench/test_leaderboard.py`
+- RED (`816b83d2bf`, after Codex `$wyrd-task-review` tightened 3 P1 test gaps on `0cdad19f76`): 7 collected, 7 failed (baseline accepted `SystemC`, dropped `0.0`, applied 1-ms floor, used unshifted ratios, omitted disclosures).
+- GREEN (`d3e4270f0`, zero edits to `test_leaderboard.py` after handoff): `All checks passed!`, `7 passed in 0.20s`. Engine Gate 2/3 N/A (non-measurement reporting contract).
+
 ### 2. A caller executes and repeats prepared scalar SQL
 
 REQ-001, REQ-002, REQ-004, REQ-007, REQ-008. A tenant SDK caller loads real

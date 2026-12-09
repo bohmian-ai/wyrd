@@ -526,3 +526,39 @@
   - **`Q09: 302 → 460 ms (+158 ms)`** and **`Q32: 604 → 761 ms (+156 ms)`** isolate the exact `16c → 32c` scaling bottlenecks (per-worker allocator churn & Phase 1→2 fan-in) targeted in `E4a`/`E4b`.
 - **Artifacts:** `results/E2-Rev/{result.json,summary.md,result-32c64g.json,summary-32c64g.md}`, `results/ledger.jsonl`, saved state `clickbench-state-100-e2rev4`.
 - **Next:** **`E4a`** (`<= 4.0 s` Best-Hot: decouple `DecodedOnPairCache` cap on 32 GiB pods to `4.5 GiB`, pin `datafusion@95ef4d645` for `Q29`/`Q35`, worker-scratch FastLanes decode eliminating `mi_page_free_list_extend`, fast `OnPair` `octet_length` for `Q27`, SIMD `memmem` `LIKE` over cached dicts for `Q20–Q23`, and begin eliminating `16c → 32c` allocator churn).
+
+---
+
+## Phase 3 (`TASK-003`) — Prepared execution through real Oracle consumers
+
+- **Pinned Control:** Wyrd `2c96d8a832` (control `c7c693caa2` / `0bb9b36842`), Vortex `50bc9d8690`, Compaction `be6db90f44`.
+  - 16 vCPU / 32 GiB Gate 4 control: `69.88 s` load, `6.95 GiB`, `0 B` dead data, `11.01 s` best-hot / `79.4 ms` geomean, 43/43 verified.
+  - 32 vCPU / 64 GiB control: `65.75 s` load, `7.00 GiB`, `8.63 s` best-hot / `75.8 ms` geomean.
+
+### Phase 3 / Journey 3.1 — Official ClickBench leaderboard scoring & disclosure (`REQ-010`)
+
+- **Status:** **COMPLETE** (pinned commit `d3e4270f0`, non-measurement reporting contract; engine Gate 2/3 N/A).
+- **Type:** Non-measurement reporting contract (engine Gate 2/3 not applicable).
+- **Purpose:** Update `benchmarks/clickbench/leaderboard.py` to compute the official ClickBench shifted-ratio score `geomean((0.010 + time) / (0.010 + cohort_best_time))` in seconds, select `min(run2, run3)` only when both hot repetitions succeed (preserving `0.0` as valid), keep raw hot sum and raw geomean separate without the 1-ms floor, disclose category/hardware/tuned filters, complete 43/43 eligibility, exclusions, pinned official method/source, and keep final SELECT caching disabled while distinguishing intermediate reuse.
+- **TDD & Review Handoff:**
+  - Test-only RED committed at `0cdad19f76` -> tightened to `816b83d2bf` after Codex `$wyrd-task-review` caught 3 P1 test gaps (explicit official method/source & cache-policy disclosure, explicit unavailable local-baseline status, and 3rd-rep-faster / `0.0` / failed-rep local-result cases).
+  - Baseline RED on `816b83d2bf`: `mise exec -- uv run --directory sdks/wyrd-sdk-python pytest -v --tb=short ../../benchmarks/clickbench/test_leaderboard.py` -> **7 collected, 7 failed** (meaningful behavioral failures on old 1-ms floor, `0.0` drop, failed hot rep acceptance, unshifted ratio, missing disclosures).
+- **Implementation & GREEN Verification (`d3e4270f0`):**
+  - `mise exec -- uv run --directory sdks/wyrd-sdk-python ruff check ../../benchmarks/clickbench/leaderboard.py ../../benchmarks/clickbench/test_leaderboard.py` -> `All checks passed!`
+  - `mise exec -- uv run --directory sdks/wyrd-sdk-python pytest -v ../../benchmarks/clickbench/test_leaderboard.py` -> **7 passed in 0.20s** (zero edits to `test_leaderboard.py` after accepted handoff).
+- **Learning:** Sharing `select_hot_times` between leaderboard cohort entries and `parse_local_result` prevents local comparison drift on 0-ms and failed-repetition handling.
+- **Next:** Journey 3.2 (Prepared scalar SQL + Vortex `PreparedPrimitive<T>` + `oracle/fused/` core + REQ-011 first instrumented milestone).
+
+### Phase 3 / Journey 3.2 — Prepared scalar SQL, `oracle/fused/` core & REQ-011 diagnostics (`REQ-001`, `REQ-002`, `REQ-004`, `REQ-007`, `REQ-008`, `REQ-011`)
+
+- **Status:** In progress (preparing implementation & test-only RED handoffs).
+- **Principal variable:** Replacing ad-hoc scalar decode/allocation with Vortex `PreparedPrimitive<T>` (`vortex-fastlanes`) + `oracle/fused/` scalar aggregate core + persisted Oracle worker fusion (`rewrite_worker_plan`) + opt-in REQ-011 work diagnostics.
+- **Fixed workload & control:** Pinned control `2c96d8a832` (Wyrd `c7c693caa2`/`0bb9b36842`, Vortex `50bc9d8690`, Compaction `be6db90f44`); 16 vCPU / 32 GiB (`11.01 s` best-hot, `79.4 ms` geomean, 43/43 verified).
+- **Hypothesis:** Preparing FastLanes/Primitive/BitPacked/FoR/RLE/Constant segments once and decoding <=1,024-value tiles into reusable scratch with zero per-tile heap allocation, wired through `oracle/fused/` (including cached-plan rebinding, follower, and persisted Oracle worker) will eliminate per-tile decode allocations on scalar aggregates and establish exact opt-in REQ-011 work visibility across local and remote paths with zero overhead when disabled.
+- **Falsifier:** Per-tile heap allocation in `decode_tile`, fallback/generic decode firing on fully eligible new-edition scalar inputs, missing remote worker fusion or double-counted remote metrics, SQL/schema/terminal mismatch vs DataFusion, or ordinary metrics recorder enabling work capture.
+- **Planned tests:**
+  - Vortex owner (`vortex-fastlanes` `chunk_unpack::prepared::tests::*`): Required Acceptance 3.2 (offset-3 slice of 1,025 rows, patches at physical 1026/1027 -> logical 1023/1024, final tile len 1, ancestor null at 1022, all 8 int widths × Primitive/BitPacked/BitPackedV2/FoR/RLE/Constant with extrema, zero heap allocation per tile). (`NOT_APPLICABLE` for baseline RED since `PreparedPrimitive` is a new public API.)
+  - Bifrost redux real-file seam (`mise run test:bifrost:integration:redux`): written edition/encoding, retained charge across eviction, prepared tiles consumed with zero generic decode on eligible input, generic decode on unsupported input, ordinary metrics recorder leaves work capture off.
+  - Tier-1 Oracle SDK/server journeys (`mise run test:bifrost:journey:oracle`): cold/warm/rebound scalar SQL `(2,8,4,2,6)` -> `(3,18,6,2,10)`, PeerCluster remote worker prepared read + single remote metric fold, in-flight cancellation + charge retention + settlement, post-output streaming failure without restart, delayed out-of-order profile settlement trace-ID join in capacity diagnostic collector.
+
+

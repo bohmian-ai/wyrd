@@ -316,7 +316,7 @@ test("a trial publishes outputs and links Cards", async ({ server }) => {
   expect(historyPaths.some((p) => p.includes(uidOf(published.changed)))).toBe(true);
 
   const rows = await (await Bifrost.connect()).sql(
-    `SELECT actual, probability FROM ${published.table.table_name} WHERE run_id = $1 ORDER BY probability NULLS FIRST`,
+    `SELECT actual, probability FROM ${published.table.table_name} WHERE run_id = $1 ORDER BY probability NULLS FIRST, actual ASC NULLS LAST`,
     [published.runId],
     z.object({ actual: z.bigint().nullable(), probability: z.number().nullable() }),
   );

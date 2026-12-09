@@ -424,7 +424,7 @@ def test_a_trial_publishes_outputs_and_links_cards(
     assert all(type(card) is RunCardAssociation for card in record.cards)
     assert all(isinstance(card.card, CardRef) for card in record.cards)
     assert all(not hasattr(card, "role") and not hasattr(card, "context") for card in record.cards)
-    linked = {card.card for card in record.cards}
+    linked = [card.card for card in record.cards]
     assert training_ref in linked
     assert model_ref in linked
 

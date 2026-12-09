@@ -28,19 +28,26 @@ use arrow::array::{
     UInt64Array,
 };
 use arrow::datatypes::{
-    ArrowDictionaryKeyType, DataType, Field, Int8Type, Int16Type, Int32Type, Int64Type, Schema,
-    SchemaRef, TimeUnit, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    ArrowDictionaryKeyType, DataType, Date32Type, Date64Type, Field, Int8Type, Int16Type,
+    Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampMicrosecondType,
+    TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_slice_element};
 use datafusion::physical_plan::metrics::Count;
+use vortex::encodings::fastlanes::{PrimitiveTile, TileValidity};
+use vortex::mask::Mask;
+
+use crate::storage::file_cache::FlatDict;
 
 use super::merge::{
     ArenaStr, BYTE_HASHER_SEED, ByteArena, FusedGroupKey, IngestReservationPool, MergeGroupKey,
     MergedGroup, NUM_PARTITIONS, PartitionMergeContext, RadixSplitSpec, RiderChunk, RiderKind,
-    RiderState, ScatterAccounting, TrackedReservation, merge_partition, mix_u64, table_hash,
+    RiderState, ScatterAccounting, TrackedReservation, merge_partition, merged_groups_bytes,
+    mix_u64, table_hash,
 };
 use super::spec::AggregateOutputMode;
 
@@ -702,6 +709,22 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctDedupScratch<K, V> {
         }
     }
 
+    /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
+    /// reserve memory against the query pool before allocating.
+    fn estimate_capacity_bytes(init_cap: usize) -> usize {
+        let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
+        let table_est = init_cap.saturating_mul(8);
+        let seen_bytes = init_cap.saturating_mul(size_of::<(K, V)>());
+        let hash_bytes = if pair_stores_hash {
+            init_cap.saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
+        table_est
+            .saturating_add(seen_bytes)
+            .saturating_add(hash_bytes)
+    }
+
     /// Creates a [`DistinctDedupScratch`] pre-sized for `init_cap` distinct pairs.
     fn with_capacity(init_cap: usize) -> Self {
         let pair_stores_hash = K::STORES_HASH || V::STORES_HASH;
@@ -841,6 +864,9 @@ fn dedup_partition_counts<K: MergeGroupKey, V: DistinctValue>(
 
     if total_pairs <= DISTINCT_DIRECT_THRESHOLD {
         let init_cap = total_pairs.min(16_384);
+        tracked.sync_exact(DistinctDedupScratch::<K, V>::estimate_capacity_bytes(
+            init_cap,
+        ))?;
         let mut dedup = DistinctDedupScratch::with_capacity(init_cap);
         let mut local_counts = LocalGroupCounts::new();
         let mut prev_alloc = dedup.allocated_bytes();
@@ -924,6 +950,9 @@ fn dedup_partition_values<K: MergeGroupKey, V: DistinctValue>(
 
     if total_pairs <= DISTINCT_DIRECT_THRESHOLD {
         let init_cap = total_pairs.min(16_384);
+        tracked.sync_exact(DistinctDedupScratch::<K, V>::estimate_capacity_bytes(
+            init_cap,
+        ))?;
         let mut dedup = DistinctDedupScratch::with_capacity(init_cap);
         let mut prev_alloc = dedup.allocated_bytes();
         tracked.sync(prev_alloc)?;
@@ -993,6 +1022,10 @@ fn scatter_into_dedup_sub_buckets<K: MergeGroupKey, V: DistinctValue>(
     ingest_res: Option<&IngestReservationPool>,
 ) -> DataFusionResult<(DistinctPairBuckets<K, V>, usize)> {
     let sb_init_cap = total_pairs.div_ceil(DISTINCT_SUB_BUCKETS);
+    let est_sb_bytes = DISTINCT_SUB_BUCKETS
+        .saturating_mul(sb_init_cap)
+        .saturating_mul(size_of::<(K, V)>());
+    tracked.sync_exact(est_sb_bytes)?;
     let mut sub_buckets: Vec<Vec<(K, V)>> = (0..DISTINCT_SUB_BUCKETS)
         .map(|_| Vec::with_capacity(sb_init_cap))
         .collect();
@@ -1059,6 +1092,11 @@ fn scatter_typed_distinct_by_bits<K: MergeGroupKey, V: DistinctValue>(
     } else {
         0
     };
+    let est_bucket_bytes = spec
+        .num_buckets
+        .saturating_mul(init_cap)
+        .saturating_mul(size_of::<(K, V)>());
+    accounting.sync_with(est_bucket_bytes)?;
     let mut buckets: Vec<Vec<(K, V)>> = (0..spec.num_buckets)
         .map(|_| Vec::with_capacity(init_cap))
         .collect();
@@ -1164,6 +1202,7 @@ impl TypedDistinctStream {
 
 /// Owned group key extracted for `Partial -> Final` state exchange across
 /// partitions or workers.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OwnedGroupKey {
     /// Global zero-group-key aggregate.
@@ -1178,6 +1217,7 @@ pub(crate) enum OwnedGroupKey {
 
 /// Owned per-group partial state emitted by [`FusedDistinctAggregator::finish_partial`]
 /// and merged by [`FusedDistinctAggregator::merge_partial`].
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct PartialDistinctGroup {
     /// Group key.
@@ -1190,10 +1230,392 @@ pub(crate) struct PartialDistinctGroup {
 
 /// Serializable/mergeable `Partial` state across all groups produced by one
 /// worker or partition.
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct PartialDistinctState {
     /// Partial groups emitted by this worker/partition.
     pub(crate) groups: Vec<PartialDistinctGroup>,
+}
+
+/// Borrowed `<= 1,024`-row column view for tile-based ingestion into
+/// [`FusedDistinctAggregator`], consuming Journey 2 [`PrimitiveTile`]s and
+/// Journey 3 [`FlatDict`] + prepared code tiles directly without whole-array
+/// Arrow materialization.
+pub(crate) enum TileColumn<'a> {
+    /// Prepared `i8` primitive tile (validity already conjoined with ancestor struct).
+    I8(PrimitiveTile<'a, i8>),
+    /// Prepared `i16` primitive tile.
+    I16(PrimitiveTile<'a, i16>),
+    /// Prepared `i32` primitive tile (also `Date32`).
+    I32(PrimitiveTile<'a, i32>),
+    /// Prepared `i64` primitive tile (also `Date64` and `Timestamp`).
+    I64(PrimitiveTile<'a, i64>),
+    /// Prepared `u8` primitive tile.
+    U8(PrimitiveTile<'a, u8>),
+    /// Prepared `u16` primitive tile.
+    U16(PrimitiveTile<'a, u16>),
+    /// Prepared `u32` primitive tile.
+    U32(PrimitiveTile<'a, u32>),
+    /// Prepared `u64` primitive tile.
+    U64(PrimitiveTile<'a, u64>),
+    /// Dictionary-encoded string/binary column backed by a retained [`FlatDict`]
+    /// and prepared `u32` codes.
+    DictFlatU32 {
+        /// Contiguous flat dictionary values.
+        flat: &'a FlatDict,
+        /// Prepared `u32` code tile (validity already conjoined with ancestor struct).
+        codes: PrimitiveTile<'a, u32>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained [`FlatDict`]
+    /// and prepared `u16` codes.
+    DictFlatU16 {
+        /// Contiguous flat dictionary values.
+        flat: &'a FlatDict,
+        /// Prepared `u16` code tile (validity already conjoined with ancestor struct).
+        codes: PrimitiveTile<'a, u16>,
+    },
+    /// Dictionary-encoded string/binary column backed by a retained [`FlatDict`]
+    /// and prepared `u8` codes.
+    DictFlatU8 {
+        /// Contiguous flat dictionary values.
+        flat: &'a FlatDict,
+        /// Prepared `u8` code tile (validity already conjoined with ancestor struct).
+        codes: PrimitiveTile<'a, u8>,
+    },
+    /// Generic Arrow fallback slice for unsupported encodings or floating-point
+    /// columns, preserving optional ancestor `StructArray` validity.
+    Arrow {
+        /// Arrow array covering at least `offset..offset + tile_len`.
+        array: &'a dyn Array,
+        /// Starting row offset within `array` for this tile.
+        offset: usize,
+        /// Optional ancestor `StructArray` validity mask aligned to `array`.
+        ancestor_mask: Option<&'a Mask>,
+    },
+}
+
+/// Returns `true` when `row` is valid under `validity`.
+#[inline]
+fn tile_validity_is_valid(validity: TileValidity<'_>, row: usize) -> bool {
+    match validity {
+        TileValidity::AllValid => true,
+        TileValidity::AllNull => false,
+        TileValidity::Mask(mask) => mask[row],
+    }
+}
+
+/// Looks up `code` in `flat` when `valid` is `true`, returning `Ok(None)` for
+/// SQL `NULL` and an internal error if `code` is out of bounds.
+#[inline]
+fn extract_flat_dict_bytes(
+    flat: &FlatDict,
+    valid: bool,
+    code: u32,
+) -> DataFusionResult<Option<&[u8]>> {
+    if !valid {
+        return Ok(None);
+    }
+    let bytes = flat.get_bytes(code).ok_or_else(|| {
+        DataFusionError::Internal(format!(
+            "dictionary code {code} out of bounds for flat dict len={}",
+            flat.len()
+        ))
+    })?;
+    Ok(Some(bytes))
+}
+
+impl TileColumn<'_> {
+    /// Returns `true` when row `row` is SQL `NULL`.
+    #[inline]
+    fn is_null(&self, row: usize) -> bool {
+        match self {
+            Self::I8(t) => !tile_validity_is_valid(t.validity, row),
+            Self::I16(t) => !tile_validity_is_valid(t.validity, row),
+            Self::I32(t) => !tile_validity_is_valid(t.validity, row),
+            Self::I64(t) => !tile_validity_is_valid(t.validity, row),
+            Self::U8(t) => !tile_validity_is_valid(t.validity, row),
+            Self::U16(t) => !tile_validity_is_valid(t.validity, row),
+            Self::U32(t) => !tile_validity_is_valid(t.validity, row),
+            Self::U64(t) => !tile_validity_is_valid(t.validity, row),
+            Self::DictFlatU32 { codes, .. } => !tile_validity_is_valid(codes.validity, row),
+            Self::DictFlatU16 { codes, .. } => !tile_validity_is_valid(codes.validity, row),
+            Self::DictFlatU8 { codes, .. } => !tile_validity_is_valid(codes.validity, row),
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                ancestor_mask.is_some_and(|m| !m.value(idx)) || array.is_null(idx)
+            }
+        }
+    }
+
+    /// Extracts a non-null `i32` value at `row`.
+    #[inline]
+    fn extract_i32(&self, row: usize) -> DataFusionResult<Option<i32>> {
+        match self {
+            Self::I8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i32::from(t.values[row])))
+            }
+            Self::I16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i32::from(t.values[row])))
+            }
+            Self::I32(t) => Ok(tile_validity_is_valid(t.validity, row).then(|| t.values[row])),
+            Self::U8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i32::from(t.values[row])))
+            }
+            Self::U16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i32::from(t.values[row])))
+            }
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    return Ok(None);
+                }
+                extract_i32_value(*array, idx)
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported tile column representation for i32 distinct value".to_owned(),
+            )),
+        }
+    }
+
+    /// Extracts a non-null `i64` value at `row`.
+    #[inline]
+    fn extract_i64(&self, row: usize) -> DataFusionResult<Option<i64>> {
+        match self {
+            Self::I8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::I16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::I32(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::I64(t) => Ok(tile_validity_is_valid(t.validity, row).then(|| t.values[row])),
+            Self::U8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::U16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::U32(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])))
+            }
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    return Ok(None);
+                }
+                extract_i64_value(*array, idx)
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported tile column representation for i64 value".to_owned(),
+            )),
+        }
+    }
+
+    /// Extracts a non-null `u64` value at `row`.
+    #[inline]
+    fn extract_u64(&self, row: usize) -> DataFusionResult<Option<u64>> {
+        match self {
+            Self::U8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| u64::from(t.values[row])))
+            }
+            Self::U16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| u64::from(t.values[row])))
+            }
+            Self::U32(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| u64::from(t.values[row])))
+            }
+            Self::U64(t) => Ok(tile_validity_is_valid(t.validity, row).then(|| t.values[row])),
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    return Ok(None);
+                }
+                extract_u64_value(*array, idx)
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported tile column representation for u64 value".to_owned(),
+            )),
+        }
+    }
+
+    /// Extracts a non-null `f64` value at `row`.
+    #[inline]
+    fn extract_f64(&self, row: usize) -> DataFusionResult<Option<f64>> {
+        match self {
+            Self::I8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::I16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::I32(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::I64(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| t.values[row] as f64))
+            }
+            Self::U8(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::U16(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::U32(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| f64::from(t.values[row])))
+            }
+            Self::U64(t) => {
+                Ok(tile_validity_is_valid(t.validity, row).then(|| t.values[row] as f64))
+            }
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    return Ok(None);
+                }
+                extract_f64_value(*array, idx)
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported tile column representation for numeric rider".to_owned(),
+            )),
+        }
+    }
+
+    /// Extracts a non-null byte slice at `row` from a flat dictionary or Arrow column.
+    #[inline]
+    fn extract_bytes(&self, row: usize) -> DataFusionResult<Option<&[u8]>> {
+        match self {
+            Self::DictFlatU32 { flat, codes } => extract_flat_dict_bytes(
+                flat,
+                tile_validity_is_valid(codes.validity, row),
+                codes.values[row],
+            ),
+            Self::DictFlatU16 { flat, codes } => extract_flat_dict_bytes(
+                flat,
+                tile_validity_is_valid(codes.validity, row),
+                u32::from(codes.values[row]),
+            ),
+            Self::DictFlatU8 { flat, codes } => extract_flat_dict_bytes(
+                flat,
+                tile_validity_is_valid(codes.validity, row),
+                u32::from(codes.values[row]),
+            ),
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    return Ok(None);
+                }
+                extract_bytes_value(*array, idx)
+            }
+            _ => Err(DataFusionError::Execution(
+                "unsupported tile column representation for bytes value".to_owned(),
+            )),
+        }
+    }
+
+    /// Extracts row `row` into a [`FusedGroupKey`], interning byte keys into `arena`.
+    #[inline]
+    fn extract_group_key(
+        &self,
+        row: usize,
+        arena: &mut ByteArena,
+        hasher: &LocalByteHasher,
+    ) -> DataFusionResult<FusedGroupKey> {
+        match self {
+            Self::I8(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::I16(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::I32(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::I64(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| t.values[row]),
+            )),
+            Self::U8(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::U16(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::U32(t) => Ok(FusedGroupKey::Int64(
+                tile_validity_is_valid(t.validity, row).then(|| i64::from(t.values[row])),
+            )),
+            Self::U64(t) => Ok(FusedGroupKey::UInt64(
+                tile_validity_is_valid(t.validity, row).then(|| t.values[row]),
+            )),
+            Self::DictFlatU32 { .. } | Self::DictFlatU16 { .. } | Self::DictFlatU8 { .. } => {
+                match self.extract_bytes(row)? {
+                    Some(bytes) => Ok(FusedGroupKey::Str(Some(arena.push_bytes(bytes, hasher)?))),
+                    None => Ok(FusedGroupKey::Str(None)),
+                }
+            }
+            Self::Arrow {
+                array,
+                offset,
+                ancestor_mask,
+            } => {
+                let idx = offset + row;
+                if ancestor_mask.is_some_and(|m| !m.value(idx)) {
+                    let logical = match array.data_type() {
+                        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+                        other => other,
+                    };
+                    return Ok(match logical {
+                        DataType::UInt64 => FusedGroupKey::UInt64(None),
+                        DataType::Utf8
+                        | DataType::LargeUtf8
+                        | DataType::Utf8View
+                        | DataType::Binary
+                        | DataType::LargeBinary
+                        | DataType::BinaryView => FusedGroupKey::Str(None),
+                        _ => FusedGroupKey::Int64(None),
+                    });
+                }
+                extract_group_key(*array, idx, arena, hasher)
+            }
+        }
+    }
+}
+
+/// Merged output paired with its live [`TrackedReservation`]s so returned
+/// groups and the backing [`ByteArena`] remain governed by the query memory
+/// pool through final output batch emission.
+struct RetainedMergeOutput {
+    /// Backing byte arena for string/binary group keys.
+    arena: ByteArena,
+    /// Merged groups (consolidated to at most 1 row for global aggregates).
+    groups: Vec<MergedGroup<FusedGroupKey>>,
+    /// Live reservation covering [`Self::arena`] until drop.
+    _arena_reservation: Option<TrackedReservation>,
+    /// Live reservations covering [`Self::groups`] until drop.
+    _group_reservations: Vec<TrackedReservation>,
 }
 
 /// Stateful fused `COUNT(DISTINCT)` + ordinary aggregate rider accumulator
@@ -1214,6 +1636,12 @@ pub(crate) struct FusedDistinctAggregator {
     rider_parts: [RiderChunk<FusedGroupKey>; NUM_PARTITIONS],
     /// Isolated per-distinct-aggregate streams.
     distinct_streams: Vec<TypedDistinctStream>,
+    /// Reusable per-batch/tile group-key scratch buffer.
+    row_keys_scratch: Vec<FusedGroupKey>,
+    /// Reusable per-batch/tile group-hash scratch buffer.
+    row_hashes_scratch: Vec<u64>,
+    /// Reusable per-row rider scratch buffer.
+    row_rider_scratch: Vec<RiderState>,
     /// Optional work-diagnostic counter for [`FUSED_DISTINCT_RIDER_ROWS_METRIC`].
     diag_rider_rows: Option<Count>,
     /// Total selected rows consumed by this aggregator.
@@ -1244,19 +1672,24 @@ impl FusedDistinctAggregator {
             hasher: LocalByteHasher::with_seed(BYTE_HASHER_SEED),
             rider_parts: std::array::from_fn(|_| RiderChunk::new(num_riders)),
             distinct_streams,
+            row_keys_scratch: Vec::new(),
+            row_hashes_scratch: Vec::new(),
+            row_rider_scratch: Vec::new(),
             diag_rider_rows,
             consumed_rows: 0,
         }
     }
 
     /// Returns total selected rows consumed by this aggregator.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn consumed_rows(&self) -> usize {
         self.consumed_rows
     }
 
-    /// Estimates heap bytes currently held by this aggregator's ingest state.
+    /// Estimates heap bytes currently held by this aggregator's ingest state
+    /// and reusable scratch buffers.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         let rider_bytes: usize = self
@@ -1269,10 +1702,50 @@ impl FusedDistinctAggregator {
             .iter()
             .map(TypedDistinctStream::allocated_bytes)
             .sum();
+        let scratch_bytes = self
+            .row_keys_scratch
+            .capacity()
+            .saturating_mul(size_of::<FusedGroupKey>())
+            .saturating_add(
+                self.row_hashes_scratch
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                self.row_rider_scratch
+                    .capacity()
+                    .saturating_mul(size_of::<RiderState>()),
+            );
         self.arena
             .allocated_bytes()
             .saturating_add(rider_bytes)
             .saturating_add(distinct_bytes)
+            .saturating_add(scratch_bytes)
+    }
+
+    /// Reserves estimated scratch and ingest state capacity against
+    /// [`Self::ingest_reservation`] BEFORE allocating for `num_rows`.
+    fn reserve_before_ingest(&mut self, num_rows: usize) -> DataFusionResult<()> {
+        let num_riders = self.spec.riders.len();
+        let extra_keys = num_rows
+            .saturating_sub(self.row_keys_scratch.capacity())
+            .saturating_mul(size_of::<FusedGroupKey>());
+        let extra_hashes = num_rows
+            .saturating_sub(self.row_hashes_scratch.capacity())
+            .saturating_mul(size_of::<u64>());
+        let extra_rider_buf = num_riders
+            .saturating_sub(self.row_rider_scratch.capacity())
+            .saturating_mul(size_of::<RiderState>());
+        let per_row_rider_growth = size_of::<FusedGroupKey>()
+            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()));
+        let rider_growth = num_rows.saturating_mul(per_row_rider_growth);
+        let needed = self
+            .allocated_bytes()
+            .saturating_add(extra_keys)
+            .saturating_add(extra_hashes)
+            .saturating_add(extra_rider_buf)
+            .saturating_add(rider_growth);
+        self.ingest_reservation.sync_exact(needed)
     }
 
     /// Ingests all rows of `batch` into the fused distinct and rider states.
@@ -1287,53 +1760,123 @@ impl FusedDistinctAggregator {
     /// exceeds the query pool, or [`DataFusionError::Execution`] for
     /// unsupported column types.
     pub(crate) fn ingest_batch(&mut self, batch: &RecordBatch) -> DataFusionResult<()> {
+        const STACK_COLS: usize = 16;
         let num_rows = batch.num_rows();
         if num_rows == 0 {
             return Ok(());
         }
+        let num_cols = batch.num_columns();
+        if num_cols <= STACK_COLS {
+            let mut stack_cols: [Option<TileColumn<'_>>; STACK_COLS] = [const { None }; STACK_COLS];
+            for (i, slot) in stack_cols.iter_mut().take(num_cols).enumerate() {
+                *slot = Some(TileColumn::Arrow {
+                    array: batch.column(i).as_ref(),
+                    offset: 0,
+                    ancestor_mask: None,
+                });
+            }
+            return self.ingest_tile(num_rows, &stack_cols[..num_cols]);
+        }
+        let cols: Vec<Option<TileColumn<'_>>> = (0..num_cols)
+            .map(|i| {
+                Some(TileColumn::Arrow {
+                    array: batch.column(i).as_ref(),
+                    offset: 0,
+                    ancestor_mask: None,
+                })
+            })
+            .collect();
+        self.ingest_tile(num_rows, &cols)
+    }
 
-        let mut row_keys = Vec::with_capacity(num_rows);
-        let mut row_hashes = Vec::with_capacity(num_rows);
+    /// Ingests `num_rows` aligned rows from `cols` (indexed by raw scan schema
+    /// column index) into the fused distinct and rider states.
+    ///
+    /// Reserves scratch and state capacity BEFORE allocating, preserves exact
+    /// rider multiplicity on every row, and routes non-null distinct values to
+    /// their isolated streams.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if memory reservation
+    /// exceeds the query pool, or [`DataFusionError::Execution`] /
+    /// [`DataFusionError::Internal`] on column mismatch or unsupported type.
+    pub(crate) fn ingest_tile(
+        &mut self,
+        num_rows: usize,
+        cols: &[Option<TileColumn<'_>>],
+    ) -> DataFusionResult<()> {
+        if num_rows == 0 {
+            return Ok(());
+        }
+
+        // Reserve scratch + ingest growth BEFORE allocating.
+        self.reserve_before_ingest(num_rows)?;
+
+        let num_riders = self.spec.riders.len();
+        self.row_keys_scratch.clear();
+        self.row_hashes_scratch.clear();
+        self.row_keys_scratch.reserve(num_rows);
+        self.row_hashes_scratch.reserve(num_rows);
+        self.row_rider_scratch.reserve(num_riders);
+
         if let Some((g_idx, _)) = &self.spec.group_col {
-            let col = batch.column(*g_idx);
+            let col = cols.get(*g_idx).and_then(Option::as_ref).ok_or_else(|| {
+                DataFusionError::Internal(format!(
+                    "missing group column {g_idx} in fused distinct tile"
+                ))
+            })?;
             for r in 0..num_rows {
-                let gk = extract_group_key(col.as_ref(), r, &mut self.arena, &self.hasher)?;
+                let gk = col.extract_group_key(r, &mut self.arena, &self.hasher)?;
                 let gh = gk.hash_key(&self.arena, &self.hasher);
-                row_keys.push(gk);
-                row_hashes.push(gh);
+                self.row_keys_scratch.push(gk);
+                self.row_hashes_scratch.push(gh);
             }
         } else {
-            row_keys.resize(num_rows, FusedGroupKey::Empty);
-            row_hashes.resize(num_rows, 0);
+            self.row_keys_scratch.resize(num_rows, FusedGroupKey::Empty);
+            self.row_hashes_scratch.resize(num_rows, 0);
         }
 
         // 1. Update ordinary riders for EVERY selected row (including repeated
         //    pairs and rows where distinct_key is NULL).
-        let num_riders = self.spec.riders.len();
-        let mut row_rider_buf = Vec::with_capacity(num_riders);
         for r in 0..num_rows {
-            row_rider_buf.clear();
+            self.row_rider_scratch.clear();
             for rider_spec in &self.spec.riders {
-                let state = extract_row_rider_state(batch, r, rider_spec)?;
-                row_rider_buf.push(state);
+                let state = extract_tile_rider_state(cols, r, rider_spec)?;
+                self.row_rider_scratch.push(state);
             }
-            let gk = row_keys[r];
-            let gh = row_hashes[r];
+            let gk = self.row_keys_scratch[r];
+            let gh = self.row_hashes_scratch[r];
             let p =
                 usize::try_from(gh & ((NUM_PARTITIONS - 1) as u64)).expect("partition index fits");
-            self.rider_parts[p].push_row(gk, &row_rider_buf);
+            self.rider_parts[p].push_row(gk, &self.row_rider_scratch);
         }
 
         // 2. Push non-NULL distinct keys into each distinct aggregate's isolated stream.
         for (d_idx, d_spec) in self.spec.distincts.iter().enumerate() {
-            let col = batch.column(d_spec.col_idx);
+            let col = cols
+                .get(d_spec.col_idx)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    DataFusionError::Internal(format!(
+                        "missing distinct column {} in fused distinct tile",
+                        d_spec.col_idx
+                    ))
+                })?;
             match &mut self.distinct_streams[d_idx] {
                 TypedDistinctStream::I32(stream) => {
                     let mut stage = DistinctSwwcStage::new();
                     for r in 0..num_rows {
-                        if let Some(val) = extract_i32_value(col.as_ref(), r)? {
+                        if let Some(val) = col.extract_i32(r)? {
                             let vh = val.hash_val(&self.arena, &self.hasher);
-                            stage.push(row_keys[r], row_hashes[r], val, vh, &self.arena, stream);
+                            stage.push(
+                                self.row_keys_scratch[r],
+                                self.row_hashes_scratch[r],
+                                val,
+                                vh,
+                                &self.arena,
+                                stream,
+                            );
                         }
                     }
                     stage.flush(stream);
@@ -1341,9 +1884,16 @@ impl FusedDistinctAggregator {
                 TypedDistinctStream::I64(stream) => {
                     let mut stage = DistinctSwwcStage::new();
                     for r in 0..num_rows {
-                        if let Some(val) = extract_i64_value(col.as_ref(), r)? {
+                        if let Some(val) = col.extract_i64(r)? {
                             let vh = val.hash_val(&self.arena, &self.hasher);
-                            stage.push(row_keys[r], row_hashes[r], val, vh, &self.arena, stream);
+                            stage.push(
+                                self.row_keys_scratch[r],
+                                self.row_hashes_scratch[r],
+                                val,
+                                vh,
+                                &self.arena,
+                                stream,
+                            );
                         }
                     }
                     stage.flush(stream);
@@ -1351,9 +1901,16 @@ impl FusedDistinctAggregator {
                 TypedDistinctStream::U64(stream) => {
                     let mut stage = DistinctSwwcStage::new();
                     for r in 0..num_rows {
-                        if let Some(val) = extract_u64_value(col.as_ref(), r)? {
+                        if let Some(val) = col.extract_u64(r)? {
                             let vh = val.hash_val(&self.arena, &self.hasher);
-                            stage.push(row_keys[r], row_hashes[r], val, vh, &self.arena, stream);
+                            stage.push(
+                                self.row_keys_scratch[r],
+                                self.row_hashes_scratch[r],
+                                val,
+                                vh,
+                                &self.arena,
+                                stream,
+                            );
                         }
                     }
                     stage.flush(stream);
@@ -1361,11 +1918,11 @@ impl FusedDistinctAggregator {
                 TypedDistinctStream::Bytes(stream) => {
                     let mut stage = DistinctSwwcStage::new();
                     for r in 0..num_rows {
-                        if let Some(bytes) = extract_bytes_value(col.as_ref(), r)? {
+                        if let Some(bytes) = col.extract_bytes(r)? {
                             let interned = self.arena.push_bytes(bytes, &self.hasher)?;
                             stage.push(
-                                row_keys[r],
-                                row_hashes[r],
+                                self.row_keys_scratch[r],
+                                self.row_hashes_scratch[r],
                                 interned,
                                 interned.hash,
                                 &self.arena,
@@ -1397,7 +1954,20 @@ impl FusedDistinctAggregator {
     /// Returns [`DataFusionError::ResourcesExhausted`] if memory reservation
     /// exceeds the query pool, or [`DataFusionError::Internal`] on mismatched
     /// partial schemas.
+    #[cfg(test)]
     pub(crate) fn merge_partial(&mut self, partial: PartialDistinctState) -> DataFusionResult<()> {
+        if !partial.groups.is_empty() {
+            let group_rider_growth = partial.groups.len().saturating_mul(
+                size_of::<FusedGroupKey>().saturating_add(
+                    self.spec
+                        .riders
+                        .len()
+                        .saturating_mul(size_of::<RiderState>()),
+                ),
+            );
+            self.ingest_reservation
+                .sync_exact(self.allocated_bytes().saturating_add(group_rider_growth))?;
+        }
         for group in partial.groups {
             if group.riders.len() != self.spec.riders.len()
                 || group.distinct_values.len() != self.spec.distincts.len()
@@ -1480,22 +2050,26 @@ impl FusedDistinctAggregator {
     /// # Errors
     ///
     /// Returns [`DataFusionError::ResourcesExhausted`] on memory pool OOM.
+    #[cfg(test)]
     pub(crate) fn finish_partial(self) -> DataFusionResult<PartialDistinctState> {
-        let (arena, groups) = self.run_merge(AggregateOutputMode::Partial)?;
-        let out_groups = groups
+        let output = self.run_merge(AggregateOutputMode::Partial)?;
+        let out_groups = output
+            .groups
             .into_iter()
             .map(|g| PartialDistinctGroup {
-                key: own_group_key(g.key, &arena),
+                key: own_group_key(g.key, &output.arena),
                 distinct_values: g.distinct_values,
                 riders: g.riders,
             })
             .collect();
+        drop(output.arena);
         Ok(PartialDistinctState { groups: out_groups })
     }
 
     /// Runs radix merge across all partitions and emits a finalized SQL
     /// [`RecordBatch`] (`[group_key?, distinct_counts..., rider_finals...]`),
-    /// releasing all reservations on completion.
+    /// retaining reservations through final batch emission and releasing them
+    /// once the batch is constructed.
     ///
     /// # Errors
     ///
@@ -1507,13 +2081,16 @@ impl FusedDistinctAggregator {
             AggregateOutputMode::Partial => AggregateOutputMode::Final,
             other => other,
         };
-        let (arena, groups) = self.run_merge(mode)?;
-        emit_merged_batch(&spec, mode, &arena, &groups)
+        let output = self.run_merge(mode)?;
+        let batch = emit_merged_batch(&spec, mode, &output.arena, &output.groups)?;
+        drop(output);
+        Ok(batch)
     }
 
     /// Runs radix merge across all partitions and emits a DataFusion-compatible
     /// `Partial` [`RecordBatch`] (`[group_key?, distinct_lists..., rider_partials...]`),
-    /// releasing all reservations on completion.
+    /// retaining reservations through output batch emission and releasing them
+    /// once the batch is constructed.
     ///
     /// # Errors
     ///
@@ -1521,16 +2098,25 @@ impl FusedDistinctAggregator {
     /// batch construction error.
     pub(crate) fn finish_partial_batch(self) -> DataFusionResult<RecordBatch> {
         let spec = self.spec.clone();
-        let (arena, groups) = self.run_merge(AggregateOutputMode::Partial)?;
-        emit_merged_batch(&spec, AggregateOutputMode::Partial, &arena, &groups)
+        let output = self.run_merge(AggregateOutputMode::Partial)?;
+        let batch = emit_merged_batch(
+            &spec,
+            AggregateOutputMode::Partial,
+            &output.arena,
+            &output.groups,
+        )?;
+        drop(output);
+        Ok(batch)
     }
 
     /// Internal radix-merge driver shared by `finish_partial`, `finish_final`,
     /// and `finish_partial_batch`.
-    fn run_merge(
-        self,
-        mode: AggregateOutputMode,
-    ) -> DataFusionResult<(ByteArena, Vec<MergedGroup<FusedGroupKey>>)> {
+    ///
+    /// For global (`group_col.is_none()`) aggregates, distinct values were
+    /// partitioned across `0..NUM_PARTITIONS` by `val_hash` while ordinary
+    /// riders landed in partition `0`; this method consolidates all partition
+    /// outputs into a single global [`MergedGroup`] before returning.
+    fn run_merge(self, mode: AggregateOutputMode) -> DataFusionResult<RetainedMergeOutput> {
         let Self {
             spec,
             memory_pool,
@@ -1539,8 +2125,16 @@ impl FusedDistinctAggregator {
             hasher,
             rider_parts,
             distinct_streams,
+            row_keys_scratch,
+            row_hashes_scratch,
+            row_rider_scratch,
             ..
         } = self;
+
+        // Release reusable ingest scratch before merge begins.
+        drop(row_keys_scratch);
+        drop(row_hashes_scratch);
+        drop(row_rider_scratch);
 
         let rider_kinds: Vec<RiderKind> = spec.riders.iter().map(|r| r.kind.clone()).collect();
         let num_distincts = spec.distincts.len();
@@ -1568,17 +2162,86 @@ impl FusedDistinctAggregator {
         };
 
         let mut all_groups = Vec::new();
+        let mut group_reservations: Vec<TrackedReservation> = Vec::new();
         for (rc, dc) in rider_parts.into_iter().zip(per_part_distincts) {
             let rider_chunks = if rc.is_empty() { Vec::new() } else { vec![rc] };
             let merged = merge_partition(rider_chunks, dc, &ctx)?;
-            all_groups.extend(merged);
+            let (groups, reservation) = merged.into_parts();
+            if !groups.is_empty() {
+                all_groups.extend(groups);
+                group_reservations.push(reservation);
+            }
         }
+
+        // Transfer arena reservation BEFORE dropping `ingest_pool` so `arena`
+        // never becomes unreserved while still alive.
+        let arena_bytes = arena.allocated_bytes();
+        let arena_reservation = if arena_bytes > 0 {
+            let mut arena_res = TrackedReservation::new("FusedDistinct::arena", &memory_pool);
+            ingest_pool.release(arena_bytes);
+            arena_res.sync_exact(arena_bytes)?;
+            Some(arena_res)
+        } else {
+            None
+        };
         drop(ingest_pool);
-        Ok((arena, all_groups))
+
+        // Consolidate global (`group_col.is_none()`) partition outputs into one
+        // single global group: each distinct value hashed to exactly one
+        // partition (`val_hash & 31`), so per-partition distinct counts sum and
+        // per-partition deduplicated value sets are disjoint, while riders merge
+        // associatively across partitions.
+        if spec.group_col.is_none() && all_groups.len() > 1 {
+            let mut global_counts = vec![0u64; num_distincts];
+            let mut global_values: Vec<Vec<DistinctScalar>> = if mode.is_partial() {
+                (0..num_distincts).map(|_| Vec::new()).collect()
+            } else {
+                Vec::new()
+            };
+            let mut global_riders: Vec<RiderState> =
+                rider_kinds.iter().map(RiderState::for_kind).collect();
+
+            for g in all_groups {
+                for (d_idx, &cnt) in g.distinct_counts.iter().enumerate() {
+                    global_counts[d_idx] = global_counts[d_idx].saturating_add(cnt);
+                }
+                if mode.is_partial() {
+                    for (d_idx, vals) in g.distinct_values.into_iter().enumerate() {
+                        global_values[d_idx].extend(vals);
+                    }
+                }
+                for (r_idx, r_state) in g.riders.iter().enumerate() {
+                    global_riders[r_idx].merge_from(r_state);
+                }
+            }
+
+            all_groups = vec![MergedGroup {
+                key: FusedGroupKey::Empty,
+                distinct_counts: global_counts,
+                distinct_values: global_values,
+                riders: global_riders,
+            }];
+
+            // Replace partition group reservations with one reservation sized
+            // to the consolidated global group (arena_reservation stays intact).
+            group_reservations.clear();
+            let mut global_res =
+                TrackedReservation::new("FusedDistinct::global_group", &memory_pool);
+            global_res.sync_exact(merged_groups_bytes(&all_groups))?;
+            group_reservations.push(global_res);
+        }
+
+        Ok(RetainedMergeOutput {
+            arena,
+            groups: all_groups,
+            _arena_reservation: arena_reservation,
+            _group_reservations: group_reservations,
+        })
     }
 }
 
 /// Converts a borrowed [`FusedGroupKey`] into an [`OwnedGroupKey`].
+#[cfg(test)]
 fn own_group_key(key: FusedGroupKey, arena: &ByteArena) -> OwnedGroupKey {
     match key {
         FusedGroupKey::Empty => OwnedGroupKey::Empty,
@@ -1589,6 +2252,7 @@ fn own_group_key(key: FusedGroupKey, arena: &ByteArena) -> OwnedGroupKey {
 }
 
 /// Interns an [`OwnedGroupKey`] into `arena` as a [`FusedGroupKey`].
+#[cfg(test)]
 fn intern_owned_group_key(
     key: &OwnedGroupKey,
     arena: &mut ByteArena,
@@ -1906,28 +2570,33 @@ fn extract_dict_bytes_value<'a>(
     }
 }
 
-/// Builds one row's [`RiderState`] contribution for `rider_spec`.
-fn extract_row_rider_state(
-    batch: &RecordBatch,
+/// Builds one row's [`RiderState`] contribution for `rider_spec` from a
+/// slice of aligned [`TileColumn`]s.
+fn extract_tile_rider_state(
+    cols: &[Option<TileColumn<'_>>],
     row: usize,
     rider_spec: &RiderColSpec,
 ) -> DataFusionResult<RiderState> {
+    let get_col = |label: &str| -> DataFusionResult<&TileColumn<'_>> {
+        let col_idx = rider_spec
+            .col_idx
+            .ok_or_else(|| DataFusionError::Internal(format!("{label} rider missing col_idx")))?;
+        cols.get(col_idx).and_then(Option::as_ref).ok_or_else(|| {
+            DataFusionError::Internal(format!(
+                "missing rider column {col_idx} in fused distinct tile"
+            ))
+        })
+    };
     match &rider_spec.kind {
         RiderKind::CountStar => Ok(RiderState::Count(1)),
         RiderKind::Count { .. } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("COUNT(col) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("COUNT(col)")?;
             Ok(RiderState::Count(i64::from(!col.is_null(row))))
         }
         RiderKind::Sum { output_type, .. } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("SUM(col) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("SUM(col)")?;
             match output_type {
-                DataType::UInt64 => match extract_u64_value(col.as_ref(), row)? {
+                DataType::UInt64 => match col.extract_u64(row)? {
                     Some(v) => Ok(RiderState::SumU64 {
                         sum: v,
                         has_value: true,
@@ -1937,7 +2606,7 @@ fn extract_row_rider_state(
                         has_value: false,
                     }),
                 },
-                DataType::Float64 => match extract_f64_value(col.as_ref(), row)? {
+                DataType::Float64 => match col.extract_f64(row)? {
                     Some(v) => Ok(RiderState::SumF64 {
                         sum: v,
                         has_value: true,
@@ -1947,7 +2616,7 @@ fn extract_row_rider_state(
                         has_value: false,
                     }),
                 },
-                _ => match extract_i64_value(col.as_ref(), row)? {
+                _ => match col.extract_i64(row)? {
                     Some(v) => Ok(RiderState::SumI64 {
                         sum: v,
                         has_value: true,
@@ -1960,23 +2629,17 @@ fn extract_row_rider_state(
             }
         }
         RiderKind::Avg { .. } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("AVG(col) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
-            match extract_f64_value(col.as_ref(), row)? {
+            let col = get_col("AVG(col)")?;
+            match col.extract_f64(row)? {
                 Some(v) => Ok(RiderState::Avg { sum: v, count: 1 }),
                 None => Ok(RiderState::Avg { sum: 0.0, count: 0 }),
             }
         }
         RiderKind::Min { data_type } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("MIN(col) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("MIN(col)")?;
             match data_type {
                 DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                    match extract_u64_value(col.as_ref(), row)? {
+                    match col.extract_u64(row)? {
                         Some(v) => Ok(RiderState::MinU64 {
                             value: v,
                             has_value: true,
@@ -1987,19 +2650,17 @@ fn extract_row_rider_state(
                         }),
                     }
                 }
-                DataType::Float32 | DataType::Float64 => {
-                    match extract_f64_value(col.as_ref(), row)? {
-                        Some(v) => Ok(RiderState::MinF64 {
-                            value: v,
-                            has_value: true,
-                        }),
-                        None => Ok(RiderState::MinF64 {
-                            value: f64::INFINITY,
-                            has_value: false,
-                        }),
-                    }
-                }
-                _ => match extract_i64_value(col.as_ref(), row)? {
+                DataType::Float32 | DataType::Float64 => match col.extract_f64(row)? {
+                    Some(v) => Ok(RiderState::MinF64 {
+                        value: v,
+                        has_value: true,
+                    }),
+                    None => Ok(RiderState::MinF64 {
+                        value: f64::INFINITY,
+                        has_value: false,
+                    }),
+                },
+                _ => match col.extract_i64(row)? {
                     Some(v) => Ok(RiderState::MinI64 {
                         value: v,
                         has_value: true,
@@ -2012,13 +2673,10 @@ fn extract_row_rider_state(
             }
         }
         RiderKind::Max { data_type } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("MAX(col) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("MAX(col)")?;
             match data_type {
                 DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64 => {
-                    match extract_u64_value(col.as_ref(), row)? {
+                    match col.extract_u64(row)? {
                         Some(v) => Ok(RiderState::MaxU64 {
                             value: v,
                             has_value: true,
@@ -2029,19 +2687,17 @@ fn extract_row_rider_state(
                         }),
                     }
                 }
-                DataType::Float32 | DataType::Float64 => {
-                    match extract_f64_value(col.as_ref(), row)? {
-                        Some(v) => Ok(RiderState::MaxF64 {
-                            value: v,
-                            has_value: true,
-                        }),
-                        None => Ok(RiderState::MaxF64 {
-                            value: f64::NEG_INFINITY,
-                            has_value: false,
-                        }),
-                    }
-                }
-                _ => match extract_i64_value(col.as_ref(), row)? {
+                DataType::Float32 | DataType::Float64 => match col.extract_f64(row)? {
+                    Some(v) => Ok(RiderState::MaxF64 {
+                        value: v,
+                        has_value: true,
+                    }),
+                    None => Ok(RiderState::MaxF64 {
+                        value: f64::NEG_INFINITY,
+                        has_value: false,
+                    }),
+                },
+                _ => match col.extract_i64(row)? {
                     Some(v) => Ok(RiderState::MaxI64 {
                         value: v,
                         has_value: true,
@@ -2054,21 +2710,15 @@ fn extract_row_rider_state(
             }
         }
         RiderKind::MinBytes { .. } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("MIN(bytes) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("MIN(bytes)")?;
             Ok(RiderState::MinBytes(
-                extract_bytes_value(col.as_ref(), row)?.map(<[u8]>::to_vec),
+                col.extract_bytes(row)?.map(<[u8]>::to_vec),
             ))
         }
         RiderKind::MaxBytes { .. } => {
-            let col_idx = rider_spec.col_idx.ok_or_else(|| {
-                DataFusionError::Internal("MAX(bytes) rider missing col_idx".to_owned())
-            })?;
-            let col = batch.column(col_idx);
+            let col = get_col("MAX(bytes)")?;
             Ok(RiderState::MaxBytes(
-                extract_bytes_value(col.as_ref(), row)?.map(<[u8]>::to_vec),
+                col.extract_bytes(row)?.map(<[u8]>::to_vec),
             ))
         }
     }
@@ -2214,20 +2864,30 @@ fn emit_group_key_column(
             }
             Ok(Arc::new(builder.finish()))
         }
-        DataType::Binary => {
-            let mut builder = BinaryBuilder::new();
-            for g in groups {
-                match g.key {
-                    FusedGroupKey::Str(Some(s)) => builder.append_value(arena.as_bytes(s)),
-                    FusedGroupKey::Str(None) => builder.append_null(),
-                    other => {
-                        return Err(DataFusionError::Internal(format!(
-                            "mismatched binary group key {other:?}"
-                        )));
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            macro_rules! build_binary_keys {
+                ($builder:expr) => {{
+                    let mut builder = $builder;
+                    for g in groups {
+                        match g.key {
+                            FusedGroupKey::Str(Some(s)) => builder.append_value(arena.as_bytes(s)),
+                            FusedGroupKey::Str(None) => builder.append_null(),
+                            other => {
+                                return Err(DataFusionError::Internal(format!(
+                                    "mismatched binary group key {other:?}"
+                                )));
+                            }
+                        }
                     }
-                }
+                    Ok(Arc::new(builder.finish()))
+                }};
             }
-            Ok(Arc::new(builder.finish()))
+            match dt {
+                DataType::Binary => build_binary_keys!(BinaryBuilder::new()),
+                DataType::LargeBinary => build_binary_keys!(LargeBinaryBuilder::new()),
+                DataType::BinaryView => build_binary_keys!(BinaryViewBuilder::new()),
+                _ => unreachable!("matched binary group key variants"),
+            }
         }
         DataType::Int64 => {
             let vals: Vec<Option<i64>> = groups
@@ -2272,21 +2932,66 @@ fn emit_group_key_column(
 }
 
 /// Emits one `Partial` `ListArray` column holding the deduplicated distinct
-/// values for `distinct_idx` per group.
+/// values for `distinct_idx` per group, preserving exact admitted Arrow element
+/// types (narrow integers, dates/timestamps, and string/binary view/large types).
 fn emit_partial_distinct_list(
     item_dt: &DataType,
     distinct_idx: usize,
     groups: &[MergedGroup<FusedGroupKey>],
 ) -> DataFusionResult<ArrayRef> {
-    match item_dt {
-        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => {
-            let mut builder = ListBuilder::new(StringBuilder::new());
+    macro_rules! build_prim_list {
+        ($arrow_ty:ty, $scalar_pat:ident, $convert:expr) => {{
+            let mut builder = ListBuilder::new(PrimitiveArray::<$arrow_ty>::builder(0));
+            for g in groups {
+                for val in &g.distinct_values[distinct_idx] {
+                    let DistinctScalar::$scalar_pat(v) = val else {
+                        return Err(DataFusionError::Internal(format!(
+                            "expected {} distinct value for {item_dt:?}",
+                            stringify!($scalar_pat)
+                        )));
+                    };
+                    let conv = $convert(*v)?;
+                    builder.values().append_value(conv);
+                }
+                builder.append(true);
+            }
+            Ok(Arc::new(builder.finish()))
+        }};
+    }
+
+    macro_rules! build_ts_list {
+        ($arrow_ty:ty) => {{
+            let val_builder =
+                PrimitiveArray::<$arrow_ty>::builder(0).with_data_type(item_dt.clone());
+            let mut builder = ListBuilder::new(val_builder).with_field(Arc::new(Field::new(
+                "item",
+                item_dt.clone(),
+                true,
+            )));
+            for g in groups {
+                for val in &g.distinct_values[distinct_idx] {
+                    let DistinctScalar::I64(v) = val else {
+                        return Err(DataFusionError::Internal(format!(
+                            "expected I64 distinct value for {item_dt:?}"
+                        )));
+                    };
+                    builder.values().append_value(*v);
+                }
+                builder.append(true);
+            }
+            Ok(Arc::new(builder.finish()))
+        }};
+    }
+
+    macro_rules! build_str_list {
+        ($builder:expr) => {{
+            let mut builder = ListBuilder::new($builder);
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::Bytes(b) = val else {
-                        return Err(DataFusionError::Internal(
-                            "expected Bytes distinct value for string list".to_owned(),
-                        ));
+                        return Err(DataFusionError::Internal(format!(
+                            "expected Bytes distinct value for {item_dt:?} list"
+                        )));
                     };
                     let text = std::str::from_utf8(b).map_err(|e| {
                         DataFusionError::Execution(format!("invalid UTF-8 distinct value: {e}"))
@@ -2296,67 +3001,63 @@ fn emit_partial_distinct_list(
                 builder.append(true);
             }
             Ok(Arc::new(builder.finish()))
-        }
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
-            let mut builder = ListBuilder::new(BinaryBuilder::new());
+        }};
+    }
+
+    macro_rules! build_bin_list {
+        ($builder:expr) => {{
+            let mut builder = ListBuilder::new($builder);
             for g in groups {
                 for val in &g.distinct_values[distinct_idx] {
                     let DistinctScalar::Bytes(b) = val else {
-                        return Err(DataFusionError::Internal(
-                            "expected Bytes distinct value for binary list".to_owned(),
-                        ));
+                        return Err(DataFusionError::Internal(format!(
+                            "expected Bytes distinct value for {item_dt:?} list"
+                        )));
                     };
                     builder.values().append_value(b);
                 }
                 builder.append(true);
             }
             Ok(Arc::new(builder.finish()))
-        }
-        DataType::Int32 => {
-            let mut builder = ListBuilder::new(PrimitiveArray::<Int32Type>::builder(0));
-            for g in groups {
-                for val in &g.distinct_values[distinct_idx] {
-                    let DistinctScalar::I32(i) = val else {
-                        return Err(DataFusionError::Internal(
-                            "expected I32 distinct value".to_owned(),
-                        ));
-                    };
-                    builder.values().append_value(*i);
-                }
-                builder.append(true);
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::Int64 => {
-            let mut builder = ListBuilder::new(PrimitiveArray::<Int64Type>::builder(0));
-            for g in groups {
-                for val in &g.distinct_values[distinct_idx] {
-                    let DistinctScalar::I64(i) = val else {
-                        return Err(DataFusionError::Internal(
-                            "expected I64 distinct value".to_owned(),
-                        ));
-                    };
-                    builder.values().append_value(*i);
-                }
-                builder.append(true);
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::UInt64 => {
-            let mut builder = ListBuilder::new(PrimitiveArray::<UInt64Type>::builder(0));
-            for g in groups {
-                for val in &g.distinct_values[distinct_idx] {
-                    let DistinctScalar::U64(u) = val else {
-                        return Err(DataFusionError::Internal(
-                            "expected U64 distinct value".to_owned(),
-                        ));
-                    };
-                    builder.values().append_value(*u);
-                }
-                builder.append(true);
-            }
-            Ok(Arc::new(builder.finish()))
-        }
+        }};
+    }
+
+    match item_dt {
+        DataType::Utf8 => build_str_list!(StringBuilder::new()),
+        DataType::LargeUtf8 => build_str_list!(LargeStringBuilder::new()),
+        DataType::Utf8View => build_str_list!(StringViewBuilder::new()),
+        DataType::Binary => build_bin_list!(BinaryBuilder::new()),
+        DataType::LargeBinary => build_bin_list!(LargeBinaryBuilder::new()),
+        DataType::BinaryView => build_bin_list!(BinaryViewBuilder::new()),
+        DataType::Int8 => build_prim_list!(Int8Type, I32, |v: i32| {
+            i8::try_from(v)
+                .map_err(|_| DataFusionError::Internal("i8 distinct overflow".to_owned()))
+        }),
+        DataType::Int16 => build_prim_list!(Int16Type, I32, |v: i32| {
+            i16::try_from(v)
+                .map_err(|_| DataFusionError::Internal("i16 distinct overflow".to_owned()))
+        }),
+        DataType::Int32 => build_prim_list!(Int32Type, I32, |v: i32| Ok::<_, DataFusionError>(v)),
+        DataType::UInt8 => build_prim_list!(UInt8Type, I32, |v: i32| {
+            u8::try_from(v)
+                .map_err(|_| DataFusionError::Internal("u8 distinct overflow".to_owned()))
+        }),
+        DataType::UInt16 => build_prim_list!(UInt16Type, I32, |v: i32| {
+            u16::try_from(v)
+                .map_err(|_| DataFusionError::Internal("u16 distinct overflow".to_owned()))
+        }),
+        DataType::Date32 => build_prim_list!(Date32Type, I32, |v: i32| Ok::<_, DataFusionError>(v)),
+        DataType::Int64 => build_prim_list!(Int64Type, I64, |v: i64| Ok::<_, DataFusionError>(v)),
+        DataType::UInt32 => build_prim_list!(UInt32Type, I64, |v: i64| {
+            u32::try_from(v)
+                .map_err(|_| DataFusionError::Internal("u32 distinct overflow".to_owned()))
+        }),
+        DataType::Date64 => build_prim_list!(Date64Type, I64, |v: i64| Ok::<_, DataFusionError>(v)),
+        DataType::Timestamp(TimeUnit::Second, _) => build_ts_list!(TimestampSecondType),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => build_ts_list!(TimestampMillisecondType),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => build_ts_list!(TimestampMicrosecondType),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => build_ts_list!(TimestampNanosecondType),
+        DataType::UInt64 => build_prim_list!(UInt64Type, U64, |v: u64| Ok::<_, DataFusionError>(v)),
         other => Err(DataFusionError::Execution(format!(
             "unsupported partial distinct list item type: {other:?}"
         ))),
@@ -2495,53 +3196,7 @@ fn emit_rider_column(
                 data_type.clone(),
                 true,
             ));
-            match data_type {
-                DataType::UInt64 => {
-                    let vals: Vec<Option<u64>> = groups
-                        .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::MinU64 { value, has_value }
-                            | RiderState::MaxU64 { value, has_value } => {
-                                Ok(has_value.then_some(value))
-                            }
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched u64 minmax state: {other:?}"
-                            ))),
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(UInt64Array::from(vals)));
-                }
-                DataType::Float64 => {
-                    let vals: Vec<Option<f64>> = groups
-                        .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::MinF64 { value, has_value }
-                            | RiderState::MaxF64 { value, has_value } => {
-                                Ok(has_value.then_some(value))
-                            }
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched f64 minmax state: {other:?}"
-                            ))),
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(Float64Array::from(vals)));
-                }
-                _ => {
-                    let vals: Vec<Option<i64>> = groups
-                        .iter()
-                        .map(|g| match g.riders[rider_idx] {
-                            RiderState::MinI64 { value, has_value }
-                            | RiderState::MaxI64 { value, has_value } => {
-                                Ok(has_value.then_some(value))
-                            }
-                            ref other => Err(DataFusionError::Internal(format!(
-                                "mismatched i64 minmax state: {other:?}"
-                            ))),
-                        })
-                        .collect::<DataFusionResult<_>>()?;
-                    columns.push(Arc::new(Int64Array::from(vals)));
-                }
-            }
+            columns.push(emit_numeric_minmax_column(data_type, rider_idx, groups)?);
         }
         RiderKind::MinBytes { data_type } | RiderKind::MaxBytes { data_type } => {
             fields.push(Field::new(
@@ -2553,6 +3208,225 @@ fn emit_rider_column(
         }
     }
     Ok(())
+}
+
+/// Emits an exact Arrow array for a numeric or temporal `MIN`/`MAX` rider
+/// column matching the admitted input [`DataType`].
+fn emit_numeric_minmax_column(
+    dt: &DataType,
+    rider_idx: usize,
+    groups: &[MergedGroup<FusedGroupKey>],
+) -> DataFusionResult<ArrayRef> {
+    let extract_i64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
+        RiderState::MinI64 { value, has_value } | RiderState::MaxI64 { value, has_value } => {
+            Ok(has_value.then_some(value))
+        }
+        ref other => Err(DataFusionError::Internal(format!(
+            "mismatched i64 minmax state for {dt:?}: {other:?}"
+        ))),
+    };
+    let extract_u64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
+        RiderState::MinU64 { value, has_value } | RiderState::MaxU64 { value, has_value } => {
+            Ok(has_value.then_some(value))
+        }
+        ref other => Err(DataFusionError::Internal(format!(
+            "mismatched u64 minmax state for {dt:?}: {other:?}"
+        ))),
+    };
+    let extract_f64_opt = |g: &MergedGroup<FusedGroupKey>| match g.riders[rider_idx] {
+        RiderState::MinF64 { value, has_value } | RiderState::MaxF64 { value, has_value } => {
+            Ok(has_value.then_some(value))
+        }
+        ref other => Err(DataFusionError::Internal(format!(
+            "mismatched f64 minmax state for {dt:?}: {other:?}"
+        ))),
+    };
+
+    match dt {
+        DataType::Int8 => {
+            let vals: Vec<Option<i8>> = groups
+                .iter()
+                .map(|g| {
+                    extract_i64_opt(g)?
+                        .map(|v| {
+                            i8::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i8 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Int8Array::from(vals)))
+        }
+        DataType::Int16 => {
+            let vals: Vec<Option<i16>> = groups
+                .iter()
+                .map(|g| {
+                    extract_i64_opt(g)?
+                        .map(|v| {
+                            i16::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i16 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Int16Array::from(vals)))
+        }
+        DataType::Int32 => {
+            let vals: Vec<Option<i32>> = groups
+                .iter()
+                .map(|g| {
+                    extract_i64_opt(g)?
+                        .map(|v| {
+                            i32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("i32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Int32Array::from(vals)))
+        }
+        DataType::Int64 => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Int64Array::from(vals)))
+        }
+        DataType::UInt8 => {
+            let vals: Vec<Option<u8>> = groups
+                .iter()
+                .map(|g| {
+                    extract_u64_opt(g)?
+                        .map(|v| {
+                            u8::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u8 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(UInt8Array::from(vals)))
+        }
+        DataType::UInt16 => {
+            let vals: Vec<Option<u16>> = groups
+                .iter()
+                .map(|g| {
+                    extract_u64_opt(g)?
+                        .map(|v| {
+                            u16::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u16 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(UInt16Array::from(vals)))
+        }
+        DataType::UInt32 => {
+            let vals: Vec<Option<u32>> = groups
+                .iter()
+                .map(|g| {
+                    extract_u64_opt(g)?
+                        .map(|v| {
+                            u32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("u32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(UInt32Array::from(vals)))
+        }
+        DataType::UInt64 => {
+            let vals: Vec<Option<u64>> = groups
+                .iter()
+                .map(extract_u64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(UInt64Array::from(vals)))
+        }
+        DataType::Float32 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Float32 MIN/MAX values originated from lossless f64::from(f32)"
+            )]
+            let vals: Vec<Option<f32>> = groups
+                .iter()
+                .map(|g| Ok(extract_f64_opt(g)?.map(|v| v as f32)))
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Float32Array::from(vals)))
+        }
+        DataType::Float64 => {
+            let vals: Vec<Option<f64>> = groups
+                .iter()
+                .map(extract_f64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Float64Array::from(vals)))
+        }
+        DataType::Date32 => {
+            let vals: Vec<Option<i32>> = groups
+                .iter()
+                .map(|g| {
+                    extract_i64_opt(g)?
+                        .map(|v| {
+                            i32::try_from(v).map_err(|_| {
+                                DataFusionError::Internal("Date32 minmax overflow".to_owned())
+                            })
+                        })
+                        .transpose()
+                })
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Date32Array::from(vals)))
+        }
+        DataType::Date64 => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(Date64Array::from(vals)))
+        }
+        DataType::Timestamp(TimeUnit::Second, tz) => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(
+                TimestampSecondArray::from(vals).with_timezone_opt(tz.clone()),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(
+                TimestampMillisecondArray::from(vals).with_timezone_opt(tz.clone()),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(
+                TimestampMicrosecondArray::from(vals).with_timezone_opt(tz.clone()),
+            ))
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            let vals: Vec<Option<i64>> = groups
+                .iter()
+                .map(extract_i64_opt)
+                .collect::<DataFusionResult<_>>()?;
+            Ok(Arc::new(
+                TimestampNanosecondArray::from(vals).with_timezone_opt(tz.clone()),
+            ))
+        }
+        other => Err(DataFusionError::Execution(format!(
+            "unsupported numeric/temporal minmax rider type: {other:?}"
+        ))),
+    }
 }
 
 /// Extracts the byte slice from a `MinBytes` or `MaxBytes` rider state.
@@ -3114,6 +3988,509 @@ mod tests {
             pool.reserved(),
             0,
             "all reservations must be released to 0 after OOM and drop"
+        );
+    }
+
+    #[test]
+    fn global_count_distinct_and_riders_single_and_partial_final() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, true),
+            Field::new("v", DataType::Int64, true),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1)])),
+                Arc::new(Int64Array::from(vec![Some(10)])),
+            ],
+        )
+        .expect("batch1");
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(2)])),
+                Arc::new(Int64Array::from(vec![Some(20)])),
+            ],
+        )
+        .expect("batch2");
+        let combined = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(2)])),
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+            ],
+        )
+        .expect("combined");
+
+        let make_spec = |mode| FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                data_type: DataType::Int64,
+                val_kind: DistinctValKind::I64,
+            }],
+            riders: vec![
+                RiderColSpec {
+                    col_idx: Some(1),
+                    kind: RiderKind::Sum {
+                        input_type: DataType::Int64,
+                        output_type: DataType::Int64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: None,
+                    kind: RiderKind::CountStar,
+                },
+            ],
+            output_mode: mode,
+        };
+
+        // 1. Single mode over (1, 10), (2, 20) -> single global row (2, 30, 2).
+        let mut single = FusedDistinctAggregator::new(
+            make_spec(AggregateOutputMode::Single),
+            Arc::clone(&pool),
+            None,
+        );
+        single.ingest_batch(&combined).expect("single ingest");
+        let single_out = single.finish_final().expect("single finish");
+        assert_eq!(
+            single_out.num_rows(),
+            1,
+            "global must emit 1 consolidated row"
+        );
+        assert_eq!(
+            single_out
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count distinct")
+                .value(0),
+            2
+        );
+        assert_eq!(
+            single_out
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum")
+                .value(0),
+            30
+        );
+        assert_eq!(
+            single_out
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count star")
+                .value(0),
+            2
+        );
+        assert_eq!(pool.reserved(), 0);
+
+        // 2. Partial -> Final mode across two partial workers.
+        let mut p1 = FusedDistinctAggregator::new(
+            make_spec(AggregateOutputMode::Partial),
+            Arc::clone(&pool),
+            None,
+        );
+        p1.ingest_batch(&batch1).expect("p1 ingest");
+        let s1 = p1.finish_partial().expect("p1 finish");
+        assert_eq!(s1.groups.len(), 1);
+
+        let mut p2 = FusedDistinctAggregator::new(
+            make_spec(AggregateOutputMode::Partial),
+            Arc::clone(&pool),
+            None,
+        );
+        p2.ingest_batch(&batch2).expect("p2 ingest");
+        let s2 = p2.finish_partial().expect("p2 finish");
+        assert_eq!(s2.groups.len(), 1);
+
+        let mut final_agg = FusedDistinctAggregator::new(
+            make_spec(AggregateOutputMode::Final),
+            Arc::clone(&pool),
+            None,
+        );
+        final_agg.merge_partial(s1).expect("merge s1");
+        final_agg.merge_partial(s2).expect("merge s2");
+        let final_out = final_agg.finish_final().expect("final finish");
+        assert_eq!(
+            final_out.num_rows(),
+            1,
+            "global Partial->Final must emit 1 consolidated row"
+        );
+        assert_eq!(
+            final_out
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count distinct")
+                .value(0),
+            2
+        );
+        assert_eq!(
+            final_out
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("sum")
+                .value(0),
+            30
+        );
+        assert_eq!(
+            final_out
+                .column(2)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("count star")
+                .value(0),
+            2
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn minmax_riders_emit_exact_admitted_arrow_types() {
+        use arrow::array::{
+            Date32Array, Date64Array, Float32Array, Int8Array, Int16Array,
+            TimestampMicrosecondArray, UInt8Array, UInt16Array, UInt32Array,
+        };
+        use arrow::datatypes::TimeUnit;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let ts_dt = DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int32, true),
+            Field::new("c_i8", DataType::Int8, true),
+            Field::new("c_i16", DataType::Int16, true),
+            Field::new("c_i32", DataType::Int32, true),
+            Field::new("c_u8", DataType::UInt8, true),
+            Field::new("c_u16", DataType::UInt16, true),
+            Field::new("c_u32", DataType::UInt32, true),
+            Field::new("c_f32", DataType::Float32, true),
+            Field::new("c_d32", DataType::Date32, true),
+            Field::new("c_d64", DataType::Date64, true),
+            Field::new("c_ts", ts_dt.clone(), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2)])),
+                Arc::new(Int8Array::from(vec![Some(-5_i8), Some(7_i8)])),
+                Arc::new(Int16Array::from(vec![Some(-100_i16), Some(200_i16)])),
+                Arc::new(Int32Array::from(vec![Some(-1000_i32), Some(2000_i32)])),
+                Arc::new(UInt8Array::from(vec![Some(3_u8), Some(9_u8)])),
+                Arc::new(UInt16Array::from(vec![Some(30_u16), Some(90_u16)])),
+                Arc::new(UInt32Array::from(vec![Some(300_u32), Some(900_u32)])),
+                Arc::new(Float32Array::from(vec![Some(1.5_f32), Some(4.25_f32)])),
+                Arc::new(Date32Array::from(vec![Some(19_000), Some(19_500)])),
+                Arc::new(Date64Array::from(vec![Some(1_000_000), Some(2_000_000)])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![Some(100_i64), Some(500_i64)])
+                        .with_timezone("UTC"),
+                ),
+            ],
+        )
+        .expect("batch");
+
+        let spec = FusedDistinctSpec {
+            group_col: None,
+            distincts: vec![DistinctColSpec {
+                col_idx: 0,
+                data_type: DataType::Int32,
+                val_kind: DistinctValKind::I32,
+            }],
+            riders: vec![
+                RiderColSpec {
+                    col_idx: Some(1),
+                    kind: RiderKind::Min {
+                        data_type: DataType::Int8,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(2),
+                    kind: RiderKind::Max {
+                        data_type: DataType::Int16,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(3),
+                    kind: RiderKind::Min {
+                        data_type: DataType::Int32,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(4),
+                    kind: RiderKind::Min {
+                        data_type: DataType::UInt8,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(5),
+                    kind: RiderKind::Max {
+                        data_type: DataType::UInt16,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(6),
+                    kind: RiderKind::Max {
+                        data_type: DataType::UInt32,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(7),
+                    kind: RiderKind::Min {
+                        data_type: DataType::Float32,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(8),
+                    kind: RiderKind::Max {
+                        data_type: DataType::Date32,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(9),
+                    kind: RiderKind::Min {
+                        data_type: DataType::Date64,
+                    },
+                },
+                RiderColSpec {
+                    col_idx: Some(10),
+                    kind: RiderKind::Max {
+                        data_type: ts_dt.clone(),
+                    },
+                },
+            ],
+            output_mode: AggregateOutputMode::Single,
+        };
+
+        let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        agg.ingest_batch(&batch).expect("ingest");
+        let out = agg.finish_final().expect("finish");
+
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(out.column(1).data_type(), &DataType::Int8);
+        assert_eq!(
+            out.column(1)
+                .as_any()
+                .downcast_ref::<Int8Array>()
+                .expect("i8")
+                .value(0),
+            -5
+        );
+        assert_eq!(out.column(2).data_type(), &DataType::Int16);
+        assert_eq!(
+            out.column(2)
+                .as_any()
+                .downcast_ref::<Int16Array>()
+                .expect("i16")
+                .value(0),
+            200
+        );
+        assert_eq!(out.column(3).data_type(), &DataType::Int32);
+        assert_eq!(
+            out.column(3)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("i32")
+                .value(0),
+            -1000
+        );
+        assert_eq!(out.column(4).data_type(), &DataType::UInt8);
+        assert_eq!(
+            out.column(4)
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .expect("u8")
+                .value(0),
+            3
+        );
+        assert_eq!(out.column(5).data_type(), &DataType::UInt16);
+        assert_eq!(
+            out.column(5)
+                .as_any()
+                .downcast_ref::<UInt16Array>()
+                .expect("u16")
+                .value(0),
+            90
+        );
+        assert_eq!(out.column(6).data_type(), &DataType::UInt32);
+        assert_eq!(
+            out.column(6)
+                .as_any()
+                .downcast_ref::<UInt32Array>()
+                .expect("u32")
+                .value(0),
+            900
+        );
+        assert_eq!(out.column(7).data_type(), &DataType::Float32);
+        assert_eq!(
+            out.column(7)
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .expect("f32")
+                .value(0),
+            1.5_f32
+        );
+        assert_eq!(out.column(8).data_type(), &DataType::Date32);
+        assert_eq!(
+            out.column(8)
+                .as_any()
+                .downcast_ref::<Date32Array>()
+                .expect("d32")
+                .value(0),
+            19_500
+        );
+        assert_eq!(out.column(9).data_type(), &DataType::Date64);
+        assert_eq!(
+            out.column(9)
+                .as_any()
+                .downcast_ref::<Date64Array>()
+                .expect("d64")
+                .value(0),
+            1_000_000
+        );
+        assert_eq!(out.column(10).data_type(), &ts_dt);
+        assert_eq!(
+            out.column(10)
+                .as_any()
+                .downcast_ref::<TimestampMicrosecondArray>()
+                .expect("ts")
+                .value(0),
+            500
+        );
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn partial_distinct_lists_preserve_exact_admitted_arrow_types() {
+        use arrow::array::{
+            BinaryViewArray, Date32Array, Int8Array, LargeBinaryArray, LargeStringArray,
+            StringViewArray, TimestampNanosecondArray, UInt16Array, UInt32Array,
+        };
+        use arrow::datatypes::TimeUnit;
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let ts_dt = DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC")));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c_i8", DataType::Int8, true),
+            Field::new("c_u16", DataType::UInt16, true),
+            Field::new("c_u32", DataType::UInt32, true),
+            Field::new("c_d32", DataType::Date32, true),
+            Field::new("c_ts", ts_dt.clone(), true),
+            Field::new("c_sv", DataType::Utf8View, true),
+            Field::new("c_ls", DataType::LargeUtf8, true),
+            Field::new("c_bv", DataType::BinaryView, true),
+            Field::new("c_lb", DataType::LargeBinary, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int8Array::from(vec![Some(1_i8), Some(2_i8)])),
+                Arc::new(UInt16Array::from(vec![Some(10_u16), Some(10_u16)])),
+                Arc::new(UInt32Array::from(vec![Some(100_u32), Some(200_u32)])),
+                Arc::new(Date32Array::from(vec![Some(19_000), Some(19_001)])),
+                Arc::new(
+                    TimestampNanosecondArray::from(vec![Some(10_i64), Some(20_i64)])
+                        .with_timezone("UTC"),
+                ),
+                Arc::new(StringViewArray::from(vec![Some("a"), Some("b")])),
+                Arc::new(LargeStringArray::from(vec![Some("x"), Some("y")])),
+                Arc::new(BinaryViewArray::from(vec![
+                    Some(b"b1".as_slice()),
+                    Some(b"b2".as_slice()),
+                ])),
+                Arc::new(LargeBinaryArray::from(vec![
+                    Some(b"l1".as_slice()),
+                    Some(b"l2".as_slice()),
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let expected_item_types = vec![
+            DataType::Int8,
+            DataType::UInt16,
+            DataType::UInt32,
+            DataType::Date32,
+            ts_dt,
+            DataType::Utf8View,
+            DataType::LargeUtf8,
+            DataType::BinaryView,
+            DataType::LargeBinary,
+        ];
+        let distincts = expected_item_types
+            .iter()
+            .enumerate()
+            .map(|(col_idx, dt)| DistinctColSpec {
+                col_idx,
+                data_type: dt.clone(),
+                val_kind: DistinctValKind::from_data_type(dt).expect("admitted"),
+            })
+            .collect();
+
+        let spec = FusedDistinctSpec {
+            group_col: None,
+            distincts,
+            riders: vec![RiderColSpec {
+                col_idx: None,
+                kind: RiderKind::CountStar,
+            }],
+            output_mode: AggregateOutputMode::Partial,
+        };
+
+        let mut agg = FusedDistinctAggregator::new(spec, Arc::clone(&pool), None);
+        agg.ingest_batch(&batch).expect("ingest");
+        let partial_batch = agg.finish_partial_batch().expect("finish partial batch");
+
+        assert_eq!(partial_batch.num_rows(), 1);
+        for (i, expected_dt) in expected_item_types.iter().enumerate() {
+            let DataType::List(field) = partial_batch.column(i).data_type() else {
+                panic!(
+                    "expected List column at {i}, got {:?}",
+                    partial_batch.column(i).data_type()
+                );
+            };
+            assert_eq!(
+                field.data_type(),
+                expected_dt,
+                "partial distinct list {i} must preserve exact admitted element DataType"
+            );
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn merged_output_retains_reservation_until_dropped() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+        let (batch1, batch2) = make_acceptance_batches();
+
+        let mut agg = FusedDistinctAggregator::new(
+            make_acceptance_spec(AggregateOutputMode::Single),
+            Arc::clone(&pool),
+            None,
+        );
+        agg.ingest_batch(&batch1).expect("ingest batch1");
+        agg.ingest_batch(&batch2).expect("ingest batch2");
+        assert!(
+            pool.reserved() > 0,
+            "ingest state must hold a live reservation"
+        );
+
+        let output = agg
+            .run_merge(AggregateOutputMode::Single)
+            .expect("run_merge");
+        assert!(
+            !output.groups.is_empty() && pool.reserved() > 0,
+            "returned groups and arena must retain their memory reservation until dropped"
+        );
+        drop(output);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping RetainedMergeOutput releases all reservations"
         );
     }
 }

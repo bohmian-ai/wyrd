@@ -1,6 +1,6 @@
 ---
 name: wyrd-plan
-description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable behavioral scenarios ordered for test-first implementation, without adding requirements.
+description: Turn an approved Wyrd spec and finalized design into bounded tasks with observable acceptance scenarios and focused verification, without adding requirements.
 ---
 
 # Wyrd Plan
@@ -81,22 +81,23 @@ An input comes from existing repository behavior or an identified predecessor
 task's output. State which output a dependency supplies; do not add placeholder
 tasks for capabilities that already exist or fabricate inputs to hide a gap.
 
-Order behavioral acceptance scenarios for test-first implementation. Start with
-the smallest observable behavior, then add the required variants and failure
-cases. For each scenario, reference its approved requirement or governing
-authority and state the starting state, real input and source, actor or
-trigger, expected result or state transition, and required absence of side
-effects. Identify the test tier and actual consumer path, and what missing
-behavior should make the test fail before production changes. Group
+Organize behavioral acceptance scenarios to explain the delivered flow and its
+required variants and failure cases. For each scenario, reference its approved
+requirement or governing authority and state the starting state, real input
+and source, actor or trigger, expected result or state transition, and required absence of side
+effects. Identify the test tier, actual consumer path, and assertions that
+distinguish correct from missing or incorrect behavior. Group
 equivalent cases without hiding required negative, concurrency, tenancy or
-lifecycle coverage. Each scenario is one test-first cycle, not a separate task.
+lifecycle coverage. Scenarios define coverage, not separate implementation
+cycles. Implementation may batch related scenarios around a cohesive change.
 Do not prescribe private implementation steps or predict refactoring. For
 static or already-correct behavior, name the appropriate proof without
 manufacturing tests or production changes.
 
 This list is also the implementation evidence record: the implementer adds
-actual assertion locations, focused commands, observed RED failures, GREEN
-results, and material limitations in place. The expected behavior stays fixed.
+actual assertion locations, focused commands, execution results, and material
+limitations in place. Record observed pre-fix failures when available; a RED
+result is not required for every scenario. The expected behavior stays fixed.
 Do not create a second obligations ledger or repeat the scenarios in a
 separate verification table. An outcome label or test name alone is not a
 scenario; a build or disconnected fixture cannot prove a delivered flow.
@@ -109,8 +110,9 @@ acceptance journey; disconnected fixtures alone do not prove the delivered flow.
 Identify the test owner, tier and existing runner. Include exact focused
 commands for existing tests named in the task. Do not invent names or selectors
 for tests that do not exist; the implementer records their actual focused
-commands after adding them, before RED. List only the owner lanes, boundary
-checks and format/lint checks needed for the task. Integrated change review
+commands after adding them. Related named tests may share one exact selection.
+List only the owner lanes, boundary checks and format/lint checks needed for
+proof not already covered by focused tests. Integrated change review
 owns full journey lanes for shipped surfaces and any required broad aggregate.
 
 Private helpers, signatures, module layout, algorithms, control flow, test
@@ -120,8 +122,8 @@ fixtures and use of already-approved dependencies remain implementation-owned.
 
 Confirm coverage of approved obligations and the agreed flow without adding
 new ones. Respect exclusions, check each input's source and dependency output,
-and ensure the combined proof connects the delivered flow. Check that the first
-behavioral scenario can drive implementation before later scenarios are added.
+and ensure the combined proof connects the delivered flow without prescribing
+scenario-by-scenario execution or overlapping verification.
 Apply the shared ambiguous-wording rule. Resolve unclear task wording from the
 spec and authority; if materially different behavioral readings remain, return
 the exact wording, interpretations, and smallest decision needed for spec

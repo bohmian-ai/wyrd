@@ -1,127 +1,121 @@
 ---
 id: TASK-006
 kind: implementation
-status: proposed
+status: ready
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 16
+spec_revision: 23
 requirements: [REQ-017]
-depends_on: [TASK-004, TASK-005]
+depends_on: [TASK-004, TASK-005, TASK-005A]
 ---
 
-# Render the approved Experiment workspace using real APIs
+# Render the Experiment workspace using the prepared data baseline
 
-A scientist opens the Experiment Card, compares recorded trials and inspects the
-selected Run's metrics, parameters, Artifacts, plots, hardware and lineage using
-the approved screens and real recording/inspection results.
+A scientist opens an Experiment, compares real Runs and inspects the selected
+Run's metrics, parameters, artifacts, plots, hardware and lineage using the
+approved visual reference. TASK-005A merges `thorrester/wyrd-ui-react`, completes all agreed Experiment
+remediation and supplies the integrated React host, schemas, writers, readers
+and SDK projections. TASK-004/005 remain the recording and inspection
+inputs; this task consumes their prepared outputs rather than repairing backend
+contracts or rebuilding ingestion.
 
-Contract baseline: [approved Experiment revision 16](../spec.md), REQ-017.
-Revisions 12–15 change the shared cast contract, not these approved UI outcomes;
-consume the completed recording/inspection behavior without replaying that work.
-
-Execution prerequisite: the maintainer-required branch integration and
-[tool-discovery TASK-009](../../tool-discovery/tasks/TASK-009-compact-mcp-discovery.md)
-precede this task. TASK-009 has its own approved revision-2 contract and
-execution prerequisites; it is not Experiment TASK-008. TASK-004/005 remain the actual data/reader inputs below.
-Keep the existing UI boundary: SDK/HTTP/BFF operations serve this browser
-journey; no CLI/MCP/SDK domain mirror is added solely for UI parity.
+Contract: [approved revision 23](../spec.md), REQ-017, and the
+[agreed replacement design](../design/tasks-006-008-proposal.md#task-006-experiment-ui).
+This replaces earlier remediation proposals, SQL budgets and compulsory
+query-scale/scan-audit work. TASK-005A supplies aligned reference contracts;
+Lineage shows exact registered Cards without removed role/context controls.
 
 ## Flow and owners
 
-Use [approved UI behavior](../spec.md#review-results-in-the-ui),
-[preview mechanics](../design/artifact-preview-mechanics.md) and the actual
-[Svelte mock](../design/mock/README.md). Apply wyrd-ui and local UI guidance during
-implementation. Extend existing Experiment Card workspace/view loaders/executors,
-shared wyrd-ai-ui components and server-owned preview/reader endpoints; the mock is
-presentation reference, not a second UI application to ship.
+Use the [visual mock](../design/mock/README.md) and existing
+[preview mechanics](../design/artifact-preview-mechanics.md). Apply wyrd-ui and
+local UI guidance at implementation using the React skill/guidance delivered by TASK-005A. Implement
+in the merged React Router `app/` host and React `packages/ui` owners, reusing
+loaders/actions, chart/listing controls and authenticated query/preview owners.
+The Svelte mock defines approved presentation/interaction only; do not bring
+back a second Svelte production host. TASK-005A owns the named branch merge and
+all shared remediation; this task consumes that finished baseline.
 
-TASK-004 supplies real SDK-published Runs, metrics, parameters, exact Card outputs
-and hardware/limitations using TASK-003A's revised core under approved spec
-revision 16. Native table outputs are discovered on Run
-metadata and queried through Oracle by exact Run/version, not Artifact JSON paths.
-Use explicit optional date/filter/sort inputs and existing Observe/Verify URL/range
-patterns; the API adds no hidden time bound. No new UI range preset is mandated.
-Hardware charts query bifrost.experiments.hardware through the existing
-Bifrost query API/UI server executor: exact Experiment/Run, typed bound optional
-observation/name/producer/scope/resource/unit filters and required-column projection.
-Use bounded ascending observed_at/run_sequence/record_ordinal pages, continuing
-after the last tuple; preserve producer/resource series and loaded ranges/gaps.
-get_run supplies enabled/limitation metadata, not sample arrays. No hardware-only
-endpoint or UI-owned store is added. TASK-005 supplies bounded reader/resource
-behavior and original provenance; its artifacts tools are Agent-only, not public
-MCP/HTTP/SDK endpoints. Reuse the underlying reader/resource owners through
-authenticated host/BFF/server executors for this UI journey. Do not expose an
-Agent workspace or route browser work through wyrd.tool merely to reuse a reader.
-Consume actual reader outputs through existing UI/BFF/client patterns rather
-than fixture-only data or browser-owned tracking logic. Reuse existing chart and
-syntax-coloring components; plot recorded points with no invented smoothing/noise.
-Preview presentation may differ from Agent content (isolated HTML/browser playback),
-while sharing appropriate source/reader/resource owners.
+| Page | Existing data source and delivered behavior |
+|---|---|
+| Runs | Latest recorded `experiments.runs` metadata, parameters and metric summaries; select and compare exact Runs. |
+| Metrics | Selected Run/name history from `experiments.metrics`; chart real points and compare trials. |
+| Parameters | Recorded typed values from `experiments.parameters`; compare values without editing them. |
+| Artifacts | `experiments.artifacts`; list file/table references for the selected Run, using `storage.objects` and existing storage readers for file metadata/bytes. |
+| Plots | Reuse file inventory and lazy image previews; open the selected file in Artifacts. |
+| Hardware | `experiments.hardware` Run/name samples and Run enabled/limitation metadata; show actual points and gaps under the simplified schema. |
+| Lineage | Exact registered Card references from `experiments.run_cards`, Run provenance and existing verification evidence. |
 
-Outputs are the approved navigable screens backed by real APIs, live incremental
-read refresh and bounded previews. Preserve source identity and authorization;
-unsupported/over-limit previews expose their limitation and original-download
-option. Fixture contents/private mock mechanics add no requirements.
+Short table names use `bifrost.experiments`. Native table entries resolve their
+recorded Bifrost table reference and query actual contents for the exact Run;
+they are not downloadable files. Files continue through existing upload and
+reader paths. Registry reads resolve Card definitions/versions, never substitute
+for analytical values or object facts. Keep existing resource/tenant permissions.
+Do not route browser previews through an Agent workspace or add tool mirrors.
 
-Use the integrated authenticated host/BFF loaders and server executors for tracking,
-Oracle queries and Artifact previews/downloads. Keep resource permission and
-tenant checks in their existing server owners, including denied-content paths;
-do not introduce browser-held integration secrets or a parallel permission path.
-The UI consumes current grants and existing tracking access semantics; it does
-not add per-Experiment authorization.
+Load selected tabs and bounded pages using existing query, pagination, URL-state
+and refresh patterns. Reuse loaded Run identity and sufficient data across tabs;
+direct links load missing dependencies. Preserve recorded values, existing
+continuation semantics, cancellation and protection against stale selections.
+Use ordinary reads and refresh with accepted visibility limitations. No new
+session architecture, cache, PostgreSQL Experiment logic, Oracle completeness
+proof, SQL-count target or performance project belongs to this task.
 
 ## Acceptance scenarios and implementation evidence
 
-Add actual assertion locations, exact focused commands/results and limitations
-to these entries. Record observed pre-fix failures when available; no separate
-RED/GREEN cycle or forced scenario order is required. Reuse unchanged predecessor
-proof and run one focused affected verification set without overlapping lanes.
+Append actual assertion locations, focused commands/results and limitations to
+these entries. Reuse unchanged predecessor proof; no separate RED/GREEN ledger.
 
-1. **Select a real recorded Run** (REQ-017). Record two different trials through
-   TASK-004's public SDK, then load the Experiment Card in the actual host. Its
-   overview/list and selected Run show those server identities and values. Pointer
-   anywhere on a row or Enter/Space selects it; comparison checkbox/link actions
-   retain their independent behavior; assertions distinguish real recorded values
-   from fixture/authored-summary fallbacks. Tier 1 real SDK → server → UI/browser journey, with focused
-   component interaction tests; compare against the approved mock visually.
-2. **Read and compare the selected trial** (REQ-017). For those same Runs, navigate
-   metrics, parameters, plots, hardware and lineage. Recorded Run/name history and
-   available hardware/limitations match API readback; active step updates become
-   visible before end through the existing refresh pattern. Compare selected trials
-   with Model/Data shown as Run associations. Native output rows are queried from
-   the returned Bifrost table for the selected Run/version; actual Artifact files
-   still use TASK-005 readers. Hover/focus metric/hardware points shows the
-   existing chart tooltip pattern; straight recorded series contain no synthetic
-   noise. Hardware chart requests exercise the shared Bifrost executor with bounds,
-   filters and continuation; loaded pages are not presented as complete lifetime
-   curves and their bounds never change recording completeness. Tier 1 host integration plus component keyboard/chart tests.
-3. **Navigate real Artifact files** (REQ-017). Use TASK-004's uploaded directory
-   and TASK-005's inventory/content path, select a file on the left and inspect it
-   on the right. Image/JPEG, TIFF/GIF selection, PDF, CSV/table, bounded text and JSON
-   use their real reader responses; JSON follows existing syntax coloring. Downloads
-   select the actual original. Test standard empty/unsupported/over-limit results
-   and denied content without fixture success fallbacks. Tier 1 browser/API journey
-   plus focused viewer components, using real published identities.
-4. **Render HTML and media safely** (REQ-017; security authority). Click an HTML
-   Artifact: its viewer renders in an isolated restrictive sandbox with Source
-   toggle, not authenticated host DOM; scripts/network/host-session access cannot
-   escape. Browser-supported media uses controlled lazy playback without autoplay.
-   Tier 2 browser isolation tests plus a real Artifact host journey; no Agent browser
-   tool is implied by this preview capability.
-5. **Bound loading and selection races** (REQ-017). Open a large table, multipage
-   PDF/TIFF and large image through TASK-005 derivatives/pages/range delivery where
-   supported. Observe actual bounded server/network acquisition and memory rather
-   than only short DOM output. Listing/opening one file does not eagerly acquire
-   every original. Change selection before a delayed response completes: obsolete
-   work is cancelled and stale data cannot replace the current selection. Tier 2
-   controlled response/resource tests plus real large-file browser journey.
+1. **Browse and compare recorded Runs** (REQ-017). Record two distinct trials
+   through the real public SDK on TASK-005A's baseline. Open the actual UI host,
+   select by pointer/Enter/Space and compare them; comparison controls and links
+   retain their own actions. Navigate all seven pages and assert identities,
+   parameter/metric/hardware values, provenance and registered Cards match the
+   actual recorded data. Active Run updates appear through existing refresh;
+   no fabricated points or new completeness status. Tier 1 SDK → server →
+   browser journey plus focused interaction/chart component tests.
+2. **Inspect actual files and tables** (REQ-017). From those Runs, list artifacts,
+   search/page and select a file or plot, preview and download its real original.
+   Query a native table through its recorded table reference for the selected
+   Run, including an empty output. Exercise the existing image/PDF/table/text/
+   JSON viewers and unsupported/over-limit results. HTML stays isolated from
+   the authenticated host with restrictive script/network access and Source
+   toggle; supported media loads lazily without autoplay. Tier 1 real publication
+   and reader → host journey plus focused viewer/isolation tests. Detailed
+   reader/resource behavior remains TASK-005's proof.
+3. **Keep loading bounded and navigation correct** (REQ-017). Use real multipage
+   Run/file/sample data, including tied sort values and matches beyond page one.
+   Navigate existing controls, change filters/sort and use direct links/reload/
+   Back/Forward. Assert exact returned identities, correct continuation and
+   bounded pages; sorting/filtering occurs at the existing owner. Hidden tabs
+   and unselected files do not eagerly acquire content, sufficient loaded data
+   is reused, and delayed obsolete responses cannot replace the current choice.
+   Tier 1 host/BFF journey and controlled component response tests. No mandatory
+   small/large-scale SQL capture matrix, scan audit, benchmark or numeric budget.
+4. **Preserve denied access and tenant separation** (REQ-017; security authority).
+   Use existing scoped principals and a second tenant against the real host and
+   backend. Unauthorized listings/content/table queries fail through their
+   current owner without exposing another tenant's values or bytes. Tier 1
+   authenticated host/API journey; no new Experiment authorization scheme.
 
 ## Verification owners and runners
 
-Use existing UI component/browser tests and real loader/executor integration, not
-only the mock selfcheck. `mise run ui:check` owns package/host types and component
-checks; use the repository's existing browser runner discovered under wyrd-ui for
-new real-server journeys and record its exact new selectors after the tests exist. Backend
-reader behavior remains TASK-005 proof, but this task must demonstrate the UI uses
-its actual outputs. Run codegen:check if view contracts/generated examples change;
-SDK/backend checks only when those owners change. No restart of the stopped mock
-is required for planning, and no unrelated UI redesign is authorized.
+Use the React component tests and production host/BFF integration lifecycle
+merged by TASK-005A under `crates/wyrd/wyrd-server/wyrd-ui`: host routes/loaders
+and composition in `app/`, reusable views/components in `packages/ui`.
+Extend the retained real host/browser fixtures and add the Experiment journey
+there; do not require the outgoing Svelte test files to be retained. Existing
+incoming integration examples include `app/lib/board.integration.test.ts` and
+`app/lib/server/auth/production-auth.integration.test.ts`; their headers and the
+merged UI testing guide identify actual managed setup and selectors.
+
+`mise run ui:check` owns merged React types and unit/component tests. Real-server
+integration uses `WYRD_UI_INTEGRATION=1` and the existing built SDK/BFF,
+repository-managed Postgres and identity/browser lifecycle where needed. Record
+exact focused selectors for the actual Experiment tests after they exist;
+no new test names or a replacement harness are prescribed. TASK-005A's baseline
+merge proof is reused; this task proves its new Experiment pages consume the
+remediated outputs through the merged host.
+
+Run `codegen:check` if generated view contracts/examples change; backend/SDK
+checks only for changed owners. No mock restart, paid provider run, unrelated
+UI redesign, separate ingestion implementation or query-performance task.

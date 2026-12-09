@@ -78,14 +78,21 @@ task instructions prevent that, return `BLOCKED` with the task conflict and rout
 to `$wyrd-plan` without manufacturing a product approval. A necessary change to
 approved behavior or a material boundary routes to `$wyrd-spec` instead.
 
-For non-trivial behavior, work one observable scenario at a time:
+Choose cohesive implementation increments; acceptance scenarios define coverage,
+not a mandatory execution sequence. Batch related tests and changes when they
+exercise the same behavior. For bug fixes, reproduce the defect with a focused
+failing regression test before the fix where practical. For new behavior,
+prefer focused test-first work when useful, without requiring a RED/GREEN cycle
+per scenario or temporary production scaffolding to obtain a runtime failure.
+Record actual failures and results honestly; compilation and setup errors do
+not establish behavioral RED.
 
-1. add or select the next scenario's smallest test, run its exact focused
-   command, and record the expected missing-behavior failure before writing
-   production code for that scenario; setup or compilation failures are not RED;
-2. implement enough production behavior to pass it;
-3. refactor only when needed for the task or repository rules; and
-4. continue until the acceptance criteria are covered.
+During iteration, run focused tests for affected behavior rather than routine
+baseline suites. Prepare required server and SDK native artifacts once, then
+rebuild when relevant native inputs, dependencies, features, toolchains or build
+settings change. Reuse current artifacts for language-test-only edits and runs;
+do not rerun native setup merely because another scenario is being verified.
+Preserve repository-managed services and required language-boundary proof.
 
 Do not implement speculative requirements, optional improvements, or non-goals.
 Simplicity rules, including Ponytail and minimal-diff modes, govern how an
@@ -142,26 +149,29 @@ non-runtime proof, as appropriate, before accepting its work.
 
 ## Verify and record evidence
 
-Run the narrowest verification set that covers your write set: exact
-named tests (journey tests by exact selector), the owner lanes and boundary
-checks your diff touches, format and lint checks, `git diff --check`, and a
-final tracked and untracked diff audit. Do not run full user-journey suites or
-broad aggregates for a task or remediation; they run once at change review. Derive corrected commands when task text is stale, without
-substituting weaker proof.
+Run one final affected verification set: focused named tests (related tests may
+share an exact selector), owner checks needed for proof outside those tests,
+applicable boundary, format and lint checks, `git diff --check`, and a final
+tracked and untracked diff audit. Reuse passing results while their relevant
+inputs remain unchanged; do not add overlapping lanes or repeat checks as a
+checklist. Do not run full user-journey suites or broad aggregates for a task or
+remediation; they run once at change review. Derive corrected commands when
+task text is stale, without substituting weaker proof.
 
 Update the existing acceptance entries in place with actual assertion locations,
-observed RED failures, GREEN results, material limitations, and behavioral
-verification status. Record each exact
-command once; entries may refer to it. Do not append a second evidence table or
+execution results, observed pre-fix failures when available, material limitations,
+and behavioral verification status. Record each exact command once; entries
+may refer to it. Do not append a second evidence table or
 an implementation narrative. Already-correct behavior may use existing proof;
 documentation and structural constraints need appropriate proof, not artificial
 RED failures.
 
-Report behavioral verification and TDD compliance separately. If production code
-preceded its failing test, record the affected scenarios as a TDD process
-violation and resume test-first work for remaining scenarios. Later mutation
-checks may establish assertion strength but cannot establish test-first
-execution. Do not undo correct code or manufacture historical RED evidence.
+Report required behavioral proof, not a per-scenario TDD compliance verdict.
+Production preceding a failing test is not itself a violation under this
+workflow. Preserve historical evidence honestly and never manufacture RED
+history or undo correct code to obtain it. Older task instructions requiring
+one RED/GREEN cycle per scenario are superseded execution mechanics; preserve
+their required observations and test tiers.
 
 Use evidence appropriate to the claim: runtime assertions at the required test
 tier for behavior, cited source/diff inspection for structural constraints,
@@ -189,10 +199,8 @@ the open requirement references and exact impediment. Return
 `SPEC_REVISION_REQUIRED` when closing one needs clarification of approved
 behavior or an expensive-to-reverse decision. A goal, stop hook, or completion
 pressure never justifies a `PASS`. Return the status with the task path,
-behavioral verification status, TDD compliance (`PASS`, `VIOLATED`, or
-`NOT_APPLICABLE`), material risk, and diff or commit reference. `IMPLEMENTED`
-reports verified behavior; it does not erase a TDD violation, which must remain
-visible to independent task review. Create a commit only when requested.
+behavioral verification status, material risk, and diff or commit reference.
+`IMPLEMENTED` reports verified behavior. Create a commit only when requested.
 Return the candidate reference and evidence to the caller. Only an independent
 `$wyrd-task-review` initiated by the maintainer can complete the task.
 Implementation does not approve, merge, push, or deploy it.

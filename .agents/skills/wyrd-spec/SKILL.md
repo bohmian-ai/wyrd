@@ -72,6 +72,8 @@ Add alternatives, detailed contracts, definitions, or decision rationale only
 when they explain an actual material choice. Record material revisions briefly.
 
 This spec is the single definition of the change's behavioral requirements.
+Define required acceptance outcomes, not test execution order or RED/GREEN
+cycles. Implementation chooses cohesive increments and verification scheduling.
 Plans define executable scenarios against its IDs; implementations add evidence;
 reviews assess both coverage and correctness. None may create another contract.
 Apply the shared ambiguous-wording rule: settle materially different readings

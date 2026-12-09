@@ -1,11 +1,11 @@
 ---
 id: TASK-008
 kind: implementation
-status: proposed
+status: ready
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 17
+spec_revision: 23
 requirements: [REQ-021]
-depends_on: [TASK-004, TASK-005, TASK-007]
+depends_on: [TASK-004, TASK-005, TASK-005A, TASK-007]
 ---
 
 # Run Experiment review and provider/format Artifact inspection smoke tests
@@ -23,12 +23,11 @@ experiment, metrics and plot through a registered external MCP server.
 
 ## Flow and owners
 
-This handoff uses approved spec revision 17; REQ-021 retains revision 11's
-independent MLflow scenario and adds the agreed provider/format matrix in
-scenarios 6–8. Revisions 12–15 change the shared cast semantics,
-not this smoke's agreed outcome. The connected Artifact download/open
-outcome remains unchanged; TASK-003B's verified parent baseline is consumed
-through TASK-004/005.
+This handoff uses [approved spec revision 23](../spec.md) and the
+[agreed replacement smoke proposal](../design/tasks-006-008-proposal.md#task-008-connected-smoke).
+Select ordinary finished Runs, consume the prepared schemas and do not restore
+count-based completeness checks or role/context options/filters. The native
+offline/live, independent MLflow and four-dialect provider/format coverage stays.
 
 Use [smoke contract](../spec.md#connected-smoke-publish-submit-wait-inspect) and
 [approved executable smoke design](../design/observable-scenarios.md#maintainer-required-executable-review-smoke).
@@ -47,16 +46,27 @@ source and, for stored secrets, its shared `WyrdKms` owner. Add no custom sealin
 keyring, plaintext credential persistence or forwarding of Wyrd caller tokens
 to providers/external MCP servers.
 
-TASK-004 supplies public recording/publication and true read-visible Run outputs;
-its TASK-003A core uses native log_table. Publish the smoke's downloadable table
-as an actual CSV/JSON Artifact through ordinary file publication, rather than
-assuming log_table creates a file. This preserves the existing download/open
-proof without adding a native table reader to Artifact inspection.
-TASK-005 supplies discover/list/download/workspace-open with actual pixels/cells;
-TASK-007 supplies the connected small-budget compaction/recovery proof. Use these
-real outputs through the same public paths, not a fake tracking backend, prebound
-Artifacts or direct Agent invocation. UI proof remains TASK-006, not a prerequisite
-for headless review. TASK-001/002 are consumed transitively through bound tools;
+TASK-005A must already have merged `thorrester/wyrd-ui-react` and completed all
+agreed Experiment remediation. Consume that same integrated candidate's schemas,
+client projections and corrected recording/read paths from TASK-004/005. Do not
+perform a separate merge or defer shared remediation into this smoke. Publish the downloadable table as a real
+CSV/JSON file through existing Artifact publication; native log_table does not
+create a downloadable file. Select the intended finished Run through ordinary
+reads. Its file/table references are in `bifrost.experiments.artifacts`; file
+metadata comes from `bifrost.storage.objects` and bytes from existing authorized
+storage readers. Native table rows remain in their recorded Bifrost table.
+Standalone Artifact Cards remain part of the per-format inspection matrix.
+
+The only ingestion acknowledgement is existing Scribe ACK with its accepted
+gap. Use existing test-harness visibility controls to arrange read-visible test
+inputs and capture readback; no new production polling API, completeness field,
+receipt query, PostgreSQL Experiment logic or Oracle coverage proof. Duplicate
+avoidance belongs to the client Run state delivered by TASK-005A, not this smoke.
+TASK-007 supplies small-budget continuation/recovery proof. Reuse its passing
+proof when inputs are unchanged and recheck affected seams on this baseline.
+TASK-006 is not a prerequisite; browser proof and UI pagination remain there.
+
+TASK-001/002 are consumed transitively through bound tools;
 TASK-005 owns the generic external-MCP reader proof. Scenario 5 adds the
 maintainer-requested live MLflow compatibility observation; it does not duplicate
 TASK-005's full protocol/security matrix or expand the native paid journey.
@@ -89,14 +99,18 @@ proof and run one focused affected verification set without overlapping lanes.
    storage and managed gateway with native provider mocks, register one review Agent
    (no more than two), record two completed, read-visible Runs in one Experiment
    with different tiny plot/table contents at the same logical paths, then submit
-   and wait through the queued execution API. Bounded public visibility waits
-   establish eligibility; no arbitrary sleeps/direct database setup. The Agent
-   discovers latest finished/recording-complete, lists outputs/files, downloads at
+   and wait through the queued execution API. Existing harness visibility controls
+   establish read-visible inputs; no arbitrary sleeps/direct database setup or
+   production visibility barrier. The Agent discovers the intended latest
+   finished Run, lists outputs/files, downloads at
    least one original to /work and opens the returned workspace path; the other
    content may be opened directly. The mock inspects real tool media/cells/continuity
    before returning the structured report. Assert selected Run/exact source versions,
    a plot-only fact, independent table values/aggregate, citations and queued
-   completion. Older content is a decoy; answers never appear in prompt/metadata/
+   completion. Output identities and original object metadata agree with the
+   Bifrost artifact/object facts consumed by the shared reader;
+   no upload-state/manifest fallback or UI completeness workflow is introduced.
+   Older content is a decoy; answers never appear in prompt/metadata/
    metrics/alt text or duplicate sources. Tier 1 connected smoke; assertions must fail when the queued reader never
    consumes the real published outputs, even if a fixture returns the expected
    report text.
@@ -221,7 +235,8 @@ proof and run one focused affected verification set without overlapping lanes.
    capture policy in `payload` mode selecting both `request` and `response`.
    Reuse existing scoped capture/binary-object permissions, isolate changes and
    restore them during fixture cleanup. Query through public Bifrost handles
-   after bounded visibility waits, not direct SQL or arbitrary sleeps.
+   using existing harness visibility controls, not direct SQL, arbitrary sleeps
+   or a new visibility-wait endpoint.
    Correlate execution/check, trace/span and gateway call using recorded IDs;
    timestamps or generic `wyrd_tool` span names cannot establish the association.
    Assert successful underlying `artifacts.download` and `artifacts.open` records,

@@ -1,5 +1,147 @@
 # Experiment tracking, Artifact inspection and bounded Agent context
 
+## Current TASK-006–008 proposal
+
+Status: finalized. The maintainer agreed to the replacement proposal.
+The maintainer rejected the previous remediation design.
+Only Bifrost client updates and table-schema decisions remain approved, together
+with the newly stated ingestion rules. All other prior remediation approvals
+are withdrawn. The [replacement proposal](tasks-006-008-proposal.md) records the
+agreed minimal task flow and next steps. Existing Scribe ACK,
+upload/write/read paths and accepted visibility limitations are reused. Duplicate
+avoidance uses client Run state. No new Experiment PostgreSQL logic is proposed.
+
+The maintainer approved canonical [spec revision 23](../spec.md). TASK-005A
+must merge `thorrester/wyrd-ui-react` and complete all agreed Experiment remediation,
+including conflict resolution and integrated UI/server/client/read verification.
+The merge is inside TASK-005A, not a caller-supplied prerequisite. TASK-006 builds
+the Experiment screens in the merged React host; TASK-007 retains independent
+shared context work and TASK-008 consumes the remediated integrated paths.
+[The task index](../tasks/README.md) records dependencies and handoffs.
+
+Settled remediation includes schemas/layouts, PostgreSQL state deletion and no
+replacement server guard, shared SDK parameter/upload memory and ordinary resume
+reads, artifacts/run_cards references and removal of role/context/completeness
+fields, existing Scribe ACK/drain behaviour, and artifact record_ordinal ordering.
+No exploratory latest/all-values parameter shape, extra PostgreSQL coordination,
+coverage proof or separate upload/ingestion protocol is adopted. Card helpers stay.
+
+The sections below are historical context, not current approval or implementation
+guidance. Schema detail remains in [experiment-tables.md](experiment-tables.md);
+its unrelated policy/read proposals do not survive this reset.
+
+## SQL remediation review
+
+Status: exploring for SQL remediation; earlier finalized agreements below are
+preserved. The [remediation review](remediation-review.md) records evidence and
+proposed next steps against the [summary](remediation-summary.md), including
+recommendations for its six schema questions. It corrects the React data-route
+session claim and the already-dropped index, and identifies unresolved timestamp,
+output-binding, file-publication and pagination contracts before revision 20.
+Recommendations are not maintainer decisions unless explicitly accepted in the
+[approved decisions](sql-remediation-decisions.md).
+
+The maintainer approved decision 33: files, plots and native table references
+share `experiments.artifacts`, distinguished by `kind`. Native table data stays
+in its Bifrost table; its logical output reference is registered once, including
+for typed empty tables. Later calls append to that same table. One listing
+serves the UI and Agent. Remove `runs.table_outputs` and add no PostgreSQL
+replacement column or separate reference table. This supersedes the review's
+recommendation to retain a dedicated PostgreSQL `table_outputs` column.
+
+The maintainer approved decision 34: keep Experiment and source Repository
+names/versions alongside exact IDs in `experiments.runs`, captured on the
+recording path for display/search without per-result PostgreSQL lookups.
+
+The maintainer approved decision 35: remove PostgreSQL metric/hardware row
+counters with their completeness consumers; preserve sequence numbers and
+retry/close fencing.
+
+The maintainer approved decision 36: keep hardware `run_sequence` and
+`record_ordinal` to distinguish equal-time samples during pagination; other
+removed hardware metadata stays removed.
+
+The maintainer approved decision 37: remove native output `expected_rows` and
+their completeness-related accepted totals. Output references retain names and
+table identities; explicitly requested counts query actual Bifrost data.
+Binding integrity and retry/close fencing remain required.
+
+The maintainer approved decision 38: metric reads select Run ID and metric
+name, with observation-time bounds only when explicitly requested. Unbounded
+latest reads consider lifetime samples; Run dates never silently clip them.
+
+The maintainer approved decision 39: hardware reads select Run ID, optionally
+measurement name, with observation-time bounds only when explicitly requested.
+Keep bounded pages and the agreed stable ordering fields.
+
+The maintainer approved decision 40: open Runs directly by ID in Bifrost,
+selecting the highest accepted sequence. Preserve actual `started_at`, require
+no caller timestamp and perform no preliminary PostgreSQL Run lookup. ID-only
+reads may search across date partitions with existing Run-ID Bloom pruning.
+
+The maintainer approved decision 41: warm data requests use zero PostgreSQL
+statements and Card open about three; necessary reloads after cache expiry,
+invalidation or recovery are allowed and counted separately.
+
+The maintainer approved decision 42: file/plot logging returns a Run file
+reference (`run_id`, logical `path`), not an Artifact Card reference. Download,
+preview and Agent inspection use that identity and `experiments.artifacts`
+metadata through shared storage and caller authorization.
+
+The maintainer approved decision 43: file logging accepts local files and
+directories, not existing Artifact Card references. Refuse Card inputs clearly;
+existing Artifact Card inspection remains available separately.
+
+The maintainer approved decisions 44–45: MLflow-style Run search using Wyrd
+labels, optional start-time bounds, newest-first ordering with a Run-ID tie,
+explicit ordering/cursors and the existing agreed broader predicate grammar;
+directory uploads preserve relative file structure with one artifact row per
+file. These approvals do not change the already agreed unique-file-path rule.
+
+## Bifrost write/read scope
+
+Status: exploring. The [current proposal](synchronous-bifrost-proposal.md)
+consolidates the agreed scope and replaces the earlier exploratory write/read
+recommendations. Decisions 46–47 defer general update/delete and retain the
+existing Bifrost facade as the single OLAP client, with domain actions in the
+Experiment handle and behavior at the owning server services.
+
+Acknowledged small writes already exist. Scribe inserts rows into its live
+memtable before ACK, and current Experiment staging already awaits ACK. File
+uploads already use the shared PostgreSQL upload/retry tables. Reuse those
+owners; no per-row snapshot commit, generic retained-key fence extension,
+separate output coordination table or polling service is approved.
+
+Decision 48 settles the rules: no duplicates, use existing paths, and finish
+recording before closing the Run. No speculative upload-record extension is
+approved. Engineering must trace and verify those rules, establish the full
+Oracle post-ACK read-coverage guarantee and finish the output-acceptance/
+Run-close handoff. These are engineering questions, not another policy choice.
+No new timeout or visibility-polling default is selected. Update/delete storage
+strategies belong to the later Bifrost change and do not block this packet.
+
+## Locked Experiment UI journey
+
+The maintainer agreed each page in order and explicitly requested they be locked:
+Experiment Runs, then selected-Run Metrics, Parameters, Artifacts, Plots, Hardware
+and Lineage. The [locked design](experiment-ui-performance.md) records their
+sources and user actions, cross-page metadata/value reuse, shared listing
+pagination and query verification at small and large data sizes.
+
+There is one authoritative Run status from `bifrost.experiments.runs`. Bifrost is
+the source of truth for Experiment data and storage-object data; authorized
+readers obtain file bytes from object storage. PostgreSQL supplies Card registry
+identity/definition/versions; upload coordination is internal and not UI data.
+
+The earlier [query proposal](experiment-ui-queries.md) is superseded. Its separate
+UI completeness workflow, sixteen-table cutoff, numerical query/latency budgets
+and proposed API are withdrawn, not approved requirements. Preserve unrelated
+packet decisions and approved visuals. The maintainer explicitly approved the
+updated handoff and its stated spec alignment. Approved revision 19 now records
+the locked UI obligations and Bifrost object ownership, with the conflicting
+architecture clauses corrected. TASK-006/008 reference revision 19; their
+spec-alignment blocker is resolved. No production implementation has started.
+
 The maintainer agreed and requested the TASK-008 extension on 2026-11-26:
 one smoke test per supported Artifact format, one Verifier with four independent
 Agent requirements (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini

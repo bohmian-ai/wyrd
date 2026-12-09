@@ -1,9 +1,9 @@
 ---
 id: TASK-007
 kind: implementation
-status: proposed
+status: ready
 spec: SPEC-verification-agent-evidence-context
-spec_revision: 16
+spec_revision: 23
 requirements: [REQ-018, REQ-019, REQ-020]
 depends_on: [TASK-002, TASK-005]
 ---
@@ -16,8 +16,22 @@ Agent loops use the same accounting policy; adapters differ only in token math.
 
 ## Flow and owners
 
-This handoff uses approved spec revision 16 and TASK-003B's integrated baseline,
-consumed through TASK-005. The compaction outcome and defaults are unchanged.
+This handoff uses [approved spec revision 23](../spec.md); REQ-018–020 are
+unchanged from revision 16. The maintainer agreed to the
+[replacement context proposal](../design/tasks-006-008-proposal.md#task-007-agent-context).
+Revision 23 clarifies task integration/ownership without changing context policy.
+TASK-002/005 supply the
+existing shared-loop, tool/media and pinned inspection inputs. This task can
+start shared Skald implementation independently of TASK-005A, as agreed.
+TASK-005A owns merging `thorrester/wyrd-ui-react` and all Experiment remediation;
+do not repeat or absorb that work here. Connect hosted continuation and its
+recording/inspection proof on the resulting integrated candidate, reusing
+unchanged proof and rechecking only affected seams if work proceeded in parallel.
+TASK-008 consumes that connected proof; UI page completion is not required.
+
+Use existing queries and Scribe acknowledgement semantics for evidence reads and
+recording. Do not add Experiment PostgreSQL logic, a visibility barrier, coverage
+receipts or duplicate-guard infrastructure to make continuation tests pass.
 
 Use [context contract](../spec.md#bound-active-agent-context),
 [shared accounting design](../design/remaining-mechanics.md#shared-context-accounting)
@@ -56,7 +70,7 @@ model/route capacity discovery or user-selected compaction model.
 
 Compaction/recovery never mint credentials, widen accepted identity/tenant/
 delegation/authority or put credentials/KMS material into summaries or journals.
-REQ-010 in approved revision 16 matches the narrower security authority and the
+REQ-010 in the approved baseline matches the narrower security authority and the
 completed TASK-005 ruling: protected actions check accepted run authority through
 the existing owner, grant revocation takes effect at the next accepted run, and
 the running execution stays bounded by its deadline. Current external source

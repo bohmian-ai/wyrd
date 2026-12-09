@@ -297,7 +297,7 @@ bifrost.storage.objects
   + shared system dimensions and managed columns
 ```
 
-origin is card_file, file_upload or card_envelope; state is completed or deleted. subject_card_uid binds Card objects and relative_path names their file; storage_path identifies the object. The table is append-only; a Card deletion dominates its completion rows. PostgreSQL upload sessions/manifests coordinate registration and Card serving; the Bifrost row is the durable completed-object fact. Completion waits for its own inventory-row admission; admission and query visibility remain distinct. The present change neither duplicates nor replaces this table.
+origin is card_file, file_upload or card_envelope; state is completed or deleted. subject_card_uid binds Card objects and relative_path names their file; storage_path identifies the object. The table is append-only; a Card deletion dominates its completion rows. PostgreSQL upload sessions/manifests coordinate registration and transfer recovery; shared Card file listing/hydration/preview/download metadata reads Bifrost object facts after authorization, without a PostgreSQL object-read fallback (approved specification revision 19). Completion waits for its own inventory-row admission; admission and query visibility remain distinct. The present change neither duplicates nor replaces this table.
 
 Authority: architecture/bifrost-design.md completed-object inventory and architecture/wyrd-design.md Heavy artifacts. Verified by reading those owners and existing ObjectsTable/managed-column definitions; no runtime test or schema migration performed.
 

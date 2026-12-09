@@ -1,6 +1,6 @@
 ---
 id: SPEC-verification-agent-evidence-context
-revision: 18
+revision: 23
 status: approved
 ---
 
@@ -13,6 +13,48 @@ cells, and cite the selected versions. Authors can select whole tool catalogs
 instead of enumerating every tool, including external MCP servers. Long reviews
 can compact their active conversation while retaining references to the original
 material for rereading.
+
+Revision 23 records the maintainer's explicit task correction on 2026-12-09:
+TASK-005A must merge thorrester/wyrd-ui-react into this change and complete all
+agreed Experiment remediation. The merge, conflict resolution and integrated
+verification are work inside TASK-005A, not an input the caller must supply.
+TASK-006 implements the Experiment screens in that merged React host. TASK-007
+keeps its independent shared-context scope; TASK-008 consumes the merged/remediated
+recording and inspection paths without waiting for TASK-006. The approved
+product, schema, SDK parameter and Scribe ACK decisions are unchanged.
+[Revision 22](spec-revisions/revision-22.md) preserves the prior handoff.
+
+Revision 22 records the maintainer's explicit adoption of SDK-side parameter
+immutability on 2026-12-09. The shared Rust Run handle remembers typed parameter
+values, accepts identical repeats without another enqueue, and rejects changed
+values locally before enqueueing. Resume seeds the cache from existing Bifrost
+reads. This protects the supported active SDK handle; direct writes and the
+accepted resume visibility gap are not a global immutability guarantee.
+PostgreSQL state stays deleted. No server conflict enforcement, stronger read,
+new acknowledgement, persistence or explicit mutation override is introduced.
+[Revision 21](spec-revisions/revision-21.md) preserves the prior contract.
+
+Revision 21 records the maintainer's explicit follow-up decisions on 2026-12-09.
+The PostgreSQL state deletion remains settled. Remove the parameter-conflict
+check and its preserved-immutability guarantee rather than retaining or replacing
+its deleted state; parameter reads use the agreed first-recorded-value rule.
+Retain record_ordinal on experiments.artifacts and existing sequence/ordinal
+current-snapshot/history ordering. This revision is approved by those explicit
+instructions. [Revision 20](spec-revisions/revision-20.md) preserves prior context.
+
+Revision 20 is approved by the maintainer's explicit specification approval and
+subsequent role/context decision on 2026-12-09. It retains the agreed schemas,
+updates the existing Bifrost client only where needed, reuses existing upload/
+write/read paths and existing Scribe ACK semantics with their accepted gaps.
+Duplicate avoidance uses client Run state. Count-certified completeness, new
+Experiment PostgreSQL logic and mandatory query-scale/SQL-budget work are removed.
+Card logging helpers remain, with role/context options, read fields and filters
+removed. TASK-005A prepares shared schemas/client consumers before TASK-006/008;
+TASK-007 can start independently and TASK-008 does not depend on the UI.
+The [approved revision 19](spec-revisions/revision-19.md) preserves prior evidence.
+The [finalized minimal design](design/tasks-006-008-proposal.md) supplies the
+agreed implementation flow. Earlier revision descriptions below are historical;
+revision 20 supersedes their affected requirements and appendices.
 
 Revision 9 integrates two lines of this contract that were revised independently
 and each numbered their revisions 7 and 8: the TASK-002 line (external-tool
@@ -89,6 +131,16 @@ that cannot read as the row's attribution. Only the column name and its Bloom
 entry change; the
 [approved revision 17](spec-revisions/revision-17.md) preserves prior context.
 
+Revision 19 records the maintainer's explicit approval of the updated TASK-006–008
+handoff and its stated specification alignment. REQ-017 carries the locked page
+journey, cross-page data reuse, shared listing pagination and small/large-data
+query verification. REQ-009 makes Bifrost the source of truth for storage-object
+metadata used by shared Card file reads; PostgreSQL upload coordination is not
+UI data or an object-read fallback. No separate UI completeness workflow,
+source-count cutoff, numerical query/latency budget or new read API is introduced.
+Context compaction and the existing smoke/provider scope remain unchanged.
+The [approved revision 18](spec-revisions/revision-18.md) preserves prior context.
+
 Revision 7 (TASK-002 line) records the external-tool authorization and recording decision and was
 explicitly approved by the maintainer on 2026-11-21. Revision 6 was approved
 for task decomposition on 2026-11-20. The owning authority is aligned with revision
@@ -132,7 +184,7 @@ trial, downloads one selected original into `/work`, opens the plot and table,
 and reports facts from their contents. Its report preserves the producing trial
 and commit separately from the pull request under review.
 
-Reuse ordinary Cards for definitions and exact associations, Artifact publication
+Reuse ordinary Cards for definitions and exact registered references, Artifact publication
 for bytes, Bifrost for tracking history, existing verification workspaces for
 inspection, and Skald for model/tool execution and compaction. The Rust server
 owns durable behavior; `wyrd-client` owns shared client recording, batching,
@@ -161,14 +213,14 @@ in those documents does not add obligations to this specification.
 
 **Locally queued** means a client writer accepted a record into its bounded
 process buffer. **Server-accepted** means the tracking server accepted its
-recording operation. **Visible** means a read can retrieve the recorded operation.
-These stages are distinct. An accepted parameter/request/sequence below means
-server-accepted, never merely locally queued. A terminal Run is
-**recording-complete** only when readers can retrieve its completed recording,
-including the records drained before its terminal transition. Terminal status
-alone is insufficient. The internal closed sequence and terminal expected counts
-support this read projection entirely within Bifrost; they do not require a public
-writer-coordination protocol.
+operation. **Acknowledged** uses the existing Scribe ACK and its existing meaning;
+the accepted gap to Scribe is not repaired by this change. **Visible** means an
+ordinary read can retrieve the record. Local acceptance, server acceptance,
+acknowledgement and analytical visibility are not interchangeable. Ending a Run
+stops/drains existing recording before its terminal transition; terminal status
+is lifecycle metadata, not proof of a complete analytical cut. No additional
+acknowledgement, visibility barrier, count certification or polling wrapper is
+introduced.
 
 ## Required behavior
 
@@ -203,7 +255,7 @@ completion; Drop does not block or create a runtime.
 **REQ-003 — Typed records and dictionary convenience.** Provide immutable
 `Parameter(name, value)` and `Metric(name, value, step=0, timestamp=None)` records.
 A user metric series belongs to its exact Experiment/Run and metric name; it has
-no Model/Data fields. Exact Model/Data associations describe the Run separately
+no Model/Data fields. Exact registered Model/Data references describe the Run separately
 and do not establish a metric-to-dataset relationship. Singular Python logging
 accepts a record or field dictionary; plural logging accepts sequences of either
 or name/value mappings. Mapping inputs may share step/timestamp options; explicit
@@ -216,14 +268,37 @@ integers without rounding; TypeScript uses bigint where necessary. Unknown recor
 fields and invalid values fail before enqueueing, including removed metric
 Model/Data selectors.
 
-**REQ-004 — Parameter and retry integrity.** A parameter name has one immutable
-value within its Run. Repeating the same value succeeds; a different value
-conflicts, including after sequential resume. Ordinary transport retries must not
-duplicate accepted observations or associations, and changed content cannot reuse
-the identity of an accepted request. Validate recording inputs before enqueueing;
-logging after completion is refused. These guarantees serve the single-writer
-lifecycle and ordinary delivery retries. They do not require multi-writer
-serialization, a separate admission ledger, leases or distributed-job coordination.
+**REQ-004 — SDK parameter integrity and ordinary retries.** The shared Rust
+ExperimentRun handle remembers accepted typed parameter values by name. Rust,
+Python and TypeScript use this one client implementation. For an open handle,
+the first value validates and enqueues normally; an identical typed value
+succeeds without another enqueue; a different value returns the existing
+parameter-conflict error locally before enqueueing. Use existing typed value
+equality, without stringification or a persisted hash map. Validate a plural
+call against remembered values and itself before changing the cache or queue;
+a refused call leaves both unchanged. Failed queue admission does not remember
+an unqueued value. Logging on a closed/failed writer retains existing errors.
+
+Sequential resume seeds the cache from the existing Run read/resume results
+through ordinary Bifrost reads before accepting new logging calls. Logging does
+not perform a network read per parameter. Reuse already returned parameter values
+where available. Read errors remain explicit; do not seed from a failed query.
+The accepted read-visibility gap remains: an earlier value not yet visible at
+resume cannot be checked by this client. Direct HTTP/MCP/raw writes do not acquire
+a new server-side cross-record conflict check, and no cross-client or globally
+atomic immutability guarantee is made. Existing first-recorded parameter read
+projection remains; this revision does not adopt the exploratory latest-value
+or all-values read-shape proposals.
+
+Delete the PostgreSQL state and old server parameter-conflict check without
+replacement coordination or server hash storage. Ordinary field/type/size and
+permission/lifecycle validation remain. No explicit allow-change override is
+introduced. Values that evolve over steps can use the existing metric API.
+
+Ordinary transport retries retain existing batch identities and do not duplicate
+accepted observations or reference registrations. Changed content cannot reuse
+the identity of an accepted batch. These are existing delivery/lifecycle rules,
+not a new multi-writer guarantee, admission ledger or lease system.
 
 **REQ-005 — Live recording with honest visibility.** `log_metric`, `log_metrics`,
 `log_parameter`, and `log_parameters` validate and enqueue into a bounded writer.
@@ -232,29 +307,33 @@ makes advancing steps visible before end, including sparse single-metric updates
 without another logging call to wake delivery. No public `flush` method or tool
 is exposed. Queue saturation and asynchronous delivery failure are explicit, never
 silent drops.
-Reads distinguish pending recording from a complete terminal cut; analytical
-visibility is not implied by a successful model call or locally buffered log.
-Metric history preserves distinct repeated samples. Latest summaries use largest
-step, observation time and stable accepted ordering within each measurement
-series. A user series is Run/name; hardware series live separately and preserve
-producer, scope, resource and unit dimensions.
-Different cores or interfaces cannot collapse into one series. Completion cannot
-claim complete history while accepted records are missing from the selected
-recording boundary.
+Reads use the existing Bifrost query path and visibility semantics. A successful
+local log, model call or terminal lifecycle response does not certify analytical
+visibility. Metric history preserves distinct repeated samples; latest summaries
+use largest step, observation time and stable accepted ordering. User metric
+series and simplified hardware series are identified by Run/name. Query failures
+retain existing error reporting; no additional completeness projection is added.
 
 **REQ-006 — Publish snapshots and link Cards.** Run handles provide `log_artifact`
 (file, directory or exact Artifact reference), `log_plot`, `log_table`, `log_text`,
 `log_json`, `log_data`, and `log_card`. Python alone additionally provides
 `log_model`; Rust/TypeScript link an exact Model through `log_card`. Model/Data
 helpers accept Cards or exact references, reusing existing declaration and
-serialization rather than accepting arbitrary raw models. Associations retain
-exact Card identity, `input|output` role and optional purpose context.
+serialization rather than accepting arbitrary raw models. Registered Card references retain exact Card identity. Card helper options,
+Run read fields and filters do not include role/context; the methods themselves
+remain. No additional association store or columns replace those removed fields.
 
 Artifact helpers publish ordinary snapshots with safe Run-relative logical paths.
-Changed content at the same logical path retains prior exact associations;
-attaching an existing Artifact does not upload it again. Failed association after
-successful publication exposes the exact published reference for retry without
+Changed content at the same logical path keeps existing snapshot-publication behavior;
+attaching an existing Artifact does not upload it again. Failed reference registration
+after successful publication exposes the exact published reference for retry without
 rollback deletion. Actual file reads can select current outputs or their history.
+The shared Rust client Run remembers uploaded paths/references and checks before
+repeating an unchanged upload. Sequential resume can restore that state through
+existing reads. This is best-effort duplicate avoidance, without new server guards
+or uniqueness guarantees across clients, crashes or incomplete read visibility.
+Use existing upload/publication and resource authorization; no Run-owned upload
+protocol, upload record extension or new storage namespace is introduced.
 Portable plot inputs are PNG/JPEG bytes or files, with Python Matplotlib figure
 adaptation when installed. Unsupported framework objects require explicit conversion.
 
@@ -330,25 +409,25 @@ remain explicit existing Bifrost operations.
 Repeated helper calls are new appends. Existing batch identities deduplicate
 transport retries; multi-batch calls do not promise atomicity or whole-call replay.
 Accepted batches survive partial failure, which remains explicit and cannot silently
-become successful finished completion. Persist output bindings on Run metadata,
-including zero-row outputs; terminal metadata retains accepted row totals per output
-for the completeness rules in REQ-009.
+become successful finished completion. Register native output references in
+experiments.artifacts, including typed zero-row outputs. Subsequent appends reuse
+the recorded table reference. No Run table_outputs storage or terminal accepted
+row totals are retained.
 
 **REQ-007 — Find and correlate results.** Expose `get_run`, `search_runs`,
 `get_metric_history`, `list_artifacts`, and artifact download conveniences through
 the tracking client. Read-only Run records never implicitly open writers. Searches
-support Experiment and lifecycle filters, exact Model/Data association filters
-with optional role/context, label and parameter equality, finite metric predicates
+support Experiment and lifecycle filters, exact registered Model/Data Card filters, label and parameter equality, finite metric predicates
 (`eq|ne|lt|le|gt|ge`) by metric name, selected Run IDs, parent Run, exact
 producing-repository/commit and independent optional Run/observation time filters.
 Filters combine with AND. Results use bounded
 paging and explicit ordering. Latest and best remain distinct: best requires a metric
 and direction; latest uses server lifecycle time and a stable tie-breaker.
 Missing metrics do not satisfy comparisons. A latest-finished lookup explicitly
-selects finished, recording-complete results. Cursors retain the selected query
+selects finished results through ordinary reads. Cursors retain the selected query
 and Experiment identity.
 
-Bifrost owns Run discovery, recorded metadata, evidence filters, completeness,
+Bifrost owns Run discovery, recorded metadata, evidence filters,
 ordering and pagination. The server uses its existing Bifrost query owner rather
 than selecting candidate Runs in PostgreSQL or filtering/ranking their evidence
 in application memory. Limits bound returned pages, not the searchable history.
@@ -358,17 +437,17 @@ All recording consumers use the same server-owned recorded-result projection.
 `get_run`, `get_metric_history` and `list_artifacts` also read recorded Run state
 from Bifrost, without a PostgreSQL tracking-row fallback or metadata overlay.
 Start/resume/record/end responses may acknowledge coordination state before read
-visibility and must not claim complete history. Before its first Run revision is
+visibility and do not certify a complete analytical cut. Before its first Run revision is
 visible, a Run is absent from search and `get_run` returns the existing Run-not-found
-result; an accepted start does not promise immediate read visibility. Failed or
-truncated query execution is not a successful result, and degraded visibility
-cannot establish recording completeness.
+result; an accepted start does not promise immediate read visibility. Preserve
+existing failed/truncated/degraded query reporting. Do not add accepted-source
+coverage checks, receipt queries or PostgreSQL result overlays.
 
 Record optional producing Repository/commit, URI and dirty state independently
 of a review's PR identity. Commit requires Repository identity; a source URI is
 not fetched automatically. Labels and description can change while running,
 without mutating the Experiment definition. Compare metrics by Run/name and
-retain exact Model/Data identity as separate Run associations. Ambiguous or absent
+retain exact Model/Data identity as registered Run Card references. Ambiguous or absent
 provenance cannot become a claim that
 an old result validates changed code. Once an invocation selects a Run/output,
 subsequent reads and recovery keep those exact identities; a new explicit search
@@ -379,8 +458,10 @@ the producing host/process using the established OpsML hardware fields and
 portable Rust/sysinfo sampling approach, adapted to Wyrd’s shared Rust client.
 Preserve its CPU, memory, network and timestamp meanings as defined in the hardware
 appendix below. Extend that baseline with process resident memory and process disk
-I/O; the inspected predecessor does not already supply those measurements. Samples identify producer, resource, scope, units and the
-elapsed interval needed to interpret deltas. Missing baseline or unavailable
+I/O; the inspected predecessor does not already supply those measurements. The
+simplified stored series uses Run/name/value/observed_at and stable sequence/
+ordinal ties. Measurement names retain their meaning and distinguish relevant
+core/interface/process measurements without requiring removed metadata columns. Missing baseline or unavailable
 measurements are reported as limitations, never zero or fabricated values.
 Optional sampler failures are exposed through `RunRecord.hardware.limitations`
 and do not fail training. This does not suppress tracking-delivery failures under
@@ -389,63 +470,61 @@ Stopping the sampler attempts a final meaningful sample before lifecycle drainin
 reporting a limitation when unavailable. No synthetic host load is required to
 establish this behavior.
 
-**REQ-009 — Tracking storage ownership.** Five tenant-local built-in analytical
-tables hold accepted tracking history: bifrost.experiments.runs, parameters,
-metrics, hardware and associations. The schema/layout appendix fixes their fields,
-row meanings and physical layout. All are append-only and fenced. Highest accepted
-Run sequence gives recorded current lifecycle/metadata; metric-only delivery does
-not itself repeat a Run revision. Parameters have native typed scalar slots and
-JSON fallback; user metrics are Run/name observations; hardware is separate.
-Readable Experiment/source/Card descriptors must agree with their exact resolved
-identities. Labels remain Variant. Associations reference existing Cards/manifests;
-original files remain in object storage.
+**REQ-009 — Tracking storage ownership.** Six tenant-local built-in analytical
+tables hold tracking facts: bifrost.experiments.runs, parameters, metrics,
+hardware, artifacts and run_cards. The schema/layout appendix fixes their fields
+and row meanings. Existing Scribe and Oracle owners write and read them; no
+Experiment-specific transport, acknowledgement or query protocol is introduced.
+Highest Run sequence selects recorded lifecycle/metadata. Emit Run revisions for
+metadata/start/end changes, not an additional completion revision per batch.
 
-The existing wyrd.experiment_runs row coordinates registration, lifecycle,
-parameter/association validation, retries, output bindings and accepted counts.
-It retains only the state needed to validate writes and construct revisions, not
-dataframe values or analytical history. It is never a source for recorded-result
-search, displayed metadata or read completeness; reads remain independent of it.
-No per-Run analytical destination, SQL evidence mirror, second Experiment registry,
-maintained summary table or projection worker is introduced.
+Artifacts store existing file/plot storage references or native table references;
+file bytes stay in object storage and native rows stay in their Bifrost table.
+run_cards stores exact registered Card UID/kind/name/version, without role/context.
+Readable Experiment/source/Card descriptors agree with exact resolved identities.
+Labels remain Variant. Parameters retain typed scalar/JSON slots with the
+first-recorded-value read rule; hardware uses the agreed simplified schema and stable
+pagination ties. The associations table and Run table_outputs storage are removed.
 
-Terminal Run revisions carry expected_parameter_count, expected_metric_rows,
-expected_hardware_rows, expected_association_rows and closed_sequence from the same
-accepted terminal snapshot. These count immutable parameter names and accepted
-observation/association rows, not latest summaries. Running totals are null;
-terminal totals are nonnegative Int64, including zero. table_outputs retains one
-logical name and resolved table identity per output, with null expected_rows while
-running and the accepted row total at close. Bindings survive resume; typed empty
-outputs remain discoverable. Same-status end replay preserves the terminal snapshot.
-Existing coordination/acknowledgement owners fence close against accepted table
-writes; output rows retain internal Run sequence for the same close boundary.
+The existing wyrd.experiment_runs owner retains existing lifecycle, authorization,
+typed input validation and retry responsibilities. Remove the old parameter-
+conflict check with its deleted state; parameter-value checks belong only to
+the shared SDK Run handle under REQ-004, without replacement server enforcement. Apply only the approved schema
+cleanup in the appendix and necessary adaptations of existing callers. No new
+Experiment-specific PostgreSQL coordination logic, locks, retained ledger,
+receipt query, upload extension, outbox or analytical fallback is added. Existing
+shared upload coordination stays with storage. Recorded results and object
+metadata are not sourced from PostgreSQL coordination state.
 
-Bifrost establishes complete recording only from a visible terminal revision and
-matching counts for all four child kinds and every listed output, scoped to the
-exact Experiment/Run through closed_sequence. Query observation-date bounds never
-narrow those completeness counts. Missing/inconsistent/degraded evidence remains
-pending; failed/truncated execution cannot return successful recorded results.
-Complete-only filtering precedes ordering and page selection. Default live search
-can select a page first and assess its recording state during hydration.
+Remove terminal expected counts, native-output accepted-row totals and the
+recording=pending|complete projection and complete-only selection contract.
+Close preserves existing client stop/drain/ACK ordering and explicit failure;
+it does not wait for a read-visible cut. Use ordinary queries with existing
+visibility limitations. No completeness cache, Oracle coverage protocol or new
+server uniqueness guard is introduced. Client Run state avoids ordinary repeat
+uploads, without a global duplicate guarantee.
 
-Composable SQL uses typed binds and requested projections, conditional child
-joins/semijoins and narrowed ordered latest-value aggregation. Current-state
-predicates must not select obsolete revisions; latest-value comparisons follow
-latest selection. Date predicates reach source columns where valid; do not infer
-observation bounds from Run dates. Hydration is limited to returned Run IDs after
-selection/order. No page-proportional work or unbounded-history latency guarantee
-is made. Schemas use existing partition/sort/Bloom/pruning owners, not new engines.
+Compose queries through existing typed binds, requested projections, filters,
+latest-value selection, ordering and bounded pagination. Highest-sequence Run
+selection precedes current-state filters. Observation bounds are explicit and
+independent of Run dates. No per-Run analytical destination, maintained summary
+worker, SQL evidence mirror or new query engine is introduced. Update the existing
+Bifrost client and thin SDK projections only where a needed capability is missing;
+reuse acknowledged batch writes, reads and table operations that already exist.
+General row update/delete is outside this change.
 
-Changed built-ins follow Bifrost's creation-only rebuild policy without schema
-migration, backfill, alias or automatic destructive reset. PostgreSQL coordination
-changes use forward migrations, including removal of the unused
-experiment_runs_by_experiment index after confirming its callers; do not edit the
-applied creation migration.
+Changed Bifrost built-ins follow the creation-only rebuild policy: no automatic
+destructive reset, schema migration, backfill or alias. Approved PostgreSQL schema
+changes use forward migrations; do not modify applied migrations or recreate the
+already dropped experiment_runs_by_experiment index.
 
-Existing bifrost.storage.objects remains the completed-object inventory.
-PostgreSQL coordinates ordinary Card registration, upload sessions and declared
-manifests; Card listing/hydration/download continues serving completed declared
-files from those manifests. Native output rows are read through Oracle, not
-pretended downloadable Artifact files. No additional tracking SQL table is added.
+bifrost.storage.objects remains the completed-object metadata source for Card
+hydration, file listing, previews and downloads. Use its existing event semantics
+and authorized readers; PostgreSQL manifests/upload-state rows are not an object
+read fallback. Preserve tenant/resource checks and original source identities.
+Actual file snapshots retain ordinary Artifact publication and readers; removing
+Artifact Card creation is not part of this change. Native table references use
+existing Bifrost queries and are not downloadable Artifact files.
 
 ### Select internal and external tool catalogs
 
@@ -625,6 +704,39 @@ in the read appendix; get_run supplies enabled state and limitations, not embedd
 sample history. Native table outputs use that same authenticated query machinery
 with exact Experiment/Run filters. The UI never owns another tracking engine.
 
+The locked journey is Experiment Runs followed by selected-Run Metrics,
+Parameters, Artifacts, Plots, Hardware and Lineage, as detailed in the
+[finalized UI design](design/experiment-ui-performance.md). Carry loaded Run
+identity/name/status/start time and comparison selections across tabs; reuse
+available parameter, registered-Card, file and sample data when it satisfies the
+requested view. A tab change alone does not reread Run metadata. Direct links
+and reloads load missing dependencies once; the shared active refresh owner
+updates visible mutable data. The list and selected view use the same
+authoritative Run status from the latest recorded Run revision; there is no
+additional UI completeness-check workflow or status.
+
+Listings reuse existing server/client pagination and shared UI controls.
+Filtering, sorting, latest/current-row selection and object deduplication/deletion
+semantics precede pagination. Preserve each owner's continuation and existing
+URL-state patterns for selection, filters, order and page navigation. Do not
+fetch all pages, filter/sort an incomplete collection in the browser or issue
+full reads per Run/file/chart. File search joins file-kind Run artifact references
+to Bifrost object facts before filtering and paging. Native outputs remain in selected-Run
+output inspection and query only the selected table through the existing owner.
+
+Real-server UI tests exercise SDK-recorded trials, selected file/plot/native
+table content, ordinary refresh and existing shared pagination. Include multipage
+data, tied sort values, filtering beyond page one, navigation/reload, reuse,
+selection races, authorization and tenant isolation. Assert real values, exact
+identities, bounded pages and no eager unselected content. No mandatory small/
+large-data SQL-count matrix, scan audit, numerical query/latency budget, session
+rewrite or performance project is included. TASK-005A owns merging
+thorrester/wyrd-ui-react and completing the agreed Experiment remediation,
+including conflict repair and verification of the integrated React host and
+shared server/client/reader seams. TASK-006 uses that React host; the Svelte mock
+is a visual/interaction reference only. No additional UI framework migration or
+parallel production UI is introduced.
+
 Previews are lazy and bounded: image derivatives, selected TIFF pages, paged PDF
 rendering/range delivery where supported, server-selected table pages and bounded
 text/JSON. HTML renders in an isolated sandbox with a Source toggle and restrictive
@@ -709,13 +821,13 @@ its own language.
 
 | Observation | Required result | Obligations |
 |---|---|---|
-| Record two unique trials; inspect active progress; finish, fail or cancel; interrupt and sequentially resume an unfinished Run; retry delivery and repeat/change a parameter | Separate comparable trials, live steps without flush, unchanged immutable parameters across resume, truthful completion, explicit post-end rejection and no duplicated retry records; an abrupt client loss is not falsely classified as successful completion | REQ-001–005 |
-| Publish/attach Cards and snapshots through all three SDKs; sample hardware on supported platforms | Exact input/output references and producing source survive readback; typed and mapping inputs agree; native table rows/schema/Run stamps are queryable and reused across versions; actual files remain Artifacts; portable hardware units/limitations are honest | REQ-003, REQ-006–009 |
+| Record two unique trials; inspect active progress; finish, fail or cancel; interrupt and sequentially resume an unfinished Run; retry delivery and repeat/change a parameter | Separate comparable trials, live steps without flush, SDK identical-value no-op and local changed-value conflict, cache restoration on ordinary resume reads with accepted visibility limits, truthful completion, explicit post-end rejection and no duplicated retry records; an abrupt client loss is not falsely classified as successful completion | REQ-001–005 |
+| Publish/attach Cards and snapshots through all three SDKs; sample hardware on supported platforms | Exact registered Card references and producing source survive readback; typed and mapping inputs agree; native table rows/schema/Run stamps are queryable and reused across versions; actual files remain Artifacts; portable hardware units/limitations are honest | REQ-003, REQ-006–009 |
 | Register a controlled remote MCP through startup and runtime; select it by name and exact version alongside Wyrd tools | No runtime restart; standard MCP authorization and unauthenticated access work against controlled protocol servers; tenant isolation and destination policy hold; name-only pin stays fixed; internal tools use direct dispatch and remote tools preserve standard schemas/content | REQ-010–013 |
 | Invoke a registered remote tool with an exact grant, readable catalog metadata alone, another tool/version, and an `All` grant; revoke its source after binding | Exact grants authorize only their pinned UID/tool pair; broad grants cover external tools. Denial and source revocation send no upstream tool request or source content. Permission audits and call records identify the attempted tool, and external call provenance retains its exact Card version | REQ-010, REQ-013 |
 | Through the registered external MCP, discover an external experiment/Run, list its files and consume a selected plot and table through the shared content path | Actual image pixels and table cells reach the model; retained citations identify the external server/tool, experiment/Run/file and consumed-content digest, without automatic native tracking/Card import. Denied credentials, unavailable file access and disallowed destinations fail explicitly | REQ-011–016 |
 | Inspect mounted, delayed-CI and independently discovered prior results; newer results arrive mid-review | Actual pixels/cells and verified downloaded bytes reach the consumer; citations retain the selected version and producing provenance; unrelated tenant/commit/input cannot substitute | REQ-007, REQ-013–016 |
-| Open large/mixed-format selections and navigate the real UI | Bounded rows/pages/media and continuation; no eager originals; explicit unsupported/denied/over-limit results; approved selection, preview and chart interactions | REQ-014–017 |
+| Navigate the real UI with multipage listings and mixed-format selections | Reused loaded data, shared pagination, exact values and continuation; bounded rows/bytes/media, no eager originals and explicit denied/unavailable/unsupported states | REQ-014–017 |
 | Drive defaults, overrides, native/fallback, stop/failure and journal recovery with small test budgets; supply identical ContextUsage results from different adapters and test each adapter’s model-specific calculation | Identical accounting results produce identical shared budget/trigger decisions; calculation fixtures cover the actual outgoing representation; valid continuation or explicit failure, preserved instructions/call groups, charged actual usage and no repeated effects; inspect A → compact → reread A while B finishes | REQ-018–020 |
 
 ### Connected smoke: publish, submit, wait, inspect
@@ -727,7 +839,7 @@ logical paths (publish the downloadable table as an actual CSV/JSON Artifact,
 not native log_table), call **`observe.submit`**, and wait through the queued execution
 interface. Do not substitute direct Agent invocation or `observe.verify`.
 
-The Agent discovers the latest finished/recording-complete Run, lists outputs and
+The Agent discovers the latest finished Run through ordinary reads, lists outputs and
 files, downloads at least one original into `/work`, then opens that file using
 the returned workspace path so the test exercises transfer and original-source
 mapping. It consumes actual plot media and table cells; direct open may serve the
@@ -736,7 +848,8 @@ report names the selected Run, a fact available only in the plot, independent
 table values/aggregation and source citations.
 Assertions check exact facts, selected versions and queued completion. Older
 content is a decoy; expected answers are not leaked through prompts or metadata.
-Bounded public visibility waits replace arbitrary sleeps or direct database setup.
+Existing harness visibility controls establish test inputs; no arbitrary sleeps,
+direct database setup or new production visibility endpoint is required.
 
 Both modes use the real managed gateway deployment and queued verification path.
 Default mode uses the real test server, repository PostgreSQL/Bifrost/storage and
@@ -893,9 +1006,9 @@ in REQ-003; supplying them for record sequences is rejected.
 | `log_table` | supported tabular input; logical `name`; optional `schema`, `layout` | resolved Bifrost table reference |
 | `log_text` | text; required `path` | exact Artifact CardRef |
 | `log_json` | JSON-compatible value; required `.json` `path` | exact Artifact CardRef |
-| `log_model` (Python only) | ModelCard or exact Model reference; `role="output"`, `context=None`, existing `version_bump=None`/`save_args=None` where supported | exact Model CardRef |
-| `log_data` | DataCard or exact Data reference; same role/context and supported existing declaration options | exact Data CardRef |
-| `log_card` | declarable Card or exact reference; same role/context and supported existing declaration options | exact CardRef |
+| `log_model` (Python only) | ModelCard or exact Model reference; existing `version_bump=None`/`save_args=None` where supported | exact Model CardRef |
+| `log_data` | DataCard or exact Data reference; supported existing declaration options | exact Data CardRef |
+| `log_card` | declarable Card or exact reference; supported existing declaration options | exact CardRef |
 | `set_label` | key/value under existing label validation | `None` |
 | `set_labels` | label mapping | `None` |
 | `set_description` | string or `None` to clear | `None` |
@@ -904,7 +1017,7 @@ in REQ-003; supplying them for record sequences is rejected.
 Path omission for a local file/directory uses its basename; for an exact Artifact
 it uses the Card name. A directory is one collection with directory-relative file
 paths. Publication returns after ordinary upload completion/activation and queues
-the Run association; it does not imply analytical visibility. Label updates replace
+the Run file reference; it does not imply analytical visibility. Label updates replace
 the current value for a repeated key and record history; protected keys remain
 protected. These operations do not redeclare the Experiment.
 
@@ -927,24 +1040,23 @@ on RunRecord.
 
 | Type | Fields |
 |---|---|
-| RunSummary | `run_id`, exact `experiment_ref`, `run_name?`, `parent_run_id?`, `status`, `started_at`, `ended_at?`, `description?`, `labels`, `parameters`, `metrics: list[MetricSummary]`, `source?`, `recording` |
-| RunRecord | RunSummary plus `cards: list[RunCardAssociation]`, `hardware: HardwareRecording`, `table_outputs: list[RunTableOutput]` |
-| RunTableOutput | logical `name`, resolved `table_uid`, `table_name`, nullable terminal `expected_rows` |
-| RunCardAssociation | exact `card`, `role`, `context?`; deduplicated by these values |
-| RunArtifact | logical `path`, exact Artifact `card`, server `recorded_at`, `current` |
+| RunSummary | `run_id`, exact `experiment_ref`, `run_name?`, `parent_run_id?`, `status`, `started_at`, `ended_at?`, `description?`, `labels`, `parameters`, `metrics: list[MetricSummary]`, `source?` |
+| RunRecord | RunSummary plus `cards: list[RunCardAssociation]`, `hardware: HardwareRecording` |
+| RunCardAssociation | exact registered `card`; no role/context fields |
+| RunArtifact | logical `path`, `kind=file|table`, server `recorded_at`; file storage reference or native `table_uid`/`table_name`; existing exact Artifact identity remains available through ordinary file publication/read paths |
 | MetricPoint / MetricSummary | `name`, finite `value`, `step`, observation `timestamp`, server `recorded_at`; summary selects the latest point under REQ-005 |
-| Page[T] | `items`, `next_cursor?`, `recording` |
+| Page[T] | `items`, `next_cursor?` |
 | PageRequest | `cursor?`, `limit` default 50, maximum 200, subject to resource limits |
 
 `HardwareRecording` exposes enabled state, available measurements and limitations;
-limitations project the approved typed producer/measurement/reason/time records
-in the storage appendix. These reads describe recorded Run hardware state, not
+limitations retain existing typed producer/measurement/reason/time records;
+these are limitation metadata, not columns on numerical sample rows. These reads describe recorded Run hardware state, not
 the reading handle’s local sampler preference. Resuming with hardware disabled
 does not hide previously recorded measurements or limitations. Hardware fields
-follow the established baseline and required additions below. The `recording` value is `pending|complete`, independent of whether another page
-exists. Internal sequence fields retain their approved nonnegative Int64 range;
-no public `through_sequence` coordination argument or custom admission receipt
-protocol is required. Read visibility remains eventual after final delivery.
+follow the established baseline and simplified storage below. Internal sequences
+retain their nonnegative Int64 range. There is no recording-completeness field,
+include_pending filter, public through_sequence coordination argument or custom
+receipt. Read visibility remains eventual after delivery.
 
 RunQuery retains REQ-007 filters and adds optional run_ids, started_from/
 started_before, ended_from/ended_before, metric_observed_from/metric_observed_before.
@@ -963,8 +1075,7 @@ recorded (default ascending sequence/ordinal), step (step, observed_at, sequence
 ordinal), or observed_at (observed_at, sequence, ordinal). Preserve bounded pages
 and indicate loaded ranges without claiming a partial curve is lifetime complete.
 
-RunQuery.include_pending defaults to true. Default search includes running/terminal
-and pending recording; sort is ended_at
+Default search includes running/terminal Runs; sort is ended_at
 DESC NULLS LAST, then run_id ASC. Explicit started/ended sorts and named metric
 sorts require a direction; missing sort values come last and Run ID breaks ties.
 Sort-only top-N can include missing values last; a metric predicate excludes them.
@@ -972,7 +1083,7 @@ Overview explicitly requests started_at descending. Name-only Experiment selecti
 resolves latest Active once; cursors bind its exact UID, all filters/bounds/sort
 and last key. Timestamp keys preserve exact UTC precision, never Float64 conversion.
 No cross-request snapshot isolation is promised as live data changes. Latest-finished
-selection requests finished/complete explicitly. Cards remain the definition registry.
+selection requests finished status explicitly. Cards remain the definition registry.
 
 ### Shared hardware and native-output query path
 
@@ -982,11 +1093,11 @@ bifrost.experiments.hardware through the existing authenticated Bifrost query AP
 and UI server executor, reusing Oracle, typed QueryParam binds, cancellation and
 query limits. No new hardware-only endpoint or browser-side tracking store is added.
 The chart scopes by selected exact Experiment UID and Run ID; optional
-observation bounds and name/producer/scope/resource/unit filters are bound values. Project observation,
-value and series dimensions needed for the chart. Read bounded ascending pages
+observation bounds and measurement-name filters are bound values. Project
+observation, value and name needed for the chart. Read bounded ascending pages
 ordered by observed_at, run_sequence, record_ordinal; the next page supplies the
-last tuple as a keyset predicate. Keep separate producer/resource series and show
-loaded ranges/gaps honestly. A chart interval never changes recording completeness.
+last tuple as a keyset predicate. Keep Run/name series separate and show loaded
+ranges/gaps honestly. A chart interval does not certify lifetime visibility.
 Native output tables use the same query API/executor, scoped to their discovered
 table identity and exact Experiment/Run; they are not Artifact reader inputs.
 These chart query conventions do not restrict general SDK/Query UI SQL, which
@@ -1017,17 +1128,15 @@ public types and projects measurements into REQ-009's separate hardware table.
 | `network.bytes_sent` | nonnegative i64 | sent bytes since previous refresh, aggregated host interfaces |
 
 Network values are interval byte counts, not bytes/second or process-exclusive
-traffic. Preserve elapsed interval metadata; only derive a rate using that actual
-interval. Preserve interface identity for interface-level measurements, and core
+traffic. These recorded counts are not silently relabeled as rates. Preserve interface identity for interface-level measurements, and core
 identity for per-core measurements. A missing initial baseline is unavailable,
 not a zero reading.
 
 The required additions use the same portable sampling owner: process resident
 memory in bytes and process disk bytes read/written over the sample interval.
-The sampler must identify the producing process/scope and elapsed interval. These
-are additions to the inspected baseline, not capabilities already verified there.
-They retain the producer/unit/scope/resource metadata in the approved Bifrost
-schema. Numerical observations project into its Float64 value field without
+Measurement names preserve the process/measurement meaning. These are additions
+to the inspected baseline, not capabilities already verified there. The simplified
+Bifrost rows do not retain separate producer/unit/scope/resource/interval columns. Numerical observations project into its Float64 value field without
 encoding a CPU vector as one scalar value or mixing hardware into user metrics.
 
 Sampler interval tuning and private adapter structure remain implementation-owned.
@@ -1037,149 +1146,151 @@ behavior and lifecycle cleanup still need implementation verification.
 
 ## Schema appendix: agreed tracking history
 
-`?` means nullable. IDs retain domain validation; timestamps are Timestamp(us, UTC).
-All five tables inherit canonical managed fields/shared dimensions once, without
-a tenant column. Tracking requires the shared nullable run_id to be populated.
+These retained schema targets are approved for TASK-005A. Inherited managed
+fields/shared dimensions remain canonical, tenant-local and present exactly once;
+Run IDs and attribution retain existing validation. Timestamps are UTC and
+sequence/ordinal/step values are nonnegative Int64. Values are finite where
+required. Hardware Run/name and metric Run/name remain distinct series.
 
-```text
-shared dimensions:
-  service_name, service_version, deployment_environment: Utf8?
-  subject_kind, subject_name, subject_version: Utf8?
-managed:
-  workload_card_uid, subject_card_uid, run_id: Utf8?
-  sub_principal_id, act_principal_id, wyrd_request_id: Utf8
-  wyrd_ingested_at: Timestamp(us, UTC)
+Column tables below describe deltas from the archived revision-19 implementation;
+references to earlier numbered schema decisions are historical provenance, not
+approval of their unrelated policy proposals. There is no role/context column,
+helper option or Run read/filter. Card helpers register exact Card references.
 
-bifrost.experiments.runs:
-  experiment_card_uid, experiment_name, experiment_version: Utf8
-  run_sequence: Int64
-  run_name, parent_run_id: Utf8?
-  status: Utf8
-  started_at: Timestamp(us, UTC)
-  ended_at: Timestamp(us, UTC)?
-  closed_sequence: Int64?
-  expected_parameter_count, expected_metric_rows: Int64?
-  expected_hardware_rows, expected_association_rows: Int64?
-  description: Utf8?
-  labels: Variant
-  source_repository_uid, source_repository_name, source_repository_version: Utf8?
-  source_commit, source_uri: Utf8?
-  source_dirty: Boolean?
-  hardware_enabled: Boolean
-  hardware_limitations: List<Struct<
-    producer_id: Utf8?, measurement: Utf8, reason: Utf8,
-    observed_at: Timestamp(us, UTC)>>
-  table_outputs: List<Struct<name: Utf8, table_uid: Utf8, table_name: Utf8,
-    expected_rows: Int64?>>
+### Columns
 
-common child fields (parameters, metrics, hardware, associations):
-  experiment_card_uid: Utf8
-  run_started_at: Timestamp(us, UTC)
-  run_sequence: Int64
+Shared columns. `with_shared_dimensions` appends the attribution dimensions
+(including `run_id`) and the catalog appends managed ingest columns to every
+Bifrost table. Child tables (`parameters`, `metrics`, `artifacts`,
+`run_cards`) also lead with `experiment_card_uid`, `run_started_at`,
+`run_sequence` (`child_fields`). Hardware keeps decision 18's sample fields
+plus the sequence/ordinal pagination ties retained by decision 36.
 
-bifrost.experiments.parameters:
-  + common child fields and inherited managed fields
-  name, value_type: Utf8
-  value_int: Int64?
-  value_float: Float64?
-  value_string: Utf8?
-  value_bool: Boolean?
-  value_json: Variant?
+**`wyrd.experiment_runs`** (PostgreSQL; write-path gate, never read by the UI,
+REQ-009). Migration delta from today:
 
-bifrost.experiments.metrics:
-  + common child fields and inherited managed fields
-  record_ordinal: Int64
-  name: Utf8
-  value: Float64
-  step: Int64
-  observed_at: Timestamp(us, UTC)
+| Column | Type | Today | Target |
+|---|---|---|---|
+| `data_tenant_id`, `run_id` | UUID | primary key | keep |
+| `start_key` | UUID | unique per tenant | keep |
+| `experiment_card_uid` | TEXT | | keep |
+| `parent_run_id` | UUID | self-reference | keep |
+| `status` | TEXT | `running`/`finished`/`failed`/`killed` | keep |
+| `started_at`, `ended_at` | TIMESTAMPTZ | | keep |
+| `run_sequence`, `closed_sequence` | BIGINT | | keep |
+| `last_request_key`, `last_request_hash` | UUID, TEXT | | keep |
+| `state` | JSONB | name, description, labels, source, hardware, parameter digests, bound outputs | **drop** (decision 10) |
+| `metric_rows`, `hardware_rows` | BIGINT | accepted counts | **drop** (decision 35) |
+| `association_rows` | BIGINT | accepted count | **drop** (decision 12) |
+| `run_name`, `description` | TEXT NULL | in `state` | **add** (decision 20) |
+| `labels` | JSONB NOT NULL, object | in `state` | **add** |
+| `source_repository_uid`, `source_commit`, `source_uri` | TEXT NULL | in `state` | **add** |
+| `source_dirty` | BOOLEAN NULL | in `state` | **add** |
+| `hardware_enabled` | BOOLEAN NOT NULL | in `state` | **add** |
+| `hardware_limitations` | JSONB NOT NULL, array | in `state` | **add** |
+| `start_hash` | TEXT NOT NULL | in `state` | **add** |
+| index `experiment_runs_by_experiment` | | created by initial migration | already dropped by `20261123000002_experiment_hardware_rows.sql`; do not recreate |
 
-bifrost.experiments.hardware:
-  + common child fields and inherited managed fields
-  record_ordinal: Int64
-  producer_id, name, unit, scope: Utf8
-  value: Float64
-  observed_at: Timestamp(us, UTC)
-  resource_key: Utf8?
-  sample_interval_ms: Int64?
+RLS, `tenant_isolation`, `operator_access` and the status/`ended_at`/
+`closed_sequence` checks are unchanged.
 
-bifrost.experiments.associations:
-  + common child fields and inherited managed fields
-  record_ordinal: Int64
-  card_uid, card_kind, card_name, card_version, role: Utf8
-  context, logical_path: Utf8?
-```
+**`bifrost.experiments.runs`** (keep as Run history, decisions 17, 20). One
+row per metadata change; the highest `run_sequence` per `run_id` is the latest
+Run state (decision 40).
 
-A Run revision is unique by Experiment/Run/sequence; a fixed parameter by
-Experiment/Run/name; other child facts by Experiment/Run/sequence/ordinal within
-their table. Joins use experiment_card_uid and run_id after selecting current Run
-revisions, not every historical revision. Parameter value_type is int|float|str|
-bool|json and exactly its selected slot is present. JSON null remains present
-inside Variant; a missing parameter has no row. No integer passes through Float64.
-User metric series are Run/name; hardware series additionally distinguish producer,
-name, scope, resource and unit. Sequences/ordinals/steps are nonnegative; metric and
-hardware values are finite; applicable intervals are positive. Hardware has no
-artificial training step. Named Artifact current selection uses greatest accepted
-sequence/ordinal per Run/path, preserving prior associations. Resolved descriptors
-must agree with exact UIDs. workload_card_uid remains Service-only.
+| Column | Type | Today | Target |
+|---|---|---|---|
+| `experiment_card_uid`, `experiment_name`, `experiment_version` | utf8 | | keep |
+| `run_sequence` | int64 | | keep |
+| `run_name` | utf8 null | | keep |
+| `parent_run_id` | utf8 null | | keep |
+| `status` | utf8 | | keep |
+| `started_at` | timestamp | partition column | keep |
+| `ended_at` | timestamp null | | keep |
+| `description` | utf8 null | | keep |
+| `labels` | variant | | keep |
+| `source_repository_uid`, `source_repository_name`, `source_repository_version`, `source_commit`, `source_uri` | utf8 null | | keep |
+| `source_dirty` | bool null | | keep |
+| `hardware_enabled` | bool | | keep |
+| `hardware_limitations` | list<struct> | | keep |
+| `closed_sequence` | int64 null | | keep |
+| `expected_parameter_count`, `expected_metric_rows`, `expected_hardware_rows`, `expected_association_rows` | int64 null | completeness | **drop** (decision 9) |
+| `table_outputs` | list<struct name, table_uid, table_name, expected_rows> | | **drop**; output references live in `artifacts` (decision 33) |
+| `recorded_at` | timestamp | not present | **add** (decision 20) |
 
-| Table | Partition / canonical time | Physical sort keys, in order |
+**`bifrost.experiments.parameters`** (unchanged): `name`, `value_type`,
+`value_int`, `value_float`, `value_string`, `value_bool`, `value_json`. First
+row per name wins (decision 11).
+
+**`bifrost.experiments.metrics`** (layout change only): `record_ordinal`,
+`name`, `value`, `step`, `observed_at`.
+
+**`bifrost.experiments.hardware`** (decisions 18, 36). Authored sample columns:
+`experiment_card_uid`, `run_id`, `name`, `value`, `observed_at`. Retain
+`run_sequence` and `record_ordinal` as stable pagination tie fields (decision
+36). Drop `producer_id`, `unit`, `scope`, `resource_key`,
+`sample_interval_ms` and `run_started_at`.
+
+**`bifrost.experiments.artifacts`** (new, decision 33): common identity fields
+`experiment_card_uid`, `run_id`, `run_started_at`, plus `path` (logical output
+name), `kind` (`file` or `table`), `recorded_at`, and nonnegative Int64
+`record_ordinal`. File rows populate
+`storage_path` (joins `storage.objects.storage_path`); table rows populate
+`table_uid` and `table_name`. The other kind's reference fields are null,
+validated by the server. Each native table output registers once, even when
+empty; later calls append to its existing Bifrost table. No separate
+`table_outputs` column or reference table is added. Existing request order sets
+record_ordinal within a Run sequence. Select the current snapshot for each path
+by greatest (run_sequence, record_ordinal); history pagination preserves the
+existing path/sequence/ordinal ordering. Object publication time/version does
+not replace attachment order.
+
+**`bifrost.experiments.run_cards`** (new, decision 16): `card_uid`,
+`card_kind`, `card_name`, `card_version`, `recorded_at`.
+
+**`bifrost.experiments.associations`**: deleted (decision 12).
+
+**`bifrost.storage.objects`** (unchanged): `storage_path`, `upload_id`,
+`backend`, `sha256`, `size_bytes`, `content_type`, `sse_marker`, `origin`,
+`relative_path`, `state`, `recorded_at`, `subject_card_uid`.
+
+### Layouts
+
+`Day(column) | sort keys | Bloom columns`. "Today" is the current
+`tracking_tables_declare_the_approved_layouts` assertion.
+
+| Table | Today | Target |
 |---|---|---|
-| runs | day(started_at) | experiment_card_uid ASC, started_at DESC, run_id ASC, run_sequence DESC |
-| parameters | day(run_started_at) | experiment_card_uid ASC, name ASC, run_id ASC |
-| metrics | day(observed_at) | experiment_card_uid ASC, name ASC, run_id ASC, step DESC |
-| hardware | day(observed_at) | experiment_card_uid ASC, run_id ASC, producer_id ASC, observed_at ASC |
-| associations | day(run_started_at) | experiment_card_uid ASC, run_id ASC, logical_path ASC, run_sequence DESC |
+| `runs` | `Day(started_at) \| experiment_card_uid, started_at DESC, run_id, run_sequence DESC \| experiment_card_uid, experiment_name, run_id, parent_run_id, source_repository_uid` | unchanged |
+| `parameters` | `Day(run_started_at) \| experiment_card_uid, name, run_id \| experiment_card_uid, run_id, name, value_string` | unchanged |
+| `metrics` | `Day(observed_at) \| experiment_card_uid, name, run_id, step DESC \| experiment_card_uid, run_id, name` | sort adds `observed_at DESC` after `step DESC` (decision 8) |
+| `hardware` | `Day(observed_at) \| experiment_card_uid, run_id, producer_id, observed_at \| experiment_card_uid, run_id, name, producer_id, resource_key` | `Day(observed_at) \| run_id, observed_at \|` hardware Bloom selection remains implementation-owned over retained fields |
+| `artifacts` | new | `Day(run_started_at) \| experiment_card_uid, run_id, path \| run_id, storage_path` |
+| `run_cards` | new | `Day(run_started_at) \| experiment_card_uid, run_id \| run_id, card_uid` |
+| `associations` | `Day(run_started_at) \| ...` | deleted |
 
-Nullable sort fields use NULLS LAST. Replace generic tracking Bloom defaults with:
-
-- runs: experiment_card_uid, experiment_name, run_id, parent_run_id, source_repository_uid.
-- parameters: experiment_card_uid, run_id, name, value_string.
-- metrics: experiment_card_uid, run_id, name.
-- hardware: experiment_card_uid, run_id, name, producer_id, resource_key.
-- associations: experiment_card_uid, run_id, associated_card_uid, card_name, logical_path.
-
-Native datasets add Experiment UID/name/version and internal run_sequence alongside
-managed run_id; their base identity Blooms are fixed in REQ-006. User columns and
-optional layout use existing supported-type/limit validation. Preserve ordinary
-Parquet writer geometry and Bloom policy. Day partitions, within-file clustering,
-statistics/Blooms and live bounds are complementary; none implies global ordering,
-index lookup or guaranteed pruning without matching predicates. No bucket partition
-or writer-tuning subsystem is introduced.
+A Run revision is selected by greatest run_sequence for the exact Run.
+Parameter value_type selects one native scalar or JSON slot; integers never pass
+through Float64, and JSON null differs from an absent parameter row. Native
+outputs retain protected Experiment UID/name/version and Run/sequence stamps and
+the identity Blooms in REQ-006. Existing writer geometry, limits, sorting/Bloom
+validation and pruning machinery remain. Hardware Bloom choice is a private
+layout decision among retained columns, not a new product requirement.
 
 ## Owning authority alignment
 
 Applicable owners are [Wyrd Cards, recording and workspaces](../../../architecture/wyrd-design.md),
 [Bifrost history and completed objects](../../../architecture/bifrost-design.md),
 and [outbound credentials/network policy](../../../architecture/wyrd-security-posture.md#outbound-credentials-and-ssrf-defense).
-The owning architecture documents record the previously approved changes and
-the approved TASK-003 line revision-8 amendment:
-
-- Update Experiment's authored membership/summary fields to agree with derived
-  tracking projections; add tracking and dynamic Artifact inspection contracts.
-- Replace Mcp's connection schema, add Agent source selection and its narrow
-  name/version selector exception to exact cross-Card references, and add the
-  context policy. Other CardRef contracts stay exact.
-- Record the approved operator-controlled private-origin exception in security
-  authority; retain address screening and metadata/link-local denial.
-- Document the simple Run registration/lifecycle and its Bifrost built-in
-  projections. Run registration retains exact Experiment identity, status and
-  start/end times; analytical history uses the five revision-8 Bifrost tables.
-  Finalization drains logging before successful completion. It does not wait for
-  analytical visibility or change unrelated asynchronous recording boundaries.
-- Record the revision-7 write-coordination/read-projection boundary and terminal
-  expected counts in Bifrost's tracking authority, extended by revision 8 for
-  separate hardware and native table outputs. Card definition lookup stays with
-  PostgreSQL; recorded-result read/search/completeness stays with Bifrost.
-- Record native schema registration, protected Run/Experiment stamps, inherited
-  identity Blooms and output bindings/counts. UI/API hardware and dataset reads
-  reuse the existing authenticated Bifrost query path.
-
-The multi-writer PostgreSQL admission/fingerprint/replay-ledger proposal is
-withdrawn. No additional design decision for that subsystem is required.
-Ordinary parameter validation, retry handling and post-end rejection remain
-required by REQ-004. The locked Int64 sequence columns remain internal ordering
-and completeness metadata, without the earlier public u64 receipt/end protocol.
+The narrow Experiment sections are aligned to revision 20: six tracking tables,
+file/native-table references in artifacts, exact registered Cards in run_cards,
+simplified hardware, existing Scribe ACK and ordinary Bifrost reads. Existing
+PostgreSQL lifecycle/registry/shared-upload responsibilities stay; only the
+approved schema cleanup changes, without new Experiment coordination logic.
+Client draining precedes end, not analytical completeness certification. No
+role/context helper options, read fields or filters remain. Native table registration,
+Arrow casts/transport and exact output stamps stay at their existing owners.
+Security, MCP authorization and workspace/content safeguards remain unchanged.
 
 Revision 7 additionally requires alignment of the owning security
 [permission model](../../../architecture/wyrd-security-posture.md#permission-model)
@@ -1197,6 +1308,22 @@ architecture alignment is recorded above. Rust's start builder and TypeScript
 `startRun`, `resumeRun`, `withRun` naming stay unchanged; no old-name aliases.
 
 Revision history:
+
+- Revision 23 (approved by explicit task direction, 2026-12-09): TASK-005A owns
+  the thorrester/wyrd-ui-react merge and all agreed Experiment remediation;
+  remaining tasks consume its integrated output without offloading the merge.
+
+- Revision 22 (approved 2026-12-09): shared SDK Run parameter cache and local
+  changed-value rejection, seeded on resume by existing reads; no global or
+  server-side immutability guarantee and no PostgreSQL state restoration.
+
+- Revision 21 (approved 2026-12-09): remove the immutable-parameter conflict
+  requirement with its deleted state; keep first-recorded parameter reads and
+  retain artifact record_ordinal for existing current/history ordering.
+
+- Revision 20 (approved 2026-12-09): approved minimal preparation/UI/context/smoke
+  design, retained schemas and existing Bifrost client/path reuse; removed
+  completeness machinery and role/context; added TASK-005A preparation.
 
 - Revision 1: initial draft from the locked design.
 - Revision 2: maintainer-agreed corrections restore public API/default/result and

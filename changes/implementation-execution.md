@@ -216,9 +216,8 @@ particular:
 - preserve operation order, validation, transactions, concurrency,
   cancellation, side effects, errors, and invariants;
 - avoid speculative abstractions, dependencies, features, and cleanup;
-- execute behavioral scenarios through the Red-Green-Refactor loop defined in
-  [spec-driven development](spec-driven-development.md#tdd-execution), one
-  scenario at a time;
+- choose cohesive increments and batch related scenarios under
+  [implementation and verification](spec-driven-development.md#implementation-and-verification);
 - map every test to an acceptance criterion.
 
 Never pass a check by:
@@ -236,11 +235,13 @@ is a material blocker.
 
 ## Focused verification
 
-Run the smallest complete affected surface sequentially:
+Run one final verification set for the smallest complete affected surface,
+with Cargo-backed commands sequential:
 
-1. each named narrow test or reproduction through its exact command
+1. named narrow tests or reproductions through exact selections, batching
+   related tests
    ([named tests](../TESTING.md#named-tests));
-2. broader affected owner or package task;
+2. an affected owner or package task only where it adds required proof;
 3. applicable integration, contract, codegen, typing, migration, docs, or
    boundary checks;
 4. repository-required format and lint checks;
@@ -249,6 +250,11 @@ Run the smallest complete affected surface sequentially:
 
 Lane selection, the `gate` aggregate rule, feature selection, and sequential
 Cargo use are in [`TESTING.md`](../TESTING.md#which-lane-do-i-run).
+Reuse passing results while their relevant inputs remain unchanged; do not
+repeat overlapping checks or run routine baseline suites. During iteration use
+focused affected tests. Prepare required native artifacts once and rebuild
+when relevant native inputs or build settings change, not for language-test-only
+edits.
 
 A red lane blocks completion whoever turned it red. If its fix needs a
 material change, return `SPEC_REVISION_REQUIRED` with the diagnosis after every
@@ -295,10 +301,5 @@ time, partial progress, context compaction, a recoverable command failure,
 missing repository-managed setup, or a convenient handoff point do not qualify.
 
 Return the status, task path, implemented outcome, behavioral verification,
-TDD compliance (`PASS`, `VIOLATED`, or `NOT_APPLICABLE`), material risk or blocker,
-and diff or commit reference. Link to the task's acceptance evidence rather
-than reproducing it. Omit empty sections.
-
-A TDD violation remains visible even when all behavioral criteria pass. Follow
-[TDD execution](spec-driven-development.md#tdd-execution) for disclosure and
-remaining work; a later mutation check does not establish test-first execution.
+material risk or blocker, and diff or commit reference. Link to the task's
+acceptance evidence rather than reproducing it. Omit empty sections.

@@ -583,6 +583,85 @@ impl AuthorityCache {
         Some((Arc::clone(snapshot), epoch, entry.confirmed_at))
     }
 
+    /// Verifies that `principal` is still live with matching grants in the
+    /// tenant's cached authority snapshot without touching the database.
+    ///
+    /// Returns `Ok(None)` when no usable cached snapshot exists (cold tenant,
+    /// known newer revision, unknown invalidation, or expired
+    /// [`FRESHNESS_BOUND`]), signalling the caller to reload via
+    /// [`Self::verify_current`]. Uses O(1) pointer equality on the shared grant
+    /// set when `principal` was authorized from the same snapshot, falling back
+    /// to set equality after a reload.
+    ///
+    /// # Errors
+    ///
+    /// [`WyrdError::PermissionUnauthenticated`] when a usable snapshot exists
+    /// and the caller's account is inactive or its grants changed.
+    pub fn verify_cached_current(
+        &self,
+        principal: &Principal,
+    ) -> Result<Option<(Arc<TenantAuthority>, u64, Instant)>, WyrdError> {
+        let Some((admitted, admitted_epoch, confirmed_at)) =
+            self.cached_with_epoch(principal.tenant_id)
+        else {
+            return Ok(None);
+        };
+        Self::check_principal_current(&admitted, principal)?;
+        Ok(Some((admitted, admitted_epoch, confirmed_at)))
+    }
+
+    /// Verifies that `principal` is still live with matching grants in the
+    /// tenant's current authority snapshot, reloading on a cache miss, and
+    /// returns the admitted snapshot, cache mutation epoch, and confirmation
+    /// timestamp for [`StreamAuthority::from_admitted`].
+    ///
+    /// # Errors
+    ///
+    /// [`WyrdError::AuthorizationUnavailable`] when no usable snapshot can be
+    /// acquired, and [`WyrdError::PermissionUnauthenticated`] when the caller
+    /// is not a live account holding the snapshot's grants.
+    pub async fn verify_current(
+        &self,
+        postgres: &WyrdPostgres,
+        principal: &Principal,
+    ) -> Result<(Arc<TenantAuthority>, u64, Instant), WyrdError> {
+        let (admitted, admitted_epoch, confirmed_at) =
+            if let Some(hit) = self.cached_with_epoch(principal.tenant_id) {
+                hit
+            } else {
+                let snapshot = self.acquire(postgres, principal.tenant_id).await?;
+                self.cached_with_epoch(principal.tenant_id)
+                    .unwrap_or((snapshot, 0, Instant::now()))
+            };
+        Self::check_principal_current(&admitted, principal)?;
+        Ok((admitted, admitted_epoch, confirmed_at))
+    }
+
+    /// Checks that `principal` is live in `admitted` with matching grants.
+    ///
+    /// # Errors
+    ///
+    /// [`WyrdError::PermissionUnauthenticated`] when the account is inactive
+    /// or its grants differ from `principal`'s.
+    fn check_principal_current(
+        admitted: &TenantAuthority,
+        principal: &Principal,
+    ) -> Result<(), WyrdError> {
+        let current = admitted.account(principal.id).is_some_and(|account| {
+            std::ptr::eq(
+                Arc::as_ptr(&account.grants),
+                principal.effective_permissions.grants(),
+            ) || *account.grants == *principal.effective_permissions.grants()
+        });
+        if !current {
+            return Err(WyrdError::PermissionUnauthenticated {
+                message: "the caller's account is not live in current authority".to_owned(),
+                details: serde_json::json!({ "reason": "inactive" }),
+            });
+        }
+        Ok(())
+    }
+
     /// The tenant's usable snapshot, reloading it with one statement when
     /// [`Self::cached`] has none.
     ///
@@ -826,26 +905,9 @@ impl StreamAuthority {
         principal: Principal,
         chain: Vec<DelegationStep>,
     ) -> Result<Self, WyrdError> {
-        let (admitted, admitted_epoch, confirmed_at) = if let Some(hit) =
-            cache.cached_with_epoch(principal.tenant_id)
-        {
-            hit
-        } else {
-            let snapshot = cache.acquire(&postgres, principal.tenant_id).await?;
-            cache
-                .cached_with_epoch(principal.tenant_id)
-                .unwrap_or((snapshot, 0, Instant::now()))
-        };
-        let current = admitted
-            .account(principal.id)
-            .is_some_and(|account| *account.grants == *principal.effective_permissions.grants());
-        if !current {
-            return Err(WyrdError::PermissionUnauthenticated {
-                message: "the caller's account is not live in current authority".to_owned(),
-                details: serde_json::json!({ "reason": "inactive" }),
-            });
-        }
-        Ok(Self {
+        let (admitted, admitted_epoch, confirmed_at) =
+            cache.verify_current(&postgres, &principal).await?;
+        Ok(Self::from_admitted(
             cache,
             postgres,
             principal,
@@ -853,7 +915,31 @@ impl StreamAuthority {
             admitted,
             admitted_epoch,
             confirmed_at,
-        })
+        ))
+    }
+
+    /// Constructs a [`StreamAuthority`] from a snapshot and cache epoch
+    /// already verified by [`AuthorityCache::verify_current`], avoiding a
+    /// duplicate cache lookup and grant comparison.
+    #[must_use]
+    pub fn from_admitted(
+        cache: Arc<AuthorityCache>,
+        postgres: WyrdPostgres,
+        principal: Principal,
+        chain: Vec<DelegationStep>,
+        admitted: Arc<TenantAuthority>,
+        admitted_epoch: u64,
+        confirmed_at: Instant,
+    ) -> Self {
+        Self {
+            cache,
+            postgres,
+            principal,
+            chain,
+            admitted,
+            admitted_epoch,
+            confirmed_at,
+        }
     }
 
     /// Lock-free O(1) check proving that the admitted snapshot is still the
@@ -1369,5 +1455,118 @@ mod tests {
                 "another account keeps its grants"
             );
         }
+    }
+
+    /// Proves `verify_cached_current` accepts shared-pointer and equal-set
+    /// grants, rejects revoked or modified accounts, and returns `None` when
+    /// a newer revision is observed or `FRESHNESS_BOUND` elapses.
+    ///
+    /// # Panics
+    /// Panics when any cache-verification invariant fails.
+    #[test]
+    fn verify_cached_current_preserves_revocation_and_freshness_bound() {
+        let tenant = DataTenantId::new_v7();
+        let user = Uuid::now_v7();
+        let cache = AuthorityCache::default();
+        let snapshot = cache
+            .install(
+                tenant,
+                cache.generation(),
+                TenantAuthority::compile(state(1, user)).expect("compiles"),
+            )
+            .expect("snapshot installs");
+        let account = snapshot
+            .account(wyrd_runtime::PrincipalId::new(user))
+            .expect("user exists");
+
+        // Shared Arc<PermissionSet> hits the O(1) pointer-equality path.
+        let mut principal = wyrd_runtime::Principal::new(
+            wyrd_runtime::PrincipalId::new(user),
+            wyrd_runtime::PrincipalKind::User,
+            tenant,
+            wyrd_runtime::PermissionSet::default(),
+        );
+        principal.effective_permissions =
+            wyrd_runtime::EffectivePermissions::new(std::sync::Arc::clone(&account.grants));
+        let (admitted, epoch, _confirmed_at) = cache
+            .verify_cached_current(&principal)
+            .expect("live user verifies")
+            .expect("warm cache hits");
+        assert!(std::sync::Arc::ptr_eq(&admitted, &snapshot));
+        assert_ne!(epoch, 0);
+
+        // Cloned equal PermissionSet (distinct Arc) still succeeds.
+        let cloned_principal = wyrd_runtime::Principal::new(
+            wyrd_runtime::PrincipalId::new(user),
+            wyrd_runtime::PrincipalKind::User,
+            tenant,
+            (*account.grants).clone(),
+        );
+        assert!(
+            cache
+                .verify_cached_current(&cloned_principal)
+                .expect("equal grants verify")
+                .is_some()
+        );
+
+        // Changed grants are refused as unauthenticated.
+        let mismatched = wyrd_runtime::Principal::new(
+            wyrd_runtime::PrincipalId::new(user),
+            wyrd_runtime::PrincipalKind::User,
+            tenant,
+            wyrd_runtime::PermissionSet::default(),
+        );
+        assert!(matches!(
+            cache.verify_cached_current(&mismatched),
+            Err(wyrd_spec::error::WyrdError::PermissionUnauthenticated { .. })
+        ));
+
+        // Revoked account is refused once the newer snapshot installs.
+        cache.install(
+            tenant,
+            cache.generation(),
+            TenantAuthority::compile(state(2, Uuid::now_v7())).expect("compiles"),
+        );
+        assert!(matches!(
+            cache.verify_cached_current(&principal),
+            Err(wyrd_spec::error::WyrdError::PermissionUnauthenticated { .. })
+        ));
+
+        // Reinstall live user, then confirm newer-revision notify and
+        // FRESHNESS_BOUND expiry both force a cache miss (Ok(None)).
+        let live_snapshot = cache
+            .install(
+                tenant,
+                cache.generation(),
+                TenantAuthority::compile(state(3, user)).expect("compiles"),
+            )
+            .expect("reinstalls");
+        principal.effective_permissions =
+            wyrd_runtime::EffectivePermissions::new(std::sync::Arc::clone(
+                &live_snapshot
+                    .account(wyrd_runtime::PrincipalId::new(user))
+                    .expect("user exists")
+                    .grants,
+            ));
+        cache.age(tenant, FRESHNESS_BOUND + Duration::from_secs(1));
+        assert!(
+            cache
+                .verify_cached_current(&principal)
+                .expect("expired freshness misses cleanly")
+                .is_none()
+        );
+
+        cache.install(
+            tenant,
+            cache.generation(),
+            TenantAuthority::compile(state(4, user)).expect("compiles"),
+        );
+        cache.notify(&format!("{tenant}:5"));
+        assert!(
+            cache
+                .verify_cached_current(&principal)
+                .expect("newer observed revision misses cleanly")
+                .is_none()
+        );
     }
 }

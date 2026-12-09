@@ -9,8 +9,10 @@
 //! the authenticated peer channel.
 
 use std::collections::HashMap;
+use std::future::Future;
 #[cfg(feature = "test-support")]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
@@ -85,6 +87,10 @@ pub struct RegistryTailStreamDiscovery {
     /// An entry is replaced when the frozen roster names another endpoint for
     /// the node and dropped when the node leaves the listed roster.
     channels: Mutex<HashMap<NodeId, (String, Channel)>>,
+    /// Lock-free mirror of `!channels.is_empty()` so single-local-Scribe
+    /// queries skip locking `channels` during eviction when no remote peer
+    /// channels are cached.
+    has_channels: AtomicBool,
     /// Test-tier private discovery outage switch.
     #[cfg(feature = "test-support")]
     unavailable: AtomicBool,
@@ -102,6 +108,7 @@ impl RegistryTailStreamDiscovery {
             tls,
             local,
             channels: Mutex::new(HashMap::new()),
+            has_channels: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             unavailable: AtomicBool::new(false),
         }
@@ -109,18 +116,24 @@ impl RegistryTailStreamDiscovery {
 
     /// Drops cached channels of nodes absent from the frozen `scribes`.
     ///
+    /// Skips acquiring the channel map lock when no remote channels are cached.
+    ///
     /// # Errors
     /// Returns [`TailReadError::State`] when the channel map lock is poisoned.
     fn evict_absent_channels(
         &self,
         scribes: &[OracleQueryParticipant],
     ) -> Result<(), TailReadError> {
-        self.channels
-            .lock()
-            .map_err(|_| TailReadError::State {
-                detail: "tail channel map lock is poisoned".to_owned(),
-            })?
-            .retain(|node_id, _| scribes.iter().any(|scribe| scribe.node_id == *node_id));
+        if !self.has_channels.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut channels = self.channels.lock().map_err(|_| TailReadError::State {
+            detail: "tail channel map lock is poisoned".to_owned(),
+        })?;
+        channels.retain(|node_id, _| scribes.iter().any(|scribe| scribe.node_id == *node_id));
+        if channels.is_empty() {
+            self.has_channels.store(false, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -155,6 +168,7 @@ impl RegistryTailStreamDiscovery {
                     })?
                     .connect_lazy();
                 channels.insert(scribe.node_id, (scribe.endpoint.clone(), channel.clone()));
+                self.has_channels.store(true, Ordering::Release);
                 Ok(channel)
             })
             .collect()
@@ -265,6 +279,75 @@ impl RegistryTailStreamDiscovery {
         })
     }
 
+    /// Fast path for a frozen roster consisting solely of this node's own
+    /// Scribe.
+    ///
+    /// Skips `join_all` allocation and only arms `tokio::time::timeout` if the
+    /// in-process capture does not settle on its first poll, while preserving
+    /// authoritative Scribe capture, [`TailReadError::StaleIdentity`] checks,
+    /// local release on stale routes, and deadline enforcement.
+    ///
+    /// # Errors
+    /// Returns [`TailReadError::DeadlineElapsed`] when `remaining` expires,
+    /// [`TailReadError::StaleIdentity`] when a listed stream disagrees with
+    /// `scribe`, or the local capture's own [`TailReadError`].
+    async fn discover_single_local(
+        local: &FetchLiveTailService,
+        scribe: &OracleQueryParticipant,
+        binding: &TenantTableBinding,
+        scope: &ScanScope,
+        query_id: uuid::Uuid,
+        remaining: std::time::Duration,
+    ) -> Result<DiscoveredTail, TailReadError> {
+        #[cfg(feature = "test-support")]
+        if STALL_NEXT_LISTING.swap(false, Ordering::AcqRel) {
+            tokio::time::timeout(remaining, std::future::pending::<()>())
+                .await
+                .map_err(|_| TailReadError::DeadlineElapsed)?;
+        }
+        #[cfg(feature = "test-support")]
+        LOCAL_CAPTURES.fetch_add(1, Ordering::SeqCst);
+        let expires_at = SystemTime::now() + remaining;
+        let mut capture_fut =
+            std::pin::pin!(local.capture_active_streams(binding, scope, query_id, expires_at));
+        let capture = match futures_util::future::poll_fn(|cx| {
+            std::task::Poll::Ready(capture_fut.as_mut().poll(cx))
+        })
+        .await
+        {
+            std::task::Poll::Ready(result) => result?,
+            std::task::Poll::Pending => tokio::time::timeout(remaining, capture_fut)
+                .await
+                .map_err(|_| TailReadError::DeadlineElapsed)??,
+        };
+        tracing::debug!(
+            table = %binding.table,
+            scribe_count = 1_usize,
+            "listed frozen Scribe roster"
+        );
+        let revisions = vec![(scribe.node_id.as_uuid(), capture.publication_revision)];
+        let Some(capture_id) = capture.capture_id else {
+            return Ok(DiscoveredTail {
+                routes: Vec::new(),
+                revisions,
+            });
+        };
+        let mut routes = Vec::with_capacity(capture.streams.len());
+        for stream in capture.streams {
+            match Self::route(scribe, stream, capture_id) {
+                Ok(route) => routes.push(route),
+                Err(error) => {
+                    if let Err(release_error) = local.release_capture(binding, query_id, capture_id)
+                    {
+                        tracing::warn!(?release_error, "local Scribe capture release failed");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(DiscoveredTail { routes, revisions })
+    }
+
     /// Admits every roster participant's capture, or releases all of them.
     ///
     /// Every answering participant's publication revision is kept, an empty
@@ -366,8 +449,14 @@ impl TailStreamDiscovery for RegistryTailStreamDiscovery {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or(TailReadError::DeadlineElapsed)?;
-        let expires_at = SystemTime::now() + remaining;
         self.evict_absent_channels(scribes)?;
+        if let [scribe] = scribes
+            && let Some(local) = self.local_for(scribe)?
+        {
+            return Self::discover_single_local(local, scribe, binding, scope, query_id, remaining)
+                .await;
+        }
+        let expires_at = SystemTime::now() + remaining;
         let listings = futures_util::future::join_all(
             scribes
                 .iter()
@@ -734,5 +823,18 @@ mod tests {
             .await;
         assert!(matches!(stale, Err(TailReadError::StaleIdentity)));
         assert_eq!(local.retained_captures_for_test(), 0);
+
+        let expired = discovery
+            .discover(
+                &binding,
+                &scope,
+                &[participant(7)],
+                uuid::Uuid::now_v7(),
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .expect("test clock exceeds 1ms"),
+            )
+            .await;
+        assert!(matches!(expired, Err(TailReadError::DeadlineElapsed)));
     }
 }

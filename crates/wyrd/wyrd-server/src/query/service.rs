@@ -185,6 +185,31 @@ pub(crate) fn oracle_context(caller: &Caller) -> Result<AuthorizedQueryContext, 
     .map_err(Into::into)
 }
 
+/// Query output shaped for the HTTP response builder.
+///
+/// When every frame of a short query has already settled by the time
+/// [`revalidated_http`] finishes, carrying the frames directly lets the HTTP
+/// route encode them into one `Content-Length` body without boxing an
+/// intermediate stream or allocating an `async_stream` state machine.
+pub(crate) enum HttpQueryStream {
+    /// Every frame of the stream settled with `Ok` after authority was
+    /// verified; the underlying Oracle stream has been drained.
+    Settled {
+        /// Stable schema fingerprint for `x-wyrd-schema-fingerprint`.
+        schema_fingerprint: String,
+        /// Query deadline for `x-wyrd-query-deadline-ms`.
+        deadline_ms: i64,
+        /// Settled frames in wire order.
+        frames: Vec<wyrd_spec::vala::api::QueryStreamFrame>,
+        /// Resource probe preserved for test-tier passive capture and stall hooks.
+        #[cfg(feature = "test-support")]
+        resource_probe: std::sync::Arc<vala_bifrost_redux::oracle::QueryResourceProbe>,
+    },
+    /// Stream still has pending frames, carries a late error, or bypassed
+    /// eager settling.
+    Streaming(OracleQueryStream),
+}
+
 /// Authorizes and dispatches a public SQL request through the stable local Gate.
 ///
 /// Authorization always completes before the Gate inspects local Oracle
@@ -206,14 +231,52 @@ pub async fn stream_query(
     request: BifrostQueryRequest,
     edge_timer: Option<&EdgeTimer>,
 ) -> Result<OracleQueryStream, WyrdError> {
-    let authority = QueryAuthority::new(&state, &caller, "vala.query.sync", "vala.query");
+    let stream = dispatch_query(&state, &caller, request, edge_timer).await?;
+    revalidated(&state, caller, stream).await
+}
+
+/// Authorizes and dispatches a public SQL request for the HTTP transport,
+/// returning already-settled short queries without boxing an intermediate
+/// stream.
+///
+/// Shares the exact admission, `EdgeTimer` handoff, object-denial audit, and
+/// authority revalidation path as [`stream_query`].
+///
+/// # Errors
+///
+/// Returns authorization errors, Oracle role unavailable, or a stable
+/// pre-stream Oracle query error.
+pub(crate) async fn stream_query_http(
+    state: AppState,
+    caller: Caller,
+    request: BifrostQueryRequest,
+    edge_timer: Option<&EdgeTimer>,
+) -> Result<HttpQueryStream, WyrdError> {
+    let stream = dispatch_query(&state, &caller, request, edge_timer).await?;
+    revalidated_http(&state, caller, stream).await
+}
+
+/// Shared capability admission, `EdgeTimer` handoff, and Gate dispatch for
+/// [`stream_query`] and [`stream_query_http`].
+///
+/// # Errors
+///
+/// Returns authorization errors, Oracle role unavailable, or a stable
+/// pre-stream Oracle query error.
+async fn dispatch_query(
+    state: &AppState,
+    caller: &Caller,
+    request: BifrostQueryRequest,
+    edge_timer: Option<&EdgeTimer>,
+) -> Result<OracleQueryStream, WyrdError> {
+    let authority = QueryAuthority::new(state, caller, "vala.query.sync", "vala.query");
     authority.admit_capability()?;
-    let context = oracle_context(&caller)?;
+    let context = oracle_context(caller)?;
     if let Some(edge_timer) = edge_timer {
         edge_timer.hand_off();
     }
     match state.bifrost.query_sql(context, request).await {
-        Ok(stream) => revalidated(&state, caller, stream).await,
+        Ok(stream) => Ok(stream),
         // Oracle took the authoritative object decision against its resolved
         // scan set. The tenant and principal are verified here, so the refusal
         // is recorded on the same audited boundary as a coarse route denial.
@@ -242,39 +305,17 @@ async fn revalidated(
     if caller.executed_by.is_some() {
         return Ok(stream);
     }
-    let mut authority = wyrd_auth::authority::StreamAuthority::admit(
-        std::sync::Arc::clone(&state.auth.authority),
-        state.postgres.wyrd().clone(),
-        caller.principal,
-        caller.delegation_chain,
-    )
-    .await?;
+    let (admitted, admitted_epoch, confirmed_at) = state
+        .auth
+        .authority
+        .verify_current(state.postgres.wyrd(), &caller.principal)
+        .await?;
     let mut frames = stream.frames;
     // When a single-batch or metadata-only query has already settled (typically
     // Schema + Batch + Terminal + None), drain those ready frames without
     // allocating an `async_stream::stream!` state machine. Authority was just
-    // verified by `StreamAuthority::admit` above.
-    let mut settled = Vec::with_capacity(3);
-    let mut settled_complete = false;
-    loop {
-        let next = futures_util::future::poll_fn(|cx| {
-            std::task::Poll::Ready(frames.as_mut().poll_next(cx))
-        })
-        .await;
-        match next {
-            std::task::Poll::Ready(Some(frame)) => {
-                settled.push(frame);
-                if settled.len() >= 4 {
-                    break;
-                }
-            }
-            std::task::Poll::Ready(None) => {
-                settled_complete = true;
-                break;
-            }
-            std::task::Poll::Pending => break,
-        }
-    }
+    // verified by `verify_current` above.
+    let (mut settled, settled_complete) = drain_settled_frames(&mut frames).await;
     if settled_complete {
         stream.frames = if settled.len() == 1 {
             Box::pin(futures_util::stream::once(std::future::ready(
@@ -285,7 +326,110 @@ async fn revalidated(
         };
         return Ok(stream);
     }
-    stream.frames = Box::pin(async_stream::stream! {
+    let authority = wyrd_auth::authority::StreamAuthority::from_admitted(
+        std::sync::Arc::clone(&state.auth.authority),
+        state.postgres.wyrd().clone(),
+        caller.principal,
+        caller.delegation_chain,
+        admitted,
+        admitted_epoch,
+        confirmed_at,
+    );
+    stream.frames = wrap_revalidated_stream(authority, settled, frames);
+    Ok(stream)
+}
+
+/// HTTP counterpart of [`revalidated`] that returns [`HttpQueryStream::Settled`]
+/// when every frame is already ready and `Ok`, avoiding an intermediate boxed
+/// stream and `StreamAuthority` clone.
+///
+/// # Errors
+///
+/// [`WyrdError::AuthorizationUnavailable`] or
+/// [`WyrdError::PermissionUnauthenticated`] when the caller's authority is
+/// already unusable or changed.
+async fn revalidated_http(
+    state: &AppState,
+    caller: Caller,
+    mut stream: OracleQueryStream,
+) -> Result<HttpQueryStream, WyrdError> {
+    if caller.executed_by.is_some() {
+        return Ok(HttpQueryStream::Streaming(stream));
+    }
+    let (admitted, admitted_epoch, confirmed_at) = state
+        .auth
+        .authority
+        .verify_current(state.postgres.wyrd(), &caller.principal)
+        .await?;
+    #[cfg(feature = "test-support")]
+    let resource_probe = stream.resource_probe_for_test();
+    let mut frames = stream.frames;
+    let (settled, settled_complete) = drain_settled_frames(&mut frames).await;
+    if settled_complete {
+        if settled.iter().all(Result::is_ok) {
+            let frames = settled.into_iter().filter_map(Result::ok).collect();
+            return Ok(HttpQueryStream::Settled {
+                schema_fingerprint: stream.schema_fingerprint,
+                deadline_ms: stream.deadline_ms,
+                frames,
+                #[cfg(feature = "test-support")]
+                resource_probe,
+            });
+        }
+        stream.frames = Box::pin(futures_util::stream::iter(settled));
+        return Ok(HttpQueryStream::Streaming(stream));
+    }
+    let authority = wyrd_auth::authority::StreamAuthority::from_admitted(
+        std::sync::Arc::clone(&state.auth.authority),
+        state.postgres.wyrd().clone(),
+        caller.principal,
+        caller.delegation_chain,
+        admitted,
+        admitted_epoch,
+        confirmed_at,
+    );
+    stream.frames = wrap_revalidated_stream(authority, settled, frames);
+    Ok(HttpQueryStream::Streaming(stream))
+}
+
+/// Polls up to four immediately ready frames from `frames` without blocking.
+///
+/// Returns `(settled, true)` when the stream reached `Poll::Ready(None)`
+/// within that budget, or `(settled, false)` when more frames remain pending.
+async fn drain_settled_frames(
+    frames: &mut std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>>,
+) -> (
+    Vec<Result<wyrd_spec::vala::api::QueryStreamFrame, wyrd_spec::vala::error::BifrostError>>,
+    bool,
+) {
+    let mut settled = Vec::with_capacity(3);
+    loop {
+        let next = futures_util::future::poll_fn(|cx| {
+            std::task::Poll::Ready(frames.as_mut().poll_next(cx))
+        })
+        .await;
+        match next {
+            std::task::Poll::Ready(Some(frame)) => {
+                settled.push(frame);
+                if settled.len() >= 4 {
+                    return (settled, false);
+                }
+            }
+            std::task::Poll::Ready(None) => return (settled, true),
+            std::task::Poll::Pending => return (settled, false),
+        }
+    }
+}
+
+/// Wraps a non-settled stream so every yielded frame revalidates `authority`.
+fn wrap_revalidated_stream(
+    mut authority: wyrd_auth::authority::StreamAuthority,
+    settled: Vec<
+        Result<wyrd_spec::vala::api::QueryStreamFrame, wyrd_spec::vala::error::BifrostError>,
+    >,
+    mut frames: std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>>,
+) -> std::pin::Pin<Box<vala_bifrost_redux::oracle::OracleFrameStream>> {
+    Box::pin(async_stream::stream! {
         use futures_util::StreamExt as _;
         for frame in settled {
             if !authority.revalidate_fast()
@@ -317,8 +461,7 @@ async fn revalidated(
             }
             yield frame;
         }
-    });
-    Ok(stream)
+    })
 }
 
 /// Lists active queries visible to the authenticated tenant.

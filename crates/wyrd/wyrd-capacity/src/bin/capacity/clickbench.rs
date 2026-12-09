@@ -3480,6 +3480,10 @@ fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
 }
 
 #[cfg(test)]
+#[path = "work_diagnostics_tests.rs"]
+mod work_diagnostics_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::{BinaryArray, Int16Array, Int64Array, UInt16Array};

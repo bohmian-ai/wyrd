@@ -1004,6 +1004,14 @@ fn try_fuse_aggregate(
         AggregateMode::PartialReduce => return None,
     };
 
+    // Zero-group-key non-distinct scalar aggregates are owned exclusively by
+    // `oracle::fused::FusedScalarAggregateExec` (no selectable duplicate).
+    if bottom_agg.group_expr().expr().is_empty()
+        && !bottom_agg.aggr_expr().iter().any(|a| a.is_distinct())
+    {
+        return None;
+    }
+
     let leaf = match_vortex_leaf(bottom_agg.input())?;
 
     // Extract GROUP BY columns (pure Column refs or non-volatile computed expressions).

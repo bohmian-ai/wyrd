@@ -409,6 +409,16 @@ pub(crate) struct PreparedAdmission {
     pub(crate) cancellation: CancellationToken,
 }
 
+/// Outcome of attempting an uncontended single-lock admission grant before
+/// falling back to the bounded waiter queue.
+enum ImmediateOrQueued {
+    /// Capacity was immediately available with an empty queue; the caller owns
+    /// the granted resources without waiting or re-locking admission state.
+    Granted(crate::resources::OracleQueryResources),
+    /// The request was enqueued and must await its grant notification.
+    Queued(PreparedWaiter),
+}
+
 /// Queued waiter state transferred from enqueueing into the async grant wait.
 struct PreparedWaiter {
     /// Class charged by the eventual grant and cancellation cleanup.
@@ -832,8 +842,30 @@ impl OracleAdmission {
         } = request;
         let enqueue = Instant::now();
         let wait_deadline = deadline.min(enqueue + self.max_queue_wait());
+        let waiter = match self.try_grant_immediate_or_enqueue(
+            tenant,
+            query_class,
+            target_partitions,
+            enqueue,
+            wait_deadline,
+            &cancellation,
+        )? {
+            ImmediateOrQueued::Granted(resources) => {
+                OracleTelemetry::record_admission(
+                    query_class,
+                    OracleAdmissionOutcome::Admitted,
+                    OracleAdmissionReason::ClassCapacity,
+                );
+                return Ok(self.assemble_admitted_guard(
+                    tenant,
+                    resources,
+                    cancellation,
+                    attempt_id,
+                ));
+            }
+            ImmediateOrQueued::Queued(waiter) => waiter,
+        };
         let waiter_telemetry = OracleTelemetry::start_admission_waiter(query_class);
-        let waiter = self.enqueue_waiter(tenant, query_class, target_partitions, wait_deadline)?;
         let resources = self
             .wait_for_grant(waiter, cancellation.clone(), query_class)
             .await?;
@@ -847,11 +879,14 @@ impl OracleAdmission {
         self.build_admitted_guard(tenant, resources, cancellation, attempt_id)
     }
 
-    /// Enqueues one waiter and immediately grants any newly eligible requests.
+    /// Attempts an uncontended single-lock grant when the waiter queue is
+    /// empty and capacity is immediately available; otherwise enqueues a
+    /// waiter and runs one grant pass.
     ///
-    /// This is the one capacity refusal: a full queue returns
-    /// [`BifrostError::QueryQueueFull`] immediately. Nothing ahead of it
-    /// reserves or waits for a place.
+    /// Preserves the exact admission checks, capacity/fairness accounting, and
+    /// queue-full refusal of the queued path while avoiding `oneshot`
+    /// allocation, `VecDeque` traffic, timer-wheel registration, and a second
+    /// state lock on uncontended requests.
     ///
     /// # Errors
     /// Returns an internal error when the admission state lock is poisoned,
@@ -859,90 +894,109 @@ impl OracleAdmission {
     /// query-admission rejection when the class is disabled or admission is
     /// closed, and [`BifrostError::QueryQueueFull`] when every waiting place is
     /// taken.
-    fn enqueue_waiter(
+    fn try_grant_immediate_or_enqueue(
         &self,
         tenant: DataTenantId,
         query_class: QueryClass,
         target_partitions: usize,
+        enqueue: Instant,
         wait_deadline: Instant,
-    ) -> Result<PreparedWaiter, BifrostError> {
-        let (tx, receiver) = tokio::sync::oneshot::channel();
-        let waiter_id = self.shared.next_waiter.fetch_add(1, Ordering::Relaxed);
-        let notifications = {
-            let mut state = self
-                .shared
-                .state
-                .lock()
-                .map_err(|_| BifrostError::Internal {
-                    detail: "Oracle admission state lock poisoned".to_owned(),
-                })?;
-            if !state.membership_available {
-                OracleTelemetry::record_admission(
-                    query_class,
-                    OracleAdmissionOutcome::Rejected,
-                    OracleAdmissionReason::Membership,
-                );
-                tracing::warn!(
-                    ?query_class,
-                    "Oracle admission refused: this node holds no live Oracle membership"
-                );
-                return Err(BifrostError::OracleRoleUnavailable);
-            }
-            // A class that cannot seat one query is not a queue that is
-            // momentarily full; it is a class this pod does not offer. Rejecting
-            // here keeps a caller from waiting out its whole deadline, and keeps
-            // a query view and every peer contact off the path.
-            if query_class == QueryClass::Analytical
-                && !self.shared.resources.class_split().admits_analytical()
-            {
-                OracleTelemetry::record_admission(
-                    query_class,
-                    OracleAdmissionOutcome::Rejected,
-                    OracleAdmissionReason::ClassCapacity,
-                );
-                return Err(BifrostError::QueryAdmissionRejected);
-            }
-            if state.closed {
-                OracleTelemetry::record_admission(
-                    query_class,
-                    OracleAdmissionOutcome::Rejected,
-                    OracleAdmissionReason::Shutdown,
-                );
-                return Err(BifrostError::QueryAdmissionRejected);
-            }
-            if state.queued >= state.queue_capacity {
-                OracleTelemetry::record_admission(
-                    query_class,
-                    OracleAdmissionOutcome::Rejected,
-                    OracleAdmissionReason::QueueFull,
-                );
-                tracing::warn!(
-                    reason = "queue_full",
-                    queued = state.queued,
-                    capacity = state.queue_capacity,
-                    "Oracle refused a query because every waiting place is taken"
-                );
-                return Err(BifrostError::QueryQueueFull);
-            }
+        cancellation: &CancellationToken,
+    ) -> Result<ImmediateOrQueued, BifrostError> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| BifrostError::Internal {
+                detail: "Oracle admission state lock poisoned".to_owned(),
+            })?;
+        if !state.membership_available {
+            OracleTelemetry::record_admission(
+                query_class,
+                OracleAdmissionOutcome::Rejected,
+                OracleAdmissionReason::Membership,
+            );
+            tracing::warn!(
+                ?query_class,
+                "Oracle admission refused: this node holds no live Oracle membership"
+            );
+            return Err(BifrostError::OracleRoleUnavailable);
+        }
+        // A class that cannot seat one query is not a queue that is
+        // momentarily full; it is a class this pod does not offer. Rejecting
+        // here keeps a caller from waiting out its whole deadline, and keeps
+        // a query view and every peer contact off the path.
+        if query_class == QueryClass::Analytical
+            && !self.shared.resources.class_split().admits_analytical()
+        {
+            OracleTelemetry::record_admission(
+                query_class,
+                OracleAdmissionOutcome::Rejected,
+                OracleAdmissionReason::ClassCapacity,
+            );
+            return Err(BifrostError::QueryAdmissionRejected);
+        }
+        if state.closed {
+            OracleTelemetry::record_admission(
+                query_class,
+                OracleAdmissionOutcome::Rejected,
+                OracleAdmissionReason::Shutdown,
+            );
+            return Err(BifrostError::QueryAdmissionRejected);
+        }
+        if state.queued == 0
+            && enqueue < wait_deadline
+            && !cancellation.is_cancelled()
+            && !self.shared.root_cancel.is_cancelled()
+        {
             let class = state.class_mut(query_class);
             let index = class.tenant_index(tenant);
-            class.tenants[index].1.waiters.push_back(Waiter {
-                id: waiter_id,
-                deadline: wait_deadline,
-                target_partitions,
-                tx,
-            });
-            state.queued += 1;
-            grant_waiters(&self.shared, &mut state)
-        };
+            if class.tenants[index].1.active < class.tenant_slot_limit
+                && let Ok(resources) =
+                    acquire_waiter_resources(&self.shared, query_class, target_partitions)
+            {
+                let resources =
+                    charge_tenant(&self.shared, &mut state, query_class, index, resources);
+                let class = state.class_mut(query_class);
+                class.cursor = (index + 1) % class.tenants.len();
+                return Ok(ImmediateOrQueued::Granted(resources));
+            }
+        }
+        if state.queued >= state.queue_capacity {
+            OracleTelemetry::record_admission(
+                query_class,
+                OracleAdmissionOutcome::Rejected,
+                OracleAdmissionReason::QueueFull,
+            );
+            tracing::warn!(
+                reason = "queue_full",
+                queued = state.queued,
+                capacity = state.queue_capacity,
+                "Oracle refused a query because every waiting place is taken"
+            );
+            return Err(BifrostError::QueryQueueFull);
+        }
+        let (tx, receiver) = tokio::sync::oneshot::channel();
+        let waiter_id = self.shared.next_waiter.fetch_add(1, Ordering::Relaxed);
+        let class = state.class_mut(query_class);
+        let index = class.tenant_index(tenant);
+        class.tenants[index].1.waiters.push_back(Waiter {
+            id: waiter_id,
+            deadline: wait_deadline,
+            target_partitions,
+            tx,
+        });
+        state.queued += 1;
+        let notifications = grant_waiters(&self.shared, &mut state);
+        drop(state);
         notify_grants(notifications);
-        Ok(PreparedWaiter {
+        Ok(ImmediateOrQueued::Queued(PreparedWaiter {
             query_class,
             tenant,
             waiter_id,
             wait_deadline,
             receiver,
-        })
+        }))
     }
 
     /// Waits for a grant while preserving absolute deadlines and rollback.
@@ -1019,7 +1073,6 @@ impl OracleAdmission {
         cancellation: CancellationToken,
         attempt_id: Option<QueryId>,
     ) -> Result<AdmittedQueryGuard, BifrostError> {
-        let local_node = self.local_role.key.node_id;
         let membership_available = self
             .shared
             .state
@@ -1029,8 +1082,21 @@ impl OracleAdmission {
             drop(resources);
             return Err(BifrostError::OracleRoleUnavailable);
         }
+        Ok(self.assemble_admitted_guard(tenant, resources, cancellation, attempt_id))
+    }
+
+    /// Assembles the stream-owned lifecycle guard after live Oracle membership
+    /// has already been verified under the admission state lock.
+    fn assemble_admitted_guard(
+        &self,
+        tenant: DataTenantId,
+        resources: crate::resources::OracleQueryResources,
+        cancellation: CancellationToken,
+        attempt_id: Option<QueryId>,
+    ) -> AdmittedQueryGuard {
+        let local_node = self.local_role.key.node_id;
         let query_id = attempt_id.unwrap_or_else(|| QueryId::new(uuid::Uuid::now_v7()));
-        Ok(AdmittedQueryGuard {
+        AdmittedQueryGuard {
             analytical: None,
             query_id,
             tenant,
@@ -1049,7 +1115,7 @@ impl OracleAdmission {
             executed: None,
             cancellation: self.shared.root_cancel.child_token(),
             request_cancellation: cancellation,
-        })
+        }
     }
 
     /// Returns the immutable absolute queue wait cap.
@@ -1481,7 +1547,7 @@ impl AdmittedQueryGuard {
         let execution = self
             .execution()
             .ok_or(BifrostError::QueryAdmissionRejected)?;
-        Ok(execution.session(config).1)
+        Ok(execution.task_context(config))
     }
 
     /// Returns the query-keyed ownership probe after live-tail drain completes.
@@ -3025,14 +3091,43 @@ pub(in crate::oracle) mod tests {
             },
             resources.clone(),
         );
-        let mut held = rejecting
-            .enqueue_waiter(tenant, QueryClass::Interactive, 8, deadline)
-            .expect("first interactive request is admitted");
-        let mut waiting = rejecting
-            .enqueue_waiter(tenant, QueryClass::Interactive, 8, deadline)
-            .expect("second interactive request occupies the finite queue");
+        let cancel = CancellationToken::new();
+        let now = Instant::now();
+        let ImmediateOrQueued::Granted(held_grant) = rejecting
+            .try_grant_immediate_or_enqueue(
+                tenant,
+                QueryClass::Interactive,
+                8,
+                now,
+                deadline,
+                &cancel,
+            )
+            .expect("first interactive request is admitted")
+        else {
+            panic!("first interactive request must take the immediate-grant fast path");
+        };
+        let ImmediateOrQueued::Queued(mut waiting) = rejecting
+            .try_grant_immediate_or_enqueue(
+                tenant,
+                QueryClass::Interactive,
+                8,
+                now,
+                deadline,
+                &cancel,
+            )
+            .expect("second interactive request occupies the finite queue")
+        else {
+            panic!("second interactive request must queue while the single slot is held");
+        };
         let before_rejection = resources.snapshot().expect("pre-rejection root");
-        let rejected = rejecting.enqueue_waiter(tenant, QueryClass::Interactive, 8, deadline);
+        let rejected = rejecting.try_grant_immediate_or_enqueue(
+            tenant,
+            QueryClass::Interactive,
+            8,
+            now,
+            deadline,
+            &cancel,
+        );
         assert!(matches!(rejected, Err(BifrostError::QueryQueueFull)));
         assert_eq!(charged_units(&rejecting.shared).0, 1);
         {
@@ -3046,7 +3141,6 @@ pub(in crate::oracle) mod tests {
             "a refused request charges no class, tenant, memory, or slot ownership"
         );
 
-        let held_grant = held.receiver.try_recv().expect("held interactive grant");
         drop(held_grant);
         drop(await_grant(&mut waiting.receiver).await);
     }

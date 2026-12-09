@@ -24,8 +24,10 @@
 //! snapshot for at least the maximum query deadline after it is replaced, so a
 //! cut read no earlier than `deadline - MAX_QUERY_DEADLINE` outlives its query.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use uuid::Uuid;
@@ -35,14 +37,70 @@ use wyrd_spec::DataTenantId;
 /// Postgres channel the `vala.file_list` trigger notifies on.
 pub(crate) const CUT_CHANNEL: &str = "bifrost_cut";
 
-/// Cache key: tenant, logical namespace, table name.
-type CutKey = (Uuid, String, String);
+/// Borrowed lookup view of a [`CutKey`] so lookups, evictions, and
+/// invalidations allocate zero `String`s.
+trait CutKeyLookup {
+    /// Returns `(tenant, logical_namespace, table_name)`.
+    fn key_parts(&self) -> (Uuid, &str, &str);
+}
+
+impl PartialEq for dyn CutKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn CutKeyLookup + '_ {}
+
+impl Hash for dyn CutKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+/// Owned cache key: tenant, logical namespace, table name.
+#[derive(PartialEq, Eq)]
+struct CutKey {
+    /// Tenant UUID isolating every entry.
+    tenant: Uuid,
+    /// Logical namespace name (for example `bifrost.events`).
+    namespace: String,
+    /// Table name within `namespace`.
+    table: String,
+}
+
+impl CutKeyLookup for CutKey {
+    fn key_parts(&self) -> (Uuid, &str, &str) {
+        (self.tenant, &self.namespace, &self.table)
+    }
+}
+
+impl Hash for CutKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> Borrow<dyn CutKeyLookup + 'a> for CutKey {
+    fn borrow(&self) -> &(dyn CutKeyLookup + 'a) {
+        self
+    }
+}
+
+/// Zero-allocation borrowed lookup key matching [`CutKey`].
+struct BorrowedCutKey<'a>(Uuid, &'a str, &'a str);
+
+impl CutKeyLookup for BorrowedCutKey<'_> {
+    fn key_parts(&self) -> (Uuid, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
 
 /// One table's cut and when it was read.
 #[derive(Clone)]
 struct CachedCut {
-    /// The cut exactly as Postgres returned it.
-    cut: TableCut,
+    /// Shared immutable cut exactly as Postgres returned it.
+    cut: Arc<TableCut>,
     /// When the statement that returned it completed.
     read_at: Instant,
 }
@@ -142,18 +200,20 @@ impl CutCache {
         tenant: DataTenantId,
         tables: &[CutTableRef<'_>],
         not_before: Option<Instant>,
-    ) -> Option<Vec<TableCut>> {
+    ) -> Option<Vec<Arc<TableCut>>> {
         self.cuts.get(|cuts| {
             let mut found = Vec::with_capacity(tables.len());
             for (index, table) in tables.iter().enumerate() {
                 if tables[..index].contains(table) {
                     return None;
                 }
-                let cached = cuts.get(&key(tenant, table))?;
+                let lookup =
+                    BorrowedCutKey(tenant.as_uuid(), table.namespace_name, table.table_name);
+                let cached = cuts.get(&lookup as &dyn CutKeyLookup)?;
                 if not_before.is_some_and(|bound| cached.read_at < bound) {
                     return None;
                 }
-                found.push(cached.cut.clone());
+                found.push(Arc::clone(&cached.cut));
             }
             Some(found)
         })
@@ -168,18 +228,18 @@ impl CutCache {
     /// Caches `cuts`, read under `generation` and completed at `read_at`,
     /// unless the read began while not listening or an invalidation or lost
     /// connection happened since.
-    pub(crate) fn insert(&self, generation: Option<u64>, read_at: Instant, cuts: &[TableCut]) {
+    pub(crate) fn insert(&self, generation: Option<u64>, read_at: Instant, cuts: &[Arc<TableCut>]) {
         self.cuts.fill(generation, |entries| {
             for cut in cuts {
                 let identity = &cut.identity;
                 entries.insert(
-                    (
-                        identity.tenant.as_uuid(),
-                        identity.namespace_name.clone(),
-                        identity.table_name.clone(),
-                    ),
+                    CutKey {
+                        tenant: identity.tenant.as_uuid(),
+                        namespace: identity.namespace_name.clone(),
+                        table: identity.table_name.clone(),
+                    },
                     CachedCut {
-                        cut: cut.clone(),
+                        cut: Arc::clone(cut),
                         read_at,
                     },
                 );
@@ -194,7 +254,8 @@ impl CutCache {
     /// began before the eviction cannot reinsert the stale cut.
     pub(crate) fn evict(&self, tenant: DataTenantId, table: &CutTableRef<'_>) {
         self.cuts.invalidate(|cuts| {
-            cuts.remove(&key(tenant, table));
+            let lookup = BorrowedCutKey(tenant.as_uuid(), table.namespace_name, table.table_name);
+            cuts.remove(&lookup as &dyn CutKeyLookup);
         });
     }
 
@@ -209,7 +270,8 @@ impl CutCache {
                 parts.next(),
             ) {
                 (Some(tenant), Some(namespace), Some(table)) => {
-                    cuts.remove(&(tenant, namespace.to_owned(), table.to_owned()));
+                    let lookup = BorrowedCutKey(tenant, namespace, table);
+                    cuts.remove(&lookup as &dyn CutKeyLookup);
                 }
                 _ => cuts.clear(),
             }
@@ -222,15 +284,6 @@ impl CutCache {
     }
 }
 
-/// Builds the cache key of one requested table.
-fn key(tenant: DataTenantId, table: &CutTableRef<'_>) -> CutKey {
-    (
-        tenant.as_uuid(),
-        table.namespace_name.to_owned(),
-        table.table_name.to_owned(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -238,9 +291,9 @@ mod tests {
     use super::*;
     use vala_sql::row_types::oracle_reader_authority::TableAuthorityIdentity;
 
-    /// Builds a cut for `table` of `tenant` with no hot candidates.
-    fn cut(tenant: DataTenantId, table: &str) -> TableCut {
-        TableCut {
+    /// Builds a shared cut for `table` of `tenant` with no hot candidates.
+    fn cut(tenant: DataTenantId, table: &str) -> Arc<TableCut> {
+        Arc::new(TableCut {
             identity: TableAuthorityIdentity {
                 tenant,
                 table_uid: [1; 16],
@@ -251,7 +304,7 @@ mod tests {
             metadata_location: format!("s3://w/{table}/v1.metadata.json"),
             publication_revisions: std::collections::HashMap::new(),
             hot_files: Vec::new(),
-        }
+        })
     }
 
     /// Proves the cache serves only while listening, only cuts read at or

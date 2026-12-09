@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use datafusion::error::Result as DataFusionResult;
@@ -79,8 +79,29 @@ impl OracleSpillRuntime {
     }
 }
 
+/// Lazy handle to a spiller's [`DiskManager`], constructed on the first spill
+/// file creation so zero-spill queries avoid building a `DiskManager`.
+#[derive(Clone, Default)]
+pub(crate) struct LazySpillDisk {
+    /// Initialized on the first [`TempFileFactory::create_temp_file`] call.
+    disk: Arc<OnceLock<Arc<DiskManager>>>,
+}
+
+impl LazySpillDisk {
+    /// Returns the spill directories created so far, or an empty vector when
+    /// this spiller has never created a spill file.
+    #[must_use]
+    pub(crate) fn temp_dir_paths(&self) -> Vec<PathBuf> {
+        self.disk
+            .get()
+            .map(|disk| disk.temp_dir_paths())
+            .unwrap_or_default()
+    }
+}
+
 /// Builds one query-owned runtime over the supplied shared memory pool, and
-/// returns with it the query's own spill disk manager when spill is enabled.
+/// returns with it a lazy handle to the query's own spill disk manager when
+/// spill is enabled.
 ///
 /// This is the only construction of an Oracle query runtime: the resource
 /// capability that issues a grant calls it once, and the grant carries the
@@ -93,8 +114,9 @@ impl OracleSpillRuntime {
 /// bound, and a merge the pool refuses fails with a typed resource error.
 ///
 /// The runtime's own disk manager only delegates file creation, so the spill
-/// directories belong to the returned query disk manager; the query envelope
-/// removes them through it when the query ends.
+/// directories belong to the returned lazy disk manager; the query envelope
+/// removes them through it when the query ends, and zero-spill queries never
+/// instantiate a `DiskManager`.
 ///
 /// # Errors
 ///
@@ -104,7 +126,7 @@ pub(crate) fn build_query_runtime(
     spill: Option<&OracleSpillRuntime>,
     memory_pool: Arc<dyn MemoryPool>,
     spill_limit_bytes: u64,
-) -> Result<(Arc<RuntimeEnv>, Option<Arc<DiskManager>>), BifrostResourceError> {
+) -> Result<(Arc<RuntimeEnv>, Option<LazySpillDisk>), BifrostResourceError> {
     let mut query_disk = None;
     let disk_manager = match spill {
         Some(spill) if spill_limit_bytes > 0 => {
@@ -132,46 +154,77 @@ pub(crate) fn build_query_runtime(
 }
 
 /// A spill file factory for one spiller, an Oracle query or a Forge rewrite
-/// attempt: its files are created under `dir` by its own disk manager,
-/// capped at `limit_bytes`, and every written byte is also charged to the
-/// process `scratch` ledger before it is written. Returns the factory and
-/// that disk manager, which owns the spill directories and removes them when
-/// it drops.
+/// attempt: its files are created under `dir` by a lazily constructed disk
+/// manager capped at `limit_bytes`, and every written byte is also charged to
+/// the process `scratch` ledger before it is written. Returns the factory and
+/// a [`LazySpillDisk`] handle to that disk manager, which owns the spill
+/// directories and removes them when it drops.
 ///
 /// # Errors
 ///
-/// Returns `DataFusion`'s error when the disk manager cannot be built.
+/// Returns `DataFusion`'s configuration error when `dir` is empty; disk
+/// manager construction errors surface on the first spill file creation.
 pub(crate) fn charged_spill_factory(
     dir: &Path,
     limit_bytes: u64,
     scratch: &ByteLedger,
-) -> DataFusionResult<(Arc<dyn TempFileFactory>, Arc<DiskManager>)> {
-    let disk = Arc::new(
-        DiskManagerBuilder::default()
-            .with_mode(DiskManagerMode::Directories(vec![dir.to_path_buf()]))
-            .with_max_temp_directory_size(limit_bytes)
-            .build()?,
-    );
+) -> DataFusionResult<(Arc<dyn TempFileFactory>, LazySpillDisk)> {
+    if dir.as_os_str().is_empty() {
+        return Err(datafusion::error::DataFusionError::Configuration(
+            "spill directory path must not be empty".to_owned(),
+        ));
+    }
+    let disk = Arc::new(OnceLock::new());
+    let handle = LazySpillDisk {
+        disk: Arc::clone(&disk),
+    };
     let factory = Arc::new(ChargedSpillFactory {
-        query: Arc::clone(&disk),
+        dir: dir.to_path_buf(),
+        limit_bytes,
+        query: disk,
         scratch: scratch.clone(),
     });
-    Ok((factory, disk))
+    Ok((factory, handle))
 }
 
-/// One spiller's spill files: created by its own capped disk manager, with
-/// every written byte also charged to the process scratch ledger.
+/// One spiller's spill files: created by a lazily initialized capped disk
+/// manager, with every written byte also charged to the process scratch ledger.
 struct ChargedSpillFactory {
-    /// The query's disk manager, which enforces the per-query cap and deletes
-    /// each file when its last reference drops.
-    query: Arc<DiskManager>,
+    /// Directory under which the lazy disk manager creates spill files.
+    dir: PathBuf,
+    /// Per-spiller maximum temporary directory size in bytes.
+    limit_bytes: u64,
+    /// The query's disk manager, constructed on first spill, which enforces
+    /// the per-query cap and deletes each file when its last reference drops.
+    query: Arc<OnceLock<Arc<DiskManager>>>,
     /// The process scratch ledger shared with the other scratch owners.
     scratch: ByteLedger,
 }
 
+impl ChargedSpillFactory {
+    /// Returns the lazily initialized per-spiller [`DiskManager`], building it
+    /// on the first spill attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DataFusion`'s error when the disk manager cannot be built.
+    fn disk_manager(&self) -> DataFusionResult<&Arc<DiskManager>> {
+        if let Some(disk) = self.query.get() {
+            return Ok(disk);
+        }
+        let built = Arc::new(
+            DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![self.dir.clone()]))
+                .with_max_temp_directory_size(self.limit_bytes)
+                .build()?,
+        );
+        Ok(self.query.get_or_init(|| built))
+    }
+}
+
 impl TempFileFactory for ChargedSpillFactory {
     fn create_temp_file(&self, description: &str) -> DataFusionResult<Arc<dyn SpillFile>> {
-        let file = self.query.create_tmp_file(description)?;
+        let file = self.disk_manager()?.create_tmp_file(description)?;
         Ok(Arc::new(ChargedSpillFile {
             path: file.path().map(Path::to_path_buf),
             file: Some(file),

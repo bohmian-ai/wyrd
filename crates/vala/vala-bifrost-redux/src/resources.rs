@@ -21,7 +21,6 @@ use std::time::Duration;
 #[cfg(test)]
 use datafusion::config::ConfigOptions;
 use datafusion::error::DataFusionError;
-use datafusion::execution::DiskManager;
 use datafusion::execution::memory_pool::MemoryLimit;
 use datafusion::execution::memory_pool::{
     FairSpillPool, MemoryConsumer, MemoryPool, MemoryReservation, TrackConsumersPool,
@@ -34,7 +33,7 @@ use tokio::sync::Notify;
 use wyrd_spec::vala::api::QueryClass;
 
 use crate::oracle::session::OracleSessionTemplate;
-use crate::oracle::spill::{OracleSpillRuntime, build_query_runtime};
+use crate::oracle::spill::{LazySpillDisk, OracleSpillRuntime, build_query_runtime};
 use crate::scan_sizing::{ORACLE_PARTITION_SCAN_BYTES, OraclePartitioning};
 
 /// One mebibyte in bytes.
@@ -4406,9 +4405,9 @@ pub struct OracleExecution {
     granted_memory_bytes: usize,
     /// Session shape derived from `granted_memory_bytes` and the grant's partitions.
     shape: OracleSessionShape,
-    /// The query's own spill disk manager, which owns its spill directories;
-    /// `None` when spill is disabled.
-    spill_disk: Option<Arc<DiskManager>>,
+    /// Lazy handle to the query's own spill disk manager, which owns its spill
+    /// directories once a spill occurs; `None` when spill is disabled.
+    spill_disk: Option<LazySpillDisk>,
 }
 
 impl std::fmt::Debug for OracleExecution {
@@ -4474,7 +4473,7 @@ impl OracleExecution {
     fn spill_directories(&self) -> Vec<std::path::PathBuf> {
         self.spill_disk
             .as_ref()
-            .map(|disk| disk.temp_dir_paths())
+            .map(LazySpillDisk::temp_dir_paths)
             .unwrap_or_default()
     }
 
@@ -4560,6 +4559,33 @@ impl OracleExecution {
                 .with_runtime(Arc::clone(&self.runtime)),
         );
         (state, task)
+    }
+
+    /// Builds one execution [`datafusion::execution::TaskContext`] under this
+    /// grant directly, without cloning `OracleSessionTemplate`'s
+    /// `SessionState` or its built-in function registries.
+    ///
+    /// Already-built physical plans carry bound `Arc<ScalarUDF>`,
+    /// `Arc<AggregateUDF>`, and `Arc<WindowUDF>` handles, so execution only
+    /// needs the configured [`datafusion::execution::context::SessionConfig`]
+    /// (preserving attached extensions such as `OracleExecutionLock`) and the
+    /// grant's governed [`RuntimeEnv`]. Callers that plan SQL or decode
+    /// `datafusion-proto` plans still use [`Self::session`].
+    #[must_use]
+    pub fn task_context(
+        &self,
+        config: datafusion::execution::context::SessionConfig,
+    ) -> Arc<datafusion::execution::TaskContext> {
+        Arc::new(datafusion::execution::TaskContext::new(
+            None,
+            OracleSessionTemplate::shared().session_id().to_owned(),
+            self.configure(config),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            std::collections::HashMap::new(),
+            Arc::clone(&self.runtime),
+        ))
     }
 }
 

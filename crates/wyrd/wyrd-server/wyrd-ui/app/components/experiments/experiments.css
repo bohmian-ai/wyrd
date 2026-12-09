@@ -1,0 +1,213 @@
+/*
+ * Experiment workspace layout, following the approved mock's grammar. Every
+ * colour is a theme token from brand/theme.css; nothing here defines one.
+ * Scoped under `.wx` so no rule reaches the rest of the host.
+ */
+.wx { display: flex; flex-direction: column; gap: 14px; min-width: 0; font: 14px/1.45 var(--font-sans); color: var(--text); }
+.wx a { color: var(--declare); text-decoration: none; }
+.wx a:hover { text-decoration: underline; }
+.wx :focus-visible { outline: 2px solid var(--declare); outline-offset: 1px; }
+.wx button, .wx input, .wx select { font: inherit; color: inherit; }
+.wx b, .wx h1, .wx h2, .wx h3 { font-weight: var(--weight-strong); }
+.wx p { margin: 0; }
+.wx .mono { font-family: var(--font-mono); }
+.wx .muted { color: var(--muted); }
+.wx .small { font-size: 12px; }
+.wx .h { font: 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin: 0; }
+.wx .grow { flex: 1; }
+.wx .num { text-align: right; }
+.wx .pad { padding: 12px 14px; }
+.wx .pad-s { padding: 8px 10px; }
+.wx .pad-m { margin: 12px 14px; }
+.wx .stack { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.wx .sub { display: block; font: 11px var(--font-mono); color: var(--muted); }
+
+/* Controls */
+.wx .btn { height: 32px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); font: 13px var(--font-sans); cursor: pointer; white-space: nowrap; }
+.wx a.btn, .wx a.btn:hover { text-decoration: none; }
+.wx .btn:hover { background: var(--surface-hover); }
+.wx .btn-sm { height: 30px; font-size: 12px; }
+.wx .btn[aria-pressed="true"] { background: var(--declare-soft); border-color: var(--selected-border); }
+.wx .btn[disabled] { cursor: not-allowed; opacity: .6; }
+.wx .btn-primary { background: var(--declare); border-color: var(--declare); color: var(--declare-ink); }
+.wx .kt { display: inline-block; padding: 0 6px; border: 1px solid var(--selected-border); background: var(--declare-soft); color: var(--text); font: 10px/16px var(--font-mono); letter-spacing: .04em; text-transform: uppercase; border-radius: var(--r); white-space: nowrap; }
+.wx .tag { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border: 1px dashed var(--border); color: var(--muted); font: 11px/17px var(--font-mono); border-radius: var(--r); white-space: nowrap; }
+.wx .tag b { font-weight: 400; color: var(--text); }
+.wx .ident { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wx .vsel { height: 30px; padding: 0 6px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); font: 12px var(--font-mono); max-width: 100%; }
+.wx .search { flex: 0 1 260px; min-width: 0; width: 100%; height: 32px; padding: 0 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); font: 12px var(--font-mono); }
+.wx .search:focus { border-color: var(--selected-border); }
+.wx .check { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.wx .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.wx .segs { display: inline-flex; }
+.wx .seg { display: inline-flex; align-items: center; height: 28px; padding: 0 10px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font: 12px var(--font-sans); cursor: pointer; }
+.wx .seg + .seg { border-left: 0; }
+.wx .seg:hover { color: var(--text); text-decoration: none; }
+.wx .seg[aria-current="page"] { color: var(--text); background: var(--declare-soft); border-color: var(--selected-border); }
+
+/* Status: always glyph + word; hue is never the only channel. */
+.wx .st { display: inline-flex; align-items: center; gap: 5px; font: 11px var(--font-mono); white-space: nowrap; }
+.wx .c-ok { color: var(--ok); }
+.wx .c-danger { color: var(--danger); }
+.wx .c-warn { color: var(--warn); }
+.wx .c-run { color: var(--declare); }
+.wx .c-muted { color: var(--muted); }
+.wx .c-text { color: var(--text); }
+.wx .glyph { min-width: 12px; flex: none; text-align: center; font: 12px var(--font-mono); }
+
+/* Card header and facts */
+.wx .xhead { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px 24px; }
+.wx .xtitle { flex: 1 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.wx .xname { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.wx .xname h1 { margin: 0; font-size: 20px; }
+.wx .desc { font-size: 14px; color: var(--muted); max-width: 86ch; }
+.wx .xactions { display: flex; gap: 6px; flex-wrap: wrap; }
+.wx .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); border: 1px solid var(--border); border-radius: var(--r); background: var(--surface); margin: 0; }
+.wx .facts > div { padding: 10px 12px; border-right: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.wx .facts > div:last-child { border-right: 0; }
+.wx .facts dt { font: 11px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.wx .facts dd { margin: 0; display: flex; flex-direction: column; gap: 3px; align-items: flex-start; overflow-wrap: anywhere; }
+.wx .facts .why { font-size: 12px; color: var(--muted); }
+.wx .facts.flat { border-width: 0 0 1px; border-radius: 0; border-color: var(--border-soft); background: transparent; }
+.wx .pv-head .facts.flat { border: 1px solid var(--border-soft); }
+
+/* Scope: two labelled tab groups, then one line stating what the page describes. */
+.wx .scopes { display: flex; flex-wrap: wrap; gap: 0 28px; border-bottom: 1px solid var(--border); }
+.wx .scope-group { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.wx .scope-group.run { border-left: 1px solid var(--border); padding-left: 28px; }
+.wx .scope-group > .h { display: flex; align-items: center; gap: 8px; min-height: 30px; }
+.wx .tabs { display: flex; overflow-x: auto; }
+.wx .tab { display: inline-block; padding: 9px 12px; border-bottom: 2px solid transparent; color: var(--muted); font: 13px var(--font-sans); white-space: nowrap; }
+.wx .tab:hover { color: var(--text); text-decoration: none; }
+.wx .tab[aria-current="page"] { color: var(--text); border-bottom-color: var(--declare); }
+.wx .scope-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--muted); }
+.wx .scope-line b { color: var(--text); }
+.wx .chip { display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; border: 1px solid var(--selected-border); background: var(--declare-soft); color: var(--text); font: 11px/18px var(--font-mono); border-radius: var(--r); }
+.wx .chip button { padding: 0; border: 0; background: transparent; cursor: pointer; color: var(--declare); }
+
+/* Panels and ruled tables */
+.wx .panel { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); min-width: 0; }
+.wx .panel-bar { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding: 6px 12px; min-height: 44px; border-bottom: 1px solid var(--border-soft); }
+.wx .ph { margin: 0; font-size: 14px; }
+.wx .foot { margin: 0; padding: 10px 14px; border-top: 1px solid var(--border-soft); }
+.wx .pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wx .cols { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; align-items: start; }
+.wx .cols.left { grid-template-columns: 300px minmax(0, 1fr); }
+.wx .scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.wx .scroll:focus-visible { outline-offset: -2px; }
+.wx .outs-wrap { overflow-x: auto; border: 1px solid var(--border-soft); }
+.wx .outs-wrap.flush { border-width: 1px 0 0; }
+.wx .outs { width: 100%; border-collapse: collapse; font: 12px var(--font-mono); background: var(--surface); }
+.wx .outs th, .wx .outs td { padding: 7px 10px; border-bottom: 1px solid var(--border-soft); text-align: left; white-space: nowrap; vertical-align: top; }
+.wx .outs thead th { font-weight: 400; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+.wx .outs tbody th { font-weight: 400; }
+.wx .outs .num { text-align: right; }
+.wx .outs tbody tr:last-child > * { border-bottom: 0; }
+.wx .outs tbody tr:hover > * { background: var(--surface-hover); }
+.wx .runs tbody tr { cursor: pointer; }
+.wx .runs tbody tr:focus-visible { outline: 1px solid var(--declare); outline-offset: -1px; }
+.wx .outs tr[aria-selected="true"] > * { background: var(--declare-soft); }
+.wx .outs tr[aria-selected="true"] > :first-child { box-shadow: inset 2px 0 0 var(--declare); }
+.wx .outs input[type="checkbox"] { margin: 0; width: 15px; height: 15px; }
+.wx .cellbox { display: flex; flex-direction: column; gap: 2px; }
+.wx .dkv { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 6px 14px; margin: 0; font: 12px/1.5 var(--font-mono); }
+.wx .dkv dt { color: var(--muted); }
+.wx .dkv dd { margin: 0; overflow-wrap: anywhere; }
+.wx .dkv dd.prose { font: 13px/1.5 var(--font-sans); }
+.wx .note { font-size: 13px; color: var(--muted); max-width: 86ch; }
+.wx .note.box { border: 1px dashed var(--border); padding: 8px 10px; border-radius: var(--r); }
+.wx .banner { margin: 0; padding: 8px 12px; border: 1px solid var(--border); border-left: 2px solid var(--declare); background: var(--surface); font-size: 13px; border-radius: var(--r); }
+.wx .banner.warn { border-left-color: var(--warn); }
+.wx .banner.flush { border-width: 0 0 0 2px; border-radius: 0; }
+.wx .bound { font-size: 12px; color: var(--muted); border-left: 2px solid var(--warn); padding: 2px 0 2px 10px; max-width: 100ch; }
+.wx .cmp-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.wx .cmp-grid > div + div { border-left: 1px solid var(--border-soft); }
+.wx .limits { padding-left: 30px; }
+
+/* Charts: exact geometry from recorded points; dash and marker mirror the legend. */
+.wx .fig { margin: 0; padding: 10px 14px 14px; min-width: 0; }
+.wx .fig.small-fig { padding: 0; }
+.wx .fig figcaption { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.wx .fig-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
+.wx .fig-h h3 { margin: 0; font-size: 13px; }
+.wx .chart-box { position: relative; }
+.wx .chart { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; user-select: none; }
+.wx .chart:focus-visible { outline: 2px solid var(--declare); outline-offset: 2px; }
+.wx .chart text { fill: var(--muted); font: 10px var(--font-mono); }
+.wx .chart polyline { fill: none; stroke-width: 1.6; }
+.wx .chart .grid { stroke: var(--border); stroke-dasharray: 3 3; }
+.wx .chart .axis { stroke: var(--border); }
+.wx .chart .cursor { stroke: var(--muted); }
+.wx .chart .hit { stroke: var(--text); }
+.wx .tooltip { position: absolute; top: 0; z-index: 1; display: flex; flex-direction: column; gap: 2px; box-sizing: border-box; max-width: 100%; margin: 0; border: 1px solid var(--border); border-radius: var(--r); padding: 6px 8px; background: var(--surface); font: 11px var(--font-mono); white-space: nowrap; pointer-events: none; }
+.wx .tooltip span { overflow: hidden; text-overflow: ellipsis; }
+.wx .chart-legend { list-style: none; display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 6px 0 0; padding: 0; font-size: 12px; }
+.wx .chart-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.wx .hw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.wx .hw-grid .fig { border-top: 1px solid var(--border-soft); }
+.wx .hw-grid .fig:nth-child(odd) { border-right: 1px solid var(--border-soft); }
+
+/* Plots */
+.wx .plot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; padding: 14px; }
+.wx .plot { margin: 0; border: 1px solid var(--border); border-radius: var(--r); display: flex; flex-direction: column; min-width: 0; }
+.wx .plot > a { display: block; background: var(--surface-2); border-bottom: 1px solid var(--border-soft); }
+.wx .plot img { display: block; width: 100%; height: 210px; object-fit: contain; }
+.wx .plot figcaption { padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 13px; overflow-wrap: anywhere; }
+
+/* Lineage: recorded associations only */
+.wx .thread { list-style: none; margin: 0; padding: 14px; display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 12px; }
+.wx .thread > li:not(.edge) { border: 1px solid var(--border); border-radius: var(--r); background: var(--bg); min-width: 0; }
+.wx .thread > li.edge { align-self: center; font: 11px var(--font-mono); color: var(--muted); white-space: nowrap; }
+.wx .thread h3 { padding: 8px 12px; border-bottom: 1px solid var(--border-soft); }
+.wx .thread ul { list-style: none; margin: 0; padding: 0; }
+.wx .thread ul li { padding: 8px 12px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 3px; align-items: flex-start; overflow-wrap: anywhere; }
+.wx .thread ul li:last-child { border-bottom: 0; }
+
+/* States: a word carries the state. */
+.wx .state { border: 1px dashed var(--muted); border-radius: var(--r); padding: 14px; margin: 14px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; font-size: 13px; }
+.wx .pv-body .state { margin: 0; }
+.wx .state.err { border-color: var(--danger); background: var(--danger-soft); }
+
+/* Artifact workspace: directory left, preview right. */
+.wx .work { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 14px; align-items: start; }
+.wx .pane-toggle { display: none; justify-self: start; }
+.wx .tree { padding: 2px 8px 10px; max-height: 66vh; overflow: auto; font-size: 13px; }
+.wx .tree ul { list-style: none; margin: 0; padding: 0; }
+.wx .tree ul ul { margin-left: 9px; padding-left: 10px; border-left: 1px solid var(--border-soft); }
+.wx .tree summary, .wx .tree a.file { padding: 5px 6px; border-radius: var(--r); color: var(--text); cursor: pointer; min-width: 0; }
+.wx .tree a.file { display: flex; align-items: center; gap: 6px; }
+.wx .tree summary > span { margin-right: 6px; }
+.wx .tree summary:hover, .wx .tree a.file:hover { background: var(--surface-hover); text-decoration: none; }
+.wx .tree a.file[aria-current] { background: var(--declare-soft); box-shadow: inset 2px 0 0 var(--declare); }
+.wx .tree .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 12px; }
+.wx .tree .ext { flex: none; min-width: 36px; text-align: center; padding: 0 3px; border: 1px solid var(--border); border-radius: var(--r); font: 10px/15px var(--font-mono); color: var(--muted); text-transform: uppercase; }
+.wx .fn { font: 11px var(--font-mono); color: var(--muted); }
+.wx .tree-empty { padding: 5px 6px; font-size: 12px; color: var(--muted); }
+.wx .pv-head { padding: 12px 14px; border-bottom: 1px solid var(--border-soft); display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.wx .pv-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.wx .pv-title h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.wx .pv-body { padding: 14px; display: flex; flex-direction: column; gap: 12px; min-height: 260px; min-width: 0; }
+.wx .pv-img { margin: 0; border: 1px solid var(--border); border-radius: var(--r); background: var(--surface-2); overflow: auto; max-height: 72vh; }
+.wx .pv-img img, .wx .pv-img video { display: block; max-width: 100%; height: auto; margin: 0 auto; }
+.wx .crumbs { min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wx .crumbs [aria-current] { color: var(--text); }
+
+/* Narrow: layout flow changes, geometry does not; dense tables scroll inside their own region. */
+@media (max-width: 1180px) {
+  .wx .cols, .wx .cols.left, .wx .cmp-grid, .wx .hw-grid { grid-template-columns: minmax(0, 1fr); }
+  .wx .cmp-grid > div + div { border-left: 0; border-top: 1px solid var(--border-soft); }
+  .wx .hw-grid .fig:nth-child(odd) { border-right: 0; }
+  .wx .thread { grid-template-columns: minmax(0, 1fr); }
+  .wx .thread > li.edge { justify-self: center; }
+}
+@media (max-width: 900px) {
+  .wx .facts > div { border-right: 0; border-bottom: 1px solid var(--border-soft); }
+  .wx .facts > div:last-child { border-bottom: 0; }
+  .wx .scope-group.run { border-left: 0; padding-left: 0; }
+  .wx .work { grid-template-columns: minmax(0, 1fr); }
+  .wx .pane-toggle { display: inline-flex; height: 40px; }
+  .wx .work:not(.files-open) .tree-pane { display: none; }
+  .wx .tree summary, .wx .tree a.file { padding-block: 10px; }
+  .wx .dkv { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .wx .dkv dd { margin-bottom: 8px; }
+}

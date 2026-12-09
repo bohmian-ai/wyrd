@@ -13,8 +13,10 @@
 //!   Monotonic batches stream directly into `StreamingSealer` workers (rolling
 //!   into balanced parts at `sorted_part_roll_target_bytes` and cleanly
 //!   rolling on cross-batch wraparounds); `BatchOrder::SingleWraparound`
-//!   batches split zero-copy into monotonic head + tail across part boundaries;
-//!   genuinely `BatchOrder::Unsorted` batches buffer up to a
+//!   batches split zero-copy into monotonic head + tail across part boundaries
+//!   when a streaming sealer is already open for the partition (and otherwise
+//!   route through the in-memory unsorted buffer to avoid emitting tiny stub
+//!   files); genuinely `BatchOrder::Unsorted` batches buffer up to a
 //!   `MemoryPool`-scaled chunk budget and sort in memory on concurrent
 //!   `effective_cpu`-scaled workers directly into independently sorted Vortex
 //!   parts.
@@ -454,6 +456,12 @@ impl BulkWriterState {
 
     /// Dispatches one admitted unsorted chunk for `partition` onto a concurrent
     /// in-memory sort-and-seal worker, applying backpressure at `sealer_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] when harvesting a previously spawned sort
+    /// worker fails or when spawning the new unsorted-part worker fails
+    /// (including cancellation, memory pool refusal, or thread-spawn failure).
     fn dispatch_unsorted_chunk(
         &mut self,
         partition: &PhysicalPartition,
@@ -487,6 +495,12 @@ impl BulkWriterState {
     /// Streams one monotonic `slice` into `partition`'s active [`StreamingSealer`],
     /// retiring the sealer first if `first_key` wraps below the active part's
     /// `active_last_key` and retiring after send if `roll_target` is reached.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on cancellation, partition cap overflow,
+    /// memory pool refusal, or background Vortex sealer thread failure when
+    /// sending or retiring the partition sealer.
     fn stream_monotonic_sorted_slice(
         &mut self,
         partition: &PhysicalPartition,
@@ -521,10 +535,55 @@ impl BulkWriterState {
         Ok(())
     }
 
+    /// Buffers `slice` in `partition`'s in-memory unsorted chunk queue and
+    /// dispatches it to a concurrent sort-and-seal worker once the buffered
+    /// bytes reach `unsorted_chunk_budget`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] when cloning the partition's [`SortKeySpec`]
+    /// for a worker fails or when [`Self::dispatch_unsorted_chunk`] fails.
+    fn buffer_unsorted_slice(
+        &mut self,
+        partition: &PhysicalPartition,
+        slice: ReservedBatch,
+        roll_target: u64,
+    ) -> Result<(), BulkIngestError> {
+        let maybe_dispatch = {
+            let state = self
+                .sorted_partitions
+                .get_mut(partition)
+                .expect("sorted partition state exists");
+            let bytes = slice.reserved_bytes();
+            state.unsorted_chunks.push(slice);
+            state.unsorted_bytes = state.unsorted_bytes.saturating_add(bytes);
+            if state.unsorted_bytes >= state.unsorted_chunk_budget {
+                let chunks = std::mem::take(&mut state.unsorted_chunks);
+                state.unsorted_bytes = 0;
+                let worker_spec = state.spec.clone_for_worker()?;
+                Some((Arc::clone(&state.schema), worker_spec, chunks))
+            } else {
+                None
+            }
+        };
+        if let Some((schema, worker_spec, chunks)) = maybe_dispatch {
+            self.dispatch_unsorted_chunk(partition, schema, worker_spec, chunks, roll_target)?;
+        }
+        Ok(())
+    }
+
     /// Verifies cluster-key order on `slice` for a sorted table and routes it
-    /// directly into streaming sorted Vortex parts (for monotonic and
-    /// single-wraparound batches) or into the partition's in-memory unsorted
-    /// chunk buffer (for genuinely unsorted batches).
+    /// directly into streaming sorted Vortex parts (for monotonic batches and
+    /// single-wraparound batches on an already-open streaming sealer) or into
+    /// the partition's in-memory unsorted chunk buffer (for genuinely unsorted
+    /// batches and cold-start single-wraparound batches).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] on partition cap overflow
+    /// or memory pool refusal, [`BulkIngestError::UnsupportedPolicy`] if sort
+    /// key compilation fails, or [`BulkIngestError`] from order inspection,
+    /// streaming sealer delivery, or unsorted-chunk worker dispatch.
     fn write_sorted_partition_slice(
         &mut self,
         partition: &PhysicalPartition,
@@ -597,53 +656,33 @@ impl BulkWriterState {
                 tail_first_key,
                 tail_last_key,
             } => {
-                let (head, tail) = slice.split_at(split_at);
-                // Flush monotonic head into current part and retire it so the
-                // wrapped monotonic tail starts cleanly in a fresh sorted part.
-                self.stream_monotonic_sorted_slice(
-                    partition,
-                    head,
-                    &head_first_key,
-                    head_last_key,
-                    roll_target,
-                    true,
-                )?;
-                self.stream_monotonic_sorted_slice(
-                    partition,
-                    tail,
-                    &tail_first_key,
-                    tail_last_key,
-                    roll_target,
-                    false,
-                )?;
+                if self.open_sealers.contains_key(partition) {
+                    let (head, tail) = slice.split_at(split_at);
+                    // Flush monotonic head into current part and retire it so the
+                    // wrapped monotonic tail starts cleanly in a fresh sorted part.
+                    self.stream_monotonic_sorted_slice(
+                        partition,
+                        head,
+                        &head_first_key,
+                        head_last_key,
+                        roll_target,
+                        true,
+                    )?;
+                    self.stream_monotonic_sorted_slice(
+                        partition,
+                        tail,
+                        &tail_first_key,
+                        tail_last_key,
+                        roll_target,
+                        false,
+                    )?;
+                } else {
+                    drop((head_first_key, head_last_key, tail_first_key, tail_last_key));
+                    self.buffer_unsorted_slice(partition, slice, roll_target)?;
+                }
             }
             BatchOrder::Unsorted => {
-                let maybe_dispatch = {
-                    let state = self
-                        .sorted_partitions
-                        .get_mut(partition)
-                        .expect("sorted partition state exists");
-                    let bytes = slice.reserved_bytes();
-                    state.unsorted_chunks.push(slice);
-                    state.unsorted_bytes = state.unsorted_bytes.saturating_add(bytes);
-                    if state.unsorted_bytes >= state.unsorted_chunk_budget {
-                        let chunks = std::mem::take(&mut state.unsorted_chunks);
-                        state.unsorted_bytes = 0;
-                        let worker_spec = state.spec.clone_for_worker()?;
-                        Some((Arc::clone(&state.schema), worker_spec, chunks))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((schema, worker_spec, chunks)) = maybe_dispatch {
-                    self.dispatch_unsorted_chunk(
-                        partition,
-                        schema,
-                        worker_spec,
-                        chunks,
-                        roll_target,
-                    )?;
-                }
+                self.buffer_unsorted_slice(partition, slice, roll_target)?;
             }
         }
         Ok(())
@@ -854,6 +893,14 @@ impl BulkWriterState {
 }
 
 impl Drop for BulkWriterState {
+    /// Settles every in-flight background worker before releasing writer state.
+    ///
+    /// Clears buffered unsorted partition chunks first, cancels and joins any
+    /// active unsorted-chunk sort workers, and then signals `params.cancel`,
+    /// closes every open [`StreamingSealer`] channel, and joins all streaming
+    /// and retired sealer threads so no background worker outlives
+    /// `BulkWriterState`, continues uploading, or retains [`MemoryPool`]
+    /// reservations after drop.
     fn drop(&mut self) {
         self.sorted_partitions.clear();
         if self.sort_workers.len() > 0 {
@@ -1493,6 +1540,77 @@ mod tests {
         let mut decoded = decode_and_verify_sorted_parts(dir.path(), &output, 1);
         decoded.sort_unstable();
         assert_eq!(decoded, expected);
+    }
+
+    /// A cold-start `SingleWraparound` batch (such as a 2-row `[40, 30]`
+    /// partition with no open streaming sealer) routes into the in-memory
+    /// unsorted buffer and emits ONE sorted Vortex file rather than splitting
+    /// into 1-row stub parts.
+    #[test]
+    fn cold_start_single_wraparound_routes_to_unsorted_buffer_for_single_part() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        );
+        let pool = crate::resources::bounded_memory_pool(64 << 20);
+        let definition = sorted_test_table_definition();
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.sorted_parts".to_owned(),
+            table_location: format!("{warehouse}/tables/cold_wraparound"),
+            warehouse_prefix: warehouse,
+            definition,
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 512 << 20,
+            max_open_partitions: 8,
+            objects: store,
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
+            effective_cpu: 4,
+        };
+
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            user_schema,
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![40, 30])),
+                Arc::new(arrow::array::StringArray::from(vec!["row-40", "row-30"])),
+            ],
+        )
+        .expect("build 2-row wraparound batch");
+        let reserved = ReservedBatch::try_new(batch, &pool, "test-cold-wrap").expect("reserve");
+
+        let (tx, rx) = mpsc::channel(2);
+        tx.blocking_send(reserved).expect("send");
+        drop(tx);
+
+        let output = run_bulk_writer(rx, params).expect("cold-start wraparound load succeeds");
+        assert_eq!(output.rows_loaded, 2);
+        assert_eq!(
+            output.data_files.len(),
+            1,
+            "cold-start SingleWraparound must sort into one Vortex file instead of two 1-row stubs"
+        );
+        assert_eq!(pool.reserved(), 0, "pool.reserved() must return to 0");
+
+        let decoded = decode_and_verify_sorted_parts(dir.path(), &output, 1);
+        assert_eq!(decoded, vec![30, 40]);
     }
 
     /// Option A (c): Unsorted load sorts admitted chunks in memory into

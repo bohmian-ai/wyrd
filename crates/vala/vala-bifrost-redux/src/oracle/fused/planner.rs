@@ -1140,10 +1140,20 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
                 (spm.input(), false)
             };
             let mut inner_map: Option<Vec<usize>> = None;
-            for _ in 0..3 {
+            let mut inner_fetch: Option<usize> = spm.fetch();
+            let fold_fetch = |acc: Option<usize>, next: Option<usize>| -> Option<usize> {
+                match (acc, next) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            };
+            loop {
                 if crossed
                     && let Some(inner_spm) = spm_input.downcast_ref::<SortPreservingMergeExec>()
                 {
+                    inner_fetch = fold_fetch(inner_fetch, inner_spm.fetch());
                     spm_input = inner_spm.input();
                 } else if inner_map.is_none()
                     && let Some(p) = spm_input.downcast_ref::<ProjectionExec>()
@@ -1151,7 +1161,14 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
                     inner_map = Some(extract_simple_column_projection(p)?);
                     spm_input = p.input();
                 } else if let Some(glim) = spm_input.downcast_ref::<GlobalLimitExec>() {
+                    if glim.skip() != 0 {
+                        return None;
+                    }
+                    inner_fetch = fold_fetch(inner_fetch, glim.fetch());
                     spm_input = glim.input();
+                } else if let Some(llim) = spm_input.downcast_ref::<LocalLimitExec>() {
+                    inner_fetch = fold_fetch(inner_fetch, Some(llim.fetch()));
+                    spm_input = llim.input();
                 } else {
                     break;
                 }
@@ -1175,12 +1192,7 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
                     return None;
                 }
             }
-            let effective_fetch = match (spm.fetch(), sort.fetch()) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
+            let effective_fetch = fold_fetch(inner_fetch, sort.fetch());
             (
                 sort.expr().clone(),
                 effective_fetch,

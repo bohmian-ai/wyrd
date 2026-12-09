@@ -457,7 +457,7 @@ impl GermanStr {
 
 /// 16-byte [`GermanStr`] paired with its precomputed 64-bit hash (24 bytes total).
 ///
-/// Used as the [`super::count_distinct::GroupKey`] and [`super::count_distinct::DistinctValue`]
+/// Used as the [`super::key_layout::GroupKey`] and [`super::count_distinct::DistinctValue`]
 /// for variable-length strings so Phase 2 sub-bucket scatter and Phase 2 hash-table
 /// probes never re-read `VarBinViewArray` bytes or re-run `hash_bytes_aesni`.
 #[derive(Clone, Copy, Debug)]
@@ -1160,7 +1160,9 @@ enum CompressedDictMode {
 /// Cancellable single-flight condition-variable gate shared by workers
 /// preparing the same dictionary key.
 struct DecodedFlightGate {
+    /// Set to `true` once the single-flight leader finishes (or unwinds).
     done: Mutex<bool>,
+    /// Condition variable signaled when `done` flips to `true`.
     cv: Condvar,
 }
 
@@ -1537,9 +1539,13 @@ impl SharedBorrowedDictRegistry {
             return Ok(None);
         }
         loop {
+            /// Single-flight coordination outcome for compressed dictionary registration.
             enum FlightRole {
+                /// Registry already resolved this key or compressed mode is disabled or mixed.
                 Existing(Option<(u32, Arc<CompressedOnPairDict>)>),
+                /// Another worker is currently building this key; wait on its gate.
                 Wait(Arc<DecodedFlightGate>),
+                /// This caller owns building and registering the key and must signal the gate.
                 Lead(Arc<DecodedFlightGate>),
             }
             let role = {
@@ -1706,9 +1712,13 @@ impl SharedBorrowedDictRegistry {
     ) -> DataFusionResult<(u32, Arc<CachedDecodedVarBinView>)> {
         let mut decode = Some(decode);
         loop {
+            /// Single-flight coordination outcome for decoded dictionary registration.
             enum FlightRole {
+                /// Registry already holds a decoded dictionary for this source array.
                 Hit(u32, Arc<CachedDecodedVarBinView>),
+                /// Another worker is currently decoding this key; wait on its gate.
                 Wait(Arc<DecodedFlightGate>),
+                /// This caller owns decoding and registering the key and must signal the gate.
                 Lead(Arc<DecodedFlightGate>),
             }
             let role = {
@@ -1779,7 +1789,7 @@ impl SharedBorrowedDictRegistry {
     /// [`VortexArrayRef::ptr_eq`] among [`BorrowedDict::Decoded`] slots only)
     /// and returns `(dict_slot, registered_values)`.
     ///
-    /// When `values` is already charged against [`OracleMetadataResources`] via
+    /// When `values` is already charged against [`crate::resources::OracleMetadataResources`] via
     /// [`DecodedOnPairCache`] (`values.is_cache_charged()`), skips charging the
     /// query [`MemoryPool`] so the allocation is accounted once across its full
     /// lifetime without double-charging.

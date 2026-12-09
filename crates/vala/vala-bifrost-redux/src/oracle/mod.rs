@@ -4387,7 +4387,7 @@ fn execution_topology(
 /// The scope is built from the *catalog identity*, never from SQL text: the
 /// flattened internal namespace `bifrost.<schema>` is split back into the logical
 /// catalog and schema a grant names, and the object identity is the registered
-/// [`TableUid`](crate::catalog::TableUid) the catalog resolved. An alias, a view
+/// [`TableUid`] the catalog resolved. An alias, a view
 /// expansion, or a second spelling of the same table therefore cannot present a
 /// different object to the checker.
 ///
@@ -5101,7 +5101,7 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
 }
 /// Stages the read decision, binds the attempt cancellation token and execution
 /// memory pool onto every embedded Vortex scan leaf, and publishes the query's
-/// [`OracleExecutionBindings`] into `retained.config`.
+/// [`bindings::OracleExecutionBindings`] into `retained.config`.
 ///
 /// Shared by [`Oracle::audit_and_bind`] and DB-free unit tests so both exercise
 /// the exact production leader audit-and-bind sequence without requiring a live

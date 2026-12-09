@@ -5948,7 +5948,6 @@ mod tests {
             AggregateExec, AggregateMode, PhysicalGroupBy,
         };
         use datafusion::physical_plan::empty::EmptyExec;
-        use datafusion::physical_plan::filter::FilterExec;
         use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
         use datafusion::physical_plan::{DisplayAs, DisplayFormatType, PlanProperties};
         use datafusion_distributed::DistributedExec;
@@ -6016,6 +6015,9 @@ mod tests {
             mode: ControlledMode,
             /// Signals once `execute` has started on a CPU lane.
             started: Arc<tokio::sync::Notify>,
+            /// Signals once the first batch has been handed off to the downstream
+            /// consumer stream without requiring the full stream to drain.
+            first_ready: Arc<tokio::sync::Notify>,
             /// Signals once all batches have been yielded to the caller stream.
             produced: Arc<tokio::sync::Notify>,
         }
@@ -6083,6 +6085,7 @@ mod tests {
             ) -> datafusion::error::Result<SendableRecordBatchStream> {
                 self.started.notify_one();
                 let schema = Arc::clone(&self.schema);
+                let first_ready = Arc::clone(&self.first_ready);
                 let produced = Arc::clone(&self.produced);
                 match self.mode {
                     ControlledMode::Batches(count) => {
@@ -6095,6 +6098,9 @@ mod tests {
                                     vec![Arc::new(Int64Array::from(vec![value])) as ArrayRef],
                                 )?;
                                 yield Ok(batch);
+                                if idx == 0 {
+                                    first_ready.notify_one();
+                                }
                             }
                             produced.notify_one();
                         };
@@ -6126,6 +6132,10 @@ mod tests {
         }
 
         /// Holds every CPU lane in `lanes` until the returned leases drop.
+        ///
+        /// # Panics
+        ///
+        /// Panics if any CPU lane remains free after acquiring `total_lanes` leases.
         async fn hold_all_lanes(
             lanes: &wyrd_runtime::resources::CpuLanes,
             workloads: &wyrd_runtime::resources::WorkloadManager,
@@ -6291,12 +6301,14 @@ mod tests {
         //    must bypass `laned_batches` and return its exact batch + EOS even
         //    while all CPU lanes are held.
         let started1 = Arc::new(tokio::sync::Notify::new());
+        let first_ready1 = Arc::new(tokio::sync::Notify::new());
         let produced1 = Arc::new(tokio::sync::Notify::new());
         let probe1: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
             schema: Arc::clone(&schema),
             props: Arc::clone(&props),
             mode: ControlledMode::Batches(1),
             started: Arc::clone(&started1),
+            first_ready: Arc::clone(&first_ready1),
             produced: Arc::clone(&produced1),
         });
         let scalar_agg: Arc<dyn ExecutionPlan> = Arc::new(
@@ -6342,21 +6354,24 @@ mod tests {
         drop(admitted1);
         assert_eq!(handle.worker().live().expect("live").graphs, 0);
 
-        // 2. Multibatch DistributedExec (`analyze = false`): must stay laned.
+        // 2. Multibatch DistributedExec (`analyze = false`): must stay laned
+        //    and deliver two distinct output batches followed by EOS without
+        //    coalescing them into one frame.
         let started2 = Arc::new(tokio::sync::Notify::new());
+        let first_ready2 = Arc::new(tokio::sync::Notify::new());
         let produced2 = Arc::new(tokio::sync::Notify::new());
         let probe2: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
             schema: Arc::clone(&schema),
             props: Arc::clone(&props),
             mode: ControlledMode::Batches(2),
             started: Arc::clone(&started2),
+            first_ready: Arc::clone(&first_ready2),
             produced: Arc::clone(&produced2),
         });
-        let filter2: Arc<dyn ExecutionPlan> =
-            Arc::new(FilterExec::try_new(lit(true), probe2).expect("filter"));
-        let dist_multi: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(filter2));
+        let dist_multi: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(probe2));
         let (mut exec2, admitted2) = start_analytical(dist_multi, false).await;
-        produced2.notified().await;
+        assert_eq!(exec2.query_class, QueryClass::Analytical);
+        first_ready2.notified().await;
         tokio::task::yield_now().await;
         let held2 = hold_all_lanes(&lanes, resources.workloads(), total_lanes).await;
         assert!(
@@ -6366,7 +6381,7 @@ mod tests {
             "multibatch DistributedExec must stay laned per batch"
         );
         drop(held2);
-        let mut multi_rows = Vec::new();
+        let mut distinct_batches = Vec::new();
         while let Some(item) = exec2.batches.next().await {
             let batch = item.expect("multibatch succeeds");
             let col = batch
@@ -6374,21 +6389,32 @@ mod tests {
                 .as_any()
                 .downcast_ref::<Int64Array>()
                 .expect("int64");
-            multi_rows.extend(col.iter().flatten());
+            distinct_batches.push(col.iter().flatten().collect::<Vec<_>>());
         }
-        assert_eq!(multi_rows, vec![1, 2]);
+        assert_eq!(
+            distinct_batches,
+            vec![vec![1], vec![2]],
+            "multibatch DistributedExec must yield two distinct output batches before EOS"
+        );
+        assert!(
+            exec2.batches.next().await.is_none(),
+            "multibatch DistributedExec must stay at EOS after yielding both batches"
+        );
         drop(exec2);
         drop(admitted2);
         assert_eq!(lanes.free(), total_lanes);
+        assert_eq!(handle.worker().live().expect("live").graphs, 0);
 
         // 3. `EXPLAIN ANALYZE` on single-batch DistributedExec: must stay laned.
         let started3 = Arc::new(tokio::sync::Notify::new());
+        let first_ready3 = Arc::new(tokio::sync::Notify::new());
         let produced3 = Arc::new(tokio::sync::Notify::new());
         let probe3: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
             schema: Arc::clone(&schema),
             props: Arc::clone(&props),
             mode: ControlledMode::Batches(1),
             started: Arc::clone(&started3),
+            first_ready: Arc::clone(&first_ready3),
             produced: Arc::clone(&produced3),
         });
         let scalar_agg3: Arc<dyn ExecutionPlan> = Arc::new(
@@ -6420,12 +6446,14 @@ mod tests {
         // 4. Error control: tenant refusal inside DistributedExec audits once
         //    and settles all resources cleanly.
         let started4 = Arc::new(tokio::sync::Notify::new());
+        let first_ready4 = Arc::new(tokio::sync::Notify::new());
         let produced4 = Arc::new(tokio::sync::Notify::new());
         let err_probe: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
             schema: Arc::clone(&schema),
             props: Arc::clone(&props),
             mode: ControlledMode::TenantError,
             started: Arc::clone(&started4),
+            first_ready: Arc::clone(&first_ready4),
             produced: Arc::clone(&produced4),
         });
         let dist_err: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(err_probe));
@@ -6457,12 +6485,14 @@ mod tests {
         // 5. Cancellation control: cancelling and dropping a pending
         //    DistributedExec stream releases lanes and graph ownership cleanly.
         let started5 = Arc::new(tokio::sync::Notify::new());
+        let first_ready5 = Arc::new(tokio::sync::Notify::new());
         let produced5 = Arc::new(tokio::sync::Notify::new());
         let pending_probe: Arc<dyn ExecutionPlan> = Arc::new(ControlledExec {
             schema,
             props,
             mode: ControlledMode::Pending,
             started: Arc::clone(&started5),
+            first_ready: Arc::clone(&first_ready5),
             produced: Arc::clone(&produced5),
         });
         let dist_pending: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(pending_probe));

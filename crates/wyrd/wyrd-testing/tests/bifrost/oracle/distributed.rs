@@ -32,7 +32,8 @@ use wyrd_runtime::permission::PermissionSet;
 use wyrd_runtime::{Permission, Principal, PrincipalKind};
 use wyrd_server::config::ServerTarget;
 use wyrd_server::oracle::{
-    ScribeFragmentFault, arm_scribe_fragment_fault_for_test, arm_tail_listing_stale_for_test,
+    ScribeFragmentFault, ScribeFragmentFaultGate, arm_gated_scribe_fragment_fault_for_test,
+    arm_scribe_fragment_fault_for_test, arm_tail_listing_stale_for_test,
     arm_tail_listing_stall_for_test,
 };
 use wyrd_spec::DataTenantId;
@@ -2581,6 +2582,8 @@ async fn limit_stops_unneeded_live_fragment_without_footer() -> Result<(), Journ
 pub(crate) struct ObservedQuery {
     /// Ids the client received before the stream ended.
     pub(crate) ids: Vec<i64>,
+    /// Whether the SDK query stream opened before any failure was observed.
+    pub(crate) stream_opened: bool,
     /// Whether the client raised an error instead of ending cleanly.
     pub(crate) rejected: bool,
     /// Terminal outcome, `Failed` for an early typed refusal.
@@ -2624,11 +2627,12 @@ async fn observe_query_within(
             deadline_ms,
         })
         .await;
-    let mut stream = match opened {
+    let stream = match opened {
         Ok(stream) => stream,
         Err(BifrostClientError::Transport(WyrdError::Vala { .. })) => {
             return Ok(ObservedQuery {
                 ids: Vec::new(),
+                stream_opened: false,
                 rejected: true,
                 outcome: QueryTerminalOutcome::Failed,
                 warnings: Vec::new(),
@@ -2636,6 +2640,19 @@ async fn observe_query_within(
         }
         Err(other) => return Err(other.into()),
     };
+    observe_opened_stream(stream).await
+}
+
+/// Drains an already-opened SDK query stream to its terminal frame and records
+/// what the client observed.
+///
+/// # Errors
+///
+/// Returns Arrow or client errors that carry no terminal, and an error when a
+/// cleanly ended stream has no terminal frame.
+async fn observe_opened_stream(
+    mut stream: wyrd_client::bifrost::QueryResultStream,
+) -> Result<ObservedQuery, JourneyError> {
     let mut ids = Vec::new();
     let mut rejected = false;
     loop {
@@ -2658,6 +2675,7 @@ async fn observe_query_within(
     let terminal = stream.terminal().ok_or("query terminal missing")?;
     Ok(ObservedQuery {
         ids,
+        stream_opened: true,
         rejected,
         outcome: terminal.outcome,
         warnings: terminal.warnings.clone(),
@@ -2693,12 +2711,48 @@ fn expect_degraded(case: &str, observed: &ObservedQuery) -> Result<(), JourneyEr
 pub(crate) fn expect_failed(case: &str, observed: &ObservedQuery) -> Result<(), JourneyError> {
     if observed.outcome != QueryTerminalOutcome::Failed || !observed.rejected {
         return Err(format!(
-            "{case}: expected a rejected Failed query, saw {:?} rejected={} {:?}",
-            observed.outcome, observed.rejected, observed.ids
+            "{case}: expected a rejected Failed query, saw {:?} rejected={} stream_opened={} {:?}",
+            observed.outcome, observed.rejected, observed.stream_opened, observed.ids
         )
         .into());
     }
     Ok(())
+}
+
+/// Requires an already-opened SDK stream to end with a rejected `Failed`
+/// terminal frame rather than a pre-stream HTTP rejection.
+///
+/// # Errors
+///
+/// Returns an error naming `case` when the stream never opened, did not end
+/// with `QueryTerminalOutcome::Failed`, or was accepted without client
+/// rejection.
+fn expect_stream_failed(case: &str, observed: &ObservedQuery) -> Result<(), JourneyError> {
+    if !observed.stream_opened
+        || observed.outcome != QueryTerminalOutcome::Failed
+        || !observed.rejected
+    {
+        return Err(format!(
+            "{case}: expected an opened stream rejected with Failed terminal, saw {:?} rejected={} stream_opened={} {:?}",
+            observed.outcome, observed.rejected, observed.stream_opened, observed.ids
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Releases a [`ScribeFragmentFaultGate`] on drop so early test errors never
+/// leave a server task parked on the gate.
+struct FaultGateGuard {
+    /// Gated fault released on drop if not released explicitly first.
+    gate: Arc<ScribeFragmentFaultGate>,
+}
+
+impl Drop for FaultGateGuard {
+    /// Releases the guarded fault gate.
+    fn drop(&mut self) {
+        self.gate.release();
+    }
 }
 
 /// Collects every Vortex object under `root` whose path names `table`.
@@ -2845,9 +2899,13 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
             expect_failed(case, &observe_query(&reader, &sql).await?)?;
         }
 
-        // Two-sibling live capture + peer failure: both node 0 and node 2 hold
-        // live rows, both are captured on open, and when one peer fails its
-        // fragment, the query fails and both sibling captures release cleanly.
+        // Two-sibling live capture + peer failure: in the SAME mixed TLS query
+        // attempt, allow node 0 to acquire a real capture, hold node 2 right
+        // before its selected failure on a node-targeted gate, positively
+        // observe node 0's retained capture while node 2 is held, release the
+        // failure only after that observation, check the opened SDK stream's
+        // actual `Failed` terminal, and wait for both sibling captures to
+        // release.
         let sibling_table = unique_table("oracle_live_sibling_faults");
         let sibling_fqn = format!("bifrost.bifrost.{sibling_table}");
         let node0 = cluster.server(0).ok_or("missing node 0")?;
@@ -2882,24 +2940,20 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
                 .tail_service()
                 .retained_captures_for_test())
         };
-        let sibling_stream_sql = format!("SELECT id FROM {sibling_fqn}");
-        let paused_sibling = open_paused_live_query(
-            &wyrd_client::Bifrost::query_only(&reader),
-            &sibling_stream_sql,
-            "two-sibling captured observation",
-        )
-        .await?;
-        let captured_total = retained_on(node0)? + retained_on(node2)?;
-        if captured_total != 2 {
-            return Err(format!(
-                "two-sibling captured observation: expected 2 captured siblings, saw {captured_total}"
-            )
-            .into());
-        }
-        drop(paused_sibling);
-        vala_bifrost_redux::scribe::tail_rpc::scribe_live_production_pause_for_test().release();
-        await_live_released(&cluster, "two-sibling paused stream drop").await?;
+        await_live_released(&cluster, "two-sibling baseline").await?;
+        tokio::time::timeout(LIVE_SETTLE_TIMEOUT, async {
+            loop {
+                if retained_on(node0)? == 0 && retained_on(node2)? == 0 {
+                    return Ok::<_, JourneyError>(());
+                }
+                tokio::time::sleep(SETTLEMENT_INTERVAL).await;
+            }
+        })
+        .await
+        .map_err(|_| "two-sibling baseline: sibling captures were never released")??;
 
+        let sibling_stream_sql = format!("SELECT id FROM {sibling_fqn}");
+        let reader_query = wyrd_client::Bifrost::query_only(&reader);
         for (case, fault) in [
             (
                 "captured sibling before peer fragment failure",
@@ -2910,12 +2964,37 @@ async fn live_query_terminal_failure_matrix() -> Result<(), JourneyError> {
                 ScribeFragmentFault::RejectTicket,
             ),
         ] {
-            arm_scribe_fragment_fault_for_test(fault);
-            expect_failed(case, &observe_query(&reader, &sibling_sql).await?)?;
+            let gate = arm_gated_scribe_fragment_fault_for_test(node2.node_id(), fault);
+            let _gate_guard = FaultGateGuard {
+                gate: Arc::clone(&gate),
+            };
+            let stream = reader_query
+                .query(&BifrostQueryRequest {
+                    params: Vec::new(),
+                    sql: sibling_stream_sql.clone(),
+                    deadline_ms: Some(LIVE_DEADLINE_MS),
+                })
+                .await?;
+            tokio::time::timeout(LIVE_SETTLE_TIMEOUT, gate.wait_entered())
+                .await
+                .map_err(|_| {
+                    format!("{case}: target participant node 2 never reached pre-fault hold")
+                })?;
+            let sibling_captures = retained_on(node0)?;
+            let target_captures = retained_on(node2)?;
+            if sibling_captures != 1 || target_captures != 1 {
+                return Err(format!(
+                    "{case}: expected sibling capture on node 0 (=1) and target capture on node 2 (=1) in the same failing attempt, saw node0={sibling_captures} node2={target_captures}"
+                )
+                .into());
+            }
+            gate.release();
+            let observed = observe_opened_stream(stream).await?;
+            expect_stream_failed(case, &observed)?;
             await_live_released(&cluster, case).await?;
             tokio::time::timeout(LIVE_SETTLE_TIMEOUT, async {
                 loop {
-                    if retained_on(node0)? + retained_on(node2)? == 0 {
+                    if retained_on(node0)? == 0 && retained_on(node2)? == 0 {
                         return Ok::<_, JourneyError>(());
                     }
                     tokio::time::sleep(SETTLEMENT_INTERVAL).await;

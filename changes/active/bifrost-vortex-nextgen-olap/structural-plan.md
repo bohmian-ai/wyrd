@@ -1,8 +1,12 @@
 # Wyrd Bifrost + Vortex Next-Gen OLAP — Structural Plan (DataFusion + Vortex Fork)
 
-> **Status: AUTHORITATIVE SINGLE SOURCE OF TRUTH** *(supersedes [revision-plan.md](revision-plan.md) and [plan.md](plan.md), which are preserved intact for experimental provenance alongside [experiment-log.md](experiment-log.md) and [results/ledger.jsonl](results/ledger.jsonl)).*
+> **Status:** Selected roadmap. The [versioned specification](spec.md) and its
+> three task files govern Phases 3–5 once the applicable spec revision is
+> approved. Earlier gate names, per-query targets and phase companion
+> documents below are historical where they differ from the versioned packet.
+> The Phase 1–2 remediation remains mandatory. [revision-plan.md](revision-plan.md)
+> and [plan.md](plan.md) are experimental provenance.
 >
-> **Mandatory Companion Specs (MUST read & satisfy every contract before Gate 3 — no shortcuts):**
 > - **Pre-Phase 3 Blocking Remediation (Findings 1–14):** [specs/phase1-2-remediation.md](specs/phase1-2-remediation.md) — **BLOCKING BEFORE PHASE 3**
 > - **Current Phase 1–2 Execution Packet:** [complete remediation](review/phase1-2-decision-complete-remediation/phase1-2-R2-complete-remediation.md) — closes all original items and retained Codex findings, with the agreed per-statement snapshot mechanism.
 > - **Phase 3 (Prepared `1,024`-Tile Reader, Fused Engine & 43-Query Budget):** [specs/phase3-prepared-reader-and-fused-engine.md](specs/phase3-prepared-reader-and-fused-engine.md)
@@ -33,7 +37,7 @@
 | **Legacy `vortex_engine/` LOC** | `39,503` | — | Replacing behind seam | **`0 LOC` remaining** | Net `~20–30k LOC` smaller |
 
 * **Honest Acceptance vs. Forecast:** `≤ 1.39 s / ≤ 8.7 ms` (`43/43 --verify`) is an **unproven acceptance requirement, not a guaranteed forecast**. Early falsifiers — **`Q19 ≤ 0.5 ms` full-SDK**, **`Q28 ≥ 24×`**, **`Q32–Q34 ≥ 5×`** — are tested as soon as their owning phases land. Missing the intermediate `≤ 2.00 s / ≤ 14.0 ms` gate halts work for a human decision rather than allowing silent threshold drift or query-specific hacks.
-* **Multi-Tenant & L1 Parity:** `mise run verify:bifrost` PASS, `mise run benchmark:l1:bifrost-reads` **7/7 sweep over Parquet**, `mise run benchmark:l1:bifrost-writes` (50-tenant write benchmark) PASS with full tenant isolation & `MemoryPool` invariants intact.
+* **Multi-Tenant & L1 Parity:** `mise run verify:bifrost` PASS, `mise run benchmark:l1:bifrost-reads` **complete current sweep on Vortex**, `mise run benchmark:l1:bifrost-writes` (complete current sweep on Vortex) PASS with full tenant isolation & `MemoryPool` invariants intact.
 * **Scope Boundary:** Agent execution stops after Phase 5 + L1 Closeout. **`E5` (AWS `c6a.4xlarge`) is manual-only by the user — never run AWS steps.**
 
 ### Non-Negotiable Engineering & Process Rules
@@ -51,7 +55,7 @@
 
 | Item | Decision | Concrete Action |
 |---|---|---|
-| **DataFusion (`wyrd-vortex-ws/datafusion`)** | **KEEP** | Keep SQL parser, logical optimizer (including `E4a` `FoldSumConstant` + `EliminateGroupByConstant` at `95ef4d645`), `ExecutionPlan` host (`fuse_vortex_plans` seam), distributed coordinator/follower, and general fallback (joins, windows, `List` ops, unshredded `Variant`, Scribe Parquet tail). |
+| **DataFusion (`wyrd-vortex-ws/datafusion`)** | **KEEP** | Keep SQL parser, logical optimizer (including `E4a` `FoldSumConstant` + `EliminateGroupByConstant` at `95ef4d645`), `ExecutionPlan` host (`fuse_vortex_plans` seam), distributed coordinator/follower, and general fallback (joins, windows, `List` ops, unshredded `Variant`, Scribe live tail). |
 | **Vortex (`GitHub/vortex`)** | **KEEP & EXTEND (`WYRD_2026_12_0`)** | Keep `WYRD_2026_11_0` frozen for backward reads; preserve `Struct`, `List`, `Map`, `WyrdVariant` adaptive shredding, `WyrdBloom`, Iceberg field-ID adaptation, and tenant file seals. Add two-layer disk-only Zstd-3, sorted `u32` `DictLayout` per ~1M-row slice, aligned `8,192`-row granules in `65,536`-row segments, `SumV2` stats, and prepared `1,024`-tile reader. |
 | **`E1.5` Atomic Bulk Load (`bulk/`) & `RangeCache` 32-shard LRU** | **KEEP & EXTEND** | Extend `BulkIngest` with `sort_keys` + stamped Iceberg `SortOrder` (amend `architecture/bifrost-design.md:209-217`); evolve `RangeCache` into the single tenant-isolated `ImmutableFileCache` owner. |
 | **`E2-Rev4` uncommitted engine/Vortex edits** | **FROZEN REFERENCE ONLY** | Archived in `results/E2-Rev/` and `ledger.jsonl`; do not maintain as a second production engine. Keep `benchmarks/clickbench/leaderboard.py`, `mise.toml`, `AGENTS.md`, `benchmarks/AGENTS.md`, `clickbench.rs`. |
@@ -70,13 +74,8 @@
 Eliminates the warm dispatch floor and establishes the single `DataTenantId`-keyed, `MemoryPool`-bounded immutable-file cache owner (including the post-Zstd-unwrap Layer-1 segment cache required by Phase 2).
 
 1. **New `crates/vala/vala-bifrost-redux/src/storage/file_cache.rs` (`ImmutableFileCache`):**
-   - 32-shard LRU keyed strictly by `(DataTenantId, ObjectIdentity, ...)`:
-     - **Layer-1 Unwrapped Segment Cache:** Holds post-Zstd-unwrap logically-encoded Vortex segments (`BitPacked`/`FOR`/`Dict`) in RAM (~10–11 GiB budget on 32 GiB pod), fixing `storage/range_cache.rs:1880`'s `Pco`/`Zstd` cache bypass.
-     - **Prepared Footer & Granule Stats Cache:** `Arc<PreparedFileIndex>` (decoded `min/max/non_null/i128 sum/dict_code_range/exact` per `8,192`-row granule and per file).
-     - **Contiguous `FlatDict` Cache:** `Arc<FlatDict { offsets: Vec<u32>, bytes: Vec<u8>, is_sorted: bool, empty_code: Option<u32> }>` with borrower-held `MetadataReservation`.
-     - **`dict_filter_cache`:** `(DataTenantId, FileId, ColId, DictSliceId, CanonicalExprHash) -> Arc<DictEvalEntry>` (`BitVec` for infallible predicates, or `Vec<u32>` transform table). Rejects fallible expressions (`dict/reader.rs:150`).
-     - **`condition_cache`:** `(DataTenantId, FileId, CanonicalPredicateHash, VisibilityEpoch) -> Arc<ConditionEntry>` storing per-granule `None | All | Mixed(bitmap + sparse u16 list)` + `part_total()`, populated on Bloom misses too.
-   - **Memory & Concurrency Rules:** Reserve via `MemoryPool::try_grow` **before** allocation (never infallible `grow`); single-flight coalescing on concurrent misses; borrower-held reservations across LRU eviction; fallback to uncached execution on refusal.
+   - **Maintainer-Approved Architectural Override (Unified Single-Budget Cache):** Replaces the earlier 5-namespace static percentage (`60/22/8/5/5`) 32-shard `ShardedLru` split with **one unified CLOCK + `RwLock` cache** governed by **one shared byte budget** (`managed_memory_bytes / 2` in `storage/mod.rs`, `~15.5 GiB` on 32 GiB and `~31 GiB` on 64 GiB, 100% bounded by `MemoryPool`) with **zero per-shard byte walls** so `68 MiB` flat dictionaries, `30 MiB` prepared indexes, and `100 KiB` unwrapped segments share the full ceiling seamlessly. Every key remains strictly scoped by `(DataTenantId, ObjectIdentity, ...)` across all five entry classes (`UnwrappedSegment`, `PreparedFileIndex`, `FlatDict`, `DictEvalEntry`, `ConditionEntry`), and `FlatDict` caches pre-validated zero-copy `VarBinArray` views per nullability so warm hits return an `Arc` clone with zero `VortexSession::empty()`, zero `simdutf8`, and zero monotonic-offset re-validation.
+   - **Memory & Concurrency Rules:** Reserve via `MemoryPool::try_grow` **before** allocation (never infallible `grow`); single-flight coalescing on concurrent misses; borrower-held reservations across CLOCK eviction; `evict_bytes(target)` reclamation; fallback to uncached execution on refusal.
 2. **Eliminate Warm Dispatch Floor (`oracle/mod.rs`, `oracle/planner.rs`, `catalog/bifrost_catalog.rs`, `wyrd-server/src/query/service.rs`):**
    - Cache the **already-fused** physical plan inside `PhysicalPlanTemplate` (`oracle/planner.rs:218-232`) and rebind `VortexSource` in-memory via `clone_with_fresh_metrics` — eliminating `datafusion_proto` protobuf deserialization (`oracle/mod.rs:3881-3886`) and redundant `fuse_vortex_plans` (`oracle/mod.rs:3023`) on cache hits.
    - Acquire an authoritative source snapshot per statement: pinned published cut plus existing guarded Scribe captures and publication-revision validation. Use direct in-process capture for verified local participants regardless of TLS, no retained ID/timer for empty captures, and existing authenticated frozen-roster capture for remote participants. Remove cached empty-route/epoch proofs and unsafe pending-count emptiness shortcuts. Preserve cut repinning, participant fences, explicit degraded results and error/deadline behavior. See revision 2 of remediation item 11 for the selected contract; no new write barrier or stale-read policy is introduced.
@@ -152,7 +151,7 @@ Builds the clean `~9–11k LOC` safe-Rust fused engine in `crates/vala/vala-bifr
 
 1. **Delete All Legacy `vortex_engine/` Modules (`-39,503 LOC`):** Remove `crates/vala/vala-bifrost-redux/src/oracle/vortex_engine/**` completely once `oracle/fused/` passes `43/43 --verify` and performance gates (net `~20–30k LOC` smaller).
 2. **Quiet-Host 100M `dist` Evaluation:** Run back-to-back `mise run benchmark:bifrost:clickbench -- --runs 3 --verify --allow-dirty` + `leaderboard.py --compare ... --local-baseline ...`; verify intermediate (`≤ 2.00 s / ≤ 14.0 ms`) and evaluate final (`≤ 1.39 s / ≤ 8.7 ms`) gates; record in `experiment-log.md`, `results/ledger.jsonl`, and `results/Structural/`.
-3. **Full Bifrost & L1 Closeout:** `mise run verify:bifrost`, `mise run benchmark:l1:bifrost-reads` (7/7 over Parquet), `mise run benchmark:l1:bifrost-writes` (50-tenant). Stop before `E5` (AWS `c6a.4xlarge` manual-only by user).
+3. **Full Bifrost & L1 Closeout:** `mise run verify:bifrost`, `mise run benchmark:l1:bifrost-reads` (complete current sweep on Vortex), `mise run benchmark:l1:bifrost-writes` (complete current sweep on Vortex). Verify physical read/write format on the final candidate. Stop before `E5` (AWS `c6a.4xlarge` manual-only by user).
 
 ---
 

@@ -150,8 +150,8 @@ impl BifrostStorage {
         }
     }
 
-    /// Gives this owner its node-wide Parquet footer cache, a [`FooterCache`],
-    /// and its byte-range cache, a [`RangeCache`].
+    /// Gives this owner its node-wide Parquet footer cache (`FooterCache`),
+    /// byte-range cache (`RangeCache`), and unified [`ImmutableFileCache`].
     ///
     /// Called once at composition on an Oracle-serving node.
     /// `metadata_cache_bytes` and `data_cache_bytes` are ceilings, not
@@ -178,7 +178,7 @@ impl BifrostStorage {
         }
         if ranges > 0 {
             self.data_cache = Some(Arc::new(RangeCache::new(ranges, resources.clone())));
-            let immutable_limit = budget(self.policy.managed_memory_bytes() / 3)?.max(ranges);
+            let immutable_limit = budget(self.policy.managed_memory_bytes() / 2)?.max(ranges);
             let immutable_file_cache = Arc::new(ImmutableFileCache::new(
                 immutable_limit,
                 Some(resources.clone()),
@@ -419,6 +419,14 @@ mod tests {
             MAX_DECODED_ONPAIR_CACHE_BYTES,
             "32 GiB pod must reach full 4.5 GiB DecodedOnPairCache ceiling"
         );
+        assert_eq!(
+            storage_32g
+                .immutable_file_cache()
+                .expect("immutable file cache enabled")
+                .limit_bytes(),
+            usize::try_from((31 * GIB) / 2).expect("fits in usize"),
+            "32 GiB pod must size unified ImmutableFileCache to managed_memory / 2 (15.5 GiB)"
+        );
         assert!(
             storage_32g.policy().data_cache_bytes() < MAX_DECODED_ONPAIR_CACHE_BYTES as u64,
             "32 GiB default data_cache_bytes stays at 3.875 GiB"
@@ -440,6 +448,14 @@ mod tests {
             usize::try_from((8 * GIB) / 6).expect("fits in usize"),
             "smaller pods must scale DecodedOnPairCache proportionally to managed_memory / 6"
         );
+        assert_eq!(
+            storage_8g
+                .immutable_file_cache()
+                .expect("immutable file cache enabled")
+                .limit_bytes(),
+            usize::try_from((8 * GIB) / 2).expect("fits in usize"),
+            "smaller pods must scale unified ImmutableFileCache proportionally to managed_memory / 2"
+        );
 
         // Explicitly disabled data_cache_bytes disables DecodedOnPairCache too.
         let policy_disabled = BifrostStoragePolicy::resolve(
@@ -456,5 +472,6 @@ mod tests {
             .with_oracle_caches(&oracle.metadata())
             .expect("disabled oracle caches");
         assert!(storage_disabled.decoded_onpair_cache().is_none());
+        assert!(storage_disabled.immutable_file_cache().is_none());
     }
 }

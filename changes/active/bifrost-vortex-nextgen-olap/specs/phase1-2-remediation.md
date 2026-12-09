@@ -50,6 +50,7 @@ maintenance extension for approval. Crash reclamation remains a Phase 2 gate.
 - **Required Fix:**
   - Track `in_flight_bytes + resident_bytes` atomically at admission time and reconcile with actual retained size on insert (evicting or refusing if over ceiling).
   - Replace the uncancellable `Condvar` wait with a cancellation-aware wait (checking query cancellation token / async notify) so aborted queries never hang.
+- **Maintainer-Approved Architectural Override:** `ImmutableFileCache` uses **one unified single-budget CLOCK + `RwLock` cache** sized to `managed_memory_bytes / 2` in `storage/mod.rs` (zero static `%` splits, zero per-shard byte walls, full `MemoryPool` governance, two-tenant key isolation, borrower-held reservations, `evict_bytes(target)` reclamation, and zero-copy pre-validated `FlatDict` `VarBinArray` views on warm hits).
 
 ### 6. Fix merge residency calculation vs. actual open cursors
 - **Defect:** `bulk/cluster_sort.rs:579` reduces runs only when max interval overlap exceeds fan-in, yet `cluster_sort.rs:804` eagerly opens and decodes an initial block for **every** run intersecting a shard (even depth-1 disjoint runs). `cluster_sort.rs:359` also forces `fan_in >= 2` even when 2 blocks exceed budget.

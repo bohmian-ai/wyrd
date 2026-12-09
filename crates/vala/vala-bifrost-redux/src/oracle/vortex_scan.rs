@@ -2980,7 +2980,10 @@ fn build_prepared_file_index_with_schema(
                     let Some(partial) = stat.partial() else {
                         return (false, false);
                     };
-                    let Some(st) = partial.as_struct_opt() else {
+                    if partial.is_null() {
+                        return (false, false);
+                    }
+                    let Some(st) = partial.as_struct_opt().filter(|s| !s.is_null()) else {
                         return (false, false);
                     };
                     let truncated = st
@@ -3087,7 +3090,9 @@ fn build_prepared_file_index_with_schema(
                             continue;
                         }
                         if let Some(partial) = stat.partial()
-                            && let Some(struct_scalar) = partial.as_struct_opt()
+                            && !partial.is_null()
+                            && let Some(struct_scalar) =
+                                partial.as_struct_opt().filter(|s| !s.is_null())
                         {
                             let overflow_flag = struct_scalar
                                 .field_by_idx(1)
@@ -3744,7 +3749,9 @@ pub(crate) async fn build_prepared_file_index_from_file(
             if let Some(i) = sum_col
                 && let Ok(s) = stats.unmasked_field(i).execute_scalar(z, &mut exec)
             {
-                if let Some(st) = s.as_struct_opt() {
+                if !s.is_null()
+                    && let Some(st) = s.as_struct_opt().filter(|st| !st.is_null())
+                {
                     let overflow_flag = st
                         .field_by_idx(1)
                         .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
@@ -5846,6 +5853,8 @@ pub(crate) mod tests {
             field_with_id("category", DataType::Utf8, false, 404),
             field_with_id("long_note", DataType::Utf8, true, 505),
             field_with_id("exact_64", DataType::Utf8, true, 606),
+            field_with_id("all_null_note", DataType::Utf8, true, 707),
+            field_with_id("all_null_int", DataType::Int64, true, 808),
         ]));
         let n_i64 = i64::try_from(n).expect("n fits i64");
         let ts: Vec<i64> = (0..n_i64).map(|i| 1_700_000_000_000_000 + i).collect();
@@ -5892,6 +5901,8 @@ pub(crate) mod tests {
         let expected_exact_nulls =
             u32::try_from(exact_64_vals.iter().filter(|v| v.is_none()).count())
                 .expect("nulls fit u32");
+        let all_null_notes: Vec<Option<String>> = vec![None; n];
+        let all_null_ints: Vec<Option<i64>> = vec![None; n];
 
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -5902,6 +5913,8 @@ pub(crate) mod tests {
                 Arc::new(StringArray::from(categories)),
                 Arc::new(StringArray::from(long_notes)),
                 Arc::new(StringArray::from(exact_64_vals)),
+                Arc::new(StringArray::from(all_null_notes)),
+                Arc::new(Int64Array::from(all_null_ints)),
             ],
         )
         .expect("build s5 batch");
@@ -5933,10 +5946,10 @@ pub(crate) mod tests {
             build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
         assert_eq!(index.row_count, n as u64);
         assert_eq!(index.granule_rows, 8_192);
-        assert_eq!(index.columns.len(), 6);
+        assert_eq!(index.columns.len(), 8);
         assert_eq!(
             index.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(),
-            vec![101, 202, 303, 404, 505, 606],
+            vec![101, 202, 303, 404, 505, 606, 707, 808],
             "PreparedFileIndex must map stable Iceberg field IDs"
         );
 
@@ -6004,6 +6017,26 @@ pub(crate) mod tests {
             exact_col.file_stats.exact,
             "non-truncated 64-byte UTF-8 control must remain exact = true"
         );
+        // All-null UTF-8 column (field 707): null partial struct must not panic.
+        let all_null_note_col = &index.columns[6];
+        assert!(all_null_note_col.file_stats.min.is_none());
+        assert!(all_null_note_col.file_stats.max.is_none());
+        assert_eq!(
+            all_null_note_col.file_stats.null_count,
+            Some(u32::try_from(n).expect("n fits u32")),
+            "all-null UTF-8 column must retain exact null_count"
+        );
+        // All-null Int64 column (field 808): null partial/zone sum struct must not panic.
+        let all_null_int_col = &index.columns[7];
+        assert!(all_null_int_col.file_stats.min.is_none());
+        assert!(all_null_int_col.file_stats.max.is_none());
+        assert_eq!(
+            all_null_int_col.file_stats.null_count,
+            Some(u32::try_from(n).expect("n fits u32")),
+            "all-null Int64 column must retain exact null_count"
+        );
+        assert!(all_null_int_col.file_stats.sum_i128.is_none());
+        assert!(!all_null_int_col.file_stats.sum_overflow);
 
         // R3 FIND-R12-07 Case 2: real flat-then-dictionary file with partial final
         // granule and projected/reordered fields read through the real opener path.

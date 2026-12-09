@@ -1349,7 +1349,7 @@ pub(super) fn hot_file_scan(
         schema,
         time_column,
         options,
-        (max_partitions, None, None),
+        (max_partitions, None, None, None),
     )
 }
 
@@ -1372,10 +1372,11 @@ fn hot_file_scan_with_statistics(
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
-    (max_partitions, exact_statistics, cached_snapshot): (
+    (max_partitions, exact_statistics, cached_snapshot, tenant): (
         Option<usize>,
         Option<Statistics>,
         Option<&crate::catalog::CachedPinnedSnapshot>,
+        Option<DataTenantId>,
     ),
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     #[cfg(feature = "test-support")]
@@ -1390,23 +1391,53 @@ fn hot_file_scan_with_statistics(
         .into_iter()
         .map(|file| {
             let statistics = file.statistics(schema, time_column);
-            let sort_evidence = cached_snapshot
-                .and_then(|snap| snap.sort_order_for_file(&file.location))
-                .map(|order| {
-                    Arc::new(
-                        super::fused::top_k_scan::PartSortEvidence::from_iceberg_sort_order(
-                            order, None,
-                        ),
-                    )
-                });
+            let size = u64::try_from(file.size_bytes).unwrap_or(u64::MAX);
             let path = match objects {
                 HotObjects::Warehouse(store) => store
                     .relativize(&file.location)
                     .map_err(|error| DataFusionError::External(Box::new(error)))?,
-                HotObjects::Staged(_) => file.location,
+                HotObjects::Staged(_) => file.location.clone(),
             };
-            let mut partitioned =
-                PartitionedFile::new(path, u64::try_from(file.size_bytes).unwrap_or(u64::MAX));
+            let prepared_index = match (objects, tenant) {
+                (HotObjects::Warehouse(store), Some(tenant)) => store
+                    .storage()
+                    .metadata_cache()
+                    .and_then(|cache| {
+                        super::vortex_scan::try_get_cached_vortex_file(cache, &path, tenant, size)
+                    })
+                    .and_then(|cached| {
+                        cached
+                            .prepared_index()
+                            .map(|entry| Arc::new(entry.value().clone()))
+                    })
+                    .or_else(|| {
+                        store
+                            .storage()
+                            .immutable_file_cache()
+                            .and_then(|fc| {
+                                fc.get_prepared_index(
+                                    &crate::storage::file_cache::PreparedIndexKey {
+                                        tenant_id: tenant,
+                                        object:
+                                            crate::storage::file_cache::ObjectIdentity::from_path(
+                                                &path, None,
+                                            ),
+                                    },
+                                )
+                            })
+                            .map(|entry| Arc::new(entry.value().clone()))
+                    }),
+                _ => None,
+            };
+            let sort_evidence = cached_snapshot
+                .and_then(|snap| snap.sort_order_for_file(&file.location))
+                .map(|order| {
+                    super::fused::top_k_scan::PartSortEvidence::from_iceberg_sort_order(
+                        order,
+                        prepared_index,
+                    )
+                });
+            let mut partitioned = PartitionedFile::new(path, size);
             if let Some(statistics) = statistics {
                 partitioned = partitioned.with_statistics(Arc::new(statistics));
             }
@@ -2999,6 +3030,7 @@ impl OracleTableProvider {
                 max_partitions,
                 exact_statistics,
                 self.cached_snapshot.as_deref(),
+                Some(self.context.data_tenant_id),
             ),
         )
     }

@@ -41,6 +41,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
+use datafusion_distributed::NetworkBoundaryExt as _;
 use vortex_datafusion::VortexSource;
 
 use super::admission::{
@@ -87,13 +88,15 @@ fn rewrite_fused_plans(
     node: Arc<dyn ExecutionPlan>,
     preserve_metric_topology: bool,
 ) -> Arc<dyn ExecutionPlan> {
+    // Journey 3.6a: ordered row Top-K with late payload gather (supported on
+    // both local plans and distributed workers via `metric_topology_child`).
+    if let Some(rewritten) = try_fuse_ordered_top_k_scan(&node, preserve_metric_topology) {
+        return rewritten;
+    }
+
     if !preserve_metric_topology {
         // Journey 3.5: restricted two-pass grouped Top-K (or explicit decline marker).
         if let Some(rewritten) = try_fuse_two_pass_top_k(&node) {
-            return rewritten;
-        }
-        // Journey 3.6a: ordered row Top-K with late payload gather.
-        if let Some(rewritten) = try_fuse_ordered_top_k_scan(&node) {
             return rewritten;
         }
         // Journey 3.6b: unordered grouped LIMIT K completion.
@@ -1188,6 +1191,17 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
     })
 }
 
+/// Returns `true` when `plan` passes through a `datafusion-distributed`
+/// `NetworkBoundary` (split-worker distributed stage boundary).
+fn passes_through_network_boundary(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.is_network_boundary() {
+        return true;
+    }
+    plan.children()
+        .into_iter()
+        .any(passes_through_network_boundary)
+}
+
 /// Attempts to fuse an eligible multi-column grouped Top-K subtree into
 /// [`FusedTwoPassTopKExec`], or wraps a declined grouped Top-K subtree in
 /// [`TwoPassDeclinedMarkerExec`] when work diagnostics are enabled.
@@ -1226,26 +1240,6 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         return None;
     }
 
-    // Verify this aggregate sits over a Vortex leaf so we never intercept
-    // non-Vortex or distributed plans.
-    let (output_mode, bottom_agg) = match outer_agg.mode() {
-        AggregateMode::Final | AggregateMode::FinalPartitioned => {
-            let child = peel_exchange(outer_agg.input());
-            let partial = child.downcast_ref::<AggregateExec>()?;
-            if *partial.mode() != AggregateMode::Partial {
-                return None;
-            }
-            (AggregateOutputMode::Final, partial)
-        }
-        AggregateMode::Single | AggregateMode::SinglePartitioned => {
-            (AggregateOutputMode::Single, outer_agg)
-        }
-        AggregateMode::Partial => (AggregateOutputMode::Partial, outer_agg),
-        AggregateMode::PartialReduce => return None,
-    };
-
-    let leaf = match_vortex_leaf(bottom_agg.input())?;
-
     // Helper closure for returning a declined marker when work diagnostics are
     // enabled, or falling through untouched otherwise.
     let decline = || -> Option<Arc<dyn ExecutionPlan>> {
@@ -1255,19 +1249,6 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
             None
         }
     };
-
-    // Check basic aggregate shape: no FILTER, no DISTINCT, no GROUPING SETS,
-    // single COUNT(*) aggregate.
-    let is_single_count_star = bottom_agg.group_expr().groups().len() <= 1
-        && bottom_agg.filter_expr().iter().all(Option::is_none)
-        && bottom_agg.aggr_expr().len() == 1
-        && !bottom_agg.aggr_expr()[0].is_distinct()
-        && bottom_agg.aggr_expr()[0].order_bys().is_empty()
-        && is_count_star_aggr(&bottom_agg.aggr_expr()[0]);
-
-    if !is_single_count_star {
-        return decline();
-    }
 
     // Resolve sort expressions back to `outer_agg` output column indices
     // (`0..group_len` = group keys, `group_len` = COUNT(*)).
@@ -1311,6 +1292,52 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         }
         _ => (0_usize, None),
     };
+
+    // Shared check: no FILTER, no DISTINCT, no GROUPING SETS, single COUNT(*) aggregate.
+    let is_single_count_star_agg = |agg: &AggregateExec| -> bool {
+        agg.group_expr().groups().len() <= 1
+            && agg.filter_expr().iter().all(Option::is_none)
+            && agg.aggr_expr().len() == 1
+            && !agg.aggr_expr()[0].is_distinct()
+            && agg.aggr_expr()[0].order_bys().is_empty()
+            && is_count_star_aggr(&agg.aggr_expr()[0])
+    };
+
+    // Verify this aggregate sits over a Vortex leaf (or over a distributed
+    // `NetworkBoundary` on the leader, where split-worker partial aggregation
+    // lacks complete-domain coverage and must explicitly decline two-pass).
+    let (output_mode, bottom_agg) = match outer_agg.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer_agg.input());
+            if let Some(partial) = child.downcast_ref::<AggregateExec>() {
+                if *partial.mode() != AggregateMode::Partial {
+                    return None;
+                }
+                (AggregateOutputMode::Final, partial)
+            } else if passes_through_network_boundary(outer_agg.input()) {
+                if is_single_count_star_agg(outer_agg)
+                    && primary_order == PrimaryOrderKind::CountStarDesc
+                    && secondary_scalar_order.is_some()
+                {
+                    return decline();
+                }
+                return None;
+            } else {
+                return None;
+            }
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => {
+            (AggregateOutputMode::Single, outer_agg)
+        }
+        AggregateMode::Partial => (AggregateOutputMode::Partial, outer_agg),
+        AggregateMode::PartialReduce => return None,
+    };
+
+    let leaf = match_vortex_leaf(bottom_agg.input())?;
+
+    if !is_single_count_star_agg(bottom_agg) {
+        return decline();
+    }
 
     let total_selected_files: usize = leaf
         .file_scan_config
@@ -1436,7 +1463,10 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
 /// Attempts to fuse an ordered row Top-K subtree (`[GlobalLimitExec]`,
 /// `[ProjectionExec]`, `SortPreservingMergeExec`, `SortExec`) over a Vortex
 /// leaf into [`VortexTopKScanExec`].
-fn try_fuse_ordered_top_k_scan(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+fn try_fuse_ordered_top_k_scan(
+    node: &Arc<dyn ExecutionPlan>,
+    preserve_metric_topology: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
     let MatchedTopKSortRoot {
         skip,
         fetch,
@@ -1484,6 +1514,14 @@ fn try_fuse_ordered_top_k_scan(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn 
         leaf.raw_schema,
         Some((out_schema, raw_out_indices)),
     )?;
+    let exec = if preserve_metric_topology {
+        let child = Arc::clone(node.children().first()?);
+        let partitions = node.properties().output_partitioning().partition_count();
+        exec.with_metric_topology_child(child)
+            .with_output_partitions(partitions)
+    } else {
+        exec
+    };
     Some(Arc::new(exec))
 }
 
@@ -1902,4 +1940,94 @@ const fn is_str_or_bin_type(dt: &DataType) -> bool {
             | DataType::BinaryView
             | DataType::LargeBinary
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::{Int64Array, RecordBatch, StringArray};
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::MemTable;
+    use datafusion::prelude::SessionContext;
+    use datafusion_distributed::NetworkCoalesceExec;
+
+    /// Proves Journey 3.5 `FIND-TASK-003-3`: a leader split-worker distributed
+    /// grouped Top-K (`SortExec(LIMIT, COUNT(*) DESC) -> AggregateExec(Final)
+    /// -> NetworkCoalesceExec`) is wrapped in `TwoPassDeclinedMarkerExec` ONLY
+    /// when `work_diagnostics_enabled()` is `true`.
+    #[tokio::test]
+    async fn distributed_split_worker_two_pass_emits_declined_marker_only_when_diagnostics_enabled()
+    {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Utf8, false),
+            Field::new("k2", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "b"])),
+                Arc::new(StringArray::from(vec!["x", "x", "y"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .expect("batch");
+        let ctx = SessionContext::new();
+        let mem = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem"));
+        ctx.register_table("t", mem).expect("register");
+
+        let baseline = ctx
+            .sql("SELECT k1, k2, COUNT(*) AS c FROM t GROUP BY k1, k2 ORDER BY c DESC, k1 ASC LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+
+        // Replace the `Partial` aggregate below `AggregateExec(Final)` with a
+        // `NetworkCoalesceExec` to mirror a real PeerCluster leader stage.
+        let distributed_leader = baseline
+            .transform_up(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                    && matches!(
+                        agg.mode(),
+                        AggregateMode::Final | AggregateMode::FinalPartitioned
+                    )
+                {
+                    let partial_stage = Arc::clone(peel_exchange(agg.input()));
+                    let net: Arc<dyn ExecutionPlan> =
+                        Arc::new(NetworkCoalesceExec::try_new(partial_stage, 2, 1).expect("net"));
+                    let replaced = node
+                        .clone()
+                        .replace_children(
+                            vec![net],
+                            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                        )
+                        .expect("replace child");
+                    return Ok(Transformed::yes(replaced));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("transform")
+            .data;
+
+        // With work diagnostics OFF, leader plan must NOT be wrapped.
+        let fused_off = fuse_vortex_plans(Arc::clone(&distributed_leader));
+        assert!(
+            fused_off
+                .downcast_ref::<TwoPassDeclinedMarkerExec>()
+                .is_none(),
+            "TwoPassDeclinedMarkerExec must not wrap when work diagnostics are disabled"
+        );
+
+        // With work diagnostics ON, leader plan MUST be wrapped.
+        let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let fused_on = fuse_vortex_plans(distributed_leader);
+        assert!(
+            fused_on
+                .downcast_ref::<TwoPassDeclinedMarkerExec>()
+                .is_some(),
+            "distributed split-worker grouped Top-K must emit TwoPassDeclinedMarkerExec when work diagnostics are enabled"
+        );
+    }
 }

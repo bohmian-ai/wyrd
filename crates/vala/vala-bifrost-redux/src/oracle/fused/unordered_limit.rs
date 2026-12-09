@@ -19,34 +19,46 @@
 //!   [`VortexScanBatch`]es (accounted against the [`MemoryPool`]) so normal
 //!   full aggregation replays them without losing or double-counting a single row.
 
+#[cfg(test)]
 use std::sync::Arc;
 
-use arrow::record_batch::RecordBatch;
+#[cfg(test)]
 use datafusion::common::hash_utils::LocalByteHasher;
+#[cfg(test)]
 use datafusion::datasource::physical_plan::FileScanConfig;
+#[cfg(test)]
 use datafusion::error::Result as DataFusionResult;
+#[cfg(test)]
 use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+#[cfg(test)]
 use datafusion::object_store::ObjectStore;
+#[cfg(test)]
 use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+#[cfg(test)]
 use futures_util::StreamExt as _;
+#[cfg(test)]
 use vortex::array::VortexSessionExecute as _;
+#[cfg(test)]
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
+#[cfg(test)]
 use super::memory::FusedReservation;
 use super::work_diagnostics_enabled;
-use crate::oracle::vortex_engine::agg_state::AccSlot;
+#[cfg(test)]
 use crate::oracle::vortex_engine::dict_eval::{
     ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
 };
+#[cfg(test)]
 use crate::oracle::vortex_engine::german_str::{
     BYTE_HASHER_SEED, GermanStr, SharedBorrowedDictRegistry, StrArena, StrStore, mix_u128,
     table_hash,
 };
+#[cfg(test)]
 use crate::oracle::vortex_engine::key_layout::{GroupKey, KeyLayout};
-use crate::oracle::vortex_engine::merge::MergeContext;
+#[cfg(test)]
 use crate::oracle::vortex_engine::morsel::MorselScheduler;
-use crate::oracle::vortex_engine::output::build_output_batches;
+#[cfg(test)]
 use crate::oracle::vortex_engine::vector::{
     DictValuesCache, WorkerScratch, peel_scan_batch, resolve_str_segment,
 };
@@ -56,6 +68,7 @@ use crate::oracle::vortex_engine::vector::{
 pub(crate) const UNORDERED_LIMIT_LOCKED_GROUPS_METRIC: &str = "unordered_limit_locked_groups";
 
 /// Maximum rows scanned by the Morsel-0 pilot before falling back to full aggregation.
+#[cfg(test)]
 const PILOT_MAX_ROWS: usize = 65_536;
 
 /// Records `locked_groups` under [`UNORDERED_LIMIT_LOCKED_GROUPS_METRIC`] on
@@ -77,6 +90,7 @@ pub(crate) fn record_unordered_limit_locked_groups(
 
 /// Generic L1-resident lookup table for fixed-width locked keys (`u32`, `u64`, `u128`),
 /// supporting single-column `NULL` side-accumulator keys via `null_slot`.
+#[cfg(test)]
 pub(crate) struct LockedFixedTable<K: GroupKey> {
     /// Probe table mapping key hash -> slot index `0..keys.len()`.
     pub(crate) table: FlatTagTable<u32>,
@@ -86,21 +100,8 @@ pub(crate) struct LockedFixedTable<K: GroupKey> {
     pub(crate) null_slot: Option<usize>,
 }
 
+#[cfg(test)]
 impl<K: GroupKey> LockedFixedTable<K> {
-    /// Looks up a non-null `key`, returning its slot index `0..K` if locked.
-    #[inline]
-    #[must_use]
-    pub(crate) fn lookup(&self, key: K) -> Option<usize> {
-        let empty_store = StrStore::new(&[], &[]);
-        let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-        let th = table_hash(key.hash_key(&empty_store, &hasher));
-        self.table
-            .find(th, |&idx| {
-                self.keys[idx as usize].is_some_and(|k| k.eq_key(key, &empty_store))
-            })
-            .map(|&idx| idx as usize)
-    }
-
     /// Inserts a non-null `key` if not already present, returning `true` when `keys.len() >= limit`.
     #[inline]
     fn insert_up_to(&mut self, key: K, limit: usize) -> bool {
@@ -140,6 +141,7 @@ impl<K: GroupKey> LockedFixedTable<K> {
 
 /// L1-resident lookup table for locked [`GermanStr`] keys backed by an owned
 /// pilot byte arena.
+#[cfg(test)]
 pub(crate) struct LockedStrTable {
     /// Probe table mapping key hash -> slot index `0..keys.len()`.
     pub(crate) table: FlatTagTable<u32>,
@@ -151,6 +153,7 @@ pub(crate) struct LockedStrTable {
     pub(crate) arena: Vec<u8>,
 }
 
+#[cfg(test)]
 impl LockedStrTable {
     /// Looks up a [`GermanStr`] key with precomputed `hash` against `worker_store`.
     #[inline]
@@ -177,9 +180,8 @@ impl LockedStrTable {
 
 /// L1-resident lookup table for locked `(u128, GermanStr)` keys with a compact
 /// fixed-key pre-filter so non-matching rows skip string resolution.
+#[cfg(test)]
 pub(crate) struct LockedFixedPlusStrTable {
-    /// Probe table mapping combined hash -> slot index `0..keys.len()`.
-    pub(crate) table: FlatTagTable<u32>,
     /// Locked `(fixed, str)` keys.
     pub(crate) keys: Vec<(u128, GermanStr)>,
     /// Precomputed combined hashes aligned with `keys`.
@@ -188,51 +190,10 @@ pub(crate) struct LockedFixedPlusStrTable {
     pub(crate) arena: Vec<u8>,
     /// Distinct locked fixed-width key words for O(1) fixed-first short-circuit.
     pub(crate) fixed_filter: Vec<u128>,
-    /// Hash table over `fixed_filter` used when `fixed_filter.len() > 64`.
-    pub(crate) fixed_table: Option<FlatTagTable<u32>>,
-}
-
-impl LockedFixedPlusStrTable {
-    /// Returns `true` when `fixed` matches at least one locked key's fixed-width
-    /// component, allowing workers to skip string resolution on non-matching rows.
-    #[inline]
-    #[must_use]
-    pub(crate) fn contains_fixed(&self, fixed: u128) -> bool {
-        if let Some(tbl) = &self.fixed_table {
-            let th = table_hash(mix_u128(fixed));
-            tbl.find(th, |&idx| self.fixed_filter[idx as usize] == fixed)
-                .is_some()
-        } else {
-            self.fixed_filter.contains(&fixed)
-        }
-    }
-
-    /// Looks up a `(u128, GermanStr)` key with precomputed `combined_hash`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn lookup(
-        &self,
-        combined_hash: u64,
-        fixed: u128,
-        s: GermanStr,
-        worker_store: &StrStore<'_>,
-    ) -> Option<usize> {
-        let locked_store = StrStore::single(&[], &self.arena);
-        let th = table_hash(combined_hash);
-        self.table
-            .find(th, |&idx| {
-                let i = idx as usize;
-                self.hashes[i] == combined_hash
-                    && self.keys[i].0 == fixed
-                    && worker_store.with_bytes(s, |wb| {
-                        locked_store.with_bytes(self.keys[i].1, |lb| wb == lb)
-                    })
-            })
-            .map(|&idx| idx as usize)
-    }
 }
 
 /// Immutable L1-resident set of `K` locked keys broadcast to all workers.
+#[cfg(test)]
 pub(crate) enum LockedKeys {
     /// Zero locked keys (`LIMIT 0` short-circuit).
     Empty,
@@ -248,6 +209,7 @@ pub(crate) enum LockedKeys {
     FixedPlusStr(LockedFixedPlusStrTable),
 }
 
+#[cfg(test)]
 impl LockedKeys {
     /// Returns the number of locked keys (`K`).
     #[inline]
@@ -262,12 +224,39 @@ impl LockedKeys {
             Self::FixedPlusStr(t) => t.keys.len(),
         }
     }
+
+    /// Estimates heap bytes retained by the locked key table and arena.
+    #[must_use]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::U32(t) => t.keys.capacity().saturating_mul(size_of::<Option<u32>>()),
+            Self::U64(t) => t.keys.capacity().saturating_mul(size_of::<Option<u64>>()),
+            Self::U128(t) => t.keys.capacity().saturating_mul(size_of::<Option<u128>>()),
+            Self::Str(t) => t
+                .keys
+                .capacity()
+                .saturating_mul(size_of::<GermanStr>())
+                .saturating_add(t.hashes.capacity().saturating_mul(size_of::<u64>()))
+                .saturating_add(t.arena.capacity()),
+            Self::FixedPlusStr(t) => t
+                .keys
+                .capacity()
+                .saturating_mul(size_of::<(u128, GermanStr)>())
+                .saturating_add(t.hashes.capacity().saturating_mul(size_of::<u64>()))
+                .saturating_add(t.arena.capacity())
+                .saturating_add(t.fixed_filter.capacity().saturating_mul(size_of::<u128>())),
+        }
+    }
 }
 
 /// Result of running the Morsel-0 unordered-LIMIT pilot.
+#[cfg(test)]
 pub(crate) struct PilotResult {
     /// Locked `K` keys if the pilot found `>= K` distinct keys (or `LIMIT 0`), else `None`.
     pub(crate) locked: Option<Arc<LockedKeys>>,
+    /// Memory reservation accounting for `locked` (released when the result drops).
+    pub(crate) locked_reservation: FusedReservation,
     /// All batches read by the pilot (must be processed by workers alongside all
     /// remaining morsels so no contributing rows for locked groups are ever lost).
     pub(crate) replayed_batches: Vec<VortexScanBatch>,
@@ -276,6 +265,7 @@ pub(crate) struct PilotResult {
 }
 
 /// Parameters for running the Morsel-0 unordered-LIMIT pilot.
+#[cfg(test)]
 pub(crate) struct PilotContext<'a> {
     /// Target number of distinct keys `K`.
     pub(crate) limit: usize,
@@ -315,6 +305,7 @@ pub(crate) struct PilotContext<'a> {
 ///
 /// Returns a [`datafusion::error::DataFusionError`] if opening/scanning fails
 /// or memory reservation hits the pool limit.
+#[cfg(test)]
 pub(crate) async fn run_unordered_limit_pilot(
     pctx: PilotContext<'_>,
 ) -> DataFusionResult<PilotResult> {
@@ -334,10 +325,13 @@ pub(crate) async fn run_unordered_limit_pilot(
     } = pctx;
     let replayed_reservation =
         MemoryConsumer::new("FusedAggregateExec::pilot_replay").register(memory_pool);
+    let mut locked_reservation =
+        FusedReservation::new("FusedAggregateExec::pilot_locked", memory_pool);
 
     if limit == 0 {
         return Ok(PilotResult {
             locked: Some(Arc::new(LockedKeys::Empty)),
+            locked_reservation,
             replayed_batches: Vec::new(),
             replayed_reservation,
         });
@@ -345,6 +339,7 @@ pub(crate) async fn run_unordered_limit_pilot(
     if matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_)) {
         return Ok(PilotResult {
             locked: None,
+            locked_reservation,
             replayed_batches: Vec::new(),
             replayed_reservation,
         });
@@ -532,6 +527,19 @@ pub(crate) async fn run_unordered_limit_pilot(
                                 || next_idx,
                             );
                             if ins {
+                                let extra_bytes = wstore
+                                    .with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len))
+                                    .saturating_add(size_of::<GermanStr>() + size_of::<u64>());
+                                let projected_locked = locked_arena
+                                    .allocated_bytes()
+                                    .saturating_add(
+                                        str_keys.capacity().saturating_mul(size_of::<GermanStr>()),
+                                    )
+                                    .saturating_add(
+                                        str_hashes.capacity().saturating_mul(size_of::<u64>()),
+                                    )
+                                    .saturating_add(extra_bytes);
+                                locked_reservation.sync(projected_locked)?;
                                 let stored = wstore.with_bytes(gs, |opt| {
                                     GermanStr::from_opt_bytes_in_arena(opt, &mut locked_arena)
                                 });
@@ -587,6 +595,23 @@ pub(crate) async fn run_unordered_limit_pilot(
                                 || next_idx,
                             );
                             if ins {
+                                let extra_bytes = wstore
+                                    .with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len))
+                                    .saturating_add(
+                                        size_of::<(u128, GermanStr)>() + size_of::<u64>(),
+                                    );
+                                let projected_locked = locked_arena
+                                    .allocated_bytes()
+                                    .saturating_add(fps_keys.capacity().saturating_mul(size_of::<(
+                                        u128,
+                                        GermanStr,
+                                    )>(
+                                    )))
+                                    .saturating_add(
+                                        str_hashes.capacity().saturating_mul(size_of::<u64>()),
+                                    )
+                                    .saturating_add(extra_bytes);
+                                locked_reservation.sync(projected_locked)?;
                                 let stored = wstore.with_bytes(gs, |opt| {
                                     GermanStr::from_opt_bytes_in_arena(opt, &mut locked_arena)
                                 });
@@ -636,29 +661,11 @@ pub(crate) async fn run_unordered_limit_pilot(
                         fixed_filter.push(f);
                     }
                 }
-                let fixed_table = if fixed_filter.len() > 64 {
-                    let mut ft = FlatTagTable::with_capacity(fixed_filter.len());
-                    for (idx, &f) in fixed_filter.iter().enumerate() {
-                        let th = table_hash(mix_u128(f));
-                        let idx_u32 = u32::try_from(idx).expect("fixed filter fits in u32");
-                        ft.get_or_insert_with(
-                            th,
-                            |&i| fixed_filter[i as usize] == f,
-                            |&i| table_hash(mix_u128(fixed_filter[i as usize])),
-                            || idx_u32,
-                        );
-                    }
-                    Some(ft)
-                } else {
-                    None
-                };
                 LockedKeys::FixedPlusStr(LockedFixedPlusStrTable {
-                    table: str_table,
                     keys: fps_keys,
                     hashes: str_hashes,
                     arena: locked_arena.into_vec(),
                     fixed_filter,
-                    fixed_table,
                 })
             }
             KeyLayout::Empty | KeyLayout::RowBytes(_) => unreachable!(),
@@ -667,14 +674,19 @@ pub(crate) async fn run_unordered_limit_pilot(
         None
     };
 
+    let locked_bytes = locked.as_deref().map_or(0, LockedKeys::retained_bytes);
+    locked_reservation.sync_exact(locked_bytes)?;
+
     Ok(PilotResult {
         locked,
+        locked_reservation,
         replayed_batches,
         replayed_reservation,
     })
 }
 
 /// Estimates heap bytes retained by a buffered [`VortexScanBatch`].
+#[cfg(test)]
 #[inline]
 fn estimate_scan_batch_bytes(batch: &VortexScanBatch) -> usize {
     match batch {
@@ -683,86 +695,12 @@ fn estimate_scan_batch_bytes(batch: &VortexScanBatch) -> usize {
     }
 }
 
-/// Emits final output [`RecordBatch`]es for the locked-key unordered `LIMIT K` fast path.
-///
-/// # Errors
-///
-/// Returns a [`datafusion::error::DataFusionError`] if key decoding or
-/// `RecordBatch` creation fails.
-pub(crate) fn emit_locked_results(
-    locked: &LockedKeys,
-    accs: &[AccSlot],
-    seen: &[bool],
-    layout: &KeyLayout,
-    ctx: &MergeContext<'_>,
-) -> DataFusionResult<Vec<RecordBatch>> {
-    if matches!(locked, LockedKeys::Empty) {
-        return Ok(Vec::new());
-    }
-    let MergeContext {
-        aggs,
-        mode,
-        output_schema,
-        store,
-        ..
-    } = *ctx;
-    let num_aggs = aggs.len();
-    let active_indices: Vec<usize> = seen
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| **s)
-        .map(|(i, _)| i)
-        .collect();
-    if active_indices.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut active_accs = Vec::with_capacity(active_indices.len() * num_aggs);
-    for &idx in &active_indices {
-        let base = idx * num_aggs;
-        active_accs.extend_from_slice(&accs[base..base + num_aggs]);
-    }
-    let key_arrays = match (locked, layout) {
-        (LockedKeys::U32(t), KeyLayout::FixedU32(s)) => {
-            let k: Vec<Option<u32>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u32_keys_opt(&k)
-        }
-        (LockedKeys::U64(t), KeyLayout::FixedU64(s)) => {
-            let k: Vec<Option<u64>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u64_keys_opt(&k)
-        }
-        (LockedKeys::U128(t), KeyLayout::FixedU128(s)) => {
-            let k: Vec<Option<u128>> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            s.decode_u128_keys_opt(&k)
-        }
-        (LockedKeys::Str(t), KeyLayout::GermanStr(s)) => {
-            let k: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i]).collect();
-            let locked_store = StrStore::single(&[], &t.arena);
-            vec![s.decode_keys(&k, &locked_store)?]
-        }
-        (LockedKeys::FixedPlusStr(t), KeyLayout::FixedPlusStr(s)) => {
-            let fk: Vec<u128> = active_indices.iter().map(|&i| t.keys[i].0).collect();
-            let sk: Vec<GermanStr> = active_indices.iter().map(|&i| t.keys[i].1).collect();
-            let locked_store = StrStore::single(&[], &t.arena);
-            s.decode_keys(&fk, &sk, &locked_store)?
-        }
-        _ => unreachable!("mismatched LockedKeys and KeyLayout"),
-    };
-    build_output_batches(
-        output_schema,
-        key_arrays,
-        aggs,
-        mode,
-        &active_accs,
-        active_indices.len(),
-        store,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use arrow::array::StringArray;
     use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::record_batch::RecordBatch;
     use datafusion::datasource::listing::{
         ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
     };
@@ -941,6 +879,7 @@ mod tests {
 
         let mut all_batches: Vec<VortexScanBatch> = pilot.replayed_batches;
         drop(pilot.replayed_reservation);
+        drop(pilot.locked_reservation);
         while let Some(morsel) = scheduler.next_for_worker(0) {
             let mut stream = vs
                 .open_scan_batches(

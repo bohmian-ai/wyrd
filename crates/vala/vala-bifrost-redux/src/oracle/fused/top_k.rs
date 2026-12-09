@@ -5,6 +5,8 @@
 //! zero-allocation borrowed candidate comparison ([`BorrowedSortVal`]) charged
 //! against DataFusion's `MemoryPool` through [`super::memory::FusedReservation`].
 
+#![cfg(test)]
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
@@ -13,9 +15,8 @@ use arrow::datatypes::DataType;
 use datafusion::error::Result as DataFusionResult;
 
 use super::memory::FusedReservation;
-use crate::oracle::vortex_engine::agg_state::{AccSlot, AccWordLayout, AggKind};
+use crate::oracle::vortex_engine::agg_state::{AccSlot, AggKind};
 use crate::oracle::vortex_engine::german_str::{GermanStr, StrStore};
-use crate::oracle::vortex_engine::key_layout::{FixedPlusStrOutputSlot, KeyLayout};
 
 /// Maximum `LIMIT K` that uses the bounded streaming heap; larger limits use
 /// `select_nth_unstable_by`.
@@ -40,28 +41,6 @@ pub(crate) struct TopKSpec {
     pub(crate) limit: usize,
     /// Ordered sort keys referencing output schema columns.
     pub(crate) sort_cols: Vec<TopKSortCol>,
-}
-
-impl TopKSpec {
-    /// Returns `true` when any sort column references a variable-length string
-    /// or binary group key column in `layout`.
-    #[must_use]
-    pub(crate) fn sorts_on_str_key(&self, layout: &KeyLayout) -> bool {
-        match layout {
-            KeyLayout::GermanStr(_) => self.sort_cols.iter().any(|c| c.output_col == 0),
-            KeyLayout::FixedPlusStr(schema) => self.sort_cols.iter().any(|c| {
-                matches!(
-                    schema.output_order.get(c.output_col),
-                    Some(FixedPlusStrOutputSlot::Str)
-                )
-            }),
-            KeyLayout::RowBytes(_) => true,
-            KeyLayout::Empty
-            | KeyLayout::FixedU32(_)
-            | KeyLayout::FixedU64(_)
-            | KeyLayout::FixedU128(_) => false,
-        }
-    }
 }
 
 /// One comparable sort value extracted from a group's key or final aggregate slot.
@@ -109,7 +88,7 @@ impl SortKeyVal {
 /// Borrowed view of a candidate sort column compared against an owned [`SortKeyVal`]
 /// without allocating owned byte buffers for rejected Top-K candidates.
 #[derive(Clone, Copy)]
-pub(crate) enum BorrowedSortVal<'a> {
+pub(crate) enum BorrowedSortVal {
     /// Signed 64-bit integer.
     I64(Option<i64>),
     /// Unsigned 64-bit integer.
@@ -118,11 +97,9 @@ pub(crate) enum BorrowedSortVal<'a> {
     F64(Option<f64>),
     /// Borrowed UTF-8/binary bytes or [`GermanStr`] handle resolved via [`StrStore`].
     German(GermanStr),
-    /// Direct borrowed byte slice (used by `RowBytes` or pre-resolved strings).
-    Slice(Option<&'a [u8]>),
 }
 
-impl BorrowedSortVal<'_> {
+impl BorrowedSortVal {
     /// Compares this borrowed value against an owned [`SortKeyVal`] from the heap.
     #[inline]
     fn cmp_against(
@@ -147,9 +124,6 @@ impl BorrowedSortVal<'_> {
             (Self::German(gs), SortKeyVal::Bytes(b)) => store.with_bytes(gs, |a| {
                 cmp_opt(a, b.as_deref(), descending, nulls_first, Ord::cmp)
             }),
-            (Self::Slice(a), SortKeyVal::Bytes(b)) => {
-                cmp_opt(a, b.as_deref(), descending, nulls_first, Ord::cmp)
-            }
             _ => Ordering::Equal,
         }
     }
@@ -164,7 +138,6 @@ impl BorrowedSortVal<'_> {
             Self::German(gs) => {
                 store.with_bytes(gs, |opt| SortKeyVal::Bytes(opt.map(<[u8]>::to_vec)))
             }
-            Self::Slice(opt) => SortKeyVal::Bytes(opt.map(<[u8]>::to_vec)),
         }
     }
 }
@@ -265,77 +238,13 @@ impl<K> Ord for HeapEntry<K> {
 }
 
 /// Snapshot of an active integer primary-word rejection threshold exported by
-/// [`StreamingTopK::primary_word_threshold`] so Phase 2 can reject strictly
-/// worse groups directly on compact word-packed accumulators before unpacking
-/// [`AccSlot`]s or entering [`StreamingTopK::push_candidate`].
+/// [`StreamingTopK::primary_word_threshold`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PrimaryWordThreshold {
     /// 1-word count aggregate (`CountStar`/`Count`/`CountDistinct`).
-    Count {
-        /// Aggregate index in the fused aggregate spec.
-        agg_idx: usize,
-        /// `true` for `DESC`, `false` for `ASC`.
-        descending: bool,
-        /// `true` when secondary sort columns exist (ties fall through).
-        has_tiebreaker: bool,
-        /// Worst kept `u64` count in the full heap.
-        threshold: u64,
-    },
+    Count,
     /// 2-word signed `SUM(Int*)` aggregate (`lo = i64 bits`, `hi = has_val`).
-    SumI64 {
-        /// Aggregate index in the fused aggregate spec.
-        agg_idx: usize,
-        /// `true` for `DESC`, `false` for `ASC`.
-        descending: bool,
-        /// `true` for `NULLS FIRST`, `false` for `NULLS LAST`.
-        nulls_first: bool,
-        /// `true` when secondary sort columns exist (ties fall through).
-        has_tiebreaker: bool,
-        /// Worst kept `Option<i64>` sum in the full heap.
-        threshold: Option<i64>,
-    },
-}
-
-impl PrimaryWordThreshold {
-    /// Returns `true` when a group's compact word-packed accumulator slice `gw`
-    /// is strictly worse than (or equal without a tiebreaker to) the heap's
-    /// current worst entry and can be skipped without unpacking [`AccSlot`]s.
-    #[inline]
-    #[must_use]
-    pub(crate) fn rejects_words(self, gw: &[u64], word_layout: &AccWordLayout) -> bool {
-        match self {
-            Self::Count {
-                agg_idx,
-                descending,
-                has_tiebreaker,
-                threshold,
-            } => {
-                let val = gw[word_layout.offsets[agg_idx]];
-                match (descending, has_tiebreaker) {
-                    (true, false) => val <= threshold,
-                    (true, true) => val < threshold,
-                    (false, false) => val >= threshold,
-                    (false, true) => val > threshold,
-                }
-            }
-            Self::SumI64 {
-                agg_idx,
-                descending,
-                nulls_first,
-                has_tiebreaker,
-                threshold,
-            } => {
-                let off = word_layout.offsets[agg_idx];
-                let cand = (gw[off + 1] != 0).then(|| gw[off].cast_signed());
-                let ord = cmp_opt(cand, threshold, descending, nulls_first, Ord::cmp);
-                if has_tiebreaker {
-                    ord == Ordering::Greater
-                } else {
-                    ord != Ordering::Less
-                }
-            }
-        }
-    }
+    SumI64,
 }
 
 /// Fast single-register rejection gate on the primary numeric aggregate sort
@@ -606,32 +515,8 @@ impl<'a, K> StreamingTopK<'a, K> {
     #[must_use]
     pub(crate) fn primary_word_threshold(&self) -> Option<PrimaryWordThreshold> {
         match self.fast_gate {
-            FastNumericGate::Count {
-                agg_idx,
-                descending,
-                has_tiebreaker,
-                threshold,
-                active: true,
-            } => Some(PrimaryWordThreshold::Count {
-                agg_idx,
-                descending,
-                has_tiebreaker,
-                threshold,
-            }),
-            FastNumericGate::SumI64 {
-                agg_idx,
-                descending,
-                nulls_first,
-                has_tiebreaker,
-                threshold,
-                active: true,
-            } => Some(PrimaryWordThreshold::SumI64 {
-                agg_idx,
-                descending,
-                nulls_first,
-                has_tiebreaker,
-                threshold,
-            }),
+            FastNumericGate::Count { active: true, .. } => Some(PrimaryWordThreshold::Count),
+            FastNumericGate::SumI64 { active: true, .. } => Some(PrimaryWordThreshold::SumI64),
             _ => None,
         }
     }
@@ -648,11 +533,11 @@ impl<'a, K> StreamingTopK<'a, K> {
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// `tracked` hits the pool limit.
     #[inline]
-    pub(crate) fn push_candidate<'b>(
+    pub(crate) fn push_candidate(
         &mut self,
         key: K,
         slots: &[AccSlot],
-        key_sort_val: impl Fn(usize) -> BorrowedSortVal<'b>,
+        key_sort_val: impl Fn(usize) -> BorrowedSortVal,
         store: &StrStore<'_>,
         tracked: &mut FusedReservation,
         base_bytes: usize,
@@ -743,13 +628,13 @@ impl<'a, K> StreamingTopK<'a, K> {
 
 /// Evaluates one [`TopKSortCol`] to a zero-allocation [`BorrowedSortVal`].
 #[inline]
-fn eval_borrowed_sort_col<'a>(
+fn eval_borrowed_sort_col(
     sc: TopKSortCol,
     num_key_cols: usize,
     aggs: &[AggKind],
-    key_sort_val: &impl Fn(usize) -> BorrowedSortVal<'a>,
+    key_sort_val: &impl Fn(usize) -> BorrowedSortVal,
     slots: &[AccSlot],
-) -> BorrowedSortVal<'a> {
+) -> BorrowedSortVal {
     if sc.output_col < num_key_cols {
         key_sort_val(sc.output_col)
     } else {

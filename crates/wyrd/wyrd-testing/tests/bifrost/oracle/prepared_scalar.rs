@@ -41,6 +41,18 @@ const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
 /// (`BifrostError::QueryExecutionFailed`).
 const QUERY_EXECUTION_FAILED_CODE: &str = "WYRD_VALA_500_QUERY_EXECUTION_FAILED";
 
+/// Stable public error code returned when a running query exceeds its
+/// absolute deadline (`BifrostError::QueryTimeout`).
+const QUERY_TIMEOUT_CODE: &str = "WYRD_VALA_504_QUERY_TIMEOUT";
+
+/// Stable public error code returned when an admitted query exhausts its
+/// governed memory pool (`BifrostError::QueryResourcesExhausted`).
+const QUERY_RESOURCES_EXHAUSTED_CODE: &str = "WYRD_VALA_503_QUERY_RESOURCES_EXHAUSTED";
+
+/// Tight query deadline used to trigger in-flight deadline expiry while an
+/// uncached object read is stalled.
+const PREPARED_SCALAR_STALL_DEADLINE_MS: i64 = 2_000;
+
 /// Schema for scalar aggregate journeys: non-null `id`, nullable `val`, and
 /// high-entropy `unused_payload_head` / `unused_payload_tail` padding columns
 /// placed before and after `val` so `val`'s persisted segment lies outside
@@ -980,6 +992,441 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
     assert_eq!(
         generic_spans, 0.0,
         "post-output failure must not fall back or restart on the ordinary path ({GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans})"
+    );
+
+    cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Tier-1 Acceptance 3.2 deadline-expiry journey:
+///
+/// Runs a two-branch `UNION ALL` of prepared scalar aggregates (`t1` cached in
+/// `ImmutableFileCache`, `t2` stalled on its object-store data read) under a
+/// tight query deadline. Consumes `t1`'s known first batch while `t2` is
+/// stalled in flight so prepared execution is synchronously active on the
+/// timed-out execution itself, holds the stall until the query deadline
+/// expires, asserts the stable deadline-exceeded error terminal
+/// (`WYRD_VALA_504_QUERY_TIMEOUT`) and clean EOF, verifies full settlement
+/// (`active_queries == 0` and `reserved_memory_bytes == 0`), asserts prepared
+/// scalar activation (`prepared_tiles_consumed > 0` and
+/// `generic_decode_spans == 0`) on the timed-out execution's own settled
+/// `QueryProfile`, and verifies a subsequent normal prepared scalar query
+/// succeeds with exact results and prepared activation.
+///
+/// # Panics
+///
+/// Panics if the stalled read does not expire at its deadline, if resources
+/// fail to settle, if prepared activation is absent, or if the subsequent
+/// normal query fails.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn prepared_scalar_deadline_expiry_settles_and_subsequent_query_succeeds() {
+    prove_deadline_expiry()
+        .await
+        .expect("prepared scalar deadline-expiry journey holds");
+}
+
+/// Drives [`prepared_scalar_deadline_expiry_settles_and_subsequent_query_succeeds`].
+///
+/// # Errors
+///
+/// Returns cluster, ingest, compaction, SDK, deadline, or telemetry errors.
+async fn prove_deadline_expiry() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
+        BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
+    )
+    .await?;
+    let server = cluster.server(0).ok_or("missing mixed server")?;
+    let tenant = cluster.data_tenant_id();
+    let t1 = unique_table("prepared_scalar_deadline_a");
+    let t2 = unique_table("prepared_scalar_deadline_b");
+    let fqn1 = format!("bifrost.bifrost.{t1}");
+    let fqn2 = format!("bifrost.bifrost.{t2}");
+    register_scalar_table(server, tenant, &t1).await?;
+    register_scalar_table(server, tenant, &t2).await?;
+    let rw = writer(server, "prepared-scalar-deadline-writer").await?;
+
+    // t1: small known fixture (values 2, 6, NULL) -> (2, 8, 4.0, 2, 6).
+    rw.write(
+        &fqn1,
+        &scalar_schema(),
+        vec![
+            scalar_row(1, Some(2)),
+            scalar_row(2, Some(6)),
+            scalar_row(3, None),
+        ],
+    )
+    .await?;
+    server.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &t1, 1).await?;
+
+    // t2: > 64 KiB file so `val` requires a data range read after footer cache.
+    let t2_rows: Vec<Vec<u8>> = (0..512_i64)
+        .map(|id| scalar_row(id, if id % 10 == 0 { None } else { Some(id * 2) }))
+        .collect();
+    rw.write(&fqn2, &scalar_schema(), t2_rows).await?;
+    server.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &t2, 1).await?;
+    cluster.refresh_oracle_snapshots().await?;
+
+    // Warm `t2`'s footer so planning completes before the stall, clear the data
+    // cache so `t2.val` hits object storage, then warm `t1` completely so `t1`
+    // produces its prepared scalar batch before `t2` times out in flight.
+    let _ = run_scalar_query(rw.client(), &format!("SELECT id FROM {fqn2}")).await?;
+    server
+        .state()
+        .bifrost_storage()
+        .ok_or("missing bifrost storage")?
+        .clear_data_cache_for_test();
+    let normal_sql = format!(
+        "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1}"
+    );
+    let _ = run_scalar_query(rw.client(), &normal_sql).await?;
+
+    let telemetry = cluster.telemetry();
+    let cp = telemetry.checkpoint()?;
+    let stall = server.object_reads_for_test().arm_stall();
+
+    let sql = format!(
+        "SELECT 1 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} \
+         UNION ALL \
+         SELECT 2 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2}"
+    );
+    let mut stream = wyrd_client::Bifrost::query_only(rw.client())
+        .query(&BifrostQueryRequest {
+            params: Vec::new(),
+            sql,
+            deadline_ms: Some(PREPARED_SCALAR_STALL_DEADLINE_MS),
+        })
+        .await?;
+
+    // Wait for `t2`'s data read to pause AND consume `t1`'s first batch so
+    // prepared execution is active on this execution before the deadline fires.
+    let (stall_res, first_batch_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), stall.wait_until_reached()),
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match stream.next_batch().await? {
+                    Some(batch) if batch.num_rows() == 0 => {}
+                    other => return Ok::<_, wyrd_client::bifrost::BifrostClientError>(other),
+                }
+            }
+        }),
+    );
+    stall_res.map_err(|_| "scalar query never reached its stalled object read")?;
+    let first_batch = first_batch_res
+        .map_err(|_| "client timed out waiting for t1 first batch before deadline")??
+        .ok_or("stream ended before producing t1 first batch")?;
+    let branch = first_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("branch must be Int64")?
+        .value(0);
+    assert_eq!(branch, 1, "first batch must come from cached branch 1");
+    let (cnt, total, avg, min_v, max_v) =
+        extract_scalar_agg_tuple(std::slice::from_ref(&first_batch), 1)?;
+    assert_eq!((cnt, total, min_v, max_v), (2, 8, 2, 6));
+    assert!((avg - 4.0).abs() < 1e-9, "branch 1 avg={avg} expected 4.0");
+
+    // Hold the stall until the tight query deadline expires; only the deadline
+    // can end the stream.
+    let mut extra_rows = 0_usize;
+    let mut error_codes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(batch)) => extra_rows += batch.num_rows(),
+                Ok(None) => break,
+                Err(err) => error_codes.push(sdk_code(&err).to_owned()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "stalled scalar query must terminate at its deadline, not hang")?;
+    stall.release();
+
+    assert_eq!(
+        extra_rows, 0,
+        "deadline-expired query must not emit rows after timeout"
+    );
+    assert_eq!(
+        error_codes,
+        vec![QUERY_TIMEOUT_CODE.to_owned()],
+        "deadline-expired query must end with exactly one stable timeout terminal ({QUERY_TIMEOUT_CODE}) and then drain to None"
+    );
+    let terminal = stream
+        .terminal()
+        .ok_or("deadline-expired stream must retain its terminal metadata")?;
+    assert_eq!(
+        terminal.outcome,
+        QueryTerminalOutcome::Failed,
+        "deadline-expired terminal must have Failed outcome"
+    );
+
+    // Settlement must release all active queries and governed memory.
+    wait_inspection(server, |inspection| {
+        inspection.active_queries == 0 && inspection.reserved_memory_bytes == 0
+    })
+    .await?;
+    let running = wyrd_client::Bifrost::query_only(rw.client())
+        .running()
+        .await?;
+    assert!(
+        running.is_empty(),
+        "settled deadline-expired query must leave running list empty, saw {running:?}"
+    );
+
+    // Assert prepared scalar activation directly on the timed-out execution's
+    // own settled QueryProfile.
+    wait_for_spans(telemetry, &cp, &["bifrost.oracle.stream"]).await?;
+    let delta = telemetry.delta_since(&cp)?;
+    assert_eq!(
+        metric_value(
+            &delta,
+            "oracle_query_profiles_total",
+            BifrostMetricKind::Counter,
+            &[],
+        ),
+        1.0,
+        "deadline-expired execution must emit one settled QueryProfile"
+    );
+    let prepared_tiles = profile_count_metric(&delta, PREPARED_TILES_CONSUMED_METRIC);
+    let generic_spans = profile_count_metric(&delta, GENERIC_DECODE_SPANS_METRIC);
+    assert!(
+        prepared_tiles > 0.0,
+        "deadline-expired execution itself must have activated prepared scalar ({PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles})"
+    );
+    assert_eq!(
+        generic_spans, 0.0,
+        "deadline-expired eligible execution must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
+    );
+
+    // Subsequent normal prepared scalar query must succeed cleanly.
+    let follow_cp = telemetry.checkpoint()?;
+    let (_class, follow_batches) = run_scalar_query(rw.client(), &normal_sql).await?;
+    let (cnt, total, avg, min_v, max_v) = extract_scalar_agg_tuple(&follow_batches, 0)?;
+    assert_eq!((cnt, total, min_v, max_v), (2, 8, 2, 6));
+    assert!((avg - 4.0).abs() < 1e-9, "follow-up avg={avg} expected 4.0");
+    wait_for_spans(telemetry, &follow_cp, &["bifrost.oracle.stream"]).await?;
+    let follow_delta = telemetry.delta_since(&follow_cp)?;
+    assert!(
+        profile_count_metric(&follow_delta, PREPARED_TILES_CONSUMED_METRIC) > 0.0,
+        "subsequent prepared scalar query must report {PREPARED_TILES_CONSUMED_METRIC} > 0"
+    );
+    assert_eq!(
+        profile_count_metric(&follow_delta, GENERIC_DECODE_SPANS_METRIC),
+        0.0,
+        "subsequent prepared scalar query must report {GENERIC_DECODE_SPANS_METRIC} == 0"
+    );
+
+    cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Tier-1 Acceptance 3.2 memory-pressure refusal journey:
+///
+/// Runs a prepared scalar aggregate on a compacted table, parks the admitted
+/// query after its first batch frame via `park_next_query_after_rows`, and
+/// exhausts the query's own admitted `MemoryPool` via `park.exhaust()`.
+/// Asserts:
+/// - the failed stream ends with the stable memory-exhausted terminal
+///   (`WYRD_VALA_503_QUERY_RESOURCES_EXHAUSTED`, `QueryTerminalOutcome::Failed`),
+/// - full resource settlement (`active_queries == 0` and
+///   `reserved_memory_bytes == 0`) with healthy Oracle resource root,
+/// - prepared scalar activation (`prepared_tiles_consumed > 0` and
+///   `generic_decode_spans == 0`) directly on the refused execution's own
+///   settled `QueryProfile`, and
+/// - a subsequent normal prepared scalar query succeeds with exact results and
+///   prepared activation.
+///
+/// # Panics
+///
+/// Panics if memory exhaustion does not surface the stable terminal, if
+/// resources fail to settle, if prepared activation is absent, or if the
+/// subsequent normal query fails.
+#[tokio::test]
+#[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+async fn prepared_scalar_memory_pressure_refusal_settles_and_subsequent_query_succeeds() {
+    prove_memory_pressure_refusal()
+        .await
+        .expect("prepared scalar memory-pressure refusal journey holds");
+}
+
+/// Drives [`prepared_scalar_memory_pressure_refusal_settles_and_subsequent_query_succeeds`].
+///
+/// # Errors
+///
+/// Returns cluster, ingest, compaction, SDK, memory-pressure, or telemetry
+/// errors.
+async fn prove_memory_pressure_refusal() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
+    let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
+        BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
+    )
+    .await?;
+    let server = cluster.server(0).ok_or("missing mixed server")?;
+    let tenant = cluster.data_tenant_id();
+    let table = unique_table("prepared_scalar_oom");
+    let fqn = format!("bifrost.bifrost.{table}");
+    register_scalar_table(server, tenant, &table).await?;
+    let rw = writer(server, "prepared-scalar-oom-writer").await?;
+
+    rw.write(
+        &fqn,
+        &scalar_schema(),
+        vec![
+            scalar_row(1, Some(2)),
+            scalar_row(2, Some(6)),
+            scalar_row(3, None),
+        ],
+    )
+    .await?;
+    server.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
+    cluster.refresh_oracle_snapshots().await?;
+
+    let health = server
+        .state()
+        .bifrost_resources()
+        .and_then(vala_bifrost_redux::resources::BifrostRoleResources::oracle)
+        .ok_or("node hosts no Oracle")?
+        .health();
+    let sql = format!(
+        "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn}"
+    );
+    let telemetry = cluster.telemetry();
+    let cp = telemetry.checkpoint()?;
+
+    // Park the prepared scalar query right after its first batch frame so
+    // prepared execution is active on this execution, then refuse the next
+    // allocation against the query's own admitted MemoryPool.
+    let park = server.park_next_query_after_rows()?;
+    let mut stream = wyrd_client::Bifrost::query_only(rw.client())
+        .query(&BifrostQueryRequest {
+            params: Vec::new(),
+            sql: sql.clone(),
+            deadline_ms: Some(30_000),
+        })
+        .await?;
+
+    tokio::time::timeout(Duration::from_secs(30), park.wait_entered())
+        .await
+        .map_err(|_| "prepared scalar query never reached post-batch memory park")?;
+
+    let engine = server
+        .state()
+        .bifrost_query()
+        .ok_or("missing Oracle engine")?
+        .engine();
+    let live_inspection = engine.runtime_inspection();
+    assert!(
+        live_inspection.active_queries >= 1,
+        "parked prepared scalar query must retain active_queries >= 1, got {live_inspection:?}"
+    );
+
+    park.exhaust();
+
+    let mut batches = Vec::new();
+    let mut error_codes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(batch)) => {
+                    if batch.num_rows() > 0 {
+                        batches.push(batch);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => error_codes.push(sdk_code(&err).to_owned()),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "memory-exhausted scalar query must terminate, not hang")?;
+
+    let (cnt, total, avg, min_v, max_v) = extract_scalar_agg_tuple(&batches, 0)?;
+    assert_eq!((cnt, total, min_v, max_v), (2, 8, 2, 6));
+    assert!((avg - 4.0).abs() < 1e-9, "pre-oom avg={avg} expected 4.0");
+    assert_eq!(
+        error_codes,
+        vec![QUERY_RESOURCES_EXHAUSTED_CODE.to_owned()],
+        "memory-exhausted scalar query must end with exactly one stable resource-exhausted terminal ({QUERY_RESOURCES_EXHAUSTED_CODE}) and then drain to None"
+    );
+    let terminal = stream
+        .terminal()
+        .ok_or("memory-exhausted stream must retain its terminal metadata")?;
+    assert_eq!(
+        terminal.outcome,
+        QueryTerminalOutcome::Failed,
+        "memory-exhausted terminal must have Failed outcome"
+    );
+
+    // Settlement must release all active queries and governed memory without
+    // poisoning the Oracle resource root.
+    wait_inspection(server, |inspection| {
+        inspection.active_queries == 0 && inspection.reserved_memory_bytes == 0
+    })
+    .await?;
+    let running = wyrd_client::Bifrost::query_only(rw.client())
+        .running()
+        .await?;
+    assert!(
+        running.is_empty(),
+        "settled memory-exhausted query must leave running list empty, saw {running:?}"
+    );
+    assert!(
+        health.reason().is_none(),
+        "query-local memory exhaustion must not poison the Oracle root: {:?}",
+        health.reason()
+    );
+
+    // Assert prepared scalar activation directly on the memory-refused
+    // execution's own settled QueryProfile.
+    wait_for_spans(telemetry, &cp, &["bifrost.oracle.stream"]).await?;
+    let delta = telemetry.delta_since(&cp)?;
+    assert_eq!(
+        metric_value(
+            &delta,
+            "oracle_query_profiles_total",
+            BifrostMetricKind::Counter,
+            &[],
+        ),
+        1.0,
+        "memory-exhausted execution must emit one settled QueryProfile"
+    );
+    let prepared_tiles = profile_count_metric(&delta, PREPARED_TILES_CONSUMED_METRIC);
+    let generic_spans = profile_count_metric(&delta, GENERIC_DECODE_SPANS_METRIC);
+    assert!(
+        prepared_tiles > 0.0,
+        "memory-exhausted execution itself must have activated prepared scalar ({PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles})"
+    );
+    assert_eq!(
+        generic_spans, 0.0,
+        "memory-exhausted eligible execution must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
+    );
+
+    // Subsequent normal prepared scalar query must succeed cleanly.
+    let follow_cp = telemetry.checkpoint()?;
+    let (_class, follow_batches) = run_scalar_query(rw.client(), &sql).await?;
+    let (cnt, total, avg, min_v, max_v) = extract_scalar_agg_tuple(&follow_batches, 0)?;
+    assert_eq!((cnt, total, min_v, max_v), (2, 8, 2, 6));
+    assert!((avg - 4.0).abs() < 1e-9, "follow-up avg={avg} expected 4.0");
+    wait_for_spans(telemetry, &follow_cp, &["bifrost.oracle.stream"]).await?;
+    let follow_delta = telemetry.delta_since(&follow_cp)?;
+    assert!(
+        profile_count_metric(&follow_delta, PREPARED_TILES_CONSUMED_METRIC) > 0.0,
+        "subsequent prepared scalar query must report {PREPARED_TILES_CONSUMED_METRIC} > 0"
+    );
+    assert_eq!(
+        profile_count_metric(&follow_delta, GENERIC_DECODE_SPANS_METRIC),
+        0.0,
+        "subsequent prepared scalar query must report {GENERIC_DECODE_SPANS_METRIC} == 0"
     );
 
     cluster.shutdown().await?;

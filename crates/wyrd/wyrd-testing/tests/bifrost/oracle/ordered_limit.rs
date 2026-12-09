@@ -11,14 +11,13 @@ use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use futures_util::TryStreamExt as _;
-use iceberg::Catalog as _;
-use vala_bifrost_redux::catalog::TenantTableBinding;
+use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::inspect_persisted_vortex_dict_values;
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::vala::api::{
-    BifrostNamespace, BifrostQueryRequest, NullOrderWire, QueryClass, SortDirectionWire,
-    SortKeyWire, TableRef,
+    BifrostQueryRequest, NullOrderWire, QueryClass, SortDirectionWire, SortKeyWire,
 };
 use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta};
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};

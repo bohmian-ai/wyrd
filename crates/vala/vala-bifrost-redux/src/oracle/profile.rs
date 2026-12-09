@@ -50,14 +50,21 @@ static WORK_DIAGNOSTICS_ENABLED: LazyLock<bool> =
 static TEST_WORK_DIAGNOSTICS_GUARDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(any(test, feature = "test-support"))]
+static TEST_WORK_DIAGNOSTICS_LOCK: LazyLock<Arc<tokio::sync::RwLock<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::RwLock::new(())));
+
 /// Scoped RAII guard that opts in-process tests into REQ-011 query work
-/// diagnostics without mutating process-wide environment variables.
+/// diagnostics while coordinating with default-off tests via a reader/writer
+/// lock so concurrent `cargo test` runs never cross-contaminate.
 ///
 /// Compiled only under `#[cfg(any(test, feature = "test-support"))]`, leaving
 /// production and benchmark builds with zero extra checks or state.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
-pub struct ScopedWorkDiagnosticsGuard;
+pub struct ScopedWorkDiagnosticsGuard {
+    _read_lock: tokio::sync::OwnedRwLockReadGuard<()>,
+}
 
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for ScopedWorkDiagnosticsGuard {
@@ -66,13 +73,35 @@ impl Drop for ScopedWorkDiagnosticsGuard {
     }
 }
 
+/// Scoped RAII guard for default-off invariant tests, holding an exclusive
+/// write lock so no concurrent test can enable work diagnostics in the same
+/// process while the default-off assertion runs.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct ScopedWorkDiagnosticsOffGuard {
+    _write_lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
 /// Enables REQ-011 query work diagnostics for the lifetime of the returned
-/// [`ScopedWorkDiagnosticsGuard`] in scoped tests.
+/// [`ScopedWorkDiagnosticsGuard`] in scoped async tests.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
+    let read_lock = Arc::clone(&TEST_WORK_DIAGNOSTICS_LOCK).read_owned().await;
+    TEST_WORK_DIAGNOSTICS_GUARDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ScopedWorkDiagnosticsGuard {
+        _read_lock: read_lock,
+    }
+}
+
+/// Acquires exclusive default-off isolation for synchronous tests verifying
+/// that work diagnostics remain disabled without explicit opt-in.
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
-pub fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
-    TEST_WORK_DIAGNOSTICS_GUARDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    ScopedWorkDiagnosticsGuard
+pub fn lock_work_diagnostics_off_for_test() -> ScopedWorkDiagnosticsOffGuard {
+    let write_lock = Arc::clone(&TEST_WORK_DIAGNOSTICS_LOCK).blocking_write_owned();
+    ScopedWorkDiagnosticsOffGuard {
+        _write_lock: write_lock,
+    }
 }
 
 /// Returns `true` only when explicit process-launch opt-in
@@ -949,6 +978,7 @@ mod tests {
     /// counter is emitted when work diagnostics are disabled.
     #[test]
     fn ordinary_metrics_recorder_does_not_enable_work_diagnostics() {
+        let _off_guard = super::lock_work_diagnostics_off_for_test();
         assert!(
             !super::work_diagnostics_enabled(),
             "unit test expects WYRD_ORACLE_WORK_DIAGNOSTICS != 1"

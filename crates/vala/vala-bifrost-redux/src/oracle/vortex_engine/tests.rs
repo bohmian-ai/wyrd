@@ -288,34 +288,42 @@ async fn assert_sql_parity(ctx: &SessionContext, sql: &str, expect_layout: &str)
     );
 }
 
+/// Executes a global scalar `sql` query against DataFusion's baseline plan and
+/// the fused plan, asserting that it fuses into [`FusedScalarAggregateExec`]
+/// with exact row-by-row output parity.
+async fn assert_fused_scalar_parity(ctx: &SessionContext, sql: &str) {
+    let df = ctx.sql(sql).await.expect("parse sql");
+    let baseline_plan = df.create_physical_plan().await.expect("create plan");
+    let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
+    let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+    assert!(
+        explain.contains("FusedScalarAggregateExec"),
+        "scalar aggregate `{sql}` must fuse into FusedScalarAggregateExec:\n{explain}"
+    );
+    let baseline = collect(baseline_plan, ctx.task_ctx())
+        .await
+        .expect("baseline exec");
+    let fused = collect(fused_plan, ctx.task_ctx())
+        .await
+        .expect("fused exec");
+    assert_eq!(
+        batches_to_sorted_lines(&baseline),
+        batches_to_sorted_lines(&fused),
+        "SQL parity mismatch for `{sql}`"
+    );
+}
+
 #[tokio::test]
 async fn all_seven_key_layouts_and_null_vs_empty_parity() {
     let batch = build_test_batch();
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
     // 1. Global scalar aggregate (retired from VortexAggregateExec -> FusedScalarAggregateExec).
-    {
-        let sql = "SELECT COUNT(*), COUNT(v_i16), SUM(v_i16), SUM(v_i32), SUM(v_i64), AVG(v_f64), MIN(v_i32), MAX(v_i64), MIN(k_str), MAX(k_str) FROM t";
-        let df = ctx.sql(sql).await.expect("parse sql");
-        let baseline_plan = df.create_physical_plan().await.expect("create plan");
-        let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
-        let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
-        assert!(
-            explain.contains("FusedScalarAggregateExec"),
-            "scalar aggregate `{sql}` must fuse into FusedScalarAggregateExec:\n{explain}"
-        );
-        let baseline = collect(baseline_plan, ctx.task_ctx())
-            .await
-            .expect("baseline exec");
-        let fused = collect(fused_plan, ctx.task_ctx())
-            .await
-            .expect("fused exec");
-        assert_eq!(
-            batches_to_sorted_lines(&baseline),
-            batches_to_sorted_lines(&fused),
-            "SQL parity mismatch for `{sql}`"
-        );
-    }
+    assert_fused_scalar_parity(
+        &ctx,
+        "SELECT COUNT(*), COUNT(v_i16), SUM(v_i16), SUM(v_i32), SUM(v_i64), AVG(v_f64), MIN(v_i32), MAX(v_i64), MIN(k_str), MAX(k_str) FROM t",
+    )
+    .await;
 
     // 2. FixedU32 (non-null i32)
     assert_sql_parity(
@@ -2584,28 +2592,11 @@ async fn having_pushdown_and_fast_numeric_topk_parity() {
     )
     .await;
     // Standalone HAVING on global scalar aggregate (FilterExec over FusedScalarAggregateExec -> 0 rows).
-    {
-        let sql = "SELECT COUNT(*) AS c FROM t HAVING COUNT(*) > 1000000";
-        let df = ctx.sql(sql).await.expect("parse sql");
-        let baseline_plan = df.create_physical_plan().await.expect("create plan");
-        let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
-        let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
-        assert!(
-            explain.contains("FusedScalarAggregateExec"),
-            "global scalar HAVING `{sql}` must fuse into FusedScalarAggregateExec:\n{explain}"
-        );
-        let baseline = collect(baseline_plan, ctx.task_ctx())
-            .await
-            .expect("baseline exec");
-        let fused = collect(fused_plan, ctx.task_ctx())
-            .await
-            .expect("fused exec");
-        assert_eq!(
-            batches_to_sorted_lines(&baseline),
-            batches_to_sorted_lines(&fused),
-            "SQL parity mismatch for `{sql}`"
-        );
-    }
+    assert_fused_scalar_parity(
+        &ctx,
+        "SELECT COUNT(*) AS c FROM t HAVING COUNT(*) > 1000000",
+    )
+    .await;
     // Unsupported HAVING expression stays in outer FilterExec with exact parity.
     assert_sql_parity(
         &ctx,

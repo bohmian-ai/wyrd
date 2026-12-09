@@ -551,14 +551,20 @@
 
 ### Phase 3 / Journey 3.2 — Prepared scalar SQL, `oracle/fused/` core & REQ-011 diagnostics (`REQ-001`, `REQ-002`, `REQ-004`, `REQ-007`, `REQ-008`, `REQ-011`)
 
-- **Status:** In progress (preparing implementation & test-only RED handoffs).
+- **Status:** **GATE 1 COMPLETE** on `31932a57f` (Vortex `7d466ad83`). Gate 2A/2B (`--debug`) and Gate 3 (`dist` 100-file) deferred to Phase 3 exit after Journey 3.6 per maintainer direction.
 - **Principal variable:** Replacing ad-hoc scalar decode/allocation with Vortex `PreparedPrimitive<T>` (`vortex-fastlanes`) + `oracle/fused/` scalar aggregate core + persisted Oracle worker fusion (`rewrite_worker_plan`) + opt-in REQ-011 work diagnostics.
 - **Fixed workload & control:** Pinned control `2c96d8a832` (Wyrd `c7c693caa2`/`0bb9b36842`, Vortex `50bc9d8690`, Compaction `be6db90f44`); 16 vCPU / 32 GiB (`11.01 s` best-hot, `79.4 ms` geomean, 43/43 verified).
-- **Hypothesis:** Preparing FastLanes/Primitive/BitPacked/FoR/RLE/Constant segments once and decoding <=1,024-value tiles into reusable scratch with zero per-tile heap allocation, wired through `oracle/fused/` (including cached-plan rebinding, follower, and persisted Oracle worker) will eliminate per-tile decode allocations on scalar aggregates and establish exact opt-in REQ-011 work visibility across local and remote paths with zero overhead when disabled.
-- **Falsifier:** Per-tile heap allocation in `decode_tile`, fallback/generic decode firing on fully eligible new-edition scalar inputs, missing remote worker fusion or double-counted remote metrics, SQL/schema/terminal mismatch vs DataFusion, or ordinary metrics recorder enabling work capture.
-- **Planned tests:**
-  - Vortex owner (`vortex-fastlanes` `chunk_unpack::prepared::tests::*`): Required Acceptance 3.2 (offset-3 slice of 1,025 rows, patches at physical 1026/1027 -> logical 1023/1024, final tile len 1, ancestor null at 1022, all 8 int widths × Primitive/BitPacked/BitPackedV2/FoR/RLE/Constant with extrema, zero heap allocation per tile). (`NOT_APPLICABLE` for baseline RED since `PreparedPrimitive` is a new public API.)
-  - Bifrost redux real-file seam (`mise run test:bifrost:integration:redux`): written edition/encoding, retained charge across eviction, prepared tiles consumed with zero generic decode on eligible input, generic decode on unsupported input, ordinary metrics recorder leaves work capture off.
-  - Tier-1 Oracle SDK/server journeys (`mise run test:bifrost:journey:oracle`): cold/warm/rebound scalar SQL `(2,8,4,2,6)` -> `(3,18,6,2,10)`, PeerCluster remote worker prepared read + single remote metric fold, in-flight cancellation + charge retention + settlement, post-output streaming failure without restart, delayed out-of-order profile settlement trace-ID join in capacity diagnostic collector.
+- **TDD & Review Handoff:**
+  - Test-only RED committed at `d08404744` + `8762dd863` -> tightened to `bec26b54c6` after lightweight Codex check flagged 4 P1 fixture gaps; re-check returned **ACCEPT**.
+- **Gate 1 Verification on `31932a57f` (Vortex `7d466ad83`):**
+  - Vortex `cargo test -p vortex-fastlanes` + `cargo clippy -p vortex-fastlanes --no-deps --all-targets -- -D warnings`: **PASS** (1,389 lib + `prepared_no_alloc` + 4 widen + 4 doctests, 0 warnings).
+  - `mise run check:deps` + `mise run check:tenant-isolation`: **PASS**.
+  - `mise exec -- cargo clippy --locked -p vala-bifrost-redux -p wyrd-server -p wyrd-capacity --all-targets -- -D warnings`: **PASS** (0 warnings).
+  - `vala-bifrost-redux` (`prepared_scalar_tests::` + `profile::` + `vortex_engine::tests::`): **73/73 PASS**.
+  - `wyrd-capacity` (`work_diagnostics` + `clickbench::tests::`): **PASS** (5/5 `work_diagnostics` including delayed out-of-order `trace_id` join and explicit `Complete`/`Partial`/`Unavailable`/`NotApplicable` status).
+  - `wyrd-testing` Tier-1 Oracle `prepared_scalar::`: **4/4 PASS** (cold/warm/rebound, PeerCluster remote worker prepared read + single leader fold, in-flight cancellation with retained charge + settlement, post-output streaming failure without restart).
+- **Learning:** Distributed worker fusion in `TenantWarehouseReads::rewrite_worker_plan` must preserve `AggregateOutputMode::Partial` partition count (`file_groups.len().max(1)`) AND retain the unexecuted original child subtree (`metric_topology_child`) so `datafusion-distributed`'s pre-order `MetricsCollector` aligns 1:1 with the leader's serialized stage plan without changing `vortex_stage_codec`.
+- **Next:** Parallel implementation of Journeys 3.3–3.6 modules (`dictionary/`, `distinct.rs`/`merge/`, `admission.rs`, `top_k*`/`unordered_limit.rs`/`sort_order_id` plumbing), landing and Gate-1-verifying each journey cleanly, then Phase 3 exit Gate 2A/2B (`--debug`) -> Codex diagnostician -> Gate 3 (`dist` 16c/32g + 32c/64g) -> `$wyrd-task-review`.
+
 
 

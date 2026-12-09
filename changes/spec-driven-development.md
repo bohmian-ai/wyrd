@@ -36,6 +36,19 @@ Existing approved packets remain authoritative; do not manufacture retroactive
 design artifacts. Bounded direct instructions remain valid under
 [implementation execution](implementation-execution.md#change-contract).
 
+For any Wyrd change, establish what changes, what must still hold, and what
+evidence would distinguish correct work from an incomplete change. Scale that
+evidence to the claim and the affected boundary. Use the existing artifacts and
+review stages for the work in scope.
+
+| Work | Proof to look for |
+|---|---|
+| New behavior | Exercise the normal consumer entry point. Observe the result, required side effects, and applicable failure or refusal. |
+| Refactor | Verify affected caller behavior and check the intended structural outcome at its owner or build artifact. |
+| Bug fix | Exercise the supported path that exposed the defect and assert the corrected outcome and relevant side effects. |
+| Migration | Trace affected behavior across the cutover. Exercise preserved paths at the new boundary, including existing data or in-progress work where applicable. |
+| Docs, tooling, or operations | Check the delivered artifact at the boundary where it is used, such as rendered output, a command's result and exit status, or an installed service. |
+
 ## Authority
 
 Apply instructions in this order, for spec-driven changes and bounded direct
@@ -159,7 +172,8 @@ interpretation. Ask it to explain, citing the relevant sections:
 1. What problem is fixed, and what behavior changes?
 2. Why this approach, and what costs or limits remain?
 3. What must never happen, and why does each important invariant matter?
-4. What does each important proof exercise and assert? What would fail?
+4. What does each important proof exercise and assert? Could a plausible
+   incomplete implementation or a test that skips the required boundary pass?
 5. What exactly is the maintainer being asked to approve or decide?
 
 The reader reports missing explanations, ambiguous interpretations,
@@ -299,7 +313,9 @@ revisions briefly and identify unresolved material decisions in drafts.
 
 For each behavioral requirement, state the relevant starting conditions, actor
 or trigger, and observable result or state transition. Include failure behavior
-and prohibited side effects where they are part of the agreement. Define
+and prohibited side effects where they are part of the agreement. Specify the
+consumer or artifact when it determines what can establish the claim. Link
+affected guarantees that carry forward to their governing source. Define
 material terms such as completion or visibility; do not substitute an outcome
 label such as "supports retries" for a promise a scenario can falsify.
 Acceptance observations reference requirements rather than redefining them.
@@ -378,8 +394,10 @@ states:
 - the expected result, and required absence of side effects;
 - its cases: required variants and negative, tenancy, concurrency, restart and
   lifecycle cases, which stay inside the journey rather than becoming scenarios;
-- the journey test's owner, tier and consumer path, and any focused owner test
-  that protects distinct behavior more cheaply; and
+- the real consumer path or delivered artifact, test owner, tier and runner
+  where applicable, and assertions that distinguish correct behavior from
+  an incomplete change;
+- any focused owner test that protects distinct behavior at a cheaper tier; and
 - for a journey that changes existing behavior, the missing behavior that
   should make the journey fail before production changes.
 
@@ -397,11 +415,15 @@ evidence table. Older packets may use their existing proof rows or bullets
 without a rewrite. Record shared proof and commands once and reference them
 from the entries they cover.
 
-The scenario's expected behavior remains fixed while its evidence is added.
-Record the actual assertion location, focused command, observed RED failure,
-GREEN result, and material limitations. If an existing requirement lacks a
-necessary scenario, add the scenario with that requirement reference; do not
-invent a requirement ID or rewrite the promise to match the implementation.
+The scenario's expected behavior, required observation boundary, and assertions
+remain fixed while evidence is added. Record the actual assertion or observation
+location, focused command, RED and GREEN results where required, the tested
+revision, and material limitations. A substitute must preserve the
+required boundary, dependencies, and assertions. Record why it is equivalent
+under [equivalent verification](implementation-execution.md#equivalent-verification).
+Leave a required case open and record the blocker when its proof cannot be run.
+If an existing requirement lacks a necessary scenario, add it with that
+requirement reference. Keep the original promise and ID.
 
 Proof exercises actual inputs and demonstrates the promised outputs. At
 connected boundaries it establishes that the downstream consumer uses the
@@ -441,12 +463,12 @@ required.
 
 ## Test command precision
 
-Every existing test named in a task carries its exact focused command, as
-defined in [`TESTING.md`](../TESTING.md#named-tests). For tests that do not exist,
-planning identifies the test owner, tier and existing runner without inventing
-names or selectors. Implementation records actual focused commands after
-adding tests, before RED. A package-wide lane never replaces executing a named
-test through its focused command.
+Every existing test named in a task carries the required assertions it covers
+and its exact focused command, as defined in [`TESTING.md`](../TESTING.md#named-tests).
+For new tests, planning identifies the test owner, tier, existing harness, and
+what the assertions must distinguish. Implementation records actual selectors
+and focused commands after adding the tests and before any required RED run. Related named tests may share one
+exact selection. Run their focused selection when a package-wide lane also runs.
 
 ## TDD execution
 
@@ -504,7 +526,9 @@ approved spec, original task, all remediation tasks, and available evidence. It
 returns `PASS`, `FIX_REQUIRED`, `SPEC_REVISION_REQUIRED`, or `BLOCKED`.
 Check assigned spec requirements independently of the task's scenario list,
 then check scenario coverage, implementation correctness, and evidence strength
-separately. Passing planned tests cannot excuse an omitted requirement.
+separately. Compare the actual assertions and exercised boundary with the planned
+case before accepting its result. Passing planned tests cannot excuse an omitted
+requirement.
 Keep one primary reviewer and an independent coverage/finding validator for
 the first review, with specialists for affected boundaries. Focus remediation
 review on closure and affected paths; preserve independent validation of any

@@ -54,8 +54,12 @@ do not precreate empty folders or duplicate evidence.
 ## Agree on the problem and outcome
 
 Establish what happens today, who or what it affects, why it matters, and what
-would be observably different after the change. Identify actual constraints and
-non-goals, including the user's implementation idea when supplied.
+would be observably different after the change. Establish the starting state
+from the relevant owners, consumers, tests, and governing authority. Record
+what changes, what behavior and invariants carry forward, and what the user
+explicitly defers. For new work, identify the existing boundaries it must fit.
+For a refactor, state the structural outcome and the behavior callers will
+continue to observe. Include the user's implementation idea when supplied.
 
 Ask the material question that most affects the next decision. Avoid a fixed
 questionnaire and questions already answered by available context. Record the
@@ -85,7 +89,8 @@ Explain enough for the user to assess:
 - affected owners and consumers, including public surfaces or stored data;
 - important success, failure, edge, and transition behavior where relevant;
 - why the approach achieves the agreed outcome, its costs and limitations;
-- how the connected flow will be exercised and what observation proves success;
+- where the changed and preserved outcomes can be observed, which existing
+  checks exercise those boundaries, and where new proof is needed;
 - supporting evidence and uncertainties that could change the choice.
 
 Algorithms, code sketches, and possible module changes are welcome when they
@@ -135,8 +140,10 @@ or execution permissions.
 When the user asks to finalize, reconcile the notes and relevant supplements.
 The agreed solution, end-to-end implementation flow, material decisions,
 constraints, limits and observable success must make sense without the
-conversation. Remove stale or contradictory proposals; retain rejected
-approaches only when their rationale is useful.
+conversation. Check that the handoff identifies the outcomes that change, the
+affected behavior that carries forward, and where both can be observed. Remove
+stale or contradictory proposals. Keep the rationale for rejected approaches
+when it is useful.
 
 Set `Status: finalized` when the user agrees the proposal and no unresolved
 decision would materially change the solution. If such a decision remains,

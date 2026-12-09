@@ -91,7 +91,9 @@ concurrency, restart and lifecycle cases are cases inside their journey, not
 separate scenarios. Order journeys so the first can drive implementation
 before later ones are added.
 
-For each journey, reference its approved requirements or governing authority
+Map every assigned obligation to proof in the existing acceptance list.
+For structural or documentation outcomes, name the artifact and property to
+inspect. For each journey, reference its approved requirements or governing authority
 and state the actor, starting state, real input and source, trigger, expected
 result and required absence of side effects, and its cases. Identify the
 journey test's tier and consumer path, any focused owner test that protects
@@ -105,7 +107,7 @@ without manufacturing tests or production changes.
 
 This list is also the implementation evidence record: the implementer adds
 actual assertion locations, focused commands, observed RED failures, GREEN
-results, and material limitations in place. The expected behavior stays fixed.
+results, the tested revision, and material limitations in place. The expected behavior stays fixed.
 Do not create a second obligations ledger or repeat the scenarios in a
 separate verification table. An outcome label or test name alone is not a
 scenario; a build or disconnected fixture cannot prove a delivered flow.
@@ -115,11 +117,13 @@ outputs. At connected boundaries, establish that the downstream consumer uses
 the predecessor's output through the agreed path. Preserve the end-to-end
 acceptance journey; disconnected fixtures alone do not prove the delivered flow.
 
-Identify the test owner, tier and existing runner. Include exact focused
-commands for existing tests named in the task. Do not invent names or selectors
-for tests that do not exist; the implementer records their actual focused
-commands after adding them, before RED. List only the owner lanes, boundary
-checks and format/lint checks needed for the task. Integrated change review
+Identify the test owner. For each existing test named in the task, give the exact
+focused command and name the assertions the scenario relies on. For new tests,
+name the existing harness and what the assertions must distinguish. The
+implementer records actual selectors and focused commands after adding tests and before any required RED run.
+Related named tests may share one exact selection.
+List only the owner lanes, boundary checks and format/lint checks needed for
+proof not already covered by focused tests. Integrated change review
 owns full journey lanes for shipped surfaces and any required broad aggregate.
 
 Private helpers, signatures, module layout, algorithms, control flow, test
@@ -139,6 +143,9 @@ Stop elaborating when the outcome, affected owner, material constraints and cred
 are clear. A conceivable failure mode alone does not authorize another requirement.
 
 Complete the shared independent comprehension pass over the spec and tasks.
+Ask whether a plausible incomplete implementation or a test that bypasses the
+required boundary could still pass the scenario. If it could, tighten the
+scenario around the required observation.
 Repair explanations without expanding approved semantics. Planning does not
 implement, approve, merge or issue a separate readiness verdict.
 

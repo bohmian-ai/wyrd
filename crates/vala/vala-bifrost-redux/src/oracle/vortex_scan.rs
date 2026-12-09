@@ -3392,6 +3392,7 @@ pub(crate) mod tests {
     };
     use serde_json::{Value, json};
     use vortex::array::VortexSessionExecute as _;
+    use vortex::arrow::ExecuteArrowExt as _;
     use vortex::layout::LayoutRef;
 
     use super::super::exec::is_tenant_invariant_error;
@@ -5321,6 +5322,7 @@ pub(crate) mod tests {
         async fn write_sealed_two_layer_sliced(
             batches: &[RecordBatch],
             dict_max_rows: usize,
+            dict_max_bytes: usize,
             object_identity: &str,
             tenant: DataTenantId,
         ) -> Bytes {
@@ -5341,7 +5343,7 @@ pub(crate) mod tests {
                 .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
                 .with_dict_options(DictLayoutOptions {
                     constraints: DictLayoutConstraints {
-                        max_bytes: 64 << 20,
+                        max_bytes: dict_max_bytes,
                         max_len: u32::try_from(dict_max_rows).expect("fits u32"),
                     },
                     probe_len: 8_192,
@@ -5417,6 +5419,8 @@ pub(crate) mod tests {
             field_with_id("big_id", DataType::Int64, false, 202),
             field_with_id("metric", DataType::Float64, true, 303),
             field_with_id("category", DataType::Utf8, false, 404),
+            field_with_id("long_note", DataType::Utf8, true, 505),
+            field_with_id("exact_64", DataType::Utf8, true, 606),
         ]));
         let n_i64 = i64::try_from(n).expect("n fits i64");
         let ts: Vec<i64> = (0..n_i64).map(|i| 1_700_000_000_000_000 + i).collect();
@@ -5434,6 +5438,38 @@ pub(crate) mod tests {
             })
             .collect();
         let categories: Vec<String> = (0..n).map(|i| format!("cat-{:02}", i % 16)).collect();
+        // >64-byte strings so `BoundedMinV2` / `BoundedMaxV2` truncate bounds while recording known nulls.
+        let long_pad = "x".repeat(72);
+        let long_notes: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                if i % 25 == 0 {
+                    None
+                } else {
+                    Some(format!("note-{:04}-{long_pad}-tail-{:02}", i % 32, i % 7))
+                }
+            })
+            .collect();
+        let expected_long_nulls = u32::try_from(
+            long_notes.iter().filter(|v| v.is_none()).count(),
+        )
+        .expect("nulls fit u32");
+        // Exact 64-byte control strings: must stay exact (not truncated) with known nulls.
+        let exact_pad = "e".repeat(55);
+        let exact_64_vals: Vec<Option<String>> = (0..n)
+            .map(|i| {
+                if i % 20 == 0 {
+                    None
+                } else {
+                    let s = format!("ex-{:06}{exact_pad}", i % 16);
+                    debug_assert_eq!(s.len(), 64);
+                    Some(s)
+                }
+            })
+            .collect();
+        let expected_exact_nulls = u32::try_from(
+            exact_64_vals.iter().filter(|v| v.is_none()).count(),
+        )
+        .expect("nulls fit u32");
 
         let batch = RecordBatch::try_new(
             Arc::clone(&schema),
@@ -5442,6 +5478,8 @@ pub(crate) mod tests {
                 Arc::new(Int64Array::from(big_ids.clone())),
                 Arc::new(Float64Array::from(metrics)),
                 Arc::new(StringArray::from(categories)),
+                Arc::new(StringArray::from(long_notes)),
+                Arc::new(StringArray::from(exact_64_vals)),
             ],
         )
         .expect("build s5 batch");
@@ -5473,10 +5511,10 @@ pub(crate) mod tests {
             build_prepared_file_index_from_file(&file, Some(schema.as_ref()), &session).await;
         assert_eq!(index.row_count, n as u64);
         assert_eq!(index.granule_rows, 8_192);
-        assert_eq!(index.columns.len(), 4);
+        assert_eq!(index.columns.len(), 6);
         assert_eq!(
             index.columns.iter().map(|c| c.col_id).collect::<Vec<_>>(),
-            vec![101, 202, 303, 404],
+            vec![101, 202, 303, 404, 505, 606],
             "PreparedFileIndex must map stable Iceberg field IDs"
         );
 
@@ -5511,6 +5549,39 @@ pub(crate) mod tests {
         assert_eq!(cat_col.granules.len(), 2);
         assert_eq!(cat_col.granules[0].dict_code_range, Some((0, 15)));
         assert_eq!(cat_col.granules[1].dict_code_range, Some((0, 15)));
+
+        // R4 FIND-R12-07 truncated vs exact-at-limit UTF-8 bounds:
+        // long_note (field 505) has >64-byte strings truncated by BoundedMinV2/BoundedMaxV2:
+        // bounds remain usable (Some) and null_count is known, but exact MUST be false.
+        let long_col = &index.columns[4];
+        assert!(
+            long_col.file_stats.min.is_some() && long_col.file_stats.max.is_some(),
+            "writer-truncated UTF-8 bounds must remain usable"
+        );
+        assert_eq!(
+            long_col.file_stats.null_count,
+            Some(expected_long_nulls),
+            "writer-truncated UTF-8 column must retain known null_count"
+        );
+        assert!(
+            !long_col.file_stats.exact,
+            "writer-truncated BoundedMinV2/BoundedMaxV2 bounds must set exact = false"
+        );
+        // exact_64 (field 606) has exact 64-byte strings (not truncated): must remain exact = true.
+        let exact_col = &index.columns[5];
+        assert!(
+            exact_col.file_stats.min.is_some() && exact_col.file_stats.max.is_some(),
+            "exact 64-byte UTF-8 control must expose usable bounds"
+        );
+        assert_eq!(
+            exact_col.file_stats.null_count,
+            Some(expected_exact_nulls),
+            "exact 64-byte UTF-8 control must retain known null_count"
+        );
+        assert!(
+            exact_col.file_stats.exact,
+            "non-truncated 64-byte UTF-8 control must remain exact = true"
+        );
 
         // R3 FIND-R12-07 Case 2: real flat-then-dictionary file with partial final
         // granule and projected/reordered fields read through the real opener path.
@@ -5574,6 +5645,7 @@ pub(crate) mod tests {
         let mixed_bytes = write_sealed_two_layer_sliced(
             &[batch_flat, batch_dict],
             8_192,
+            64 << 20,
             "test-r3-flat-then-dict",
             *FIXTURE_TENANT,
         )
@@ -5589,6 +5661,34 @@ pub(crate) mod tests {
             .put(&mixed_path, mixed_bytes.clone().into())
             .await
             .expect("put mixed vortex");
+
+        // R4 FIND-R12-07 Case 2: Prime the real Oracle planning/footer path FIRST
+        // (`open_cached_vortex_file`, as called by `OracleTableProvider::cache_footers`)
+        // with zoned statistics segments still uncached in RangeCache, then open via
+        // the normal governed reader.
+        let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
+        let primed_entry = open_cached_vortex_file(
+            warehouse.storage().objects(),
+            meta_cache,
+            warehouse.storage().data_cache(),
+            warehouse.storage().metadata_resources(),
+            *FIXTURE_TENANT,
+            mixed_path.to_string(),
+            mixed_bytes.len() as u64,
+        )
+        .await
+        .expect("footer-first planner prime");
+        assert!(
+            primed_entry.prepared_index().is_none(),
+            "footer-first sizing entry starts without a prepared index"
+        );
+        // Ensure zoned statistics segments are uncached in RangeCache while keeping
+        // the sizing-only opened-file entry live in OpenedVortexFileCache.
+        warehouse
+            .storage()
+            .data_cache()
+            .expect("data cache")
+            .clear_for_test();
 
         // Drive real opener with reordered/projected fields [seq_id(33), label(22)].
         let proj_schema = Arc::new(Schema::new(vec![
@@ -5663,7 +5763,6 @@ pub(crate) mod tests {
         let mixed_entry = file_cache
             .get_prepared_index(&mixed_key)
             .expect("real opener scan must populate PreparedFileIndex in ImmutableFileCache");
-        let meta_cache = warehouse.storage().metadata_cache().expect("meta cache");
         let opened_entry = opened_vortex_file_cache()
             .get(
                 meta_cache,
@@ -5674,10 +5773,26 @@ pub(crate) mod tests {
             .expect("real opener scan must populate OpenedVortexFileCache");
         let opener_prepared = opened_entry
             .prepared_index()
-            .expect("real opener CachedOpenedVortexFile must retain and expose PreparedFileIndex");
+            .expect("footer-primed CachedOpenedVortexFile must publish and expose PreparedFileIndex after governed scan");
         assert!(
             Arc::ptr_eq(&mixed_entry, opener_prepared),
             "opener PreparedFileIndex must point to the exact admitted cache entry"
+        );
+        // Second real consumer must observe the exact same published PreparedFileIndex.
+        let second_consumer = opened_vortex_file_cache()
+            .get(
+                meta_cache,
+                &mixed_path,
+                *FIXTURE_TENANT,
+                mixed_bytes.len() as u64,
+            )
+            .expect("second consumer lookup");
+        let second_prepared = second_consumer
+            .prepared_index()
+            .expect("second consumer must see published PreparedFileIndex");
+        assert!(
+            Arc::ptr_eq(opener_prepared, second_prepared),
+            "second real consumer must share the exact published PreparedFileIndex"
         );
         let exec_meta = OpenedFileMetadataCache {
             inner: Arc::clone(meta_cache),
@@ -5761,6 +5876,99 @@ pub(crate) mod tests {
         assert_eq!(legacy_index.columns[0].granules[0].non_null, None);
         assert_eq!(legacy_index.columns[0].granules[0].null_count, None);
         assert_eq!(legacy_index.columns[0].granules[0].nan_count, None);
+
+        // R4 FIND-R12-07 Case 4: real byte-cap rollover inside a parent granule with
+        // differing adjacent code extrema. Granule 0 (0..8192) rolls over mid-granule
+        // across two distinct dictionaries; granule 1 (8192..16384) is covered by one
+        // complete matching dictionary slice.
+        let rollover_schema = Arc::new(Schema::new(vec![
+            field_with_id(
+                "wyrd_ingested_at",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                false,
+                71,
+            ),
+            field_with_id("bucket", DataType::Utf8, false, 72),
+        ]));
+        let g0_first_half: Vec<String> = (0..4_096)
+            .map(|i| format!("rollover-slice0-{:03}-{}", i % 40, "a".repeat(48)))
+            .collect();
+        let g0_second_half: Vec<String> = (0..4_096)
+            .map(|i| format!("rollover-slice1-{:02}-{}", i % 4, "b".repeat(48)))
+            .collect();
+        let g1_rows: Vec<String> = (0..8_192)
+            .map(|i| format!("aligned-g1-{:02}", i % 6))
+            .collect();
+        let make_rollover_batch = |start_ts: i64, vals: Vec<String>| {
+            let len = i64::try_from(vals.len()).expect("fits i64");
+            RecordBatch::try_new(
+                Arc::clone(&rollover_schema),
+                vec![
+                    Arc::new(
+                        TimestampMicrosecondArray::from(
+                            (0..len).map(|i| start_ts + i).collect::<Vec<_>>(),
+                        )
+                        .with_timezone("UTC"),
+                    ),
+                    Arc::new(StringArray::from(vals)),
+                ],
+            )
+            .expect("rollover batch")
+        };
+        let rollover_bytes = write_sealed_two_layer_sliced(
+            &[
+                make_rollover_batch(1_700_000_000_000_000, g0_first_half),
+                make_rollover_batch(1_700_000_000_004_096, g0_second_half),
+                make_rollover_batch(1_700_000_000_008_192, g1_rows),
+            ],
+            8_192,
+            2_048,
+            "test-r4-byte-cap-rollover",
+            *FIXTURE_TENANT,
+        )
+        .await;
+        let rollover_file = session
+            .open_options()
+            .include_metadata()
+            .open_buffer(ByteBuffer::from(rollover_bytes))
+            .expect("open rollover file");
+        // Verify the writer actually produced >=2 Dict slices inside parent granule 0.
+        let dict_slice_count = rollover_file
+            .footer()
+            .layout()
+            .children()
+            .expect("root children")[1]
+            .depth_first_traversal()
+            .flatten()
+            .filter(|l| l.is::<vortex::layout::layouts::dict::Dict>())
+            .count();
+        assert!(
+            dict_slice_count >= 3,
+            "byte-cap rollover fixture must produce >=3 Dict slices (2 inside granule 0 + 1 for granule 1), got {dict_slice_count}"
+        );
+        let rollover_index = build_prepared_file_index_from_file(
+            &rollover_file,
+            Some(rollover_schema.as_ref()),
+            &session,
+        )
+        .await;
+        let bucket_col = rollover_index
+            .columns
+            .iter()
+            .find(|c| c.col_id == 72)
+            .expect("bucket column");
+        assert_eq!(bucket_col.granules.len(), 2);
+        assert_eq!(bucket_col.granules[0].row_range, (0, 8_192));
+        assert_eq!(bucket_col.granules[1].row_range, (8_192, 16_384));
+        assert_eq!(
+            bucket_col.granules[0].dict_code_range, None,
+            "parent granule spanning a mid-granule byte-cap dictionary rollover must leave dict_code_range unavailable (None)"
+        );
+        assert_eq!(
+            bucket_col.granules[1].dict_code_range,
+            Some((0, 5)),
+            "parent granule covered by one complete matching dictionary slice must retain exact code range (0, 5)"
+        );
     }
 
     /// Test-only `MemoryPool` delegating to a [`FairSpillPool`] while
@@ -6284,33 +6492,320 @@ pub(crate) mod tests {
         let (_, in_flight_done) = file_cache.unwrapped_segments_accounted_bytes();
         assert_eq!(in_flight_done, 0);
 
-        // Namespace refusal (ceiling = 0): returns exact rows AND charges query MemoryPool.
-        file_cache.set_unwrapped_segments_cap_for_test(Some(0));
-        warehouse.storage().clear_data_cache_for_test();
-        opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
-        let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
-        let rows_refused: usize = run_real_scan(
-            &big_path,
-            big_bytes.len(),
-            &big_batch.schema(),
-            true,
-            false,
-            true,
-            *FIXTURE_TENANT,
-            Arc::clone(&refusal_pool),
-        )
-        .await
-        .expect("namespace refusal must still execute uncached")
-        .iter()
-        .map(RecordBatch::num_rows)
-        .sum();
-        file_cache.set_unwrapped_segments_cap_for_test(None);
-        assert_eq!(rows_refused, 20_000);
+        // R4 FIND-R12-02: Same-shard resident + in-flight admission bound under tight shard cap.
+        // Populate resident bytes across shards, hold one admitted build live with resident
+        // bytes, start distinct keys targeting constrained shards, and verify resident +
+        // in-flight stays strictly under cap with reconciled charge and full release.
+        file_cache.clear();
+        let tight_shard_cap = 5_120_usize;
+        let entry_bytes = 2_048_usize;
+        file_cache.set_unwrapped_segments_cap_for_test(Some(tight_shard_cap));
+        for sid in 0..96_u32 {
+            let k = UnwrappedSegmentKey {
+                tenant_id: *FIXTURE_TENANT,
+                object: ObjectIdentity::from_path("tenant/r4_same_shard_res.vortex", None),
+                segment_id: sid,
+            };
+            let _ = file_cache.get_or_insert_unwrapped_segment(k, entry_bytes, || {
+                Ok::<_, ()>(UnwrappedSegment {
+                    bytes: ByteBuffer::copy_from(vec![0xAB_u8; entry_bytes]),
+                })
+            });
+        }
+        let (res_before_flight, _) = file_cache.unwrapped_segments_accounted_bytes();
         assert!(
-            refusal_pool.peak() > 0,
-            "namespace refusal must charge unwrapped segment bytes against query MemoryPool (peak={})",
-            refusal_pool.peak()
+            res_before_flight > 0,
+            "same-shard fixture must hold live resident bytes"
         );
+        let shard_pause = crate::storage::file_cache::TestFlightPause::new();
+        file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&shard_pause)));
+        let flight_key = UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path("tenant/r4_same_shard_flight.vortex", None),
+            segment_id: 1_000,
+        };
+        let flight_actual_len = 1_536_usize;
+        let flight_handle = tokio::task::spawn_blocking({
+            let fc = Arc::clone(file_cache);
+            move || {
+                fc.get_or_insert_unwrapped_segment(flight_key, entry_bytes, || {
+                    Ok::<_, ()>(UnwrappedSegment {
+                        bytes: ByteBuffer::copy_from(vec![0xCD_u8; flight_actual_len]),
+                    })
+                })
+            }
+        });
+        shard_pause.wait_leader_entered().await;
+        // Start a 2nd distinct key in the constrained shards while 1st build + resident bytes are live.
+        let second_key = UnwrappedSegmentKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path("tenant/r4_same_shard_second.vortex", None),
+            segment_id: 2_000,
+        };
+        let second_outcome = file_cache
+            .get_or_insert_unwrapped_segment(second_key, tight_shard_cap + 1, || {
+                Ok::<_, ()>(UnwrappedSegment {
+                    bytes: ByteBuffer::copy_from(vec![0xEF_u8; 64]),
+                })
+            })
+            .expect("second key executes");
+        assert!(
+            matches!(second_outcome, CacheOutcome::Uncached(_)),
+            "oversized second key must be refused while resident + in_flight stay under cap"
+        );
+        let (res_mid, inf_mid) = file_cache.unwrapped_segments_accounted_bytes();
+        assert!(res_mid > 0 && inf_mid == entry_bytes);
+        assert!(
+            res_mid + inf_mid <= tight_shard_cap * 32,
+            "resident ({res_mid}) + in_flight ({inf_mid}) must remain bounded under shard cap"
+        );
+        shard_pause.release();
+        file_cache.set_unwrapped_segment_pause(None);
+        let flight_outcome = flight_handle
+            .await
+            .expect("flight join")
+            .expect("flight ok");
+        let CacheOutcome::Cached(flight_entry) = flight_outcome else {
+            panic!("first admitted build must commit to cache");
+        };
+        assert_eq!(
+            flight_entry.retained_bytes(),
+            flight_actual_len + std::mem::size_of::<UnwrappedSegment>(),
+            "committed entry must reconcile charge from estimate to actual retained bytes"
+        );
+        drop(flight_entry);
+        file_cache.clear();
+        assert_eq!(
+            file_cache.unwrapped_segments_accounted_bytes(),
+            (0, 0),
+            "clearing constrained shard must release all accounted bytes"
+        );
+
+        // R4 FIND-R12-02: Namespace refusal (ceiling = 0) with constrained execution pool
+        // (< decoded length) MUST refuse BEFORE decode allocation (zero decode start,
+        // zero retained allocation, expected refusal). Raising ONLY execution capacity
+        // succeeds across V1, V2, and follower bindings with execution charge held
+        // throughout live borrow and released on drop.
+        file_cache.set_unwrapped_segments_cap_for_test(Some(0));
+        let opened_big = open(big_bytes.to_vec());
+        let (real_seg_id, real_uncompressed_len) = opened_big
+            .footer()
+            .layout()
+            .depth_first_traversal()
+            .flatten()
+            .filter_map(|l| {
+                let flat = l.as_opt::<vortex::layout::layouts::flat::Flat>()?;
+                let uncomp = flat.zstd_uncompressed_len()?;
+                Some((flat.segment_id(), uncomp))
+            })
+            .max_by_key(|&(_, uncomp)| uncomp)
+            .expect("big_bytes must contain at least one Zstd-wrapped flat segment");
+        let real_uncomp_usize = usize::try_from(real_uncompressed_len).expect("fits usize");
+        assert!(
+            real_uncomp_usize > 256,
+            "expected Zstd-wrapped segment > 256 bytes, got {real_uncomp_usize}"
+        );
+        let real_seg_bytes = opened_big
+            .segment_source()
+            .request(real_seg_id)
+            .await
+            .expect("fetch real wrapped segment")
+            .to_host_sync();
+        let real_seg_identity = SegmentIdentity {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path(big_path.as_ref(), None),
+            segment_id: *real_seg_id,
+        };
+        let path_hash = *blake3::hash(big_path.as_ref().as_bytes()).as_bytes();
+
+        // Corrupt 1 byte of the compressed payload: if decode starts before execution
+        // admission, `zstd_unwrap_segment` returns a Zstd decompression error instead of
+        // the typed memory-pool refusal.
+        let mut corrupt_payload = real_seg_bytes.as_slice().to_vec();
+        corrupt_payload[0] ^= 0xFF;
+        let tagged_corrupt = SegmentExternalOwner::tag_buffer(
+            ByteBuffer::from(corrupt_payload),
+            real_seg_identity,
+            path_hash,
+        );
+        let tight_exec_pool = RecordingMemoryPool::new(512);
+        let refusal_attempt = VortexAttemptContext::new();
+        refusal_attempt.bind(
+            None,
+            Some(Arc::clone(&tight_exec_pool)
+                as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+        );
+        let unwrapper = ImmutableSegmentUnwrapCache {
+            immutable_file_cache: Arc::clone(file_cache),
+            attempt: Arc::clone(&refusal_attempt),
+        };
+        let sync_refusal_err = vortex::layout::layouts::flat::SegmentUnwrapCache::unwrap_segment(
+            &unwrapper,
+            BufferHandle::new_host(tagged_corrupt.clone()),
+            real_uncompressed_len,
+        )
+        .expect_err("sync unwrap under namespace refusal + tight execution pool must refuse");
+        assert!(
+            sync_refusal_err
+                .to_string()
+                .contains("query memory pool exhausted"),
+            "sync unwrap must refuse BEFORE starting Zstd decode (got: {sync_refusal_err})"
+        );
+        assert_eq!(
+            file_cache.unwrapped_segments_accounted_bytes(),
+            (0, 0),
+            "refused sync unwrap must retain zero cache bytes"
+        );
+        assert_eq!(tight_exec_pool.reserved(), 0);
+
+        let async_refusal_err =
+            vortex::layout::layouts::flat::SegmentUnwrapCache::unwrap_segment_async(
+                &unwrapper,
+                BufferHandle::new_host(tagged_corrupt),
+                real_uncompressed_len,
+            )
+            .await
+            .expect_err("async unwrap under namespace refusal + tight execution pool must refuse");
+        assert!(
+            async_refusal_err
+                .to_string()
+                .contains("query memory pool exhausted"),
+            "async unwrap must refuse BEFORE starting Zstd decode (got: {async_refusal_err})"
+        );
+        assert_eq!(
+            file_cache.unwrapped_segments_accounted_bytes(),
+            (0, 0),
+            "refused async unwrap must retain zero cache bytes"
+        );
+        assert_eq!(tight_exec_pool.reserved(), 0);
+
+        // Real cold footer (`small_path`) and range-backed (`big_path`) scans under
+        // namespace refusal + constrained execution pool (< decoded length) must fail
+        // with typed memory refusal and retain zero bytes.
+        for (label, target_path, target_bytes, target_schema) in [
+            ("cold-range", &big_path, &big_bytes, big_batch.schema()),
+            ("cold-footer", &small_path, &small_bytes, small_batch.schema()),
+        ] {
+            warehouse.storage().clear_data_cache_for_test();
+            opened_vortex_file_cache().invalidate_and_sync(target_path, *FIXTURE_TENANT);
+            let constrained_pool = RecordingMemoryPool::new(512);
+            let err = run_real_scan(
+                target_path,
+                target_bytes.len(),
+                &target_schema,
+                true,
+                false,
+                true,
+                *FIXTURE_TENANT,
+                Arc::clone(&constrained_pool),
+            )
+            .await
+            .expect_err("constrained execution pool under namespace refusal must fail");
+            assert!(
+                err.to_string().contains("query memory pool exhausted")
+                    || err.to_string().contains("memory")
+                    || err.to_string().contains("Memory"),
+                "{label}: expected memory refusal error, got: {err}"
+            );
+            assert_eq!(
+                file_cache.unwrapped_segments_accounted_bytes(),
+                (0, 0),
+                "{label}: refused scan must retain zero cache bytes"
+            );
+            assert_eq!(
+                constrained_pool.reserved(),
+                0,
+                "{label}: refused scan must release execution reservation"
+            );
+        }
+
+        // Raise ONLY execution capacity (namespace cap still 0): live borrowed handle
+        // retains the admitted execution charge until dropped, and V1, V2, and follower
+        // bindings all return exact rows with execution charge observed.
+        let ample_exec_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+        let ample_attempt = VortexAttemptContext::new();
+        ample_attempt.bind(
+            None,
+            Some(Arc::clone(&ample_exec_pool)
+                as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+        );
+        let ample_unwrapper = ImmutableSegmentUnwrapCache {
+            immutable_file_cache: Arc::clone(file_cache),
+            attempt: Arc::clone(&ample_attempt),
+        };
+        let tagged_real =
+            SegmentExternalOwner::tag_buffer(real_seg_bytes, real_seg_identity, path_hash);
+        let borrowed_sync = vortex::layout::layouts::flat::SegmentUnwrapCache::unwrap_segment(
+            &ample_unwrapper,
+            BufferHandle::new_host(tagged_real.clone()),
+            real_uncompressed_len,
+        )
+        .expect("ample execution pool admits sync uncached unwrap");
+        assert!(
+            ample_exec_pool.reserved() >= usize::try_from(real_uncompressed_len).expect("usize"),
+            "sync uncached borrow must hold execution charge throughout live borrow"
+        );
+        drop(borrowed_sync);
+        assert_eq!(
+            ample_exec_pool.reserved(),
+            0,
+            "dropping sync borrowed handle must release execution charge"
+        );
+        let borrowed_async =
+            vortex::layout::layouts::flat::SegmentUnwrapCache::unwrap_segment_async(
+                &ample_unwrapper,
+                BufferHandle::new_host(tagged_real),
+                real_uncompressed_len,
+            )
+            .await
+            .expect("ample execution pool admits async uncached unwrap");
+        assert!(
+            ample_exec_pool.reserved() >= usize::try_from(real_uncompressed_len).expect("usize"),
+            "async uncached borrow must hold execution charge throughout live borrow"
+        );
+        drop(borrowed_async);
+        assert_eq!(
+            ample_exec_pool.reserved(),
+            0,
+            "dropping async borrowed handle must release execution charge"
+        );
+
+        for (label, scan_v2, follower) in [
+            ("V2-refusal-ok", true, false),
+            ("V1-refusal-ok", false, false),
+            ("follower-refusal-ok", true, true),
+        ] {
+            warehouse.storage().clear_data_cache_for_test();
+            opened_vortex_file_cache().invalidate_and_sync(&big_path, *FIXTURE_TENANT);
+            let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let rows_refused: usize = run_real_scan(
+                &big_path,
+                big_bytes.len(),
+                &big_batch.schema(),
+                scan_v2,
+                follower,
+                true,
+                *FIXTURE_TENANT,
+                Arc::clone(&refusal_pool),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: namespace refusal with ample pool failed: {e}"))
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+            assert_eq!(rows_refused, 20_000, "{label}: exact rows");
+            assert!(
+                refusal_pool.peak() > 0,
+                "{label}: namespace refusal must charge unwrapped segment bytes against query MemoryPool (peak={})",
+                refusal_pool.peak()
+            );
+            assert_eq!(
+                refusal_pool.reserved(),
+                0,
+                "{label}: execution reservation must return to zero after scan drops"
+            );
+        }
+        file_cache.set_unwrapped_segments_cap_for_test(None);
     }
 
     /// Builds a two-slice front-coded dictionary Vortex test file whose string
@@ -6429,16 +6924,19 @@ pub(crate) mod tests {
         (schema, Bytes::from(sink))
     }
 
-    /// Executes `sql` against a single sealed Vortex file in `warehouse` using
-    /// the production physical optimizer and fused Vortex scan/aggregate plan.
-    async fn run_front_coded_test_sql(
+    /// Executes `sql` against a single sealed Vortex file in `warehouse` for
+    /// `tenant` using the production physical optimizer and fused Vortex
+    /// scan/aggregate plan, returning the raw [`DataFusionResult`] so callers
+    /// can assert both success and typed memory refusal.
+    async fn run_front_coded_test_sql_result(
         warehouse: Arc<BifrostIcebergStorage>,
+        tenant: DataTenantId,
         schema: Arc<Schema>,
         path_str: String,
         size: usize,
         sql: String,
         pool: Arc<RecordingMemoryPool>,
-    ) -> Vec<RecordBatch> {
+    ) -> DataFusionResult<Vec<RecordBatch>> {
         use datafusion::common::tree_node::{Transformed, TreeNode as _};
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
 
@@ -6458,7 +6956,7 @@ pub(crate) mod tests {
         let opts = crate::resources::OracleSessionShape::for_test().config_options();
         let source = vortex_source_with_options(
             &HotObjects::Warehouse(Arc::clone(&warehouse)),
-            *FIXTURE_TENANT,
+            tenant,
             &schema,
             true,
             None,
@@ -6536,9 +7034,30 @@ pub(crate) mod tests {
             pool,
             grant,
         );
-        datafusion::physical_plan::collect(fused, task_ctx)
-            .await
-            .expect("collect query")
+        datafusion::physical_plan::collect(fused, task_ctx).await
+    }
+
+    /// Executes `sql` against a single sealed Vortex file in `warehouse` using
+    /// the production physical optimizer and fused Vortex scan/aggregate plan.
+    async fn run_front_coded_test_sql(
+        warehouse: Arc<BifrostIcebergStorage>,
+        schema: Arc<Schema>,
+        path_str: String,
+        size: usize,
+        sql: String,
+        pool: Arc<RecordingMemoryPool>,
+    ) -> Vec<RecordBatch> {
+        run_front_coded_test_sql_result(
+            warehouse,
+            *FIXTURE_TENANT,
+            schema,
+            path_str,
+            size,
+            sql,
+            pool,
+        )
+        .await
+        .expect("collect query")
     }
 
     /// Extracts sorted `(cat_a, count, sum_len)` rows from grouped front-coded
@@ -6561,6 +7080,60 @@ pub(crate) mod tests {
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         rows
+    }
+
+    /// Encodes `values` into Vortex's front-coded UTF-8 wire representation
+    /// (32-entry restart blocks, 1-byte `< 127` prefix or `[127][decimal][0x1F]`
+    /// extended prefix) for direct `FrontCodedDictCache` boundary tests.
+    fn encode_front_coded_test_utf8(values: &[Option<&str>]) -> vortex::array::ArrayRef {
+        use vortex::array::IntoArray as _;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::layout::layouts::dict::FRONT_CODE_BLOCK_SIZE;
+
+        let mut encoded: Vec<Option<String>> = Vec::with_capacity(values.len());
+        let mut prev: Option<&str> = None;
+        for (idx, val) in values.iter().enumerate() {
+            let Some(cur) = val else {
+                encoded.push(None);
+                prev = None;
+                continue;
+            };
+            if idx % FRONT_CODE_BLOCK_SIZE == 0 {
+                encoded.push(Some((*cur).to_owned()));
+            } else if let Some(p) = prev {
+                let mut shared = p
+                    .bytes()
+                    .zip(cur.bytes())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                while shared > 0 && !cur.is_char_boundary(shared) {
+                    shared -= 1;
+                }
+                let mut buf = Vec::new();
+                if shared < 127 {
+                    buf.push(u8::try_from(shared).expect("fits u8"));
+                } else {
+                    buf.push(127_u8);
+                    buf.extend_from_slice(shared.to_string().as_bytes());
+                    buf.push(0x1F_u8);
+                }
+                buf.extend_from_slice(&cur.as_bytes()[shared..]);
+                encoded.push(Some(String::from_utf8(buf).expect("valid utf8")));
+            } else {
+                let mut buf = Vec::with_capacity(cur.len() + 1);
+                buf.push(0_u8);
+                buf.extend_from_slice(cur.as_bytes());
+                encoded.push(Some(String::from_utf8(buf).expect("valid utf8")));
+            }
+            prev = Some(cur);
+        }
+        if values.iter().all(Option::is_some) {
+            VarBinViewArray::from_iter_str(encoded.iter().map(|s| s.as_deref().expect("some")))
+                .into_array()
+        } else {
+            VarBinViewArray::from_iter_nullable_str(encoded.iter().map(Option::as_deref))
+                .into_array()
+        }
     }
 
     /// R3 proof for FIND-R12-03: real current-edition front-coded dictionary
@@ -6720,7 +7293,7 @@ pub(crate) mod tests {
             .sum();
         assert_eq!(leader_rows, 16);
 
-        // 4. Two-tenant isolation: other tenant has zero flat_dict hits under same object path.
+        // 4. Two-tenant isolation with SAME object key and DIFFERENT dictionary contents.
         let other_tenant = DataTenantId::new_v7();
         assert!(
             file_cache
@@ -6732,29 +7305,614 @@ pub(crate) mod tests {
                 })
                 .is_none()
         );
+        {
+            use vortex::array::IntoArray as _;
+            use vortex::array::arrays::VarBinViewArray;
+            use vortex::layout::layouts::dict::FrontCodedDictCache as _;
 
-        // 5. Namespace refusal (`flat_dicts` ceiling = 0) executes accurately & charges query pool.
+            let make_tagged_fc_values =
+                |tenant: DataTenantId, prefix: &str, seg_id: u32| -> vortex::array::ArrayRef {
+                    let strs: Vec<String> = (0..16)
+                        .map(|i| format!("{prefix}-{i:02}-long-prefix-for-front-code"))
+                        .collect();
+                    let refs: Vec<Option<&str>> = strs.iter().map(|s| Some(s.as_str())).collect();
+                    let mut ctx = oracle_vortex_session().create_execution_ctx();
+                    let fc = encode_front_coded_test_utf8(&refs);
+                    let vbv = fc
+                        .execute::<VarBinViewArray>(&mut ctx)
+                        .expect("vbv");
+                    let views_buf = SegmentExternalOwner::tag_buffer(
+                        vbv.views_handle().to_host_sync(),
+                        SegmentIdentity {
+                            tenant_id: tenant,
+                            object: ObjectIdentity::from_path(path.as_ref(), None),
+                            segment_id: seg_id,
+                        },
+                        *blake3::hash(path.as_ref().as_bytes()).as_bytes(),
+                    );
+                    VarBinViewArray::new_handle(
+                        BufferHandle::new_host(views_buf),
+                        Arc::from(vbv.data_buffers().to_vec()),
+                        vbv.dtype().clone(),
+                        vbv.validity().expect("validity").clone(),
+                    )
+                    .into_array()
+                };
+            let slice_map = Arc::new(RwLock::new(HashMap::from([(
+                (ObjectIdentity::from_path(path.as_ref(), None), 901_u32),
+                (501_u32, 0_u32),
+            )])));
+            let fc_cache = FrontCodedDictCache {
+                immutable_file_cache: Arc::clone(file_cache),
+                attempt: VortexAttemptContext::new(),
+                dict_slices: slice_map,
+            };
+            let tenant_b_vals = make_tagged_fc_values(other_tenant, "gamma-tenant-b", 901);
+            let mut exec_ctx = oracle_vortex_session().create_execution_ctx();
+            let decoded_b = fc_cache
+                .decode_front_coded(tenant_b_vals, &mut exec_ctx)
+                .expect("decode tenant B same object key");
+            let entry_a = file_cache
+                .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
+                    tenant_id: *FIXTURE_TENANT,
+                    object: ObjectIdentity::from_path(path.as_ref(), None),
+                    col_id: 501,
+                    dict_slice_id: 0,
+                })
+                .expect("tenant A FlatDict still resident");
+            let entry_b = file_cache
+                .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
+                    tenant_id: other_tenant,
+                    object: ObjectIdentity::from_path(path.as_ref(), None),
+                    col_id: 501,
+                    dict_slice_id: 0,
+                })
+                .expect("tenant B FlatDict admitted under same object key");
+            assert!(
+                !Arc::ptr_eq(&entry_a, &entry_b),
+                "two tenants reading the same object key must retain distinct FlatDict entries"
+            );
+            let arrow_b = decoded_b
+                .execute_arrow(Some(&Field::new("cat_a", DataType::Utf8, false)), &mut exec_ctx)
+                .expect("arrow b");
+            let str_b = arrow_b
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8 b");
+            assert_eq!(str_b.value(0), "gamma-tenant-b-00-long-prefix-for-front-code");
+            assert_eq!(
+                entry_a.value().get_bytes(0),
+                Some(b"alpha-cat-00-long-prefix-for-front-code".as_slice())
+            );
+        }
+
+        // 5. R4 FIND-R12-03: Namespace refusal (`flat_dicts` ceiling = 0) with
+        //    constrained execution pool (< expanded payload + offsets) MUST refuse
+        //    BEFORE expansion starts (zero `flat_dict_builds`, zero retained bytes,
+        //    no late charge masking) across both sync and async cache routes and SQL.
         file_cache.set_flat_dicts_cap_for_test(Some(0));
         warehouse.storage().clear_data_cache_for_test();
         opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let builds_before_sql_refusal = file_cache.dict_hot_path_stats().flat_dict_builds;
+        let fallbacks_before_sql_refusal = file_cache.dict_hot_path_stats().legacy_dict_fallbacks;
+        let tight_sql_pool = RecordingMemoryPool::new(128);
+        let refused_sql_err = run_front_coded_test_sql_result(
+            Arc::clone(&warehouse),
+            *FIXTURE_TENANT,
+            Arc::clone(&schema),
+            path.to_string(),
+            file_bytes.len(),
+            "SELECT cat_a, COUNT(*) FROM t WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a".to_owned(),
+            Arc::clone(&tight_sql_pool),
+        )
+        .await
+        .expect_err("SQL under flat_dicts refusal + constrained execution pool must fail");
+        assert!(
+            refused_sql_err
+                .to_string()
+                .contains("query memory pool exhausted")
+                || refused_sql_err.to_string().contains("memory")
+                || refused_sql_err.to_string().contains("Memory"),
+            "expected typed memory refusal on front-coded SQL, got: {refused_sql_err}"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().flat_dict_builds,
+            builds_before_sql_refusal,
+            "refused front-coded SQL must NOT start FlatDict expansion before execution admission"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().legacy_dict_fallbacks,
+            fallbacks_before_sql_refusal,
+            "refused front-coded SQL must NOT fall back to uncharged default decode"
+        );
+        assert_eq!(file_cache.flat_dicts_accounted_bytes(), (0, 0));
+
+        // Direct sync & async FrontCodedDictCache refusal routes + nullable default fallback control.
+        {
+            use vortex::array::IntoArray as _;
+            use vortex::array::arrays::VarBinViewArray;
+            use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+            let session = oracle_vortex_session();
+            let mut exec_ctx = session.create_execution_ctx();
+            let raw_strs: Vec<String> = (0..32)
+                .map(|i| format!("refusal-cat-{i:02}-long-prefix-for-front-code"))
+                .collect();
+            let raw_refs: Vec<Option<&str>> = raw_strs.iter().map(|s| Some(s.as_str())).collect();
+            let fc_raw = encode_front_coded_test_utf8(&raw_refs);
+            let vbv = fc_raw.execute::<VarBinViewArray>(&mut exec_ctx).expect("vbv");
+            let views_tagged = SegmentExternalOwner::tag_buffer(
+                vbv.views_handle().to_host_sync(),
+                SegmentIdentity {
+                    tenant_id: *FIXTURE_TENANT,
+                    object: ObjectIdentity::from_path("tenant/r4_direct_refusal.vortex", None),
+                    segment_id: 77,
+                },
+                *blake3::hash(b"tenant/r4_direct_refusal.vortex").as_bytes(),
+            );
+            let tagged_fc = VarBinViewArray::new_handle(
+                BufferHandle::new_host(views_tagged),
+                Arc::from(vbv.data_buffers().to_vec()),
+                vbv.dtype().clone(),
+                vbv.validity().expect("validity").clone(),
+            )
+            .into_array();
+
+            let tight_pool = RecordingMemoryPool::new(128);
+            let tight_attempt = VortexAttemptContext::new();
+            tight_attempt.bind(
+                None,
+                Some(Arc::clone(&tight_pool)
+                    as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+            );
+            let fc_cache = FrontCodedDictCache {
+                immutable_file_cache: Arc::clone(file_cache),
+                attempt: Arc::clone(&tight_attempt),
+                dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            };
+
+            let builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
+            let sync_err = fc_cache
+                .decode_front_coded(tagged_fc.clone(), &mut exec_ctx)
+                .expect_err("sync decode_front_coded must refuse under constrained execution pool");
+            assert!(
+                sync_err.to_string().contains("query memory pool exhausted"),
+                "expected sync memory refusal, got: {sync_err}"
+            );
+            assert_eq!(
+                file_cache.dict_hot_path_stats().flat_dict_builds,
+                builds_before,
+                "sync decode_front_coded refusal must not start expansion"
+            );
+            assert_eq!(tight_pool.reserved(), 0);
+
+            let async_err = fc_cache
+                .decode_front_coded_async(tagged_fc.clone(), &session)
+                .await
+                .expect_err("async decode_front_coded_async must refuse under constrained execution pool");
+            assert!(
+                async_err.to_string().contains("query memory pool exhausted"),
+                "expected async memory refusal, got: {async_err}"
+            );
+            assert_eq!(
+                file_cache.dict_hot_path_stats().flat_dict_builds,
+                builds_before,
+                "async decode_front_coded_async refusal must not start expansion"
+            );
+            assert_eq!(tight_pool.reserved(), 0);
+
+            // Nullable dictionary control (default fallback): constrained pool must refuse BEFORE decoding.
+            let nullable_strs: Vec<Option<String>> = (0..32)
+                .map(|i| {
+                    if i == 0 {
+                        None
+                    } else {
+                        Some(format!("nullable-cat-{i:02}-long-prefix-for-front-code"))
+                    }
+                })
+                .collect();
+            let nullable_refs: Vec<Option<&str>> =
+                nullable_strs.iter().map(Option::as_deref).collect();
+            let nullable_fc = encode_front_coded_test_utf8(&nullable_refs);
+            let fallback_err = fc_cache
+                .decode_front_coded(nullable_fc.clone(), &mut exec_ctx)
+                .expect_err("nullable default fallback must refuse under constrained pool");
+            assert!(
+                fallback_err
+                    .to_string()
+                    .contains("query memory pool exhausted"),
+                "expected memory refusal on nullable fallback, got: {fallback_err}"
+            );
+            assert_eq!(tight_pool.reserved(), 0);
+
+            // Sufficient execution capacity (still cap = 0): succeeds, charges execution
+            // pool throughout live borrow, and releases on drop.
+            let ample_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let ample_attempt = VortexAttemptContext::new();
+            ample_attempt.bind(
+                None,
+                Some(Arc::clone(&ample_pool)
+                    as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+            );
+            let ample_fc_cache = FrontCodedDictCache {
+                immutable_file_cache: Arc::clone(file_cache),
+                attempt: Arc::clone(&ample_attempt),
+                dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            };
+            let borrowed_dict = ample_fc_cache
+                .decode_front_coded_async(tagged_fc, &session)
+                .await
+                .expect("ample execution pool succeeds on namespace refusal");
+            assert!(
+                ample_pool.reserved() > 0,
+                "uncached FlatDict borrow must hold execution pool charge while live"
+            );
+            drop(borrowed_dict);
+            assert_eq!(
+                ample_pool.reserved(),
+                0,
+                "dropping uncached FlatDict borrow must release execution pool charge"
+            );
+            let borrowed_nullable = ample_fc_cache
+                .decode_front_coded(nullable_fc, &mut exec_ctx)
+                .expect("ample pool decodes nullable fallback");
+            assert!(
+                ample_pool.reserved() > 0,
+                "nullable fallback must hold execution charge while live"
+            );
+            drop(borrowed_nullable);
+            assert_eq!(ample_pool.reserved(), 0);
+        }
+
+        // With sufficient execution capacity (cap = 0): exact code/value, LIKE, and length results.
         let refusal_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
         let refused_batches = run_sql(
-            "SELECT cat_a, COUNT(*) FROM t WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a".to_owned(),
+            "SELECT cat_a, COUNT(*), SUM(octet_length(cat_a)) FROM t \
+             WHERE cat_b LIKE 'beta-dept-03%' GROUP BY cat_a"
+                .to_owned(),
             Arc::clone(&refusal_pool),
         )
         .await;
         file_cache.set_flat_dicts_cap_for_test(None);
         assert_eq!(
-            refused_batches
-                .iter()
-                .map(RecordBatch::num_rows)
-                .sum::<usize>(),
-            2
+            extract_front_coded_group_rows(&refused_batches),
+            vec![
+                (
+                    "alpha-cat-03-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+                (
+                    "alpha-cat-11-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+            ]
         );
         assert!(
             refusal_pool.peak() > 0,
             "FlatDict namespace refusal must charge decoded dictionary bytes to query MemoryPool"
         );
+        assert_eq!(refusal_pool.reserved(), 0);
+
+        // 6. R4 FIND-R12-03: Separate admitted-path case with an actual compressed values
+        //    leaf with long shared prefixes so expanded bytes (>130 KiB) far exceed the
+        //    naive `values.nbytes() * 2` / `n * 16` estimate (~4 KiB).
+        {
+            use vortex::compressor::BtrBlocksCompressorBuilder;
+            use vortex::layout::layouts::dict::FrontCodedDictCache as _;
+
+            let session = oracle_vortex_session();
+            let mut exec_ctx = session.create_execution_ctx();
+            let shared_prefix = "p".repeat(512);
+            let long_strs: Vec<String> = (0..256)
+                .map(|i| format!("{shared_prefix}-item-{i:04}"))
+                .collect();
+            let expected_expanded_payload: usize = long_strs.iter().map(String::len).sum();
+            let expected_expanded_total =
+                expected_expanded_payload + (257 * std::mem::size_of::<u32>());
+            assert!(expected_expanded_total > 130_000);
+            let long_refs: Vec<Option<&str>> = long_strs.iter().map(|s| Some(s.as_str())).collect();
+            let fc_long = encode_front_coded_test_utf8(&long_refs);
+            // Compress the front-coded values leaf so `values.as_opt::<VarBinView>()` is None
+            // and compressed `nbytes()` is tiny compared to `expected_expanded_total`.
+            let compressed_leaf = BtrBlocksCompressorBuilder::from_session(&session)
+                .build()
+                .compress(&fc_long, &mut exec_ctx)
+                .expect("compress front-coded values leaf");
+            assert!(
+                compressed_leaf.as_opt::<vortex::array::arrays::VarBinView>().is_none(),
+                "compressed values leaf must not already be canonical VarBinView"
+            );
+            assert!(
+                usize::try_from(compressed_leaf.nbytes()).unwrap_or(usize::MAX) * 2
+                    < expected_expanded_total / 4,
+                "compressed leaf estimate must be far below expanded bytes"
+            );
+            // Wrap compressed leaf buffers with a real SegmentIdentity via Zstd/raw buffer tag:
+            // write a 1-column sealed Vortex file or tag the compressed leaf buffer directly.
+            let leaf_obj = ObjectIdentity::from_path("tenant/r4_compressed_long_prefix.vortex", None);
+            let tagged_compressed = {
+                use vortex::file::WriteOptionsSessionExt as _;
+                let mut buf = Vec::new();
+                session
+                    .write_options()
+                    .write(&mut buf, compressed_leaf.clone().to_array_stream())
+                    .await
+                    .expect("serialize compressed leaf");
+                let tagged_buf = SegmentExternalOwner::tag_buffer(
+                    ByteBuffer::from(buf),
+                    SegmentIdentity {
+                        tenant_id: *FIXTURE_TENANT,
+                        object: leaf_obj,
+                        segment_id: 55,
+                    },
+                    *blake3::hash(b"tenant/r4_compressed_long_prefix.vortex").as_bytes(),
+                );
+                let opened_leaf = session
+                    .open_options()
+                    .open_buffer(tagged_buf)
+                    .expect("open tagged compressed leaf");
+                let mut stream = opened_leaf
+                    .scan()
+                    .expect("scan")
+                    .into_array_stream()
+                    .expect("stream");
+                use futures_util::TryStreamExt as _;
+                stream
+                    .try_next()
+                    .await
+                    .expect("next")
+                    .expect("chunk")
+            };
+            assert!(
+                extract_segment_identity_from_array(&tagged_compressed).is_some(),
+                "compressed values leaf must carry SegmentIdentity"
+            );
+
+            // (a) Tight shard cap (16 KiB) + tight execution pool (16 KiB): bigger than naive
+            //     estimate (~4 KiB) but smaller than exact expanded (~134 KiB) -> MUST refuse
+            //     BEFORE expanding (`flat_dict_builds` unchanged).
+            file_cache.set_flat_dicts_cap_for_test(Some(16 * 1024));
+            let tight_pool = RecordingMemoryPool::new(16 * 1024);
+            let tight_attempt = VortexAttemptContext::new();
+            tight_attempt.bind(
+                None,
+                Some(Arc::clone(&tight_pool)
+                    as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+            );
+            let fc_cache_tight = FrontCodedDictCache {
+                immutable_file_cache: Arc::clone(file_cache),
+                attempt: Arc::clone(&tight_attempt),
+                dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            };
+            let builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
+            let err = fc_cache_tight
+                .decode_front_coded(tagged_compressed.clone(), &mut exec_ctx)
+                .expect_err("compressed long-prefix leaf exceeding tight cap+pool must refuse");
+            assert!(
+                err.to_string().contains("query memory pool exhausted"),
+                "expected memory refusal before exact expanded allocation, got: {err}"
+            );
+            assert_eq!(
+                file_cache.dict_hot_path_stats().flat_dict_builds,
+                builds_before,
+                "compressed long-prefix refusal must not start expansion"
+            );
+            file_cache.set_flat_dicts_cap_for_test(None);
+
+            // (b) Admitted path with TestFlightPause: witness in_flight reservation covers
+            //     exact expanded payload + offsets (>= expected_expanded_total) BEFORE expansion.
+            let lp_pause = crate::storage::file_cache::TestFlightPause::new();
+            file_cache.set_flat_dict_pause(Some(Arc::clone(&lp_pause)));
+            let ample_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let ample_attempt = VortexAttemptContext::new();
+            ample_attempt.bind(
+                None,
+                Some(Arc::clone(&ample_pool)
+                    as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+            );
+            let fc_cache_ample = Arc::new(FrontCodedDictCache {
+                immutable_file_cache: Arc::clone(file_cache),
+                attempt: Arc::clone(&ample_attempt),
+                dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            });
+            let lp_task = tokio::spawn({
+                let cache = Arc::clone(&fc_cache_ample);
+                let arr = tagged_compressed.clone();
+                let sess = session.clone();
+                async move { cache.decode_front_coded_async(arr, &sess).await }
+            });
+            lp_pause.wait_leader_entered().await;
+            let (_, in_flight_lp) = file_cache.flat_dicts_accounted_bytes();
+            assert!(
+                in_flight_lp >= expected_expanded_total,
+                "compressed long-prefix leaf must reserve exact expanded bytes ({expected_expanded_total}) before expansion (observed in_flight={in_flight_lp})"
+            );
+            lp_pause.release();
+            file_cache.set_flat_dict_pause(None);
+            let lp_decoded = lp_task
+                .await
+                .expect("lp join")
+                .expect("lp decode succeeds");
+            let lp_arrow = lp_decoded
+                .execute_arrow(Some(&Field::new("s", DataType::Utf8, false)), &mut exec_ctx)
+                .expect("lp arrow");
+            let lp_str = lp_arrow
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("lp utf8");
+            assert_eq!(lp_str.len(), 256);
+            assert_eq!(lp_str.value(0), long_strs[0]);
+            assert_eq!(lp_str.value(255), long_strs[255]);
+        }
+
+        // 7. R4 FIND-R12-03: Generic dictionary SQL expression under normal physical
+        //    `Utf8View` schema must charge newly allocated Arrow `BinaryView` descriptors
+        //    (`n * 16` bytes) before materialization and while retained, share that charge
+        //    on repeated use, and keep `FlatDict` payload+offsets charged once at its owner.
+        {
+            let view_schema = Arc::new(Schema::new(vec![
+                Field::new("cat_a", DataType::Utf8View, false).with_metadata(
+                    schema.field(0).metadata().clone(),
+                ),
+                Field::new("cat_b", DataType::Utf8View, false).with_metadata(
+                    schema.field(1).metadata().clone(),
+                ),
+                schema.field(2).clone(),
+            ]));
+            let view_sql_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let view_batches = run_front_coded_test_sql_result(
+                Arc::clone(&warehouse),
+                *FIXTURE_TENANT,
+                Arc::clone(&view_schema),
+                path.to_string(),
+                file_bytes.len(),
+                "SELECT upper(cat_a) AS up_cat, COUNT(*) FROM t \
+                 WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY upper(cat_a)"
+                    .to_owned(),
+                Arc::clone(&view_sql_pool),
+            )
+            .await
+            .expect("generic dict SQL under Utf8View schema succeeds");
+            let mut up_rows: Vec<(String, i64)> = Vec::new();
+            for b in &view_batches {
+                let col_str = arrow::compute::cast(b.column(0), &DataType::Utf8).expect("utf8");
+                let strs = col_str
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("str");
+                let cnt = arrow::compute::cast(b.column(1), &DataType::Int64).expect("i64");
+                let cnts = cnt.as_any().downcast_ref::<Int64Array>().expect("cnt");
+                for i in 0..b.num_rows() {
+                    up_rows.push((strs.value(i).to_owned(), cnts.value(i)));
+                }
+            }
+            up_rows.sort();
+            assert_eq!(
+                up_rows,
+                vec![
+                    ("ALPHA-CAT-03-LONG-PREFIX-FOR-FRONT-CODE".to_owned(), 1_024),
+                    ("ALPHA-CAT-11-LONG-PREFIX-FOR-FRONT-CODE".to_owned(), 1_024),
+                ]
+            );
+
+            // Directly observe `DictEvalCache` + `SharedDictEvalRegistry` view-descriptor
+            // charging for `Utf8View` over a retained `FlatDict` through the production
+            // `materialize_computed_cols` entry point: descriptor bytes (`n * 16`) must
+            // be charged separately from `FlatDict` payload+offsets, shared on repeat use,
+            // and released on clear.
+            let retained_entry = file_cache
+                .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
+                    tenant_id: *FIXTURE_TENANT,
+                    object: ObjectIdentity::from_path(path.as_ref(), None),
+                    col_id: 501,
+                    dict_slice_id: 0,
+                })
+                .expect("cached FlatDict entry");
+            let dict_len = retained_entry.value().len();
+            let expected_descriptor_bytes = dict_len * std::mem::size_of::<u128>();
+            let flat_dict_retained = retained_entry.retained_bytes();
+            let source_values = varbin_array_from_retained_flat_dict(
+                RetainedFlatDict::Cached(retained_entry),
+                vortex::array::dtype::DType::Utf8(vortex::array::dtype::Nullability::NonNullable),
+            );
+            let input_field = Arc::new(Field::new("cat_a", DataType::Utf8View, false));
+            let input_schema = Arc::new(Schema::new(vec![input_field.as_ref().clone()]));
+            // Two distinct generic expressions on the same `source_values` share the
+            // single decoded `Utf8View` Arrow input allocation.
+            let expr1 = datafusion::physical_expr::expressions::is_not_null(
+                Arc::new(datafusion::physical_expr::expressions::Column::new("cat_a", 0)),
+            )
+            .expect("is_not_null expr");
+            let expr2 = datafusion::physical_expr::expressions::is_null(
+                Arc::new(datafusion::physical_expr::expressions::Column::new("cat_a", 0)),
+            )
+            .expect("is_null expr");
+            let out_field1 = Arc::new(Field::new("c1", DataType::Boolean, false));
+            let out_field2 = Arc::new(Field::new("c2", DataType::Boolean, false));
+            let spec1 = super::super::vortex_engine::dict_eval::ComputedColSpec::new(
+                expr1,
+                vec![0],
+                Arc::clone(&input_schema),
+                out_field1,
+            );
+            let spec2 = super::super::vortex_engine::dict_eval::ComputedColSpec::new(
+                expr2,
+                vec![0],
+                Arc::clone(&input_schema),
+                out_field2,
+            );
+            let dict_pool = RecordingMemoryPool::new(64 * 1024 * 1024);
+            let dict_pool_dyn: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
+                Arc::clone(&dict_pool)
+                    as Arc<dyn datafusion::execution::memory_pool::MemoryPool>;
+            let shared_eval =
+                super::super::vortex_engine::dict_eval::SharedDictEvalRegistry::new(&dict_pool_dyn);
+            let mut eval_cache = super::super::vortex_engine::dict_eval::DictEvalCache::default();
+            let session = oracle_vortex_session();
+            let mut exec_ctx = session.create_execution_ctx();
+            let codes_arr = vortex::array::arrays::PrimitiveArray::from_iter(
+                (0..128_u32).map(|i| i % u32::try_from(dict_len).expect("u32")),
+            );
+            let mut seg1 = super::super::vortex_engine::vector::DecodedSegment {
+                len: 128,
+                columns: vec![super::super::vortex_engine::vector::VortexColumn::Dict {
+                    codes: super::super::vortex_engine::vector::DictCodes::Primitive(
+                        codes_arr.clone(),
+                    ),
+                    codes_validity: vortex::mask::Mask::new_true(128),
+                    values: source_values.clone(),
+                    compacted: None,
+                    offset: 0,
+                    len: 128,
+                }],
+            };
+            let mut dctx = super::super::vortex_engine::dict_eval::DictEvalCtx {
+                cache: &mut eval_cache,
+                shared_eval: &shared_eval,
+                shared_dicts: None,
+                session: &session,
+                ctx: &mut exec_ctx,
+            };
+            super::super::vortex_engine::dict_eval::materialize_computed_cols(
+                &mut seg1,
+                &[spec1],
+                &mut dctx,
+            )
+            .expect("materialize first generic dict expr under Utf8View");
+            let charged_first = dctx.cache.allocated_bytes();
+            assert!(
+                charged_first >= expected_descriptor_bytes && charged_first < flat_dict_retained,
+                "Utf8View descriptor backing ({expected_descriptor_bytes}B) must be charged separately from FlatDict payload+offsets ({flat_dict_retained}B), got {charged_first}"
+            );
+            // Second distinct generic expression over the SAME `source_values` reuses the
+            // cached `Utf8View` descriptors and shares its single charge (zero growth).
+            let mut seg2 = super::super::vortex_engine::vector::DecodedSegment {
+                len: 128,
+                columns: vec![super::super::vortex_engine::vector::VortexColumn::Dict {
+                    codes: super::super::vortex_engine::vector::DictCodes::Primitive(codes_arr),
+                    codes_validity: vortex::mask::Mask::new_true(128),
+                    values: source_values,
+                    compacted: None,
+                    offset: 0,
+                    len: 128,
+                }],
+            };
+            super::super::vortex_engine::dict_eval::materialize_computed_cols(
+                &mut seg2,
+                &[spec2],
+                &mut dctx,
+            )
+            .expect("materialize second generic dict expr sharing Utf8View descriptors");
+            assert_eq!(
+                dctx.cache.allocated_bytes(),
+                charged_first,
+                "repeated use of cached Utf8View descriptors must share the single charge"
+            );
+            dctx.cache.clear();
+            assert_eq!(dctx.cache.allocated_bytes(), 0);
+        }
     }
 
     /// Regression test for Gate 2a ClickBench panic: nullable `utf8?` columns
@@ -6885,14 +8043,165 @@ pub(crate) mod tests {
             .await
             .expect("put cancel test file");
 
-        let spawn_scan_attempt = |cancel: CancellationToken, scan_v2: bool, follower: bool| {
+        // Production leader (`Oracle::audit_and_bind`) and registered follower
+        // (`AnalyticalStageIngress` + `AnalyticalSessionBuilder::build_session_state`)
+        // owners so attempts obtain their cancellation token and memory pool through
+        // the actual production binding seams rather than direct test injection.
+        struct AllowFixtureStageAuthority {
+            tenant: DataTenantId,
+        }
+        #[async_trait]
+        impl super::super::peer::OracleStageAuthority for AllowFixtureStageAuthority {
+            async fn authorize_stage(
+                &self,
+                _context: &wyrd_spec::vala::api::PeerContext,
+                binding: &super::super::peer::StageBinding,
+                body: &[u8],
+                now: chrono::DateTime<chrono::Utc>,
+            ) -> Result<super::super::peer::AuthorizedStage, super::super::peer::PeerSecurityError>
+            {
+                let claims = super::super::peer::StageTicketClaims::for_binding(
+                    binding,
+                    super::super::peer::stage_body_digest(body)
+                        .map_err(|_| super::super::peer::PeerSecurityError::Claims)?,
+                    (now + chrono::Duration::hours(1)).timestamp_millis(),
+                    0,
+                    Vec::new(),
+                );
+                Ok(super::super::peer::AuthorizedStage {
+                    claims,
+                    tenant_id: self.tenant,
+                })
+            }
+        }
+
+        let oracle_resources = crate::resources::BifrostRuntimeResources::composed_for_test(
+            4 << 30,
+            1 << 30,
+            [crate::resources::BifrostRole::Oracle],
+        )
+        .oracle()
+        .expect("oracle resources");
+        let node_id = wyrd_spec::vala::api::NodeId::new(uuid::Uuid::now_v7());
+        let local_role = crate::cluster::RegisteredRole {
+            key: wyrd_spec::vala::api::ClusterNodeKey {
+                node_id,
+                role: wyrd_spec::vala::api::ClusterRole::Oracle,
+            },
+            fencing_token: 1,
+            capabilities: wyrd_spec::vala::api::ClusterCapabilities::OracleV1(
+                wyrd_spec::vala::api::OracleCapabilitiesV1 {
+                    storage_protocol_version: 1,
+                    cpu_cores: 4.0,
+                    memory_budget_bytes: 512 * 1024 * 1024,
+                    cpu_cores_per_slot: 1.0,
+                    memory_bytes_per_slot: 128 * 1024 * 1024,
+                    raw_slots: 4,
+                    usable_slots: 4,
+                    supported_classes: vec![
+                        crate::oracle::QueryClass::Interactive,
+                        crate::oracle::QueryClass::Analytical,
+                    ],
+                    max_workers_per_query: 4,
+                },
+            ),
+        };
+        let admission = Arc::new(
+            super::super::admission::OracleAdmission::with_config(
+                local_role.clone(),
+                true,
+                super::super::admission::OracleAdmissionConfig::from(&super::super::OracleConfig {
+                    tenant_interactive_slots: 8,
+                    tenant_analytical_slots: 8,
+                    ..super::super::OracleConfig::default()
+                }),
+                oracle_resources.clone(),
+            )
+            .expect("oracle admission"),
+        );
+        let reservations = Arc::new(super::super::dispatcher::ReservationRegistry::new(64, 64));
+        let audit_sink: Arc<dyn super::super::OracleAudit> =
+            Arc::new(super::super::AcceptingOracleAudit);
+
+        let stage_authority = Arc::new(AllowFixtureStageAuthority {
+            tenant: *FIXTURE_TENANT,
+        });
+        let follower_supervisor =
+            Arc::new(super::super::analytical::AnalyticalSupervisor::new());
+        let follower_egress = Arc::new(super::super::analytical::AnalyticalStageEgress::new(
+            node_id,
+            1,
+            chrono::Duration::seconds(30),
+            super::super::dispatcher::BifrostPeerTls::unreachable_for_test(),
+        ));
+        let follower_ingress = super::super::analytical::AnalyticalStageIngress::new(
+            super::super::analytical::AnalyticalStageIngressConfig {
+                node_id,
+                oracle_fence: 1,
+                authority: Arc::clone(&stage_authority)
+                    as Arc<dyn super::super::peer::OracleStageAuthority>,
+                supervisor: Arc::clone(&follower_supervisor),
+                reservations: Arc::clone(&reservations),
+                egress: Arc::clone(&follower_egress),
+                objects: Arc::clone(&warehouse),
+                workloads: oracle_resources.workloads().clone(),
+            },
+        );
+
+        let make_auth_context = || {
+            let mut perms = wyrd_runtime::PermissionSet::default();
+            perms.insert(wyrd_runtime::Permission::bifrost_query_read());
+            super::super::AuthorizedQueryContext::try_new(
+                wyrd_runtime::Principal::new(
+                    wyrd_runtime::PrincipalId::new(uuid::Uuid::now_v7()),
+                    wyrd_runtime::PrincipalKind::User,
+                    *FIXTURE_TENANT,
+                    perms,
+                ),
+                *FIXTURE_TENANT,
+                wyrd_spec::request_id::RequestId::now_v7(),
+                None,
+                wyrd_spec::vala::api::AuthMethod::Internal,
+                wyrd_runtime::Permission::bifrost_query_read(),
+            )
+            .expect("authorized query context")
+        };
+
+        let fixture_cut = Arc::new(crate::catalog::PinnedSealedTable {
+            binding: crate::catalog::TenantTableBinding::resolve((
+                *FIXTURE_TENANT,
+                crate::catalog::TableRef::new(crate::namespaces::BifrostNamespace::Traces, "spans"),
+            ))
+            .expect("binding"),
+            table_uid: crate::catalog::TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes()),
+            iceberg_table: super::super::exec::tests::projection_fixture_table(),
+            snapshot_id: Some(1),
+            snapshot_digest: "r4-snap".to_owned(),
+            iceberg_file_paths: Arc::new(std::collections::BTreeSet::new()),
+            iceberg_files: Arc::new(Vec::new()),
+            cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
+            hot_files: Vec::new(),
+            hot_manifest_digest: "r4-hot".to_owned(),
+            estimated_bytes: 0,
+            publication_revisions: HashMap::new(),
+        });
+
+        let spawn_scan_attempt = |scan_v2: bool, follower: bool| {
             let warehouse = Arc::clone(&warehouse);
+            let admission = Arc::clone(&admission);
+            let audit_sink = Arc::clone(&audit_sink);
+            let fixture_cut = Arc::clone(&fixture_cut);
+            let oracle_resources = oracle_resources.clone();
+            let follower_ingress = Arc::clone(&follower_ingress);
+            let reservations = Arc::clone(&reservations);
             let schema = batch.schema();
             let path_str = path.to_string();
             let size = file_bytes.len();
-            tokio::spawn(async move {
-                use datafusion_distributed::WorkerPlanRewriteHandler as _;
-
+            let attempt_cancel_tx = Arc::new(std::sync::Mutex::new(None::<CancellationToken>));
+            let attempt_cancel_rx = Arc::clone(&attempt_cancel_tx);
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let ready_tx = Arc::clone(&ready);
+            let handle = tokio::spawn(async move {
                 let source: Arc<dyn FileSource> = if follower {
                     let mut opts = vortex_datafusion::VortexTableOptions::default();
                     opts.scan_v2 = scan_v2;
@@ -6937,40 +8246,215 @@ pub(crate) mod tests {
                     None,
                 )
                 .expect("plan scan");
-                let grant = super::super::bindings::OracleExecutionGrant {
-                    query_class: crate::oracle::QueryClass::Analytical,
-                    cancellation: cancel.clone(),
-                    deadline: chrono::Utc::now() + chrono::Duration::hours(1),
-                };
-                let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
-                let session_cfg = datafusion::prelude::SessionConfig::new();
-                let plan = if follower {
-                    let handler = super::super::exec::TenantWarehouseReads::with_attempt(
-                        warehouse,
-                        *FIXTURE_TENANT,
-                        cancel,
-                        Some(Arc::clone(&pool)
-                            as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+
+                let now = chrono::Utc::now();
+                let wall_deadline = now + chrono::Duration::hours(1);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+                if follower {
+                    use futures_util::StreamExt as _;
+
+                    // Register a real follower reservation + authorize graph via
+                    // `AnalyticalStageIngress`, then execute through the follower `Worker`
+                    // which invokes the registered `AnalyticalSessionBuilder` +
+                    // `TenantWarehouseReads` `WorkerPlanRewriteHandler`.
+                    let query_id = super::super::QueryId::new(uuid::Uuid::now_v7());
+                    let df_query_id = uuid::Uuid::now_v7();
+                    let graph_key = super::super::analytical::AnalyticalGraphKey {
+                        public_query_id: super::super::analytical::PublicQueryId::from_uuid(
+                            query_id.as_uuid(),
+                        ),
+                        datafusion_query_id:
+                            super::super::analytical::DataFusionQueryId::from_uuid(df_query_id),
+                    };
+                    let envelope = oracle_resources
+                        .try_acquire_query(crate::resources::OracleResourceRequest::for_class(
+                            crate::oracle::QueryClass::Analytical,
+                            1,
+                        ))
+                        .expect("follower envelope");
+                    let held = reservations
+                        .hold(
+                            &wyrd_spec::vala::api::ReserveNodeSlotsRequest {
+                                query_id,
+                                leader_node_id: node_id,
+                                leader_fencing_token: 1,
+                                expires_at: wall_deadline,
+                                graph: wyrd_spec::vala::api::AnalyticalGraphRef {
+                                    public_query_id: query_id.as_uuid(),
+                                    datafusion_query_id: df_query_id,
+                                },
+                            },
+                            now,
+                            Box::new(envelope),
+                        )
+                        .expect("hold follower grant");
+                    let res_id_str = held.reservation().reservation_id.as_uuid().to_string();
+                    let wire_identity = super::super::analytical_transport::StageWireIdentity {
+                        source_node_id: node_id,
+                        source_fence: 1,
+                        tenant_id: *FIXTURE_TENANT,
+                        graph: graph_key,
+                        snapshot_digest: "r4-snap".to_owned(),
+                        stage_id: 0,
+                        task_id: Some(0),
+                        attempt: 0,
+                        reservation_id: res_id_str,
+                        permission_digest: "r4-perms".to_owned(),
+                    };
+                    let mut headers = http::HeaderMap::new();
+                    wire_identity
+                        .write(&mut headers)
+                        .expect("encode wire identity");
+                    let binding = wire_identity.to_binding(
+                        super::super::peer::StageOperationV1::SetPlan,
+                        node_id,
+                        1,
                     );
-                    handler
-                        .rewrite_worker_plan(datafusion_distributed::WorkerPlanRewriteEvent {
-                            plan,
-                            session_config: &session_cfg,
+                    let body = b"r4-cancel-stage";
+                    let claims = super::super::peer::StageTicketClaims::for_binding(
+                        &binding,
+                        super::super::peer::stage_body_digest(body).expect("body digest"),
+                        wall_deadline.timestamp_millis(),
+                        0,
+                        Vec::new(),
+                    );
+                    let peer_ctx = claims
+                        .to_context(super::super::peer::StageOperationV1::SetPlan)
+                        .expect("peer context");
+                    super::super::analytical_transport::write_context(&mut headers, &peer_ctx)
+                        .expect("write peer context");
+                    let _ = follower_ingress
+                        .authorize_stage_message(
+                            super::super::peer::StageOperationV1::SetPlan,
+                            &headers,
+                            body,
+                            now,
+                        )
+                        .await
+                        .expect("authorize follower graph");
+                    let worker = follower_ingress
+                        .graph_worker(&graph_key)
+                        .expect("graph_worker ok")
+                        .expect("follower worker present");
+                    let task_key = datafusion_distributed::TaskKey {
+                        query_id: df_query_id,
+                        stage_id: 0,
+                        task_number: 0,
+                    };
+                    let set_plan_req = datafusion_distributed::SetPlanRequest {
+                        task_key,
+                        task_count: 1,
+                        plan: datafusion_distributed::MaybeEncoded::Decoded(plan),
+                        work_unit_feed_declarations: Vec::new(),
+                        target_worker_url: url::Url::parse("http://follower.invalid")
+                            .expect("url"),
+                        query_start_time_ns: 0,
+                    };
+                    let _metrics_stream = worker
+                        .coordinator_channel(
+                            headers,
+                            set_plan_req,
+                            futures_util::stream::empty().boxed(),
+                        )
+                        .await
+                        .expect("follower coordinator_channel sets and rewrites plan");
+                    // Dropping `held` settles the follower graph through the real
+                    // `AnalyticalStageIngress` settlement driver, cancelling its token.
+                    let cancel_trigger = CancellationToken::new();
+                    let cancel_watcher = cancel_trigger.clone();
+                    tokio::spawn(async move {
+                        cancel_watcher.cancelled().await;
+                        drop(held);
+                    });
+                    *attempt_cancel_tx.lock().expect("lock") = Some(cancel_trigger);
+                    ready_tx.notify_one();
+                    let (streams, _task_ctx) = worker
+                        .execute_task(datafusion_distributed::ExecuteTaskRequest {
+                            task_key,
+                            target_partition_start: 0,
+                            target_partition_end: 1,
+                            producer_head: datafusion_distributed::ProducerHead::None,
                         })
-                        .expect("follower rewrite")
-                        .plan
+                        .await?;
+                    let mut out = Vec::new();
+                    for mut s in streams {
+                        while let Some(item) = s.next().await {
+                            out.push(item?);
+                        }
+                    }
+                    Ok(out)
                 } else {
-                    bind_plan_attempt_context(
-                        plan.as_ref(),
-                        Some(cancel),
-                        Some(Arc::clone(&pool)
-                            as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
-                    );
-                    plan
-                };
-                let task_ctx = super::super::bindings::bind_test_session(session_cfg, pool, grant);
-                datafusion::physical_plan::collect(plan, task_ctx).await
-            })
+                    // Production leader path: admit via `OracleAdmission`, bind via `audit_and_bind_with`.
+                    let attempt_id = super::super::QueryId::new(uuid::Uuid::now_v7());
+                    let context = make_auth_context();
+                    let admitted = admission
+                        .admit_for_attempt(
+                            super::super::admission::PreparedAdmission {
+                                tenant: *FIXTURE_TENANT,
+                                query_class: crate::oracle::QueryClass::Analytical,
+                                target_partitions: 1,
+                                deadline,
+                                cancellation: CancellationToken::new(),
+                            },
+                            attempt_id,
+                        )
+                        .await
+                        .expect("admit leader query");
+                    let cancel_token = admitted.cancellation.clone();
+                    *attempt_cancel_tx.lock().expect("lock") = Some(cancel_token);
+                    ready_tx.notify_one();
+                    let config = crate::resources::OracleSessionShape::for_test()
+                        .session_config()
+                        .with_extension(Arc::new(super::super::OracleExecutionLock::new()));
+                    let retained = super::super::RetainedPhysicalPlan {
+                        config,
+                        root: plan,
+                        analyze: false,
+                        live_listing_lost: false,
+                    };
+                    let profile = super::super::profile::QueryProfile::disabled_shared();
+                    let request = wyrd_spec::vala::api::BifrostQueryRequest {
+                        sql: "SELECT * FROM t".to_owned(),
+                        params: Vec::new(),
+                        deadline_ms: None,
+                    };
+                    let perm_digest = super::super::audit_digest("r4-cancel")
+                        .expect("audit digest");
+                    let _lock = super::super::audit_and_bind_with(
+                        audit_sink.as_ref(),
+                        super::super::CutAuditInput {
+                            context: &context,
+                            request: &request,
+                            cuts: std::slice::from_ref(fixture_cut.as_ref()),
+                            permission_digest: &perm_digest,
+                            query_class: crate::oracle::QueryClass::Interactive,
+                            oracle_count: 1,
+                            deadline,
+                            admitted: &admitted,
+                        },
+                        &retained,
+                        wall_deadline,
+                        None,
+                        &profile,
+                    )
+                    .expect("production audit_and_bind_with succeeds");
+                    let exec = admitted.execution().expect("admitted execution");
+                    let task_ctx = Arc::new(datafusion::execution::TaskContext::new(
+                        None,
+                        "r4-leader".to_owned(),
+                        retained.config,
+                        HashMap::new(),
+                        HashMap::new(),
+                        HashMap::new(),
+                        HashMap::new(),
+                        Arc::clone(exec.runtime()),
+                    ));
+                    let res = datafusion::physical_plan::collect(retained.root, task_ctx).await;
+                    admitted.release();
+                    res
+                }
+            });
+            (handle, attempt_cancel_rx, ready)
         };
 
         // 1. Prepared-index single-flight wait on real opener (`validate_file` / `ensure_prepared_index`).
@@ -6979,18 +8463,23 @@ pub(crate) mod tests {
         let idx_pause = crate::storage::file_cache::TestFlightPause::new();
         file_cache.set_prepared_index_pause(Some(Arc::clone(&idx_pause)));
 
-        let leader = spawn_scan_attempt(CancellationToken::new(), true, false);
+        let (leader, _leader_cancel, _leader_ready) = spawn_scan_attempt(true, false);
         idx_pause.wait_leader_entered().await;
 
-        let cancel_waiter = CancellationToken::new();
-        let cancelled = spawn_scan_attempt(cancel_waiter.clone(), true, true);
-        let survivor = spawn_scan_attempt(CancellationToken::new(), true, false);
+        let (cancelled, cancelled_token_cell, cancelled_ready) = spawn_scan_attempt(true, true);
+        let (survivor, _surv_cancel, _surv_ready) = spawn_scan_attempt(true, false);
         tokio::time::timeout(Duration::from_secs(2), idx_pause.wait_for_waiters(2))
             .await
             .expect("both followers must enter prepared_indexes single-flight wait");
 
         let misses_before_cancel = file_cache.stats()[1].misses;
-        cancel_waiter.cancel();
+        cancelled_ready.notified().await;
+        cancelled_token_cell
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .expect("cancel token bound")
+            .cancel();
         let cancelled_res = tokio::time::timeout(Duration::from_millis(400), cancelled)
             .await
             .expect("cancelled preparation waiter must exit promptly while leader is paused")
@@ -7002,7 +8491,7 @@ pub(crate) mod tests {
         assert_eq!(
             file_cache.stats()[1].misses,
             misses_before_cancel,
-            "cancelled waiter must not trigger duplicate index build"
+            "cancelled waiter must not trigger duplicate index build while leader is held"
         );
 
         idx_pause.release();
@@ -7035,12 +8524,12 @@ pub(crate) mod tests {
             let seg_pause = crate::storage::file_cache::TestFlightPause::new();
             file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&seg_pause)));
 
-            let seg_leader = spawn_scan_attempt(CancellationToken::new(), scan_v2, follower);
+            let (seg_leader, _, _) = spawn_scan_attempt(scan_v2, follower);
             seg_pause.wait_leader_entered().await;
 
-            let cancel_seg = CancellationToken::new();
-            let seg_cancelled = spawn_scan_attempt(cancel_seg.clone(), scan_v2, follower);
-            let seg_survivor = spawn_scan_attempt(CancellationToken::new(), scan_v2, follower);
+            let (seg_cancelled, seg_cancel_cell, seg_cancel_ready) =
+                spawn_scan_attempt(scan_v2, follower);
+            let (seg_survivor, _, _) = spawn_scan_attempt(scan_v2, follower);
             tokio::time::timeout(Duration::from_secs(2), seg_pause.wait_for_waiters(2))
                 .await
                 .unwrap_or_else(|_| {
@@ -7048,7 +8537,13 @@ pub(crate) mod tests {
                 });
 
             let seg_misses_before = file_cache.stats()[0].misses;
-            cancel_seg.cancel();
+            seg_cancel_ready.notified().await;
+            seg_cancel_cell
+                .lock()
+                .expect("lock")
+                .as_ref()
+                .expect("seg cancel token bound")
+                .cancel();
             let seg_cancelled_res = tokio::time::timeout(Duration::from_millis(400), seg_cancelled)
                 .await
                 .unwrap_or_else(|_| panic!("{label}: cancelled segment waiter must exit promptly"))
@@ -7057,7 +8552,11 @@ pub(crate) mod tests {
                 seg_cancelled_res.is_err(),
                 "{label}: cancelled waiter must error"
             );
-            assert_eq!(file_cache.stats()[0].misses, seg_misses_before);
+            assert_eq!(
+                file_cache.stats()[0].misses,
+                seg_misses_before,
+                "{label}: cancelled segment waiter must not trigger duplicate decode while leader is held"
+            );
 
             seg_pause.release();
             file_cache.set_unwrapped_segment_pause(None);
@@ -7116,12 +8615,19 @@ pub(crate) mod tests {
             .await
             .expect("put dict file");
 
-        let spawn_dict_agg_attempt = |cancel: CancellationToken| {
+        let spawn_dict_agg_attempt = || {
             let warehouse = Arc::clone(&warehouse);
+            let admission = Arc::clone(&admission);
+            let audit_sink = Arc::clone(&audit_sink);
+            let fixture_cut = Arc::clone(&fixture_cut);
             let schema = Arc::clone(&dict_schema);
             let path_str = dict_path.to_string();
             let size = dict_bytes.len();
-            tokio::spawn(async move {
+            let cancel_cell = Arc::new(std::sync::Mutex::new(None::<CancellationToken>));
+            let cancel_cell_tx = Arc::clone(&cancel_cell);
+            let ready = Arc::new(tokio::sync::Notify::new());
+            let ready_tx = Arc::clone(&ready);
+            let handle = tokio::spawn(async move {
                 use datafusion::common::tree_node::{Transformed, TreeNode as _};
 
                 let df_ctx = datafusion::prelude::SessionContext::new();
@@ -7198,25 +8704,76 @@ pub(crate) mod tests {
                     .expect("swap")
                     .data;
                 let fused = super::super::vortex_engine::planner::fuse_vortex_plans(swapped);
-                let grant = super::super::bindings::OracleExecutionGrant {
-                    query_class: crate::oracle::QueryClass::Analytical,
-                    cancellation: cancel.clone(),
-                    deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+                let wall_deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+                let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+                let attempt_id = super::super::QueryId::new(uuid::Uuid::now_v7());
+                let context = make_auth_context();
+                let admitted = admission
+                    .admit_for_attempt(
+                        super::super::admission::PreparedAdmission {
+                            tenant: *FIXTURE_TENANT,
+                            query_class: crate::oracle::QueryClass::Interactive,
+                            target_partitions: 1,
+                            deadline,
+                            cancellation: CancellationToken::new(),
+                        },
+                        attempt_id,
+                    )
+                    .await
+                    .expect("admit dict leader query");
+                *cancel_cell_tx.lock().expect("lock") = Some(admitted.cancellation.clone());
+                ready_tx.notify_one();
+                let config = crate::resources::OracleSessionShape::for_test()
+                    .session_config()
+                    .with_extension(Arc::new(super::super::OracleExecutionLock::new()));
+                let retained = super::super::RetainedPhysicalPlan {
+                    config,
+                    root: fused,
+                    analyze: false,
+                    live_listing_lost: false,
                 };
-                let pool = RecordingMemoryPool::new(64 * 1024 * 1024);
-                bind_plan_attempt_context(
-                    fused.as_ref(),
-                    Some(cancel),
-                    Some(Arc::clone(&pool)
-                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
-                );
-                let task_ctx = super::super::bindings::bind_test_session(
-                    datafusion::prelude::SessionConfig::new(),
-                    pool,
-                    grant,
-                );
-                datafusion::physical_plan::collect(fused, task_ctx).await
-            })
+                let profile = super::super::profile::QueryProfile::disabled_shared();
+                let request = wyrd_spec::vala::api::BifrostQueryRequest {
+                    sql: "SELECT cat, COUNT(*) FROM t GROUP BY cat".to_owned(),
+                    params: Vec::new(),
+                    deadline_ms: None,
+                };
+                let perm_digest = super::super::audit_digest("r4-dict-cancel")
+                    .expect("audit digest");
+                let _lock = super::super::audit_and_bind_with(
+                    audit_sink.as_ref(),
+                    super::super::CutAuditInput {
+                        context: &context,
+                        request: &request,
+                        cuts: std::slice::from_ref(fixture_cut.as_ref()),
+                        permission_digest: &perm_digest,
+                        query_class: crate::oracle::QueryClass::Interactive,
+                        oracle_count: 1,
+                        deadline,
+                        admitted: &admitted,
+                    },
+                    &retained,
+                    wall_deadline,
+                    None,
+                    &profile,
+                )
+                .expect("production audit_and_bind_with for dict agg");
+                let exec = admitted.execution().expect("admitted dict execution");
+                let task_ctx = Arc::new(datafusion::execution::TaskContext::new(
+                    None,
+                    "r4-dict-leader".to_owned(),
+                    retained.config,
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    HashMap::new(),
+                    Arc::clone(exec.runtime()),
+                ));
+                let res = datafusion::physical_plan::collect(retained.root, task_ctx).await;
+                admitted.release();
+                res
+            });
+            (handle, cancel_cell, ready)
         };
 
         warehouse.storage().clear_data_cache_for_test();
@@ -7224,21 +8781,44 @@ pub(crate) mod tests {
         let dict_pause = crate::storage::file_cache::TestFlightPause::new();
         file_cache.set_flat_dict_pause(Some(Arc::clone(&dict_pause)));
 
-        let d_leader = spawn_dict_agg_attempt(CancellationToken::new());
+        let (d_leader, _, _) = spawn_dict_agg_attempt();
         dict_pause.wait_leader_entered().await;
-        let cancel_dict = CancellationToken::new();
-        let d_cancelled = spawn_dict_agg_attempt(cancel_dict.clone());
-        let d_survivor = spawn_dict_agg_attempt(CancellationToken::new());
+        let (d_cancelled, d_cancel_cell, d_cancel_ready) = spawn_dict_agg_attempt();
+        let (d_survivor, _, _) = spawn_dict_agg_attempt();
         tokio::time::timeout(Duration::from_secs(2), dict_pause.wait_for_waiters(2))
             .await
             .expect("dict followers must enter flat_dicts single-flight wait");
 
-        cancel_dict.cancel();
+        let dict_misses_before = file_cache.stats()[2].misses;
+        let dict_builds_before = file_cache.dict_hot_path_stats().flat_dict_builds;
+        let dict_fallbacks_before = file_cache.dict_hot_path_stats().legacy_dict_fallbacks;
+        d_cancel_ready.notified().await;
+        d_cancel_cell
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .expect("dict cancel token bound")
+            .cancel();
         let d_cancelled_res = tokio::time::timeout(Duration::from_millis(400), d_cancelled)
             .await
             .expect("cancelled dict waiter must exit promptly")
             .expect("dict cancel join");
         assert!(d_cancelled_res.is_err());
+        assert_eq!(
+            file_cache.stats()[2].misses,
+            dict_misses_before,
+            "cancelled dict waiter must not start a duplicate FlatDict miss while leader is held"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().flat_dict_builds,
+            dict_builds_before,
+            "cancelled dict waiter must not start a duplicate FlatDict build while leader is held"
+        );
+        assert_eq!(
+            file_cache.dict_hot_path_stats().legacy_dict_fallbacks,
+            dict_fallbacks_before,
+            "cancelled dict waiter must not fall back to default decode while leader is held"
+        );
 
         dict_pause.release();
         file_cache.set_flat_dict_pause(None);

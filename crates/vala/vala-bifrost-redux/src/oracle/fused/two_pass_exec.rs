@@ -578,8 +578,9 @@ async fn execute_two_pass_top_k(
     }
 
     // Pass 2: aggregate ALL rows belonging to admitted scalar keys into full
-    // composite groups.
-    let mut composite_counts = run_pass2_composite_agg(
+    // composite groups while keeping `admission` (and its Pass-1 candidate-set
+    // reservation) live throughout Pass 2.
+    let (mut composite_counts, _pass2_reservation) = run_pass2_composite_agg(
         &spec,
         &files,
         &object_store,
@@ -588,6 +589,10 @@ async fn execute_two_pass_top_k(
         &admission,
     )
     .await?;
+
+    // Pass 2 is complete; drop the Pass-1 candidate set and release its
+    // reservation before sorting and emitting the output batch.
+    drop(admission);
 
     let scalar_pos = spec.scalar_group_pos;
     let secondary = spec.admission_spec.secondary_order();
@@ -614,6 +619,9 @@ async fn execute_two_pass_top_k(
     let end = offset.saturating_add(limit).min(composite_counts.len());
     let winners = &composite_counts[offset..end];
 
+    // `_pass2_reservation` remains held through sorting and output batch
+    // emission, settling back to zero when `composite_counts` and this future
+    // drop on return or stream cancellation.
     emit_two_pass_batch(&spec, winners)
 }
 
@@ -742,25 +750,26 @@ async fn run_pass1_admission(
 
     Ok(match state {
         Pass1State::Str(s) => {
-            TypedAdmission::Str(s.select_candidates_for_spec(&spec.admission_spec))
+            TypedAdmission::Str(s.select_candidates_for_spec(&spec.admission_spec)?)
         }
         Pass1State::Bytes(s) => {
-            TypedAdmission::Bytes(s.select_candidates_for_spec(&spec.admission_spec))
+            TypedAdmission::Bytes(s.select_candidates_for_spec(&spec.admission_spec)?)
         }
         Pass1State::Int64(s) => {
-            TypedAdmission::Int64(s.select_candidates_for_spec(&spec.admission_spec))
+            TypedAdmission::Int64(s.select_candidates_for_spec(&spec.admission_spec)?)
         }
         Pass1State::UInt64(s) => {
-            TypedAdmission::UInt64(s.select_candidates_for_spec(&spec.admission_spec))
+            TypedAdmission::UInt64(s.select_candidates_for_spec(&spec.admission_spec)?)
         }
         Pass1State::Bool(s) => {
-            TypedAdmission::Bool(s.select_candidates_for_spec(&spec.admission_spec))
+            TypedAdmission::Bool(s.select_candidates_for_spec(&spec.admission_spec)?)
         }
     })
 }
 
 /// Runs Pass 2 across all selected files, aggregating every row whose scalar
-/// key is admitted by `admission` into its full composite group key.
+/// key is admitted by `admission` into its full composite group key and
+/// returning the live [`FusedReservation`] alongside the collected entries.
 ///
 /// # Errors
 ///
@@ -773,7 +782,7 @@ async fn run_pass2_composite_agg(
     cancel: Option<&CancellationToken>,
     pool: &Arc<dyn MemoryPool>,
     admission: &TypedAdmission,
-) -> DataFusionResult<Vec<(Vec<CompositeKeyVal>, i64)>> {
+) -> DataFusionResult<(Vec<(Vec<CompositeKeyVal>, i64)>, FusedReservation)> {
     let mut counts: HashMap<Vec<CompositeKeyVal>, i64> = HashMap::new();
     let mut key_heap_bytes: usize = 0;
     let mut reservation = FusedReservation::new("FusedTwoPassTopK::pass2", pool);
@@ -845,19 +854,46 @@ async fn run_pass2_composite_agg(
                         .capacity()
                         .saturating_mul(std::mem::size_of::<CompositeKeyVal>())
                         .saturating_add(key.iter().map(CompositeKeyVal::heap_bytes).sum());
+                    let projected_capacity = if counts.len() == counts.capacity() {
+                        counts.capacity().saturating_mul(2).max(4)
+                    } else {
+                        counts.capacity()
+                    };
+                    let entry_bytes =
+                        std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>().saturating_add(16);
+                    let projected_bytes = projected_capacity
+                        .saturating_mul(entry_bytes)
+                        .saturating_add(key_heap_bytes)
+                        .saturating_add(extra);
+                    reservation.sync_exact(projected_bytes)?;
                     key_heap_bytes = key_heap_bytes.saturating_add(extra);
                     counts.insert(key, 1);
-                    let table_bytes = counts
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>() + 16)
-                        .saturating_add(key_heap_bytes);
-                    reservation.sync(table_bytes)?;
                 }
             }
         }
     }
 
-    Ok(counts.into_iter().collect())
+    let entry_bytes = std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>().saturating_add(16);
+    let table_bytes = counts
+        .capacity()
+        .saturating_mul(entry_bytes)
+        .saturating_add(key_heap_bytes);
+    let vec_bytes = counts
+        .len()
+        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>());
+    // Fallibly reserve the output Vec backing buffer before draining `counts`.
+    reservation.sync_exact(table_bytes.saturating_add(vec_bytes))?;
+
+    let mut result = Vec::with_capacity(counts.len());
+    result.extend(counts);
+    // `counts` is now dropped; shrink reservation to the live Vec + key heap
+    // bytes and return ownership to the caller through sorting and emission.
+    let live_vec_bytes = result
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>())
+        .saturating_add(key_heap_bytes);
+    reservation.sync_exact(live_vec_bytes)?;
+    Ok((result, reservation))
 }
 
 /// Extracts one [`CompositeKeyVal`] from `array` at `row`, unwrapping

@@ -73,6 +73,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fmt;
 use std::hash::Hash;
 use std::mem::size_of;
 use std::sync::Arc;
@@ -155,10 +156,12 @@ pub(crate) enum TwoPassDeclineReason {
     #[error("two-pass admission declined: secondary sort does not follow the pass-1 scalar key")]
     UnsupportedSecondaryOrder,
     /// Pass-1 scalar key is not a member of the final composite `GROUP BY` key.
+    #[cfg(test)]
     #[error("two-pass admission declined: pass-1 scalar key is not part of the final group key")]
     ScalarKeyNotInGroupKey,
     /// Deferred pass-2 expression is fallible and row elimination could
     /// suppress an evaluation error.
+    #[cfg(test)]
     #[error(
         "two-pass admission declined: fallible expression could have errors suppressed by elimination"
     )]
@@ -195,6 +198,7 @@ pub(crate) enum ScalarKeyMembership {
     /// Scalar key is a member of the final composite group key.
     InFinalGroupKey,
     /// Scalar key is absent from the final composite group key.
+    #[cfg(test)]
     OutsideFinalGroupKey,
 }
 
@@ -214,6 +218,7 @@ pub(crate) enum ExpressionFallibility {
     /// All deferred pass-2 expressions are infallible on valid input rows.
     Infallible,
     /// At least one deferred pass-2 expression is fallible.
+    #[cfg(test)]
     Fallible,
 }
 
@@ -224,9 +229,8 @@ pub(crate) enum ExpressionFallibility {
 /// incomplete-domain two-pass specifications unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompleteDomainProof {
+    #[cfg(test)]
     output_mode: AggregateOutputMode,
-    total_selected_files: usize,
-    total_selected_partitions: usize,
 }
 
 impl CompleteDomainProof {
@@ -242,8 +246,8 @@ impl CompleteDomainProof {
     pub(crate) const fn verify(
         output_mode: AggregateOutputMode,
         coverage: DomainCoverage,
-        total_selected_files: usize,
-        total_selected_partitions: usize,
+        _total_selected_files: usize,
+        _total_selected_partitions: usize,
     ) -> Result<Self, TwoPassDeclineReason> {
         if output_mode.is_partial() {
             return Err(TwoPassDeclineReason::SplitWorkerDomain);
@@ -252,31 +256,17 @@ impl CompleteDomainProof {
             return Err(TwoPassDeclineReason::IncompleteDomainCoverage);
         }
         Ok(Self {
+            #[cfg(test)]
             output_mode,
-            total_selected_files,
-            total_selected_partitions,
         })
     }
 
     /// Returns the proven non-partial [`AggregateOutputMode`] (`Single` or `Final`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn output_mode(self) -> AggregateOutputMode {
         self.output_mode
-    }
-
-    /// Returns the number of selected pinned files covered by this proof.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn total_selected_files(self) -> usize {
-        self.total_selected_files
-    }
-
-    /// Returns the number of selected partitions covered by this proof.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn total_selected_partitions(self) -> usize {
-        self.total_selected_partitions
     }
 }
 
@@ -319,9 +309,11 @@ pub(crate) struct TwoPassEligibilityInput {
 /// fallible expressions, and a non-overflowing `retention_bound = limit + offset`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TwoPassAdmissionSpec {
+    #[cfg(test)]
     domain_proof: CompleteDomainProof,
     limit: usize,
     offset: usize,
+    #[cfg(test)]
     retention_bound: usize,
     secondary_order: SecondaryScalarOrder,
 }
@@ -347,6 +339,8 @@ impl TwoPassAdmissionSpec {
             Ok(proof) => proof,
             Err(reason) => return Err(reason),
         };
+        #[cfg(not(test))]
+        let _ = domain_proof;
 
         if matches!(input.having_clause, HavingClause::Present) {
             return Err(TwoPassDeclineReason::HasHavingPredicate);
@@ -354,35 +348,42 @@ impl TwoPassAdmissionSpec {
         if !matches!(input.primary_order, PrimaryOrderKind::CountStarDesc) {
             return Err(TwoPassDeclineReason::NonCountPrimaryOrder);
         }
-        if !matches!(
-            input.scalar_key_membership,
-            ScalarKeyMembership::InFinalGroupKey
-        ) {
-            return Err(TwoPassDeclineReason::ScalarKeyNotInGroupKey);
+        match input.scalar_key_membership {
+            ScalarKeyMembership::InFinalGroupKey => {}
+            #[cfg(test)]
+            ScalarKeyMembership::OutsideFinalGroupKey => {
+                return Err(TwoPassDeclineReason::ScalarKeyNotInGroupKey);
+            }
         }
         let Some(secondary_order) = input.secondary_scalar_order else {
             return Err(TwoPassDeclineReason::UnsupportedSecondaryOrder);
         };
-        if matches!(
-            input.expression_fallibility,
-            ExpressionFallibility::Fallible
-        ) {
-            return Err(TwoPassDeclineReason::FallibleExpression);
+        match input.expression_fallibility {
+            ExpressionFallibility::Infallible => {}
+            #[cfg(test)]
+            ExpressionFallibility::Fallible => {
+                return Err(TwoPassDeclineReason::FallibleExpression);
+            }
         }
         let Some(retention_bound) = input.limit.checked_add(input.offset) else {
             return Err(TwoPassDeclineReason::UnsupportedAggregateShape);
         };
+        #[cfg(not(test))]
+        let _ = retention_bound;
 
         Ok(Self {
+            #[cfg(test)]
             domain_proof,
             limit: input.limit,
             offset: input.offset,
+            #[cfg(test)]
             retention_bound,
             secondary_order,
         })
     }
 
     /// Returns the validated complete-domain proof.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn domain_proof(&self) -> CompleteDomainProof {
@@ -404,6 +405,7 @@ impl TwoPassAdmissionSpec {
     }
 
     /// Returns the singleton retention bound `N = limit + offset`.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn retention_bound(&self) -> usize {
@@ -462,15 +464,30 @@ impl AdmissionKeySize for Vec<u8> {
 /// [`SecondaryScalarOrder`], and `NULL` (whenever `null_count > 0`) are
 /// admitted. Pass 2 must aggregate **all** selected rows whose scalar key
 /// satisfies [`Self::is_admitted`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Owns its [`FusedReservation`] sized to the admitted candidate set so
+/// governed memory remains charged until Pass 2 drops the candidate set.
 pub(crate) struct TwoPassAdmission<K: Eq + Hash> {
     admitted_keys: HashSet<K>,
     admit_null: bool,
+    #[cfg(test)]
     repeated_key_count: usize,
+    #[cfg(test)]
     admitted_singleton_count: usize,
-    total_rows: u64,
+    #[cfg(test)]
     admitted_rows: u64,
     eliminated_rows: u64,
+    _reservation: FusedReservation,
+}
+
+impl<K: Eq + Hash + fmt::Debug> fmt::Debug for TwoPassAdmission<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TwoPassAdmission")
+            .field("admitted_keys", &self.admitted_keys)
+            .field("admit_null", &self.admit_null)
+            .field("eliminated_rows", &self.eliminated_rows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<K: Eq + Hash> TwoPassAdmission<K> {
@@ -490,20 +507,15 @@ impl<K: Eq + Hash> TwoPassAdmission<K> {
     ///
     /// Profitability only chooses whether pass-2 elimination pays; it never
     /// narrows or drops an admitted candidate.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn is_profitable(&self) -> bool {
         self.eliminated_rows > 0
     }
 
-    /// Returns the set of admitted non-null scalar keys.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn admitted_keys(&self) -> &HashSet<K> {
-        &self.admitted_keys
-    }
-
     /// Returns whether SQL `NULL` is conservatively admitted into pass 2.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn admit_null(&self) -> bool {
@@ -511,7 +523,7 @@ impl<K: Eq + Hash> TwoPassAdmission<K> {
     }
 
     /// Returns the total number of admitted scalar keys, including `NULL` when
-    /// [`Self::admit_null`] is `true`.
+    /// `admit_null` is `true`.
     #[inline]
     #[must_use]
     pub(crate) fn admitted_key_count(&self) -> usize {
@@ -519,6 +531,7 @@ impl<K: Eq + Hash> TwoPassAdmission<K> {
     }
 
     /// Returns the number of admitted repeated non-null scalar keys (`count >= 2`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn repeated_key_count(&self) -> usize {
@@ -526,20 +539,15 @@ impl<K: Eq + Hash> TwoPassAdmission<K> {
     }
 
     /// Returns the number of admitted singleton non-null scalar keys (`count == 1`).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn admitted_singleton_count(&self) -> usize {
         self.admitted_singleton_count
     }
 
-    /// Returns total selected rows observed in pass 1 (including `NULL`s).
-    #[inline]
-    #[must_use]
-    pub(crate) const fn total_rows(&self) -> u64 {
-        self.total_rows
-    }
-
     /// Returns total selected rows belonging to admitted keys (including `NULL`s).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn admitted_rows(&self) -> u64 {
@@ -629,6 +637,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     ///
     /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
     /// inserting a new non-null distinct key exceeds the query [`MemoryPool`].
+    #[cfg(test)]
     pub(crate) fn record_opt_key(&mut self, key: Option<K>) -> DataFusionResult<()> {
         if let Some(value) = key {
             self.record_key(value)
@@ -646,6 +655,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     }
 
     /// Records `count` selected `NULL` scalar key observations.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn record_nulls(&mut self, count: u64) {
         self.null_count = self.null_count.saturating_add(count);
@@ -653,6 +663,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     }
 
     /// Returns the number of distinct non-null scalar keys observed so far.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn distinct_non_null_keys(&self) -> usize {
@@ -660,6 +671,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     }
 
     /// Returns the exact count of selected `NULL` scalar keys observed so far.
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn null_count(&self) -> u64 {
@@ -667,6 +679,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     }
 
     /// Returns total selected rows observed so far (including `NULL`s).
+    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) const fn total_rows(&self) -> u64 {
@@ -675,6 +688,7 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
 
     /// Drops all accumulated counts and shrinks the underlying
     /// [`FusedReservation`] back to zero bytes.
+    #[cfg(test)]
     pub(crate) fn clear(&mut self) {
         self.counts.clear();
         self.counts.shrink_to_fit();
@@ -684,17 +698,42 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
         let _ = self.reservation.sync_exact(0);
     }
 
-    /// Selects the exact candidate superset for `spec`.
-    #[must_use]
+    /// Returns the live byte footprint of [`Self::counts`] and its owned key
+    /// heap allocations.
+    fn current_counts_bytes(&self) -> usize {
+        let entry_bytes = size_of::<K>()
+            .saturating_add(size_of::<u64>())
+            .saturating_add(HASH_SLOT_OVERHEAD_BYTES);
+        self.counts
+            .capacity()
+            .saturating_mul(entry_bytes)
+            .saturating_add(self.key_heap_bytes)
+    }
+
+    /// Selects the exact candidate superset for `spec`, fallibly reserving
+    /// memory for the singleton selection heap and admitted candidate set before
+    /// allocating them.
+    ///
+    /// The returned [`TwoPassAdmission`] retains ownership of the underlying
+    /// [`FusedReservation`] sized to the admitted candidate set until Pass 2
+    /// drops it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// the query [`MemoryPool`] cannot admit the singleton selection heap or
+    /// candidate set.
     pub(crate) fn select_candidates_for_spec(
-        &self,
+        self,
         spec: &TwoPassAdmissionSpec,
-    ) -> TwoPassAdmission<K> {
+    ) -> DataFusionResult<TwoPassAdmission<K>> {
         self.select_candidates(spec.limit(), spec.offset(), spec.secondary_order())
     }
 
     /// Selects the exact pass-2 candidate superset for `limit`, `offset`, and
-    /// `secondary_order`.
+    /// `secondary_order`, fallibly reserving memory for the singleton selection
+    /// heap (`min(limit + offset, singleton_count)`) and admitted candidate set
+    /// before allocating them.
     ///
     /// Retains:
     /// - **All** repeated scalar keys (`count >= 2`).
@@ -702,108 +741,196 @@ impl<K: Eq + Hash + Ord + Clone + AdmissionKeySize> TwoPassAdmissionState<K> {
     ///   the exact `secondary_order` (`Asc`, `Desc`, or deterministic
     ///   `Unspecified`), independent of input or hash-table visit order.
     /// - `NULL` conservatively whenever `null_count > 0`.
-    #[must_use]
+    ///
+    /// Once the candidate set is built, Pass 1's count map and temporary
+    /// selection heap are dropped and the owned [`FusedReservation`] is shrunk
+    /// to the admitted candidate set's live byte footprint and transferred into
+    /// the returned [`TwoPassAdmission`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`datafusion::error::DataFusionError::ResourcesExhausted`] if
+    /// the query [`MemoryPool`] cannot admit the singleton selection heap or
+    /// candidate set.
     pub(crate) fn select_candidates(
-        &self,
+        mut self,
         limit: usize,
         offset: usize,
         secondary_order: SecondaryScalarOrder,
-    ) -> TwoPassAdmission<K> {
+    ) -> DataFusionResult<TwoPassAdmission<K>> {
         let retention_bound = limit.saturating_add(offset);
-        let mut admitted_keys = HashSet::new();
+
         let mut repeated_key_count = 0usize;
-        let mut admitted_rows = 0u64;
-
-        match secondary_order {
-            SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => {
-                // Max-heap keeps the `retention_bound` smallest singleton keys.
-                let mut smallest: BinaryHeap<&K> = BinaryHeap::with_capacity(retention_bound);
-                for (key, &count) in &self.counts {
-                    if count >= 2 {
-                        admitted_keys.insert(key.clone());
-                        repeated_key_count += 1;
-                        admitted_rows = admitted_rows.saturating_add(count);
-                    } else if retention_bound > 0 {
-                        if smallest.len() < retention_bound {
-                            smallest.push(key);
-                        } else if let Some(&worst) = smallest.peek()
-                            && key < worst
-                        {
-                            let _ = smallest.pop();
-                            smallest.push(key);
-                        }
-                    }
-                }
-                let admitted_singleton_count = smallest.len();
-                for key in smallest {
-                    admitted_keys.insert(key.clone());
-                    admitted_rows = admitted_rows.saturating_add(1);
-                }
-                self.finalize_admission(
-                    admitted_keys,
-                    repeated_key_count,
-                    admitted_singleton_count,
-                    admitted_rows,
-                )
-            }
-            SecondaryScalarOrder::Desc { .. } => {
-                // Min-heap (via `Reverse`) keeps the `retention_bound` largest singleton keys.
-                let mut largest: BinaryHeap<Reverse<&K>> =
-                    BinaryHeap::with_capacity(retention_bound);
-                for (key, &count) in &self.counts {
-                    if count >= 2 {
-                        admitted_keys.insert(key.clone());
-                        repeated_key_count += 1;
-                        admitted_rows = admitted_rows.saturating_add(count);
-                    } else if retention_bound > 0 {
-                        if largest.len() < retention_bound {
-                            largest.push(Reverse(key));
-                        } else if let Some(&Reverse(worst)) = largest.peek()
-                            && key > worst
-                        {
-                            let _ = largest.pop();
-                            largest.push(Reverse(key));
-                        }
-                    }
-                }
-                let admitted_singleton_count = largest.len();
-                for Reverse(key) in largest {
-                    admitted_keys.insert(key.clone());
-                    admitted_rows = admitted_rows.saturating_add(1);
-                }
-                self.finalize_admission(
-                    admitted_keys,
-                    repeated_key_count,
-                    admitted_singleton_count,
-                    admitted_rows,
-                )
+        let mut singleton_count = 0usize;
+        let mut repeated_heap_bytes = 0usize;
+        let mut repeated_rows = 0u64;
+        for (key, &count) in &self.counts {
+            if count >= 2 {
+                repeated_key_count = repeated_key_count.saturating_add(1);
+                repeated_heap_bytes = repeated_heap_bytes.saturating_add(key.heap_bytes());
+                repeated_rows = repeated_rows.saturating_add(count);
+            } else {
+                singleton_count = singleton_count.saturating_add(1);
             }
         }
-    }
 
-    /// Finalizes `NULL` admission and eliminated-row accounting from the
-    /// non-null candidate set.
-    fn finalize_admission(
-        &self,
-        admitted_keys: HashSet<K>,
-        repeated_key_count: usize,
-        admitted_singleton_count: usize,
-        mut admitted_rows: u64,
-    ) -> TwoPassAdmission<K> {
+        let counts_bytes = self.current_counts_bytes();
+        let heap_cap = retention_bound.min(singleton_count);
+        let heap_bytes = heap_cap.saturating_mul(size_of::<&K>());
+        let base_bytes = counts_bytes.saturating_add(heap_bytes);
+
+        // Fallibly reserve the singleton selection heap BEFORE allocating it.
+        self.reservation.sync_exact(base_bytes)?;
+
+        let (admitted_keys, admitted_singleton_count, admitted_key_heap_bytes) =
+            match secondary_order {
+                SecondaryScalarOrder::Asc { .. } | SecondaryScalarOrder::Unspecified => {
+                    // Max-heap keeps the `heap_cap` smallest singleton keys.
+                    let mut smallest: BinaryHeap<&K> = BinaryHeap::with_capacity(heap_cap);
+                    if heap_cap > 0 {
+                        for (key, &count) in &self.counts {
+                            if count < 2 {
+                                if smallest.len() < heap_cap {
+                                    smallest.push(key);
+                                } else if let Some(&worst) = smallest.peek()
+                                    && key < worst
+                                {
+                                    let _ = smallest.pop();
+                                    smallest.push(key);
+                                }
+                            }
+                        }
+                    }
+                    let singleton_heap_bytes: usize = smallest.iter().map(|k| k.heap_bytes()).sum();
+                    Self::allocate_admitted_set(
+                        &self.counts,
+                        &mut self.reservation,
+                        base_bytes,
+                        repeated_key_count,
+                        repeated_heap_bytes.saturating_add(singleton_heap_bytes),
+                        smallest.into_iter(),
+                    )?
+                }
+                SecondaryScalarOrder::Desc { .. } => {
+                    // Min-heap (via `Reverse`) keeps the `heap_cap` largest singleton keys.
+                    let mut largest: BinaryHeap<Reverse<&K>> = BinaryHeap::with_capacity(heap_cap);
+                    if heap_cap > 0 {
+                        for (key, &count) in &self.counts {
+                            if count < 2 {
+                                if largest.len() < heap_cap {
+                                    largest.push(Reverse(key));
+                                } else if let Some(&Reverse(worst)) = largest.peek()
+                                    && key > worst
+                                {
+                                    let _ = largest.pop();
+                                    largest.push(Reverse(key));
+                                }
+                            }
+                        }
+                    }
+                    let singleton_heap_bytes: usize =
+                        largest.iter().map(|Reverse(k)| k.heap_bytes()).sum();
+                    Self::allocate_admitted_set(
+                        &self.counts,
+                        &mut self.reservation,
+                        base_bytes,
+                        repeated_key_count,
+                        repeated_heap_bytes.saturating_add(singleton_heap_bytes),
+                        largest.into_iter().map(|Reverse(k)| k),
+                    )?
+                }
+            };
+
+        // Pass-1 count map and temporary heap are no longer needed; release
+        // their backing storage and shrink the reservation to the live
+        // candidate set before transferring ownership into `TwoPassAdmission`.
+        drop(self.counts);
+        let set_slot_bytes = size_of::<K>().saturating_add(HASH_SLOT_OVERHEAD_BYTES);
+        let actual_admitted_bytes = admitted_keys
+            .capacity()
+            .saturating_mul(set_slot_bytes)
+            .saturating_add(admitted_key_heap_bytes);
+        self.reservation.sync_exact(actual_admitted_bytes)?;
+
         let admit_null = self.null_count > 0;
-        if admit_null {
-            admitted_rows = admitted_rows.saturating_add(self.null_count);
-        }
-        let eliminated_rows = self.total_rows.saturating_sub(admitted_rows);
-        TwoPassAdmission {
-            admitted_keys,
-            admit_null,
+        let admitted_rows = repeated_rows.saturating_add(admitted_singleton_count as u64);
+        let total_admitted_rows = if admit_null {
+            admitted_rows.saturating_add(self.null_count)
+        } else {
+            admitted_rows
+        };
+        let eliminated_rows = self.total_rows.saturating_sub(total_admitted_rows);
+
+        #[cfg(not(test))]
+        let _ = (
             repeated_key_count,
             admitted_singleton_count,
-            total_rows: self.total_rows,
-            admitted_rows,
+            total_admitted_rows,
+        );
+
+        Ok(TwoPassAdmission {
+            admitted_keys,
+            admit_null,
+            #[cfg(test)]
+            repeated_key_count,
+            #[cfg(test)]
+            admitted_singleton_count,
+            #[cfg(test)]
+            admitted_rows: total_admitted_rows,
             eliminated_rows,
+            _reservation: self.reservation,
+        })
+    }
+
+    /// Fallibly reserves and populates the admitted candidate `HashSet` from
+    /// all repeated keys in `counts` plus the selected `singletons`.
+    fn allocate_admitted_set<'a>(
+        counts: &HashMap<K, u64>,
+        reservation: &mut FusedReservation,
+        base_bytes: usize,
+        repeated_key_count: usize,
+        admitted_key_heap_bytes: usize,
+        singletons: impl ExactSizeIterator<Item = &'a K>,
+    ) -> DataFusionResult<(HashSet<K>, usize, usize)>
+    where
+        K: 'a,
+    {
+        let admitted_singleton_count = singletons.len();
+        let total_admitted = repeated_key_count.saturating_add(admitted_singleton_count);
+        let projected_set_bytes =
+            Self::projected_set_bytes(total_admitted, admitted_key_heap_bytes);
+
+        // Fallibly reserve the candidate HashSet BEFORE allocating it.
+        reservation.sync_exact(base_bytes.saturating_add(projected_set_bytes))?;
+
+        let mut admitted_keys = HashSet::with_capacity(total_admitted);
+        for (key, &count) in counts {
+            if count >= 2 {
+                admitted_keys.insert(key.clone());
+            }
         }
+        for key in singletons {
+            admitted_keys.insert(key.clone());
+        }
+        Ok((
+            admitted_keys,
+            admitted_singleton_count,
+            admitted_key_heap_bytes,
+        ))
+    }
+
+    /// Computes projected byte usage for a `HashSet<K>` holding `len` keys with
+    /// `key_heap_bytes` of owned heap data.
+    fn projected_set_bytes(len: usize, key_heap_bytes: usize) -> usize {
+        let slot_bytes = size_of::<K>().saturating_add(HASH_SLOT_OVERHEAD_BYTES);
+        let projected_cap = if len == 0 {
+            0
+        } else {
+            len.saturating_mul(8).div_ceil(7).next_power_of_two().max(4)
+        };
+        projected_cap
+            .saturating_mul(slot_bytes)
+            .saturating_add(key_heap_bytes)
     }
 }
 
@@ -934,7 +1061,9 @@ mod tests {
                 .expect("unbounded pool admits all pass-1 keys");
         }
 
-        let admission = state.select_candidates_for_spec(&spec);
+        let admission = state
+            .select_candidates_for_spec(&spec)
+            .expect("unbounded pool admits candidate set");
         assert!(admission.is_profitable());
         assert!(admission.is_admitted(Some(&"X".to_string())));
         assert!(admission.is_admitted(Some(&"A".to_string())));
@@ -971,7 +1100,9 @@ mod tests {
                 .expect("unbounded pool admits keys");
         }
 
-        let admission = state.select_candidates_for_spec(&spec);
+        let admission = state
+            .select_candidates_for_spec(&spec)
+            .expect("unbounded pool admits candidate set");
         assert!(admission.is_profitable());
         assert!(admission.is_admitted(Some(&"A".to_string())));
         assert!(admission.is_admitted(Some(&"B".to_string())));
@@ -1016,7 +1147,9 @@ mod tests {
         assert_eq!(state.distinct_non_null_keys(), 5);
         assert_eq!(state.total_rows(), 6);
 
-        let admission = state.select_candidates_for_spec(&spec);
+        let admission = state
+            .select_candidates_for_spec(&spec)
+            .expect("unbounded pool admits candidate set");
         assert!(admission.is_profitable());
         assert!(admission.admit_null());
         assert!(admission.is_admitted(None));
@@ -1048,7 +1181,9 @@ mod tests {
             state.record_key(key).expect("unbounded pool admits keys");
         }
 
-        let admission = state.select_candidates(5, 0, SecondaryScalarOrder::Unspecified);
+        let admission = state
+            .select_candidates(5, 0, SecondaryScalarOrder::Unspecified)
+            .expect("unbounded pool admits candidate set");
         assert!(!admission.is_profitable());
         assert_eq!(admission.eliminated_rows(), 0);
         assert!(!admission.admit_null());
@@ -1164,5 +1299,83 @@ mod tests {
         assert_eq!(state.distinct_non_null_keys(), 0);
         assert_eq!(state.null_count(), 0);
         assert_eq!(state.total_rows(), 0);
+    }
+
+    #[test]
+    fn tight_greedy_pool_refuses_large_limit_offset_candidate_selection_and_releases_on_drop() {
+        // Measure the exact Pass-1 footprint for 200 distinct singleton keys.
+        let measure_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut measure_state =
+            TwoPassAdmissionState::<String>::new("measure_pass1", &measure_pool);
+        for i in 0..200_usize {
+            measure_state
+                .record_key(format!("singleton_key_{i:04}"))
+                .expect("1 MiB pool admits 200 pass-1 keys");
+        }
+        let pass1_bytes = measure_pool.reserved();
+        assert!(pass1_bytes > 0, "pass-1 state must reserve memory");
+        drop(measure_state);
+        assert_eq!(measure_pool.reserved(), 0);
+
+        // Give the tight pool just enough headroom for Pass 1 (`pass1_bytes + 64`),
+        // which cannot fit the singleton selection heap + candidate HashSet for
+        // a large LIMIT + OFFSET (150 + 150 = 300 >= 200 singletons).
+        let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(pass1_bytes + 64));
+        {
+            let mut state = TwoPassAdmissionState::<String>::new("tight_select", &tight_pool);
+            for i in 0..200_usize {
+                state
+                    .record_key(format!("singleton_key_{i:04}"))
+                    .expect("tight pool admits pass-1 counts");
+            }
+            let err = state
+                .select_candidates(150, 150, SecondaryScalarOrder::Asc { nulls_first: false })
+                .expect_err("tight pool must refuse large LIMIT + OFFSET candidate selection");
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted, got {err:?}"
+            );
+        }
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "refused select_candidates must release all reserved bytes on drop"
+        );
+    }
+
+    #[test]
+    fn admission_holds_candidate_reservation_until_drop() {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let mut state = TwoPassAdmissionState::<String>::new("live_candidates", &pool);
+        for i in 0..64_usize {
+            state
+                .record_key(format!("key_{i:03}"))
+                .expect("pool admits pass-1 keys");
+        }
+        state
+            .record_key("key_000".to_owned())
+            .expect("repeated key does not allocate");
+        let pass1_reserved = pool.reserved();
+        assert!(pass1_reserved > 0);
+
+        let admission = state
+            .select_candidates(4, 2, SecondaryScalarOrder::Asc { nulls_first: false })
+            .expect("pool admits candidate set");
+        let candidate_reserved = pool.reserved();
+        assert!(
+            candidate_reserved > 0,
+            "live TwoPassAdmission must retain governed memory reservation"
+        );
+        assert!(
+            candidate_reserved < pass1_reserved,
+            "dropping Pass-1 counts must shrink reservation to admitted candidate set"
+        );
+
+        drop(admission);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "dropping TwoPassAdmission must settle reserved bytes to zero"
+        );
     }
 }

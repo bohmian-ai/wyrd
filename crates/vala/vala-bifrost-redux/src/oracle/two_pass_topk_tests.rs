@@ -27,10 +27,10 @@ use wyrd_spec::vala::api::QueryClass;
 
 use super::bindings::{OracleExecutionGrant, bind_test_session};
 use super::exec::{HotFileSource, HotObjects, hot_file_scan};
-use super::vortex_engine::fuse_vortex_plans;
 use super::vortex_scan::{bind_plan_attempt_context, vortex_source_with_options};
 use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
+use crate::oracle::fused::fuse_vortex_plans;
 use crate::resources::{OracleResources, OracleSessionShape};
 use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
 use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
@@ -770,5 +770,183 @@ async fn two_pass_topk_declines_non_eligible_having_and_order() {
     assert_eq!(
         order_eliminated, 0,
         "non-eligible ORDER BY query must not eliminate rows ({TWO_PASS_ELIMINATED_ROWS_METRIC} == 0), got {order_eliminated}"
+    );
+}
+
+/// Executes `sql` against `files` through `fuse_vortex_plans` with an explicit
+/// `pool` and returns `(fused_plan, collect_result)`.
+async fn try_execute_fused_two_pass_sql_with_pool(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    files: Vec<PersistedVortexFile>,
+    max_partitions: Option<usize>,
+    sql: &str,
+    pool: Arc<dyn MemoryPool>,
+) -> (
+    Arc<dyn ExecutionPlan>,
+    datafusion::error::Result<Vec<RecordBatch>>,
+) {
+    let ctx = SessionContext::new();
+    let table = Arc::new(RealMultiFileVortexTable {
+        schema: two_pass_schema(),
+        warehouse,
+        tenant,
+        files,
+        max_partitions,
+    });
+    ctx.register_table("t", table)
+        .expect("register multi-file table");
+    let df = ctx.sql(sql).await.expect("parse two-pass SQL");
+    let baseline_plan = df.create_physical_plan().await.expect("plan two-pass SQL");
+    let fused = fuse_vortex_plans(baseline_plan);
+
+    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+    bind_plan_attempt_context(
+        fused.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool)),
+    );
+    let task_ctx = bind_test_session(SessionConfig::new(), pool, grant);
+    let result = collect(Arc::clone(&fused), task_ctx).await;
+    (fused, result)
+}
+
+/// Real-file bounded `GreedyMemoryPool` proof for Journey 3.5 memory governance:
+///
+/// 1. Pass-1 tight pool (256 B) on 200 distinct scalar keys refuses with
+///    `ResourcesExhausted` and settles `pool.reserved() == 0`.
+/// 2. Pass-2 tight pool (2 KiB) on 1 repeated scalar key (`"HOT"`) fanning out
+///    into 200 distinct composite groups refuses with `ResourcesExhausted` and
+///    settles `pool.reserved() == 0`.
+/// 3. Generous pool (64 MiB) completes with exact Top-K output and settles
+///    `pool.reserved() == 0` once the stream finishes and drops.
+///
+/// # Panics
+///
+/// Panics if a tight pool fails to return `ResourcesExhausted`, retains bytes
+/// after drop, or the generous-pool run returns incorrect results.
+#[tokio::test]
+async fn two_pass_topk_tight_memory_pool_refuses_and_releases_all_bytes_on_drop() {
+    let fixture = TwoPassFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    // Fixture 1: 200 distinct singleton scalar keys + large LIMIT + OFFSET.
+    let singletons: Vec<String> = (0..200_usize).map(|i| format!("S{i:04}")).collect();
+    let rows_pass1: Vec<(Option<&str>, &str)> =
+        singletons.iter().map(|s| (Some(s.as_str()), "p")).collect();
+    let file_pass1 = write_vortex_file(
+        &fixture,
+        tenant,
+        "tenant/two_pass_oom_pass1.vortex",
+        1_700_000_050_000_000,
+        &rows_pass1,
+    )
+    .await;
+
+    let sql_large_limit = "SELECT scalar, composite, COUNT(*) AS c \
+                           FROM t \
+                           GROUP BY scalar, composite \
+                           ORDER BY c DESC, scalar ASC \
+                           LIMIT 100 OFFSET 100";
+    let tight_pass1_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256));
+    let (plan_p1, res_p1) = try_execute_fused_two_pass_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        vec![file_pass1],
+        Some(1),
+        sql_large_limit,
+        Arc::clone(&tight_pass1_pool),
+    )
+    .await;
+    assert!(
+        plan_p1.name() == "FusedTwoPassTopKExec"
+            || format!(
+                "{}",
+                datafusion::physical_plan::displayable(plan_p1.as_ref()).indent(true)
+            )
+            .contains("FusedTwoPassTopKExec"),
+        "query must plan through FusedTwoPassTopKExec"
+    );
+    assert!(
+        matches!(
+            res_p1,
+            Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+        ),
+        "tight Pass-1 pool must return ResourcesExhausted, got {res_p1:?}"
+    );
+    assert_eq!(
+        tight_pass1_pool.reserved(),
+        0,
+        "tight Pass-1 pool must retain zero bytes after error/drop"
+    );
+
+    // Fixture 2: 1 repeated scalar key ("HOT") fanning out into 200 distinct
+    // composite groups so Pass 1 is tiny (~100 B) while Pass 2 composite state
+    // exceeds a 2 KiB pool.
+    let composites: Vec<String> = (0..200_usize)
+        .map(|i| format!("composite_group_payload_{i:04}"))
+        .collect();
+    let mut rows_pass2: Vec<(Option<&str>, &str)> = Vec::with_capacity(201);
+    rows_pass2.push((Some("HOT"), composites[0].as_str()));
+    for c in &composites {
+        rows_pass2.push((Some("HOT"), c.as_str()));
+    }
+    let file_pass2 = write_vortex_file(
+        &fixture,
+        tenant,
+        "tenant/two_pass_oom_pass2.vortex",
+        1_700_000_051_000_000,
+        &rows_pass2,
+    )
+    .await;
+
+    let sql_pass2 = "SELECT scalar, composite, COUNT(*) AS c \
+                     FROM t \
+                     GROUP BY scalar, composite \
+                     ORDER BY c DESC, scalar ASC \
+                     LIMIT 1";
+    let tight_pass2_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2048));
+    let (_plan_p2, res_p2) = try_execute_fused_two_pass_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        vec![file_pass2.clone()],
+        Some(1),
+        sql_pass2,
+        Arc::clone(&tight_pass2_pool),
+    )
+    .await;
+    assert!(
+        matches!(
+            res_p2,
+            Err(datafusion::error::DataFusionError::ResourcesExhausted(_))
+        ),
+        "tight Pass-2 pool must return ResourcesExhausted, got {res_p2:?}"
+    );
+    assert_eq!(
+        tight_pass2_pool.reserved(),
+        0,
+        "tight Pass-2 pool must retain zero bytes after error/drop"
+    );
+
+    // Generous pool succeeds and releases all governed bytes on stream drop.
+    let ok_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let (_plan_ok, res_ok) = try_execute_fused_two_pass_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        vec![file_pass2],
+        Some(1),
+        sql_pass2,
+        Arc::clone(&ok_pool),
+    )
+    .await;
+    let batches = res_ok.expect("generous pool must execute two-pass Top-K");
+    assert_eq!(
+        collect_topk_rows(&batches),
+        vec![(Some("HOT".to_owned()), composites[0].clone(), 2)]
+    );
+    assert_eq!(
+        ok_pool.reserved(),
+        0,
+        "completed two-pass Top-K stream must release all reserved bytes on drop"
     );
 }

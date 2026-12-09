@@ -38,7 +38,10 @@ use std::time::Duration;
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use wyrd_testing::bifrost::peer_ca::BifrostPeerCa;
+use wyrd_testing::github::{GithubAppMock, PullRequest};
 use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder, provider_sign_in};
+
+use super::pg_github_pull_requests::{INSTALLATION, REPOSITORY, install};
 
 /// Keycloak realm issuer the lane's compose service serves.
 fn keycloak_issuer() -> String {
@@ -895,8 +898,10 @@ async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
 /// model, a local password User `<service>-human` holding
 /// `viewer`, and one saved Dashboard over its logs whose
 /// authored panel order (trend, total, errors) differs from its saved visual
-/// order (total and errors above trend). Returns the tenant's admin key, the
-/// verified Prompt's 1.0.0 uid and the Dashboard's id.
+/// order (total and errors above trend); its Verifier then gains a 2.0.0.
+/// Returns the tenant and its journey fixture entry: route key, service,
+/// Verifier, record count, admin key, the verified Prompt's 1.0.0 uid and
+/// the Dashboard's id.
 ///
 /// # Panics
 /// Panics when any seed write is refused.
@@ -905,7 +910,7 @@ async fn seed_board(
     server: &str,
     seed: &BoardSeed,
     now_ns: i64,
-) -> (String, String, String) {
+) -> (wyrd_spec::ids::DataTenantId, Value) {
     let tenant = srv.seed_tenant(seed.tenant).await.expect("tenant seeds");
     for (namespace, table) in [("traces", "spans"), ("logs", "records")] {
         srv.ensure_builtin_table_for_test(tenant, namespace, table)
@@ -1019,6 +1024,15 @@ async fn seed_board(
             "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
         })).await;
     }
+    // A later version of the Verifier, so an execution's Card link must pin the one it ran.
+    post(server, &token, "/v1/cards", json!({ "submissions": [
+        { "apiVersion": "wyrd/v1", "kind": "Verifier",
+          "metadata": { "name": seed.verifier, "version": "2.0.0" },
+          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
+              "id": "answer-is-one", "statement": "The answer is one.",
+              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
+          "artifacts": [] },
+    ] })).await;
     let window = "time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz";
     let ranged = json!([{ "binding": "range_start" }, { "binding": "range_end" }]);
     let stat = |sql: String| {
@@ -1044,7 +1058,77 @@ async fn seed_board(
         .as_str()
         .unwrap_or_else(|| panic!("no dashboard id in {dashboard}"))
         .to_owned();
-    (admin_key, subject, dashboard)
+    let fixture = json!({
+        "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
+        "records": seed.records, "adminKey": admin_key, "prompt": subject, "dashboard": dashboard,
+    });
+    (tenant, fixture)
+}
+
+/// The two heads pull request 7 of `acme/policy` has had, oldest first.
+const PULL_HEADS: [&str; 2] = [
+    "aaaaaaa000000000000000000000000000000001",
+    "bbbbbbb000000000000000000000000000000002",
+];
+
+/// Connect `tenant` (route key `slug`) to the GitHub mock's `acme/policy`,
+/// declare a Repository binding the queued Verifier `pr-review` to its pull
+/// requests, open pull request 7 at the first of [`PULL_HEADS`] and push the
+/// second, so the pull request has two review generations: the first's
+/// execution superseded, the second's queued.
+///
+/// # Panics
+/// Panics when the connection, declaration or a delivery is refused.
+async fn seed_pull_request(
+    srv: &WyrdTestServer,
+    server: &str,
+    mock: &GithubAppMock,
+    tenant: wyrd_spec::ids::DataTenantId,
+    slug: &str,
+    admin_key: &str,
+) {
+    install(srv, mock, tenant, slug, &format!("{slug}-github-admin")).await;
+    let dir = tempfile::tempdir().expect("checkout creates");
+    std::fs::write(
+        dir.path().join("pr-review.yaml"),
+        "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: pr-review\n  version: 1.0.0\nspec:\n  inputs:\n    answer: {type: json}\n  requirements:\n    - id: approves\n      statement: The answer is approve\n      check: {kind: assert, path: inputs.answer, operator: equals, expected: approve}\n",
+    )
+    .expect("verifier file writes");
+    std::fs::write(
+        dir.path().join("policy.yaml"),
+        format!("apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: policy\n  version: 1.0.0\nspec:\n  repository_id: \"{REPOSITORY}\"\n  verified_by:\n    - verifier: ./pr-review.yaml\n      runs_on: {{kind: pull_request}}\n"),
+    )
+    .expect("policy file writes");
+    let input = wyrd_loader::build_declaration_input(
+        wyrd_loader::load(&dir.path().join("policy.yaml")).expect("policy loads"),
+    )
+    .expect("declaration input builds");
+    let token = access_token(server, admin_key).await;
+    post(
+        server,
+        &token,
+        "/v1/cards",
+        serde_json::to_value(input.to_declare_card_request()).expect("request serializes"),
+    )
+    .await;
+    mock.set_pull_request(
+        REPOSITORY,
+        7,
+        PullRequest::open(
+            REPOSITORY,
+            "base000000000000000000000000000000000000",
+            PULL_HEADS[0],
+        ),
+    );
+    for (action, head) in [("opened", PULL_HEADS[0]), ("synchronize", PULL_HEADS[1])] {
+        mock.edit_pull_request(REPOSITORY, 7, |pull| pull.head_sha = head.to_owned());
+        let payload = mock.pull_request_event(INSTALLATION, REPOSITORY, 7, action);
+        let (status, _) = mock
+            .deliver_new(server, "pull_request", &payload)
+            .await
+            .expect("delivery sends");
+        assert_eq!(status.as_u16(), 202, "{action} is accepted");
+    }
 }
 
 /// The Verify and Observe board journey: a real Chromium at the public
@@ -1053,9 +1137,11 @@ async fn seed_board(
 /// filters match and whose seeded records differ.
 ///
 /// `board-a` holds 70 logs and 70 executions, more than one 50-row page;
-/// `board-b` holds 3 of each, so each read budget is observed at two sizes.
-/// Every record is written through public HTTP (OTLP logs, Card declaration
-/// and direct verification), and the Vitest journey
+/// `board-b` holds 3 of each, so each read budget is observed at two sizes,
+/// and is connected to the GitHub App mock, whose pull request 7 holds two
+/// review generations. Every record is written through public HTTP (OTLP
+/// logs, Card declaration, direct verification and GitHub webhook
+/// deliveries), and the Vitest journey
 /// `app/lib/board.integration.test.ts` ingests more logs while Live holds.
 ///
 /// # Panics
@@ -1065,7 +1151,13 @@ async fn seed_board(
 async fn board_ui_journey() {
     let host = format!("localhost:{}", free_port());
     let origin = format!("http://{host}");
+    let mock = GithubAppMock::start().expect("the GitHub mock starts");
+    mock.add_installation(INSTALLATION, &[(REPOSITORY, "acme/policy")]);
+    mock.add_user("octo", &[INSTALLATION]);
+    mock.sign_in("octo");
+    mock.install_target(INSTALLATION);
     let srv = WyrdTestServerBuilder::default()
+        .with_github_app_for_test(&mock)
         .start_bound()
         .await
         .expect("server starts");
@@ -1095,15 +1187,23 @@ async fn board_ui_journey() {
     ];
     let mut tenants = Vec::new();
     for seed in &seeds {
-        let (admin_key, prompt, dashboard) = seed_board(&srv, &server, seed, now_ns).await;
-        tenants.push(json!({
-            "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
-            "records": seed.records, "adminKey": admin_key, "prompt": prompt, "dashboard": dashboard,
-        }));
+        let (tenant, fixture) = seed_board(&srv, &server, seed, now_ns).await;
+        tenants.push((tenant, fixture));
     }
+    let (pulled, pulled_fixture) = &tenants[1];
+    seed_pull_request(
+        &srv,
+        &server,
+        &mock,
+        *pulled,
+        seeds[1].tenant,
+        pulled_fixture["adminKey"].as_str().expect("admin key"),
+    )
+    .await;
+    let tenants: Vec<Value> = tenants.into_iter().map(|(_, fixture)| fixture).collect();
     srv.flush_bifrost().await.expect("seeded records flush");
 
-    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "humanPassword": BOARD_HUMAN_PASSWORD, "tenants": tenants });
+    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "humanPassword": BOARD_HUMAN_PASSWORD, "pullHeads": PULL_HEADS, "tenants": tenants });
     let mut vitest = Command::new("pnpm");
     vitest
         .current_dir(ui_dir())

@@ -16,7 +16,7 @@ import { afterAll, beforeAll, expect, test } from 'vitest';
 import { LIVE_MS } from './board';
 
 type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string; dashboard: string };
-type Fixture = { origin: string; server: string; seededAt: string; humanPassword: string; tenants: [Tenant, Tenant] };
+type Fixture = { origin: string; server: string; seededAt: string; humanPassword: string; pullHeads: [string, string]; tenants: [Tenant, Tenant] };
 
 const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
@@ -568,6 +568,58 @@ test('05: Gateway Overview pages its models through the models resource alone', 
     const upstream = proxy.seen.slice(mark);
     expect(upstream.filter((entry) => !entry.path.startsWith('/v1/query')).map((entry) => `${entry.method} ${entry.path}`)).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
     for (const entry of upstream.filter((each) => each.path.startsWith('/v1/query'))) expect(entry.sql).toContain("requested_model['model']");
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+/** The Verify list's rows as the loader answered them, each as a record by column name. */
+const verifyRows = (page: Page) =>
+  page.evaluate(() => {
+    const router = (window as unknown as { __reactRouterDataRouter: { state: { loaderData: Record<string, { list?: { result: { data?: { rows: { columns: { name: string }[]; rows: unknown[][] } } } } }> } } }).__reactRouterDataRouter;
+    const rows = router.state.loaderData['routes/tenant-verify']?.list?.result.data?.rows;
+    return rows?.rows.map((row) => Object.fromEntries(rows.columns.map((column, at) => [column.name, row[at]]))) ?? [];
+  });
+
+test('10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  try {
+    // Grouping by pull request is how Verify shows the pull request column.
+    await open(board, verify(B, '?group=pull_request'));
+    const rows = await verifyRows(page);
+    const pulls = rows.filter((row) => typeof row.review_set === 'string');
+    const generations = [...new Set(pulls.map((row) => row.review_set))];
+    expect(generations, JSON.stringify(pulls)).toHaveLength(2);
+    // The second generation superseded the first, cancelling its execution.
+    const first = pulls.find((row) => row.status === 'cancelled')!;
+    expect(pulls.find((row) => row.status === 'pending')?.review_set).not.toBe(first.review_set);
+    const expectPull = async (generation: unknown, head: string) => {
+      await eventually(() => new URL(page.url()).pathname).toBe(`/t/${B.key}/repositories/policy/pulls/7`);
+      const search = new URL(page.url()).searchParams;
+      expect([search.get('repository_id'), search.get('set')]).toEqual(['4242', generation]);
+      await eventually(() => page.locator('main').innerText()).toContain(head.slice(0, 7));
+    };
+
+    // The Verify row's pull request cell.
+    const cell = page.getByTitle('Open the review sets of policy#7');
+    await page.locator('tr', { has: cell }).filter({ hasText: 'cancelled' }).getByTitle('Open the review sets of policy#7').click();
+    await expectPull(first.review_set, fixture.pullHeads[0]);
+
+    // The execution page's pull request control.
+    await open(board, `/t/${B.key}/verify/executions/${first.execution_id}`);
+    await page.getByRole('button', { name: 'policy#7' }).click();
+    await expectPull(first.review_set, fixture.pullHeads[0]);
+
+    // The execution page's Verifier control opens the version it ran, though a newer one exists.
+    const direct = rows.find((row) => row.review_set == null)!;
+    await open(board, `/t/${B.key}/verify/executions/${direct.execution_id}`);
+    await page.getByRole('button', { name: B.verifier }).and(page.getByTitle(`Verifier/${B.verifier}@1.0.0`)).click();
+    await eventually(() => new URL(page.url()).pathname).toBe(`/t/${B.key}/cards/detail`);
+    const card = new URL(page.url()).searchParams;
+    expect([card.get('kind'), card.get('name'), card.get('version')]).toEqual(['Verifier', B.verifier, '1.0.0']);
+    await eventually(() => page.locator('main').innerText()).toContain(B.verifier);
+    expect(await page.locator('main').innerText()).toMatch(/\b1\.0\.0\b/);
   } finally {
     await context.close();
   }

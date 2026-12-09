@@ -4,7 +4,10 @@
 //! request, and [`execute_bulk_load`] streams [`RecordBatch`]es incrementally as
 //! an Arrow IPC stream without buffering the full dataset in memory.
 
-use arrow::datatypes::SchemaRef;
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use arrow::datatypes::{DataType, Schema, SchemaRef};
 use arrow::ipc::CompressionType;
 use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use arrow::record_batch::RecordBatch;
@@ -25,6 +28,11 @@ const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
 
 /// Lowercase header name for the caller's idempotency identifier.
 const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// Maximum number of Arrow [`RecordBatch`] frames encoded concurrently in the
+/// blocking worker pool, bounding in-flight batch memory while keeping LZ4
+/// compression ahead of network I/O.
+const MAX_IPC_ENCODE_CONCURRENCY: usize = 8;
 
 /// Options for one [`crate::bifrost::Bifrost::bulk_load`] request.
 ///
@@ -93,14 +101,134 @@ impl BulkLoadOptions {
     }
 }
 
+/// Computes the bounded concurrency for pipelined Arrow IPC batch encoding,
+/// scaled from [`std::thread::available_parallelism`] and clamped to
+/// `1..=MAX_IPC_ENCODE_CONCURRENCY`.
+fn ipc_encode_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .clamp(1, MAX_IPC_ENCODE_CONCURRENCY)
+}
+
+/// Returns `true` when `schema` contains any [`DataType::Dictionary`] column,
+/// directly or nested inside a composite type.
+///
+/// Dictionary columns carry stream-level dictionary ID state across batches in
+/// Arrow IPC, so schemas containing them must fall back to sequential
+/// [`StreamWriter`] encoding rather than stateless per-batch workers.
+fn schema_contains_dictionary(schema: &Schema) -> bool {
+    schema
+        .fields()
+        .iter()
+        .any(|field| data_type_contains_dictionary(field.data_type()))
+}
+
+/// Recursively inspects `data_type` for any [`DataType::Dictionary`] leaf or
+/// nested child field.
+fn data_type_contains_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, _) => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => data_type_contains_dictionary(field.data_type()),
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| data_type_contains_dictionary(field.data_type())),
+        DataType::Union(fields, _) => fields
+            .iter()
+            .any(|(_, field)| data_type_contains_dictionary(field.data_type())),
+        DataType::RunEndEncoded(run_ends, values) => {
+            data_type_contains_dictionary(run_ends.data_type())
+                || data_type_contains_dictionary(values.data_type())
+        }
+        _ => false,
+    }
+}
+
+/// Bounded pool of reusable [`StreamWriter`] instances for stateless per-batch
+/// Arrow IPC encoding on blocking worker threads.
+///
+/// Each pooled writer retains its internal FlatBuffer builder and compression
+/// scratch buffers across batches while stripping its initial schema header so
+/// only the stream's leading writer emits the schema message and EOS trailer.
+/// Callers must only use this pool for schemas without [`DataType::Dictionary`]
+/// fields.
+struct BatchEncoderPool {
+    schema: SchemaRef,
+    ipc_options: IpcWriteOptions,
+    writers: Mutex<Vec<StreamWriter<Vec<u8>>>>,
+}
+
+impl BatchEncoderPool {
+    /// Creates an empty pool pre-sized for `capacity` concurrent encoders.
+    fn new(schema: SchemaRef, ipc_options: IpcWriteOptions, capacity: usize) -> Self {
+        Self {
+            schema,
+            ipc_options,
+            writers: Mutex::new(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Encodes a single `batch` into its Arrow IPC message frame bytes using a
+    /// pooled [`StreamWriter`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::Error`] if initializing a worker writer or encoding
+    /// `batch` fails.
+    fn encode_batch(&self, batch: &RecordBatch) -> Result<Bytes, std::io::Error> {
+        let maybe_writer = {
+            let mut guard = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pop()
+        };
+
+        let mut writer = if let Some(writer) = maybe_writer {
+            writer
+        } else {
+            let mut writer = StreamWriter::try_new_with_options(
+                Vec::new(),
+                self.schema.as_ref(),
+                self.ipc_options.clone(),
+            )
+            .map_err(|err| {
+                std::io::Error::other(format!(
+                    "failed to initialize Arrow IPC batch encoder: {err}"
+                ))
+            })?;
+            // The stream's leading writer emits the single schema header;
+            // worker writers only emit per-batch IPC messages.
+            writer.get_mut().clear();
+            writer
+        };
+
+        writer.write(batch).map_err(|err| {
+            std::io::Error::other(format!("failed to encode Arrow IPC batch: {err}"))
+        })?;
+        let chunk = std::mem::take(writer.get_mut());
+
+        {
+            let mut guard = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.push(writer);
+        }
+
+        Ok(Bytes::from(chunk))
+    }
+}
+
 /// Encodes a stream of Arrow [`RecordBatch`]es into an incremental stream of
 /// Arrow IPC byte chunks.
 ///
 /// The IPC schema header is written during setup so schema or compression
-/// errors surface before any HTTP request is dispatched. Each subsequent batch
-/// is encoded and drained into its own [`Bytes`] chunk immediately, followed
-/// by the EOS trailer on completion, keeping memory bounded to one batch at a
-/// time.
+/// errors surface before any HTTP request is dispatched. For schemas without
+/// [`DataType::Dictionary`] fields, per-batch IPC encoding (including LZ4
+/// compression) is pipelined across a bounded, order-preserving blocking worker
+/// pool sized from [`std::thread::available_parallelism`], followed by the
+/// single EOS trailer on completion. Dictionary-typed schemas fall back to
+/// sequential [`StreamWriter`] encoding to preserve stream-level dictionary
+/// tracking.
 ///
 /// # Arguments
 /// * `schema` - Arrow schema written in the leading IPC schema message.
@@ -127,36 +255,71 @@ where
             message: format!("failed to configure Arrow IPC compression: {err}"),
             details: serde_json::json!({}),
         })?;
-    let mut writer = StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), ipc_options)
-        .map_err(|err| WyrdError::Validation {
-        message: format!("failed to initialize Arrow IPC stream writer: {err}"),
-        details: serde_json::json!({}),
-    })?;
+    let mut header_writer =
+        StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), ipc_options.clone())
+            .map_err(|err| WyrdError::Validation {
+                message: format!("failed to initialize Arrow IPC stream writer: {err}"),
+                details: serde_json::json!({}),
+            })?;
+
+    let concurrency = ipc_encode_concurrency();
+    let use_parallel = !schema_contains_dictionary(schema.as_ref()) && concurrency > 1;
+    let schema_cloned = Arc::clone(schema);
 
     Ok(async_stream::try_stream! {
-        let header = std::mem::take(writer.get_mut());
+        let header = std::mem::take(header_writer.get_mut());
         if !header.is_empty() {
             yield Bytes::from(header);
         }
 
-        let mut batches = std::pin::pin!(batches);
-        while let Some(batch_result) = batches.next().await {
-            let batch = batch_result.map_err(|err| {
-                std::io::Error::other(format!("bulk load batch stream error: {err}"))
-            })?;
-            writer.write(&batch).map_err(|err| {
-                std::io::Error::other(format!("failed to encode Arrow IPC batch: {err}"))
-            })?;
-            let chunk = std::mem::take(writer.get_mut());
-            if !chunk.is_empty() {
-                yield Bytes::from(chunk);
+        if use_parallel {
+            let pool = Arc::new(BatchEncoderPool::new(schema_cloned, ipc_options, concurrency));
+            let mut encoded_batches = std::pin::pin!(
+                batches
+                    .map(move |batch_result| {
+                        let pool = Arc::clone(&pool);
+                        async move {
+                            let batch = batch_result.map_err(|err| {
+                                std::io::Error::other(format!("bulk load batch stream error: {err}"))
+                            })?;
+                            tokio::task::spawn_blocking(move || pool.encode_batch(&batch))
+                                .await
+                                .map_err(|err| {
+                                    std::io::Error::other(format!(
+                                        "Arrow IPC encode worker panicked or cancelled: {err}"
+                                    ))
+                                })?
+                        }
+                    })
+                    .buffered(concurrency)
+            );
+
+            while let Some(chunk_result) = encoded_batches.next().await {
+                let chunk = chunk_result?;
+                if !chunk.is_empty() {
+                    yield chunk;
+                }
+            }
+        } else {
+            let mut batches = std::pin::pin!(batches);
+            while let Some(batch_result) = batches.next().await {
+                let batch = batch_result.map_err(|err| {
+                    std::io::Error::other(format!("bulk load batch stream error: {err}"))
+                })?;
+                header_writer.write(&batch).map_err(|err| {
+                    std::io::Error::other(format!("failed to encode Arrow IPC batch: {err}"))
+                })?;
+                let chunk = std::mem::take(header_writer.get_mut());
+                if !chunk.is_empty() {
+                    yield Bytes::from(chunk);
+                }
             }
         }
 
-        writer.finish().map_err(|err| {
+        header_writer.finish().map_err(|err| {
             std::io::Error::other(format!("failed to finish Arrow IPC stream: {err}"))
         })?;
-        let trailer = std::mem::take(writer.get_mut());
+        let trailer = std::mem::take(header_writer.get_mut());
         if !trailer.is_empty() {
             yield Bytes::from(trailer);
         }
@@ -239,10 +402,12 @@ mod tests {
     use std::io::Cursor;
     use std::sync::Arc;
 
-    use arrow::array::{Int64Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+    use arrow::array::{DictionaryArray, Int32Array, Int64Array, StringArray};
+    use arrow::buffer::Buffer;
+    use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
     use arrow::ipc::CompressionType;
-    use arrow::ipc::reader::StreamReader;
+    use arrow::ipc::reader::{StreamDecoder, StreamReader};
+    use arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
     use arrow::record_batch::RecordBatch;
     use futures_util::{StreamExt, stream};
     use uuid::Uuid;
@@ -252,7 +417,7 @@ mod tests {
     use wyrd_spec::vala::api::{BifrostTableName, BulkLoadReceipt};
     use wyrd_spec::vala::ids::TableVersion;
 
-    use super::{BulkLoadOptions, encode_ipc_stream};
+    use super::{BulkLoadOptions, encode_ipc_stream, schema_contains_dictionary};
     use crate::WyrdClient;
     use crate::bifrost::Bifrost;
     use crate::config::{ClientConfig, TokenCacheMode};
@@ -533,5 +698,138 @@ mod tests {
         let (decoded_schema, decoded_batches) = decode_ipc_batches(&received[0].body);
         assert_eq!(decoded_schema, schema);
         assert_eq!(decoded_batches, vec![batch_a, batch_b]);
+    }
+
+    /// Decodes a sequence of Arrow IPC byte chunks incrementally through
+    /// [`StreamDecoder`] and verifies the stream terminates cleanly at EOS.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any chunk fails to decode or if the stream lacks a valid EOS
+    /// marker.
+    fn decode_ipc_chunks_via_stream_decoder(chunks: &[bytes::Bytes]) -> Vec<RecordBatch> {
+        let mut decoder = StreamDecoder::new();
+        let mut batches = Vec::new();
+        for chunk in chunks {
+            let mut buffer = Buffer::from(chunk.as_ref());
+            while !buffer.is_empty() {
+                if let Some(batch) = decoder.decode(&mut buffer).expect("valid IPC chunk") {
+                    batches.push(batch);
+                }
+            }
+        }
+        decoder.finish().expect("valid IPC EOS marker");
+        batches
+    }
+
+    /// Multi-batch parallel LZ4 IPC encoding preserves exact batch order,
+    /// decodes identically through [`StreamDecoder`], and emits wire bytes
+    /// byte-for-byte identical to a single sequential [`StreamWriter`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if decoding, ordering, or byte-for-byte framing assertions fail.
+    #[tokio::test]
+    async fn encode_ipc_stream_parallel_lz4_decodes_via_stream_decoder_and_matches_sequential() {
+        let schema = sample_schema();
+        let expected_batches: Vec<RecordBatch> = (0..24)
+            .map(|idx| sample_batch(&schema, idx * 64, 64))
+            .collect();
+        let input = stream::iter(
+            expected_batches
+                .clone()
+                .into_iter()
+                .map(Ok::<RecordBatch, std::io::Error>),
+        );
+
+        let ipc_stream =
+            encode_ipc_stream(&schema, input, Some(CompressionType::LZ4_FRAME)).expect("stream");
+        let chunks: Vec<bytes::Bytes> = ipc_stream
+            .map(|item| item.expect("chunk encodes"))
+            .collect()
+            .await;
+
+        assert_eq!(
+            chunks.len(),
+            expected_batches.len() + 2,
+            "expected 1 schema header + {} batch frames + 1 EOS trailer",
+            expected_batches.len()
+        );
+
+        let decoded = decode_ipc_chunks_via_stream_decoder(&chunks);
+        assert_eq!(decoded, expected_batches);
+
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .expect("lz4 options");
+        let mut sequential =
+            StreamWriter::try_new_with_options(Vec::new(), schema.as_ref(), options)
+                .expect("sequential writer");
+        for batch in &expected_batches {
+            sequential.write(batch).expect("sequential batch write");
+        }
+        let sequential_bytes = sequential.into_inner().expect("sequential finish");
+        let parallel_bytes: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+        assert_eq!(parallel_bytes, sequential_bytes);
+    }
+
+    /// Schemas containing [`DataType::Dictionary`] fields (top-level or nested)
+    /// are detected by [`schema_contains_dictionary`] and fall back to
+    /// sequential [`StreamWriter`] encoding, round-tripping cleanly through
+    /// [`StreamDecoder`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if dictionary detection or IPC round-trip assertions fail.
+    #[tokio::test]
+    async fn encode_ipc_stream_dictionary_schema_falls_back_sequentially_and_round_trips() {
+        assert!(!schema_contains_dictionary(sample_schema().as_ref()));
+
+        let nested_dict_schema = Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+                true,
+            ))),
+            false,
+        )]);
+        assert!(schema_contains_dictionary(&nested_dict_schema));
+
+        let dict_schema = Arc::new(Schema::new(vec![Field::new(
+            "category",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        )]));
+        assert!(schema_contains_dictionary(dict_schema.as_ref()));
+
+        let dict_a = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1, 0]),
+            Arc::new(StringArray::from(vec!["alpha", "beta"])),
+        )
+        .expect("dict array a");
+        let dict_b = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![1, 0]),
+            Arc::new(StringArray::from(vec!["alpha", "beta"])),
+        )
+        .expect("dict array b");
+        let batch_a = RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_a)])
+            .expect("dict batch a");
+        let batch_b = RecordBatch::try_new(Arc::clone(&dict_schema), vec![Arc::new(dict_b)])
+            .expect("dict batch b");
+
+        let input = stream::iter(vec![
+            Ok::<RecordBatch, std::io::Error>(batch_a.clone()),
+            Ok(batch_b.clone()),
+        ]);
+        let ipc_stream = encode_ipc_stream(&dict_schema, input, Some(CompressionType::LZ4_FRAME))
+            .expect("stream");
+        let chunks: Vec<bytes::Bytes> = ipc_stream
+            .map(|item| item.expect("chunk encodes"))
+            .collect()
+            .await;
+
+        let decoded = decode_ipc_chunks_via_stream_decoder(&chunks);
+        assert_eq!(decoded, vec![batch_a, batch_b]);
     }
 }

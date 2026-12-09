@@ -1139,16 +1139,24 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
             } else {
                 (spm.input(), false)
             };
-            if crossed && let Some(inner_spm) = spm_input.downcast_ref::<SortPreservingMergeExec>()
-            {
-                spm_input = inner_spm.input();
+            let mut inner_map: Option<Vec<usize>> = None;
+            for _ in 0..3 {
+                if crossed
+                    && let Some(inner_spm) = spm_input.downcast_ref::<SortPreservingMergeExec>()
+                {
+                    spm_input = inner_spm.input();
+                } else if inner_map.is_none()
+                    && let Some(p) = spm_input.downcast_ref::<ProjectionExec>()
+                {
+                    inner_map = Some(extract_simple_column_projection(p)?);
+                    spm_input = p.input();
+                } else if let Some(glim) = spm_input.downcast_ref::<GlobalLimitExec>() {
+                    spm_input = glim.input();
+                } else {
+                    break;
+                }
             }
-            let (spm_child, inner_map) = if let Some(p) = spm_input.downcast_ref::<ProjectionExec>()
-            {
-                (p.input(), Some(extract_simple_column_projection(p)?))
-            } else {
-                (spm_input, None)
-            };
+            let spm_child = spm_input;
             let sort = spm_child.downcast_ref::<SortExec>()?;
             if spm.expr().len() != sort.expr().len() {
                 return None;

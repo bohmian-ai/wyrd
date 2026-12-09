@@ -90,7 +90,10 @@ pub mod planner;
 mod prepared_scalar_tests;
 mod profile;
 #[cfg(any(test, feature = "test-support"))]
-pub use profile::{ScopedWorkDiagnosticsGuard, enable_work_diagnostics_for_test};
+pub use profile::{
+    ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
+    lock_work_diagnostics_off_for_test,
+};
 mod query_stream;
 mod running;
 pub(crate) mod spill;

@@ -402,7 +402,7 @@ async fn execute_fused_scalar_sql(
 /// eviction, or work-diagnostic counts violate the Journey 3.2 contract.
 #[tokio::test]
 async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() {
-    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test();
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let (batch, expected_count, expected_sum, expected_avg, expected_min, expected_max) =
@@ -611,7 +611,7 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
 /// Panics if SQL parity fails or `generic_decode_spans` is not recorded.
 #[tokio::test]
 async fn prepared_scalar_unsupported_input_uses_generic_decode() {
-    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test();
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let n = 4_096_usize;
@@ -764,6 +764,7 @@ async fn prepared_scalar_unsupported_input_uses_generic_decode() {
 /// is recorded or emitted without explicit opt-in.
 #[test]
 fn work_diagnostics_stays_off_with_ordinary_metrics_recorder_only() {
+    let _off_guard = crate::oracle::profile::lock_work_diagnostics_off_for_test();
     assert_ne!(
         std::env::var(WORK_DIAGNOSTICS_ENV).as_deref(),
         Ok("1"),

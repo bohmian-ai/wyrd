@@ -199,34 +199,95 @@ impl ExecutionPlan for FusedUnorderedLimitExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        enum UnorderedLimitStreamState {
+            Pending {
+                spec: Arc<FusedUnorderedLimitSpec>,
+                context: Arc<TaskContext>,
+                metrics: ExecutionPlanMetricsSet,
+                baseline: BaselineMetrics,
+                partition: usize,
+            },
+            Emitted {
+                reservation: Option<FusedReservation>,
+            },
+        }
+
         if partition != 0 {
             return Err(DataFusionError::Internal(format!(
                 "FusedUnorderedLimitExec partition {partition} out of bounds for 1 partition"
             )));
         }
 
-        let spec = Arc::clone(&self.spec);
-        let schema = Arc::clone(&spec.output_schema);
-        let metrics = self.metrics.clone();
-        let baseline = BaselineMetrics::new(&self.metrics, partition);
-
-        let fut = async move {
-            let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_unordered_limit(spec, context, &metrics, partition).await?;
-            baseline.record_output(batch.num_rows());
-            Ok(batch)
+        let schema = Arc::clone(&self.spec.output_schema);
+        let init = UnorderedLimitStreamState::Pending {
+            spec: Arc::clone(&self.spec),
+            context,
+            metrics: self.metrics.clone(),
+            baseline: BaselineMetrics::new(&self.metrics, partition),
+            partition,
         };
 
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            stream::once(fut),
-        )))
+        let out_stream = stream::unfold(init, |state| async move {
+            match state {
+                UnorderedLimitStreamState::Pending {
+                    spec,
+                    context,
+                    metrics,
+                    baseline,
+                    partition,
+                } => {
+                    let _timer = baseline.elapsed_compute().timer();
+                    match execute_unordered_limit(spec, context, &metrics, partition).await {
+                        Ok((batch, reservation)) => {
+                            baseline.record_output(batch.num_rows());
+                            Some((
+                                Ok(batch),
+                                UnorderedLimitStreamState::Emitted { reservation },
+                            ))
+                        }
+                        Err(err) => Some((
+                            Err(err),
+                            UnorderedLimitStreamState::Emitted { reservation: None },
+                        )),
+                    }
+                }
+                UnorderedLimitStreamState::Emitted { reservation } => {
+                    drop(reservation);
+                    None
+                }
+            }
+        });
+
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out_stream)))
     }
+}
+
+/// Estimates Arrow output buffer bytes for `rows` before constructing output
+/// arrays.
+fn estimate_unordered_limit_output_bytes(
+    rows: &[(Vec<CompositeKeyVal>, i64)],
+    output_col_map: &[TwoPassOutputCol],
+    key_heap_bytes: usize,
+) -> usize {
+    let n = rows.len();
+    let mut total = key_heap_bytes;
+    for mapping in output_col_map {
+        let col_bytes = match mapping {
+            TwoPassOutputCol::CountStar => n.saturating_mul(std::mem::size_of::<i64>()),
+            TwoPassOutputCol::GroupCol(_) => n.saturating_mul(16),
+        };
+        total = total.saturating_add(col_bytes);
+    }
+    total
 }
 
 /// Scans all selected files, locking up to `spec.limit` groups as they first
 /// appear and completing every locked group's exact count across all remaining
 /// spans and files.
+///
+/// Admits initial table backing, newly locked candidate keys, and output Arrow
+/// buffers against [`FusedReservation`] BEFORE allocation and returns the live
+/// reservation so the output stream keeps Arrow buffers charged until drop.
 ///
 /// # Errors
 ///
@@ -237,9 +298,12 @@ async fn execute_unordered_limit(
     context: Arc<TaskContext>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
-) -> DataFusionResult<RecordBatch> {
+) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
     if spec.limit == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     let pool = Arc::clone(context.memory_pool());
@@ -268,7 +332,10 @@ async fn execute_unordered_limit(
         .collect();
 
     if files.is_empty() {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
     let object_store = context
@@ -277,10 +344,12 @@ async fn execute_unordered_limit(
     let vx_session = spec.vortex_source.vortex_session().clone();
     let mut ctx = vx_session.create_execution_ctx();
 
-    let mut locked: HashMap<Vec<CompositeKeyVal>, i64> =
-        HashMap::with_capacity(spec.limit.min(1024));
-    let mut key_heap_bytes: usize = 0;
+    let entry_stride = std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>().saturating_add(16);
+    let init_cap = spec.limit.min(1024);
     let mut reservation = FusedReservation::new("FusedUnorderedLimitExec", &pool);
+    reservation.sync_exact(init_cap.saturating_mul(entry_stride))?;
+    let mut locked: HashMap<Vec<CompositeKeyVal>, i64> = HashMap::with_capacity(init_cap);
+    let mut key_heap_bytes: usize = 0;
 
     for (group_idx, file) in files {
         if attempt_cancel
@@ -339,13 +408,19 @@ async fn execute_unordered_limit(
                         .capacity()
                         .saturating_mul(std::mem::size_of::<CompositeKeyVal>())
                         .saturating_add(key.iter().map(CompositeKeyVal::heap_bytes).sum());
-                    key_heap_bytes = key_heap_bytes.saturating_add(extra);
+                    let next_key_heap_bytes = key_heap_bytes.saturating_add(extra);
+                    let projected_cap = if locked.len() >= locked.capacity() {
+                        locked.capacity().saturating_mul(2).max(16)
+                    } else {
+                        locked.capacity()
+                    };
+                    let projected_table_bytes = projected_cap
+                        .saturating_mul(entry_stride)
+                        .saturating_add(next_key_heap_bytes);
+                    // Admit before inserting into `locked`.
+                    reservation.sync(projected_table_bytes)?;
+                    key_heap_bytes = next_key_heap_bytes;
                     locked.insert(key, 1);
-                    let table_bytes = locked
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>() + 16)
-                        .saturating_add(key_heap_bytes);
-                    reservation.sync(table_bytes)?;
                 }
             }
         }
@@ -356,10 +431,22 @@ async fn execute_unordered_limit(
         record_unordered_limit_locked_groups(metrics, partition, locked_groups);
     }
     if locked_groups == 0 {
-        return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        return Ok((
+            RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+            None,
+        ));
     }
 
+    let table_bytes = locked
+        .capacity()
+        .saturating_mul(entry_stride)
+        .saturating_add(key_heap_bytes);
     let rows: Vec<(Vec<CompositeKeyVal>, i64)> = locked.into_iter().collect();
+    let est_output_bytes =
+        estimate_unordered_limit_output_bytes(&rows, &spec.output_col_map, key_heap_bytes);
+    // Admit Arrow output buffers BEFORE allocating output columns.
+    reservation.sync_exact(table_bytes.saturating_add(est_output_bytes))?;
+
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(spec.output_col_map.len());
     for (out_idx, mapping) in spec.output_col_map.iter().enumerate() {
         let out_dt = spec.output_schema.field(out_idx).data_type();
@@ -373,6 +460,117 @@ async fn execute_unordered_limit(
         columns.push(col);
     }
 
-    RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
-        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))
+    let batch = RecordBatch::try_new(Arc::clone(&spec.output_schema), columns)
+        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
+    drop(rows);
+    reservation.sync_exact(batch.get_array_memory_size())?;
+    Ok((batch, Some(reservation)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::StringArray;
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::datasource::listing::{
+        ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+    };
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::{SessionConfig, SessionContext};
+    use object_store::ObjectStore;
+    use object_store::memory::InMemory;
+    use object_store::path::Path as ObjPath;
+    use url::Url;
+    use vortex::arrow::ArrowSessionExt as _;
+    use vortex::file::WriteOptionsSessionExt as _;
+    use vortex::io::object_store::ObjectStoreWrite;
+    use vortex_datafusion::VortexFormat;
+
+    /// Proves that `FusedUnorderedLimitExec` admits output Arrow buffers
+    /// against `FusedReservation` and retains that reservation inside the
+    /// returned stream until stream drop.
+    #[tokio::test]
+    async fn unordered_limit_exec_retains_output_reservation_until_stream_drop() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![
+                "alpha_group",
+                "beta_group",
+                "alpha_group",
+            ]))],
+        )
+        .expect("batch");
+        let arr = session
+            .arrow()
+            .from_arrow_record_batch(batch.clone(), &batch.schema())
+            .expect("arrow to vortex");
+        let path = ObjPath::from("ulim_exec/part-0.vortex");
+        let mut writer = ObjectStoreWrite::new(Arc::clone(&store), &path)
+            .await
+            .expect("open writer");
+        session
+            .write_options()
+            .write(&mut writer, arr.to_array_stream())
+            .await
+            .expect("write vortex");
+        vortex::io::VortexWrite::shutdown(&mut writer)
+            .await
+            .expect("shutdown");
+
+        let runtime = RuntimeEnvBuilder::new().build_arc().expect("runtime");
+        runtime.register_object_store(
+            &Url::parse("memory://ulim-exec/").expect("url"),
+            Arc::clone(&store),
+        );
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(1),
+            runtime,
+        );
+        let format = Arc::new(VortexFormat::new(session));
+        let opts = ListingOptions::new(format).with_file_extension(".vortex");
+        let table_url = ListingTableUrl::parse("memory://ulim-exec/ulim_exec/").expect("url");
+        let table = Arc::new(
+            ListingTable::try_new(
+                ListingTableConfig::new(table_url)
+                    .with_listing_options(opts)
+                    .with_schema(Arc::clone(&schema)),
+            )
+            .expect("table"),
+        );
+        ctx.register_table("t", table).expect("register");
+
+        let plan = ctx
+            .sql("SELECT key, COUNT(*) FROM t GROUP BY key LIMIT 1")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let fused = super::super::planner::fuse_vortex_plans(plan);
+        let exec = if fused.downcast_ref::<FusedUnorderedLimitExec>().is_some() {
+            fused
+        } else {
+            fused
+                .children()
+                .into_iter()
+                .find(|c| c.downcast_ref::<FusedUnorderedLimitExec>().is_some())
+                .cloned()
+                .expect("expected FusedUnorderedLimitExec in fused plan")
+        };
+
+        let mut stream = exec.execute(0, ctx.task_ctx()).expect("execute");
+        let out = stream.next().await.expect("batch").expect("ok batch");
+        assert_eq!(out.num_rows(), 1);
+        assert!(out.get_array_memory_size() > 0);
+        assert!(
+            ctx.runtime_env().memory_pool.reserved() >= out.get_array_memory_size(),
+            "FusedUnorderedLimitExec output Arrow buffers must remain charged while stream is alive"
+        );
+        drop(stream);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
 }

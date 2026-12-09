@@ -95,6 +95,10 @@ pub(crate) const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
 /// in Phase 2 (`Selection::IncludeByIndex`) when work diagnostics are enabled.
 pub(crate) const TOPK_PAYLOAD_ROWS_GATHERED_METRIC: &str = "topk_payload_rows_gathered";
 
+/// DataFusion `MetricValue::Count` name for Phase 1 granules pruned by Option-A
+/// ZoneWalk when work diagnostics are enabled.
+const TOPK_GRANULES_PRUNED_METRIC: &str = "topk_granules_pruned";
+
 /// Column name used for the synthetic `row_index()` column in Phase 1 scans.
 const ROW_INDEX_COL_NAME: &str = "__vortex_top_k_row_idx";
 
@@ -595,7 +599,8 @@ impl Ord for HeapEntry {
     }
 }
 
-/// One Phase 1 work morsel paired with its deduplicated physical `file_idx`.
+/// One Phase 1 work morsel paired with its deduplicated physical `file_idx`
+/// and optional per-granule [`GranuleStats`] for Option-A ZoneWalk pruning.
 #[derive(Clone)]
 struct TopKMorsel {
     /// File group index in `FileScanConfig::file_groups`.
@@ -604,6 +609,9 @@ struct TopKMorsel {
     file: PartitionedFile,
     /// Deduplicated index into `unique_files` for Phase 2 late materialization.
     file_idx: u32,
+    /// Exact granule statistics when this morsel represents one scheduled
+    /// Option-A ZoneWalk granule slice.
+    granule_stats: Option<GranuleStats>,
 }
 
 /// Immutable specification for [`VortexTopKScanExec`].
@@ -657,13 +665,41 @@ impl TopKScanSpec {
 pub(crate) struct VortexTopKScanExec {
     /// Immutable operator specification.
     spec: Arc<TopKScanSpec>,
-    /// DataFusion physical plan properties (1 partition, exact preserved ordering).
+    /// DataFusion physical plan properties (1 partition by default, exact preserved ordering).
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry (populated with work diagnostics ONLY when opted in).
     metrics: ExecutionPlanMetricsSet,
+    /// Optional unexecuted original child subtree retained ONLY when fused on a
+    /// distributed Oracle worker so `datafusion-distributed`'s pre-order
+    /// `MetricsCollector` and leader `rewrite_distributed_plan_with_metrics`
+    /// observe the exact node count of the serialized stage plan.
+    metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
 }
 
 impl VortexTopKScanExec {
+    /// Retains the original unexecuted child subtree solely to preserve the
+    /// pre-order node count for `datafusion-distributed` stage metric folding.
+    #[must_use]
+    pub(crate) fn with_metric_topology_child(mut self, child: Arc<dyn ExecutionPlan>) -> Self {
+        self.metric_topology_child = Some(child);
+        self
+    }
+
+    /// Sets the declared output partition count (used on distributed workers
+    /// when replacing a multi-partition `SortExec(preserve_partitioning=true)`).
+    /// Partition 0 executes the Top-K scan across the worker's files; partitions
+    /// `1..partition_count` emit an empty sorted batch.
+    #[must_use]
+    pub(crate) fn with_output_partitions(mut self, partition_count: usize) -> Self {
+        let count = partition_count.max(1);
+        if self.properties.partitioning.partition_count() != count {
+            let mut props = (*self.properties).clone();
+            props.partitioning = Partitioning::UnknownPartitioning(count);
+            self.properties = Arc::new(props);
+        }
+        self
+    }
+
     /// Returns the underlying Phase 1 [`VortexSource`] for physical-plan cache
     /// inspection.
     #[inline]
@@ -703,6 +739,7 @@ impl VortexTopKScanExec {
             spec: Arc::new(spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
         })
     }
 
@@ -925,6 +962,7 @@ impl VortexTopKScanExec {
             spec,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: None,
         })
     }
 
@@ -955,13 +993,19 @@ impl VortexTopKScanExec {
         spec: Arc<TopKScanSpec>,
         context: Arc<TaskContext>,
         metrics: ExecutionPlanMetricsSet,
-    ) -> DataFusionResult<RecordBatch> {
-        let payload_rows_metric = work_diagnostics_enabled()
+    ) -> DataFusionResult<(RecordBatch, Option<FusedReservation>)> {
+        let diag_enabled = work_diagnostics_enabled();
+        let payload_rows_metric = diag_enabled
             .then(|| MetricBuilder::new(&metrics).counter(TOPK_PAYLOAD_ROWS_GATHERED_METRIC, 0));
+        let granules_pruned_metric = diag_enabled
+            .then(|| MetricBuilder::new(&metrics).counter(TOPK_GRANULES_PRUNED_METRIC, 0));
 
         // `LIMIT 0`: zero files opened, zero payload rows gathered.
         if spec.fetch == 0 {
-            return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
         }
 
         let pool = context.memory_pool();
@@ -990,7 +1034,7 @@ impl VortexTopKScanExec {
         let mut unique_files: Vec<PartitionedFile> = Vec::new();
         let mut file_caches: Vec<vortex::layout::scan::v2::ScanCache> = Vec::new();
         let mut path_to_idx: HashMap<String, u32> = HashMap::new();
-        let mut morsels: Vec<std::sync::Mutex<Option<TopKMorsel>>> = Vec::new();
+        let mut raw_morsels: Vec<TopKMorsel> = Vec::new();
         for (group_idx, group) in spec.file_scan_config.file_groups.iter().enumerate() {
             for file in group.iter() {
                 let loc = file.object_meta.location.to_string();
@@ -1012,17 +1056,104 @@ impl VortexTopKScanExec {
                 morsel_file
                     .extensions
                     .insert(file_caches[file_idx as usize].clone());
-                morsels.push(std::sync::Mutex::new(Some(TopKMorsel {
+                raw_morsels.push(TopKMorsel {
                     group_idx,
                     file: morsel_file,
                     file_idx,
-                })));
+                    granule_stats: None,
+                });
             }
         }
 
-        if morsels.is_empty() {
-            return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+        if raw_morsels.is_empty() {
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
         }
+
+        // Option-A ZoneWalk: when the leading sort column has a known Iceberg
+        // field ID and at least one unsliced part carries `PartSortEvidence`
+        // with a `PreparedFileIndex`, order eligible granules by best leading
+        // bound and slice each granule via `VortexAccessPlan::with_row_range`.
+        let scheduled_morsels: Vec<TopKMorsel> = if let Some(leading_field_id) =
+            spec.leading_field_id
+            && raw_morsels.iter().any(|m| {
+                m.file.range.is_none()
+                    && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                    && m.file
+                        .extensions
+                        .get::<PartSortEvidence>()
+                        .is_some_and(|ev| ev.prepared_index.is_some())
+            }) {
+            let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+            let primary_opts = spec.sort_options[0];
+            let parts: Vec<PartSortEvidence> = raw_morsels
+                .iter()
+                .map(|m| {
+                    if m.file.range.is_none()
+                        && m.file.extensions.get::<VortexAccessPlan>().is_none()
+                        && let Some(ev) = m.file.extensions.get::<PartSortEvidence>()
+                    {
+                        ev.clone()
+                    } else {
+                        PartSortEvidence {
+                            sort_columns: Vec::new(),
+                            prepared_index: None,
+                        }
+                    }
+                })
+                .collect();
+            let planned =
+                plan_option_a_granule_order(&parts, leading_field_id, primary_dt, primary_opts);
+            let mut expanded = Vec::with_capacity(planned.len());
+            for pg in planned {
+                let base = &raw_morsels[pg.part_idx];
+                if pg.eligible_sorted
+                    && let Some((start, end)) = pg.row_range
+                {
+                    if start >= end {
+                        continue;
+                    }
+                    let granule_stats = parts[pg.part_idx]
+                        .prepared_index
+                        .as_ref()
+                        .and_then(|idx| {
+                            idx.columns
+                                .iter()
+                                .find(|col| col.col_id == leading_field_id)
+                        })
+                        .and_then(|col| col.granules.get(pg.granule_idx))
+                        .cloned();
+                    let mut file = base.file.clone();
+                    file.extensions
+                        .insert(VortexAccessPlan::default().with_row_range(start..end));
+                    expanded.push(TopKMorsel {
+                        group_idx: base.group_idx,
+                        file,
+                        file_idx: base.file_idx,
+                        granule_stats,
+                    });
+                } else {
+                    expanded.push(base.clone());
+                }
+            }
+            expanded
+        } else {
+            raw_morsels
+        };
+
+        if scheduled_morsels.is_empty() {
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
+        }
+
+        let morsels: Vec<std::sync::Mutex<Option<TopKMorsel>>> = scheduled_morsels
+            .into_iter()
+            .map(|m| std::sync::Mutex::new(Some(m)))
+            .collect();
 
         let worker_count = context
             .session_config()
@@ -1031,6 +1162,8 @@ impl VortexTopKScanExec {
             .min(morsels.len());
         let morsels = Arc::new(morsels);
         let cursor = Arc::new(AtomicUsize::new(0));
+        let shared_worst_primary: Arc<std::sync::Mutex<Option<SortVal>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let needed_cols: Arc<[usize]> =
             Arc::from((0..=spec.narrow_types.len()).collect::<Vec<_>>());
 
@@ -1045,9 +1178,12 @@ impl VortexTopKScanExec {
             let needed_w = Arc::clone(&needed_cols);
             let pool_w = Arc::clone(pool);
             let cache_w = decoded_onpair_cache.clone();
+            let worst_w = Arc::clone(&shared_worst_primary);
+            let pruned_w = granules_pruned_metric.clone();
             join_set.spawn(async move {
                 run_phase1_worker(
-                    spec_w, morsels_w, cursor_w, store_w, needed_w, pool_w, cache_w,
+                    spec_w, morsels_w, cursor_w, store_w, needed_w, pool_w, cache_w, worst_w,
+                    pruned_w,
                 )
                 .await
             });
@@ -1069,15 +1205,29 @@ impl VortexTopKScanExec {
             })??;
             for entry in worker_entries {
                 if global_heap.len() < heap_limit {
-                    global_bytes = global_bytes.saturating_add(entry.heap_bytes());
+                    let next_bytes = global_bytes.saturating_add(entry.heap_bytes());
+                    let next_total = next_bytes.saturating_add(
+                        global_heap
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                    );
+                    global_res.sync(next_total)?;
+                    global_bytes = next_bytes;
                     global_heap.push(entry);
                 } else if let Some(worst) = global_heap.peek()
                     && entry.cmp_order(worst) == Ordering::Less
                 {
-                    let evicted = global_heap.pop().expect("non-empty heap");
-                    global_bytes = global_bytes
-                        .saturating_sub(evicted.heap_bytes())
+                    let next_bytes = global_bytes
+                        .saturating_sub(worst.heap_bytes())
                         .saturating_add(entry.heap_bytes());
+                    let next_total = next_bytes.saturating_add(
+                        global_heap
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<HeapEntry>()),
+                    );
+                    global_res.sync(next_total)?;
+                    let _ = global_heap.pop().expect("non-empty heap");
+                    global_bytes = next_bytes;
                     global_heap.push(entry);
                 }
             }
@@ -1099,22 +1249,29 @@ impl VortexTopKScanExec {
         global_res.sync_exact(winners_total)?;
 
         if all_winners.len() <= spec.skip {
-            return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
         }
         let winners = &all_winners[spec.skip..];
         if winners.is_empty() {
-            return Ok(RecordBatch::new_empty(Arc::clone(&spec.output_schema)));
+            return Ok((
+                RecordBatch::new_empty(Arc::clone(&spec.output_schema)),
+                None,
+            ));
         }
 
         // Skip Phase 2 when projected_cols ⊆ sort_cols!
         if let Some(direct_map) = &spec.direct_emit_map {
-            let batch = emit_direct_from_winners(winners, direct_map, &spec.output_schema)?;
             let mut emit_res = FusedReservation::new("VortexTopKScanExec[direct_emit]", pool);
+            let est_bytes = estimate_direct_emit_bytes(winners, direct_map, &spec.output_schema);
+            emit_res.sync_exact(est_bytes)?;
+            let batch = emit_direct_from_winners(winners, direct_map, &spec.output_schema)?;
             emit_res.sync_exact(batch.get_array_memory_size())?;
             drop(all_winners);
             drop(global_res);
-            drop(emit_res);
-            return Ok(batch);
+            return Ok((batch, Some(emit_res)));
         }
 
         // Phase 2: fetch ONLY the `<= fetch` winning rows in `[skip..skip + fetch]`
@@ -1222,33 +1379,99 @@ impl VortexTopKScanExec {
             interleaved
         };
         phase2_res.sync_exact(result.get_array_memory_size())?;
-        drop(phase2_res);
-        Ok(result)
+        Ok((result, Some(phase2_res)))
     }
 }
 
-/// Checks whether a morsel carrying [`PartSortEvidence`] can be pruned as a
-/// whole against the worker's full heap worst primary key without opening the
-/// file.
-fn can_prune_morsel_by_part_bounds(
+/// Estimates Arrow output buffer bytes for direct emission from `winners`
+/// before allocating the builders.
+fn estimate_direct_emit_bytes(
+    winners: &[HeapEntry],
+    direct_map: &[usize],
+    output_schema: &SchemaRef,
+) -> usize {
+    let n = winners.len();
+    let mut total = 0usize;
+    for (col_idx, &sort_pos) in direct_map.iter().enumerate() {
+        let dt = output_schema.field(col_idx).data_type();
+        let col_bytes = match dt {
+            DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView => {
+                let data_bytes: usize = winners
+                    .iter()
+                    .map(|w| match &w.keys[sort_pos] {
+                        SortVal::Bytes(b) => b.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                data_bytes.saturating_add(n.saturating_mul(16))
+            }
+            _ => n.saturating_mul(8).saturating_add(n.div_ceil(8)),
+        };
+        total = total.saturating_add(col_bytes);
+    }
+    total
+}
+
+/// Tightens `shared_worst_primary` monotonically with `local_worst` under
+/// `primary_opts` once a worker's heap has reached `heap_limit`.
+fn tighten_shared_worst_primary(
+    shared: &std::sync::Mutex<Option<SortVal>>,
+    local_worst: &SortVal,
+    primary_opts: SortOptions,
+) {
+    if let Ok(mut guard) = shared.lock() {
+        let should_replace = match guard.as_ref() {
+            None => true,
+            Some(prev) => local_worst.cmp_with(prev, primary_opts) == Ordering::Less,
+        };
+        if should_replace {
+            *guard = Some(local_worst.clone());
+        }
+    }
+}
+
+/// Checks whether a morsel carrying per-granule [`GranuleStats`] or per-part
+/// [`PartSortEvidence`] can be pruned against the tightest active worst
+/// primary key without opening the file/granule.
+fn can_prune_morsel_by_bounds(
     morsel: &TopKMorsel,
     spec: &TopKScanSpec,
     heap: &BinaryHeap<HeapEntry>,
+    shared_worst_primary: &std::sync::Mutex<Option<SortVal>>,
 ) -> bool {
-    if heap.len() < spec.heap_limit() {
-        return false;
-    }
-    let Some(worst) = heap.peek() else {
-        return false;
+    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
+    let primary_opts = spec.sort_options[0];
+    let local_worst = (heap.len() >= spec.heap_limit())
+        .then(|| heap.peek().map(|w| w.keys[0].clone()))
+        .flatten();
+    let shared_worst = shared_worst_primary.lock().ok().and_then(|g| g.clone());
+    let worst_primary = match (local_worst, shared_worst) {
+        (Some(l), Some(s)) => {
+            if l.cmp_with(&s, primary_opts) == Ordering::Less {
+                l
+            } else {
+                s
+            }
+        }
+        (Some(l), None) => l,
+        (None, Some(s)) => s,
+        (None, None) => return false,
     };
+
+    if let Some(granule) = &morsel.granule_stats {
+        return can_prune_granule(granule, primary_dt, &worst_primary, primary_opts);
+    }
     let Some(leading_field_id) = spec.leading_field_id else {
         return false;
     };
     let Some(evidence) = morsel.file.extensions.get::<PartSortEvidence>() else {
         return false;
     };
-    let primary_dt = &spec.narrow_types[spec.sort_narrow_indices[0]];
-    let primary_opts = spec.sort_options[0];
     let Some(index) = &evidence.prepared_index else {
         return false;
     };
@@ -1262,7 +1485,7 @@ fn can_prune_morsel_by_part_bounds(
     can_prune_granule(
         &col_stats.file_stats,
         primary_dt,
-        &worst.keys[0],
+        &worst_primary,
         primary_opts,
     )
 }
@@ -1274,6 +1497,10 @@ fn can_prune_morsel_by_part_bounds(
 ///
 /// Returns a [`DataFusionError`] if opening or decoding a Vortex scan batch
 /// fails or if reserving worker heap memory exceeds the pool limit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Phase 1 worker receives shared query-scoped handles"
+)]
 async fn run_phase1_worker(
     spec: Arc<TopKScanSpec>,
     morsels: Arc<Vec<std::sync::Mutex<Option<TopKMorsel>>>>,
@@ -1282,6 +1509,8 @@ async fn run_phase1_worker(
     needed_cols: Arc<[usize]>,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
     decoded_onpair_cache: Option<Arc<DecodedOnPairCache>>,
+    shared_worst_primary: Arc<std::sync::Mutex<Option<SortVal>>>,
+    granules_pruned_metric: Option<datafusion::physical_plan::metrics::Count>,
 ) -> DataFusionResult<(Vec<HeapEntry>, FusedReservation)> {
     let heap_limit = spec.heap_limit();
     let mut ctx = spec.phase1_source.vortex_session().create_execution_ctx();
@@ -1311,7 +1540,10 @@ async fn run_phase1_worker(
         else {
             continue;
         };
-        if can_prune_morsel_by_part_bounds(&morsel, &spec, &heap) {
+        if can_prune_morsel_by_bounds(&morsel, &spec, &heap, &shared_worst_primary) {
+            if let Some(counter) = &granules_pruned_metric {
+                counter.add(1);
+            }
             continue;
         }
         let open_fut = spec.phase1_source.open_scan_batches(
@@ -1347,6 +1579,7 @@ async fn run_phase1_worker(
                     &spec,
                     &mut heap,
                     &mut heap_bytes,
+                    &mut tracked,
                     &mut scratch,
                 )?;
                 let total_bytes = heap_bytes
@@ -1357,6 +1590,15 @@ async fn run_phase1_worker(
                     .saturating_add(arena.allocated_bytes())
                     .saturating_add(dict_cache.allocated_bytes());
                 tracked.sync(total_bytes)?;
+                if heap.len() >= heap_limit
+                    && let Some(worst) = heap.peek()
+                {
+                    tighten_shared_worst_primary(
+                        &shared_worst_primary,
+                        &worst.keys[0],
+                        spec.sort_options[0],
+                    );
+                }
             }
         }
     }
@@ -1379,11 +1621,17 @@ async fn run_phase1_worker(
 /// deduplicating dictionary codes) and compares the primary sort key against
 /// `heap.peek()` using a zero-allocation borrowed comparison FIRST so
 /// [`read_sort_val`] and tie-break columns are read ONLY when a row beats or
-/// ties the current Top-K threshold.
+/// ties the current Top-K threshold. Candidate key buffers are admitted
+/// against `tracked` BEFORE allocation.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if reading or decoding a sort-key value fails.
+/// Returns a [`DataFusionError`] if reading or decoding a sort-key value fails
+/// or if memory reservation hits the pool limit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "segment ingestion updates bounded heap and reservation together"
+)]
 fn ingest_general_segment(
     seg: &DecodedSegment,
     row_indices: &[u64],
@@ -1391,6 +1639,7 @@ fn ingest_general_segment(
     spec: &TopKScanSpec,
     heap: &mut BinaryHeap<HeapEntry>,
     heap_bytes: &mut usize,
+    tracked: &mut FusedReservation,
     scratch: &mut WorkerScratch<'_>,
 ) -> DataFusionResult<()> {
     let heap_limit = spec.heap_limit();
@@ -1398,6 +1647,7 @@ fn ingest_general_segment(
     let primary_dt = &spec.narrow_types[primary_narrow];
     let primary_opts = spec.sort_options[0];
     let num_sort_cols = spec.sort_options.len();
+    let fixed_keys_bytes = num_sort_cols.saturating_mul(std::mem::size_of::<SortVal>());
 
     for (r, &row_idx) in row_indices.iter().enumerate() {
         if heap.len() >= heap_limit
@@ -1421,11 +1671,29 @@ fn ingest_general_segment(
                 continue;
             }
         }
+        let base_bytes = heap_bytes
+            .saturating_add(
+                heap.capacity()
+                    .saturating_mul(std::mem::size_of::<HeapEntry>()),
+            )
+            .saturating_add(scratch.arena.allocated_bytes())
+            .saturating_add(scratch.dict_cache.allocated_bytes());
+        let mut pending_bytes = fixed_keys_bytes;
+        tracked.sync(base_bytes.saturating_add(pending_bytes))?;
         let mut keys = Vec::with_capacity(num_sort_cols);
         for s_idx in 0..num_sort_cols {
             let ni = spec.sort_narrow_indices[s_idx];
             let dt = &spec.narrow_types[ni];
-            keys.push(read_sort_val(&seg.columns[ni], dt, r, scratch)?);
+            let val = read_sort_val(
+                &seg.columns[ni],
+                dt,
+                r,
+                scratch,
+                tracked,
+                base_bytes.saturating_add(pending_bytes),
+            )?;
+            pending_bytes = pending_bytes.saturating_add(val.heap_bytes());
+            keys.push(val);
         }
         let candidate = HeapEntry {
             keys,
@@ -1656,16 +1924,20 @@ fn extract_row_indices(
     }
 }
 
-/// Reads a single row value from `col` as a [`SortVal`].
+/// Reads a single row value from `col` as a [`SortVal`], admitting any owned
+/// byte-buffer allocation against `tracked` BEFORE allocating.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if dictionary decoding fails or `dt` is unsupported.
+/// Returns a [`DataFusionError`] if dictionary decoding fails, `dt` is
+/// unsupported, or memory reservation hits the pool limit.
 fn read_sort_val(
     col: &VortexColumn,
     dt: &DataType,
     row: usize,
     scratch: &mut WorkerScratch<'_>,
+    tracked: &mut FusedReservation,
+    base_bytes: usize,
 ) -> DataFusionResult<SortVal> {
     match dt {
         DataType::Int8
@@ -1717,6 +1989,10 @@ fn read_sort_val(
         | DataType::BinaryView => {
             let (gs, _) = read_str_col_row(col, row, scratch)?;
             let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
+            let byte_len = store.with_bytes(gs, |opt| opt.map_or(0, <[u8]>::len));
+            if byte_len > 0 {
+                tracked.sync(base_bytes.saturating_add(byte_len))?;
+            }
             Ok(store.with_bytes(gs, |opt| {
                 opt.map_or(SortVal::Null, |b| SortVal::Bytes(b.to_vec()))
             }))
@@ -1939,7 +2215,7 @@ impl ExecutionPlan for VortexTopKScanExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
+        self.metric_topology_child.as_ref().into_iter().collect()
     }
 
     fn metrics(&self) -> Option<MetricsSet> {
@@ -1964,12 +2240,31 @@ impl ExecutionPlan for VortexTopKScanExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Plan(
-                "VortexTopKScanExec expects 0 children".to_owned(),
-            ));
-        }
-        Ok(self)
+        let metric_topology_child = match (self.metric_topology_child.is_some(), children.len()) {
+            (false, 0) => None,
+            (true, 1) => Some(children.into_iter().next().expect("length checked to be 1")),
+            (expected_child, actual) => {
+                let expected = usize::from(expected_child);
+                return Err(DataFusionError::Plan(format!(
+                    "VortexTopKScanExec expects {expected} children, got {actual}"
+                )));
+            }
+        };
+        Ok(Arc::new(Self {
+            spec: Arc::clone(&self.spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child,
+        }))
+    }
+
+    fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self {
+            spec: Arc::clone(&self.spec),
+            properties: Arc::clone(&self.properties),
+            metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
+        }))
     }
 
     fn execute(
@@ -1977,19 +2272,54 @@ impl ExecutionPlan for VortexTopKScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        if partition != 0 {
+        enum TopKStreamState {
+            Pending {
+                spec: Arc<TopKScanSpec>,
+                context: Arc<TaskContext>,
+                metrics: ExecutionPlanMetricsSet,
+            },
+            Emitted {
+                reservation: Option<FusedReservation>,
+            },
+        }
+        let partition_count = self.properties.partitioning.partition_count();
+        if partition >= partition_count {
             return Err(DataFusionError::Execution(format!(
-                "VortexTopKScanExec only has partition 0, got {partition}"
+                "VortexTopKScanExec partition {partition} out of bounds for {partition_count} partitions"
             )));
         }
-        let spec = Arc::clone(&self.spec);
         let schema = Arc::clone(&self.spec.output_schema);
-        let metrics = self.metrics.clone();
-        let fut = async move { Self::run_top_k(spec, context, metrics).await };
-        Ok(Box::pin(RecordBatchStreamAdapter::new(
-            schema,
-            futures_util::stream::once(fut),
-        )))
+        if partition > 0 {
+            let empty = RecordBatch::new_empty(Arc::clone(&schema));
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                futures_util::stream::once(async move { Ok(empty) }),
+            )));
+        }
+        let init = TopKStreamState::Pending {
+            spec: Arc::clone(&self.spec),
+            context,
+            metrics: self.metrics.clone(),
+        };
+        let stream = futures_util::stream::unfold(init, |state| async move {
+            match state {
+                TopKStreamState::Pending {
+                    spec,
+                    context,
+                    metrics,
+                } => match Self::run_top_k(spec, context, metrics).await {
+                    Ok((batch, reservation)) => {
+                        Some((Ok(batch), TopKStreamState::Emitted { reservation }))
+                    }
+                    Err(err) => Some((Err(err), TopKStreamState::Emitted { reservation: None })),
+                },
+                TopKStreamState::Emitted { reservation } => {
+                    drop(reservation);
+                    None
+                }
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
     }
 }
 
@@ -2651,5 +2981,312 @@ mod tests {
                 "all 3 Top-K rows must be repeated occurrences of 'a'"
             );
         }
+    }
+
+    /// Proves Option-A per-granule ZoneWalk pruning actually activates on a
+    /// real multi-granule persisted Vortex file while preserving a
+    /// secondary-key winner in a later overlapping granule.
+    #[tokio::test]
+    async fn top_k_scan_zone_walk_prunes_strictly_worse_granules_while_preserving_secondary_winner()
+    {
+        let mut key_meta = std::collections::HashMap::new();
+        key_meta.insert("PARQUET:field_id".to_owned(), "1".to_owned());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false).with_metadata(key_meta),
+            Field::new("secondary", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        // 4 logical granules in one persisted file sorted on `key` ASC:
+        //   G0 [0..2): ("a", 4, 40), ("a", 3, 30)
+        //   G1 [2..5): ("a", 1, 11), ("a", 2, 20), ("b", 1, 10)  <- secondary winner in later granule!
+        //   G2 [5..7): ("c", 1, 100), ("d", 1, 200)               <- strictly worse than "a" -> pruned!
+        //   G3 [7..9): ("e", 1, 300), ("f", 1, 400)               <- strictly worse than "a" -> pruned!
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "a", "a", "a", "a", "b", "c", "d", "e", "f",
+                ])),
+                Arc::new(Int64Array::from(vec![4, 3, 1, 2, 1, 1, 1, 1, 1])),
+                Arc::new(Int64Array::from(vec![
+                    40, 30, 11, 20, 10, 100, 200, 300, 400,
+                ])),
+            ],
+        )
+        .expect("multi-granule batch");
+
+        let (ctx, mut fsc, vs, scan_schema) = setup_vortex_scan_fixture(&[batch], None).await;
+        // Single worker ensures deterministic granule-by-granule ZoneWalk.
+        let single_cfg = datafusion::prelude::SessionConfig::new().with_target_partitions(1);
+        let single_ctx = datafusion::prelude::SessionContext::new_with_config_rt(
+            single_cfg,
+            Arc::clone(&ctx.runtime_env()),
+        );
+
+        let prepared_index = Arc::new(PreparedFileIndex {
+            row_count: 9,
+            granule_rows: 2,
+            columns: vec![PreparedColumnStats {
+                col_id: 1,
+                file_stats: make_granule(
+                    (0, 9),
+                    Some(StatScalar::Bytes(b"a".to_vec())),
+                    Some(StatScalar::Bytes(b"f".to_vec())),
+                    Some(9),
+                    Some(0),
+                    true,
+                ),
+                granules: vec![
+                    make_granule(
+                        (0, 2),
+                        Some(StatScalar::Bytes(b"a".to_vec())),
+                        Some(StatScalar::Bytes(b"a".to_vec())),
+                        Some(2),
+                        Some(0),
+                        true,
+                    ),
+                    make_granule(
+                        (2, 5),
+                        Some(StatScalar::Bytes(b"a".to_vec())),
+                        Some(StatScalar::Bytes(b"b".to_vec())),
+                        Some(3),
+                        Some(0),
+                        true,
+                    ),
+                    make_granule(
+                        (5, 7),
+                        Some(StatScalar::Bytes(b"c".to_vec())),
+                        Some(StatScalar::Bytes(b"d".to_vec())),
+                        Some(2),
+                        Some(0),
+                        true,
+                    ),
+                    make_granule(
+                        (7, 9),
+                        Some(StatScalar::Bytes(b"e".to_vec())),
+                        Some(StatScalar::Bytes(b"f".to_vec())),
+                        Some(2),
+                        Some(0),
+                        true,
+                    ),
+                ],
+            }],
+        });
+        let evidence = PartSortEvidence {
+            sort_columns: vec![PartSortColumn {
+                field_id: 1,
+                descending: false,
+                nulls_first: false,
+            }],
+            prepared_index: Some(prepared_index),
+        };
+        for group in &mut fsc.file_groups {
+            let files: Vec<PartitionedFile> = group
+                .iter()
+                .map(|file| {
+                    let mut cloned = file.clone();
+                    cloned.range = None;
+                    cloned.extensions.insert(evidence.clone());
+                    cloned
+                })
+                .collect();
+            *group = datafusion::datasource::physical_plan::FileGroup::new(files);
+        }
+
+        let sort_exprs = LexOrdering::new(vec![
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("key", 0)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+            PhysicalSortExpr::new(
+                Arc::new(Column::new("secondary", 1)),
+                SortOptions {
+                    descending: false,
+                    nulls_first: false,
+                },
+            ),
+        ])
+        .expect("lex ordering");
+
+        let _diag_guard = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let exec = Arc::new(
+            VortexTopKScanExec::try_new(sort_exprs, 1, 2, fsc, vs, scan_schema, None)
+                .expect("top-k scan"),
+        );
+        let batches = collect(
+            Arc::clone(&exec) as Arc<dyn ExecutionPlan>,
+            single_ctx.task_ctx(),
+        )
+        .await
+        .expect("collect top-k");
+        let combined = concat_batches(&exec.schema(), &batches).expect("concat");
+        assert_eq!(combined.num_rows(), 2);
+        let ids = combined
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col");
+        assert_eq!(
+            ids.values().as_ref(),
+            &[20, 30],
+            "secondary-key winner in later overlapping granule G1 must be preserved"
+        );
+        assert_eq!(
+            metric_count(exec.as_ref(), TOPK_GRANULES_PRUNED_METRIC),
+            Some(2),
+            "strictly worse granules G2 and G3 must be pruned by Option-A ZoneWalk"
+        );
+        assert_eq!(single_ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    /// Proves that `VortexTopKScanExec` retains its output `FusedReservation`
+    /// inside the returned stream until the stream is dropped (both Phase 2
+    /// gather and direct-emit paths).
+    #[tokio::test]
+    async fn top_k_scan_retains_output_reservation_until_stream_drop() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    "alpha_payload",
+                    "beta_payload",
+                    "gamma_payload",
+                ])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        )
+        .expect("batch");
+
+        let (ctx, fsc, vs, scan_schema) = setup_vortex_scan_fixture(&[batch], None).await;
+        let sort_exprs = LexOrdering::new(vec![PhysicalSortExpr::new(
+            Arc::new(Column::new("key", 0)),
+            SortOptions::default(),
+        )])
+        .expect("sort");
+
+        // Case 1: Phase 2 gather (output includes non-sort payload column `id`).
+        let exec_p2 = Arc::new(
+            VortexTopKScanExec::try_new(
+                sort_exprs.clone(),
+                0,
+                2,
+                fsc.clone(),
+                vs.clone(),
+                Arc::clone(&scan_schema),
+                None,
+            )
+            .expect("p2 exec"),
+        );
+        let mut stream_p2 = exec_p2.execute(0, ctx.task_ctx()).expect("execute p2");
+        let out_p2 = stream_p2.next().await.expect("batch").expect("ok batch");
+        assert!(out_p2.get_array_memory_size() > 0);
+        assert!(
+            ctx.runtime_env().memory_pool.reserved() >= out_p2.get_array_memory_size(),
+            "Phase 2 output Arrow buffers must remain charged while stream is alive"
+        );
+        drop(stream_p2);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+
+        // Case 2: Direct-emit (output projected strictly to sort key `key`).
+        let direct_schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Utf8, false)]));
+        let exec_direct = Arc::new(
+            VortexTopKScanExec::try_new(
+                sort_exprs,
+                0,
+                2,
+                fsc,
+                vs,
+                scan_schema,
+                Some((direct_schema, vec![0])),
+            )
+            .expect("direct exec"),
+        );
+        assert!(exec_direct.skips_phase2());
+        let mut stream_direct = exec_direct
+            .execute(0, ctx.task_ctx())
+            .expect("execute direct");
+        let out_direct = stream_direct
+            .next()
+            .await
+            .expect("batch")
+            .expect("ok batch");
+        assert!(out_direct.get_array_memory_size() > 0);
+        assert!(
+            ctx.runtime_env().memory_pool.reserved() >= out_direct.get_array_memory_size(),
+            "Direct-emit output Arrow buffers must remain charged while stream is alive"
+        );
+        drop(stream_direct);
+        assert_eq!(ctx.runtime_env().memory_pool.reserved(), 0);
+    }
+
+    /// Proves `fuse_worker_vortex_plans` fuses `VortexTopKScanExec` on
+    /// distributed workers while preserving exact pre-order node count for
+    /// `datafusion-distributed` metric folding.
+    #[tokio::test]
+    async fn fuse_worker_vortex_plans_fuses_top_k_scan_preserving_metric_topology() {
+        fn count_nodes(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            1 + plan.children().into_iter().map(count_nodes).sum::<usize>()
+        }
+
+        fn contains_top_k(plan: &Arc<dyn ExecutionPlan>) -> bool {
+            if plan.downcast_ref::<VortexTopKScanExec>().is_some() {
+                return true;
+            }
+            plan.children().into_iter().any(contains_top_k)
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Utf8, false),
+            Field::new("secondary", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["b", "a", "a", "c"])),
+                Arc::new(Int64Array::from(vec![1, 2, 1, 5])),
+                Arc::new(Int64Array::from(vec![10, 20, 11, 30])),
+            ],
+        )
+        .expect("batch");
+
+        let (ctx, _, _, _) = setup_vortex_scan_fixture(&[batch], None).await;
+        let baseline = ctx
+            .sql("SELECT key, secondary, id FROM t ORDER BY key ASC, secondary ASC LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+        let baseline_nodes = count_nodes(&baseline);
+
+        let worker_fused = super::super::planner::fuse_worker_vortex_plans(Arc::clone(&baseline));
+        assert!(
+            contains_top_k(&worker_fused),
+            "fuse_worker_vortex_plans must fuse VortexTopKScanExec on distributed workers"
+        );
+        assert_eq!(
+            count_nodes(&worker_fused),
+            baseline_nodes,
+            "worker metric_topology_child must preserve exact pre-order node count"
+        );
+
+        let batches = collect(worker_fused, ctx.task_ctx())
+            .await
+            .expect("execute worker fused top-k");
+        let combined = concat_batches(&schema, &batches).expect("concat");
+        let ids = combined
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col");
+        assert_eq!(ids.values().as_ref(), &[11, 20]);
     }
 }

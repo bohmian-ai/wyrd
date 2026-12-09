@@ -854,6 +854,9 @@ async fn usage_ui_journey() {
     );
 }
 
+/// The password of each board tenant's local User, `<service>-human`.
+const BOARD_HUMAN_PASSWORD: &str = "board journey human password";
+
 /// One board tenant's seed: its route key, the service its records name,
 /// its Verifier's name, and how many logs and executions it holds.
 struct BoardSeed {
@@ -888,7 +891,8 @@ async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
 /// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
 /// `ERROR` past the first, and `records` direct verifications of its
 /// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
-/// failing every third, and one saved Dashboard over its logs whose
+/// failing every third, a local password User `<service>-human` holding
+/// `viewer`, and one saved Dashboard over its logs whose
 /// authored panel order (trend, total, errors) differs from its saved visual
 /// order (total and errors above trend). Returns the tenant's admin key, the
 /// verified Prompt's 1.0.0 uid and the Dashboard's id.
@@ -942,6 +946,17 @@ async fn seed_board(
     assert!(logs.status().is_success(), "logs ingest: {}", logs.status());
 
     let token = access_token(server, &admin_key).await;
+    post(
+        server,
+        &token,
+        "/v1/principals/users",
+        json!({
+            "username": format!("{}-human", seed.service),
+            "password": BOARD_HUMAN_PASSWORD,
+            "assignments": [{ "role": "viewer", "scope": "all" }],
+        }),
+    )
+    .await;
     let prompt = |version: &str| {
         json!({ "apiVersion": "wyrd/v1", "kind": "Prompt",
             "metadata": { "name": format!("{}-prompt", seed.service), "version": version },
@@ -1068,7 +1083,7 @@ async fn board_ui_journey() {
     }
     srv.flush_bifrost().await.expect("seeded records flush");
 
-    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "tenants": tenants });
+    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "humanPassword": BOARD_HUMAN_PASSWORD, "tenants": tenants });
     let mut vitest = Command::new("pnpm");
     vitest
         .current_dir(ui_dir())

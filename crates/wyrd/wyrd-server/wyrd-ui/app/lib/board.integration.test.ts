@@ -16,7 +16,7 @@ import { afterAll, beforeAll, expect, test } from 'vitest';
 import { LIVE_MS } from './board';
 
 type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string; dashboard: string };
-type Fixture = { origin: string; server: string; seededAt: string; tenants: [Tenant, Tenant] };
+type Fixture = { origin: string; server: string; seededAt: string; humanPassword: string; tenants: [Tenant, Tenant] };
 
 const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
@@ -411,20 +411,29 @@ const executionIds = (page: Page) =>
     return rows?.rows.map((row) => String(row[at])) ?? [];
   });
 
-/** POST `body` to the BFF at `path` as a client at `origin` would, carrying `context`'s cookies, and read the answer. */
-async function postAs(context: BrowserContext, origin: string, path: string, body: string) {
+/** Send `method` `path` to the BFF as a client at `origin` would, with `context`'s cookies, and read the answer's status and text. */
+async function send(context: BrowserContext, method: string, origin: string, path: string, body?: string) {
   const cookie = (await context.cookies(fixture.origin)).map(({ name, value }) => `${name}=${value}`).join('; ');
-  const headers: OutgoingHttpHeaders = { host: new URL(fixture.origin).host, origin, cookie, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
-  return new Promise<{ status: number; body: { code?: string } }>((resolve, reject) => {
-    const sent = forward(`${bff.url}${path}`, { method: 'POST', headers }, (reply) => {
+  const headers: OutgoingHttpHeaders = { host: new URL(fixture.origin).host, origin, cookie, ...(body === undefined ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }) };
+  return new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const sent = forward(`${bff.url}${path}`, { method, headers }, (reply) => {
       const chunks: Buffer[] = [];
       reply.on('data', (chunk: Buffer) => chunks.push(chunk));
-      reply.on('end', () => resolve({ status: reply.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString() || '{}') as { code?: string } }));
+      reply.on('end', () => resolve({ status: reply.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
     });
     sent.on('error', reject);
     sent.end(body);
   });
 }
+
+/** POST JSON `body` to the BFF at `path` from `origin` and read the answer's status and problem code. */
+async function postAs(context: BrowserContext, origin: string, path: string, body: string) {
+  const { status, text } = await send(context, 'POST', origin, path, body);
+  return { status, body: JSON.parse(text || '{}') as { code?: string } };
+}
+
+/** The BFF's upstream calls since `mark`, as `METHOD path`. */
+const calls = (mark: number) => proxy.seen.slice(mark).map((entry) => `${entry.method} ${entry.path}`);
 
 test('03: the execution resource refuses a cancel from another origin before reading the session, and a same-origin cancel reaches its execution once', async () => {
   const board = await signedIn();
@@ -434,7 +443,6 @@ test('03: the execution resource refuses a cancel from another origin before rea
     const [execution] = await executionIds(page);
     expect(execution).toBeTruthy();
     const path = `/t/${A.key}/verify/executions/${execution}/cancel`;
-    const calls = (mark: number) => proxy.seen.slice(mark).map((entry) => `${entry.method} ${entry.path}`);
 
     let mark = proxy.seen.length;
     const refused = await postAs(context, 'https://elsewhere.example', path, '{}');
@@ -446,6 +454,57 @@ test('03: the execution resource refuses a cancel from another origin before rea
     const allowed = await postAs(context, fixture.origin, path, '{}');
     expect(allowed.body.code).not.toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
     expect(calls(mark)).toEqual([`GET /auth/browser/session?tenant=${A.key}`, `POST /v1/verification/executions/${execution}/cancel`]);
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+/** A browser context signed in to `A` as its local User by password and to `B` with its API key. */
+async function humanInA() {
+  const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  await page.goto(`${fixture.origin}/t/${A.key}/login`, { waitUntil: 'networkidle' });
+  await page.getByLabel('Username').fill(`${A.service}-human`);
+  await page.getByLabel('Password').fill(fixture.humanPassword);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.waitForURL(`${fixture.origin}/t/${A.key}`);
+  await page.goto(`${fixture.origin}/t/${B.key}/login/api-key`, { waitUntil: 'networkidle' });
+  await page.getByLabel('API key').fill(B.adminKey);
+  await page.getByRole('button', { name: 'Sign in with API key' }).click();
+  await page.waitForURL(`${fixture.origin}/t/${B.key}`);
+  return { context, page };
+}
+
+/** Load `path` as a whole document and return its HTML and the upstream calls its loaders made. */
+async function documentOf(context: BrowserContext, path: string) {
+  const mark = proxy.seen.length;
+  const { status, text } = await send(context, 'GET', fixture.origin, path);
+  expect(status).toBe(200);
+  return { html: text, upstream: calls(mark) };
+}
+
+/** How many of `upstream` are exactly `call`. */
+const count = (upstream: readonly string[], call: string) => upstream.filter((each) => each === call).length;
+
+test('05: Home and Account documents read the selected session and the profile once, Account enumerates sessions apart, and the shell names a human or its API key', async () => {
+  const { context } = await humanInA();
+  const selected = (tenant: Tenant) => `GET /auth/browser/session?tenant=${tenant.key}`;
+  try {
+    for (const path of [`/t/${A.key}`, `/t/${A.key}/settings/account`]) {
+      const { html, upstream } = await documentOf(context, path);
+      expect(count(upstream, selected(A)), `${path}: ${upstream.join(', ')}`).toBe(1);
+      expect(count(upstream, 'GET /v1/principals/me'), `${path}: ${upstream.join(', ')}`).toBe(1);
+      expect(html).toContain(`${A.service}-human`);
+      // Only Account enumerates every live session, through its own read.
+      expect(count(upstream, 'GET /auth/browser/session'), path).toBe(path.endsWith('/account') ? 1 : 0);
+      if (path.endsWith('/account')) expect(html).toContain(B.key);
+    }
+    // A principal that is not a User shows as its API key.
+    const { html, upstream } = await documentOf(context, `/t/${B.key}`);
+    expect(count(upstream, selected(B))).toBe(1);
+    expect(count(upstream, 'GET /v1/principals/me')).toBe(1);
+    expect(html).toContain('>API key<');
   } finally {
     await context.close();
   }

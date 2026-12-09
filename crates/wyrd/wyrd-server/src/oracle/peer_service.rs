@@ -96,6 +96,122 @@ fn take_scribe_fragment_fault() -> Option<ScribeFragmentFault> {
     }
 }
 
+/// Synchronization gate that holds one named Scribe participant immediately
+/// before injecting its armed [`ScribeFragmentFault`].
+///
+/// The gate lets a multi-sibling journey witness a sibling participant's
+/// retained capture during the same query attempt before releasing the target
+/// participant to fail.
+#[cfg(feature = "test-support")]
+#[derive(Debug)]
+pub struct ScribeFragmentFaultGate {
+    /// Target Scribe node expected to claim this gated fault.
+    target_node: wyrd_spec::vala::api::NodeId,
+    /// Fault injected once [`Self::release`] unblocks the participant.
+    fault: ScribeFragmentFault,
+    /// Whether the target participant has reached [`Self::hold`].
+    entered: std::sync::atomic::AtomicBool,
+    /// Whether the test harness has released the target participant to fail.
+    released: std::sync::atomic::AtomicBool,
+    /// Wakes the test harness once the target participant enters [`Self::hold`].
+    entered_notify: tokio::sync::Notify,
+    /// Wakes the parked participant once [`Self::release`] is called.
+    release_notify: tokio::sync::Notify,
+}
+
+#[cfg(feature = "test-support")]
+impl ScribeFragmentFaultGate {
+    /// Creates an armed, unentered gate targeting `target_node` with `fault`.
+    #[must_use]
+    fn new(target_node: wyrd_spec::vala::api::NodeId, fault: ScribeFragmentFault) -> Self {
+        Self {
+            target_node,
+            fault,
+            entered: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            entered_notify: tokio::sync::Notify::new(),
+            release_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Waits until the target Scribe participant has reached the pre-fault hold point.
+    pub async fn wait_entered(&self) {
+        loop {
+            let entered = self.entered_notify.notified();
+            if self.entered.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            entered.await;
+        }
+    }
+
+    /// Releases the parked participant so it injects its configured fault.
+    pub fn release(&self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.release_notify.notify_waiters();
+    }
+
+    /// Marks the target participant as entered and waits until [`Self::release`].
+    async fn hold(&self) {
+        let released = self.release_notify.notified();
+        tokio::pin!(released);
+        self.entered
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.entered_notify.notify_waiters();
+        if self.released.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        released.await;
+    }
+}
+
+/// Process-wide node-targeted gated fault consumed once by the matching Scribe.
+#[cfg(feature = "test-support")]
+static GATED_SCRIBE_FRAGMENT_FAULT: std::sync::OnceLock<
+    std::sync::Mutex<Option<Arc<ScribeFragmentFaultGate>>>,
+> = std::sync::OnceLock::new();
+
+/// Arms `fault` for the next Scribe fragment executed on `target_node`,
+/// holding that participant on the returned [`ScribeFragmentFaultGate`]
+/// immediately before injecting the failure.
+///
+/// Fragments executed on any other Scribe node leave this gate intact and
+/// proceed normally, allowing a test to observe a sibling capture in the same
+/// query attempt before releasing the failure.
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn arm_gated_scribe_fragment_fault_for_test(
+    target_node: wyrd_spec::vala::api::NodeId,
+    fault: ScribeFragmentFault,
+) -> Arc<ScribeFragmentFaultGate> {
+    let gate = Arc::new(ScribeFragmentFaultGate::new(target_node, fault));
+    let cell = GATED_SCRIBE_FRAGMENT_FAULT.get_or_init(|| std::sync::Mutex::new(None));
+    *cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&gate));
+    gate
+}
+
+/// Claims the armed gated fault when its target matches `local_node`.
+#[cfg(feature = "test-support")]
+fn take_gated_scribe_fragment_fault(
+    local_node: wyrd_spec::vala::api::NodeId,
+) -> Option<Arc<ScribeFragmentFaultGate>> {
+    let cell = GATED_SCRIBE_FRAGMENT_FAULT.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard
+        .as_ref()
+        .is_some_and(|gate| gate.target_node == local_node)
+    {
+        guard.take()
+    } else {
+        None
+    }
+}
+
 /// Starts one Scribe attempt before polling any result batch, including an empty stream.
 fn start_scribe_attempt(
     encoder: &mut AttemptEncoder,
@@ -255,17 +371,33 @@ impl ScribeFragmentExecutor {
             return Err(DispatchError::Terminal);
         }
         #[cfg(feature = "test-support")]
-        let fault = take_scribe_fragment_fault();
+        let gated_fault = take_gated_scribe_fragment_fault(local_role.key.node_id);
+        #[cfg(feature = "test-support")]
+        let fault = gated_fault
+            .as_ref()
+            .map(|gate| gate.fault)
+            .or_else(take_scribe_fragment_fault);
         #[cfg(feature = "test-support")]
         match fault {
             Some(ScribeFragmentFault::UnavailableBeforeRows) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 return Err(DispatchError::Unavailable);
             }
             Some(ScribeFragmentFault::RejectTicket) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 tracing::error!("Scribe peer ticket verification failed (injected)");
                 return Err(DispatchError::Terminal);
             }
-            Some(ScribeFragmentFault::CapacityRefused) => return Err(DispatchError::Capacity),
+            Some(ScribeFragmentFault::CapacityRefused) => {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
+                return Err(DispatchError::Capacity);
+            }
             _ => {}
         }
         let verifier: Arc<dyn PeerTicketVerifier> = scribe.fragment_verifier();
@@ -394,11 +526,17 @@ impl ScribeFragmentExecutor {
                 yield LiveFrame::Batch(batch);
                 #[cfg(feature = "test-support")]
                 if fault == Some(ScribeFragmentFault::UnavailableAfterFirstBatch) {
+                    if let Some(gate) = &gated_fault {
+                        gate.hold().await;
+                    }
                     Err(DispatchError::Unavailable)?;
                 }
             }
             #[cfg(feature = "test-support")]
             if fault == Some(ScribeFragmentFault::OmitFooter) {
+                if let Some(gate) = &gated_fault {
+                    gate.hold().await;
+                }
                 return;
             }
             scribe_owner.record_fragment_footer(tally.rows());

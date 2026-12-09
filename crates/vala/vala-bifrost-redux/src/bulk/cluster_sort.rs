@@ -39,12 +39,13 @@ use std::time::Instant;
 
 use crate::catalog::{LayoutSortKey, NullOrder, SortDirection};
 use arrow::array::{
-    Array as _, ArrayData, Date32Array, Date64Array, DurationMicrosecondArray,
+    Array as _, ArrayData, AsArray as _, Date32Array, Date64Array, DurationMicrosecondArray,
     DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, Float32Array,
     Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, PrimitiveArray, RecordBatch,
-    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
-    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    RecordBatchOptions, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, interleave_record_batch, lexsort_to_indices,
@@ -56,6 +57,14 @@ use arrow::ipc::reader::FileReader as IpcFileReader;
 use arrow::ipc::writer::{FileWriter as IpcFileWriter, IpcWriteOptions};
 use arrow::row::{OwnedRow, RowConverter, SortField};
 use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
+use futures_util::StreamExt as _;
+use futures_util::stream::BoxStream;
+use object_store::ObjectStore;
+use vortex::array::VortexSessionExecute as _;
+use vortex::arrow::ExecuteArrowExt as _;
+use vortex::file::OpenOptionsSessionExt as _;
+use vortex::layout::scan::scan_builder::ScanBuilder;
+use vortex::layout::scan::split_by::SplitBy;
 
 use super::BulkIngestError;
 use super::ipc::{
@@ -161,6 +170,29 @@ const MIN_ROWS_PER_SHARD: u64 = 4_000_000;
 /// block buffers) owned by `arrow_ipc::writer::IpcWriteContext` across the
 /// complete lifetime of an open spill [`IpcFileWriter`].
 const SPILL_WRITER_LZ4_ENCODER_BYTES: usize = 512 * 1024;
+
+/// Conservative reader-initialization memory budget (`64 KiB`) reserved before
+/// opening one provisional Vortex object during interval-local overlap repair.
+const VORTEX_READER_INIT_BYTES: usize = 64 * 1024;
+
+/// Test-only counter of temporary Arrow IPC spill files created by
+/// [`write_block_indexed_run`].
+#[cfg(test)]
+static SPILL_FILES_CREATED: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the cumulative number of temporary Arrow IPC spill files created
+/// in this test process.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn spill_files_created_for_test() -> usize {
+    SPILL_FILES_CREATED.load(AtomicOrdering::Acquire)
+}
+
+/// Resets the test-only temporary Arrow IPC spill-file counter to zero.
+#[cfg(test)]
+pub(crate) fn reset_spill_files_created_for_test() {
+    SPILL_FILES_CREATED.store(0, AtomicOrdering::Release);
+}
 
 /// A heap-allocated Arrow [`OwnedRow`] sort key paired with its live
 /// [`MemoryReservation`].
@@ -1200,6 +1232,20 @@ pub(crate) struct SpilledBlockRun {
     blocks: Vec<BlockKeyRange>,
 }
 
+impl SpilledBlockRun {
+    /// Returns the minimum sort key across this spilled run.
+    #[must_use]
+    pub(crate) fn min_key(&self) -> &ReservedKey {
+        &self.min_key
+    }
+
+    /// Returns the maximum sort key across this spilled run.
+    #[must_use]
+    pub(crate) fn max_key(&self) -> &ReservedKey {
+        &self.max_key
+    }
+}
+
 impl Drop for SpilledBlockRun {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -1950,6 +1996,34 @@ impl PartitionSortBuffer {
         })
     }
 
+    /// Flushes any remaining in-memory batches to a spilled run, joins all
+    /// in-flight background spill workers, and returns all [`SpilledBlockRun`]s
+    /// for participation in interval-local overlap repair alongside staged
+    /// provisional Vortex files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
+    /// [`BulkIngestError::CapacityExceeded`] when sort/spill reservations fail,
+    /// or [`BulkIngestError::Internal`] on spill I/O or worker failure.
+    pub(crate) fn into_spilled_runs(
+        mut self,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Arc<SpilledBlockRun>>, BulkIngestError> {
+        if cancel.load(AtomicOrdering::Acquire) {
+            self.cancel_and_join_all_spills();
+            return Err(BulkIngestError::ShuttingDown);
+        }
+        if !self.buffered.is_empty()
+            && let Err(error) = self.spill_buffered_run_cancellable(cancel)
+        {
+            self.cancel_and_join_all_spills();
+            return Err(error);
+        }
+        self.drain_all_spills(cancel)?;
+        Ok(std::mem::take(&mut self.spilled_runs))
+    }
+
     /// Synchronously spills `self.buffered` to one `8,192`-row block-indexed
     /// Arrow IPC run and releases all buffered batch reservations on completion.
     ///
@@ -2583,6 +2657,8 @@ fn write_block_indexed_run(
     let file = File::create(&path).map_err(|error| BulkIngestError::Internal {
         detail: format!("create spill run {}: {error}", path.display()),
     })?;
+    #[cfg(test)]
+    SPILL_FILES_CREATED.fetch_add(1, AtomicOrdering::AcqRel);
     let buffered_writer = CountingWriter::new(BufWriter::with_capacity(io_buf_bytes, file));
     let mut writer = IpcFileWriter::try_new_with_options(buffered_writer, schema, ipc_options)
         .map_err(|error| {
@@ -3722,6 +3798,981 @@ impl BlockRunCursor {
             return Ok(true);
         }
     }
+}
+
+/// Metadata for one staged provisional Vortex file participating in
+/// interval-local overlap repair.
+pub(crate) struct VortexMergeInput {
+    /// Object store holding the provisional Vortex object.
+    pub(crate) objects: Arc<dyn ObjectStore>,
+    /// Tokio runtime handle driving async object-store reads.
+    pub(crate) runtime: tokio::runtime::Handle,
+    /// Object-store key relative to the warehouse prefix.
+    pub(crate) object_key: String,
+    /// Encoded Vortex file size in bytes.
+    pub(crate) file_size: u64,
+    /// Minimum sort key in this file, retaining its memory reservation.
+    pub(crate) min_key: ReservedKey,
+    /// Maximum sort key in this file, retaining its memory reservation.
+    pub(crate) max_key: ReservedKey,
+    /// Conservative per-block decoded byte bound for `SPILL_BLOCK_ROWS`-row
+    /// chunks read from this file.
+    pub(crate) estimated_block_bytes: usize,
+}
+
+/// One sorted input participating in interval-local overlap repair.
+pub(crate) enum OverlapMergeInput {
+    /// Spilled `8,192`-row block-indexed Arrow IPC run on local scratch disk.
+    Spill(Arc<SpilledBlockRun>),
+    /// Staged provisional Vortex file in object storage.
+    Vortex(VortexMergeInput),
+}
+
+impl OverlapMergeInput {
+    /// Returns the minimum sort key of this input.
+    #[must_use]
+    pub(crate) fn min_key(&self) -> &ReservedKey {
+        match self {
+            Self::Spill(run) => &run.min_key,
+            Self::Vortex(v) => &v.min_key,
+        }
+    }
+
+    /// Returns the maximum sort key of this input.
+    #[must_use]
+    pub(crate) fn max_key(&self) -> &ReservedKey {
+        match self {
+            Self::Spill(run) => &run.max_key,
+            Self::Vortex(v) => &v.max_key,
+        }
+    }
+
+    /// Returns the conservative per-block decoded byte bound for one resident
+    /// block from this input.
+    #[must_use]
+    fn block_bytes(&self) -> usize {
+        match self {
+            Self::Spill(run) => run.max_block_bytes,
+            Self::Vortex(v) => v.estimated_block_bytes,
+        }
+    }
+
+    /// Returns the conservative total cursor memory bound (reader init + one
+    /// resident block) for this input.
+    #[must_use]
+    fn cursor_memory_bytes(&self) -> usize {
+        match self {
+            Self::Spill(run) => run.reader_init_bytes.saturating_add(run.max_block_bytes),
+            Self::Vortex(v) => VORTEX_READER_INIT_BYTES.saturating_add(v.estimated_block_bytes),
+        }
+    }
+}
+
+/// Computes the exact maximum interval overlap depth across `inputs` via a
+/// sweep-line over `[min_key, max_key]` (touching endpoints count as overlap).
+#[must_use]
+fn interval_overlap_depth_inputs(inputs: &[OverlapMergeInput]) -> usize {
+    if inputs.is_empty() {
+        return 0;
+    }
+    let mut events: Vec<(&OwnedRow, u8)> = Vec::with_capacity(inputs.len() * 2);
+    for input in inputs {
+        events.push((input.min_key().as_owned_row(), 0));
+        events.push((input.max_key().as_owned_row(), 1));
+    }
+    events.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut depth = 0_usize;
+    let mut max_depth = 0_usize;
+    for (_, kind) in events {
+        if kind == 0 {
+            depth += 1;
+            max_depth = max_depth.max(depth);
+        } else {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    max_depth
+}
+
+/// On-demand `8,192`-row ordered Vortex reader cursor for interval-local
+/// overlap repair under [`MemoryPool`] governance.
+struct VortexRunCursor {
+    /// Ordered stream of decoded Arrow batches cast back to the logical table
+    /// schema.
+    stream: BoxStream<'static, Result<RecordBatch, BulkIngestError>>,
+    /// Tokio runtime handle driving async object-store reads.
+    runtime: tokio::runtime::Handle,
+    /// Live reservation covering reader metadata/footer state until drop.
+    _reader_reservation: MemoryReservation,
+    /// Shared memory pool governing decoded blocks and converted sort keys.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Conservative per-block decode workspace reservation bound.
+    estimated_block_bytes: usize,
+    /// Currently resident governed block (at most one per active cursor).
+    current_batch: Option<RecordBatch>,
+    /// Cached deduplicated backing-allocation bytes for `current_batch`.
+    current_batch_backing_bytes: usize,
+    /// Converted sort keys for `current_batch`.
+    current_keys: Option<arrow::row::Rows>,
+    /// Live reservation covering `current_keys`.
+    keys_reservation: Option<MemoryReservation>,
+    /// Next unconsumed row index inside `current_batch`.
+    row_idx: usize,
+    /// Exclusive upper row index inside `current_batch`.
+    current_batch_end: usize,
+    /// Index of `current_batch` inside the active merge emit window.
+    window_batch_idx: Option<usize>,
+}
+
+impl VortexRunCursor {
+    /// Opens one staged provisional Vortex file from `input.objects` for
+    /// ordered `SPILL_BLOCK_ROWS`-row streaming under `memory_pool` governance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
+    /// [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
+    /// reader initialization reservation, or [`BulkIngestError::Internal`] if
+    /// opening or planning the Vortex scan fails.
+    fn open(
+        input: VortexMergeInput,
+        schema: SchemaRef,
+        memory_pool: Arc<dyn MemoryPool>,
+        cancel: &AtomicBool,
+    ) -> Result<Self, BulkIngestError> {
+        if cancel.load(AtomicOrdering::Acquire) {
+            return Err(BulkIngestError::ShuttingDown);
+        }
+        let reader_reservation = reserve_pool_bytes(
+            &memory_pool,
+            "bifrost-bulk-repair-vortex-reader",
+            VORTEX_READER_INIT_BYTES,
+        )?;
+        let VortexMergeInput {
+            objects,
+            runtime,
+            object_key,
+            file_size,
+            estimated_block_bytes,
+            ..
+        } = input;
+
+        let stream_schema = Arc::clone(&schema);
+        let stream: BoxStream<'static, Result<RecordBatch, BulkIngestError>> =
+            runtime.block_on(async move {
+                let session = crate::vortex::bifrost_session(
+                    vortex::io::runtime::tokio::TokioRuntime::current(),
+                );
+                let path = object_store::path::Path::from(object_key.as_str());
+                let vxf = session
+                    .open_options()
+                    .with_file_size(file_size)
+                    .include_metadata()
+                    .open_object_store(&objects, path)
+                    .await
+                    .map_err(|error| BulkIngestError::Internal {
+                        detail: format!(
+                            "open provisional Vortex file {object_key} for overlap repair: {error}"
+                        ),
+                    })?;
+
+                if vxf.row_count() == 0 {
+                    return Ok(futures_util::stream::empty().boxed());
+                }
+
+                let storage = crate::vortex::storage_schema(&stream_schema);
+                let names: Vec<&str> = stream_schema
+                    .fields()
+                    .iter()
+                    .map(|field| field.name().as_str())
+                    .collect();
+                let projection = vortex::expr::select(names, vortex::expr::root())
+                    .bind(vxf.dtype())
+                    .and_then(|expr| expr.optimize_recursive())
+                    .map_err(|error| BulkIngestError::Internal {
+                        detail: format!(
+                            "plan Vortex projection for overlap repair {object_key}: {error}"
+                        ),
+                    })?;
+                let layout_reader =
+                    vxf.layout_reader()
+                        .map_err(|error| BulkIngestError::Internal {
+                            detail: format!(
+                                "open Vortex layout reader for overlap repair {object_key}: {error}"
+                            ),
+                        })?;
+                let array_stream = ScanBuilder::new(session.clone(), layout_reader)
+                    .with_projection(projection)
+                    .with_ordered(true)
+                    .with_split_by(SplitBy::RowCount(SPILL_BLOCK_ROWS))
+                    .into_array_stream()
+                    .map_err(|error| BulkIngestError::Internal {
+                        detail: format!(
+                            "build Vortex scan stream for overlap repair {object_key}: {error}"
+                        ),
+                    })?;
+
+                let batches = array_stream
+                    .map(move |chunk| {
+                        let array = chunk.map_err(|error| BulkIngestError::Internal {
+                            detail: format!("decode provisional Vortex chunk: {error}"),
+                        })?;
+                        let struct_field = arrow::datatypes::Field::new_struct(
+                            "",
+                            storage.fields().clone(),
+                            false,
+                        );
+                        let mut ctx = session.create_execution_ctx();
+                        let arrow_array = array
+                            .execute_arrow(Some(&struct_field), &mut ctx)
+                            .map_err(|error| BulkIngestError::Internal {
+                                detail: format!(
+                                    "convert provisional Vortex array to Arrow: {error}"
+                                ),
+                            })?;
+                        let struct_array = arrow_array.as_struct();
+                        let columns = struct_array
+                            .columns()
+                            .iter()
+                            .zip(stream_schema.fields())
+                            .map(|(column, field)| {
+                                if column.data_type() == field.data_type() {
+                                    Ok(Arc::clone(column))
+                                } else {
+                                    arrow::compute::cast(column, field.data_type())
+                                }
+                            })
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|error| BulkIngestError::Internal {
+                                detail: format!(
+                                    "cast provisional Vortex column to logical schema: {error}"
+                                ),
+                            })?;
+                        let opts =
+                            RecordBatchOptions::new().with_row_count(Some(struct_array.len()));
+                        RecordBatch::try_new_with_options(
+                            Arc::clone(&stream_schema),
+                            columns,
+                            &opts,
+                        )
+                        .map_err(|error| BulkIngestError::Internal {
+                            detail: format!("build provisional Vortex RecordBatch: {error}"),
+                        })
+                    })
+                    .boxed();
+
+                Ok::<_, BulkIngestError>(batches)
+            })?;
+
+        Ok(Self {
+            stream,
+            runtime,
+            _reader_reservation: reader_reservation,
+            memory_pool,
+            estimated_block_bytes,
+            current_batch: None,
+            current_batch_backing_bytes: 0,
+            current_keys: None,
+            keys_reservation: None,
+            row_idx: 0,
+            current_batch_end: 0,
+            window_batch_idx: None,
+        })
+    }
+
+    /// Returns the converted sort key at `row` inside the resident block.
+    fn key_at(&self, row: usize) -> arrow::row::Row<'_> {
+        self.current_keys
+            .as_ref()
+            .expect("vortex cursor keys loaded")
+            .row(row)
+    }
+
+    /// Returns the converted sort key at `self.row_idx`.
+    fn current_key(&self) -> arrow::row::Row<'_> {
+        self.key_at(self.row_idx)
+    }
+
+    /// Returns the maximum sort key in the currently resident block.
+    fn current_block_max_key(&self) -> arrow::row::Row<'_> {
+        self.key_at(self.current_batch_end - 1)
+    }
+
+    /// Clones the resident governed batch paired with its cached backing bytes.
+    fn clone_current_batch(&self) -> (RecordBatch, usize) {
+        (
+            self.current_batch
+                .as_ref()
+                .expect("vortex cursor batch loaded")
+                .clone(),
+            self.current_batch_backing_bytes,
+        )
+    }
+
+    /// Moves ownership of the resident governed batch out of the cursor for
+    /// zero-copy direct emit, marking the block exhausted.
+    fn take_current_batch(&mut self) -> (RecordBatch, usize) {
+        let batch = self
+            .current_batch
+            .take()
+            .expect("vortex cursor batch loaded");
+        let backing_bytes = self.current_batch_backing_bytes;
+        self.current_batch_backing_bytes = 0;
+        self.current_keys = None;
+        self.keys_reservation = None;
+        self.row_idx = self.current_batch_end;
+        self.window_batch_idx = None;
+        (batch, backing_bytes)
+    }
+
+    /// Releases the currently resident block and converted sort keys.
+    fn clear_current_block(&mut self) {
+        self.current_batch = None;
+        self.current_batch_backing_bytes = 0;
+        self.current_keys = None;
+        self.keys_reservation = None;
+        self.row_idx = 0;
+        self.current_batch_end = 0;
+        self.window_batch_idx = None;
+    }
+
+    /// Advances to the next available row, pulling the next ordered Vortex
+    /// block on demand under `memory_pool` governance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
+    /// [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
+    /// decode or key reservation, or [`BulkIngestError::Internal`] on Vortex
+    /// read or decode failure.
+    fn advance(
+        &mut self,
+        spec: &SortKeySpec,
+        cancel: &AtomicBool,
+    ) -> Result<bool, BulkIngestError> {
+        loop {
+            if cancel.load(AtomicOrdering::Acquire) {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            if self.row_idx < self.current_batch_end {
+                return Ok(true);
+            }
+            self.clear_current_block();
+
+            let decode_ws = reserve_pool_bytes(
+                &self.memory_pool,
+                "bifrost-bulk-repair-vortex-decode",
+                self.estimated_block_bytes.max(1),
+            )?;
+            let next_item = self.runtime.block_on(self.stream.next());
+            let Some(batch_result) = next_item else {
+                drop(decode_ws);
+                return Ok(false);
+            };
+            let raw_batch = batch_result?;
+            if raw_batch.num_rows() == 0 {
+                drop(decode_ws);
+                continue;
+            }
+            let (batch, backing_bytes) = govern_batch_with_size_from_workspace(
+                raw_batch,
+                &self.memory_pool,
+                "bifrost-bulk-repair-vortex-block",
+                Some(decode_ws),
+            )?;
+            let (keys, keys_res) = spec.convert_keys_reserved(
+                &batch,
+                &self.memory_pool,
+                "bifrost-bulk-repair-vortex-keys",
+            )?;
+            let n = batch.num_rows();
+            self.row_idx = 0;
+            self.current_batch_end = n;
+            self.current_batch = Some(batch);
+            self.current_batch_backing_bytes = backing_bytes;
+            self.current_keys = Some(keys);
+            self.keys_reservation = Some(keys_res);
+            self.window_batch_idx = None;
+            return Ok(true);
+        }
+    }
+}
+
+/// Unified sorted-run cursor over either a local Arrow IPC [`BlockRunCursor`]
+/// or a remote provisional [`VortexRunCursor`].
+enum OverlapCursor {
+    /// On-demand Arrow IPC spill cursor.
+    Spill(Box<BlockRunCursor>),
+    /// On-demand provisional Vortex object cursor.
+    Vortex(Box<VortexRunCursor>),
+}
+
+impl OverlapCursor {
+    /// Returns the sort key at the cursor's current row.
+    fn current_key(&self) -> arrow::row::Row<'_> {
+        match self {
+            Self::Spill(c) => c.current_key(),
+            Self::Vortex(c) => c.current_key(),
+        }
+    }
+
+    /// Returns the maximum sort key in the currently resident block.
+    fn current_block_max_key(&self) -> arrow::row::Row<'_> {
+        match self {
+            Self::Spill(c) => c.current_block_max_key(),
+            Self::Vortex(c) => c.current_block_max_key(),
+        }
+    }
+
+    /// Ensures row-level keys are converted for the resident block.
+    fn ensure_keys(&mut self, spec: &SortKeySpec) -> Result<(), BulkIngestError> {
+        match self {
+            Self::Spill(c) => c.ensure_keys(spec),
+            Self::Vortex(_) => Ok(()),
+        }
+    }
+
+    /// Returns the sort key at `row` inside the resident block.
+    fn key_at(&self, row: usize) -> arrow::row::Row<'_> {
+        match self {
+            Self::Spill(c) => c.key_at(row),
+            Self::Vortex(c) => c.key_at(row),
+        }
+    }
+
+    /// Returns the current row index within the resident block.
+    const fn row_idx(&self) -> usize {
+        match self {
+            Self::Spill(c) => c.row_idx,
+            Self::Vortex(c) => c.row_idx,
+        }
+    }
+
+    /// Updates the current row index within the resident block.
+    fn set_row_idx(&mut self, idx: usize) {
+        match self {
+            Self::Spill(c) => c.row_idx = idx,
+            Self::Vortex(c) => c.row_idx = idx,
+        }
+    }
+
+    /// Returns the exclusive end row index of the resident block.
+    const fn current_batch_end(&self) -> usize {
+        match self {
+            Self::Spill(c) => c.current_batch_end,
+            Self::Vortex(c) => c.current_batch_end,
+        }
+    }
+
+    /// Returns the active merge-window batch index, if registered.
+    const fn window_batch_idx(&self) -> Option<usize> {
+        match self {
+            Self::Spill(c) => c.window_batch_idx,
+            Self::Vortex(c) => c.window_batch_idx,
+        }
+    }
+
+    /// Updates the active merge-window batch index.
+    fn set_window_batch_idx(&mut self, idx: Option<usize>) {
+        match self {
+            Self::Spill(c) => c.window_batch_idx = idx,
+            Self::Vortex(c) => c.window_batch_idx = idx,
+        }
+    }
+
+    /// Clones the resident governed batch paired with its backing bytes.
+    fn clone_current_batch(&self) -> (RecordBatch, usize) {
+        match self {
+            Self::Spill(c) => c.clone_current_batch(),
+            Self::Vortex(c) => c.clone_current_batch(),
+        }
+    }
+
+    /// Moves ownership of the resident governed batch out for zero-copy emit.
+    fn take_current_batch(&mut self) -> (RecordBatch, usize) {
+        match self {
+            Self::Spill(c) => c.take_current_batch(),
+            Self::Vortex(c) => c.take_current_batch(),
+        }
+    }
+
+    /// Advances the cursor to the next available row.
+    fn advance(
+        &mut self,
+        spec: &SortKeySpec,
+        cancel: &AtomicBool,
+    ) -> Result<bool, BulkIngestError> {
+        match self {
+            Self::Spill(c) => c.advance(
+                spec,
+                cancel,
+                #[cfg(test)]
+                None,
+            ),
+            Self::Vortex(c) => c.advance(spec, cancel),
+        }
+    }
+}
+
+/// Binary min-heap of active [`OverlapCursor`] indices ordered by
+/// `(current_key, slot)`.
+struct OverlapCursorMinHeap {
+    /// Binary min-heap storing indices into the active `cursors` slice.
+    slots: Vec<usize>,
+}
+
+impl OverlapCursorMinHeap {
+    /// Constructs an empty [`OverlapCursorMinHeap`].
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+
+    /// Returns the smallest active slot index without removing it.
+    fn peek(&self) -> Option<usize> {
+        self.slots.first().copied()
+    }
+
+    /// Inserts `slot` into the heap and restores the min-heap invariant.
+    fn push(&mut self, slot: usize, cursors: &[Option<OverlapCursor>]) {
+        let mut idx = self.slots.len();
+        self.slots.push(slot);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if Self::is_less(self.slots[idx], self.slots[parent], cursors) {
+                self.slots.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Removes and returns the smallest active slot index.
+    fn pop(&mut self, cursors: &[Option<OverlapCursor>]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let min_slot = self.slots.swap_remove(0);
+        let len = self.slots.len();
+        let mut idx = 0_usize;
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest =
+                if right < len && Self::is_less(self.slots[right], self.slots[left], cursors) {
+                    right
+                } else {
+                    left
+                };
+            if Self::is_less(self.slots[smallest], self.slots[idx], cursors) {
+                self.slots.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+        Some(min_slot)
+    }
+
+    /// Compares two live cursor slots by `(current_key, slot)`.
+    fn is_less(a: usize, b: usize, cursors: &[Option<OverlapCursor>]) -> bool {
+        let key_a = cursors[a]
+            .as_ref()
+            .expect("overlap heap slot refers to live cursor")
+            .current_key();
+        let key_b = cursors[b]
+            .as_ref()
+            .expect("overlap heap slot refers to live cursor")
+            .current_key();
+        match key_a.cmp(&key_b) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => a < b,
+        }
+    }
+}
+
+/// Opens one [`OverlapMergeInput`] into a live [`OverlapCursor`] under
+/// `memory_pool` governance.
+fn open_overlap_cursor(
+    input: OverlapMergeInput,
+    schema: &SchemaRef,
+    memory_pool: &Arc<dyn MemoryPool>,
+    cancel: &AtomicBool,
+) -> Result<OverlapCursor, BulkIngestError> {
+    match input {
+        OverlapMergeInput::Spill(run) => {
+            let reader_reservation = reserve_pool_bytes(
+                memory_pool,
+                "bifrost-bulk-merge-reader-init",
+                run.reader_init_bytes,
+            )?;
+            let file = File::open(&run.path).map_err(|error| BulkIngestError::Internal {
+                detail: format!("open spill run {}: {error}", run.path.display()),
+            })?;
+            let buffered_reader = BufReader::with_capacity(run.reader_buf_bytes, file);
+            let reader = IpcFileReader::try_new(buffered_reader, None).map_err(|error| {
+                BulkIngestError::Internal {
+                    detail: format!("read spill run IPC header: {error}"),
+                }
+            })?;
+            let matching_blocks: Vec<usize> = run.blocks.iter().map(|b| b.block_idx).collect();
+            let full_shard = KeyRangeShard { lo: None, hi: None };
+            Ok(OverlapCursor::Spill(Box::new(BlockRunCursor::new(
+                reader,
+                reader_reservation,
+                run,
+                matching_blocks,
+                full_shard,
+                Arc::clone(memory_pool),
+            ))))
+        }
+        OverlapMergeInput::Vortex(vortex_input) => {
+            Ok(OverlapCursor::Vortex(Box::new(VortexRunCursor::open(
+                vortex_input,
+                Arc::clone(schema),
+                Arc::clone(memory_pool),
+                cancel,
+            )?)))
+        }
+    }
+}
+
+/// Executes a bounded-memory k-way merge across an overlapping component of
+/// [`OverlapMergeInput`]s (provisional Vortex files and/or spilled runs),
+/// reducing excess interval overlap depth into intermediate runs whenever
+/// needed so simultaneous open cursors strictly respect `merge_residency_bytes`,
+/// and streaming `65,536`-row sorted [`ReservedBatch`]es to `emit`.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
+/// [`BulkIngestError::CapacityExceeded`] when `merge_residency_bytes` or
+/// `memory_pool` cannot fit the minimum required concurrent cursors, or
+/// [`BulkIngestError::Internal`] on Vortex/IPC read, merge, or `emit` failure.
+pub(crate) fn merge_overlap_inputs(
+    mut inputs: Vec<OverlapMergeInput>,
+    spec: &SortKeySpec,
+    schema: &SchemaRef,
+    memory_pool: &Arc<dyn MemoryPool>,
+    merge_residency_bytes: usize,
+    cancel: &AtomicBool,
+    emit: impl FnMut(ReservedBatch) -> Result<(), BulkIngestError>,
+) -> Result<(), BulkIngestError> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    if cancel.load(AtomicOrdering::Acquire) {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+
+    loop {
+        let max_depth = interval_overlap_depth_inputs(&inputs);
+        let mut max_cursor_bytes = 1_usize;
+        let mut max_block_bytes = 1_usize;
+        for input in &inputs {
+            max_block_bytes = max_block_bytes.max(input.block_bytes());
+            max_cursor_bytes = max_cursor_bytes.max(input.cursor_memory_bytes());
+        }
+        let cursor_budget = merge_residency_bytes.saturating_sub(max_block_bytes);
+        let max_fan_in = cursor_budget / max_cursor_bytes.max(1);
+        if max_fan_in == 0 || (max_depth > 1 && max_fan_in < 2) {
+            return Err(BulkIngestError::CapacityExceeded {
+                detail: format!(
+                    "overlap repair residency budget ({merge_residency_bytes} bytes) cannot fit required concurrent cursors (depth={max_depth}, max_fan_in={max_fan_in})"
+                ),
+            });
+        }
+        if max_depth <= max_fan_in || inputs.len() <= 1 {
+            break;
+        }
+
+        inputs.sort_unstable_by(|a, b| {
+            a.min_key()
+                .cmp(b.min_key())
+                .then_with(|| a.max_key().cmp(b.max_key()))
+        });
+        let mut reduced = Vec::new();
+        while !inputs.is_empty() {
+            if cancel.load(AtomicOrdering::Acquire) {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let take_len = inputs.len().min(max_fan_in);
+            let chunk: Vec<OverlapMergeInput> = inputs.drain(..take_len).collect();
+            if chunk.len() == 1 {
+                reduced.extend(chunk);
+                continue;
+            }
+            let merged = write_block_indexed_run(spec, schema, memory_pool, |write_block| {
+                merge_overlap_inputs_direct(chunk, spec, schema, memory_pool, cancel, |reserved| {
+                    let batch = &reserved.batch;
+                    let total_rows = batch.num_rows();
+                    let total_bytes = batch_buffer_bytes(batch);
+                    let mut offset = 0;
+                    while offset < total_rows {
+                        let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
+                        let est_bytes = total_bytes
+                            .saturating_mul(len)
+                            .div_ceil(total_rows.max(1))
+                            .max(1);
+                        write_block(batch.slice(offset, len), est_bytes)?;
+                        offset += len;
+                    }
+                    Ok(())
+                })
+            })?;
+            if let Some(run) = merged {
+                reduced.push(OverlapMergeInput::Spill(Arc::new(run)));
+            }
+        }
+        inputs = reduced;
+    }
+
+    merge_overlap_inputs_direct(inputs, spec, schema, memory_pool, cancel, emit)
+}
+
+/// Lazily activates `inputs` sorted by `min_key` along the merge frontier and
+/// runs an exact k-way merge emitting `65,536`-row sorted [`ReservedBatch`]es
+/// to `emit`.
+fn merge_overlap_inputs_direct(
+    mut inputs: Vec<OverlapMergeInput>,
+    spec: &SortKeySpec,
+    schema: &SchemaRef,
+    memory_pool: &Arc<dyn MemoryPool>,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(ReservedBatch) -> Result<(), BulkIngestError>,
+) -> Result<(), BulkIngestError> {
+    if cancel.load(AtomicOrdering::Acquire) {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+
+    inputs.sort_unstable_by(|a, b| {
+        a.min_key()
+            .cmp(b.min_key())
+            .then_with(|| a.max_key().cmp(b.max_key()))
+    });
+    let mut pending = std::collections::VecDeque::from(inputs);
+
+    let mut cursors: Vec<Option<OverlapCursor>> = Vec::new();
+    let mut free_slots: Vec<usize> = Vec::new();
+    let mut heap = OverlapCursorMinHeap::new();
+
+    let mut window_batches: Vec<(RecordBatch, usize)> = Vec::new();
+    let mut window_row_counts: Vec<usize> = Vec::new();
+    let mut indices: Vec<(usize, usize)> = Vec::with_capacity(MERGE_EMIT_ROWS);
+    let mut contiguous_slices: Option<Vec<(usize, usize, usize)>> = Some(Vec::new());
+
+    loop {
+        if cancel.load(AtomicOrdering::Acquire) {
+            return Err(BulkIngestError::ShuttingDown);
+        }
+
+        while let Some(front) = pending.front() {
+            let due = heap.peek().is_none_or(|top_idx| {
+                let top_key = cursors[top_idx]
+                    .as_ref()
+                    .expect("overlap heap slot refers to live cursor")
+                    .current_key();
+                front.min_key().row() <= top_key
+            });
+            if !due {
+                break;
+            }
+            if cancel.load(AtomicOrdering::Acquire) {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let next_input = pending
+                .pop_front()
+                .expect("front checked immediately above");
+            let mut cursor = open_overlap_cursor(next_input, schema, memory_pool, cancel)?;
+            if cursor.advance(spec, cancel)? {
+                let slot = if let Some(free) = free_slots.pop() {
+                    cursors[free] = Some(cursor);
+                    free
+                } else {
+                    let s = cursors.len();
+                    cursors.push(Some(cursor));
+                    s
+                };
+                heap.push(slot, &cursors);
+            }
+        }
+
+        let Some(run_idx) = heap.pop(&cursors) else {
+            break;
+        };
+
+        let whole_block_clear = {
+            let cursor = cursors[run_idx]
+                .as_ref()
+                .expect("overlap heap slot refers to live cursor");
+            let max_key = cursor.current_block_max_key();
+            let heap_clear = heap.peek().is_none_or(|top_idx| {
+                let top_key = cursors[top_idx]
+                    .as_ref()
+                    .expect("overlap heap slot refers to live cursor")
+                    .current_key();
+                max_key <= top_key
+            });
+            let pend_clear = pending
+                .front()
+                .is_none_or(|pend| max_key <= pend.min_key().row());
+            heap_clear && pend_clear
+        };
+
+        if whole_block_clear && indices.is_empty() {
+            let cursor = cursors[run_idx]
+                .as_mut()
+                .expect("overlap heap slot refers to live cursor");
+            let start_row = cursor.row_idx();
+            let batch_end = cursor.current_batch_end();
+            let len = batch_end.saturating_sub(start_row);
+            if len > 0 && len <= MERGE_EMIT_ROWS {
+                let (batch, backing_bytes) = cursor.take_current_batch();
+                let slice = if start_row == 0 && batch_end == batch.num_rows() {
+                    batch
+                } else {
+                    batch.slice(start_row, len)
+                };
+                emit(ReservedBatch::from_already_governed(slice, backing_bytes))?;
+                if cursor.advance(spec, cancel)? {
+                    heap.push(run_idx, &cursors);
+                } else {
+                    cursors[run_idx] = None;
+                    free_slots.push(run_idx);
+                }
+                continue;
+            }
+        }
+
+        if !whole_block_clear {
+            cursors[run_idx]
+                .as_mut()
+                .expect("overlap heap slot refers to live cursor")
+                .ensure_keys(spec)?;
+        }
+
+        let (start_row, end_row) = {
+            let cursor = cursors[run_idx]
+                .as_ref()
+                .expect("overlap heap slot refers to live cursor");
+            let start_row = cursor.row_idx();
+            let batch_end = cursor.current_batch_end();
+            let max_end = batch_end.min(start_row + (MERGE_EMIT_ROWS - indices.len()));
+
+            if whole_block_clear {
+                (start_row, max_end)
+            } else {
+                let stop_key = match (heap.peek(), pending.front()) {
+                    (Some(top_idx), Some(pend)) => {
+                        let top_key = cursors[top_idx]
+                            .as_ref()
+                            .expect("overlap heap slot refers to live cursor")
+                            .current_key();
+                        let pend_key = pend.min_key().row();
+                        if top_key <= pend_key {
+                            Some(top_key)
+                        } else {
+                            Some(pend_key)
+                        }
+                    }
+                    (Some(top_idx), None) => Some(
+                        cursors[top_idx]
+                            .as_ref()
+                            .expect("overlap heap slot refers to live cursor")
+                            .current_key(),
+                    ),
+                    (None, Some(pend)) => Some(pend.min_key().row()),
+                    (None, None) => None,
+                };
+
+                let mut end_row = start_row + 1;
+                if let Some(bound) = stop_key {
+                    while end_row < max_end && cursor.key_at(end_row) <= bound {
+                        end_row += 1;
+                    }
+                } else {
+                    end_row = max_end;
+                }
+                (start_row, end_row)
+            }
+        };
+
+        let cursor = cursors[run_idx]
+            .as_mut()
+            .expect("overlap heap slot refers to live cursor");
+        let batch_idx = if let Some(idx) = cursor.window_batch_idx() {
+            idx
+        } else {
+            let idx = window_batches.len();
+            window_batches.push(cursor.clone_current_batch());
+            window_row_counts.push(0);
+            cursor.set_window_batch_idx(Some(idx));
+            idx
+        };
+
+        if let Some(slices) = contiguous_slices.as_mut() {
+            if let Some((prev_batch, _prev_start, prev_end)) = slices.last_mut()
+                && *prev_batch == batch_idx
+                && *prev_end == start_row
+            {
+                *prev_end = end_row;
+            } else if slices.len() < MAX_CONCAT_CONTIGUOUS_SLICES {
+                slices.push((batch_idx, start_row, end_row));
+            } else {
+                contiguous_slices = None;
+            }
+        }
+
+        window_row_counts[batch_idx] =
+            window_row_counts[batch_idx].saturating_add(end_row - start_row);
+        for row in start_row..end_row {
+            indices.push((batch_idx, row));
+        }
+
+        cursor.set_row_idx(end_row);
+        if cursor.advance(spec, cancel)? {
+            heap.push(run_idx, &cursors);
+        } else {
+            cursors[run_idx] = None;
+            free_slots.push(run_idx);
+        }
+
+        if indices.len() >= MERGE_EMIT_ROWS {
+            let emitted = flush_interleaved_window(
+                &mut window_batches,
+                &mut window_row_counts,
+                &mut indices,
+                contiguous_slices.take(),
+                memory_pool,
+                #[cfg(test)]
+                None,
+            )?;
+            contiguous_slices = Some(Vec::new());
+            for c in cursors.iter_mut().flatten() {
+                c.set_window_batch_idx(None);
+            }
+            emit(emitted)?;
+        }
+    }
+
+    if !indices.is_empty() {
+        let emitted = flush_interleaved_window(
+            &mut window_batches,
+            &mut window_row_counts,
+            &mut indices,
+            contiguous_slices.take(),
+            memory_pool,
+            #[cfg(test)]
+            None,
+        )?;
+        emit(emitted)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

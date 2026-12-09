@@ -317,12 +317,13 @@ test('a direct link to a native table beyond the first table page resolves by it
   expect([...view.querySelectorAll('[data-testid="output-rows"] tbody tr')].map((row) => row.textContent)).toEqual(['r1churned', 'r1stayed']);
 });
 
-test('hidden tabs read nothing, loaded Runs are reused across tabs, and a late answer for an earlier Run never replaces the current one', async () => {
+test('hidden tabs read nothing, loaded Runs and metric samples are reused across tabs, and a late answer for an earlier Run never replaces the current one', async () => {
   let holding = false;
-  const server = recorder((reads) => holding && reads.some((read) => read.read === 'metric' && read.run_id === 'r1'));
+  const server = recorder((reads) => holding && reads.some((read) => read.read === 'metric' && read.run_id === 'r2'));
   const view = await mount(<Harness initial="" executor={server.executor} />);
   const before = server.calls.length;
   for (const kind of ['files', 'tables', 'hardware', 'judgments', 'preview', 'output'] as const) expect(server.sent(kind)).toHaveLength(0);
+  const metricRuns = () => server.sent('metric').map((read) => read.read === 'metric' && read.run_id);
 
   // Parameters needs only the listed summary of the selected Run: no read at all.
   await click(q(view, '[data-tab="parameters"]'));
@@ -330,38 +331,99 @@ test('hidden tabs read nothing, loaded Runs are reused across tabs, and a late a
   expect(server.calls.length).toBe(before);
   expect(q(view, '[data-testid="params"]').textContent).toContain('learning_rate');
 
-  // The Runs tab read r1's history for its summary chart; Metrics reads it once more, now held.
-  holding = true;
+  // The Runs tab read r1's loss history for its summary chart; Metrics reuses those samples with no read.
+  expect(metricRuns()).toEqual(['r1']);
   await click(q(view, '[data-tab="metrics"]'));
   await settle();
-  expect(server.sent('metric').map((read) => read.read === 'metric' && read.run_id)).toEqual(['r1', 'r1']);
-  const late = server.calls[server.calls.length - 1];
-
-  // Choose another Run before the first Run's history answers.
-  await act(async () => {
-    const pick = q<HTMLSelectElement>(view, '[data-testid="run-pick"]');
-    pick.value = 'r2';
-    pick.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  await settle();
-  expect(late.signal?.aborted).toBe(true);
+  expect(metricRuns()).toEqual(['r1']);
+  expect(server.calls.length).toBe(before);
   await click(q(view, '.segs a[href*="mv=table"]'));
   await settle();
+  expect(q(view, '[data-testid="metric-table"]').textContent).toContain('1.3');
+
+  // Choose r2, whose history is held, then r3 before r2's history answers.
+  holding = true;
+  const pick = async (id: string) =>
+    act(async () => {
+      const select = q<HTMLSelectElement>(view, '[data-testid="run-pick"]');
+      select.value = id;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+  await pick('r2');
+  await settle();
+  const late = server.calls[server.calls.length - 1];
+  expect(late.reads).toMatchObject([{ read: 'metric', run_id: 'r2' }]);
+  await pick('r3');
+  await settle();
+  expect(late.signal?.aborted).toBe(true);
   expect(q(view, '[data-testid="metric-table"]').textContent).toContain('2.3');
   holding = false;
   await act(async () => late.resolve(late.reads.map(() => ({ ok: true, data: { items: [point('loss', 1, 999)] } }))));
   await settle();
   expect(q(view, '[data-testid="metric-table"]').textContent).not.toContain('999');
 
-  // Back to Runs: the listing and every Run already known are reused; only r2's full record is new.
+  // The superseded answer was never kept: r2 reads its history again, and only once.
+  await pick('r2');
+  await settle();
+  expect(metricRuns()).toEqual(['r1', 'r2', 'r3', 'r2']);
+  expect(q(view, '[data-testid="metric-table"]').textContent).not.toContain('999');
+
+  // Back to Runs: the listing, every Run already known and r2's loaded samples are reused; only r2's full record is new.
   const runsBefore = server.sent('runs').length;
   await click(q(view, '[data-tab="runs"]'));
   await settle();
   expect(server.sent('runs')).toHaveLength(runsBefore);
+  expect(metricRuns()).toEqual(['r1', 'r2', 'r3', 'r2']);
   expect(server.sent('run').map((read) => read.read === 'run' && read.run_id)).toEqual(['r1', 'r2']);
   await click(q(view, '[data-tab="parameters"]'));
   await settle();
   expect(server.sent('run')).toHaveLength(2);
+});
+
+test('loading more points extends the shared samples, and a refresh reads the history fresh', async () => {
+  const server = recorder();
+  const paged = server.executor;
+  const executor = (reads: readonly ExperimentRead[], signal?: AbortSignal) =>
+    paged(reads, signal).then((results) =>
+      results.map((outcome, index) => {
+        const read = reads[index];
+        if (read.read !== 'metric' || !outcome.ok) return outcome;
+        // r3 is still running: its first page continues; the second holds step 4.
+        if (read.run_id !== 'r3') return outcome;
+        return read.query.cursor ? { ok: true as const, data: { items: [point('loss', 4, 2.4)] } } : { ok: true as const, data: { ...(outcome.data as object), next_cursor: 'c2' } };
+      }),
+    );
+  const view = await mount(<Harness initial="tab=metrics&run=r3&mv=table" executor={executor} />);
+  const metricReads = () => server.sent('metric').filter((read) => read.read === 'metric' && read.run_id === 'r3');
+  expect(metricReads()).toHaveLength(1);
+  await click(q(view, '[data-testid="metric-more"]'));
+  await settle();
+  expect(metricReads()).toHaveLength(2);
+  expect(metricReads()[1]).toMatchObject({ query: { cursor: 'c2' } });
+  expect(view.querySelector('[data-testid="metric-more"]')).toBeNull();
+
+  // The Runs view charts the same Run and metric from the loaded pages.
+  await click(q(view, '[data-tab="runs"]'));
+  await settle();
+  await click(q(view, '[data-tab="metrics"]'));
+  await settle();
+  expect(metricReads()).toHaveLength(2);
+  expect(q(view, '[data-testid="metric-table"]').textContent).toContain('2.4');
+
+  await click(q(view, '[data-testid="refresh"]'));
+  await settle();
+  expect(metricReads()).toHaveLength(3);
+  expect(metricReads()[2]).toMatchObject({ query: { limit: 200 } });
+  expect(metricReads()[2]).not.toMatchObject({ query: { cursor: expect.anything() } });
+});
+
+test('a metric request that fails whole shows its problem instead of loading forever, and reads once', async () => {
+  const server = recorder();
+  const executor = (reads: readonly ExperimentRead[], signal?: AbortSignal) =>
+    reads.some((read) => read.read === 'metric') ? (server.executor(reads, signal), Promise.reject(new Error('offline'))) : server.executor(reads, signal);
+  const view = await mount(<Harness initial="tab=metrics&run=r1" executor={executor} />);
+  expect(q(view, '[data-state="error"]').dataset.code).toBe('WYRD_UI_503_UNAVAILABLE');
+  expect(server.sent('metric')).toHaveLength(1);
 });
 
 test('hardware shows absence when not recorded and limitations when recorded; judgments appear only for the exact Model version', async () => {

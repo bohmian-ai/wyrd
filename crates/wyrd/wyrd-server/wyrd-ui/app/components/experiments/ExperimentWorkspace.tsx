@@ -8,7 +8,9 @@
  * reads whatever the current tab lacks (the listing page, and a `run` read
  * for the selected or compared Runs not yet known, as full records only for
  * the tabs that show registered Cards or hardware), and the Run cache keeps
- * them across tab switches. Each new batch aborts the one before it and a
+ * them across tab switches. The metric cache likewise keeps each loaded
+ * metric history, so the Runs and Metrics views share one read of it. Each
+ * new batch aborts the one before it and a
  * superseded answer is discarded, so a late response never replaces the
  * current selection.
  */
@@ -21,7 +23,7 @@ import { ArtifactsView } from './ArtifactsView';
 import { HardwareView } from './HardwareView';
 import { LineageView } from './LineageView';
 import { MetricsView } from './MetricsView';
-import { runName } from './metrics';
+import { MetricCache, runName } from './metrics';
 import { ParametersView } from './ParametersView';
 import { Loading, MoveLink, ProblemState, Ref, Status } from './parts';
 import { PlotsView } from './PlotsView';
@@ -61,6 +63,7 @@ export function ExperimentWorkspace(props: ExperimentWorkspaceProps) {
   const { experiment, description, state, executor, artifactHref, title = true } = props;
   const nav: Navigation = { href: props.href, go: props.go };
   const cache = useMemo(() => new RunCache(), [experiment.uid]);
+  const metrics = useMemo(() => new MetricCache(), [experiment.uid]);
   const guard = useMemo(() => latestRequest(), []);
   const [refresh, setRefresh] = useState(0);
   /** Bumped whenever the cache learns a Run, so the render reads it. */
@@ -112,6 +115,7 @@ export function ExperimentWorkspace(props: ExperimentWorkspaceProps) {
 
   function onRefresh() {
     cache.clear();
+    metrics.clear();
     setRefused({});
     setRefresh((n) => n + 1);
   }
@@ -244,7 +248,7 @@ export function ExperimentWorkspace(props: ExperimentWorkspaceProps) {
       </p>
 
       {state.tab === 'runs' ? (
-        <RunsView {...view} page={listing} context={context as RunContext<CardTypes.RunRecord> | undefined} selectedId={selectedId} />
+        <RunsView {...view} page={listing} context={context as RunContext<CardTypes.RunRecord> | undefined} selectedId={selectedId} metrics={metrics} />
       ) : problem ? (
         <ProblemState problem={problem} />
       ) : !selectedId ? (
@@ -263,16 +267,16 @@ export function ExperimentWorkspace(props: ExperimentWorkspaceProps) {
       ) : !context ? (
         <Loading what="the selected run" />
       ) : (
-        <RunTab tab={state.tab} view={view} context={context} artifactHref={artifactHref} onRefresh={onRefresh} />
+        <RunTab tab={state.tab} view={view} context={context} artifactHref={artifactHref} metrics={metrics} onRefresh={onRefresh} />
       )}
     </div>
   );
 }
 
-function RunTab({ tab, view, context, artifactHref, onRefresh }: { tab: ExperimentTab; view: ViewProps; context: RunContext; artifactHref: ArtifactHref; onRefresh: () => void }) {
+function RunTab({ tab, view, context, artifactHref, metrics, onRefresh }: { tab: ExperimentTab; view: ViewProps; context: RunContext; artifactHref: ArtifactHref; metrics: MetricCache; onRefresh: () => void }) {
   switch (tab) {
     case 'metrics':
-      return <MetricsView {...view} context={context} onRefresh={onRefresh} />;
+      return <MetricsView {...view} context={context} metrics={metrics} onRefresh={onRefresh} />;
     case 'parameters':
       return <ParametersView context={context} />;
     case 'artifacts':

@@ -6,7 +6,7 @@
  */
 import { useState } from 'react';
 import { LineChart } from './LineChart';
-import { historySeries, historySummary, runName, useMetricHistories, type RunHistory } from './metrics';
+import { historySeries, historySummary, runName, useMetricHistories, type MetricCache, type RunHistory } from './metrics';
 import { duration, Loading, MoveLink, ProblemState, utc } from './parts';
 import { metricNames } from './RunsView';
 import type { RunContext, ViewProps } from './types';
@@ -16,16 +16,18 @@ const TABLE_ROWS = 12;
 
 export interface MetricsViewProps extends ViewProps {
   readonly context: RunContext;
+  /** The workspace's loaded metric histories, shared with the Runs view. */
+  readonly metrics: MetricCache;
   /** Ask for fresh reads of the Run and its history. */
   readonly onRefresh: () => void;
 }
 
 export function MetricsView(props: MetricsViewProps) {
-  const { context, state, executor, refresh, onRefresh } = props;
+  const { context, state, executor, refresh, metrics, onRefresh } = props;
   const { run, set } = context;
   const names = metricNames([run]);
   const metric = state.metric ?? names[0];
-  const histories = useMetricHistories(executor, set, metric, refresh);
+  const histories = useMetricHistories(executor, metrics, set, metric, refresh);
   const loaded = histories.state;
   const running = set.filter((r) => r.status === 'running');
   const latest = new Map(run.metrics.map((m) => [m.name, m]));

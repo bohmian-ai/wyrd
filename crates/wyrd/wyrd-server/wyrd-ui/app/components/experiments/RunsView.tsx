@@ -12,7 +12,7 @@ import type { TrackingPage } from 'wyrd-ai-ui/contract';
 import { cardLabel, parameterText } from 'wyrd-ai-ui/loaders';
 import { parameterRows } from '~/lib/experiment-host';
 import { LineChart } from './LineChart';
-import { historySeries, historySummary, runName, useMetricHistories } from './metrics';
+import { historySeries, historySummary, runName, useMetricHistories, type MetricCache } from './metrics';
 import { duration, Loading, MoveLink, ProblemState, Ref, Status, utc } from './parts';
 import type { ReadState, RunContext, ViewProps } from './types';
 
@@ -21,6 +21,8 @@ export interface RunsViewProps extends ViewProps {
   /** The selected and compared Runs once their records are loaded. */
   readonly context?: RunContext<CardTypes.RunRecord>;
   readonly selectedId?: string;
+  /** The workspace's loaded metric histories, shared with the Metrics view. */
+  readonly metrics: MetricCache;
 }
 
 const STATUSES: readonly CardTypes.RunStatus[] = ['running', 'finished', 'failed', 'killed'];
@@ -42,10 +44,10 @@ function elapsed(run: CardTypes.RunSummary): string {
 }
 
 export function RunsView(props: RunsViewProps) {
-  const { page, context, selectedId, state, executor, refresh } = props;
+  const { page, context, selectedId, state, executor, refresh, metrics } = props;
   const set = context?.set ?? [];
   const metric = state.metric ?? metricNames(context ? [context.run] : [])[0];
-  const histories = useMetricHistories(executor, set, metric, refresh);
+  const histories = useMetricHistories(executor, metrics, set, metric, refresh);
 
   if (page.state === 'loading') return <Loading what="Runs" />;
   if (page.state === 'error') return <ProblemState problem={page.problem} />;

@@ -360,6 +360,29 @@ function isSearchRunsPath(call: UpstreamCall): boolean {
   return /^\/v1\/experiments\/runs(?:\/search)?(?:\?.*)?$/.test(call.path);
 }
 
+/** Whether an upstream path is a Run files listing request. */
+function isRunFilesPath(call: UpstreamCall): boolean {
+  return call.method === 'GET' && /^\/v1\/experiments\/runs\/[^/?]+\/files(?:\?.*)?$/.test(call.path);
+}
+
+/** Whether an upstream path is a Run metric history request (optionally for a specific metric name). */
+function isMetricHistoryPath(call: UpstreamCall, name?: string): boolean {
+  if (call.method !== 'GET') return false;
+  if (name === undefined) return /^\/v1\/experiments\/runs\/[^/?]+\/metrics\/[^/?]+(?:\?.*)?$/.test(call.path);
+  return call.path.startsWith('/v1/experiments/runs/') && call.path.includes(`/metrics/${encodeURIComponent(name)}`);
+}
+
+/** Expand an artifact directory branch if it is currently collapsed. */
+async function ensureDirOpen(page: Page, dir: string): Promise<void> {
+  const details = page.locator(`details[data-dir="${dir}"]`);
+  await eventually(() => details.count()).toBe(1);
+  const isOpen = await details.evaluate((el) => (el as HTMLDetailsElement).open);
+  if (!isOpen) {
+    await page.locator(`details[data-dir="${dir}"] > summary`).click();
+    await eventually(() => details.evaluate((el) => (el as HTMLDetailsElement).open)).toBe(true);
+  }
+}
+
 /** Collect all BFF read names issued since `mark`. */
 function readKindsSince(session: Session, mark: number): string[] {
   return session.bffCalls.slice(mark).flatMap((call) => call.reads.map((read) => read.read));
@@ -447,12 +470,22 @@ test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh
     await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
     await eventually(() => page.locator('main').innerText()).toContain('loss-curve.png');
 
-    // Tab 6: Hardware — recorded samples for trial-alpha, not-enabled state for trial-beta.
+    // Tab 6: Hardware — recorded samples rendered as charts for trial-alpha, not-enabled state for trial-beta.
     await openTab(session, 'Hardware');
-    await eventually(() => page.locator('main').innerText()).not.toContain('not enabled');
+    await eventually(() => page.getByTestId('hw-charts').count()).toBe(1);
+    await eventually(() => page.locator('[data-testid="hw-charts"] [data-testid="chart-plot"]').count()).toBeGreaterThan(0);
+    await eventually(() =>
+      page
+        .locator('[data-testid="hw-charts"] [data-testid="chart-plot"] polyline, [data-testid="hw-charts"] [data-testid="chart-plot"] path.marker')
+        .count(),
+    ).toBeGreaterThan(0);
+    expect(Number(await page.getByTestId('hw-samples').innerText())).toBeGreaterThan(0);
+    expect(await page.getByTestId('hw-empty').count()).toBe(0);
 
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'hardware', run: A.trialBeta.runId }));
-    await eventually(() => page.locator('main').innerText()).toMatch(/not enabled|no hardware|disabled/i);
+    await eventually(() => page.getByTestId('hw-empty').count()).toBe(1);
+    expect(await page.getByTestId('hw-empty').innerText()).toMatch(/not enabled|no hardware|disabled/i);
+    expect(await page.getByTestId('hw-charts').count()).toBe(0);
 
     // Tab 7: Lineage — exact registered Cards, provenance, and exact Model-version judgment.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'lineage', run: A.trialAlpha.runId }));
@@ -611,13 +644,31 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
       if (id) expect(page1Ids).not.toContain(id);
     }
 
-    // Server-side sort and status filter operate at the owner (bringing tied val_auc runs and active trial-live onto page 1).
+    // Server-side sort and status filter operate at the owner (bringing tied val_auc runs and active trial-live onto page 1),
+    // and sorted continuation from page 1 -> page 2 returns disjoint Run IDs with an O(1) upstream search request.
     await open(session, experimentUrl(A.key, A.experiment));
     const sortSelect = page.getByTestId('sort');
     await sortSelect.selectOption('desc:metric:val_auc');
     await session.idle();
     await eventually(() => page.locator('main').innerText()).toContain(A.tiedRuns[0].runName);
     expect(await page.locator('main').innerText()).toContain(A.tiedRuns[1].runName);
+    const sortedPage1Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
+    expect(sortedPage1Ids.length).toBeGreaterThan(0);
+    expect(sortedPage1Ids.length).toBeLessThanOrEqual(50);
+
+    const sortedNextBtn = page.getByTestId('runs-next');
+    await eventually(() => sortedNextBtn.count()).toBe(1);
+    const sortedPage2UpstreamMark = proxy.seen.length;
+    await sortedNextBtn.click();
+    await session.idle();
+    expect(new URL(page.url()).searchParams.get('sort')).toBe('desc:metric:val_auc');
+    expect(upstreamSince(sortedPage2UpstreamMark, isSearchRunsPath).length).toBe(1);
+    expect(upstreamSince(sortedPage2UpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
+    const sortedPage2Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
+    expect(sortedPage2Ids.length).toBeGreaterThan(0);
+    for (const id of sortedPage2Ids) {
+      if (id) expect(sortedPage1Ids).not.toContain(id);
+    }
 
     const statusSelect = page.getByTestId('status-filter');
     await statusSelect.selectOption('running');
@@ -628,8 +679,19 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     await sortSelect.selectOption('');
     await session.idle();
 
-    // Cross-tab Run metadata reuse: switching from Runs to Parameters issues 0 get_run requests.
+    // Cross-tab metric sample & Run metadata reuse: switching from Runs (with trial-alpha selected and val_auc plotted)
+    // to Metrics issues 0 duplicate /metrics/val_auc requests and 0 get_run requests.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'runs', run: A.trialAlpha.runId }));
+    await eventually(() => page.locator('[data-testid="selected-run"] [data-testid="chart-plot"]').count()).toBe(1);
+    const metricsSwitchMark = session.bffCalls.length;
+    const metricsSwitchUpstreamMark = proxy.seen.length;
+    await openTab(session, 'Metrics');
+    await eventually(() => page.locator('[data-testid="metric-chart"] [data-testid="chart-plot"]').count()).toBe(1);
+    expect(readKindsSince(session, metricsSwitchMark).filter((kind) => kind === 'metric').length).toBe(0);
+    expect(upstreamSince(metricsSwitchUpstreamMark, (call) => isMetricHistoryPath(call, 'val_auc')).length).toBe(0);
+    expect(upstreamSince(metricsSwitchUpstreamMark, isGetRunPath).length).toBe(0);
+
+    // Cross-tab Run metadata reuse: switching to Parameters issues 0 get_run requests.
     const switchMark = session.bffCalls.length;
     const switchUpstreamMark = proxy.seen.length;
     await openTab(session, 'Parameters');
@@ -650,11 +712,55 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     expect(upstreamSince(artifactsUpstreamMark, (call) => call.path.includes('/preview')).length).toBe(0);
     expect(upstreamSince(artifactsUpstreamMark, isGetRunPath).length).toBe(0);
 
-    // Opening Hardware issues at most 1 bounded Bifrost hardware query and 0 get_run calls.
+    // Beyond-page-1 file pagination: page 1 is bounded (<= 50 files), Next page returns disjoint paths with O(1) /files request.
+    await eventually(() => page.locator('#tree-pane').innerText()).toMatch(/\b50 on this page\b/);
+    const filesNext = page.getByTestId('files-next');
+    await eventually(() => filesNext.count()).toBe(1);
+    await ensureDirOpen(page, 'z-batch');
+    const filePage1Paths = await page.locator('[data-testid="tree"] a[data-path]').evaluateAll((links) => links.map((a) => a.getAttribute('data-path') ?? ''));
+    expect(filePage1Paths.length).toBeGreaterThan(0);
+    expect(filePage1Paths.length).toBeLessThanOrEqual(50);
+    expect(filePage1Paths).not.toContain('z-batch/item-055.txt');
+
+    const filesPage2UpstreamMark = proxy.seen.length;
+    await filesNext.click();
+    await session.idle();
+    expect(upstreamSince(filesPage2UpstreamMark, isRunFilesPath).length).toBe(1);
+    await ensureDirOpen(page, 'z-batch');
+    await eventually(() => page.locator('[data-testid="tree"] a[data-path="z-batch/item-055.txt"]').count()).toBe(1);
+    const filePage2Paths = await page.locator('[data-testid="tree"] a[data-path]').evaluateAll((links) => links.map((a) => a.getAttribute('data-path') ?? ''));
+    expect(filePage2Paths.length).toBeGreaterThan(0);
+    expect(filePage2Paths).toContain('z-batch/item-055.txt');
+    for (const filePath of filePage2Paths) {
+      if (filePath) expect(filePage1Paths).not.toContain(filePath);
+    }
+
+    // Beyond-page-1 file search: searching item-055.txt finds and selects the file beyond page 1, then clearing restores listing.
+    const fileSearchUpstreamMark = proxy.seen.length;
+    await page.getByTestId('tree-search').fill('item-055.txt');
+    await page.getByTestId('tree-search').press('Enter');
+    await session.idle();
+    expect(upstreamSince(fileSearchUpstreamMark, isRunFilesPath).length).toBe(1);
+    await ensureDirOpen(page, 'z-batch');
+    const matchedFile = page.locator('[data-testid="tree"] a[data-path="z-batch/item-055.txt"]');
+    await eventually(() => matchedFile.count()).toBe(1);
+    await matchedFile.click();
+    await session.idle();
+    expect(new URL(page.url()).searchParams.get('path')).toBe('z-batch/item-055.txt');
+    await eventually(() => page.getByTestId('preview').innerText()).toContain('batch item 055');
+
+    await page.getByTestId('tree-search').fill('');
+    await page.getByTestId('tree-search').press('Enter');
+    await session.idle();
+    expect(new URL(page.url()).searchParams.get('q')).toBeNull();
+
+    // Opening Hardware issues at most 1 bounded Bifrost hardware query, 0 get_run calls, and renders recorded charts.
     const hwMark = session.bffCalls.length;
     const hwUpstreamMark = proxy.seen.length;
     await openTab(session, 'Hardware');
     await session.idle();
+    await eventually(() => page.getByTestId('hw-charts').count()).toBe(1);
+    await eventually(() => page.locator('[data-testid="hw-charts"] [data-testid="chart-plot"]').count()).toBeGreaterThan(0);
     expect(readKindsSince(session, hwMark).filter((kind) => kind === 'hardware').length).toBeLessThanOrEqual(1);
     expect(upstreamSince(hwUpstreamMark, isGetRunPath).length).toBe(0);
 

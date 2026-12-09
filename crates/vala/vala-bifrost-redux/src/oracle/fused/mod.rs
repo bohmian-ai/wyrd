@@ -18,6 +18,9 @@ pub(crate) mod merge;
 pub(crate) mod planner;
 pub(crate) mod scan;
 pub(crate) mod spec;
+pub(crate) mod top_k;
+pub(crate) mod top_k_scan;
+pub(crate) mod unordered_limit;
 
 pub(crate) use self::aggregate_exec::FusedScalarAggregateExec;
 pub(crate) use self::grouped_exec::FusedDictGroupExec;

@@ -261,6 +261,14 @@ pub(crate) struct CachedPinnedSnapshot {
     pub(crate) snapshot_digest: String,
     /// Live data files with column bounds for synchronous Oracle pruning.
     pub(crate) data_files: Vec<CachedSnapshotDataFile>,
+    /// Table sort orders indexed by Iceberg `order_id` for Option-A per-part
+    /// sort metadata resolution without assuming globally disjoint parts.
+    pub(crate) sort_orders: HashMap<i64, iceberg::spec::SortOrder>,
+    /// Per-file Iceberg `sort_order_id` keyed by `CachedSnapshotDataFile::data_file_path`.
+    ///
+    /// Stored beside `data_files` so every pinned part retains its own stamped
+    /// sort order independently of sibling parts in the same snapshot.
+    pub(crate) file_sort_order_ids: HashMap<String, i32>,
     /// Whether any live data file in the snapshot carried encryption key metadata.
     pub(crate) has_key_metadata: bool,
     /// Whether any manifest in the snapshot carried delete files.
@@ -294,11 +302,40 @@ impl CachedPinnedSnapshot {
             estimated_bytes: 0,
             snapshot_digest: "test-digest".to_owned(),
             data_files: Vec::new(),
+            sort_orders: HashMap::new(),
+            file_sort_order_ids: HashMap::new(),
             has_key_metadata: false,
             has_deletes: false,
             iceberg_table: None,
             reservation: None,
         }
+    }
+
+    /// Returns the stamped Iceberg `sort_order_id` for `data_file_path`, if
+    /// present on the manifest entry.
+    #[must_use]
+    pub(crate) fn sort_order_id_for_file(&self, data_file_path: &str) -> Option<i32> {
+        self.file_sort_order_ids.get(data_file_path).copied()
+    }
+
+    /// Resolves the non-empty Iceberg [`iceberg::spec::SortOrder`] for
+    /// `data_file_path`, returning `None` when the file carries no
+    /// `sort_order_id`, is unsorted (`order_id == 0` or empty fields), or
+    /// references an unknown/stale sort order ID.
+    #[must_use]
+    pub(crate) fn sort_order_for_file(
+        &self,
+        data_file_path: &str,
+    ) -> Option<&iceberg::spec::SortOrder> {
+        let sort_order_id = self.sort_order_id_for_file(data_file_path)?;
+        if sort_order_id == 0 {
+            return None;
+        }
+        let order = self.sort_orders.get(&i64::from(sort_order_id))?;
+        if order.fields.is_empty() {
+            return None;
+        }
+        Some(order)
     }
 
     /// Estimates the retained heap bytes of this snapshot entry for ledger
@@ -323,6 +360,20 @@ impl CachedPinnedSnapshot {
                     + df.upper_bounds.capacity().saturating_mul(64)
                     + df.null_value_counts.capacity().saturating_mul(16)
                     + df.nan_value_counts.capacity().saturating_mul(16),
+            );
+        }
+        for order in self.sort_orders.values() {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<iceberg::spec::SortOrder>()
+                    + order
+                        .fields
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<iceberg::spec::SortField>()),
+            );
+        }
+        for path in self.file_sort_order_ids.keys() {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<String>() + path.capacity() + std::mem::size_of::<i32>(),
             );
         }
         bytes.max(1)
@@ -1041,6 +1092,12 @@ impl BifrostCatalog {
         let mut file_paths = BTreeSet::new();
         let mut files = BTreeMap::new();
         let mut data_files = Vec::new();
+        let sort_orders: HashMap<i64, iceberg::spec::SortOrder> = iceberg_table
+            .metadata()
+            .sort_orders_iter()
+            .map(|order| (order.order_id, (**order).clone()))
+            .collect();
+        let mut file_sort_order_ids = HashMap::new();
         let mut estimated_bytes = 0_u64;
         let mut has_key_metadata = false;
         let mut has_deletes = false;
@@ -1054,6 +1111,8 @@ impl BifrostCatalog {
                 estimated_bytes,
                 snapshot_digest,
                 data_files,
+                sort_orders,
+                file_sort_order_ids,
                 has_key_metadata,
                 has_deletes,
                 iceberg_table: Some(iceberg_table.clone()),
@@ -1129,6 +1188,9 @@ impl BifrostCatalog {
                     ));
                 }
                 file_paths.insert(canonical);
+                if let Some(sort_order_id) = df.sort_order_id() {
+                    file_sort_order_ids.insert(path.clone(), sort_order_id);
+                }
                 data_files.push(CachedSnapshotDataFile {
                     data_file_path: path,
                     file_size_in_bytes: df.file_size_in_bytes(),
@@ -1154,6 +1216,8 @@ impl BifrostCatalog {
             estimated_bytes,
             snapshot_digest,
             data_files,
+            sort_orders,
+            file_sort_order_ids,
             has_key_metadata,
             has_deletes,
             iceberg_table: Some(iceberg_table.clone()),
@@ -2877,6 +2941,8 @@ mod tests {
                 null_value_counts: HashMap::from([(1, 0)]),
                 nan_value_counts: HashMap::new(),
             }],
+            sort_orders: HashMap::new(),
+            file_sort_order_ids: HashMap::new(),
             has_key_metadata: false,
             has_deletes: false,
             iceberg_table: None,

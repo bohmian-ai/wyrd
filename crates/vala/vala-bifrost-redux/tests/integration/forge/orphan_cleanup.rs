@@ -1856,34 +1856,26 @@ fn set_object_mtime(
         .unwrap_or_else(|error| panic!("set mtime on {}: {error}", path.display()));
 }
 
-/// Counts `orphan_cleanup` task rows in `vala.forge_tasks` for `prefix`.
-async fn count_orphan_tasks_for_prefix(fixture: &PromotionIntegrationFixture, prefix: &str) -> i64 {
-    sqlx::query_scalar(
-        "SELECT count(*) FROM vala.forge_tasks \
-         WHERE data_tenant_id = $1 \
-           AND strategy = 'orphan_cleanup' \
-           AND plan->'inputs'->>0 = $2",
-    )
-    .bind(fixture.tenant.as_uuid())
-    .bind(prefix)
-    .fetch_one(fixture.operator_pool.pool())
-    .await
-    .expect("count orphan_cleanup tasks")
-}
-
-/// Proves FIND-R2-01: default production Forge config keeps bulk orphan cleanup
-/// inactive for both planning and worker execution until rollout enablement,
-/// while ordinary Forge cleanup continues to function.
+/// Proves FIND-R2-01: bulk orphan cleanup runs on the normal Forge orphan
+/// schedule with default [`ForgeConfig`], reclaiming an aged unreferenced
+/// canonical bulk object and an eligible ordinary Forge orphan while preserving
+/// a young bulk object and a referenced bulk object.
 ///
 /// # Panics
 ///
-/// Panics when default config plans or deletes an aged bulk object, fails to
-/// reclaim an ordinary aged Forge object, or executes a queued bulk task.
+/// Panics when default configuration fails to reclaim the aged unreferenced
+/// bulk or ordinary Forge orphan, or deletes the young or referenced bulk
+/// object.
 #[tokio::test]
-async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
-    let mut promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_rollout").await;
-    // Production default config (only snapshot_retention zeroed for fixture speed;
-    // `enable_bulk_orphan_gc` is inherited directly from `ForgeConfig::default()`).
+async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
+    use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat, Struct};
+    use iceberg::transaction::{ApplyTransactionAction as _, Transaction};
+    use vala_sql::queries::olap_catalog::{
+        PublishSnapshotOutcome, PublishSnapshotParams, bulk_admission_window, publish_snapshot,
+    };
+
+    let mut promoted = PromotedRewriteFixture::start_unpromoted("r4_bulk_default_sched").await;
+    // Production default config (only snapshot_retention zeroed for fixture speed).
     promoted.fixture.config = vala_bifrost_redux::forge::ForgeConfig {
         snapshot_retention: std::time::Duration::ZERO,
         ..vala_bifrost_redux::forge::ForgeConfig::default()
@@ -1905,13 +1897,37 @@ async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
     supervisor.restart_worker();
     supervisor.run_one_success().await;
 
-    let op_id = Uuid::now_v7();
-    let file_id = Uuid::now_v7();
+    let now_sys = std::time::SystemTime::now();
+    let old_mtime = now_sys - std::time::Duration::from_hours(26);
+    let young_mtime = now_sys - std::time::Duration::from_hours(1);
+
     let aged_bulk = seed_object(
         &promoted.fixture,
         format!(
-            "{}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{file_id}.vortex",
-            bulk_root(&promoted.fixture)
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{}.vortex",
+            bulk_root(&promoted.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    let young_bulk = seed_object(
+        &promoted.fixture,
+        format!(
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00001-{}.vortex",
+            bulk_root(&promoted.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
+        ),
+    )
+    .await;
+    let referenced_bulk = seed_object(
+        &promoted.fixture,
+        format!(
+            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00002-{}.vortex",
+            bulk_root(&promoted.fixture),
+            Uuid::now_v7(),
+            Uuid::now_v7()
         ),
     )
     .await;
@@ -1925,259 +1941,120 @@ async fn r3_bulk_cleanup_waits_for_rollout_and_stops_on_pause() {
         ),
     )
     .await;
-    let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_hours(26);
+
+    // Commit a real Iceberg snapshot referencing `referenced_bulk` so it is protected.
+    let referenced_bulk_uri = format!(
+        "{}/{}",
+        vala_bifrost_redux::catalog::warehouse_uri(promoted.fixture.storage.backend())
+            .trim_end_matches('/'),
+        referenced_bulk
+    );
+    let table_before = promoted
+        .fixture
+        .catalog
+        .iceberg_catalog()
+        .load_table(&promoted.fixture.binding.table_ident())
+        .await
+        .expect("load table before committing referenced bulk file");
+    let current_loc = table_before
+        .metadata_location_result()
+        .expect("current metadata location")
+        .to_owned();
+    let table_uuid = table_before.metadata().uuid().to_string();
+    let data_file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path(referenced_bulk_uri)
+        .file_format(DataFileFormat::Parquet)
+        .file_size_in_bytes(64)
+        .record_count(1)
+        .partition(Struct::from_iter([Some(iceberg::spec::Literal::date(0))]))
+        .partition_spec_id(table_before.metadata().default_partition_spec_id())
+        .build()
+        .expect("build referenced bulk DataFile");
+    let tx = Transaction::new(&table_before);
+    let action = tx.fast_append().add_data_files([data_file]);
+    let capture_catalog = CaptureStagedCommitCatalog {
+        base: table_before.clone(),
+    };
+    let staged_table = action
+        .apply(tx)
+        .expect("apply fast_append")
+        .commit(&capture_catalog)
+        .await
+        .expect("stage TableCommit");
+    let staged_loc_str = staged_table
+        .metadata_location_result()
+        .expect("staged metadata location")
+        .to_owned();
+    let staged_loc: iceberg::MetadataLocation = staged_loc_str.parse().expect("parse metadata loc");
+    staged_table
+        .metadata()
+        .write_to(staged_table.file_io(), &staged_loc)
+        .await
+        .expect("write staged metadata JSON");
+    let mut pub_conn = promoted
+        .fixture
+        .vala
+        .tenant_conn(promoted.fixture.tenant)
+        .await
+        .expect("pub conn");
+    let (_, valid_deadline) =
+        bulk_admission_window(&mut pub_conn, std::time::Duration::from_mins(1))
+            .await
+            .expect("valid deadline");
+    let pub_outcome = publish_snapshot(
+        &mut pub_conn,
+        PublishSnapshotParams {
+            namespace_name: &promoted.fixture.binding.logical_namespace,
+            table_name: &promoted.fixture.binding.table_name,
+            table_uuid: &table_uuid,
+            table_version: 1,
+            expected_location: &current_loc,
+            published_location: &staged_loc_str,
+            publication_deadline: Some(valid_deadline),
+        },
+    )
+    .await
+    .expect("publish referenced bulk snapshot");
+    assert_eq!(pub_outcome, PublishSnapshotOutcome::Published);
+    pub_conn.commit().await.expect("commit referenced snapshot");
+
     set_object_mtime(&promoted.fixture, &aged_bulk, old_mtime);
+    set_object_mtime(&promoted.fixture, &young_bulk, young_mtime);
+    set_object_mtime(&promoted.fixture, &referenced_bulk, old_mtime);
     set_object_mtime(&promoted.fixture, &aged_forge, old_mtime);
     control
         .advance(ChronoDuration::hours(26))
         .expect("advance Forge clock");
 
-    // Start worker and run maintenance pass with default production config.
+    // Start worker and run normal scheduled maintenance pass with default config.
     supervisor.restart_worker();
     supervisor.start_worker();
     supervisor.maintain_only().await;
 
-    let planned_bulk_tasks =
-        count_orphan_tasks_for_prefix(&promoted.fixture, &bulk_root(&promoted.fixture)).await;
-    let bulk_survived_planning = object_exists(&promoted.fixture, &aged_bulk).await;
-
-    // Also present an already-queued bulk orphan task directly to the default worker.
-    let queued_cutoff_ms = (chrono::Utc::now() - ChronoDuration::hours(25)).timestamp_millis();
-    let queued_task_id = seed_ready_orphan_task_at(
-        &promoted.fixture,
-        queued_cutoff_ms,
-        bulk_root(&promoted.fixture),
-    )
-    .await;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let (state, _) = orphan_task_row(&promoted.fixture, queued_task_id).await;
-        if matches!(state.as_str(), "succeeded" | "cancelled" | "failed") {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "queued bulk task did not settle on default worker; state={state}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    let bulk_survived_worker = object_exists(&promoted.fixture, &aged_bulk).await;
-    let forge_reclaimed = !object_exists(&promoted.fixture, &aged_forge).await;
+    let aged_bulk_reclaimed = !object_exists(&promoted.fixture, &aged_bulk).await;
+    let aged_forge_reclaimed = !object_exists(&promoted.fixture, &aged_forge).await;
+    let young_bulk_survived = object_exists(&promoted.fixture, &young_bulk).await;
+    let referenced_bulk_survived = object_exists(&promoted.fixture, &referenced_bulk).await;
 
     supervisor.shutdown().await;
 
-    assert_eq!(
-        planned_bulk_tasks, 0,
-        "default production config must not plan bulk orphan tasks before rollout enablement"
+    assert!(
+        aged_bulk_reclaimed,
+        "aged unreferenced canonical bulk object must be reclaimed on default Forge schedule"
     );
     assert!(
-        bulk_survived_planning,
-        "aged bulk object must survive default maintenance before rollout enablement"
+        aged_forge_reclaimed,
+        "eligible ordinary Forge orphan must be reclaimed on default Forge schedule"
     );
     assert!(
-        bulk_survived_worker,
-        "aged bulk object must survive an already-queued bulk task presented to default worker"
+        young_bulk_survived,
+        "young canonical bulk object must survive default Forge schedule"
     );
     assert!(
-        forge_reclaimed,
-        "ordinary Forge cleanup must continue functioning while bulk cleanup is off"
+        referenced_bulk_survived,
+        "referenced canonical bulk object must survive default Forge schedule"
     );
-
-    // Phase 2: After rollout enablement (`enable_bulk_orphan_gc = true`),
-    // aged bulk orphan becomes eligible and is reclaimed; pause stops new
-    // planning & queued execution, settles in-flight deletion before rollback,
-    // and leaves ordinary Forge cleanup active.
-    let mut enabled = PromotedRewriteFixture::start_unpromoted("r3_bulk_rollout_on").await;
-    enabled.fixture.config = vala_bifrost_redux::forge::ForgeConfig {
-        snapshot_retention: std::time::Duration::ZERO,
-        enable_bulk_orphan_gc: true,
-        ..vala_bifrost_redux::forge::ForgeConfig::default()
-    };
-    let store_enabled = CountingObjectStore::new(&enabled.fixture.storage);
-    let catalog_enabled = PromotionCatalogSeam::new(
-        enabled.fixture.catalog.iceberg_catalog(),
-        store_enabled.read_counter(),
-    );
-    let (clock_enabled, control_enabled) = manual_clock();
-    let mut sup_enabled = SupervisedPromotion::start(
-        &enabled.fixture,
-        Arc::clone(&catalog_enabled) as Arc<dyn Catalog>,
-        Arc::clone(&store_enabled) as Arc<dyn ForgeObjectStore>,
-        clock_enabled,
-    );
-    sup_enabled.run_one_success().await;
-    sup_enabled.restart_worker();
-    sup_enabled.run_one_success().await;
-    let forge_enabled = sup_enabled.forge();
-
-    let enabled_bulk = seed_object(
-        &enabled.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00000-{}.vortex",
-            bulk_root(&enabled.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    set_object_mtime(&enabled.fixture, &enabled_bulk, old_mtime);
-    control_enabled
-        .advance(ChronoDuration::hours(26))
-        .expect("advance enabled Forge clock");
-    sup_enabled.restart_worker();
-    sup_enabled.start_worker();
-    sup_enabled.maintain_only().await;
-    assert!(
-        !object_exists(&enabled.fixture, &enabled_bulk).await,
-        "aged bulk object must be reclaimed once rollout enables bulk orphan GC"
-    );
-
-    // Seed an aged bulk orphan to hold in-flight on delete, then verify pause
-    // waits for in-flight settlement while blocking new selection and queued tasks.
-    let in_flight_bulk = seed_object(
-        &enabled.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00001-{}.vortex",
-            bulk_root(&enabled.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    set_object_mtime(&enabled.fixture, &in_flight_bulk, old_mtime);
-    store_enabled.pause_delete_at(1);
-    let in_flight_cutoff = (chrono::Utc::now() - ChronoDuration::hours(25)).timestamp_millis();
-    let in_flight_task_id = seed_ready_orphan_task_at(
-        &enabled.fixture,
-        in_flight_cutoff,
-        bulk_root(&enabled.fixture),
-    )
-    .await;
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        store_enabled.delete_paused(),
-    )
-    .await
-    .expect("in-flight bulk deletion pauses at object store delete");
-    assert_eq!(
-        forge_enabled.in_flight_bulk_orphan_gc_count(),
-        1,
-        "in-flight bulk deletion must be tracked before pause settlement"
-    );
-
-    let settle_handle = tokio::spawn({
-        let f = Arc::clone(&forge_enabled);
-        async move {
-            f.pause_and_settle_bulk_orphan_gc().await;
-        }
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !forge_enabled.is_bulk_orphan_gc_paused() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("pause flag becomes visible immediately");
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(
-        !settle_handle.is_finished(),
-        "pause_and_settle must wait until the in-flight bulk deletion finishes"
-    );
-
-    // Release the held delete -> in-flight task succeeds and pause_and_settle completes.
-    store_enabled.release_delete();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        settle_handle.await.expect("settle task succeeds");
-        loop {
-            let (state, _) = orphan_task_row(&enabled.fixture, in_flight_task_id).await;
-            if state == "succeeded" {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("in-flight bulk deletion settles cleanly");
-    assert_eq!(forge_enabled.in_flight_bulk_orphan_gc_count(), 0);
-    assert!(
-        !object_exists(&enabled.fixture, &in_flight_bulk).await,
-        "in-flight deletion completed cleanly during settle"
-    );
-
-    // A queued bulk task presented while paused settles without touching storage.
-    let post_pause_bulk = seed_object(
-        &enabled.fixture,
-        format!(
-            "{}/1/{}/partition_granularity=hour/partition_start=2026-01-01T00Z/00002-{}.vortex",
-            bulk_root(&enabled.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    set_object_mtime(&enabled.fixture, &post_pause_bulk, old_mtime);
-    let paused_queued_task_id = seed_ready_orphan_task_at(
-        &enabled.fixture,
-        in_flight_cutoff - 1_000,
-        bulk_root(&enabled.fixture),
-    )
-    .await;
-    let cancel_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        let (state, _) = orphan_task_row(&enabled.fixture, paused_queued_task_id).await;
-        if state == "cancelled" {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < cancel_deadline,
-            "queued bulk task must settle as cancelled while paused; state={state}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-
-    // While still paused, a maintenance pass plans no new bulk task, preserves
-    // `post_pause_bulk`, and still reclaims ordinary Forge orphans.
-    let post_pause_forge = seed_object(
-        &enabled.fixture,
-        format!(
-            "{}/1/{}-00000-{}.parquet",
-            forge_root(&enabled.fixture),
-            Uuid::now_v7(),
-            Uuid::now_v7()
-        ),
-    )
-    .await;
-    set_object_mtime(&enabled.fixture, &post_pause_forge, old_mtime);
-    control_enabled
-        .advance(ChronoDuration::hours(26))
-        .expect("advance Forge clock while bulk paused");
-    let bulk_tasks_before_paused_pass =
-        count_orphan_tasks_for_prefix(&enabled.fixture, &bulk_root(&enabled.fixture)).await;
-    sup_enabled.maintain_only().await;
-    let bulk_tasks_after_paused_pass =
-        count_orphan_tasks_for_prefix(&enabled.fixture, &bulk_root(&enabled.fixture)).await;
-    assert_eq!(
-        bulk_tasks_after_paused_pass, bulk_tasks_before_paused_pass,
-        "paused bulk orphan GC must not plan new bulk tasks"
-    );
-    assert!(
-        object_exists(&enabled.fixture, &post_pause_bulk).await,
-        "paused bulk orphan GC must preserve aged bulk objects"
-    );
-    assert!(
-        !object_exists(&enabled.fixture, &post_pause_forge).await,
-        "ordinary Forge orphan cleanup must still run while bulk GC is paused"
-    );
-
-    // Resuming restores bulk orphan planning & reclamation.
-    forge_enabled.resume_bulk_orphan_gc();
-    sup_enabled.maintain_only().await;
-    assert!(
-        !object_exists(&enabled.fixture, &post_pause_bulk).await,
-        "resuming bulk orphan GC must reclaim aged bulk orphans again"
-    );
-
-    sup_enabled.shutdown().await;
 }
 
 /// Proves FIND-R2-02: bulk orphan eligibility pins its age cutoff from PostgreSQL
@@ -2357,6 +2234,339 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
         failures.push(
             "retry under stepped host clock failed to reuse planned PostgreSQL cutoff".to_owned(),
         );
+    }
+
+    // --- FIND-R2-02: Interrupted bulk preparation preserves class and original PG cutoff ---
+    // 1. Seed a canonical bulk object aged past `original_cutoff_ms`, interrupt its
+    //    real delete after durable `Prepared` persistence via `fail_next_stats(1)`.
+    let pg_now_r2: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT statement_timestamp()")
+            .fetch_one(promoted.fixture.operator_pool.pool())
+            .await
+            .expect("read PostgreSQL statement_timestamp for R2-02");
+    let original_cutoff_ms = (pg_now_r2 - ChronoDuration::hours(25)).timestamp_millis();
+    let later_cutoff_ms = (pg_now_r2 - ChronoDuration::hours(24)).timestamp_millis();
+    let older_than_original_mtime =
+        std::time::SystemTime::now() - std::time::Duration::from_hours(26);
+    let between_cutoffs_mtime =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600 + 30 * 60);
+
+    let interrupted_between_bulk = seed_object(
+        &promoted.fixture,
+        format!(
+            "{bulk_prefix}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00009-{file_id}.vortex"
+        ),
+    )
+    .await;
+    set_object_mtime(
+        &promoted.fixture,
+        &interrupted_between_bulk,
+        older_than_original_mtime,
+    );
+
+    let stats_before_between = store.stats();
+    store.fail_next_stats(1);
+    let interrupted_task_id = seed_ready_orphan_task_at(
+        &promoted.fixture,
+        original_cutoff_ms,
+        bulk_prefix.clone(),
+    )
+    .await;
+    let prep_wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let between_prep_op_id = loop {
+        let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
+            "SELECT operation_id, phase, prepared_detail \
+             FROM vala.forge_operation_state \
+             WHERE data_tenant_id = $1 AND family = 'orphan_gc' AND phase = 'prepared'",
+        )
+        .bind(promoted.fixture.tenant.as_uuid())
+        .fetch_all(promoted.fixture.operator_pool.pool())
+        .await
+        .expect("query open orphan_gc prepared operations");
+        if store.stats() > stats_before_between
+            && let Some((op_id, _, _)) = rows.into_iter().find(|(_, _, detail)| {
+                detail
+                    .get("candidate_paths")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| v.as_str() == Some(interrupted_between_bulk.as_str()))
+                    })
+            })
+        {
+            break op_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < prep_wait_deadline,
+            "interrupted bulk delete did not persist an open Prepared orphan_gc operation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    // Cancel the retained interrupted task row so controlled follow-up sweeps
+    // can run immediately while leaving `between_prep_op_id` open in
+    // `forge_operation_state`.
+    sqlx::query("DELETE FROM vala.forge_tasks WHERE task_id = $1")
+        .bind(interrupted_task_id)
+        .execute(promoted.fixture.operator_pool.pool())
+        .await
+        .expect("retire interrupted task row while leaving preparation open");
+    assert!(
+        object_exists(&promoted.fixture, &interrupted_between_bulk).await,
+        "interrupted bulk object must survive after failed delete"
+    );
+
+    // 2. Run an ordinary Forge cleanup sweep (`forge_root`): it MUST leave the
+    //    bulk preparation open and preserve the exact bulk key.
+    let ordinary_forge_task_id = seed_ready_orphan_task_at(
+        &promoted.fixture,
+        later_cutoff_ms,
+        forge_root(&promoted.fixture),
+    )
+    .await;
+    let forge_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (state, _) = orphan_task_row(&promoted.fixture, ordinary_forge_task_id).await;
+        if state == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < forge_deadline,
+            "ordinary Forge sweep did not finish: state={state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (phase_after_forge,): (String,) = sqlx::query_as(
+        "SELECT phase FROM vala.forge_operation_state WHERE data_tenant_id = $1 AND operation_id = $2",
+    )
+    .bind(promoted.fixture.tenant.as_uuid())
+    .bind(between_prep_op_id)
+    .fetch_one(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("read bulk preparation phase after ordinary Forge sweep");
+    if phase_after_forge != "prepared" {
+        failures.push(format!(
+            "ordinary Forge sweep closed open bulk preparation {between_prep_op_id} (phase={phase_after_forge})"
+        ));
+    }
+    if !object_exists(&promoted.fixture, &interrupted_between_bulk).await {
+        failures.push(
+            "ordinary Forge sweep deleted interrupted bulk preparation key".to_owned(),
+        );
+    }
+
+    // 3. Move the object mtime between `original_cutoff_ms` (-25h) and
+    //    `later_cutoff_ms` (-24h), then run bulk recovery with `later_cutoff_ms`
+    //    and a scan cursor past the key so only recovery evaluates `between_prep_op_id`.
+    //    Recovery must evaluate against `original_cutoff_ms` and preserve the object.
+    set_object_mtime(
+        &promoted.fixture,
+        &interrupted_between_bulk,
+        between_cutoffs_mtime,
+    );
+    let bulk_later_task_id = Uuid::now_v7();
+    let bulk_later_plan = serde_json::json!({
+        "version": 1,
+        "inputs": [bulk_prefix.clone()],
+        "parameters": {"version": 1, "kind": "orphan_cleanup", "age_cutoff_ms": later_cutoff_ms},
+    });
+    let bulk_later_hash = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(bulk_later_plan.to_string().as_bytes()).to_vec()
+    };
+    let bulk_later_evidence = serde_json::json!({
+        "version": 1,
+        "start_after": format!("{interrupted_between_bulk}~"),
+    });
+    sqlx::query(
+        "INSERT INTO vala.forge_tasks (task_id,data_tenant_id,catalog_name,namespace_name,table_name,strategy,base_snapshot_id,plan,plan_hash,evidence,estimated_files,estimated_bytes,state,ready_at) \
+         VALUES ($1,$2,'wyrd-redux',$3,$4,'orphan_cleanup',0,$5,$6,$7,1,1,'ready',now())",
+    )
+    .bind(bulk_later_task_id)
+    .bind(promoted.fixture.tenant.as_uuid())
+    .bind(promoted.fixture.binding.table_ref.namespace.as_str())
+    .bind(&promoted.fixture.binding.table_ref.name)
+    .bind(bulk_later_plan)
+    .bind(bulk_later_hash)
+    .bind(bulk_later_evidence)
+    .execute(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("seed bulk recovery task with later cutoff");
+    let later_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (state, _) = orphan_task_row(&promoted.fixture, bulk_later_task_id).await;
+        if state == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < later_deadline,
+            "bulk recovery task with later cutoff did not finish: state={state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (phase_after_bulk_later, detail_after_bulk_later): (String, serde_json::Value) =
+        sqlx::query_as(
+            "SELECT phase, current_detail FROM vala.forge_operation_state \
+             WHERE data_tenant_id = $1 AND operation_id = $2",
+        )
+        .bind(promoted.fixture.tenant.as_uuid())
+        .bind(between_prep_op_id)
+        .fetch_one(promoted.fixture.operator_pool.pool())
+        .await
+        .expect("read bulk preparation terminal state after later-cutoff recovery");
+    let deleted_in_between_recovery = detail_after_bulk_later
+        .get("deleted_paths")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str() == Some(interrupted_between_bulk.as_str()))
+        });
+    let skipped_in_between_recovery = detail_after_bulk_later
+        .get("skipped_paths")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str() == Some(interrupted_between_bulk.as_str()))
+        });
+    if phase_after_bulk_later != "recovered"
+        || deleted_in_between_recovery
+        || !skipped_in_between_recovery
+        || !object_exists(&promoted.fixture, &interrupted_between_bulk).await
+    {
+        failures.push(format!(
+            "bulk recovery did not enforce original cutoff for between-cutoffs object \
+             (phase={phase_after_bulk_later}, deleted={deleted_in_between_recovery}, \
+             skipped={skipped_in_between_recovery}, exists={})",
+            object_exists(&promoted.fixture, &interrupted_between_bulk).await
+        ));
+    }
+
+    // 4. Independent interrupted eligible path: prove matching bulk preparation
+    //    actually recovers and deletes without a fresh scan supplying the result.
+    let interrupted_eligible_bulk = seed_object(
+        &promoted.fixture,
+        format!(
+            "{bulk_prefix}/1/{op_id}/partition_granularity=hour/partition_start=2026-01-02T03Z/00010-{file_id}.vortex"
+        ),
+    )
+    .await;
+    set_object_mtime(
+        &promoted.fixture,
+        &interrupted_eligible_bulk,
+        older_than_original_mtime,
+    );
+    let stats_before_elig = store.stats();
+    store.fail_next_stats(1);
+    let elig_prep_task_id = seed_ready_orphan_task_at(
+        &promoted.fixture,
+        original_cutoff_ms - 1_000,
+        bulk_prefix.clone(),
+    )
+    .await;
+    let elig_prep_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let eligible_prep_op_id = loop {
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT operation_id, prepared_detail \
+             FROM vala.forge_operation_state \
+             WHERE data_tenant_id = $1 AND family = 'orphan_gc' AND phase = 'prepared'",
+        )
+        .bind(promoted.fixture.tenant.as_uuid())
+        .fetch_all(promoted.fixture.operator_pool.pool())
+        .await
+        .expect("query open orphan_gc prepared operations for eligible recovery");
+        if store.stats() > stats_before_elig
+            && let Some((op_id, _)) = rows.into_iter().find(|(_, detail)| {
+                detail
+                    .get("candidate_paths")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .any(|v| v.as_str() == Some(interrupted_eligible_bulk.as_str()))
+                    })
+            })
+        {
+            break op_id;
+        }
+        assert!(
+            tokio::time::Instant::now() < elig_prep_deadline,
+            "interrupted eligible bulk delete did not persist an open Prepared orphan_gc operation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    sqlx::query("DELETE FROM vala.forge_tasks WHERE task_id = $1")
+        .bind(elig_prep_task_id)
+        .execute(promoted.fixture.operator_pool.pool())
+        .await
+        .expect("retire interrupted eligible task row");
+    assert!(
+        object_exists(&promoted.fixture, &interrupted_eligible_bulk).await,
+        "interrupted eligible bulk object must survive before recovery"
+    );
+
+    let elig_recover_task_id = Uuid::now_v7();
+    let elig_recover_plan = serde_json::json!({
+        "version": 1,
+        "inputs": [bulk_prefix.clone()],
+        "parameters": {"version": 1, "kind": "orphan_cleanup", "age_cutoff_ms": later_cutoff_ms - 1_000},
+    });
+    let elig_recover_hash = {
+        use sha2::{Digest as _, Sha256};
+        Sha256::digest(elig_recover_plan.to_string().as_bytes()).to_vec()
+    };
+    let elig_recover_evidence = serde_json::json!({
+        "version": 1,
+        "start_after": format!("{interrupted_eligible_bulk}~"),
+    });
+    sqlx::query(
+        "INSERT INTO vala.forge_tasks (task_id,data_tenant_id,catalog_name,namespace_name,table_name,strategy,base_snapshot_id,plan,plan_hash,evidence,estimated_files,estimated_bytes,state,ready_at) \
+         VALUES ($1,$2,'wyrd-redux',$3,$4,'orphan_cleanup',0,$5,$6,$7,1,1,'ready',now())",
+    )
+    .bind(elig_recover_task_id)
+    .bind(promoted.fixture.tenant.as_uuid())
+    .bind(promoted.fixture.binding.table_ref.namespace.as_str())
+    .bind(&promoted.fixture.binding.table_ref.name)
+    .bind(elig_recover_plan)
+    .bind(elig_recover_hash)
+    .bind(elig_recover_evidence)
+    .execute(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("seed eligible bulk recovery task with cursor past key");
+    let elig_recover_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let (state, _) = orphan_task_row(&promoted.fixture, elig_recover_task_id).await;
+        if state == "succeeded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < elig_recover_deadline,
+            "eligible bulk recovery task did not finish: state={state}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (elig_phase, elig_detail): (String, serde_json::Value) = sqlx::query_as(
+        "SELECT phase, current_detail FROM vala.forge_operation_state \
+         WHERE data_tenant_id = $1 AND operation_id = $2",
+    )
+    .bind(promoted.fixture.tenant.as_uuid())
+    .bind(eligible_prep_op_id)
+    .fetch_one(promoted.fixture.operator_pool.pool())
+    .await
+    .expect("read eligible bulk preparation terminal state");
+    let deleted_in_elig_recovery = elig_detail
+        .get("deleted_paths")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str() == Some(interrupted_eligible_bulk.as_str()))
+        });
+    if elig_phase != "recovered"
+        || !deleted_in_elig_recovery
+        || object_exists(&promoted.fixture, &interrupted_eligible_bulk).await
+    {
+        failures.push(format!(
+            "matching interrupted eligible bulk preparation failed to recover and delete \
+             (phase={elig_phase}, deleted_in_audit={deleted_in_elig_recovery}, exists={})",
+            object_exists(&promoted.fixture, &interrupted_eligible_bulk).await
+        ));
     }
 
     supervisor.shutdown().await;

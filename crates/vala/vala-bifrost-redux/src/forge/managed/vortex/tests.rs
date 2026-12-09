@@ -1791,3 +1791,432 @@ fn storage_schema_preserves_field_ids() {
         Some(&"2".to_owned())
     );
 }
+
+/// Counting and optionally parking Iceberg [`iceberg::io::Storage`] seam for
+/// Variant preflight cancellation tests.
+#[derive(Debug, Clone)]
+struct VariantPreflightProbeStorage {
+    /// Total source metadata/reader/read attempts observed.
+    source_accesses: Arc<std::sync::atomic::AtomicUsize>,
+    /// Optional gate that parks the first `reader()` call until released.
+    park: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+}
+
+impl serde::Serialize for VariantPreflightProbeStorage {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(
+            "VariantPreflightProbeStorage is in-process test only",
+        ))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for VariantPreflightProbeStorage {
+    fn deserialize<D: serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "VariantPreflightProbeStorage is in-process test only",
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+#[typetag::serde]
+impl iceberg::io::Storage for VariantPreflightProbeStorage {
+    async fn exists(&self, _path: &str) -> iceberg::Result<bool> {
+        self.source_accesses.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    async fn metadata(&self, _path: &str) -> iceberg::Result<iceberg::io::FileMetadata> {
+        self.source_accesses.fetch_add(1, Ordering::SeqCst);
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "injected footer metadata failure",
+        ))
+    }
+
+    async fn read(&self, _path: &str) -> iceberg::Result<bytes::Bytes> {
+        self.source_accesses.fetch_add(1, Ordering::SeqCst);
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "injected footer read failure",
+        ))
+    }
+
+    async fn reader(&self, _path: &str) -> iceberg::Result<Box<dyn FileRead>> {
+        let ordinal = self.source_accesses.fetch_add(1, Ordering::SeqCst);
+        if ordinal == 0
+            && let Some((parked, release)) = &self.park
+        {
+            parked.notify_one();
+            release.notified().await;
+        }
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "injected footer open failure",
+        ))
+    }
+
+    async fn write(&self, _path: &str, _bs: bytes::Bytes) -> iceberg::Result<()> {
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "unexpected write in Variant preflight probe",
+        ))
+    }
+
+    async fn writer(&self, _path: &str) -> iceberg::Result<Box<dyn iceberg::io::FileWrite>> {
+        Err(iceberg::Error::new(
+            iceberg::ErrorKind::Unexpected,
+            "unexpected writer in Variant preflight probe",
+        ))
+    }
+
+    async fn delete(&self, _path: &str) -> iceberg::Result<()> {
+        Ok(())
+    }
+
+    async fn delete_prefix(&self, _path: &str) -> iceberg::Result<()> {
+        Ok(())
+    }
+
+    async fn delete_stream(
+        &self,
+        _paths: futures_util::stream::BoxStream<'static, String>,
+    ) -> iceberg::Result<()> {
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        _path: &str,
+        _recursive: bool,
+    ) -> iceberg::Result<futures_util::stream::BoxStream<'static, iceberg::Result<iceberg::io::ListEntry>>>
+    {
+        Ok(Box::pin(futures_util::stream::empty()))
+    }
+
+    fn new_input(&self, path: &str) -> iceberg::Result<iceberg::io::InputFile> {
+        Ok(iceberg::io::InputFile::new(
+            Arc::new(self.clone()),
+            path.to_owned(),
+        ))
+    }
+
+    fn new_output(&self, path: &str) -> iceberg::Result<iceberg::io::OutputFile> {
+        Ok(iceberg::io::OutputFile::new(
+            Arc::new(self.clone()),
+            path.to_owned(),
+        ))
+    }
+}
+
+/// [`iceberg::io::StorageFactory`] constructing [`VariantPreflightProbeStorage`].
+#[derive(Debug, Clone)]
+struct VariantPreflightProbeStorageFactory {
+    /// Underlying probe storage cloned into the built `FileIO`.
+    storage: VariantPreflightProbeStorage,
+}
+
+impl serde::Serialize for VariantPreflightProbeStorageFactory {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(
+            "VariantPreflightProbeStorageFactory is in-process test only",
+        ))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for VariantPreflightProbeStorageFactory {
+    fn deserialize<D: serde::Deserializer<'de>>(_deserializer: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "VariantPreflightProbeStorageFactory is in-process test only",
+        ))
+    }
+}
+
+#[typetag::serde]
+impl iceberg::io::StorageFactory for VariantPreflightProbeStorageFactory {
+    fn build(
+        &self,
+        _config: &iceberg::io::StorageConfig,
+    ) -> iceberg::Result<Arc<dyn iceberg::io::Storage>> {
+        Ok(Arc::new(self.storage.clone()))
+    }
+}
+
+/// Test [`RewriteObserver`] counting terminal `Cancelled` and `OutputOpened` events.
+#[derive(Debug, Default)]
+struct CountingCancelObserver {
+    /// Number of [`RewriteEvent::Cancelled`] notifications observed.
+    cancelled: std::sync::atomic::AtomicUsize,
+    /// Number of [`RewriteEvent::OutputOpened`] notifications observed.
+    outputs_opened: std::sync::atomic::AtomicUsize,
+}
+
+impl RewriteObserver for CountingCancelObserver {
+    fn on_event(&self, event: RewriteEvent) {
+        match event {
+            RewriteEvent::Cancelled { .. } => {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+            RewriteEvent::OutputOpened { .. } => {
+                self.outputs_opened.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Builds a Variant-column [`Table`], [`CompactionPlan`], and [`ForgeTablePolicy`]
+/// wired to `storage` for preflight cancellation tests.
+fn variant_preflight_fixture(
+    root: &Path,
+    storage: VariantPreflightProbeStorage,
+) -> (Table, CompactionPlan, ForgeTablePolicy) {
+    let schema = IcebergSchema::builder()
+        .with_schema_id(0)
+        .with_fields(vec![
+            Arc::new(NestedField::required(
+                1,
+                "ts",
+                Type::Primitive(PrimitiveType::Timestamp),
+            )),
+            Arc::new(NestedField::optional(2, "v", Type::Variant(VariantType))),
+        ])
+        .build()
+        .expect("variant schema");
+    let metadata = TableMetadataBuilder::new(
+        schema.clone(),
+        UnboundPartitionSpec::builder().build(),
+        SortOrder::unsorted_order(),
+        root.to_string_lossy().into_owned(),
+        FormatVersion::V3,
+        HashMap::new(),
+    )
+    .expect("metadata builder")
+    .build()
+    .expect("metadata")
+    .metadata;
+    let file_io = FileIOBuilder::new(Arc::new(VariantPreflightProbeStorageFactory { storage }))
+        .build();
+    let table = Table::builder()
+        .file_io(file_io)
+        .metadata(metadata)
+        .identifier(TableIdent::from_strs(["ns", "variant_cancel"]).expect("ident"))
+        .readonly(true)
+        .runtime(iceberg::Runtime::current())
+        .disable_cache()
+        .build()
+        .expect("table");
+    let source_path = root.join("missing_source.vortex").to_string_lossy().into_owned();
+    let plan = CompactionPlan::new(
+        FileGroup::new(vec![vortex_scan_task(
+            source_path,
+            4096,
+            Arc::new(schema),
+            None,
+            None,
+            None,
+            None,
+        )]),
+        "main",
+        1,
+    );
+    let policy = test_policy(&table, 64 * 1024 * 1024);
+    (table, plan, policy)
+}
+
+/// An attempt cancelled before the first poll of [`rewrite_vortex_plan`] must
+/// never open any source file during Variant preflight, must emit one
+/// [`RewriteEvent::Cancelled`], return [`ForgeError::Shutdown`], open zero
+/// outputs, and leave scratch at zero, whereas the same fixture uncancelled
+/// must reach the source footer open.
+#[tokio::test]
+async fn vortex_rewrite_cancelled_before_variant_preflight_never_opens_source() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spill = tempfile::tempdir().expect("spill");
+    let tenant = test_tenant();
+    let accesses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (table, plan, policy) = variant_preflight_fixture(
+        dir.path(),
+        VariantPreflightProbeStorage {
+            source_accesses: Arc::clone(&accesses),
+            park: None,
+        },
+    );
+
+    let attempt_cancelled = Uuid::now_v7();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let observer = Arc::new(CountingCancelObserver::default());
+    let (ctx, forge) = test_managed_context(
+        attempt_cancelled,
+        &cancel,
+        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+        spill.path(),
+        64 * 1024 * 1024,
+    );
+
+    let result = rewrite_vortex_plan(VortexRewriteParams {
+        plan: &plan,
+        table: &table,
+        policy: &policy,
+        tenant,
+        attempt_id: attempt_cancelled,
+        context: &ctx,
+        time_column: "ts",
+        bloom_columns: &[],
+    })
+    .await;
+
+    assert!(
+        matches!(result, Err(ForgeError::Shutdown)),
+        "cancelled Variant preflight must return ForgeError::Shutdown, got {result:?}"
+    );
+    assert_eq!(
+        accesses.load(Ordering::SeqCst),
+        0,
+        "cancelled Variant preflight must perform zero source reads"
+    );
+    assert_eq!(
+        observer.cancelled.load(Ordering::SeqCst),
+        1,
+        "cancelled Variant preflight must emit exactly one Cancelled event"
+    );
+    assert_eq!(
+        observer.outputs_opened.load(Ordering::SeqCst),
+        0,
+        "cancelled Variant preflight must open zero outputs"
+    );
+    assert_eq!(
+        forge.scratch().used(),
+        0,
+        "cancelled Variant preflight must leave scratch at baseline"
+    );
+
+    // Control: the same fixture uncancelled must actually reach the source footer open.
+    let attempt_control = Uuid::now_v7();
+    let cancel_control = CancellationToken::new();
+    let observer_control = Arc::new(CountingCancelObserver::default());
+    let (ctx_control, forge_control) = test_managed_context(
+        attempt_control,
+        &cancel_control,
+        Arc::clone(&observer_control) as Arc<dyn RewriteObserver>,
+        spill.path(),
+        64 * 1024 * 1024,
+    );
+    let control_result = rewrite_vortex_plan(VortexRewriteParams {
+        plan: &plan,
+        table: &table,
+        policy: &policy,
+        tenant,
+        attempt_id: attempt_control,
+        context: &ctx_control,
+        time_column: "ts",
+        bloom_columns: &[],
+    })
+    .await;
+
+    assert!(
+        matches!(control_result, Err(ForgeError::Catalog(_))),
+        "uncancelled control must reach footer open failure as ForgeError::Catalog, got {control_result:?}"
+    );
+    assert!(
+        accesses.load(Ordering::SeqCst) >= 1,
+        "uncancelled control must reach source footer open"
+    );
+    assert_eq!(
+        observer_control.cancelled.load(Ordering::SeqCst),
+        0,
+        "uncancelled control must emit zero Cancelled events"
+    );
+    assert_eq!(forge_control.scratch().used(), 0);
+}
+
+/// Cancelling an attempt while Variant preflight is parked on a pending source
+/// open must stop waiting immediately before the open unblocks, emitting one
+/// [`RewriteEvent::Cancelled`], returning [`ForgeError::Shutdown`], performing
+/// no additional source reads or outputs, and leaving scratch at zero.
+#[tokio::test]
+async fn vortex_rewrite_cancelled_during_variant_preflight_stops_waiting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spill = tempfile::tempdir().expect("spill");
+    let tenant = test_tenant();
+    let accesses = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (table, plan, policy) = variant_preflight_fixture(
+        dir.path(),
+        VariantPreflightProbeStorage {
+            source_accesses: Arc::clone(&accesses),
+            park: Some((Arc::clone(&parked), Arc::clone(&release))),
+        },
+    );
+
+    let attempt_id = Uuid::now_v7();
+    let cancel = CancellationToken::new();
+    let observer = Arc::new(CountingCancelObserver::default());
+    let (ctx, forge) = test_managed_context(
+        attempt_id,
+        &cancel,
+        Arc::clone(&observer) as Arc<dyn RewriteObserver>,
+        spill.path(),
+        64 * 1024 * 1024,
+    );
+
+    let mut rewrite_fut = Box::pin(rewrite_vortex_plan(VortexRewriteParams {
+        plan: &plan,
+        table: &table,
+        policy: &policy,
+        tenant,
+        attempt_id,
+        context: &ctx,
+        time_column: "ts",
+        bloom_columns: &[],
+    }));
+
+    // Positively observe the first source open park before cancelling.
+    let parked_notified = parked.notified();
+    tokio::pin!(parked_notified);
+    let early_result = tokio::select! {
+        biased;
+        () = &mut parked_notified => None,
+        res = &mut rewrite_fut => Some(res),
+    };
+    assert!(
+        early_result.is_none(),
+        "rewrite must park in Variant preflight open before cancellation, got {early_result:?}"
+    );
+    assert_eq!(
+        accesses.load(Ordering::SeqCst),
+        1,
+        "expected exactly one parked source open before cancellation"
+    );
+
+    cancel.cancel();
+
+    let result = tokio::time::timeout(Duration::from_secs(2), rewrite_fut)
+        .await
+        .expect("rewrite_vortex_plan must stop waiting on parked Variant preflight open after cancellation");
+
+    assert!(
+        matches!(result, Err(ForgeError::Shutdown)),
+        "cancelled in-flight Variant preflight must return ForgeError::Shutdown, got {result:?}"
+    );
+    assert_eq!(
+        observer.cancelled.load(Ordering::SeqCst),
+        1,
+        "cancelled in-flight Variant preflight must emit exactly one Cancelled event"
+    );
+    assert_eq!(
+        accesses.load(Ordering::SeqCst),
+        1,
+        "cancelled in-flight Variant preflight must perform no further source reads"
+    );
+    assert_eq!(
+        observer.outputs_opened.load(Ordering::SeqCst),
+        0,
+        "cancelled in-flight Variant preflight must open zero outputs"
+    );
+    assert_eq!(forge.scratch().used(), 0);
+
+    release.notify_waiters();
+}

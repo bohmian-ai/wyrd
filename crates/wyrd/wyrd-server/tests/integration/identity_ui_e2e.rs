@@ -892,7 +892,9 @@ async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
 
 /// Seed one board tenant through public HTTP: `records` OTLP log records,
 /// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
-/// `ERROR` past the first, and `records` direct verifications of its
+/// `ERROR` past the first, a root span of its own trace at each record's
+/// instant, named like it and alternating `OK` and `ERROR` the same way,
+/// `records` direct verifications of its
 /// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
 /// failing every third, up to 51 refused Gateway calls each naming its own
 /// model, a local password User `<service>-human` holding
@@ -950,6 +952,39 @@ async fn seed_board(
         .await
         .expect("OTLP answers");
     assert!(logs.status().is_success(), "logs ingest: {}", logs.status());
+    // One root span per record, at the same instant: its own trace, named
+    // like the record, `index + 1` ms long, and an error past the first
+    // alternate one.
+    let spans: Vec<Value> = (0..seed.records)
+        .map(|index| {
+            let ordinal = i64::try_from(index + 1).expect("a seeded span index fits i64");
+            let start = now_ns - 30_000_000_000 * ordinal;
+            json!({
+                "traceId": format!("{:016x}{:016x}", seed.service.len(), index + 1),
+                "spanId": format!("{:016x}", index + 1),
+                "name": format!("{}-{index:03}", seed.service),
+                "kind": 2,
+                "startTimeUnixNano": start.to_string(),
+                "endTimeUnixNano": (start + 1_000_000 * ordinal).to_string(),
+                "status": { "code": if index % 2 == 1 { 2 } else { 1 } },
+            })
+        })
+        .collect();
+    let traces = reqwest::Client::new()
+        .post(format!("{server}/v1/traces"))
+        .header("x-wyrd-api-key", &admin_key)
+        .json(&json!({ "resourceSpans": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
+            "scopeSpans": [{ "scope": { "name": "board" }, "spans": spans }],
+        }] }))
+        .send()
+        .await
+        .expect("OTLP answers");
+    assert!(
+        traces.status().is_success(),
+        "traces ingest: {}",
+        traces.status()
+    );
 
     let token = access_token(server, &admin_key).await;
     post(
@@ -1136,11 +1171,11 @@ async fn seed_pull_request(
 /// recording proxy to one bound Wyrd server, over two workspaces whose
 /// filters match and whose seeded records differ.
 ///
-/// `board-a` holds 70 logs and 70 executions, more than one 50-row page;
-/// `board-b` holds 3 of each, so each read budget is observed at two sizes,
+/// `board-a` holds 70 logs, 70 single-span traces and 70 executions, more
+/// than one 50-row page; `board-b` holds 3 of each, so each read budget is observed at two sizes,
 /// and is connected to the GitHub App mock, whose pull request 7 holds two
 /// review generations. Every record is written through public HTTP (OTLP
-/// logs, Card declaration, direct verification and GitHub webhook
+/// logs and traces, Card declaration, direct verification and GitHub webhook
 /// deliveries), and the Vitest journey
 /// `app/lib/board.integration.test.ts` ingests more logs while Live holds.
 ///

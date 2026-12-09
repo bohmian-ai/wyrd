@@ -178,6 +178,14 @@ async function holding({ page, held: all, forget }: Board, pattern: RegExp) {
       all.delete(request);
       return held[index].continue().catch(() => forget(request));
     },
+    /** Answer the `index`th held request with the BFF's refusal, a 403 problem; a request the page already abandoned is let go. */
+    refuse: (index: number) => {
+      const request = held[index].request();
+      all.delete(request);
+      return held[index]
+        .fulfill({ status: 403, contentType: 'application/problem+json', body: JSON.stringify({ code: 'WYRD_AUTH_403_FORBIDDEN', title: 'Superseded refusal', status: 403, detail: 'a superseded read was refused' }) })
+        .catch(() => forget(request));
+    },
     stop: () => page.unroute(matches),
   };
 }
@@ -230,42 +238,65 @@ async function open({ page, idle }: Board, path: string) {
 const logs = (tenant: Tenant, search = '') => `/t/${tenant.key}/observe?signal=logs${search}`;
 const verify = (tenant: Tenant, search = '') => `/t/${tenant.key}/verify${search}`;
 
-test('17: a same-document workspace change shows only the destination, holding its support and dropping the older reply', async () => {
+test('17: with equal bounds and selections, a same-document workspace change shows only the destination, holding its support and dropping the older replies', async () => {
   const board = await signedIn();
   const { page, context } = board;
+  // One absolute window over every seeded record of both workspaces, so the workspace is the only input that differs.
+  const seeded = Number(BigInt(fixture.seededAt) / 1_000_000n);
+  const bounds = `&from=${new Date(seeded - 3_600_000).toISOString()}&to=${new Date(seeded + 60_000).toISOString()}`;
+  const pathless = (href: string) => href.replace(/^.*\/t\/[^/]+\//, '');
   try {
-    // Each board's list names the workspace's own records before its support answers; its support adds the rest.
-    // Only support names a Verifier, and only support fills the facet rail.
-    for (const [path, own, answered] of [
-      [logs, 'beta-0', () => railText(page)],
-      [verify, 'beta-prompt', () => page.locator('main').innerText()],
+    // Each board settles A with its support and facets, opens two more facets whose reads are held, and moves to B
+    // in the same document with the same URL beside the workspace. The list names each workspace's own records;
+    // only support counts them and names a Verifier.
+    for (const [path, first, more, own, reading, source, destination] of [
+      [logs, 'severity_text,service_name', 'severity_text,service_name,event_name,exception_type', 'beta-0', 'Reading timeline', ['alpha 70', 'ERROR 35', 'INFO 35'], ['beta 3', 'WARN 2', 'ERROR 1', 'not set 3']],
+      [verify, 'verifier_card_uid', 'verifier_card_uid,subject_name,service_name', 'beta-prompt', 'Reading timelines', ['alpha-verifier@1.0.0 70'], ['beta-verifier@1.0.0 3', 'beta-prompt 3', 'not set 3']],
     ] as const) {
-      const settled = path === logs ? 'beta' : 'beta-verifier';
-      // B's support is held from its first load, so B has never shown an answer.
+      const at = (tenant: Tenant, facets: string) => path(tenant, `${path === logs ? '&' : '?'}facets=${facets}${bounds}`);
+      await open(board, at(A, first));
+      await eventually(() => facetCounts(page)).toEqual(expect.arrayContaining([...source]));
+      expect(await page.locator('main').innerText()).toContain('alpha-');
+
+      // A reads its two new facets; both are held, to answer after A is gone.
       const support = await holding(board, /\/support\?/);
-      await open(board, path(B));
+      await route(page, at(A, more));
+      await eventually(() => support.held.length).toBe(2);
+      const fromA = support.held.map((each) => each.request().url());
+      expect(fromA.every((href) => href.includes(`/t/${A.key}/`))).toBe(true);
+
+      // B with the same bounds and facets: its list commits while its support and facets are still held.
+      await route(page, at(B, more));
       await eventually(() => page.locator('main').innerText()).toContain(own);
-      const fromB = support.held.length;
-      expect(fromB).toBeGreaterThan(0);
-      // A, with its support in flight too.
-      await route(page, path(A));
-      await eventually(() => page.locator('main').innerText()).toContain('alpha-');
-      await eventually(() => support.held.length).toBeGreaterThan(fromB);
-      const fromA = support.held.length;
-      // Back to B in the same document: B's support is held again, and A's older replies are released.
-      await page.goBack();
-      await eventually(() => page.locator('main').innerText()).toContain(own);
-      await eventually(() => support.held.length).toBeGreaterThan(fromA);
-      for (let index = 0; index < fromA; index += 1) await support.release(index);
-      await board.idle();
+      await eventually(() => support.held.length).toBeGreaterThan(2);
+      const toB = support.held.slice(2).map((each) => each.request().url());
+      expect(toB.every((href) => href.includes(`/t/${B.key}/`))).toBe(true);
+      // B starts its own reads although every input but the workspace equals A's.
+      for (const href of fromA) expect(toB.map(pathless)).toContain(pathless(href));
+      expect(await page.getByRole('status').filter({ hasText: reading }).count()).toBe(1);
+      expect(await facetCounts(page)).toEqual([]);
       expect(await page.locator('main').innerText()).not.toContain('alpha');
-      expect(await answered()).not.toContain(settled);
-      expect(await railText(page)).toBe('');
-      // B's own support settles normally.
+
+      // A's late replies, one a success and one a refusal, never become B's answer or B's error.
+      await support.release(0);
+      await support.refuse(1);
+      await board.idle();
+      expect(await facetCounts(page)).toEqual([]);
+      expect(await page.getByRole('alert').count()).toBe(0);
+      expect(await page.locator('main').innerText()).not.toContain('alpha');
+
+      // B's own replies settle it.
       await support.stop();
-      for (let index = fromA; index < support.held.length; index += 1) await support.release(index);
-      await eventually(answered).toContain(settled);
-      expect(await railText(page)).toContain(path === logs ? 'beta' : 'completed');
+      for (let index = 2; index < support.held.length; index += 1) await support.release(index);
+      await eventually(() => facetCounts(page)).toEqual(expect.arrayContaining([...destination]));
+      expect(await page.locator('main').innerText()).not.toContain('alpha');
+
+      // Back shows A's own answers again, and Forward B's.
+      await page.goBack();
+      await eventually(() => facetCounts(page)).toEqual(expect.arrayContaining([...source]));
+      expect((await facetCounts(page)).join('\n')).not.toContain('beta');
+      await page.goForward();
+      await eventually(() => facetCounts(page)).toEqual(expect.arrayContaining([...destination]));
       expect(await page.locator('main').innerText()).not.toContain('alpha');
     }
   } finally {
@@ -321,6 +352,89 @@ test('07: drag and reset show only the resulting window, whatever order support 
     await board.idle();
     expect(await page.locator('main').innerText()).toContain('70 executions');
     await verifySupport.stop();
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+const traces = (tenant: Tenant, search = '') => `/t/${tenant.key}/observe?signal=traces${search}`;
+
+/** What the Traces overview shows: the `Spans / min` headline, its traces detail, and the time axis under its charts. */
+async function overview(page: Page) {
+  const text = await page.getByRole('region', { name: 'Overview' }).innerText();
+  const [, headline, detail] = /Spans \/ min\s+(\S+)\s+(≈\S+ traces)/i.exec(text) ?? [];
+  return { headline, detail, ticks: (text.match(/\b\d\d:\d\d\b/g) ?? []).slice(0, 4) };
+}
+
+/** Each facet value the rail counts, as `value count`. */
+const facetCounts = (page: Page) =>
+  page.locator('nav[aria-label^="Filter "] li > button').evaluateAll((buttons) => buttons.map((button) => [...button.children].map((each) => each.textContent).join(' ')));
+
+/** The axis labels a chart over `[from, to)` shows: four evenly spaced UTC `HH:MM`. */
+const ticksOver = (from: string, to: string) => [0, 1, 2, 3].map((i) => new Date(Date.parse(from) + (i / 3) * (Date.parse(to) - Date.parse(from))).toISOString().slice(11, 16));
+
+/** The rate `Spans / min` shows for `spans` over `minutes`, as the page formats it. */
+const perMinute = (spans: number, minutes: number) => new Intl.NumberFormat('en-US', { maximumFractionDigits: 3 }).format(spans / minutes);
+
+test('07 traces: Spans / min, totals, timeline and facets follow the brushed and reset window, whatever order support replies in', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  try {
+    // The whole hour: every seeded span, at 70 per 60 minutes; Status counts each trace once.
+    await open(board, traces(A, '&facets=status_code'));
+    await eventually(() => overview(page).then((each) => each.headline)).toBe(perMinute(A.records, 60));
+    expect((await overview(page)).detail).toBe(`≈${A.records} traces`);
+    const hour = (await overview(page)).ticks;
+    const span = (ticks: string[]) => (Date.parse(`1970-01-01T${ticks[3]}Z`) - Date.parse(`1970-01-01T${ticks[0]}Z`) + 86_400_000) % 86_400_000;
+    expect(span(hour)).toBe(3_600_000);
+    await eventually(() => facetCounts(page).then((counts) => counts.sort())).toEqual(['error ≈35', 'ok ≈35']);
+    expect((await shownIds(page, A.service)).length).toBe(50);
+
+    // Brush the newest part of the hour with its support held: the narrowed list commits, the hour's answers are gone.
+    const support = await holding(board, /\/observe\/support\?/);
+    await drag(page, 0.75, 0.95);
+    await eventually(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
+    const zoomed = new URL(page.url()).searchParams;
+    const [from, to] = [zoomed.get('from')!, zoomed.get('to')!];
+    const inside = seededAt(A, from, to);
+    expect(inside.length).toBeGreaterThan(0);
+    expect(inside.length).toBeLessThan(A.records);
+    await eventually(() => shownIds(page, A.service)).toEqual(inside.map((index) => `${A.service}-${String(index).padStart(3, '0')}`));
+    await eventually(() => support.held.length).toBeGreaterThanOrEqual(2);
+    expect(await page.getByRole('status').filter({ hasText: 'Reading overview' }).count()).toBe(1);
+    expect(await page.getByRole('region', { name: 'Overview' }).count()).toBe(0);
+    expect(await page.locator('main').innerText()).not.toMatch(/≈70 traces|≈35/);
+    expect(await facetCounts(page)).toEqual([]);
+
+    // Its own support settles: the rate is its spans over its own minutes, its totals, axis and Status counts are its own.
+    const zoomReads = support.held.length;
+    for (let index = 0; index < zoomReads; index += 1) await support.release(index);
+    const minutes = (Date.parse(to) - Date.parse(from)) / 60_000;
+    await eventually(() => overview(page)).toEqual({ headline: perMinute(inside.length, minutes), detail: `≈${inside.length} traces`, ticks: ticksOver(from, to) });
+    const errors = inside.filter((index) => index % 2 === 1).length;
+    await eventually(() => facetCounts(page).then((counts) => counts.sort())).toEqual([`error ≈${errors}`, `ok ≈${inside.length - errors}`].filter((entry) => !entry.endsWith('≈0')));
+    expect(await page.locator('main').innerText()).toContain(`≈${inside.length} traces`);
+
+    // Brush again inside it, then reset with that brush's support still pending; the reset's replies come first,
+    // then the superseded brush's, one as a success and one as a refusal.
+    await drag(page, 0.2, 0.8);
+    await eventually(() => new URL(page.url()).searchParams.get('from')).not.toBe(from);
+    await eventually(() => support.held.length).toBeGreaterThanOrEqual(zoomReads + 2);
+    const superseded = support.held.length;
+    await page.getByRole('button', { name: 'Reset zoom' }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('from')).toBeNull();
+    await eventually(() => support.held.length).toBeGreaterThanOrEqual(superseded + 2);
+    for (let index = superseded; index < support.held.length; index += 1) await support.release(index);
+    await eventually(() => overview(page).then((each) => each.headline)).toBe(perMinute(A.records, 60));
+    await support.release(zoomReads);
+    for (let index = zoomReads + 1; index < superseded; index += 1) await support.refuse(index);
+    await board.idle();
+    await support.stop();
+    const restored = await overview(page);
+    expect([restored.headline, restored.detail, span(restored.ticks)]).toEqual([perMinute(A.records, 60), `≈${A.records} traces`, 3_600_000]);
+    expect((await facetCounts(page)).sort()).toEqual(['error ≈35', 'ok ≈35']);
+    expect(await page.getByRole('alert').count()).toBe(0);
+    expect((await shownIds(page, A.service)).slice(0, 2)).toEqual(['alpha-000', 'alpha-001']);
   } finally {
     await context.close();
   }

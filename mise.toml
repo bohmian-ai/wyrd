@@ -31,6 +31,8 @@ cargo-binstall = "1.25.3"
 
 [settings]
 disable_tools = ["python"]
+# Lock tool assets only for the supported platforms (AGENTS.md: Platforms).
+lockfile_platforms = ["linux-x64", "linux-arm64", "macos-arm64"]
 env_shell_expand = false
 # jobs = 1 keeps the repository task graph deterministic. Postgres-backed leaves
 # own isolated Compose projects, so concurrent direct wrapper invocations remain

@@ -33,6 +33,7 @@ use super::aggregate::update::{
     SignedTileInt, UnsignedTileInt, update_count_star, update_from_arrow_array, update_tile_signed,
     update_tile_unsigned,
 };
+use super::memory::FusedReservation;
 use super::spec::{FusedScalarSpec, ScalarAggKind};
 
 /// Minimum governed scratch reservation floor (`4 KiB`) so every active scalar
@@ -77,78 +78,202 @@ pub(crate) struct TypedTileScratch {
     u64: Option<Box<PrimitiveTileScratch<u64>>>,
 }
 
+/// Bitmask of integer widths active in [`TypedTileScratch`], shared by
+/// upfront byte estimation, pre-allocation, and live allocation accounting.
+#[derive(Clone, Copy, Default)]
+struct TileScratchWidths(u8);
+
+impl TileScratchWidths {
+    const I8: u8 = 1 << 0;
+    const I16: u8 = 1 << 1;
+    const I32: u8 = 1 << 2;
+    const I64: u8 = 1 << 3;
+    const U8: u8 = 1 << 4;
+    const U16: u8 = 1 << 5;
+    const U32: u8 = 1 << 6;
+    const U64: u8 = 1 << 7;
+
+    /// Collects the set of integer widths referenced by `aggs`.
+    fn from_aggs(aggs: &[ScalarAggKind]) -> Self {
+        let mut bits = 0_u8;
+        for kind in aggs {
+            if let Some(dt) = kind.input_type() {
+                bits |= match dt {
+                    DataType::Int8 => Self::I8,
+                    DataType::Int16 => Self::I16,
+                    DataType::Int32 | DataType::Date32 => Self::I32,
+                    DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => Self::I64,
+                    DataType::UInt8 => Self::U8,
+                    DataType::UInt16 => Self::U16,
+                    DataType::UInt32 => Self::U32,
+                    DataType::UInt64 => Self::U64,
+                    _ => 0,
+                };
+            }
+        }
+        Self(bits)
+    }
+
+    /// Returns `true` when `bit` is enabled in this width set.
+    #[inline]
+    fn contains(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    /// Returns the unfloored sum of [`PrimitiveTileScratch`] sizes for all
+    /// enabled widths.
+    fn raw_bytes(self) -> usize {
+        const SLOT_SIZES: [(u8, usize); 8] = [
+            (TileScratchWidths::I8, size_of::<PrimitiveTileScratch<i8>>()),
+            (
+                TileScratchWidths::I16,
+                size_of::<PrimitiveTileScratch<i16>>(),
+            ),
+            (
+                TileScratchWidths::I32,
+                size_of::<PrimitiveTileScratch<i32>>(),
+            ),
+            (
+                TileScratchWidths::I64,
+                size_of::<PrimitiveTileScratch<i64>>(),
+            ),
+            (TileScratchWidths::U8, size_of::<PrimitiveTileScratch<u8>>()),
+            (
+                TileScratchWidths::U16,
+                size_of::<PrimitiveTileScratch<u16>>(),
+            ),
+            (
+                TileScratchWidths::U32,
+                size_of::<PrimitiveTileScratch<u32>>(),
+            ),
+            (
+                TileScratchWidths::U64,
+                size_of::<PrimitiveTileScratch<u64>>(),
+            ),
+        ];
+        SLOT_SIZES
+            .iter()
+            .filter(|(bit, _)| self.contains(*bit))
+            .fold(0_usize, |acc, (_, sz)| acc.saturating_add(*sz))
+    }
+}
+
 impl TypedTileScratch {
+    /// Computes the exact heap bytes required by [`Self::for_aggs`] (floored at
+    /// [`MIN_SCRATCH_RESERVATION_BYTES`]) without allocating any scratch
+    /// buffers, so callers can reserve capacity against [`FusedReservation`]
+    /// before allocation.
+    #[must_use]
+    pub(crate) fn required_bytes_for_aggs(aggs: &[ScalarAggKind]) -> usize {
+        TileScratchWidths::from_aggs(aggs)
+            .raw_bytes()
+            .max(MIN_SCRATCH_RESERVATION_BYTES)
+    }
+
     /// Pre-allocates reusable [`PrimitiveTileScratch`] buffers for every
     /// integer input width referenced by `aggs` so tile decoding performs zero
     /// heap allocations.
     #[must_use]
     pub(crate) fn for_aggs(aggs: &[ScalarAggKind]) -> Self {
-        let mut scratch = Self::default();
-        for kind in aggs {
-            if let Some(dt) = kind.input_type() {
-                match dt {
-                    DataType::Int8 => {
-                        scratch.i8.get_or_insert_with(Box::default);
-                    }
-                    DataType::Int16 => {
-                        scratch.i16.get_or_insert_with(Box::default);
-                    }
-                    DataType::Int32 | DataType::Date32 => {
-                        scratch.i32.get_or_insert_with(Box::default);
-                    }
-                    DataType::Int64 | DataType::Date64 | DataType::Timestamp(_, _) => {
-                        scratch.i64.get_or_insert_with(Box::default);
-                    }
-                    DataType::UInt8 => {
-                        scratch.u8.get_or_insert_with(Box::default);
-                    }
-                    DataType::UInt16 => {
-                        scratch.u16.get_or_insert_with(Box::default);
-                    }
-                    DataType::UInt32 => {
-                        scratch.u32.get_or_insert_with(Box::default);
-                    }
-                    DataType::UInt64 => {
-                        scratch.u64.get_or_insert_with(Box::default);
-                    }
-                    _ => {}
-                }
-            }
+        let widths = TileScratchWidths::from_aggs(aggs);
+        Self {
+            i8: widths.contains(TileScratchWidths::I8).then(Box::default),
+            i16: widths.contains(TileScratchWidths::I16).then(Box::default),
+            i32: widths.contains(TileScratchWidths::I32).then(Box::default),
+            i64: widths.contains(TileScratchWidths::I64).then(Box::default),
+            u8: widths.contains(TileScratchWidths::U8).then(Box::default),
+            u16: widths.contains(TileScratchWidths::U16).then(Box::default),
+            u32: widths.contains(TileScratchWidths::U32).then(Box::default),
+            u64: widths.contains(TileScratchWidths::U64).then(Box::default),
         }
-        scratch
+    }
+
+    /// Returns the unfloored heap bytes currently allocated by all scratch
+    /// buffers.
+    #[must_use]
+    fn raw_allocated_bytes(&self) -> usize {
+        let mut bits = 0_u8;
+        if self.i8.is_some() {
+            bits |= TileScratchWidths::I8;
+        }
+        if self.i16.is_some() {
+            bits |= TileScratchWidths::I16;
+        }
+        if self.i32.is_some() {
+            bits |= TileScratchWidths::I32;
+        }
+        if self.i64.is_some() {
+            bits |= TileScratchWidths::I64;
+        }
+        if self.u8.is_some() {
+            bits |= TileScratchWidths::U8;
+        }
+        if self.u16.is_some() {
+            bits |= TileScratchWidths::U16;
+        }
+        if self.u32.is_some() {
+            bits |= TileScratchWidths::U32;
+        }
+        if self.u64.is_some() {
+            bits |= TileScratchWidths::U64;
+        }
+        TileScratchWidths(bits).raw_bytes()
     }
 
     /// Returns the total heap bytes currently allocated by all scratch buffers
     /// (floored at [`MIN_SCRATCH_RESERVATION_BYTES`] for reservation tracking).
     #[must_use]
     pub(crate) fn reserved_bytes(&self) -> usize {
-        let mut bytes = 0_usize;
-        if self.i8.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i8>>());
-        }
-        if self.i16.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i16>>());
-        }
-        if self.i32.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i32>>());
-        }
-        if self.i64.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<i64>>());
-        }
-        if self.u8.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u8>>());
-        }
-        if self.u16.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u16>>());
-        }
-        if self.u32.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u32>>());
-        }
-        if self.u64.is_some() {
-            bytes = bytes.saturating_add(size_of::<PrimitiveTileScratch<u64>>());
-        }
-        bytes.max(MIN_SCRATCH_RESERVATION_BYTES)
+        self.raw_allocated_bytes()
+            .max(MIN_SCRATCH_RESERVATION_BYTES)
     }
+}
+
+/// Reserves capacity for a lazily-needed scratch slot of type `T` before
+/// allocating it when `is_allocated` is `false`, returning the resulting
+/// baseline `scratch + acc` byte charge.
+fn reserve_lazy_slot<T: FastLanesChunkUnpack>(
+    current_raw_bytes: usize,
+    is_allocated: bool,
+    acc_bytes: usize,
+    reservation: &mut FusedReservation,
+) -> DataFusionResult<usize> {
+    let next_raw = if is_allocated {
+        current_raw_bytes
+    } else {
+        current_raw_bytes.saturating_add(size_of::<PrimitiveTileScratch<T>>())
+    };
+    let base_bytes = next_raw
+        .max(MIN_SCRATCH_RESERVATION_BYTES)
+        .saturating_add(acc_bytes);
+    if !is_allocated {
+        reservation.sync_exact(base_bytes)?;
+    }
+    Ok(base_bytes)
+}
+
+/// Estimates the auxiliary heap bytes materialized by
+/// [`PreparedPrimitive::try_new`] (descriptor struct, conjoined validity
+/// bitmasks, and per-chunk block metadata) so they are reserved against
+/// [`FusedReservation`] before preparation and released when dropped.
+fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
+    array: &VortexArrayRef,
+    ancestor: &Validity,
+) -> usize {
+    let len = array.len();
+    let mask_bytes = len.div_ceil(8);
+    let mut bytes = size_of::<PreparedPrimitive<T>>();
+    if !matches!(ancestor, Validity::NonNullable | Validity::AllValid) {
+        bytes = bytes.saturating_add(mask_bytes);
+    }
+    if array.dtype().is_nullable() {
+        bytes = bytes.saturating_add(mask_bytes);
+    }
+    let num_chunks = len.div_ceil(FL_CHUNK_SIZE);
+    let chunk_meta_bytes = num_chunks
+        .saturating_add(1)
+        .saturating_mul(size_of::<u64>());
+    bytes.saturating_add(chunk_meta_bytes)
 }
 
 /// Checks `cancel` and returns a cancellation execution error if triggered.
@@ -241,47 +366,68 @@ fn slice_validity(validity: &Validity, start: usize, len: usize) -> DataFusionRe
     }
 }
 
-/// Consumes one [`VortexScanBatch`] into `acc`, using [`PreparedPrimitive`]
-/// zero-allocation tiles for eligible integer columns and generic Arrow
-/// fallback for unsupported encodings or legacy editions.
+/// Borrowed per-file execution context passed into [`consume_scan_batch`] and
+/// through column-span and tile decoding without wide parameter lists.
+pub(crate) struct ScalarScanBatchCtx<'a> {
+    /// Target scalar aggregate accumulator.
+    pub(crate) acc: &'a mut ScalarAggAccumulator,
+    /// Reusable per-width tile scratch buffers.
+    pub(crate) scratch: &'a mut TypedTileScratch,
+    /// Query-owned memory reservation governing scratch, preparation
+    /// auxiliary buffers, fallback decode buffers, and accumulator state.
+    pub(crate) reservation: &'a mut FusedReservation,
+    /// Vortex execution context.
+    pub(crate) ctx: &'a mut ExecutionCtx,
+    /// Optional attempt cancellation token checked between granules.
+    pub(crate) cancel: Option<&'a CancellationToken>,
+    /// Optional work-diagnostic counters (present only when opted in).
+    pub(crate) work_diag: Option<&'a WorkDiagnosticCounts>,
+}
+
+/// Consumes one [`VortexScanBatch`] into `scan_ctx.acc`, using
+/// [`PreparedPrimitive`] zero-allocation tiles for eligible integer columns and
+/// generic Arrow fallback for unsupported encodings or legacy editions.
 ///
-/// Always conjoins ancestor `StructArray` validity onto every column span and
-/// checks `cancel` between granules.
+/// Always conjoins ancestor `StructArray` validity onto every column span,
+/// accounts preparation and fallback auxiliary buffers against
+/// `scan_ctx.reservation`, and checks `scan_ctx.cancel` between granules.
 ///
 /// # Errors
 ///
-/// Returns a [`DataFusionError`] if cancellation fires, Vortex decoding fails,
-/// or Arrow fallback conversion fails.
+/// Returns a [`DataFusionError`] if memory reservation fails, cancellation
+/// fires, Vortex decoding fails, or Arrow fallback conversion fails.
 pub(crate) fn consume_scan_batch(
     batch: VortexScanBatch,
     spec: &FusedScalarSpec,
-    acc: &mut ScalarAggAccumulator,
-    scratch: &mut TypedTileScratch,
-    ctx: &mut ExecutionCtx,
-    cancel: Option<&CancellationToken>,
-    work_diag: Option<&WorkDiagnosticCounts>,
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
 ) -> DataFusionResult<()> {
-    check_cancelled(cancel)?;
+    check_cancelled(scan_ctx.cancel)?;
     match batch {
         VortexScanBatch::Arrow(rb) => {
             let len = rb.num_rows();
             if len == 0 {
                 return Ok(());
             }
-            update_count_star(acc.states_mut(), &spec.aggs, len);
+            update_count_star(scan_ctx.acc.states_mut(), &spec.aggs, len);
             for (col_pos, &raw_col_idx) in spec.needed_scan_cols.iter().enumerate() {
-                check_cancelled(cancel)?;
+                check_cancelled(scan_ctx.cancel)?;
                 let agg_indices = &spec.col_to_aggs[col_pos];
                 if agg_indices.is_empty() {
                     continue;
                 }
                 update_from_arrow_array(
-                    acc.states_mut(),
+                    scan_ctx.acc.states_mut(),
                     agg_indices,
                     rb.column(raw_col_idx),
                     None,
                 )?;
-                if let Some(diag) = work_diag {
+                scan_ctx.reservation.sync_exact(
+                    scan_ctx
+                        .scratch
+                        .reserved_bytes()
+                        .saturating_add(scan_ctx.acc.allocated_bytes()),
+                )?;
+                if let Some(diag) = scan_ctx.work_diag {
                     diag.generic_decode_spans.add(1);
                 }
             }
@@ -299,9 +445,9 @@ pub(crate) fn consume_scan_batch(
                 if base_len == 0 {
                     continue;
                 }
-                check_cancelled(cancel)?;
+                check_cancelled(scan_ctx.cancel)?;
                 let struct_arr = leaf
-                    .execute::<StructArray>(ctx)
+                    .execute::<StructArray>(scan_ctx.ctx)
                     .map_err(|e| DataFusionError::External(Box::new(e)))?;
 
                 // Always preserve the ancestor `StructArray` validity so
@@ -316,7 +462,7 @@ pub(crate) fn consume_scan_batch(
                     slice_validity(&struct_validity, base_off, base_len)?
                 };
 
-                update_count_star(acc.states_mut(), &spec.aggs, base_len);
+                update_count_star(scan_ctx.acc.states_mut(), &spec.aggs, base_len);
 
                 for (col_pos, &raw_col_idx) in spec.needed_scan_cols.iter().enumerate() {
                     let agg_indices = &spec.col_to_aggs[col_pos];
@@ -335,18 +481,11 @@ pub(crate) fn consume_scan_batch(
                         if span_len == 0 {
                             continue;
                         }
-                        check_cancelled(cancel)?;
+                        check_cancelled(scan_ctx.cancel)?;
                         let span_ancestor = if local_start == 0 && span_len == base_len {
                             base_ancestor.clone()
                         } else {
                             slice_validity(&base_ancestor, local_start, span_len)?
-                        };
-                        let mut scan_ctx = ScanContext {
-                            acc,
-                            scratch,
-                            ctx,
-                            cancel,
-                            work_diag,
                         };
                         consume_column_span(
                             col_leaf.clone(),
@@ -354,7 +493,7 @@ pub(crate) fn consume_scan_batch(
                             span_len,
                             span_ancestor,
                             agg_indices,
-                            &mut scan_ctx,
+                            scan_ctx,
                         )?;
                     }
                 }
@@ -362,21 +501,6 @@ pub(crate) fn consume_scan_batch(
             Ok(())
         }
     }
-}
-
-/// Borrowed per-file execution context passed through column-span and tile
-/// decoding without wide parameter lists.
-struct ScanContext<'a> {
-    /// Target scalar aggregate accumulator.
-    acc: &'a mut ScalarAggAccumulator,
-    /// Reusable per-width tile scratch buffers.
-    scratch: &'a mut TypedTileScratch,
-    /// Vortex execution context.
-    ctx: &'a mut ExecutionCtx,
-    /// Optional attempt cancellation token checked between granules.
-    cancel: Option<&'a CancellationToken>,
-    /// Optional work-diagnostic counters (present only when opted in).
-    work_diag: Option<&'a WorkDiagnosticCounts>,
 }
 
 /// Consumes one peeled column span using [`PreparedPrimitive`] when supported
@@ -387,7 +511,7 @@ fn consume_column_span(
     span_len: usize,
     ancestor: Validity,
     agg_indices: &[usize],
-    scan_ctx: &mut ScanContext<'_>,
+    scan_ctx: &mut ScalarScanBatchCtx<'_>,
 ) -> DataFusionResult<()> {
     let unwrapped = unwrap_prim_extension(unwrap_shared(col_leaf));
     let sliced = if span_off == 0 && span_len == unwrapped.len() {
@@ -399,8 +523,16 @@ fn consume_column_span(
     };
 
     if let DType::Primitive(ptype, _) = sliced.dtype() {
+        let raw_scratch = scan_ctx.scratch.raw_allocated_bytes();
+        let acc_bytes = scan_ctx.acc.allocated_bytes();
         let consumed = match ptype {
             PType::I8 => {
+                let base_bytes = reserve_lazy_slot::<i8>(
+                    raw_scratch,
+                    scan_ctx.scratch.i8.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.i8.get_or_insert_with(Box::default);
                 try_consume_signed::<i8>(
                     &sliced,
@@ -409,6 +541,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -416,6 +550,12 @@ fn consume_column_span(
                 )?
             }
             PType::I16 => {
+                let base_bytes = reserve_lazy_slot::<i16>(
+                    raw_scratch,
+                    scan_ctx.scratch.i16.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.i16.get_or_insert_with(Box::default);
                 try_consume_signed::<i16>(
                     &sliced,
@@ -424,6 +564,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -431,6 +573,12 @@ fn consume_column_span(
                 )?
             }
             PType::I32 => {
+                let base_bytes = reserve_lazy_slot::<i32>(
+                    raw_scratch,
+                    scan_ctx.scratch.i32.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.i32.get_or_insert_with(Box::default);
                 try_consume_signed::<i32>(
                     &sliced,
@@ -439,6 +587,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -446,6 +596,12 @@ fn consume_column_span(
                 )?
             }
             PType::I64 => {
+                let base_bytes = reserve_lazy_slot::<i64>(
+                    raw_scratch,
+                    scan_ctx.scratch.i64.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.i64.get_or_insert_with(Box::default);
                 try_consume_signed::<i64>(
                     &sliced,
@@ -454,6 +610,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -461,6 +619,12 @@ fn consume_column_span(
                 )?
             }
             PType::U8 => {
+                let base_bytes = reserve_lazy_slot::<u8>(
+                    raw_scratch,
+                    scan_ctx.scratch.u8.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.u8.get_or_insert_with(Box::default);
                 try_consume_unsigned::<u8>(
                     &sliced,
@@ -469,6 +633,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -476,6 +642,12 @@ fn consume_column_span(
                 )?
             }
             PType::U16 => {
+                let base_bytes = reserve_lazy_slot::<u16>(
+                    raw_scratch,
+                    scan_ctx.scratch.u16.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.u16.get_or_insert_with(Box::default);
                 try_consume_unsigned::<u16>(
                     &sliced,
@@ -484,6 +656,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -491,6 +665,12 @@ fn consume_column_span(
                 )?
             }
             PType::U32 => {
+                let base_bytes = reserve_lazy_slot::<u32>(
+                    raw_scratch,
+                    scan_ctx.scratch.u32.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.u32.get_or_insert_with(Box::default);
                 try_consume_unsigned::<u32>(
                     &sliced,
@@ -499,6 +679,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -506,6 +688,12 @@ fn consume_column_span(
                 )?
             }
             PType::U64 => {
+                let base_bytes = reserve_lazy_slot::<u64>(
+                    raw_scratch,
+                    scan_ctx.scratch.u64.is_some(),
+                    acc_bytes,
+                    scan_ctx.reservation,
+                )?;
                 let buf = scan_ctx.scratch.u64.get_or_insert_with(Box::default);
                 try_consume_unsigned::<u64>(
                     &sliced,
@@ -514,6 +702,8 @@ fn consume_column_span(
                     TileConsumeCtx {
                         acc: scan_ctx.acc,
                         scratch: buf,
+                        reservation: scan_ctx.reservation,
+                        base_bytes,
                         ctx: scan_ctx.ctx,
                         cancel: scan_ctx.cancel,
                         work_diag: scan_ctx.work_diag,
@@ -528,7 +718,25 @@ fn consume_column_span(
     }
 
     // Generic fallback for unsupported encodings, floats, strings, or legacy
-    // editions: decode to Arrow and conjoin ancestor validity.
+    // editions: reserve estimated decode + ancestor mask buffers before
+    // materializing, refine to actual Arrow buffer bytes while live, and
+    // release when dropped.
+    let base_bytes = scan_ctx
+        .scratch
+        .reserved_bytes()
+        .saturating_add(scan_ctx.acc.allocated_bytes());
+    let ancestor_mask_bytes = if matches!(ancestor, Validity::NonNullable | Validity::AllValid) {
+        0
+    } else {
+        span_len.div_ceil(8)
+    };
+    let est_fallback_bytes = usize::try_from(sliced.nbytes())
+        .unwrap_or(0)
+        .saturating_add(ancestor_mask_bytes);
+    scan_ctx
+        .reservation
+        .sync_exact(base_bytes.saturating_add(est_fallback_bytes))?;
+
     let arrow_arr = sliced
         .execute_arrow(None, scan_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -540,11 +748,26 @@ fn consume_column_span(
                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
         ),
     };
+    let actual_fallback_bytes = arrow_arr
+        .get_array_memory_size()
+        .saturating_add(ancestor_mask_bytes);
+    scan_ctx
+        .reservation
+        .sync_exact(base_bytes.saturating_add(actual_fallback_bytes))?;
+
     update_from_arrow_array(
         scan_ctx.acc.states_mut(),
         agg_indices,
         &arrow_arr,
         ancestor_mask.as_ref(),
+    )?;
+    drop(arrow_arr);
+    drop(ancestor_mask);
+    scan_ctx.reservation.sync_exact(
+        scan_ctx
+            .scratch
+            .reserved_bytes()
+            .saturating_add(scan_ctx.acc.allocated_bytes()),
     )?;
     if let Some(diag) = scan_ctx.work_diag {
         diag.generic_decode_spans.add(1);
@@ -559,6 +782,10 @@ struct TileConsumeCtx<'a, T: FastLanesChunkUnpack> {
     acc: &'a mut ScalarAggAccumulator,
     /// Reusable `<=1,024`-value tile scratch buffer.
     scratch: &'a mut PrimitiveTileScratch<T>,
+    /// Query-owned memory reservation tracking temporary preparation buffers.
+    reservation: &'a mut FusedReservation,
+    /// Baseline scratch + accumulator bytes held outside preparation.
+    base_bytes: usize,
     /// Vortex execution context used once during preparation.
     ctx: &'a mut ExecutionCtx,
     /// Optional attempt cancellation token checked between tiles.
@@ -576,10 +803,16 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
     agg_indices: &[usize],
     tile_ctx: TileConsumeCtx<'_, T>,
 ) -> DataFusionResult<bool> {
+    let aux_bytes = prepared_aux_bytes::<T>(array, ancestor);
+    tile_ctx
+        .reservation
+        .sync_exact(tile_ctx.base_bytes.saturating_add(aux_bytes))?;
+
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
     else {
+        tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
         return Ok(false);
     };
     let len = prepared.len();
@@ -596,6 +829,8 @@ fn try_consume_signed<T: FastLanesChunkUnpack + SignedTileInt>(
         }
         row = end;
     }
+    drop(prepared);
+    tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
     Ok(true)
 }
 
@@ -608,10 +843,16 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
     agg_indices: &[usize],
     tile_ctx: TileConsumeCtx<'_, T>,
 ) -> DataFusionResult<bool> {
+    let aux_bytes = prepared_aux_bytes::<T>(array, ancestor);
+    tile_ctx
+        .reservation
+        .sync_exact(tile_ctx.base_bytes.saturating_add(aux_bytes))?;
+
     let ancestors = std::slice::from_ref(ancestor);
     let Some(prepared) = PreparedPrimitive::<T>::try_new(array.clone(), ancestors, tile_ctx.ctx)
         .map_err(|e| DataFusionError::External(Box::new(e)))?
     else {
+        tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
         return Ok(false);
     };
     let len = prepared.len();
@@ -628,5 +869,7 @@ fn try_consume_unsigned<T: FastLanesChunkUnpack + UnsignedTileInt>(
         }
         row = end;
     }
+    drop(prepared);
+    tile_ctx.reservation.sync_exact(tile_ctx.base_bytes)?;
     Ok(true)
 }

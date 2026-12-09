@@ -7,16 +7,20 @@
 //! `fuse_vortex_plans`, and `QueryProfile` metric folding.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow::array::{
-    Array, Float64Array, Int8Array, Int64Array, RecordBatch, TimestampMicrosecondArray,
+    Array, Float64Array, Int8Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use datafusion::catalog::Session;
 use datafusion::datasource::TableProvider;
 use datafusion::datasource::TableType;
-use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::{Expr, SessionConfig, SessionContext};
@@ -863,5 +867,502 @@ fn work_diagnostics_stays_off_with_ordinary_metrics_recorder_only() {
             .any(|k| k.contains(PREPARED_TILES_CONSUMED_METRIC)
                 || k.contains(GENERIC_DECODE_SPANS_METRIC)),
         "ordinary metrics recorder alone must not emit work-diagnostic counters: {counters:?}"
+    );
+}
+
+/// Bounded [`GreedyMemoryPool`] wrapper recording peak live reserved bytes so
+/// tests can assert live charge ownership, typed OOM refusal, and eventual zero
+/// settlement.
+#[derive(Debug)]
+pub(super) struct PeakTrackingMemoryPool {
+    /// Underlying DataFusion bounded greedy pool.
+    inner: GreedyMemoryPool,
+    /// Maximum `inner.reserved()` observed across the pool's lifetime.
+    peak_reserved: AtomicUsize,
+}
+
+impl PeakTrackingMemoryPool {
+    /// Creates a new bounded tracking pool with `limit` bytes.
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            inner: GreedyMemoryPool::new(limit),
+            peak_reserved: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the peak live reserved bytes observed on this pool.
+    pub(super) fn peak_reserved(&self) -> usize {
+        self.peak_reserved.load(Ordering::SeqCst)
+    }
+
+    /// Updates `peak_reserved` from `inner.reserved()`.
+    fn record_peak(&self) {
+        self.peak_reserved
+            .fetch_max(self.inner.reserved(), Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Display for PeakTrackingMemoryPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PeakTrackingMemoryPool({})", self.inner)
+    }
+}
+
+impl MemoryPool for PeakTrackingMemoryPool {
+    fn name(&self) -> &'static str {
+        "peak_tracking_greedy"
+    }
+
+    fn register(&self, consumer: &MemoryConsumer) {
+        self.inner.register(consumer);
+    }
+
+    fn unregister(&self, consumer: &MemoryConsumer) {
+        self.inner.unregister(consumer);
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.record_peak();
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink);
+    }
+
+    fn try_grow(&self, reservation: &MemoryReservation, additional: usize) -> DataFusionResult<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.record_peak();
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+/// Thin `TableProvider` serving multiple real Vortex files through the
+/// production `vortex_source_with_options` + `hot_file_scan` seam.
+#[derive(Debug)]
+struct RealHotVortexMultiFileTable {
+    /// Table Arrow schema.
+    schema: SchemaRef,
+    /// Production warehouse owning the object store and `ImmutableFileCache`.
+    warehouse: Arc<BifrostIcebergStorage>,
+    /// Owning tenant identity for cache keying and seal validation.
+    tenant: DataTenantId,
+    /// Persisted `(location, size_bytes)` pairs backing this table.
+    files: Vec<(String, usize)>,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for RealHotVortexMultiFileTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+            self.tenant,
+            &self.schema,
+            true,
+            None,
+        );
+        let hot_files = self
+            .files
+            .iter()
+            .map(|(location, size_bytes)| HotFileSource {
+                location: location.clone(),
+                size_bytes: *size_bytes,
+                row_count: None,
+                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+            })
+            .collect();
+        let plan = hot_file_scan(
+            source,
+            hot_files,
+            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+            &self.schema,
+            Some("wyrd_ingested_at"),
+            &Arc::new(OracleSessionShape::for_test().config_options()),
+            None,
+        )?;
+        if let Some(indices) = projection {
+            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
+                .iter()
+                .map(|&idx| {
+                    let field = self.schema.field(idx);
+                    (
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            field.name(),
+                            idx,
+                        ))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        field.name().clone(),
+                    )
+                })
+                .collect();
+            return Ok(Arc::new(
+                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
+            ));
+        }
+        Ok(plan)
+    }
+}
+
+/// Executes a fused scalar SQL query against `files` under a caller-supplied
+/// [`MemoryPool`] and `target_partitions`.
+async fn execute_fused_scalar_with_pool(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    sql: &str,
+    pool: Arc<dyn MemoryPool>,
+    target_partitions: usize,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>)> {
+    let ctx = SessionContext::new();
+    let table = Arc::new(RealHotVortexMultiFileTable {
+        schema,
+        warehouse,
+        tenant,
+        files,
+    });
+    ctx.register_table("t", table)?;
+    let df = ctx.sql(sql).await?;
+    let baseline_plan = df.create_physical_plan().await?;
+    let fused = fuse_vortex_plans(baseline_plan);
+
+    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+    bind_plan_attempt_context(
+        fused.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool)),
+    );
+    let session_cfg = SessionConfig::new().with_target_partitions(target_partitions);
+    let task_ctx = bind_test_session(session_cfg, pool, grant);
+    let batches = collect(Arc::clone(&fused), task_ctx).await?;
+    Ok((fused, batches))
+}
+
+/// REQ-004 bounded `GreedyMemoryPool` pressure proof for Journey 3.2:
+///
+/// 1. Prepared-tile scalar execution accounts scratch AND preparation auxiliary
+///    buffers (`PreparedPrimitive` validity/metadata) against `FusedReservation`:
+///    a sufficient pool observes `peak_reserved > 4096` and settles to `0`; a
+///    pool smaller than scratch (`1024 B`) or smaller than scratch + prepared
+///    aux (`5000 B`) fails with typed `DataFusionError::ResourcesExhausted` and
+///    settles to `0`.
+/// 2. Multi-file variable-width `MIN`/`MAX` scalar execution retains
+///    accumulator reservation across file handoff and merge through emission:
+///    a sufficient pool observes peak charge exceeding a single file's scratch
+///    floor and settles to `0`; a tight pool below the retained merge budget
+///    fails with `DataFusionError::ResourcesExhausted` and settles to `0`.
+///
+/// # Panics
+///
+/// Panics if live charges are not retained, if tight pools fail to refuse with
+/// `ResourcesExhausted`, or if any pool fails to settle to `0` bytes.
+#[tokio::test]
+async fn prepared_scalar_memory_reservation_pressure_refusal_and_zero_settlement() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let (batch, expected_count, expected_sum, _, _, _) = build_eligible_scalar_batch();
+
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        batch.schema_ref(),
+        "prepared-scalar-mem-pressure",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open two-layer writer");
+    writer.write(&batch).expect("write eligible batch");
+    let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish file");
+    let file_bytes = Bytes::from(raw_bytes);
+    let rel_path = "tenant/prepared_scalar_mem_pressure.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel_path), file_bytes.clone().into())
+        .await
+        .expect("put eligible vortex object");
+
+    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t";
+    let single_file = vec![(rel_path.to_owned(), file_bytes.len())];
+
+    // 1a. Sufficient pool: observes live scratch + preparation aux charge and settles to 0.
+    let ample_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    let (_plan, batches) = execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch.schema(),
+        single_file.clone(),
+        sql,
+        Arc::clone(&ample_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect("ample pool must succeed");
+    assert_eq!(
+        batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT")
+            .value(0),
+        expected_count
+    );
+    assert_eq!(
+        batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("SUM")
+            .value(0),
+        expected_sum
+    );
+    assert!(
+        ample_pool.peak_reserved() > 4096,
+        "prepared scalar scan must charge scratch + preparation aux buffers (> 4096 B), got {}",
+        ample_pool.peak_reserved()
+    );
+    assert_eq!(
+        ample_pool.reserved(),
+        0,
+        "pool must settle to 0 bytes after completion"
+    );
+
+    // 1b. Tight pool below scratch floor (1024 B): must refuse before scratch allocation.
+    let tiny_pool = Arc::new(PeakTrackingMemoryPool::new(1024));
+    let tiny_err = execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch.schema(),
+        single_file.clone(),
+        sql,
+        Arc::clone(&tiny_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect_err("1024 B pool must refuse before scratch allocation");
+    assert!(
+        matches!(tiny_err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted, got {tiny_err:?}"
+    );
+    assert_eq!(
+        tiny_pool.reserved(),
+        0,
+        "tiny pool must settle to 0 bytes after refusal"
+    );
+
+    // 1c. Tight pool above 4096 B scratch floor but below scratch + prepared aux (~7,900+ B):
+    // must refuse during PreparedPrimitive preparation and settle to 0.
+    let prep_tight_pool = Arc::new(PeakTrackingMemoryPool::new(5000));
+    let prep_err = execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch.schema(),
+        single_file,
+        sql,
+        Arc::clone(&prep_tight_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect_err("5000 B pool must refuse when preparation auxiliary buffers exceed budget");
+    assert!(
+        matches!(prep_err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted during preparation, got {prep_err:?}"
+    );
+    assert_eq!(
+        prep_tight_pool.reserved(),
+        0,
+        "prep-tight pool must settle to 0 bytes after refusal"
+    );
+
+    // 2. Multi-file variable-width MIN/MAX string accumulator handoff + merge:
+    let str_schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let big_a = format!("a_{}", "x".repeat(16 * 1024));
+    let big_z = format!("z_{}", "y".repeat(16 * 1024));
+    let batch_f1 = RecordBatch::try_new(
+        Arc::clone(&str_schema),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_700_000_000_000_000, 1_700_000_000_000_001])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(StringArray::from(vec![Some(big_a.as_str()), Some("m_mid")])),
+        ],
+    )
+    .expect("build string file 1");
+    let batch_f2 = RecordBatch::try_new(
+        Arc::clone(&str_schema),
+        vec![
+            Arc::new(
+                TimestampMicrosecondArray::from(vec![1_700_000_001_000_000, 1_700_000_001_000_001])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(StringArray::from(vec![Some("n_mid"), Some(big_z.as_str())])),
+        ],
+    )
+    .expect("build string file 2");
+
+    let mut w1 = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        &str_schema,
+        "scalar-str-f1",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: false,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("writer 1");
+    w1.write(&batch_f1).expect("write f1");
+    let (_, _, raw1) = w1.finish(tenant, None).expect("finish f1");
+    let bytes1 = Bytes::from(raw1);
+
+    let mut w2 = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        &str_schema,
+        "scalar-str-f2",
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: false,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("writer 2");
+    w2.write(&batch_f2).expect("write f2");
+    let (_, _, raw2) = w2.finish(tenant, None).expect("finish f2");
+    let bytes2 = Bytes::from(raw2);
+
+    let rel1 = "tenant/prepared_scalar_str_f1.vortex";
+    let rel2 = "tenant/prepared_scalar_str_f2.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel1), bytes1.clone().into())
+        .await
+        .expect("put f1");
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel2), bytes2.clone().into())
+        .await
+        .expect("put f2");
+
+    let str_sql = "SELECT MIN(s), MAX(s) FROM t";
+    let str_files = vec![
+        (rel1.to_owned(), bytes1.len()),
+        (rel2.to_owned(), bytes2.len()),
+    ];
+
+    // Single-file peak establishes the baseline for one file's scan + accumulator.
+    let single_str_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&str_schema),
+        vec![(rel1.to_owned(), bytes1.len())],
+        str_sql,
+        Arc::clone(&single_str_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect("single-file string scalar must succeed");
+    let single_file_peak = single_str_pool.peak_reserved();
+    assert_eq!(single_str_pool.reserved(), 0);
+
+    // Multi-file sequential (`target_partitions = 1`) must retain file-1's
+    // `final_acc` charge across file-2's scan and merge, so peak > single-file peak.
+    let multi_str_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    let (_plan, str_batches) = execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        Arc::clone(&str_schema),
+        str_files.clone(),
+        str_sql,
+        Arc::clone(&multi_str_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect("multi-file string scalar with ample pool must succeed");
+    assert_eq!(
+        str_batches[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("MIN(s)")
+            .value(0),
+        big_a.as_str()
+    );
+    assert_eq!(
+        str_batches[0]
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("MAX(s)")
+            .value(0),
+        big_z.as_str()
+    );
+    let multi_file_peak = multi_str_pool.peak_reserved();
+    assert!(
+        multi_file_peak > single_file_peak,
+        "multi-file variable-width scalar merge must retain final_acc charge across files (multi={multi_file_peak} B, single={single_file_peak} B)"
+    );
+    assert_eq!(multi_str_pool.reserved(), 0);
+
+    // Tight pool sized between single-file peak and multi-file peak must refuse
+    // with ResourcesExhausted and settle back to 0.
+    let tight_merge_limit = single_file_peak + (multi_file_peak - single_file_peak) / 2;
+    let tight_merge_pool = Arc::new(PeakTrackingMemoryPool::new(tight_merge_limit));
+    let merge_err = execute_fused_scalar_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        str_schema,
+        str_files,
+        str_sql,
+        Arc::clone(&tight_merge_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect_err("tight pool below multi-file retained merge peak must refuse");
+    assert!(
+        matches!(merge_err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted on multi-file merge, got {merge_err:?}"
+    );
+    assert_eq!(
+        tight_merge_pool.reserved(),
+        0,
+        "tight merge pool must settle to 0 bytes after refusal"
     );
 }

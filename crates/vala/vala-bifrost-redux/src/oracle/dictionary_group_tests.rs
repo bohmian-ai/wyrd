@@ -19,7 +19,7 @@ use bytes::Bytes;
 use datafusion::catalog::Session;
 use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::datasource::{TableProvider, TableType};
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use datafusion::physical_plan::metrics::MetricValue;
 use datafusion::physical_plan::{ExecutionPlan, collect};
@@ -42,6 +42,7 @@ use wyrd_spec::vala::api::QueryClass;
 
 use super::bindings::{OracleExecutionGrant, bind_test_session};
 use super::exec::{HotFileSource, HotObjects, hot_file_scan};
+use super::prepared_scalar_tests::PeakTrackingMemoryPool;
 use super::profile::QueryProfile;
 use super::vortex_engine::fuse_vortex_plans;
 use super::vortex_engine::german_str::{
@@ -1140,4 +1141,207 @@ fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
         "all four distinct strings must remain distinct despite identical 64-bit hash"
     );
     assert_eq!(buckets[&FORCED_HASH].len(), 4);
+}
+
+/// Executes `sql` against `RealHotVortexMultiTable` with `fuse_vortex_plans`
+/// under a caller-supplied [`MemoryPool`] and `target_partitions`.
+async fn execute_fused_multi_file_sql_with_pool(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    sql: &str,
+    pool: Arc<dyn MemoryPool>,
+    target_partitions: usize,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>)> {
+    let ctx = SessionContext::new();
+    let table = Arc::new(RealHotVortexMultiTable {
+        schema,
+        warehouse,
+        tenant,
+        files,
+        cache_writes: true,
+    });
+    ctx.register_table("t", table)?;
+    let df = ctx.sql(sql).await?;
+    let baseline_plan = df.create_physical_plan().await?;
+    let plan = fuse_vortex_plans(baseline_plan);
+
+    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+    bind_plan_attempt_context(
+        plan.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool)),
+    );
+    let session_cfg = SessionConfig::new().with_target_partitions(target_partitions);
+    let task_ctx = bind_test_session(session_cfg, pool, grant);
+    let batches = collect(Arc::clone(&plan), task_ctx).await?;
+    Ok((plan, batches))
+}
+
+/// REQ-004 bounded multi-file `GreedyMemoryPool` pressure proof for Journey 3.3:
+///
+/// 1. Writes two real `WYRD_2026_12_0` dictionary-encoded Vortex files with
+///    large disjoint sets of long string groups (200 distinct 128-byte keys
+///    per file, 400 total merged groups).
+/// 2. Runs sequentially (`target_partitions = 1`) so file 1 completes and hands
+///    off to `final_acc` before file 2 starts: asserts multi-file peak live
+///    reservation strictly exceeds single-file peak (proving `FusedReservation`
+///    is carried across handoff and `final_acc` remains charged across files
+///    through emission) and settles back to `0`.
+/// 3. Runs with a bounded `GreedyMemoryPool` sized above single-file peak but
+///    below the retained multi-file merged peak: asserts typed
+///    `DataFusionError::ResourcesExhausted` refusal and eventual `0`-byte
+///    settlement.
+///
+/// # Panics
+///
+/// Panics if either file fails to persist a real `DictLayout`, if retained
+/// multi-file charges do not exceed single-file charges, if tight merged pool
+/// fails to refuse with `ResourcesExhausted`, or if any pool fails to settle
+/// to `0` bytes.
+#[tokio::test]
+async fn dictionary_group_multi_file_memory_reservation_pressure_and_settlement() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    // 200 distinct ~128-byte keys per file, each repeated 3x (NDV/rows = 0.33 <= 0.65)
+    // so both files persist real sorted front-coded DictLayouts.
+    let keys_f1: Vec<String> = (0..200)
+        .map(|i| format!("file1_group_{i:04}_{}", "a".repeat(110)))
+        .collect();
+    let keys_f2: Vec<String> = (0..200)
+        .map(|i| format!("file2_group_{i:04}_{}", "b".repeat(110)))
+        .collect();
+
+    let rows_f1: Vec<(bool, Option<&str>)> = keys_f1
+        .iter()
+        .flat_map(|s| {
+            [
+                (true, Some(s.as_str())),
+                (false, Some(s.as_str())),
+                (false, Some(s.as_str())),
+            ]
+        })
+        .collect();
+    let rows_f2: Vec<(bool, Option<&str>)> = keys_f2
+        .iter()
+        .flat_map(|s| {
+            [
+                (true, Some(s.as_str())),
+                (false, Some(s.as_str())),
+                (false, Some(s.as_str())),
+            ]
+        })
+        .collect();
+
+    let batch1 = build_keep_val_batch(1_700_000_040_000_000, &rows_f1, "keep", "val");
+    let batch2 = build_keep_val_batch(1_700_000_050_000_000, &rows_f2, "keep", "val");
+    let file1_bytes = write_two_layer_vortex(&batch1, tenant, "dict-mem-pressure-1");
+    let file2_bytes = write_two_layer_vortex(&batch2, tenant, "dict-mem-pressure-2");
+
+    // Pre-query assertion: both files must persist real DictLayouts.
+    let dict1 = inspect_real_dict_values(&file1_bytes, 2, "mem-pressure-f1").await;
+    let dict2 = inspect_real_dict_values(&file2_bytes, 2, "mem-pressure-f2").await;
+    assert_eq!(dict1.len(), 200);
+    assert_eq!(dict2.len(), 200);
+
+    let rel1 = "tenant/dict_mem_pressure_1.vortex";
+    let rel2 = "tenant/dict_mem_pressure_2.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel1), file1_bytes.clone().into())
+        .await
+        .expect("put file1");
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel2), file2_bytes.clone().into())
+        .await
+        .expect("put file2");
+
+    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
+    let files = vec![
+        (rel1.to_owned(), file1_bytes.len()),
+        (rel2.to_owned(), file2_bytes.len()),
+    ];
+
+    // 1. Measure single-file peak reservation.
+    let single_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    let (_, single_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        vec![(rel1.to_owned(), file1_bytes.len())],
+        sql,
+        Arc::clone(&single_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect("single-file dict group must succeed");
+    assert_eq!(collect_sorted_key_count_min(&single_batches).len(), 200);
+    let single_peak = single_pool.peak_reserved();
+    assert!(
+        single_peak > 4096,
+        "single-file dict group must charge accumulator memory beyond 4096 B floor, got {single_peak}"
+    );
+    assert_eq!(single_pool.reserved(), 0);
+
+    // 2. Multi-file sequential (`target_partitions = 1`): final_acc must stay
+    // charged across file handoff and merge, so peak > single-file peak.
+    let multi_pool = Arc::new(PeakTrackingMemoryPool::new(64 * 1024 * 1024));
+    let (_, multi_batches) = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        files.clone(),
+        sql,
+        Arc::clone(&multi_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect("multi-file dict group with ample pool must succeed");
+    assert_eq!(
+        collect_sorted_key_count_min(&multi_batches).len(),
+        400,
+        "all 400 disjoint groups across both files must be emitted"
+    );
+    let multi_peak = multi_pool.peak_reserved();
+    assert!(
+        multi_peak > single_peak,
+        "multi-file disjoint groups must retain live merged charges above single-file peak (multi={multi_peak} B, single={single_peak} B)"
+    );
+    assert_eq!(
+        multi_pool.reserved(),
+        0,
+        "ample multi-file pool must settle to 0 bytes after completion"
+    );
+
+    // 3. Tight pool sized above single-file peak but below multi-file merged peak:
+    // must refuse with ResourcesExhausted and settle back to 0.
+    let tight_limit = single_peak + (multi_peak - single_peak) / 2;
+    let tight_pool = Arc::new(PeakTrackingMemoryPool::new(tight_limit));
+    let err = execute_fused_multi_file_sql_with_pool(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        files,
+        sql,
+        Arc::clone(&tight_pool) as Arc<dyn MemoryPool>,
+        1,
+    )
+    .await
+    .expect_err("tight pool below multi-file merged state must refuse");
+    assert!(
+        matches!(err, DataFusionError::ResourcesExhausted(_)),
+        "expected ResourcesExhausted when merged state exceeds pool, got {err:?}"
+    );
+    assert_eq!(
+        tight_pool.reserved(),
+        0,
+        "tight pool must settle to 0 bytes after refusal"
+    );
 }

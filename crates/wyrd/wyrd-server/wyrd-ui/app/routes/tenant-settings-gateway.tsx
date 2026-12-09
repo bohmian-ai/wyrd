@@ -104,7 +104,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tab = tabOf(url.searchParams.get('tab'));
   const now = Date.now();
   const shown = { tenant: { key: session.tenantKey, name: session.tenantName }, now };
-  const executor = () => nodeExecutor(session.client(), (path) => session.api('GET', path));
+  const executor = () => nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
 
   if (tab === 'overview') {
     const range = rangeOf(url.searchParams.get('range'));

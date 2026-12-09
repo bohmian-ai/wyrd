@@ -46,7 +46,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if ('code' in rail) return refuse(rail);
   const { where, where_sql } = rail.input as FacetRailInput;
   return untilDeparted({ request }, async (signal) => {
-    const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range: range.data, signal };
+    const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range: range.data, signal };
     const facet = search.get('facet');
     if (facet !== null) {
       if (!(FACETS.metrics as readonly string[]).includes(facet)) return refuse(inputProblem('Metrics', { path: ['facet'], message: `must be one of ${FACETS.metrics.join(', ')}` }));

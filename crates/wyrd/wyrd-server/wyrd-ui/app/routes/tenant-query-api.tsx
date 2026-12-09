@@ -40,7 +40,7 @@ async function run(session: BrowserSession, form: FormData, signal: AbortSignal)
     }
     return answer({ run: ran, result: executed.outcome.result as unknown as QueryResult, population });
   }
-  const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run([runRequest(ran)], signal);
+  const [result] = await nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)).run([runRequest(ran)], signal);
   return result.ok ? answer({ run: ran, result: result.value }) : refuse(result.problem, { run: ran });
 }
 
@@ -85,7 +85,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
 
     if (params.operation === 'run') return await run(session, form, request.signal);
     if (params.operation === 'save') return await save(session, form, request.signal);
-    const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+    const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
     if (params.operation === 'tables') {
       // One bounded listing per submit: the tables whose `namespace.name` starts with the search, after the last name shown.
       const [result] = await executor.run([tablePage(String(form.get('prefix') ?? ''), String(form.get('after') ?? ''))], request.signal);

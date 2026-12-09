@@ -26,7 +26,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const input = rail.input as FacetRailInput;
   return Response.json(
     await untilDeparted<unknown>({ request }, (signal) => {
-      const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal };
+      const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range, signal };
       return facet === null ? observeSupport(state, input, context) : loadFacetRail({ ...input, facets: [facet] }, context);
     }),
   );

@@ -73,7 +73,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const state = { ...asked, at: asked.from === undefined ? range.to : undefined };
   const listed = validatePanel('RecordTable', verifyInputs(state).list);
   if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined };
-  const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
+  const context: LoadContext = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range, signal: request.signal };
   return { tenantKey, state, range, problem: undefined, list: (await loadPanel('RecordTable', listed.input, context)) as RecordTableProps };
 }
 

@@ -150,7 +150,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   if (params.operation === 'publication' || params.operation === 'node' || params.operation === 'feedback') {
     const session = await sessionOf(params.tenantKey ?? '', request);
     if (!session) return params.operation === 'publication' ? ({ publication: failed(problem('unauthenticated')) } satisfies PublicationRead) : params.operation === 'node' ? ({ problem: problem('unauthenticated') } satisfies NodeRead) : failed(problem('unauthenticated'));
-    const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+    const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
     if (params.operation === 'publication') return readPublication(executor, executionId, query, request.signal);
     if (params.operation === 'node') return readNode(executor, executionId, query, request.signal);
     const item = whole(query.get('item'));

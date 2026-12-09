@@ -126,7 +126,7 @@ export async function loader({ params, request }: LoaderFunctionArgs): Promise<D
   const state = readDetail(url.searchParams);
   const tab = tabs.find((each) => each.id === state.tab)?.id ?? 'overview';
   // Reads the SDK has no method for, such as a Card by UID, go through this session's own `/v1` GET.
-  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
+  const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
   /** One panel's props. Input the catalog refuses, such as an invalid page cursor, is that panel's error state, so it says the validation problem. */
   const panel = async <C extends ComponentName>(component: C, input: object): Promise<ComponentProps[C]> => {
     const props = await loadPanel(component, input, context);

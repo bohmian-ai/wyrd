@@ -16,7 +16,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     'RecordDetail',
     { traceId, spanId },
     {
-      executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
+      executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
       range: resolveRange(applied.data),
       signal: request.signal,
     }

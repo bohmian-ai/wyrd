@@ -27,7 +27,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     if ('code' in rail) return refuse(rail);
     rails.push(rail.input as FacetRailInput);
   }
-  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range: resolveRange(applied.data) };
+  const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range: resolveRange(applied.data) };
   return Response.json(
     await untilDeparted({ request }, (signal) =>
       search.get('charts') === '0' ? verifySupport(state.where, rails, { ...context, signal }, false) : verifySupport(state.where, rails, { ...context, signal }),

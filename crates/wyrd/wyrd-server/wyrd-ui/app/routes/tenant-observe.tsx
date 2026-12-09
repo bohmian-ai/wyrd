@@ -93,7 +93,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   // The state names the window its relative range resolved to, which paging and sorting keep.
   const listState = { ...asked, at: asked.from === undefined ? range.to : undefined };
   const context: LoadContext = {
-    executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
+    executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
     range,
     signal: request.signal,
   };
@@ -199,7 +199,7 @@ export async function action({ params, request }: ActionFunctionArgs) {
   }
   const table = SIGNALS[listSignal(state)].table;
   const at = table.lastIndexOf('.');
-  const [result] = await nodeExecutor(session.client(), (path) => session.api('GET', path)).run(
+  const [result] = await nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)).run(
     [{ op: 'bifrost.validate_predicate', namespace: table.slice(0, at), name: table.slice(at + 1), expression: draft }],
     request.signal
   );

@@ -18,7 +18,7 @@ export async function modelsPage(session: BrowserSession, window: NonNullable<Re
   const after = modelCursor(readCursor(url.searchParams, 'after'));
   const before = after ? null : modelCursor(readCursor(url.searchParams, 'before'));
   const models = await loadModels(
-    nodeExecutor(session.client(), (path) => session.api('GET', path)),
+    nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)),
     window,
     url.searchParams.get('deployment') || null,
     after ? { after } : before ? { before } : null,

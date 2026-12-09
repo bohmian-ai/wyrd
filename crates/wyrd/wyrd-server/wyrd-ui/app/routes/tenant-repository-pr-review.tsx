@@ -25,7 +25,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const valid = validatePanel('ReviewSets', { host, repository_id, number: Number(params.number), generation: set, ...(members ? { members } : {}) });
   if ('code' in valid) return { generation: set, membersCursor: members, selected: { state: 'error' as const, problem: valid } };
   const input = valid.input as ReviewSetsInput;
-  const selected = await loadReview(input, set, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal });
+  const selected = await loadReview(input, set, { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal });
   return { generation: set, membersCursor: members, selected };
 }
 

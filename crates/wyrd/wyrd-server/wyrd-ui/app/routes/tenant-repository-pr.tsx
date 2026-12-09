@@ -36,7 +36,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const pull = { tenantKey, name: params.name ?? '', number: Number(params.number) };
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const context = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), signal: request.signal };
+  const context = { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), signal: request.signal };
   const host = url.searchParams.get('host');
   const repository_id = url.searchParams.get('repository_id');
   if (!host || !repository_id) {

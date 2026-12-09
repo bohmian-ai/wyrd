@@ -1337,15 +1337,13 @@
       "catalog": false,
       "altitude": "quiet",
       "consumers": [
-        "packages/ui/src/lib/components/CardFacts.svelte",
-        "packages/ui/src/lib/components/CodeReviewReport.svelte",
-        "packages/ui/src/lib/components/FilePreview.svelte",
-        "packages/ui/src/lib/components/PromptMessages.svelte",
-        "packages/ui/src/lib/components/RepositoryDeclare.svelte",
-        "packages/ui/src/lib/components/RepositoryPolicy.svelte",
-        "packages/ui/src/lib/components/VerificationExecution.svelte",
-        "packages/ui/src/lib/components/VerifierDefinition.svelte",
-        "src/lib/ui-library.test.ts"
+        "packages/ui/src/lib/components/CardFacts.tsx",
+        "packages/ui/src/lib/components/CodeReviewReport.tsx",
+        "packages/ui/src/lib/components/PromptMessages.tsx",
+        "packages/ui/src/lib/components/RepositoryDeclare.tsx",
+        "packages/ui/src/lib/components/RepositoryPolicy.tsx",
+        "packages/ui/src/lib/components/VerificationExecution.tsx",
+        "packages/ui/src/lib/components/VerifierDefinition.tsx"
       ],
       "tokens": [
         "--border-soft",

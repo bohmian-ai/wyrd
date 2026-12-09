@@ -38,7 +38,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const name = params.name ?? '';
   const { session, url } = await requireTenantSession(tenantKey, request);
   const back = readBack(url.searchParams);
-  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+  const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const input = {
     cardRef: { kind: 'Repository', name, version: url.searchParams.get('version') ?? '' },
     ...(url.searchParams.has('declaration') ? { declaration: url.searchParams.get('declaration') } : {}),

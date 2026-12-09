@@ -36,7 +36,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const executionId = params.executionId ?? '';
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+  const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const page = Object.fromEntries(['invocations', 'publications'].flatMap((name) => (url.searchParams.get(name) ? [[name, url.searchParams.get(name)]] : [])));
   const loaded = await loadPanel('VerificationExecution', { executionId, node: 'outputs', ...(url.searchParams.get('details') === '0' ? {} : { details: true }), ...page }, { executor, signal: request.signal });
   if ('code' in loaded) return { tenantKey, executionId, problem: loaded as Problem, result: undefined };

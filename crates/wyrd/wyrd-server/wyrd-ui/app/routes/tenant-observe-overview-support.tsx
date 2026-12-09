@@ -24,7 +24,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
   const range = resolveRange(applied.data);
   return Response.json(
     await untilDeparted({ request }, (signal) =>
-      loadOverviewSection(section, { service: state.service, environment: state.environment }, { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal }),
+      loadOverviewSection(section, { service: state.service, environment: state.environment }, { executor: nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body)), range, signal }),
     ),
   );
 }

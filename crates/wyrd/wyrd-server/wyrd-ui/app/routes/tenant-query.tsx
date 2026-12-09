@@ -33,7 +33,7 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
           'problem' in saved ? state : { ...state, sql: saved.sql, example: undefined, params: saved.ranged ? rangeBinds(saved.sql, saved.params, state.range) : saved.params, ranged: saved.ranged }
         )
       : undefined;
-  const executor = nodeExecutor(session.client(), (path) => session.api('GET', path));
+  const executor = nodeExecutor(session.client(), (method, path, body) => session.api(method, path, body));
   const [saved, opened, workbench] = await Promise.all([saving, opening ?? state, loadWorkbench(executor, state, request.signal, opening)]);
   return { tenant: { key: tenantKey, name: session.context().tenant.name }, state: opened, saved, ...workbench };
 }

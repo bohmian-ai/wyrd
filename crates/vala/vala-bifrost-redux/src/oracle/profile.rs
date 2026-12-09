@@ -46,15 +46,52 @@ const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
 static WORK_DIAGNOSTICS_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os(WORK_DIAGNOSTICS_ENV).is_some_and(|value| value == "1"));
 
+#[cfg(any(test, feature = "test-support"))]
+static TEST_WORK_DIAGNOSTICS_GUARDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Scoped RAII guard that opts in-process tests into REQ-011 query work
+/// diagnostics without mutating process-wide environment variables.
+///
+/// Compiled only under `#[cfg(any(test, feature = "test-support"))]`, leaving
+/// production and benchmark builds with zero extra checks or state.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+pub struct ScopedWorkDiagnosticsGuard;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for ScopedWorkDiagnosticsGuard {
+    fn drop(&mut self) {
+        TEST_WORK_DIAGNOSTICS_GUARDS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Enables REQ-011 query work diagnostics for the lifetime of the returned
+/// [`ScopedWorkDiagnosticsGuard`] in scoped tests.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
+    TEST_WORK_DIAGNOSTICS_GUARDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    ScopedWorkDiagnosticsGuard
+}
+
 /// Returns `true` only when explicit process-launch opt-in
-/// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) is set.
+/// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) or a scoped test guard is active.
 ///
 /// Installing an ordinary `metrics` recorder enables [`QueryProfile`] but
 /// never enables work-diagnostic counter allocation, folding, or emission.
 #[inline]
 #[must_use]
 pub(crate) fn work_diagnostics_enabled() -> bool {
-    *WORK_DIAGNOSTICS_ENABLED
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        *WORK_DIAGNOSTICS_ENABLED
+            || TEST_WORK_DIAGNOSTICS_GUARDS.load(std::sync::atomic::Ordering::Acquire) > 0
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        *WORK_DIAGNOSTICS_ENABLED
+    }
 }
 
 /// Returns `true` when `name` is one of the opt-in REQ-011 query work

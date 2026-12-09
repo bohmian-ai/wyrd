@@ -402,6 +402,7 @@ async fn execute_fused_scalar_sql(
 /// eviction, or work-diagnostic counts violate the Journey 3.2 contract.
 #[tokio::test]
 async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test();
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let (batch, expected_count, expected_sum, expected_avg, expected_min, expected_max) =
@@ -610,6 +611,7 @@ async fn prepared_scalar_real_file_consumes_prepared_tiles_and_retains_charge() 
 /// Panics if SQL parity fails or `generic_decode_spans` is not recorded.
 #[tokio::test]
 async fn prepared_scalar_unsupported_input_uses_generic_decode() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test();
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let n = 4_096_usize;

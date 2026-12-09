@@ -36,7 +36,7 @@ use super::aggregate::ScalarAggAccumulator;
 use super::aggregate::output::emit_scalar_batch;
 use super::memory::FusedReservation;
 use super::scan::{TypedTileScratch, WorkDiagnosticCounts, consume_scan_batch};
-use super::spec::FusedScalarSpec;
+use super::spec::{AggregateOutputMode, FusedScalarSpec};
 use super::{
     GENERIC_DECODE_SPANS_METRIC, PREPARED_TILES_CONSUMED_METRIC, work_diagnostics_enabled,
 };
@@ -55,15 +55,24 @@ pub(crate) struct FusedScalarAggregateExec {
     properties: Arc<PlanProperties>,
     /// Per-execution metrics registry.
     metrics: ExecutionPlanMetricsSet,
+    /// Optional unexecuted original child subtree retained ONLY when fused on a
+    /// distributed Oracle worker so `datafusion-distributed`'s pre-order
+    /// `MetricsCollector` and leader `rewrite_distributed_plan_with_metrics`
+    /// observe the exact node count of the serialized stage plan.
+    metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
 }
 
 impl FusedScalarAggregateExec {
     /// Constructs a new [`FusedScalarAggregateExec`] from `spec`.
     #[must_use]
     pub(crate) fn from_spec(spec: FusedScalarSpec) -> Self {
+        let partition_count = match spec.output_mode {
+            AggregateOutputMode::Partial => spec.file_scan_config.file_groups.len().max(1),
+            AggregateOutputMode::Single | AggregateOutputMode::Final => 1,
+        };
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&spec.output_schema)),
-            Partitioning::UnknownPartitioning(1),
+            Partitioning::UnknownPartitioning(partition_count),
             EmissionType::Final,
             Boundedness::Bounded,
         ));
@@ -71,7 +80,16 @@ impl FusedScalarAggregateExec {
             spec: Arc::new(spec),
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: None,
         }
+    }
+
+    /// Retains the original unexecuted child subtree solely to preserve the
+    /// pre-order node count for `datafusion-distributed` stage metric folding.
+    #[must_use]
+    pub(crate) fn with_metric_topology_child(mut self, child: Arc<dyn ExecutionPlan>) -> Self {
+        self.metric_topology_child = Some(child);
+        self
     }
 
     /// Returns the underlying [`FileScanConfig`] for
@@ -102,6 +120,7 @@ impl FusedScalarAggregateExec {
             spec: Arc::new(spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
         })
     }
 }
@@ -149,22 +168,28 @@ impl ExecutionPlan for FusedScalarAggregateExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        Vec::new()
+        self.metric_topology_child.as_ref().into_iter().collect()
     }
 
     fn with_new_children(
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if !children.is_empty() {
-            return Err(DataFusionError::Internal(
-                "FusedScalarAggregateExec is a leaf operator and accepts no children".to_owned(),
-            ));
-        }
+        let metric_topology_child = match (self.metric_topology_child.is_some(), children.len()) {
+            (false, 0) => None,
+            (true, 1) => Some(children.into_iter().next().expect("length checked to be 1")),
+            (expected_child, actual) => {
+                let expected = usize::from(expected_child);
+                return Err(DataFusionError::Internal(format!(
+                    "FusedScalarAggregateExec expected {expected} children, got {actual}"
+                )));
+            }
+        };
         Ok(Arc::new(Self {
             spec: Arc::clone(&self.spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child,
         }))
     }
 
@@ -173,6 +198,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
             spec: Arc::clone(&self.spec),
             properties: Arc::clone(&self.properties),
             metrics: ExecutionPlanMetricsSet::new(),
+            metric_topology_child: self.metric_topology_child.clone(),
         }))
     }
 
@@ -185,18 +211,21 @@ impl ExecutionPlan for FusedScalarAggregateExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
-        if partition != 0 {
+        let partition_count = self.properties.partitioning.partition_count();
+        if partition >= partition_count {
             return Err(DataFusionError::Internal(format!(
-                "FusedScalarAggregateExec only supports partition 0, got {partition}"
+                "FusedScalarAggregateExec partition {partition} out of bounds for {partition_count} partitions"
             )));
         }
 
         let spec = Arc::clone(&self.spec);
         let schema = Arc::clone(&spec.output_schema);
         let baseline = BaselineMetrics::new(&self.metrics, partition);
+        let partition_filter =
+            (spec.output_mode == AggregateOutputMode::Partial).then_some(partition);
 
         // Allocate work-diagnostic counters ONLY when explicitly opted in via
-        // `WYRD_ORACLE_WORK_DIAGNOSTICS=1`.
+        // `WYRD_ORACLE_WORK_DIAGNOSTICS=1` (or scoped test capture).
         let work_diag = work_diagnostics_enabled().then(|| WorkDiagnosticCounts {
             prepared_tiles_consumed: MetricBuilder::new(&self.metrics)
                 .counter(PREPARED_TILES_CONSUMED_METRIC, partition),
@@ -206,7 +235,7 @@ impl ExecutionPlan for FusedScalarAggregateExec {
 
         let fut = async move {
             let _timer = baseline.elapsed_compute().timer();
-            let batch = execute_scalar_scan(spec, context, work_diag).await?;
+            let batch = execute_scalar_scan(spec, context, partition_filter, work_diag).await?;
             baseline.record_output(batch.num_rows());
             Ok(batch)
         };
@@ -299,11 +328,12 @@ async fn scan_one_file(
     Ok(acc)
 }
 
-/// Runs the complete scalar scan across all files in `spec.file_scan_config`
-/// and emits the single-row result [`arrow::record_batch::RecordBatch`].
+/// Runs the scalar scan across all files (or only `partition_filter`'s file group
+/// in `Partial` mode) and emits the single-row result [`arrow::record_batch::RecordBatch`].
 async fn execute_scalar_scan(
     spec: Arc<FusedScalarSpec>,
     context: Arc<TaskContext>,
+    partition_filter: Option<usize>,
     work_diag: Option<WorkDiagnosticCounts>,
 ) -> DataFusionResult<arrow::record_batch::RecordBatch> {
     let pool = Arc::clone(context.memory_pool());
@@ -322,6 +352,7 @@ async fn execute_scalar_scan(
         .file_groups
         .iter()
         .enumerate()
+        .filter(|(group_idx, _)| partition_filter.is_none_or(|p| p == *group_idx))
         .flat_map(|(group_idx, group)| {
             group
                 .files()

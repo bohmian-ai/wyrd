@@ -36,15 +36,27 @@ use super::spec::{AggregateOutputMode, FusedScalarSpec, ScalarAggKind};
 /// `oracle::vortex_engine::planner::fuse_vortex_plans`.
 #[must_use]
 pub(crate) fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let scalar_fused = rewrite_scalar_plans(plan);
+    let scalar_fused = rewrite_scalar_plans(plan, false);
     crate::oracle::vortex_engine::planner::fuse_vortex_plans(scalar_fused)
+}
+
+/// Rewrites eligible Vortex-backed physical subtrees on a distributed Oracle
+/// worker, preserving the pre-order node count of each replaced subtree so
+/// `datafusion-distributed` stage metric folding aligns with the leader's
+/// serialized stage plan.
+#[must_use]
+pub(crate) fn fuse_worker_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+    rewrite_scalar_plans(plan, true)
 }
 
 /// Recursively walks `node` top-down, replacing every eligible zero-group-key
 /// scalar `AggregateExec` subtree with [`FusedScalarAggregateExec`].
-fn rewrite_scalar_plans(node: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
+fn rewrite_scalar_plans(
+    node: Arc<dyn ExecutionPlan>,
+    preserve_metric_topology: bool,
+) -> Arc<dyn ExecutionPlan> {
     if let Some(agg) = node.downcast_ref::<AggregateExec>()
-        && let Some(fused) = try_fuse_scalar_aggregate(agg)
+        && let Some(fused) = try_fuse_scalar_aggregate(agg, preserve_metric_topology)
     {
         return fused;
     }
@@ -55,7 +67,7 @@ fn rewrite_scalar_plans(node: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> 
     let mut changed = false;
     let mut new_children = Vec::with_capacity(children.len());
     for child in children {
-        let rewritten = rewrite_scalar_plans(Arc::clone(child));
+        let rewritten = rewrite_scalar_plans(Arc::clone(child), preserve_metric_topology);
         if !Arc::ptr_eq(&rewritten, child) {
             changed = true;
         }
@@ -190,7 +202,10 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
 
 /// Attempts to fuse a zero-group-key scalar `AggregateExec` (`Single`,
 /// `Partial`, or `Final` over `Partial`) into [`FusedScalarAggregateExec`].
-fn try_fuse_scalar_aggregate(outer: &AggregateExec) -> Option<Arc<dyn ExecutionPlan>> {
+fn try_fuse_scalar_aggregate(
+    outer: &AggregateExec,
+    preserve_metric_topology: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
     if has_unsupported_scalar_clauses(outer) {
         return None;
     }
@@ -248,18 +263,22 @@ fn try_fuse_scalar_aggregate(outer: &AggregateExec) -> Option<Arc<dyn ExecutionP
     let col_to_aggs = FusedScalarSpec::build_col_to_aggs(needed_scan_cols.len(), &aggs);
     let has_filter = leaf.vortex_source.predicate().is_some();
 
-    Some(Arc::new(FusedScalarAggregateExec::from_spec(
-        FusedScalarSpec {
-            file_scan_config: leaf.file_scan_config,
-            vortex_source: leaf.vortex_source,
-            needed_scan_cols,
-            col_to_aggs,
-            aggs,
-            output_mode,
-            output_schema: out_schema,
-            has_filter,
-        },
-    )))
+    let exec = FusedScalarAggregateExec::from_spec(FusedScalarSpec {
+        file_scan_config: leaf.file_scan_config,
+        vortex_source: leaf.vortex_source,
+        needed_scan_cols,
+        col_to_aggs,
+        aggs,
+        output_mode,
+        output_schema: out_schema,
+        has_filter,
+    });
+    let exec = if preserve_metric_topology {
+        exec.with_metric_topology_child(Arc::clone(outer.input()))
+    } else {
+        exec
+    };
+    Some(Arc::new(exec))
 }
 
 /// Resolves `expr` (after optional lossless widening cast unwrap) to a direct

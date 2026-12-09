@@ -6,6 +6,7 @@
 //! tiles with reusable `<=1,024`-value scratch buffers and zero per-tile heap
 //! allocations.
 
+pub(crate) mod admission;
 pub(crate) mod aggregate;
 pub(crate) mod aggregate_exec;
 pub(crate) mod dictionary;

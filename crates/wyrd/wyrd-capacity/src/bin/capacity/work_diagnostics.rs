@@ -182,19 +182,37 @@ impl WorkCounts {
     }
 }
 
+/// Normalized evidence payload parsed from one settled profile log line.
+///
+/// Enforces structurally that an explicitly `Unavailable` settled record cannot
+/// retain numeric work counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettledProfileEvidence {
+    /// Settled profile explicitly reported unavailable work diagnostics.
+    Unavailable {
+        /// Optional human-readable detail explaining why evidence is unavailable.
+        detail: Option<String>,
+    },
+    /// Settled profile carried counter observations (either complete or partial).
+    Observed {
+        /// Typed work counts extracted from the settled profile record.
+        counts: Box<WorkCounts>,
+        /// True when the settled record reported `partial` status or a missing
+        /// remote contribution / incomplete distributed fold.
+        partial: bool,
+        /// Optional human-readable detail explaining partial state.
+        detail: Option<String>,
+    },
+}
+
 /// One settled `QueryProfile` or `bifrost.oracle.stream` record parsed from
 /// server diagnostic logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettledProfileRecord {
     /// 32-character lowercase hex W3C trace ID carried by the settled profile.
     pub trace_id: String,
-    /// Typed work counts extracted from the settled profile record.
-    pub counts: WorkCounts,
-    /// True when the settled record reports a missing remote contribution or
-    /// incomplete distributed fold.
-    pub remote_contribution_missing: bool,
-    /// Optional human-readable detail explaining partial or unavailable state.
-    pub detail: Option<String>,
+    /// Normalized evidence payload for this settled profile record.
+    pub evidence: SettledProfileEvidence,
 }
 
 /// Per-repetition work-diagnostic evidence written to `work_diagnostics.json`.
@@ -245,13 +263,79 @@ enum RegisteredRepetition {
     },
 }
 
-/// Accumulated settled state for one `trace_id`.
+/// Accumulated settled state for one `trace_id`, enforcing structurally that
+/// an explicit `Unavailable` record cannot retain counter values.
 #[derive(Debug, Clone)]
-struct SettledEntry {
-    counts: WorkCounts,
-    remote_contribution_missing: bool,
-    detail: Option<String>,
-    conflict: bool,
+enum SettledState {
+    /// Settled profile explicitly reported `unavailable` evidence.
+    Unavailable { detail: Option<String> },
+    /// Settled profile observed counter evidence (complete or partial).
+    Observed {
+        counts: Box<WorkCounts>,
+        partial: bool,
+        conflict: bool,
+        detail: Option<String>,
+    },
+}
+
+impl SettledState {
+    /// Builds an initial [`SettledState`] from a normalized
+    /// [`SettledProfileEvidence`] payload.
+    fn from_evidence(evidence: SettledProfileEvidence) -> Self {
+        match evidence {
+            SettledProfileEvidence::Unavailable { detail } => Self::Unavailable { detail },
+            SettledProfileEvidence::Observed {
+                counts,
+                partial,
+                detail,
+            } => Self::Observed {
+                counts,
+                partial,
+                conflict: false,
+                detail,
+            },
+        }
+    }
+
+    /// Merges an additional [`SettledProfileEvidence`] sharing the same
+    /// `trace_id` monotonically, never upgrading `Unavailable` or `Partial`
+    /// to `Complete`.
+    fn merge(&mut self, incoming: SettledProfileEvidence) {
+        match incoming {
+            SettledProfileEvidence::Unavailable { detail: inc_detail } => {
+                let detail = match self {
+                    Self::Unavailable { detail } | Self::Observed { detail, .. } => detail.take(),
+                }
+                .or(inc_detail);
+                *self = Self::Unavailable { detail };
+            }
+            SettledProfileEvidence::Observed {
+                counts: inc_counts,
+                partial: inc_partial,
+                detail: inc_detail,
+            } => {
+                let Self::Observed {
+                    counts,
+                    partial,
+                    conflict,
+                    detail,
+                } = self
+                else {
+                    return;
+                };
+                *partial |= inc_partial;
+                if detail.is_none() {
+                    *detail = inc_detail;
+                }
+                merge_work_counts(counts, *inc_counts, conflict);
+                if *conflict && detail.is_none() {
+                    *detail = Some(
+                        "conflicting settled profile records observed for trace_id".to_owned(),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Collector that correlates per-repetition outbound `trace_id`s with settled
@@ -259,7 +343,7 @@ struct SettledEntry {
 #[derive(Debug, Default)]
 pub struct WorkDiagnosticsCollector {
     repetitions: Vec<RegisteredRepetition>,
-    settled_by_trace_id: BTreeMap<String, SettledEntry>,
+    settled_by_trace_id: BTreeMap<String, SettledState>,
 }
 
 impl WorkDiagnosticsCollector {
@@ -307,93 +391,10 @@ impl WorkDiagnosticsCollector {
         }
         match self.settled_by_trace_id.get_mut(&trace_id) {
             None => {
-                self.settled_by_trace_id.insert(
-                    trace_id,
-                    SettledEntry {
-                        counts: record.counts,
-                        remote_contribution_missing: record.remote_contribution_missing,
-                        detail: record.detail,
-                        conflict: false,
-                    },
-                );
+                self.settled_by_trace_id
+                    .insert(trace_id, SettledState::from_evidence(record.evidence));
             }
-            Some(existing) => {
-                existing.remote_contribution_missing |= record.remote_contribution_missing;
-                if existing.detail.is_none() {
-                    existing.detail = record.detail;
-                }
-                merge_counter_field(
-                    &mut existing.counts.prepared_tiles_consumed,
-                    record.counts.prepared_tiles_consumed,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.generic_decode_spans,
-                    record.counts.generic_decode_spans,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.code_domain_rows,
-                    record.counts.code_domain_rows,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.deferred_materializations,
-                    record.counts.deferred_materializations,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.full_string_fallback_rows,
-                    record.counts.full_string_fallback_rows,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.fused_distinct_rider_rows,
-                    record.counts.fused_distinct_rider_rows,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.two_pass_admitted_keys,
-                    record.counts.two_pass_admitted_keys,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.two_pass_eliminated_rows,
-                    record.counts.two_pass_eliminated_rows,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.two_pass_declined,
-                    record.counts.two_pass_declined,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.topk_payload_rows_gathered,
-                    record.counts.topk_payload_rows_gathered,
-                    &mut existing.conflict,
-                );
-                merge_counter_field(
-                    &mut existing.counts.unordered_limit_locked_groups,
-                    record.counts.unordered_limit_locked_groups,
-                    &mut existing.conflict,
-                );
-                for (key, value) in record.counts.extra {
-                    match existing.counts.extra.get(&key) {
-                        None => {
-                            existing.counts.extra.insert(key, value);
-                        }
-                        Some(&prev) if prev == value => {}
-                        Some(_) => {
-                            existing.conflict = true;
-                        }
-                    }
-                }
-                if existing.conflict && existing.detail.is_none() {
-                    existing.detail = Some(
-                        "conflicting settled profile records observed for trace_id".to_owned(),
-                    );
-                }
-            }
+            Some(existing) => existing.merge(record.evidence),
         }
     }
 
@@ -466,47 +467,48 @@ impl WorkDiagnosticsCollector {
                     };
                     matched_trace_ids.insert(trace_id.as_str());
 
-                    let has_prepared = entry.counts.prepared_tiles_consumed.is_some();
-                    let has_generic = entry.counts.generic_decode_spans.is_some();
-                    let (status, reason) = if entry.conflict {
-                        (
-                            EvidenceStatus::Partial,
-                            entry.detail.clone().or_else(|| {
-                                Some("conflicting settled profile records for trace_id".to_owned())
-                            }),
-                        )
-                    } else if entry.remote_contribution_missing {
-                        (
-                            EvidenceStatus::Partial,
-                            entry.detail.clone().or_else(|| {
-                                Some(
-                                    "missing remote worker contribution or incomplete fold"
-                                        .to_owned(),
-                                )
-                            }),
-                        )
-                    } else if !entry.counts.has_any_counter() {
-                        (
+                    let (status, counts, reason) = match entry {
+                        SettledState::Unavailable { detail } => (
                             EvidenceStatus::Unavailable,
-                            entry.detail.clone().or_else(|| {
-                                Some(
-                                    "matched settled profile carried no work-diagnostic counters"
-                                        .to_owned(),
+                            WorkCounts::default(),
+                            detail.clone(),
+                        ),
+                        SettledState::Observed {
+                            counts,
+                            partial,
+                            conflict,
+                            detail,
+                        } => {
+                            let has_prepared = counts.prepared_tiles_consumed.is_some();
+                            let has_generic = counts.generic_decode_spans.is_some();
+                            if *conflict || *partial {
+                                (EvidenceStatus::Partial, (**counts).clone(), detail.clone())
+                            } else if !counts.has_any_counter() {
+                                (
+                                    EvidenceStatus::Unavailable,
+                                    WorkCounts::default(),
+                                    detail.clone().or_else(|| {
+                                        Some(
+                                            "matched settled profile carried no work-diagnostic counters"
+                                                .to_owned(),
+                                        )
+                                    }),
                                 )
-                            }),
-                        )
-                    } else if !has_prepared || !has_generic {
-                        (
-                            EvidenceStatus::Partial,
-                            entry.detail.clone().or_else(|| {
-                                Some(
-                                    "settled profile omitted one or more expected work counters"
-                                        .to_owned(),
+                            } else if !has_prepared || !has_generic {
+                                (
+                                    EvidenceStatus::Partial,
+                                    (**counts).clone(),
+                                    detail.clone().or_else(|| {
+                                        Some(
+                                            "settled profile omitted one or more expected work counters"
+                                                .to_owned(),
+                                        )
+                                    }),
                                 )
-                            }),
-                        )
-                    } else {
-                        (EvidenceStatus::Complete, None)
+                            } else {
+                                (EvidenceStatus::Complete, (**counts).clone(), None)
+                            }
+                        }
                     };
 
                     repetitions.push(RepetitionWorkEvidence {
@@ -514,7 +516,7 @@ impl WorkDiagnosticsCollector {
                         run_idx: *run_idx,
                         trace_id: Some(trace_id.clone()),
                         status,
-                        counts: entry.counts.clone(),
+                        counts,
                         reason,
                     });
                 }
@@ -664,6 +666,153 @@ fn fmt_opt_u64(value: Option<u64>) -> String {
     value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
+/// Parses an explicit `evidence_status` string emitted on a settled profile
+/// log line into [`EvidenceStatus`].
+fn parse_evidence_status(value: &str) -> Option<EvidenceStatus> {
+    if value.eq_ignore_ascii_case("complete") {
+        Some(EvidenceStatus::Complete)
+    } else if value.eq_ignore_ascii_case("partial") {
+        Some(EvidenceStatus::Partial)
+    } else if value.eq_ignore_ascii_case("unavailable") {
+        Some(EvidenceStatus::Unavailable)
+    } else if value.eq_ignore_ascii_case("not_applicable") {
+        Some(EvidenceStatus::NotApplicable)
+    } else {
+        None
+    }
+}
+
+/// Combines explicit `evidence_status` labels across multiple settled records
+/// sharing one `trace_id` monotonically, never upgrading `Unavailable` or
+/// `Partial` to `Complete`.
+fn merge_evidence_status(
+    existing: Option<EvidenceStatus>,
+    incoming: Option<EvidenceStatus>,
+) -> Option<EvidenceStatus> {
+    match (existing, incoming) {
+        (Some(EvidenceStatus::Unavailable), _) | (_, Some(EvidenceStatus::Unavailable)) => {
+            Some(EvidenceStatus::Unavailable)
+        }
+        (Some(EvidenceStatus::Partial), _) | (_, Some(EvidenceStatus::Partial)) => {
+            Some(EvidenceStatus::Partial)
+        }
+        (Some(EvidenceStatus::NotApplicable), _) | (_, Some(EvidenceStatus::NotApplicable)) => {
+            Some(EvidenceStatus::NotApplicable)
+        }
+        (Some(EvidenceStatus::Complete), _) | (_, Some(EvidenceStatus::Complete)) => {
+            Some(EvidenceStatus::Complete)
+        }
+        (None, None) => None,
+    }
+}
+
+/// Merges all work-diagnostic counter fields from `incoming` into `target`,
+/// flagging `conflict` when both records provide differing values for the same
+/// counter.
+fn merge_work_counts(target: &mut WorkCounts, incoming: WorkCounts, conflict: &mut bool) {
+    merge_counter_field(
+        &mut target.prepared_tiles_consumed,
+        incoming.prepared_tiles_consumed,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.generic_decode_spans,
+        incoming.generic_decode_spans,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.code_domain_rows,
+        incoming.code_domain_rows,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.deferred_materializations,
+        incoming.deferred_materializations,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.full_string_fallback_rows,
+        incoming.full_string_fallback_rows,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.fused_distinct_rider_rows,
+        incoming.fused_distinct_rider_rows,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.two_pass_admitted_keys,
+        incoming.two_pass_admitted_keys,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.two_pass_eliminated_rows,
+        incoming.two_pass_eliminated_rows,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.two_pass_declined,
+        incoming.two_pass_declined,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.topk_payload_rows_gathered,
+        incoming.topk_payload_rows_gathered,
+        conflict,
+    );
+    merge_counter_field(
+        &mut target.unordered_limit_locked_groups,
+        incoming.unordered_limit_locked_groups,
+        conflict,
+    );
+    for (key, value) in incoming.extra {
+        match target.extra.get(&key) {
+            None => {
+                target.extra.insert(key, value);
+            }
+            Some(&prev) if prev == value => {}
+            Some(_) => *conflict = true,
+        }
+    }
+}
+
+/// Normalizes parsed log-line fields into a [`SettledProfileRecord`] once at
+/// the parser boundary so `Unavailable` records cannot carry counts and
+/// `Partial` records carry consistent status and fallback detail.
+fn build_settled_profile_record(
+    trace_id: String,
+    counts: WorkCounts,
+    evidence_status: Option<EvidenceStatus>,
+    remote_contribution_missing: bool,
+    detail: Option<String>,
+) -> SettledProfileRecord {
+    let evidence = if evidence_status == Some(EvidenceStatus::Unavailable) {
+        SettledProfileEvidence::Unavailable {
+            detail: detail.or_else(|| {
+                Some("settled profile reported unavailable evidence_status".to_owned())
+            }),
+        }
+    } else {
+        let partial =
+            remote_contribution_missing || evidence_status == Some(EvidenceStatus::Partial);
+        let detail = detail.or_else(|| {
+            if evidence_status == Some(EvidenceStatus::Partial) {
+                Some("settled profile reported partial evidence_status".to_owned())
+            } else if remote_contribution_missing {
+                Some("missing remote worker contribution or incomplete fold".to_owned())
+            } else {
+                None
+            }
+        });
+        SettledProfileEvidence::Observed {
+            counts: Box::new(counts),
+            partial,
+            detail,
+        }
+    };
+    SettledProfileRecord { trace_id, evidence }
+}
+
 /// Merges one optional counter from a secondary record sharing the same
 /// `trace_id`, flagging `conflict` when both records provide differing values.
 fn merge_counter_field(target: &mut Option<u64>, incoming: Option<u64>, conflict: &mut bool) {
@@ -708,7 +857,8 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     let has_work_fields = ALL_WORK_COUNTER_KEYS
         .iter()
         .any(|key| lookup_json_field(obj, fields, key).is_some())
-        || lookup_json_field(obj, fields, "profile").is_some();
+        || lookup_json_field(obj, fields, "profile").is_some()
+        || lookup_json_field(obj, fields, "evidence_status").is_some();
 
     if !has_work_fields
         && !is_oracle_profile_marker(message)
@@ -732,33 +882,22 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
         }
     }
 
-    let mut remote_missing = lookup_json_bool(obj, fields, "remote_contribution_missing")
+    let remote_missing = lookup_json_bool(obj, fields, "remote_contribution_missing")
         .or_else(|| lookup_json_bool(obj, fields, "remote_missing"))
         .or_else(|| lookup_json_bool(obj, fields, "remote_fold_incomplete"))
         .unwrap_or(false);
-    let mut detail =
+    let detail =
         lookup_json_str(obj, fields, "detail").or_else(|| lookup_json_str(obj, fields, "reason"));
+    let evidence_status =
+        lookup_json_str(obj, fields, "evidence_status").and_then(|s| parse_evidence_status(&s));
 
-    if let Some(status) = lookup_json_str(obj, fields, "evidence_status") {
-        if status.eq_ignore_ascii_case("partial") {
-            remote_missing = true;
-            if detail.is_none() {
-                detail = Some("settled profile reported partial evidence_status".to_owned());
-            }
-        } else if status.eq_ignore_ascii_case("unavailable") {
-            counts = WorkCounts::default();
-            if detail.is_none() {
-                detail = Some("settled profile reported unavailable evidence_status".to_owned());
-            }
-        }
-    }
-
-    Some(SettledProfileRecord {
+    Some(build_settled_profile_record(
         trace_id,
         counts,
-        remote_contribution_missing: remote_missing,
+        evidence_status,
+        remote_missing,
         detail,
-    })
+    ))
 }
 
 /// Looks up a field in `fields`, top-level `obj`, `obj.span`, or `obj.spans`.
@@ -843,6 +982,7 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         .to_ascii_lowercase();
 
     let mut counts = WorkCounts::default();
+    let mut evidence_status: Option<EvidenceStatus> = None;
     let mut remote_missing = false;
     let mut detail: Option<String> = None;
 
@@ -870,19 +1010,8 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
                 }
             }
             "evidence_status" => {
-                if value.eq_ignore_ascii_case("partial") {
-                    remote_missing = true;
-                    if detail.is_none() {
-                        detail =
-                            Some("settled profile reported partial evidence_status".to_owned());
-                    }
-                } else if value.eq_ignore_ascii_case("unavailable") {
-                    counts = WorkCounts::default();
-                    if detail.is_none() {
-                        detail =
-                            Some("settled profile reported unavailable evidence_status".to_owned());
-                    }
-                }
+                evidence_status =
+                    merge_evidence_status(evidence_status, parse_evidence_status(value));
             }
             "detail" | "reason" if !value.is_empty() => {
                 detail = Some((*value).to_owned());
@@ -893,12 +1022,13 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
         }
     }
 
-    Some(SettledProfileRecord {
+    Some(build_settled_profile_record(
         trace_id,
         counts,
-        remote_contribution_missing: remote_missing,
+        evidence_status,
+        remote_missing,
         detail,
-    })
+    ))
 }
 
 /// Parses a `ProfileFamily::emit` `profile="..."` whitespace-separated event

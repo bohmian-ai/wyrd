@@ -60,6 +60,8 @@ export default [
     route('t/:tenantKey/cards/detail', 'routes/tenant-cards-detail.tsx'),
     // A resource route: file downloads and previews read here, and only this loader answers.
     route('t/:tenantKey/cards/artifact', 'routes/tenant-cards-artifact.tsx'),
+    // A resource route: the Experiment workspace posts its tab's reads here, and only this action answers.
+    route('t/:tenantKey/cards/experiment', 'routes/tenant-cards-experiment.tsx'),
     route('t/:tenantKey/repositories', 'routes/tenant-repositories.tsx'),
     route('t/:tenantKey/repositories/github/:repositoryId', 'routes/tenant-repositories-github.tsx'),
     route('t/:tenantKey/repositories/:name', 'routes/tenant-repository-detail.tsx'),

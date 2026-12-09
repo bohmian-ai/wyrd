@@ -2192,24 +2192,14 @@ impl Oracle {
         cut_deadline: DateTime<Utc>,
         profile: &profile::QueryProfile,
     ) -> Result<Arc<OracleExecutionLock>, BifrostError> {
-        let _audit_bind = profile.audit_bind.timer();
-        let admitted = audit.admitted;
-        let deadline = audit.deadline;
-        let sources = PlannedSources {
-            context: audit.context,
-            query_class: audit.query_class,
-            permission_digest: audit.permission_digest,
-            live_listing_lost: retained.live_listing_lost,
-        };
-        self.audit_read_decision(audit)?;
-        vortex_scan::bind_plan_attempt_context(
-            retained.root.as_ref(),
-            Some(admitted.cancellation.clone()),
-            admitted
-                .execution()
-                .map(|exec| Arc::clone(exec.memory_pool())),
+        let live = self.live_dispatch(
+            audit.context,
+            audit.query_class,
+            audit.admitted,
+            audit.permission_digest,
+            audit.deadline,
         );
-        self.bind_execution_sources(&retained.config, admitted, cut_deadline, deadline, &sources)
+        audit_and_bind_with(self.audit.as_ref(), audit, retained, cut_deadline, live, profile)
     }
 
     /// Runs one complete SQL attempt from one build to a settled query stream.
@@ -2349,62 +2339,6 @@ impl Oracle {
         .await
     }
 
-    /// Publishes the one binding set every planned leaf resolves through.
-    ///
-    /// Called after admission and the audited read decision, and before any
-    /// physical leaf can execute. It sets the session's `OnceLock` once. A
-    /// failed set terminates the query rather than replacing live bindings.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BifrostError::QueryExecutionFailed`] when the session carries
-    /// no bindings extension or when the lock was already bound, or when the
-    /// live permission digest cannot be derived.
-    ///
-    /// On success the bound lock is returned so the terminal path reads the
-    /// degraded sources from the same post-admission registry the leaves
-    /// record on.
-    fn bind_execution_sources(
-        &self,
-        config: &SessionConfig,
-        admitted: &AdmittedQueryGuard,
-        cut_deadline: DateTime<Utc>,
-        deadline: Instant,
-        sources: &PlannedSources<'_>,
-    ) -> Result<Arc<OracleExecutionLock>, BifrostError> {
-        let &PlannedSources {
-            context,
-            query_class,
-            permission_digest,
-            live_listing_lost,
-        } = sources;
-        let lock = config
-            .get_extension::<OracleExecutionLock>()
-            .ok_or(BifrostError::QueryExecutionFailed)?;
-        let value =
-            bindings::OracleExecutionBindings::new(bindings::OracleExecutionBindingInputs {
-                grant: bindings::OracleExecutionGrant {
-                    query_class,
-                    cancellation: admitted.cancellation.clone(),
-                    deadline: cut_deadline,
-                },
-                live: self.live_dispatch(
-                    context,
-                    query_class,
-                    admitted,
-                    permission_digest,
-                    deadline,
-                ),
-                degraded: Arc::new(std::sync::Mutex::new(Vec::new())),
-            });
-        if live_listing_lost {
-            live::record_live_tail_unavailable(value.degraded());
-        }
-        lock.set(value)
-            .map_err(|_| BifrostError::QueryExecutionFailed)?;
-        Ok(lock)
-    }
-
     /// Binds the admitted query's live Scribe dispatch capability.
     ///
     /// Every live fragment is signed with this one context: the admitted query
@@ -2509,32 +2443,6 @@ impl Oracle {
             )
             .await?;
         Ok(admitted)
-    }
-
-    /// Stages the read decision authorizing every pinned source.
-    ///
-    /// Building the locked detail is the only fallible step; staging never
-    /// blocks and never fails the query, because the writer commits from a
-    /// tracked task and counts a commit that fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BifrostError::QueryTimeout`] when no deadline remains and
-    /// [`BifrostError::QueryExecutionFailed`] when the detail violates the
-    /// bounded audit contract.
-    fn audit_read_decision(&self, input: CutAuditInput<'_>) -> Result<(), BifrostError> {
-        let decision = read_decision(
-            input.context,
-            &input.request.sql,
-            input.cuts,
-            Some(input.permission_digest),
-            input.query_class,
-            input.oracle_count,
-            input.deadline,
-        )
-        .inspect_err(|error| tracing::error!(error = %error, "Oracle read decision is invalid"))?;
-        self.audit.stage_read_decision(input.context, decision);
-        Ok(())
     }
 
     /// Returns whether startup readiness completed and queries may enter admission.
@@ -4003,21 +3911,6 @@ pub fn reset_physical_template_restores_for_test() -> u64 {
     PHYSICAL_TEMPLATE_RESTORES.swap(0, Ordering::SeqCst)
 }
 
-/// Everything one attempt's binding step needs to publish its planned sources.
-///
-/// Grouping these keeps the class and the pinned cuts travelling together:
-/// each is only meaningful for the same single attempt.
-struct PlannedSources<'a> {
-    /// Authenticated request context whose permission live fragments carry.
-    context: &'a AuthorizedQueryContext,
-    /// Class derived from the retained physical root and admitted under.
-    query_class: QueryClass,
-    /// Precomputed permission digest scoped to the attempt's pinned table cuts.
-    permission_digest: &'a QueryAuditDigest,
-    /// Whether live-stream listing failed for a table before planning.
-    live_listing_lost: bool,
-}
-
 /// Computes the fingerprint a follower scan assignment must carry for a schema.
 ///
 /// Every input is an Iceberg provider schema, which is Iceberg's one Arrow
@@ -5199,6 +5092,68 @@ fn instant_deadline(deadline: DateTime<Utc>) -> Result<Instant, BifrostError> {
         .checked_add(remaining)
         .ok_or(BifrostError::QueryTimeout)
 }
+/// Stages the read decision, binds the attempt cancellation token and execution
+/// memory pool onto every embedded Vortex scan leaf, and publishes the query's
+/// [`OracleExecutionBindings`] into `retained.config`.
+///
+/// Shared by [`Oracle::audit_and_bind`] and DB-free unit tests so both exercise
+/// the exact production leader audit-and-bind sequence without requiring a live
+/// catalog database.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryTimeout`] when the deadline has expired, or
+/// [`BifrostError::QueryExecutionFailed`] when the audit decision is invalid or
+/// the execution lock is missing or already published.
+fn audit_and_bind_with(
+    audit_sink: &dyn OracleAudit,
+    audit: CutAuditInput<'_>,
+    retained: &RetainedPhysicalPlan,
+    cut_deadline: DateTime<Utc>,
+    live: Option<live::LiveDispatch>,
+    profile: &profile::QueryProfile,
+) -> Result<Arc<OracleExecutionLock>, BifrostError> {
+    let _audit_bind = profile.audit_bind.timer();
+    let decision = read_decision(
+        audit.context,
+        &audit.request.sql,
+        audit.cuts,
+        Some(audit.permission_digest),
+        audit.query_class,
+        audit.oracle_count,
+        audit.deadline,
+    )
+    .inspect_err(|error| tracing::error!(error = %error, "Oracle read decision is invalid"))?;
+    audit_sink.stage_read_decision(audit.context, decision);
+    let admitted = audit.admitted;
+    vortex_scan::bind_plan_attempt_context(
+        retained.root.as_ref(),
+        Some(admitted.cancellation.clone()),
+        admitted
+            .execution()
+            .map(|exec| Arc::clone(exec.memory_pool())),
+    );
+    let lock = retained
+        .config
+        .get_extension::<OracleExecutionLock>()
+        .ok_or(BifrostError::QueryExecutionFailed)?;
+    let value = bindings::OracleExecutionBindings::new(bindings::OracleExecutionBindingInputs {
+        grant: bindings::OracleExecutionGrant {
+            query_class: audit.query_class,
+            cancellation: admitted.cancellation.clone(),
+            deadline: cut_deadline,
+        },
+        live,
+        degraded: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    if retained.live_listing_lost {
+        live::record_live_tail_unavailable(value.degraded());
+    }
+    lock.set(value)
+        .map_err(|_| BifrostError::QueryExecutionFailed)?;
+    Ok(lock)
+}
+
 /// Executes one retained root, graphless or on the Analytical graph, against
 /// explicit resource, Analytical handle, and audit owners.
 ///

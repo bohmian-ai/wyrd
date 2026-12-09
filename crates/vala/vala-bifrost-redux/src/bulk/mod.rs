@@ -82,6 +82,12 @@ pub struct BulkIngestConfig {
     pub commit_max_retries: usize,
     /// Timeout applied to each individual Iceberg `commit_once` call.
     pub commit_timeout: Duration,
+    /// Optional explicit effective CPU budget from
+    /// [`crate::resources::BifrostRuntimeResources`] scaling bulk Vortex
+    /// sealers and background spill workers. When `None`, resolves from
+    /// `WYRD_BIFROST_EFFECTIVE_CPU` (clamped to detected host parallelism) or
+    /// host parallelism.
+    pub effective_cpu: Option<usize>,
 }
 
 impl Default for BulkIngestConfig {
@@ -95,7 +101,27 @@ impl Default for BulkIngestConfig {
             max_open_partitions: DEFAULT_MAX_OPEN_PARTITIONS,
             commit_max_retries: DEFAULT_COMMIT_MAX_RETRIES,
             commit_timeout: DEFAULT_COMMIT_TIMEOUT,
+            effective_cpu: None,
         }
+    }
+}
+
+/// Resolves the effective CPU budget for [`BulkIngest`] from an explicit
+/// override, `WYRD_BIFROST_EFFECTIVE_CPU` (never exceeding detected host
+/// parallelism, matching [`crate::resources::BifrostRuntimeResources`]), or
+/// detected host parallelism.
+#[must_use]
+fn resolve_bulk_effective_cpu(explicit: Option<usize>) -> usize {
+    let observed = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let configured = explicit.or_else(|| {
+        std::env::var("WYRD_BIFROST_EFFECTIVE_CPU")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    });
+    match configured {
+        Some(limit) => limit.min(observed).max(1),
+        None => observed.max(1),
     }
 }
 
@@ -410,6 +436,9 @@ pub struct BulkIngest {
     audit: Arc<dyn GateAudit>,
     /// Immutable bounds and timeouts.
     config: BulkIngestConfig,
+    /// Effective CPU budget governing concurrent Vortex sealers and background
+    /// spill workers.
+    effective_cpu: usize,
     /// Process-wide concurrency permit semaphore.
     permits: Arc<Semaphore>,
     /// Process-wide shutdown cancellation token.
@@ -438,11 +467,13 @@ impl BulkIngest {
         config: BulkIngestConfig,
     ) -> Self {
         let permits = Arc::new(Semaphore::new(config.max_concurrent_loads.max(1)));
+        let effective_cpu = resolve_bulk_effective_cpu(config.effective_cpu);
         Self {
             catalog,
             memory_pool,
             audit,
             config,
+            effective_cpu,
             permits,
             shutdown: CancellationToken::new(),
             active_loads: Arc::new(AtomicUsize::new(0)),
@@ -452,6 +483,24 @@ impl BulkIngest {
             #[cfg(feature = "test-support")]
             publication_lifetime_override: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Binds this [`BulkIngest`] capability's CPU concurrency budget to the
+    /// checked [`crate::resources::BifrostRuntimeResources`] resource plan.
+    #[must_use]
+    pub fn with_runtime_resources(
+        mut self,
+        resources: &crate::resources::BifrostRuntimeResources,
+    ) -> Self {
+        self.effective_cpu = resources.plan().effective_cpu.max(1);
+        self
+    }
+
+    /// Overrides this [`BulkIngest`] capability's effective CPU budget.
+    #[must_use]
+    pub fn with_effective_cpu(mut self, effective_cpu: usize) -> Self {
+        self.effective_cpu = effective_cpu.max(1);
+        self
     }
 
     /// Overrides the admitted bulk publication lifetime in tests so expiry
@@ -720,6 +769,7 @@ impl BulkIngest {
             memory_pool: Arc::clone(&self.memory_pool),
             uploaded_keys: Arc::clone(&uploaded_keys),
             cancel: load_cancel.clone(),
+            effective_cpu: self.effective_cpu,
         };
 
         let writer_handle = tokio::task::spawn_blocking(move || run_bulk_writer(rx, writer_params));

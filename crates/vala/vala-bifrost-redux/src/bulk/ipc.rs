@@ -6,7 +6,7 @@
 //! batch memory from the shared [`MemoryPool`] before pushing into a bounded
 //! channel so backpressure propagates directly to the caller's TCP connection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -23,19 +23,41 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BulkIngestConfig, BulkIngestError};
 
-/// Registry mapping allocation base address to `(end_addr, weak_owner)` for
-/// currently live governed backing allocations.
-type LiveAllocationRegistry = Mutex<BTreeMap<usize, (usize, Weak<ChargedAllocation>)>>;
+/// Number of independent hash-sharded buckets in [`LIVE_GOVERNED_ALLOCATIONS`].
+const LIVE_ALLOCATION_SHARDS: usize = 64;
 
-/// Process-wide weak registry of currently live governed backing allocations,
-/// keyed by allocation base address `base -> (end_addr, Weak<ChargedAllocation>)`.
+/// One live entry in a shard of [`LIVE_GOVERNED_ALLOCATIONS`], mapping either a
+/// primary allocation base or a nonzero-offset [`ChargedBufferOwner`] view base
+/// to its canonical backing allocation `[reg_base, reg_end)` and weak charge.
+struct LiveAllocationEntry {
+    /// Canonical backing allocation base address.
+    reg_base: usize,
+    /// Canonical backing allocation exclusive end address.
+    reg_end: usize,
+    /// Weak handle to the owning [`ChargedAllocation`].
+    weak: Weak<ChargedAllocation>,
+}
+
+/// One shard of the process-wide weak registry of live governed allocations.
+type LiveAllocationShard = Mutex<HashMap<usize, LiveAllocationEntry>>;
+
+/// Process-wide 64-shard weak registry of currently live governed backing
+/// allocations, keyed by allocation (or nonzero-offset view) base address.
 ///
 /// Entries are removed synchronously in [`ChargedAllocation::drop`] *before*
 /// the owning [`ChargedBufferOwner`] drops its underlying Arrow [`Buffer`],
-/// preventing allocator address-reuse races while allowing zero-copy slices,
-/// aliases, and transforms to reuse the existing charge without duplicating it.
-static LIVE_GOVERNED_ALLOCATIONS: LazyLock<LiveAllocationRegistry> =
-    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+/// preventing allocator address-reuse races while allowing concurrent spill,
+/// merge, and writer threads to operate without serializing on one global mutex.
+static LIVE_GOVERNED_ALLOCATIONS: LazyLock<[LiveAllocationShard; LIVE_ALLOCATION_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
+
+/// Maps an allocation or view base address to one of the 64 shards in
+/// [`LIVE_GOVERNED_ALLOCATIONS`].
+#[inline]
+#[must_use]
+const fn allocation_shard_index(base: usize) -> usize {
+    ((base >> 6) ^ (base >> 12) ^ (base >> 18)) & (LIVE_ALLOCATION_SHARDS - 1)
+}
 
 /// One shared [`MemoryPool`] reservation bound to a single immutable backing
 /// allocation.
@@ -49,17 +71,68 @@ struct ChargedAllocation {
     registry_base: usize,
     /// Allocation exclusive end address (`registry_base + backing_bytes`).
     registry_end: usize,
+    /// Nonzero-offset [`ChargedBufferOwner`] view base addresses registered in
+    /// other shards (empty in the common full-buffer case).
+    view_bases: Mutex<Vec<usize>>,
 }
 
 impl Drop for ChargedAllocation {
     fn drop(&mut self) {
-        if let Ok(mut guard) = LIVE_GOVERNED_ALLOCATIONS.lock()
-            && let Some((end, weak)) = guard.get(&self.registry_base)
-            && *end == self.registry_end
-            && weak.strong_count() == 0
+        let primary_shard = allocation_shard_index(self.registry_base);
+        if let Ok(mut guard) = LIVE_GOVERNED_ALLOCATIONS[primary_shard].lock()
+            && let Some(entry) = guard.get(&self.registry_base)
+            && entry.reg_base == self.registry_base
+            && entry.reg_end == self.registry_end
+            && entry.weak.strong_count() == 0
         {
             guard.remove(&self.registry_base);
         }
+        let views = self
+            .view_bases
+            .get_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for view_base in views {
+            let shard_idx = allocation_shard_index(view_base);
+            if let Ok(mut guard) = LIVE_GOVERNED_ALLOCATIONS[shard_idx].lock()
+                && let Some(entry) = guard.get(&view_base)
+                && entry.reg_base == self.registry_base
+                && entry.reg_end == self.registry_end
+                && entry.weak.strong_count() == 0
+            {
+                guard.remove(&view_base);
+            }
+        }
+    }
+}
+
+/// Registers a nonzero-offset [`ChargedBufferOwner`] view base address in its
+/// target shard so subsequent lookups of that wrapped buffer resolve to the
+/// canonical `[charge.registry_base, charge.registry_end)` allocation in O(1).
+fn register_nonzero_offset_view(charge: &Arc<ChargedAllocation>, view_base: usize) {
+    if view_base == charge.registry_base {
+        return;
+    }
+    let shard_idx = allocation_shard_index(view_base);
+    {
+        let mut shard = LIVE_GOVERNED_ALLOCATIONS[shard_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shard.insert(
+            view_base,
+            LiveAllocationEntry {
+                reg_base: charge.registry_base,
+                reg_end: charge.registry_end,
+                weak: Arc::downgrade(charge),
+            },
+        );
+    }
+    let mut views = charge
+        .view_bases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !views.contains(&view_base) {
+        views.push(view_base);
     }
 }
 
@@ -95,60 +168,38 @@ fn buffer_backing_range(buf: &Buffer) -> Option<(usize, usize)> {
     Some((base, end))
 }
 
-/// Returns `Some((reg_base, reg_end, charge))` when `[backing_base, backing_end)`
-/// lies within a live [`ChargedAllocation`] in `registry`, atomically upgrading
-/// its weak handle so concurrent drops cannot race with reuse.
-fn lookup_live_governed_range(
-    registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
+/// Looks up `[backing_base, backing_end)` inside its owning shard of
+/// [`LIVE_GOVERNED_ALLOCATIONS`], atomically upgrading its weak handle so
+/// concurrent drops cannot race with reuse.
+fn lookup_live_governed_range_in_shard(
+    shard: &HashMap<usize, LiveAllocationEntry>,
     backing_base: usize,
     backing_end: usize,
 ) -> Option<(usize, usize, Arc<ChargedAllocation>)> {
-    let (&reg_base, &(reg_end, ref weak)) = registry.range(..=backing_base).next_back()?;
-    if backing_end <= reg_end {
-        let charge = weak.upgrade()?;
-        Some((reg_base, reg_end, charge))
+    let entry = shard.get(&backing_base)?;
+    if backing_end <= entry.reg_end {
+        let charge = entry.weak.upgrade()?;
+        Some((entry.reg_base, entry.reg_end, charge))
     } else {
         None
     }
 }
 
-/// Collects every non-empty Arrow [`Buffer`] backing allocation in `data`:
-/// ungoverned backing ranges go into `ungoverned`, while unwrapped views whose
-/// full backing `[base, end)` already matches a live [`ChargedAllocation`] go
-/// into `alias_charges` so they attach to the existing charge without
-/// double-charging.
-fn collect_ungoverned_allocs(
-    data: &ArrayData,
-    ungoverned: &mut BTreeSet<(usize, usize)>,
-    alias_charges: &mut HashMap<(usize, usize), Arc<ChargedAllocation>>,
-    registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
-) {
-    let mut inspect_buf = |buf: &Buffer| {
-        let Some((base, end)) = buffer_backing_range(buf) else {
-            return;
-        };
-        if let Some((reg_base, reg_end, charge)) = lookup_live_governed_range(registry, base, end) {
-            // When `buf`'s backing matches the registered `[reg_base, reg_end)`
-            // exactly, `buf` may be an unwrapped alias/view of the original
-            // allocation; pin `charge` onto it too so dropping an earlier view
-            // cannot drop the reservation early. Sub-ranges strictly inside
-            // `[reg_base, reg_end)` are already `ChargedBufferOwner` views.
-            if base == reg_base && end == reg_end {
-                alias_charges.entry((base, end)).or_insert(charge);
-            }
-            return;
-        }
-        ungoverned.insert((base, end));
-    };
-
+/// Recursively collects every non-empty Arrow [`Buffer`] backing range
+/// `(base, end)` referenced by `data` into `out` without acquiring any locks.
+fn collect_raw_buffer_ranges(data: &ArrayData, out: &mut Vec<(usize, usize)>) {
     for buf in data.buffers() {
-        inspect_buf(buf);
+        if let Some(range) = buffer_backing_range(buf) {
+            out.push(range);
+        }
     }
-    if let Some(nulls) = data.nulls() {
-        inspect_buf(nulls.buffer());
+    if let Some(nulls) = data.nulls()
+        && let Some(range) = buffer_backing_range(nulls.buffer())
+    {
+        out.push(range);
     }
     for child in data.child_data() {
-        collect_ungoverned_allocs(child, ungoverned, alias_charges, registry);
+        collect_raw_buffer_ranges(child, out);
     }
 }
 
@@ -169,6 +220,10 @@ fn rewrap_array_data(
             .get(&(base, end))
             .or_else(|| alias_charges.get(&(base, end)));
         if let Some(charge) = charge {
+            let view_base = buf.as_ptr() as usize;
+            if view_base != charge.registry_base {
+                register_nonzero_offset_view(charge, view_base);
+            }
             let owner = ChargedBufferOwner {
                 _charge: Arc::clone(charge),
                 backing: buf.clone(),
@@ -201,48 +256,98 @@ fn rewrap_array_data(
         })
 }
 
-/// Attaches deduplicated [`ChargedAllocation`] owners across every ungoverned
-/// backing allocation in `batches`, transferring bytes out of `workspace`
-/// (growing it if needed) across **all** materialized batches before dropping
-/// any unused remainder.
-///
-/// Any buffer already backed by a live [`ChargedAllocation`] (including
-/// zero-copy slices, nonzero-offset views of the same backing allocation, and
-/// reused columns) shares its existing charge without double-charging while
-/// keeping that charge alive until the final view drops.
+/// Internal worker backing [`govern_batch_with_size_from_workspace`] and
+/// [`ReservedBatch`] constructors: attaches deduplicated [`ChargedAllocation`]
+/// owners across every ungoverned backing allocation in `batches`, returning
+/// each governed `RecordBatch` paired with its exact deduplicated backing byte
+/// count without additional registry locks.
 ///
 /// # Errors
 ///
 /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
 /// backing-capacity reservation, or [`BulkIngestError::Internal`] if rebuilding
 /// Arrow array views fails.
-pub(crate) fn govern_batches_from_workspace(
+fn govern_batches_with_sizes_from_workspace(
     batches: Vec<RecordBatch>,
     memory_pool: &Arc<dyn MemoryPool>,
     consumer_name: &str,
     workspace: Option<MemoryReservation>,
-) -> Result<Vec<RecordBatch>, BulkIngestError> {
-    let mut ungoverned: BTreeSet<(usize, usize)> = BTreeSet::new();
+) -> Result<Vec<(RecordBatch, usize)>, BulkIngestError> {
+    let mut per_batch_ranges: Vec<Vec<(usize, usize)>> = Vec::with_capacity(batches.len());
+    let mut all_ranges: Vec<(usize, usize)> = Vec::new();
+    for batch in &batches {
+        let mut ranges = Vec::with_capacity(batch.num_columns() * 2);
+        for col in batch.columns() {
+            collect_raw_buffer_ranges(&col.to_data(), &mut ranges);
+        }
+        all_ranges.extend_from_slice(&ranges);
+        per_batch_ranges.push(ranges);
+    }
+
+    all_ranges.sort_unstable_by_key(|&(base, end)| (allocation_shard_index(base), base, end));
+    all_ranges.dedup();
+
+    let mut ungoverned: Vec<(usize, usize)> = Vec::new();
     let mut alias_charges: HashMap<(usize, usize), Arc<ChargedAllocation>> = HashMap::new();
-    {
-        let registry = LIVE_GOVERNED_ALLOCATIONS
+    let mut resolved_ranges: HashMap<(usize, usize), (usize, usize)> =
+        HashMap::with_capacity(all_ranges.len());
+
+    let mut idx = 0_usize;
+    while idx < all_ranges.len() {
+        let shard_idx = allocation_shard_index(all_ranges[idx].0);
+        let mut end_idx = idx + 1;
+        while end_idx < all_ranges.len()
+            && allocation_shard_index(all_ranges[end_idx].0) == shard_idx
+        {
+            end_idx += 1;
+        }
+        let shard = LIVE_GOVERNED_ALLOCATIONS[shard_idx]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for batch in &batches {
-            for col in batch.columns() {
-                collect_ungoverned_allocs(
-                    &col.to_data(),
-                    &mut ungoverned,
-                    &mut alias_charges,
-                    &registry,
-                );
+        for &(base, end) in &all_ranges[idx..end_idx] {
+            if let Some((reg_base, reg_end, charge)) =
+                lookup_live_governed_range_in_shard(&shard, base, end)
+            {
+                resolved_ranges.insert((base, end), (reg_base, reg_end));
+                // When `buf`'s backing matches the registered `[reg_base, reg_end)`
+                // exactly, `buf` may be an unwrapped alias/view of the original
+                // allocation; pin `charge` onto it too so dropping an earlier view
+                // cannot drop the reservation early. Sub-ranges strictly inside
+                // `[reg_base, reg_end)` are already `ChargedBufferOwner` views.
+                if base == reg_base && end == reg_end {
+                    alias_charges.entry((base, end)).or_insert(charge);
+                }
+            } else {
+                resolved_ranges.insert((base, end), (base, end));
+                ungoverned.push((base, end));
             }
         }
+        drop(shard);
+        idx = end_idx;
     }
+
+    let compute_batch_bytes =
+        |ranges: &[(usize, usize)], resolved: &HashMap<(usize, usize), (usize, usize)>| -> usize {
+            let mut canonical = BTreeSet::new();
+            for &range in ranges {
+                canonical.insert(resolved.get(&range).copied().unwrap_or(range));
+            }
+            canonical
+                .into_iter()
+                .map(|(base, end)| end.saturating_sub(base))
+                .fold(0_usize, usize::saturating_add)
+        };
 
     if ungoverned.is_empty() && alias_charges.is_empty() {
         drop(workspace);
-        return Ok(batches);
+        return Ok(batches
+            .into_iter()
+            .zip(per_batch_ranges)
+            .map(|(batch, ranges)| {
+                let bytes = compute_batch_bytes(&ranges, &resolved_ranges);
+                (batch, bytes)
+            })
+            .collect());
     }
 
     let mut new_charges: HashMap<(usize, usize), Arc<ChargedAllocation>> =
@@ -268,14 +373,23 @@ pub(crate) fn govern_batches_from_workspace(
                 })?;
         }
 
-        {
-            let mut registry = LIVE_GOVERNED_ALLOCATIONS
+        let mut u_idx = 0_usize;
+        while u_idx < ungoverned.len() {
+            let shard_idx = allocation_shard_index(ungoverned[u_idx].0);
+            let mut u_end = u_idx + 1;
+            while u_end < ungoverned.len()
+                && allocation_shard_index(ungoverned[u_end].0) == shard_idx
+            {
+                u_end += 1;
+            }
+            let mut shard = LIVE_GOVERNED_ALLOCATIONS[shard_idx]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (base, end) in ungoverned {
+            for &(base, end) in &ungoverned[u_idx..u_end] {
                 if let Some((reg_base, reg_end, existing)) =
-                    lookup_live_governed_range(&registry, base, end)
+                    lookup_live_governed_range_in_shard(&shard, base, end)
                 {
+                    resolved_ranges.insert((base, end), (reg_base, reg_end));
                     if base == reg_base && end == reg_end {
                         alias_charges.entry((base, end)).or_insert(existing);
                     }
@@ -290,10 +404,20 @@ pub(crate) fn govern_batches_from_workspace(
                     _reservation: reservation,
                     registry_base: base,
                     registry_end: end,
+                    view_bases: Mutex::new(Vec::new()),
                 });
-                registry.insert(base, (end, Arc::downgrade(&charge)));
+                shard.insert(
+                    base,
+                    LiveAllocationEntry {
+                        reg_base: base,
+                        reg_end: end,
+                        weak: Arc::downgrade(&charge),
+                    },
+                );
                 new_charges.insert((base, end), charge);
             }
+            drop(shard);
+            u_idx = u_end;
         }
         // Release unused workspace bytes ONLY after all materialized batches'
         // allocations have been transferred to `ChargedAllocation` owners.
@@ -301,7 +425,7 @@ pub(crate) fn govern_batches_from_workspace(
     }
 
     let mut governed_batches = Vec::with_capacity(batches.len());
-    for batch in batches {
+    for (batch, ranges) in batches.into_iter().zip(per_batch_ranges) {
         let mut new_columns = Vec::with_capacity(batch.num_columns());
         for col in batch.columns() {
             let rewrapped = rewrap_array_data(&col.to_data(), &new_charges, &alias_charges)?;
@@ -315,7 +439,8 @@ pub(crate) fn govern_batches_from_workspace(
         .map_err(|error| BulkIngestError::Internal {
             detail: format!("construct governed RecordBatch: {error}"),
         })?;
-        governed_batches.push(governed);
+        let backing_bytes = compute_batch_bytes(&ranges, &resolved_ranges);
+        governed_batches.push((governed, backing_bytes));
     }
     Ok(governed_batches)
 }
@@ -323,7 +448,7 @@ pub(crate) fn govern_batches_from_workspace(
 /// Attaches one deduplicated [`ChargedAllocation`] to every ungoverned backing
 /// allocation in `batch`, transferring bytes out of `workspace` (growing it if
 /// needed and dropping any unused remainder) so there is no transient double
-/// charge during handoff.
+/// charge during handoff, and returns `(governed_batch, backing_bytes)`.
 ///
 /// Any buffer already backed by a live [`ChargedAllocation`] (for example via
 /// zero-copy slicing, nonzero-offset views, or column reuse) retains its
@@ -334,14 +459,18 @@ pub(crate) fn govern_batches_from_workspace(
 /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
 /// backing-capacity reservation, or [`BulkIngestError::Internal`] if rebuilding
 /// Arrow array views fails.
-pub(crate) fn govern_batch_from_workspace(
+pub(crate) fn govern_batch_with_size_from_workspace(
     batch: RecordBatch,
     memory_pool: &Arc<dyn MemoryPool>,
     consumer_name: &str,
     workspace: Option<MemoryReservation>,
-) -> Result<RecordBatch, BulkIngestError> {
-    let mut batches =
-        govern_batches_from_workspace(vec![batch], memory_pool, consumer_name, workspace)?;
+) -> Result<(RecordBatch, usize), BulkIngestError> {
+    let mut batches = govern_batches_with_sizes_from_workspace(
+        vec![batch],
+        memory_pool,
+        consumer_name,
+        workspace,
+    )?;
     Ok(batches.pop().expect("single batch input yields one batch"))
 }
 
@@ -352,42 +481,42 @@ pub(crate) fn govern_batch_from_workspace(
 /// backing allocation are counted once at full retained backing capacity.
 #[must_use]
 pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
-    fn collect_ranges(
-        data: &ArrayData,
-        ranges: &mut BTreeSet<(usize, usize)>,
-        registry: &BTreeMap<usize, (usize, Weak<ChargedAllocation>)>,
-    ) {
-        let mut inspect = |buf: &Buffer| {
-            let Some((base, end)) = buffer_backing_range(buf) else {
-                return;
-            };
-            if let Some((reg_base, reg_end, _)) = lookup_live_governed_range(registry, base, end) {
-                ranges.insert((reg_base, reg_end));
-            } else {
-                ranges.insert((base, end));
-            }
-        };
-        for buf in data.buffers() {
-            inspect(buf);
-        }
-        if let Some(nulls) = data.nulls() {
-            inspect(nulls.buffer());
-        }
-        for child in data.child_data() {
-            collect_ranges(child, ranges, registry);
-        }
-    }
-
-    let registry = LIVE_GOVERNED_ALLOCATIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut ranges = BTreeSet::new();
+    let mut raw_ranges = Vec::new();
     for batch in batches {
         for col in batch.columns() {
-            collect_ranges(&col.to_data(), &mut ranges, &registry);
+            collect_raw_buffer_ranges(&col.to_data(), &mut raw_ranges);
         }
     }
-    ranges
+    raw_ranges.sort_unstable_by_key(|&(base, end)| (allocation_shard_index(base), base, end));
+    raw_ranges.dedup();
+
+    let mut canonical = BTreeSet::new();
+    let mut idx = 0_usize;
+    while idx < raw_ranges.len() {
+        let shard_idx = allocation_shard_index(raw_ranges[idx].0);
+        let mut end_idx = idx + 1;
+        while end_idx < raw_ranges.len()
+            && allocation_shard_index(raw_ranges[end_idx].0) == shard_idx
+        {
+            end_idx += 1;
+        }
+        let shard = LIVE_GOVERNED_ALLOCATIONS[shard_idx]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &(base, end) in &raw_ranges[idx..end_idx] {
+            if let Some((reg_base, reg_end, _)) =
+                lookup_live_governed_range_in_shard(&shard, base, end)
+            {
+                canonical.insert((reg_base, reg_end));
+            } else {
+                canonical.insert((base, end));
+            }
+        }
+        drop(shard);
+        idx = end_idx;
+    }
+
+    canonical
         .into_iter()
         .map(|(base, end)| end.saturating_sub(base))
         .fold(0_usize, usize::saturating_add)
@@ -398,6 +527,7 @@ pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
 /// Distinct columns or slices sharing one backing allocation are counted once
 /// at full retained backing capacity rather than multiplied by column count or
 /// scaled down by a slice's row fraction.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn batch_backing_bytes(batch: &RecordBatch) -> usize {
     batches_backing_bytes(std::slice::from_ref(batch))
@@ -413,9 +543,23 @@ pub(crate) fn batch_backing_bytes(batch: &RecordBatch) -> usize {
 pub(crate) struct ReservedBatch {
     /// Decoded or transformed Arrow record batch with governed backing buffers.
     pub(crate) batch: RecordBatch,
+    /// Cached deduplicated backing-allocation bytes retained by `batch` for
+    /// O(1) lock-free [`Self::reserved_bytes`].
+    backing_bytes: usize,
 }
 
 impl ReservedBatch {
+    /// Constructs a [`ReservedBatch`] directly from an already-governed
+    /// `RecordBatch` and its known deduplicated `backing_bytes` without
+    /// re-walking buffers or locking [`LIVE_GOVERNED_ALLOCATIONS`].
+    #[must_use]
+    pub(crate) const fn from_already_governed(batch: RecordBatch, backing_bytes: usize) -> Self {
+        Self {
+            batch,
+            backing_bytes,
+        }
+    }
+
     /// Wraps `batch` in a [`ReservedBatch`], attaching shared [`MemoryPool`]
     /// charges to every ungoverned backing allocation in `batch`.
     ///
@@ -428,8 +572,12 @@ impl ReservedBatch {
         memory_pool: &Arc<dyn MemoryPool>,
         consumer_name: &str,
     ) -> Result<Self, BulkIngestError> {
-        let governed = govern_batch_from_workspace(batch, memory_pool, consumer_name, None)?;
-        Ok(Self { batch: governed })
+        let (governed, backing_bytes) =
+            govern_batch_with_size_from_workspace(batch, memory_pool, consumer_name, None)?;
+        Ok(Self {
+            batch: governed,
+            backing_bytes,
+        })
     }
 
     /// Wraps `batch` in a [`ReservedBatch`], transferring ownership from an
@@ -446,9 +594,16 @@ impl ReservedBatch {
         consumer_name: &str,
         workspace: MemoryReservation,
     ) -> Result<Self, BulkIngestError> {
-        let governed =
-            govern_batch_from_workspace(batch, memory_pool, consumer_name, Some(workspace))?;
-        Ok(Self { batch: governed })
+        let (governed, backing_bytes) = govern_batch_with_size_from_workspace(
+            batch,
+            memory_pool,
+            consumer_name,
+            Some(workspace),
+        )?;
+        Ok(Self {
+            batch: governed,
+            backing_bytes,
+        })
     }
 
     /// Wraps all materialized sibling `batches` together, transferring bytes
@@ -466,9 +621,19 @@ impl ReservedBatch {
         consumer_name: &str,
         workspace: Option<MemoryReservation>,
     ) -> Result<Vec<Self>, BulkIngestError> {
-        let governed =
-            govern_batches_from_workspace(batches, memory_pool, consumer_name, workspace)?;
-        Ok(governed.into_iter().map(|batch| Self { batch }).collect())
+        let governed = govern_batches_with_sizes_from_workspace(
+            batches,
+            memory_pool,
+            consumer_name,
+            workspace,
+        )?;
+        Ok(governed
+            .into_iter()
+            .map(|(batch, backing_bytes)| Self {
+                batch,
+                backing_bytes,
+            })
+            .collect())
     }
 
     /// Splits this batch at row index `split_at`, returning two zero-copy
@@ -485,13 +650,23 @@ impl ReservedBatch {
         );
         let left_batch = self.batch.slice(0, split_at);
         let right_batch = self.batch.slice(split_at, total_rows - split_at);
-        (Self { batch: left_batch }, Self { batch: right_batch })
+        (
+            Self {
+                batch: left_batch,
+                backing_bytes: self.backing_bytes,
+            },
+            Self {
+                batch: right_batch,
+                backing_bytes: self.backing_bytes,
+            },
+        )
     }
 
-    /// Returns the deduplicated backing-allocation bytes retained by this batch.
+    /// Returns the cached deduplicated backing-allocation bytes retained by
+    /// this batch in O(1) without locking [`LIVE_GOVERNED_ALLOCATIONS`].
     #[must_use]
-    pub(crate) fn reserved_bytes(&self) -> usize {
-        batch_backing_bytes(&self.batch)
+    pub(crate) const fn reserved_bytes(&self) -> usize {
+        self.backing_bytes
     }
 }
 
@@ -942,6 +1117,179 @@ pub(super) fn compressed_buffer_decoded_bytes(
     Ok(total)
 }
 
+/// One framed Arrow IPC message handed from the async socket reader to the
+/// ordered blocking IPC decoder task, carrying its live wire and pre-reserved
+/// decoded-batch [`MemoryReservation`]s.
+enum DecodeFrameWork {
+    /// Arrow IPC end-of-stream marker (`4` or `8` bytes).
+    EndOfStream {
+        /// Framed end-of-stream bytes.
+        frame: Bytes,
+        /// Live wire reservation covering `frame.len()` bytes until decoded.
+        wire_reservation: MemoryReservation,
+    },
+    /// Complete Arrow IPC message (`Schema`, `DictionaryBatch`, or
+    /// `RecordBatch`).
+    Message {
+        /// Framed message bytes (`prefix + metadata + body`).
+        frame: Bytes,
+        /// Live wire reservation covering `frame.len()` bytes until decoded.
+        wire_reservation: MemoryReservation,
+        /// Pre-reserved decoded batch workspace (present for `RecordBatch`).
+        batch_reservation: Option<MemoryReservation>,
+    },
+}
+
+/// RAII guard cancelling the blocking IPC decoder task if
+/// [`stream_ipc_to_channel`] is dropped mid-flight.
+struct DecoderCancelGuard {
+    /// Child cancellation token shared with the blocking decoder task.
+    cancel: CancellationToken,
+    /// Disarmed once the decoder task has been awaited cleanly.
+    armed: bool,
+}
+
+impl Drop for DecoderCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
+/// Runs the ordered blocking Arrow IPC decoder loop, decompressing LZ4/ZSTD
+/// frames off the Tokio async worker thread so socket reads, IPC decoding, and
+/// `run_bulk_writer` overlap cleanly.
+///
+/// # Errors
+///
+/// Propagates [`BulkIngestError::InvalidStream`],
+/// [`BulkIngestError::PayloadTooLarge`], [`BulkIngestError::CapacityExceeded`],
+/// or [`BulkIngestError::ShuttingDown`].
+fn run_blocking_ipc_decoder(
+    mut decode_rx: mpsc::Receiver<DecodeFrameWork>,
+    tx: mpsc::Sender<ReservedBatch>,
+    memory_pool: Arc<dyn MemoryPool>,
+    max_decoded_frame_bytes: usize,
+    cancel: CancellationToken,
+    runtime: tokio::runtime::Handle,
+) -> Result<u64, BulkIngestError> {
+    let mut decoder = StreamDecoder::new();
+    let mut total_batches: u64 = 0;
+
+    while let Some(work) = decode_rx.blocking_recv() {
+        if cancel.is_cancelled() {
+            return Err(BulkIngestError::ShuttingDown);
+        }
+        match work {
+            DecodeFrameWork::EndOfStream {
+                frame,
+                wire_reservation,
+            } => {
+                let mut pending = Buffer::from(frame);
+                let _ = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
+                    .map_err(|_| BulkIngestError::InvalidStream {
+                        detail: "malformed Arrow IPC end-of-stream marker".to_owned(),
+                    })?
+                    .map_err(|error| BulkIngestError::InvalidStream {
+                        detail: format!("invalid Arrow IPC end-of-stream marker: {error}"),
+                    })?;
+                let unconsumed = pending.len();
+                drop(pending);
+                drop(wire_reservation);
+                if unconsumed > 0 {
+                    return Err(BulkIngestError::InvalidStream {
+                        detail: format!(
+                            "trailing unconsumed bytes ({unconsumed}) after Arrow IPC end-of-stream"
+                        ),
+                    });
+                }
+            }
+            DecodeFrameWork::Message {
+                frame,
+                wire_reservation,
+                batch_reservation,
+            } => {
+                let mut pending = Buffer::from(frame);
+                let mut decoded_batch = None;
+                while !pending.is_empty() {
+                    let before = pending.len();
+                    // Catch panics from arrow-ipc on malformed caller input, matching
+                    // `scribe::preprocess::NativeSliceProducer::decode_next`.
+                    let decoded = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
+                        .map_err(|_| BulkIngestError::InvalidStream {
+                            detail: "malformed Arrow IPC frame".to_owned(),
+                        })?
+                        .map_err(|error| BulkIngestError::InvalidStream {
+                            detail: format!("invalid Arrow IPC frame: {error}"),
+                        })?;
+                    if let Some(batch) = decoded {
+                        decoded_batch = Some(batch);
+                        break;
+                    }
+                    if pending.len() == before {
+                        break;
+                    }
+                }
+                let unconsumed = pending.len();
+                drop(pending);
+                drop(wire_reservation);
+                if unconsumed > 0 {
+                    return Err(BulkIngestError::InvalidStream {
+                        detail: format!(
+                            "Arrow IPC decoder left {unconsumed} unconsumed bytes in complete frame"
+                        ),
+                    });
+                }
+
+                if let Some(batch) = decoded_batch {
+                    let decoded_bytes = batch_buffer_bytes(&batch);
+                    if decoded_bytes > max_decoded_frame_bytes {
+                        return Err(BulkIngestError::PayloadTooLarge {
+                            bytes: decoded_bytes,
+                            limit: max_decoded_frame_bytes,
+                        });
+                    }
+                    let reserved = match batch_reservation {
+                        Some(ws) => ReservedBatch::try_new_from_workspace(
+                            batch,
+                            &memory_pool,
+                            "bifrost-bulk-ipc-batch",
+                            ws,
+                        )?,
+                        None => {
+                            ReservedBatch::try_new(batch, &memory_pool, "bifrost-bulk-ipc-batch")?
+                        }
+                    };
+                    let send_outcome = runtime.block_on(async {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
+                            sent = tx.send(reserved) => {
+                                sent.map_err(|_| BulkIngestError::ShuttingDown)
+                            }
+                        }
+                    });
+                    send_outcome?;
+                    total_batches = total_batches.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+
+    decoder
+        .finish()
+        .map_err(|error| BulkIngestError::InvalidStream {
+            detail: format!("truncated or malformed Arrow IPC stream: {error}"),
+        })?;
+
+    Ok(total_batches)
+}
+
 /// Incrementally decodes an Arrow IPC byte stream into bounded, memory-reserved
 /// batches and sends them to `tx`.
 ///
@@ -951,9 +1299,10 @@ pub(super) fn compressed_buffer_decoded_bytes(
 /// 3. Pre-decode hard decoded-batch memory cap (`config.max_decoded_frame_bytes`).
 /// 4. [`MemoryPool`] pre-reservation before decoding and queuing each batch.
 ///
-/// Never buffers the entire stream in RAM: wire bytes are framed one message at
-/// a time, retained under `wire_reservation` across fragmented chunks, and
-/// drained into `tx` as each batch completes.
+/// Frames wire messages on the async task and dispatches complete frames onto a
+/// bounded ordered blocking decoder task so socket reads, LZ4 decompression,
+/// and `run_bulk_writer` overlap while backpressure propagates directly to the
+/// caller's TCP connection.
 ///
 /// # Errors
 ///
@@ -969,7 +1318,7 @@ pub(super) fn compressed_buffer_decoded_bytes(
 /// - [`BulkIngestError::ShuttingDown`] when `cancel` is triggered before the
 ///   stream finishes.
 pub(crate) async fn stream_ipc_to_channel<S, E>(
-    mut body: S,
+    body: S,
     tx: mpsc::Sender<ReservedBatch>,
     memory_pool: Arc<dyn MemoryPool>,
     config: &BulkIngestConfig,
@@ -979,133 +1328,86 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: Display,
 {
+    let decode_queue_cap = config.channel_capacity.max(2);
+    let (decode_tx, decode_rx) = mpsc::channel::<DecodeFrameWork>(decode_queue_cap);
+    let decoder_cancel = cancel.child_token();
+    let mut decoder_guard = DecoderCancelGuard {
+        cancel: decoder_cancel.clone(),
+        armed: true,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let decoder_pool = Arc::clone(&memory_pool);
+    let max_decoded_frame_bytes = config.max_decoded_frame_bytes;
+    let decoder_task_cancel = decoder_cancel.clone();
+    let decoder_handle = tokio::task::spawn_blocking(move || {
+        run_blocking_ipc_decoder(
+            decode_rx,
+            tx,
+            decoder_pool,
+            max_decoded_frame_bytes,
+            decoder_task_cancel,
+            runtime,
+        )
+    });
+
     let mut state = IpcStreamState {
-        decoder: StreamDecoder::new(),
         wire_buf: BytesMut::new(),
         wire_reservation: MemoryConsumer::new("bifrost-bulk-ipc-wire").register(&memory_pool),
         dict_reservation: MemoryConsumer::new("bifrost-bulk-ipc-dict").register(&memory_pool),
         has_seen_schema: false,
-        tx,
+        decode_tx: Some(decode_tx),
         memory_pool,
         config,
         cancel,
     };
-    let mut total_batches: u64 = 0;
-    let mut saw_any_bytes = false;
 
-    loop {
-        let next_chunk = tokio::select! {
-            biased;
-            () = state.cancel.cancelled() => {
-                return Err(BulkIngestError::ShuttingDown);
-            }
-            timed = tokio::time::timeout(state.config.idle_read_timeout, body.next()) => {
-                match timed {
-                    Ok(chunk) => chunk,
-                    Err(_) => {
-                        return Err(BulkIngestError::Timeout {
-                            detail: format!(
-                                "no Arrow IPC chunk received within {:?}",
-                                state.config.idle_read_timeout
-                            ),
-                        });
-                    }
-                }
-            }
-        };
+    let frame_result = state.read_and_frame_stream(body).await;
+    // Close the decode queue so the blocking decoder finishes (on normal EOF)
+    // or unwinds immediately (on error/cancel).
+    drop(state.decode_tx.take());
+    if frame_result.is_err() {
+        decoder_cancel.cancel();
+    }
 
-        let Some(chunk_result) = next_chunk else {
-            break;
-        };
-        let chunk = chunk_result.map_err(|error| BulkIngestError::InvalidStream {
-            detail: format!("failed reading Arrow IPC stream body: {error}"),
+    let decode_result = decoder_handle
+        .await
+        .map_err(|error| BulkIngestError::Internal {
+            detail: format!("bulk load IPC decoder task panicked: {error}"),
         })?;
-        if chunk.is_empty() {
-            continue;
-        }
-        saw_any_bytes = true;
+    decoder_guard.armed = false;
+    drop(state);
 
-        // Slice incoming chunks so even a single oversized network chunk cannot
-        // exceed `max_wire_message_bytes` before being inspected and decoded.
-        let mut offset = 0usize;
-        while offset < chunk.len() {
-            let max_step = state
-                .config
-                .max_wire_message_bytes
-                .saturating_sub(state.wire_buf.len())
-                .max(1);
-            let end = (offset + max_step).min(chunk.len());
-            let slice = &chunk[offset..end];
-            offset = end;
-
-            let next_wire_len = state.wire_buf.len().saturating_add(slice.len());
-            if next_wire_len > state.config.max_wire_message_bytes {
-                return Err(BulkIngestError::PayloadTooLarge {
-                    bytes: next_wire_len,
-                    limit: state.config.max_wire_message_bytes,
-                });
+    match (frame_result, decode_result) {
+        (Ok(()), Ok(total_batches)) => Ok(total_batches),
+        (Ok(()), Err(decode_err)) => Err(decode_err),
+        (Err(frame_err), Ok(_)) => Err(frame_err),
+        (Err(frame_err), Err(decode_err)) => {
+            if matches!(frame_err, BulkIngestError::ShuttingDown) {
+                Err(decode_err)
+            } else {
+                Err(frame_err)
             }
-            state
-                .wire_reservation
-                .try_grow(slice.len())
-                .map_err(|error| BulkIngestError::CapacityExceeded {
-                    detail: format!("bulk load wire buffer memory limit reached: {error}"),
-                })?;
-            state.wire_buf.extend_from_slice(slice);
-
-            let drained = state.drain_decoded_batches().await?;
-            total_batches = total_batches.saturating_add(drained);
         }
     }
-
-    if !saw_any_bytes {
-        return Err(BulkIngestError::InvalidStream {
-            detail: "Arrow IPC stream body is empty".to_owned(),
-        });
-    }
-
-    if !state.wire_buf.is_empty() {
-        let drained = state.drain_decoded_batches().await?;
-        total_batches = total_batches.saturating_add(drained);
-    }
-
-    if !state.wire_buf.is_empty() {
-        return Err(BulkIngestError::InvalidStream {
-            detail: format!(
-                "truncated or trailing unconsumed bytes ({}) in Arrow IPC stream",
-                state.wire_buf.len()
-            ),
-        });
-    }
-
-    state
-        .decoder
-        .finish()
-        .map_err(|error| BulkIngestError::InvalidStream {
-            detail: format!("truncated or malformed Arrow IPC stream: {error}"),
-        })?;
-
-    Ok(total_batches)
 }
 
-/// Stateful incremental Arrow IPC decoder holding wire buffer, memory
-/// reservation, and bounded channel sender.
+/// Stateful incremental Arrow IPC framer holding wire buffer, memory
+/// reservations, and bounded channel sender to the blocking decoder task.
 struct IpcStreamState<'a> {
-    /// Arrow incremental stream decoder.
-    decoder: StreamDecoder,
     /// Undecoded wire bytes awaiting more input; every byte here is reserved in
     /// `wire_reservation`.
     wire_buf: BytesMut,
     /// Shared-pool reservation covering `wire_buf` across fragmented chunks
-    /// until each complete message is decoded and dropped.
+    /// until each complete message is split off to the blocking decoder.
     wire_reservation: MemoryReservation,
     /// Shared-pool reservation covering decoded `DictionaryBatch` arrays
-    /// retained inside `decoder` until `IpcStreamState` drops.
+    /// retained inside the blocking `StreamDecoder` until `IpcStreamState` drops.
     dict_reservation: MemoryReservation,
-    /// Whether the leading non-batch schema message has been decoded.
+    /// Whether the leading non-batch schema message has been framed.
     has_seen_schema: bool,
-    /// Bounded channel delivering reserved batches to the synchronous writer.
-    tx: mpsc::Sender<ReservedBatch>,
+    /// Bounded ordered queue delivering framed IPC messages to the blocking
+    /// decoder task (`None` once closed for EOF/teardown).
+    decode_tx: Option<mpsc::Sender<DecodeFrameWork>>,
     /// Shared memory pool governing decoded batch reservations.
     memory_pool: Arc<dyn MemoryPool>,
     /// Bulk-load bounds and timeouts.
@@ -1115,12 +1417,111 @@ struct IpcStreamState<'a> {
 }
 
 impl IpcStreamState<'_> {
-    /// Drains all complete Arrow IPC batches currently available in
-    /// `self.wire_buf` and sends each memory-reserved batch into `self.tx`.
+    /// Reads chunks from `body`, enforces idle-read timeouts and wire bounds,
+    /// and dispatches all complete IPC frames into `self.decode_tx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError`] on timeout, oversized frame, memory-pool
+    /// refusal, malformed/empty/truncated stream, or cancellation.
+    async fn read_and_frame_stream<S, E>(&mut self, mut body: S) -> Result<(), BulkIngestError>
+    where
+        S: Stream<Item = Result<Bytes, E>> + Unpin,
+        E: Display,
+    {
+        let mut saw_any_bytes = false;
+
+        loop {
+            let next_chunk = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => {
+                    return Err(BulkIngestError::ShuttingDown);
+                }
+                timed = tokio::time::timeout(self.config.idle_read_timeout, body.next()) => {
+                    match timed {
+                        Ok(chunk) => chunk,
+                        Err(_) => {
+                            return Err(BulkIngestError::Timeout {
+                                detail: format!(
+                                    "no Arrow IPC chunk received within {:?}",
+                                    self.config.idle_read_timeout
+                                ),
+                            });
+                        }
+                    }
+                }
+            };
+
+            let Some(chunk_result) = next_chunk else {
+                break;
+            };
+            let chunk = chunk_result.map_err(|error| BulkIngestError::InvalidStream {
+                detail: format!("failed reading Arrow IPC stream body: {error}"),
+            })?;
+            if chunk.is_empty() {
+                continue;
+            }
+            saw_any_bytes = true;
+
+            // Slice incoming chunks so even a single oversized network chunk cannot
+            // exceed `max_wire_message_bytes` before being inspected and decoded.
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let max_step = self
+                    .config
+                    .max_wire_message_bytes
+                    .saturating_sub(self.wire_buf.len())
+                    .max(1);
+                let end = (offset + max_step).min(chunk.len());
+                let slice = &chunk[offset..end];
+                offset = end;
+
+                let next_wire_len = self.wire_buf.len().saturating_add(slice.len());
+                if next_wire_len > self.config.max_wire_message_bytes {
+                    return Err(BulkIngestError::PayloadTooLarge {
+                        bytes: next_wire_len,
+                        limit: self.config.max_wire_message_bytes,
+                    });
+                }
+                self.wire_reservation
+                    .try_grow(slice.len())
+                    .map_err(|error| BulkIngestError::CapacityExceeded {
+                        detail: format!("bulk load wire buffer memory limit reached: {error}"),
+                    })?;
+                self.wire_buf.extend_from_slice(slice);
+
+                self.drain_framed_messages().await?;
+            }
+        }
+
+        if !saw_any_bytes {
+            return Err(BulkIngestError::InvalidStream {
+                detail: "Arrow IPC stream body is empty".to_owned(),
+            });
+        }
+
+        if !self.wire_buf.is_empty() {
+            self.drain_framed_messages().await?;
+        }
+
+        if !self.wire_buf.is_empty() {
+            return Err(BulkIngestError::InvalidStream {
+                detail: format!(
+                    "truncated or trailing unconsumed bytes ({}) in Arrow IPC stream",
+                    self.wire_buf.len()
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// Dispatches all complete Arrow IPC frames currently available in
+    /// `self.wire_buf` onto the bounded blocking decoder channel.
     ///
     /// Inspects each complete frame's wire and declared decoded lengths before
-    /// invoking [`StreamDecoder::decode`] and pre-reserves decoded batch bytes
-    /// in `self.memory_pool` prior to allocation/decompression.
+    /// sending and pre-reserves decoded batch bytes in `self.memory_pool` prior
+    /// to allocation/decompression.
     ///
     /// # Errors
     ///
@@ -1128,34 +1529,20 @@ impl IpcStreamState<'_> {
     /// a decoded batch exceed their caps, [`BulkIngestError::CapacityExceeded`]
     /// when `self.memory_pool` refuses the batch reservation,
     /// [`BulkIngestError::InvalidStream`] on malformed IPC framing, or
-    /// [`BulkIngestError::ShuttingDown`] when `self.cancel` fires or the writer
-    /// closes its receiver.
-    async fn drain_decoded_batches(&mut self) -> Result<u64, BulkIngestError> {
-        let mut emitted: u64 = 0;
-
+    /// [`BulkIngestError::ShuttingDown`] when `self.cancel` fires or the
+    /// blocking decoder closes its receiver.
+    async fn drain_framed_messages(&mut self) -> Result<(), BulkIngestError> {
         while !self.wire_buf.is_empty() {
             match inspect_leading_frame(&self.wire_buf, self.config, self.has_seen_schema)? {
                 PeekedFrame::Incomplete => break,
                 PeekedFrame::EndOfStream { wire_len } => {
                     let frame = self.wire_buf.split_to(wire_len).freeze();
-                    let mut pending = Buffer::from(frame);
-                    let _ = catch_unwind(AssertUnwindSafe(|| self.decoder.decode(&mut pending)))
-                        .map_err(|_| BulkIngestError::InvalidStream {
-                            detail: "malformed Arrow IPC end-of-stream marker".to_owned(),
-                        })?
-                        .map_err(|error| BulkIngestError::InvalidStream {
-                            detail: format!("invalid Arrow IPC end-of-stream marker: {error}"),
-                        })?;
-                    let unconsumed = pending.len();
-                    drop(pending);
-                    self.wire_reservation.shrink(wire_len);
-                    if unconsumed > 0 {
-                        return Err(BulkIngestError::InvalidStream {
-                            detail: format!(
-                                "trailing unconsumed bytes ({unconsumed}) after Arrow IPC end-of-stream"
-                            ),
-                        });
-                    }
+                    let wire_reservation = self.wire_reservation.split(wire_len);
+                    self.send_decode_work(DecodeFrameWork::EndOfStream {
+                        frame,
+                        wire_reservation,
+                    })
+                    .await?;
                 }
                 PeekedFrame::CompleteMessage {
                     wire_len,
@@ -1171,7 +1558,7 @@ impl IpcStreamState<'_> {
 
                     // Pre-reserve declared decoded bytes BEFORE Arrow allocates
                     // or decompresses the batch or dictionary.
-                    let mut batch_reservation = match kind {
+                    let batch_reservation = match kind {
                         FrameKind::RecordBatch => {
                             let reservation = MemoryConsumer::new("bifrost-bulk-ipc-batch")
                                 .register(&self.memory_pool);
@@ -1182,7 +1569,7 @@ impl IpcStreamState<'_> {
                                         "bulk load batch memory limit reached: {error}"
                                     ),
                                 })?;
-                            Some((reservation, declared_decoded_bytes))
+                            Some(reservation)
                         }
                         FrameKind::DictionaryBatch => {
                             self.dict_reservation
@@ -1198,79 +1585,41 @@ impl IpcStreamState<'_> {
                     };
 
                     let frame = self.wire_buf.split_to(wire_len).freeze();
-                    let mut pending = Buffer::from(frame);
-                    let mut decoded_batch = None;
-                    while !pending.is_empty() {
-                        let before = pending.len();
-                        // Catch panics from arrow-ipc on malformed caller input, matching
-                        // `scribe::preprocess::NativeSliceProducer::decode_next`.
-                        let decoded =
-                            catch_unwind(AssertUnwindSafe(|| self.decoder.decode(&mut pending)))
-                                .map_err(|_| BulkIngestError::InvalidStream {
-                                    detail: "malformed Arrow IPC frame".to_owned(),
-                                })?
-                                .map_err(|error| BulkIngestError::InvalidStream {
-                                    detail: format!("invalid Arrow IPC frame: {error}"),
-                                })?;
-                        if let Some(batch) = decoded {
-                            decoded_batch = Some(batch);
-                            break;
-                        }
-                        if pending.len() == before {
-                            break;
-                        }
-                    }
-                    let unconsumed = pending.len();
-                    drop(pending);
-                    self.wire_reservation.shrink(wire_len);
-                    if unconsumed > 0 {
-                        return Err(BulkIngestError::InvalidStream {
-                            detail: format!(
-                                "Arrow IPC decoder left {unconsumed} unconsumed bytes in complete frame"
-                            ),
-                        });
-                    }
+                    let wire_reservation = self.wire_reservation.split(wire_len);
                     if matches!(kind, FrameKind::SchemaOrOther) {
                         self.has_seen_schema = true;
                     }
-
-                    if let Some(batch) = decoded_batch {
-                        let decoded_bytes = batch_buffer_bytes(&batch);
-                        if decoded_bytes > self.config.max_decoded_frame_bytes {
-                            return Err(BulkIngestError::PayloadTooLarge {
-                                bytes: decoded_bytes,
-                                limit: self.config.max_decoded_frame_bytes,
-                            });
-                        }
-                        let workspace = batch_reservation.take().map(|(res, _)| res);
-                        let reserved = match workspace {
-                            Some(ws) => ReservedBatch::try_new_from_workspace(
-                                batch,
-                                &self.memory_pool,
-                                "bifrost-bulk-ipc-batch",
-                                ws,
-                            )?,
-                            None => ReservedBatch::try_new(
-                                batch,
-                                &self.memory_pool,
-                                "bifrost-bulk-ipc-batch",
-                            )?,
-                        };
-                        let send_outcome = tokio::select! {
-                            biased;
-                            () = self.cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
-                            sent = self.tx.send(reserved) => {
-                                sent.map_err(|_| BulkIngestError::ShuttingDown)
-                            }
-                        };
-                        send_outcome?;
-                        emitted = emitted.saturating_add(1);
-                    }
+                    self.send_decode_work(DecodeFrameWork::Message {
+                        frame,
+                        wire_reservation,
+                        batch_reservation,
+                    })
+                    .await?;
                 }
             }
         }
 
-        Ok(emitted)
+        Ok(())
+    }
+
+    /// Sends one [`DecodeFrameWork`] item to the blocking decoder task while
+    /// respecting cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when `self.cancel` fires or
+    /// the blocking decoder has already exited.
+    async fn send_decode_work(&self, work: DecodeFrameWork) -> Result<(), BulkIngestError> {
+        let Some(decode_tx) = self.decode_tx.as_ref() else {
+            return Err(BulkIngestError::ShuttingDown);
+        };
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
+            sent = decode_tx.send(work) => {
+                sent.map_err(|_| BulkIngestError::ShuttingDown)
+            }
+        }
     }
 }
 

@@ -47,6 +47,30 @@ pub(crate) const DEFERRED_MATERIALIZATIONS_METRIC: &str = "deferred_materializat
 /// full-string processing on non-dictionary or ineligible inputs.
 pub(crate) const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_rows";
 
+/// Pinned work-diagnostic counter name for rows processed by fused
+/// `COUNT(DISTINCT)` riders alongside an aggregate scan.
+pub(crate) const FUSED_DISTINCT_RIDER_ROWS_METRIC: &str = "fused_distinct_rider_rows";
+
+/// Pinned work-diagnostic counter name for group keys admitted by pass 1 of
+/// two-pass Top-K grouped admission.
+pub(crate) const TWO_PASS_ADMITTED_KEYS_METRIC: &str = "two_pass_admitted_keys";
+
+/// Pinned work-diagnostic counter name for rows eliminated in pass 2 of
+/// two-pass Top-K grouped admission before payload accumulation.
+pub(crate) const TWO_PASS_ELIMINATED_ROWS_METRIC: &str = "two_pass_eliminated_rows";
+
+/// Pinned work-diagnostic counter name for two-pass Top-K admission attempts
+/// declined because selectivity or key-cardinality criteria were not met.
+pub(crate) const TWO_PASS_DECLINED_METRIC: &str = "two_pass_declined";
+
+/// Pinned work-diagnostic counter name for payload rows gathered after ordered
+/// Top-K row-index selection.
+pub(crate) const TOPK_PAYLOAD_ROWS_GATHERED_METRIC: &str = "topk_payload_rows_gathered";
+
+/// Pinned work-diagnostic counter name for groups locked early under unordered
+/// grouped `LIMIT` execution.
+pub(crate) const UNORDERED_LIMIT_LOCKED_GROUPS_METRIC: &str = "unordered_limit_locked_groups";
+
 /// Process-launch environment variable that opts into Oracle query work
 /// diagnostics capture.
 const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
@@ -139,11 +163,20 @@ pub(crate) fn work_diagnostics_enabled() -> bool {
 /// diagnostic counter names.
 #[inline]
 fn is_work_diagnostic_metric(name: &str) -> bool {
-    name == PREPARED_TILES_CONSUMED_METRIC
-        || name == GENERIC_DECODE_SPANS_METRIC
-        || name == CODE_DOMAIN_ROWS_METRIC
-        || name == DEFERRED_MATERIALIZATIONS_METRIC
-        || name == FULL_STRING_FALLBACK_ROWS_METRIC
+    matches!(
+        name,
+        PREPARED_TILES_CONSUMED_METRIC
+            | GENERIC_DECODE_SPANS_METRIC
+            | CODE_DOMAIN_ROWS_METRIC
+            | DEFERRED_MATERIALIZATIONS_METRIC
+            | FULL_STRING_FALLBACK_ROWS_METRIC
+            | FUSED_DISTINCT_RIDER_ROWS_METRIC
+            | TWO_PASS_ADMITTED_KEYS_METRIC
+            | TWO_PASS_ELIMINATED_ROWS_METRIC
+            | TWO_PASS_DECLINED_METRIC
+            | TOPK_PAYLOAD_ROWS_GATHERED_METRIC
+            | UNORDERED_LIMIT_LOCKED_GROUPS_METRIC
+    )
 }
 
 /// Returns `true` when an operator-qualified profile event key
@@ -187,6 +220,24 @@ struct WorkDiagnostics {
     /// Total `full_string_fallback_rows` folded from the executed physical plan,
     /// including remote stages folded once on the leader.
     full_string_fallback_rows: AtomicU64,
+    /// Total `fused_distinct_rider_rows` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    fused_distinct_rider_rows: AtomicU64,
+    /// Total `two_pass_admitted_keys` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    two_pass_admitted_keys: AtomicU64,
+    /// Total `two_pass_eliminated_rows` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    two_pass_eliminated_rows: AtomicU64,
+    /// Total `two_pass_declined` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    two_pass_declined: AtomicU64,
+    /// Total `topk_payload_rows_gathered` folded from the executed physical
+    /// plan, including remote stages folded once on the leader.
+    topk_payload_rows_gathered: AtomicU64,
+    /// Total `unordered_limit_locked_groups` folded from the executed physical
+    /// plan, including remote stages folded once on the leader.
+    unordered_limit_locked_groups: AtomicU64,
 }
 
 impl WorkDiagnostics {
@@ -200,6 +251,12 @@ impl WorkDiagnostics {
             code_domain_rows: AtomicU64::new(0),
             deferred_materializations: AtomicU64::new(0),
             full_string_fallback_rows: AtomicU64::new(0),
+            fused_distinct_rider_rows: AtomicU64::new(0),
+            two_pass_admitted_keys: AtomicU64::new(0),
+            two_pass_eliminated_rows: AtomicU64::new(0),
+            two_pass_declined: AtomicU64::new(0),
+            topk_payload_rows_gathered: AtomicU64::new(0),
+            unordered_limit_locked_groups: AtomicU64::new(0),
         }
     }
 
@@ -237,6 +294,47 @@ impl WorkDiagnostics {
             .fetch_add(amount, Ordering::Relaxed);
     }
 
+    /// Adds one executed-plan `fused_distinct_rider_rows` count.
+    #[inline]
+    fn add_fused_distinct_rider_rows(&self, amount: u64) {
+        self.fused_distinct_rider_rows
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `two_pass_admitted_keys` count.
+    #[inline]
+    fn add_two_pass_admitted_keys(&self, amount: u64) {
+        self.two_pass_admitted_keys
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `two_pass_eliminated_rows` count.
+    #[inline]
+    fn add_two_pass_eliminated_rows(&self, amount: u64) {
+        self.two_pass_eliminated_rows
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `two_pass_declined` count.
+    #[inline]
+    fn add_two_pass_declined(&self, amount: u64) {
+        self.two_pass_declined.fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `topk_payload_rows_gathered` count.
+    #[inline]
+    fn add_topk_payload_rows_gathered(&self, amount: u64) {
+        self.topk_payload_rows_gathered
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `unordered_limit_locked_groups` count.
+    #[inline]
+    fn add_unordered_limit_locked_groups(&self, amount: u64) {
+        self.unordered_limit_locked_groups
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
     /// Returns the folded `prepared_tiles_consumed` total.
     #[inline]
     fn prepared_tiles(&self) -> u64 {
@@ -265,6 +363,42 @@ impl WorkDiagnostics {
     #[inline]
     fn full_string_fallback_rows(&self) -> u64 {
         self.full_string_fallback_rows.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `fused_distinct_rider_rows` total.
+    #[inline]
+    fn fused_distinct_rider_rows(&self) -> u64 {
+        self.fused_distinct_rider_rows.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `two_pass_admitted_keys` total.
+    #[inline]
+    fn two_pass_admitted_keys(&self) -> u64 {
+        self.two_pass_admitted_keys.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `two_pass_eliminated_rows` total.
+    #[inline]
+    fn two_pass_eliminated_rows(&self) -> u64 {
+        self.two_pass_eliminated_rows.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `two_pass_declined` total.
+    #[inline]
+    fn two_pass_declined(&self) -> u64 {
+        self.two_pass_declined.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `topk_payload_rows_gathered` total.
+    #[inline]
+    fn topk_payload_rows_gathered(&self) -> u64 {
+        self.topk_payload_rows_gathered.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `unordered_limit_locked_groups` total.
+    #[inline]
+    fn unordered_limit_locked_groups(&self) -> u64 {
+        self.unordered_limit_locked_groups.load(Ordering::Relaxed)
     }
 }
 
@@ -549,9 +683,9 @@ impl QueryProfile {
 
     /// Folds one operator's metrics and then its children's.
     ///
-    /// When `work_diagnostics` is `Some`, also sums opt-in
-    /// `prepared_tiles_consumed` and `generic_decode_spans` counts across the
-    /// executed plan tree (including remote stages folded once on the leader).
+    /// When `work_diagnostics` is `Some`, also sums all 11 opt-in REQ-011
+    /// work-diagnostic counters across the executed plan tree (including
+    /// remote stages folded once on the leader).
     /// When `work_diagnostics` is `None`, omits work-diagnostic metric keys so
     /// installing an ordinary `metrics` recorder alone never emits them.
     fn fold_plan(
@@ -565,16 +699,33 @@ impl QueryProfile {
                 for metric in metrics.iter() {
                     if let MetricValue::Count { name, count } = metric.value() {
                         let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
-                        if name.as_ref() == PREPARED_TILES_CONSUMED_METRIC {
-                            diag.add_prepared_tiles(amount);
-                        } else if name.as_ref() == GENERIC_DECODE_SPANS_METRIC {
-                            diag.add_generic_decode_spans(amount);
-                        } else if name.as_ref() == CODE_DOMAIN_ROWS_METRIC {
-                            diag.add_code_domain_rows(amount);
-                        } else if name.as_ref() == DEFERRED_MATERIALIZATIONS_METRIC {
-                            diag.add_deferred_materializations(amount);
-                        } else if name.as_ref() == FULL_STRING_FALLBACK_ROWS_METRIC {
-                            diag.add_full_string_fallback_rows(amount);
+                        match name.as_ref() {
+                            PREPARED_TILES_CONSUMED_METRIC => diag.add_prepared_tiles(amount),
+                            GENERIC_DECODE_SPANS_METRIC => diag.add_generic_decode_spans(amount),
+                            CODE_DOMAIN_ROWS_METRIC => diag.add_code_domain_rows(amount),
+                            DEFERRED_MATERIALIZATIONS_METRIC => {
+                                diag.add_deferred_materializations(amount);
+                            }
+                            FULL_STRING_FALLBACK_ROWS_METRIC => {
+                                diag.add_full_string_fallback_rows(amount);
+                            }
+                            FUSED_DISTINCT_RIDER_ROWS_METRIC => {
+                                diag.add_fused_distinct_rider_rows(amount);
+                            }
+                            TWO_PASS_ADMITTED_KEYS_METRIC => {
+                                diag.add_two_pass_admitted_keys(amount);
+                            }
+                            TWO_PASS_ELIMINATED_ROWS_METRIC => {
+                                diag.add_two_pass_eliminated_rows(amount);
+                            }
+                            TWO_PASS_DECLINED_METRIC => diag.add_two_pass_declined(amount),
+                            TOPK_PAYLOAD_ROWS_GATHERED_METRIC => {
+                                diag.add_topk_payload_rows_gathered(amount);
+                            }
+                            UNORDERED_LIMIT_LOCKED_GROUPS_METRIC => {
+                                diag.add_unordered_limit_locked_groups(amount);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -589,10 +740,10 @@ impl QueryProfile {
 impl Drop for QueryProfile {
     /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`] when enabled.
     ///
-    /// When opt-in work diagnostics are active, also records the folded
-    /// `prepared_tiles_consumed` and `generic_decode_spans` totals on the
-    /// active leader `bifrost.oracle.stream` span and emits one structured
-    /// `INFO` work-diagnostics record keyed by `trace_id`.
+    /// When opt-in work diagnostics are active, also records all 11 folded
+    /// REQ-011 work-diagnostic totals on the active leader
+    /// `bifrost.oracle.stream` span and emits one structured `INFO`
+    /// work-diagnostics record keyed by `trace_id`.
     fn drop(&mut self) {
         if !self.enabled {
             return;
@@ -603,12 +754,30 @@ impl Drop for QueryProfile {
             let code_domain_rows = diag.code_domain_rows();
             let deferred_materializations = diag.deferred_materializations();
             let full_string_fallback_rows = diag.full_string_fallback_rows();
+            let fused_distinct_rider_rows = diag.fused_distinct_rider_rows();
+            let two_pass_admitted_keys = diag.two_pass_admitted_keys();
+            let two_pass_eliminated_rows = diag.two_pass_eliminated_rows();
+            let two_pass_declined = diag.two_pass_declined();
+            let topk_payload_rows_gathered = diag.topk_payload_rows_gathered();
+            let unordered_limit_locked_groups = diag.unordered_limit_locked_groups();
             let span = tracing::Span::current();
             span.record(PREPARED_TILES_CONSUMED_METRIC, prepared_tiles);
             span.record(GENERIC_DECODE_SPANS_METRIC, generic_spans);
             span.record(CODE_DOMAIN_ROWS_METRIC, code_domain_rows);
             span.record(DEFERRED_MATERIALIZATIONS_METRIC, deferred_materializations);
             span.record(FULL_STRING_FALLBACK_ROWS_METRIC, full_string_fallback_rows);
+            span.record(FUSED_DISTINCT_RIDER_ROWS_METRIC, fused_distinct_rider_rows);
+            span.record(TWO_PASS_ADMITTED_KEYS_METRIC, two_pass_admitted_keys);
+            span.record(TWO_PASS_ELIMINATED_ROWS_METRIC, two_pass_eliminated_rows);
+            span.record(TWO_PASS_DECLINED_METRIC, two_pass_declined);
+            span.record(
+                TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+                topk_payload_rows_gathered,
+            );
+            span.record(
+                UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
+                unordered_limit_locked_groups,
+            );
             let trace_id = diag
                 .trace_id
                 .as_deref()
@@ -623,6 +792,12 @@ impl Drop for QueryProfile {
                 code_domain_rows = code_domain_rows,
                 deferred_materializations = deferred_materializations,
                 full_string_fallback_rows = full_string_fallback_rows,
+                fused_distinct_rider_rows = fused_distinct_rider_rows,
+                two_pass_admitted_keys = two_pass_admitted_keys,
+                two_pass_eliminated_rows = two_pass_eliminated_rows,
+                two_pass_declined = two_pass_declined,
+                topk_payload_rows_gathered = topk_payload_rows_gathered,
+                unordered_limit_locked_groups = unordered_limit_locked_groups,
                 "Oracle query work diagnostics"
             );
         }
@@ -933,9 +1108,37 @@ mod tests {
         );
     }
 
-    /// Minimal `ExecutionPlan` emitting synthetic `prepared_tiles_consumed`,
-    /// `generic_decode_spans`, and `output_rows` counters for unit testing
-    /// [`QueryProfile::fold_root`] across multi-node trees.
+    /// Synthetic REQ-011 work-diagnostic counter values attached to one
+    /// [`SyntheticWorkPlan`] node.
+    #[derive(Debug, Default, Clone, Copy)]
+    struct SyntheticWorkCounts {
+        /// `prepared_tiles_consumed` count.
+        prepared_tiles: usize,
+        /// `generic_decode_spans` count.
+        generic_spans: usize,
+        /// `code_domain_rows` count.
+        code_domain_rows: usize,
+        /// `deferred_materializations` count.
+        deferred_materializations: usize,
+        /// `full_string_fallback_rows` count.
+        full_string_fallback_rows: usize,
+        /// `fused_distinct_rider_rows` count.
+        fused_distinct_rider_rows: usize,
+        /// `two_pass_admitted_keys` count.
+        two_pass_admitted_keys: usize,
+        /// `two_pass_eliminated_rows` count.
+        two_pass_eliminated_rows: usize,
+        /// `two_pass_declined` count.
+        two_pass_declined: usize,
+        /// `topk_payload_rows_gathered` count.
+        topk_payload_rows_gathered: usize,
+        /// `unordered_limit_locked_groups` count.
+        unordered_limit_locked_groups: usize,
+    }
+
+    /// Minimal `ExecutionPlan` emitting synthetic REQ-011 work-diagnostic
+    /// counters and `output_rows` for unit testing [`QueryProfile::fold_root`]
+    /// across multi-node trees.
     #[derive(Debug)]
     struct SyntheticWorkPlan {
         /// Plan schema (unused at runtime; this plan is never executed).
@@ -949,13 +1152,9 @@ mod tests {
     }
 
     impl SyntheticWorkPlan {
-        /// Builds a synthetic plan node with the given work-diagnostic counts
+        /// Builds a synthetic plan node with all 11 work-diagnostic counts
         /// and optional children.
-        fn new(
-            prepared_tiles: usize,
-            generic_spans: usize,
-            children: Vec<Arc<dyn ExecutionPlan>>,
-        ) -> Arc<Self> {
+        fn new(counts: SyntheticWorkCounts, children: Vec<Arc<dyn ExecutionPlan>>) -> Arc<Self> {
             use datafusion::physical_expr::EquivalenceProperties;
             use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
             use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
@@ -969,12 +1168,43 @@ mod tests {
                 Boundedness::Bounded,
             ));
             let metrics = ExecutionPlanMetricsSet::new();
-            let tiles =
-                MetricBuilder::new(&metrics).counter(super::PREPARED_TILES_CONSUMED_METRIC, 0);
-            tiles.add(prepared_tiles);
-            let generic =
-                MetricBuilder::new(&metrics).counter(super::GENERIC_DECODE_SPANS_METRIC, 0);
-            generic.add(generic_spans);
+            for (name, value) in [
+                (super::PREPARED_TILES_CONSUMED_METRIC, counts.prepared_tiles),
+                (super::GENERIC_DECODE_SPANS_METRIC, counts.generic_spans),
+                (super::CODE_DOMAIN_ROWS_METRIC, counts.code_domain_rows),
+                (
+                    super::DEFERRED_MATERIALIZATIONS_METRIC,
+                    counts.deferred_materializations,
+                ),
+                (
+                    super::FULL_STRING_FALLBACK_ROWS_METRIC,
+                    counts.full_string_fallback_rows,
+                ),
+                (
+                    super::FUSED_DISTINCT_RIDER_ROWS_METRIC,
+                    counts.fused_distinct_rider_rows,
+                ),
+                (
+                    super::TWO_PASS_ADMITTED_KEYS_METRIC,
+                    counts.two_pass_admitted_keys,
+                ),
+                (
+                    super::TWO_PASS_ELIMINATED_ROWS_METRIC,
+                    counts.two_pass_eliminated_rows,
+                ),
+                (super::TWO_PASS_DECLINED_METRIC, counts.two_pass_declined),
+                (
+                    super::TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+                    counts.topk_payload_rows_gathered,
+                ),
+                (
+                    super::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
+                    counts.unordered_limit_locked_groups,
+                ),
+            ] {
+                let counter = MetricBuilder::new(&metrics).counter(name, 0);
+                counter.add(value);
+            }
             let rows = MetricBuilder::new(&metrics).output_rows(0);
             rows.add(1);
             Arc::new(Self {
@@ -1050,8 +1280,8 @@ mod tests {
 
     /// Installing an ordinary `metrics` recorder without
     /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` allocates no work-diagnostic state and
-    /// suppresses `prepared_tiles_consumed` and `generic_decode_spans` counters
-    /// while still emitting normal `QueryProfile` metrics.
+    /// suppresses all 11 REQ-011 work-diagnostic counters while still emitting
+    /// normal `QueryProfile` metrics.
     ///
     /// # Panics
     ///
@@ -1064,7 +1294,22 @@ mod tests {
             !super::work_diagnostics_enabled(),
             "unit test expects WYRD_ORACLE_WORK_DIAGNOSTICS != 1"
         );
-        let plan = SyntheticWorkPlan::new(3, 2, Vec::new());
+        let plan = SyntheticWorkPlan::new(
+            SyntheticWorkCounts {
+                prepared_tiles: 3,
+                generic_spans: 2,
+                code_domain_rows: 11,
+                deferred_materializations: 4,
+                full_string_fallback_rows: 5,
+                fused_distinct_rider_rows: 6,
+                two_pass_admitted_keys: 7,
+                two_pass_eliminated_rows: 8,
+                two_pass_declined: 1,
+                topk_payload_rows_gathered: 9,
+                unordered_limit_locked_groups: 10,
+            },
+            Vec::new(),
+        );
         let (recorder, counts) = RecordingMetrics::new();
         metrics::with_local_recorder(&recorder, || {
             let profile = QueryProfile::new_if_enabled()
@@ -1086,28 +1331,69 @@ mod tests {
             Some(1),
             "ordinary operator metrics must still emit: {emitted:?}"
         );
+        let all_work_metrics = [
+            super::PREPARED_TILES_CONSUMED_METRIC,
+            super::GENERIC_DECODE_SPANS_METRIC,
+            super::CODE_DOMAIN_ROWS_METRIC,
+            super::DEFERRED_MATERIALIZATIONS_METRIC,
+            super::FULL_STRING_FALLBACK_ROWS_METRIC,
+            super::FUSED_DISTINCT_RIDER_ROWS_METRIC,
+            super::TWO_PASS_ADMITTED_KEYS_METRIC,
+            super::TWO_PASS_ELIMINATED_ROWS_METRIC,
+            super::TWO_PASS_DECLINED_METRIC,
+            super::TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+            super::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
+        ];
         assert!(
-            !emitted.keys().any(|k| {
-                k.contains(super::PREPARED_TILES_CONSUMED_METRIC)
-                    || k.contains(super::GENERIC_DECODE_SPANS_METRIC)
-            }),
+            !emitted
+                .keys()
+                .any(|k| all_work_metrics.iter().any(|metric| k.contains(metric))),
             "work-diagnostic counters must not emit without explicit opt-in: {emitted:?}"
         );
     }
 
-    /// Enabled work diagnostics fold `prepared_tiles_consumed` and
-    /// `generic_decode_spans` across a multi-node tree once without
-    /// double-counting, emit them as profile counters, and record them on the
-    /// active leader span.
+    /// Enabled work diagnostics fold all 11 REQ-011 counters across a
+    /// multi-node tree once without double-counting, emit them as profile
+    /// counters, and record them on the active leader span.
     ///
     /// # Panics
     ///
     /// Panics if folded totals or emitted counters disagree with the plan tree.
     #[test]
     fn enabled_work_diagnostics_folds_tree_once_and_emits_counts() {
-        let leaf_a: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(2, 0, Vec::new());
-        let leaf_b: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(5, 1, Vec::new());
-        let root = SyntheticWorkPlan::new(0, 0, vec![leaf_a, leaf_b]);
+        let leaf_a: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(
+            SyntheticWorkCounts {
+                prepared_tiles: 2,
+                generic_spans: 0,
+                code_domain_rows: 100,
+                deferred_materializations: 3,
+                full_string_fallback_rows: 4,
+                fused_distinct_rider_rows: 12,
+                two_pass_admitted_keys: 5,
+                two_pass_eliminated_rows: 40,
+                two_pass_declined: 0,
+                topk_payload_rows_gathered: 2,
+                unordered_limit_locked_groups: 6,
+            },
+            Vec::new(),
+        );
+        let leaf_b: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(
+            SyntheticWorkCounts {
+                prepared_tiles: 5,
+                generic_spans: 1,
+                code_domain_rows: 250,
+                deferred_materializations: 7,
+                full_string_fallback_rows: 2,
+                fused_distinct_rider_rows: 18,
+                two_pass_admitted_keys: 9,
+                two_pass_eliminated_rows: 60,
+                two_pass_declined: 1,
+                topk_payload_rows_gathered: 3,
+                unordered_limit_locked_groups: 4,
+            },
+            Vec::new(),
+        );
+        let root = SyntheticWorkPlan::new(SyntheticWorkCounts::default(), vec![leaf_a, leaf_b]);
 
         let (recorder, counts) = RecordingMetrics::new();
         metrics::with_local_recorder(&recorder, || {
@@ -1115,6 +1401,15 @@ mod tests {
                 "bifrost.oracle.stream",
                 prepared_tiles_consumed = tracing::field::Empty,
                 generic_decode_spans = tracing::field::Empty,
+                code_domain_rows = tracing::field::Empty,
+                deferred_materializations = tracing::field::Empty,
+                full_string_fallback_rows = tracing::field::Empty,
+                fused_distinct_rider_rows = tracing::field::Empty,
+                two_pass_admitted_keys = tracing::field::Empty,
+                two_pass_eliminated_rows = tracing::field::Empty,
+                two_pass_declined = tracing::field::Empty,
+                topk_payload_rows_gathered = tracing::field::Empty,
+                unordered_limit_locked_groups = tracing::field::Empty,
             );
             let _entered = span.enter();
             let profile = QueryProfile::with_options(true, true);
@@ -1125,26 +1420,39 @@ mod tests {
                 .expect("work diagnostics allocated when enabled");
             assert_eq!(diag.prepared_tiles(), 7);
             assert_eq!(diag.generic_spans(), 1);
+            assert_eq!(diag.code_domain_rows(), 350);
+            assert_eq!(diag.deferred_materializations(), 10);
+            assert_eq!(diag.full_string_fallback_rows(), 6);
+            assert_eq!(diag.fused_distinct_rider_rows(), 30);
+            assert_eq!(diag.two_pass_admitted_keys(), 14);
+            assert_eq!(diag.two_pass_eliminated_rows(), 100);
+            assert_eq!(diag.two_pass_declined(), 1);
+            assert_eq!(diag.topk_payload_rows_gathered(), 5);
+            assert_eq!(diag.unordered_limit_locked_groups(), 10);
             drop(profile);
         });
 
         let emitted = counts.lock().expect("counts lock");
         assert_eq!(emitted.get("oracle_query_profiles_total").copied(), Some(1));
-        assert_eq!(
-            emitted
-                .get("oracle_query_profile_count_total[event=SyntheticWorkPlan.prepared_tiles_consumed]")
-                .copied(),
-            Some(7),
-            "prepared_tiles_consumed must be summed across children once: {emitted:?}"
-        );
-        assert_eq!(
-            emitted
-                .get(
-                    "oracle_query_profile_count_total[event=SyntheticWorkPlan.generic_decode_spans]"
-                )
-                .copied(),
-            Some(1),
-            "generic_decode_spans must be summed across children once: {emitted:?}"
-        );
+        for (metric, expected) in [
+            (super::PREPARED_TILES_CONSUMED_METRIC, 7),
+            (super::GENERIC_DECODE_SPANS_METRIC, 1),
+            (super::CODE_DOMAIN_ROWS_METRIC, 350),
+            (super::DEFERRED_MATERIALIZATIONS_METRIC, 10),
+            (super::FULL_STRING_FALLBACK_ROWS_METRIC, 6),
+            (super::FUSED_DISTINCT_RIDER_ROWS_METRIC, 30),
+            (super::TWO_PASS_ADMITTED_KEYS_METRIC, 14),
+            (super::TWO_PASS_ELIMINATED_ROWS_METRIC, 100),
+            (super::TWO_PASS_DECLINED_METRIC, 1),
+            (super::TOPK_PAYLOAD_ROWS_GATHERED_METRIC, 5),
+            (super::UNORDERED_LIMIT_LOCKED_GROUPS_METRIC, 10),
+        ] {
+            let key = format!("oracle_query_profile_count_total[event=SyntheticWorkPlan.{metric}]");
+            assert_eq!(
+                emitted.get(&key).copied(),
+                Some(expected),
+                "{metric} must be summed across children once: {emitted:?}"
+            );
+        }
     }
 }

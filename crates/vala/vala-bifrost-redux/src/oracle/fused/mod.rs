@@ -15,7 +15,7 @@ pub(crate) mod scan;
 pub(crate) mod spec;
 
 pub(crate) use self::aggregate_exec::FusedScalarAggregateExec;
-pub(crate) use self::planner::fuse_vortex_plans;
+pub(crate) use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
 
 /// Pinned DataFusion `MetricValue::Count` name for `<=1,024`-value prepared
 /// tiles consumed by `oracle/fused/` execution when work diagnostics are
@@ -32,7 +32,8 @@ pub(crate) const GENERIC_DECODE_SPANS_METRIC: &str = "generic_decode_spans";
 ///
 /// Ordinary `metrics` recorders or `DEBUG` tracing alone must leave this off
 /// so steady-state execution allocates zero diagnostic counter state.
+#[inline]
 #[must_use]
 pub(crate) fn work_diagnostics_enabled() -> bool {
-    std::env::var_os("WYRD_ORACLE_WORK_DIAGNOSTICS").is_some_and(|v| v == "1")
+    super::profile::work_diagnostics_enabled()
 }

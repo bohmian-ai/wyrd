@@ -1220,7 +1220,7 @@ impl WorkerPlanRewriteHandler for TenantWarehouseReads {
         event: WorkerPlanRewriteEvent,
     ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
         let bound = self.bind(event.plan)?;
-        let fused = super::fused::fuse_vortex_plans(bound);
+        let fused = super::fused::fuse_worker_vortex_plans(bound);
         Ok(WorkerPlanRewriteEventResponse::new(fused))
     }
 }

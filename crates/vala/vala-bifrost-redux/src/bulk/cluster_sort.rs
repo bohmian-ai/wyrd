@@ -43,7 +43,7 @@ use arrow::ipc::CompressionType;
 use arrow::ipc::reader::FileReader as IpcFileReader;
 use arrow::ipc::writer::{FileWriter as IpcFileWriter, IpcWriteOptions};
 use arrow::row::{OwnedRow, RowConverter, SortField};
-use datafusion::execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 
 use super::BulkIngestError;
 use super::ipc::{
@@ -59,6 +59,38 @@ pub(crate) const DEFAULT_SORT_BUFFER_BYTES: usize = 256 << 20;
 /// Default memory budget governing concurrent resident `8,192`-row blocks during
 /// interval-depth residency planning and k-way merge (`512 MiB`).
 pub(crate) const DEFAULT_MERGE_RESIDENCY_BYTES: usize = 512 << 20;
+
+/// Returns the core-scaled maximum number of concurrent background spill
+/// workers owned by one [`PartitionSortBuffer`] (`(cores / 4).max(2)`).
+#[must_use]
+fn max_inflight_spill_workers() -> usize {
+    let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    (cores / 4).max(2)
+}
+
+/// Computes `(max_buffer_bytes, merge_residency_bytes)` scaled proportionally
+/// from `memory_pool.memory_limit()`.
+///
+/// For finite pools, scales `max_buffer_bytes` to
+/// `(limit / 16).max(DEFAULT_SORT_BUFFER_BYTES.min(limit))` and
+/// `merge_residency_bytes` to
+/// `(limit / 4).max(DEFAULT_MERGE_RESIDENCY_BYTES.min(limit))` with no
+/// arbitrary upper ceiling so large pods scale proportionally while tight test
+/// pools never receive budgets exceeding `limit`. For infinite or unknown
+/// pools, returns `(DEFAULT_SORT_BUFFER_BYTES, DEFAULT_MERGE_RESIDENCY_BYTES)`.
+#[must_use]
+pub(crate) fn scaled_sort_budgets(memory_pool: &Arc<dyn MemoryPool>) -> (usize, usize) {
+    match memory_pool.memory_limit() {
+        MemoryLimit::Finite(limit) => {
+            let max_buffer_bytes = (limit / 16).max(DEFAULT_SORT_BUFFER_BYTES.min(limit));
+            let merge_residency_bytes = (limit / 4).max(DEFAULT_MERGE_RESIDENCY_BYTES.min(limit));
+            (max_buffer_bytes, merge_residency_bytes)
+        }
+        MemoryLimit::Infinite | MemoryLimit::Unknown => {
+            (DEFAULT_SORT_BUFFER_BYTES, DEFAULT_MERGE_RESIDENCY_BYTES)
+        }
+    }
+}
 
 /// Granule-aligned block size (`8,192` rows) for on-demand block decode in
 /// spilled sorted runs.
@@ -712,6 +744,36 @@ pub(crate) struct ResidencyPlan {
     pub(crate) shards: Vec<KeyRangeShard>,
 }
 
+/// Computes the exact maximum number of simultaneously overlapping runs at any
+/// key across `runs` via a sweep-line over `[min_key, max_key]` intervals.
+///
+/// Touching endpoints (`run_a.max_key == run_b.min_key`) count as overlap
+/// because equal keys must be merged together to preserve strict disjointness.
+#[must_use]
+fn interval_overlap_depth(runs: &[Arc<SpilledBlockRun>]) -> usize {
+    if runs.is_empty() {
+        return 0;
+    }
+    let mut events: Vec<(&OwnedRow, u8)> = Vec::with_capacity(runs.len() * 2);
+    for run in runs {
+        events.push((run.min_key.as_owned_row(), 0));
+        events.push((run.max_key.as_owned_row(), 1));
+    }
+    events.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut depth = 0_usize;
+    let mut max_interval_depth = 0_usize;
+    for (_, kind) in events {
+        if kind == 0 {
+            depth += 1;
+            max_interval_depth = max_interval_depth.max(depth);
+        } else {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    max_interval_depth
+}
+
 impl ResidencyPlan {
     /// Computes the exact interval overlap depth, memory-bounded per-worker
     /// fan-in, and strictly disjoint key-range shards from the key-only
@@ -735,14 +797,10 @@ impl ResidencyPlan {
             };
         }
 
-        // Sweep-line over run [min_key, max_key] intervals. Order Start (0)
-        // before End (1) on equal keys so touching endpoints count as overlap.
-        let mut events: Vec<(&OwnedRow, u8)> = Vec::with_capacity(runs.len() * 2);
+        let max_interval_depth = interval_overlap_depth(runs);
         let mut max_cursor_bytes = 1_usize;
         let mut max_block_bytes = 1_usize;
         for run in runs {
-            events.push((run.min_key.as_owned_row(), 0));
-            events.push((run.max_key.as_owned_row(), 1));
             max_block_bytes = max_block_bytes.max(run.max_block_bytes);
             max_cursor_bytes =
                 max_cursor_bytes.max(run.reader_init_bytes.saturating_add(run.max_block_bytes));
@@ -750,18 +808,6 @@ impl ResidencyPlan {
         // Account for one merge emit output workspace per worker alongside
         // active run cursors (payloads + keys + reader init).
         let per_worker_emit_bytes = max_block_bytes;
-        events.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-
-        let mut depth = 0_usize;
-        let mut max_interval_depth = 0_usize;
-        for (_, kind) in events {
-            if kind == 0 {
-                depth += 1;
-                max_interval_depth = max_interval_depth.max(depth);
-            } else {
-                depth = depth.saturating_sub(1);
-            }
-        }
 
         let mut samples: Vec<(&OwnedRow, u64)> = Vec::new();
         let mut total_rows = 0_u64;
@@ -879,6 +925,11 @@ pub(crate) enum PartitionFinishPlan {
     },
 }
 
+/// Background join handle for one in-flight spill worker owned by
+/// [`PartitionSortBuffer`].
+type SpillWorkerHandle =
+    std::thread::JoinHandle<Result<Option<Arc<SpilledBlockRun>>, BulkIngestError>>;
+
 /// Per-partition strictly disjoint sort coordinator supporting both `O(N)`
 /// already-sorted verification and interval-depth memory-bounded on-demand
 /// `8,192`-row block-decode parallel k-way merge.
@@ -906,11 +957,18 @@ pub(crate) struct PartitionSortBuffer {
     window_last_key: Option<ReservedKey>,
     /// Whether any cross-batch inversion was observed inside `buffered`.
     window_had_inversion: bool,
+    /// Shared cancellation flag signalling in-flight background spill workers to
+    /// abort promptly on error, cancellation, or drop.
+    spill_cancel: Arc<AtomicBool>,
+    /// Bounded queue of in-flight background spill workers
+    /// (`<= max_inflight_spill_workers()`).
+    inflight_spills: Vec<SpillWorkerHandle>,
 }
 
 impl PartitionSortBuffer {
-    /// Creates a new [`PartitionSortBuffer`] with `max_buffer_bytes` run cap
-    /// backed by `memory_pool`.
+    /// Creates a new [`PartitionSortBuffer`] with explicit `max_buffer_bytes`
+    /// run cap and default merge residency budget backed by `memory_pool`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn new(
         spec: SortKeySpec,
@@ -929,6 +987,36 @@ impl PartitionSortBuffer {
             spilled_runs: Vec::new(),
             window_last_key: None,
             window_had_inversion: false,
+            spill_cancel: Arc::new(AtomicBool::new(false)),
+            inflight_spills: Vec::new(),
+        }
+    }
+
+    /// Creates a new [`PartitionSortBuffer`] whose run-buffer and merge
+    /// residency budgets scale from `memory_pool.memory_limit()` via
+    /// [`scaled_sort_budgets`] and whose background spill workers observe
+    /// `spill_cancel`.
+    #[must_use]
+    pub(crate) fn for_memory_pool(
+        spec: SortKeySpec,
+        schema: SchemaRef,
+        memory_pool: Arc<dyn MemoryPool>,
+        spill_cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let (max_buffer_bytes, merge_residency_bytes) = scaled_sort_budgets(&memory_pool);
+        Self {
+            spec,
+            schema,
+            memory_pool,
+            max_buffer_bytes: max_buffer_bytes.max(1),
+            merge_residency_bytes,
+            buffered: Vec::new(),
+            buffered_bytes: 0,
+            spilled_runs: Vec::new(),
+            window_last_key: None,
+            window_had_inversion: false,
+            spill_cancel,
+            inflight_spills: Vec::new(),
         }
     }
 
@@ -940,35 +1028,210 @@ impl PartitionSortBuffer {
         self
     }
 
+    /// Reaps any already-completed background spill workers without blocking.
+    ///
+    /// If any completed worker failed or panicked, cancels and joins every
+    /// remaining in-flight spill worker before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the failed worker's [`BulkIngestError`] or returns
+    /// [`BulkIngestError::Internal`] if a spill worker panicked.
+    fn collect_finished_spills(&mut self) -> Result<(), BulkIngestError> {
+        let mut idx = 0_usize;
+        while idx < self.inflight_spills.len() {
+            if self.inflight_spills[idx].is_finished() {
+                let handle = self.inflight_spills.remove(idx);
+                self.harvest_spill_handle(handle)?;
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Joins the oldest in-flight background spill worker and appends its
+    /// [`SpilledBlockRun`] to `self.spilled_runs`.
+    ///
+    /// On error or panic, cancels and joins all remaining sibling spill workers
+    /// before returning so no background worker outlives teardown.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the worker's [`BulkIngestError`] or returns
+    /// [`BulkIngestError::Internal`] if the worker thread panicked.
+    fn join_oldest_spill(&mut self) -> Result<(), BulkIngestError> {
+        if self.inflight_spills.is_empty() {
+            return Ok(());
+        }
+        let handle = self.inflight_spills.remove(0);
+        self.harvest_spill_handle(handle)
+    }
+
+    /// Joins one removed [`SpillWorkerHandle`], cancelling and joining all
+    /// remaining sibling spill workers on error or panic.
+    fn harvest_spill_handle(&mut self, handle: SpillWorkerHandle) -> Result<(), BulkIngestError> {
+        match handle.join() {
+            Ok(Ok(Some(run))) => {
+                self.spilled_runs.push(run);
+                Ok(())
+            }
+            Ok(Ok(None)) => Ok(()),
+            Ok(Err(error)) => {
+                self.cancel_and_join_all_spills();
+                Err(error)
+            }
+            Err(_) => {
+                self.cancel_and_join_all_spills();
+                Err(BulkIngestError::Internal {
+                    detail: "background spill worker thread panicked".to_owned(),
+                })
+            }
+        }
+    }
+
+    /// Signals cancellation and joins every remaining in-flight background
+    /// spill worker.
+    fn cancel_and_join_all_spills(&mut self) {
+        self.spill_cancel.store(true, AtomicOrdering::Release);
+        for handle in self.inflight_spills.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    /// Joins all in-flight background spill workers, aborting and settling
+    /// every worker promptly if `cancel` is signalled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled, or
+    /// propagates any background spill worker error.
+    fn drain_all_spills(&mut self, cancel: &AtomicBool) -> Result<(), BulkIngestError> {
+        while !self.inflight_spills.is_empty() {
+            if cancel.load(AtomicOrdering::Acquire) {
+                self.cancel_and_join_all_spills();
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            self.join_oldest_spill()?;
+        }
+        Ok(())
+    }
+
+    /// Dispatches `self.buffered` to a core-scaled background spill worker
+    /// thread (`<= max_inflight_spill_workers()` in flight) so LZ4 compression
+    /// and disk writes overlap with incoming batch conformance and sorting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::ShuttingDown`] when cancellation is active,
+    /// propagates errors from completed background spill workers, or returns
+    /// [`BulkIngestError::Internal`] if cloning `RowConverter` or spawning the
+    /// spill thread fails.
+    fn spawn_background_spill(&mut self) -> Result<(), BulkIngestError> {
+        if self.buffered.is_empty() {
+            return Ok(());
+        }
+        self.collect_finished_spills()?;
+        let max_workers = max_inflight_spill_workers();
+        while self.inflight_spills.len() >= max_workers {
+            self.join_oldest_spill()?;
+        }
+        if self.spill_cancel.load(AtomicOrdering::Acquire) {
+            self.cancel_and_join_all_spills();
+            return Err(BulkIngestError::ShuttingDown);
+        }
+
+        let batches = std::mem::take(&mut self.buffered);
+        let had_inv = self.window_had_inversion;
+        self.buffered_bytes = 0;
+        self.window_last_key = None;
+        self.window_had_inversion = false;
+
+        let worker_spec = self.spec.clone_for_worker()?;
+        let schema = Arc::clone(&self.schema);
+        let memory_pool = Arc::clone(&self.memory_pool);
+        let cancel = Arc::clone(&self.spill_cancel);
+        let handle = std::thread::Builder::new()
+            .name("bifrost-bulk-spill".to_owned())
+            .spawn(move || {
+                spill_batches_to_run(
+                    &worker_spec,
+                    &schema,
+                    &memory_pool,
+                    batches,
+                    had_inv,
+                    &cancel,
+                )
+            })
+            .map_err(|error| BulkIngestError::Internal {
+                detail: format!("spawn background spill worker thread: {error}"),
+            })?;
+        self.inflight_spills.push(handle);
+        Ok(())
+    }
+
     /// Feeds one non-empty conformed [`ReservedBatch`], transferring ownership
     /// of its [`MemoryReservation`] into the sort buffer, verifying local order
-    /// in `O(N)`, and spilling an `8,192`-row block-indexed run whenever
-    /// `buffered_bytes` reaches `max_buffer_bytes`.
+    /// in `O(N)`, and dispatching an `8,192`-row block-indexed spill run
+    /// whenever `buffered_bytes` reaches `max_buffer_bytes`.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::CapacityExceeded`] when sort workspace or
-    /// output reservations fail, or [`BulkIngestError::Internal`] on sort or
-    /// spill failure.
+    /// output reservations fail, [`BulkIngestError::ShuttingDown`] on
+    /// cancellation, or [`BulkIngestError::Internal`] on sort or spill failure.
     pub(crate) fn push(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
-        let Some((locally_sorted, mut first_key, mut last_key)) = self
-            .spec
-            .inspect_batch_order_reserved(&reserved.batch, &self.memory_pool)?
-        else {
+        self.collect_finished_spills()?;
+        let order = loop {
+            match self
+                .spec
+                .inspect_batch_order_reserved(&reserved.batch, &self.memory_pool)
+            {
+                Ok(order) => break order,
+                Err(BulkIngestError::CapacityExceeded { .. })
+                    if !self.inflight_spills.is_empty() =>
+                {
+                    self.join_oldest_spill()?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let Some((locally_sorted, mut first_key, mut last_key)) = order else {
             return Ok(());
         };
         let sorted_reserved = if locally_sorted {
             reserved
         } else {
-            let sorted = self
-                .spec
-                .sort_batch_reserved(&reserved.batch, &self.memory_pool)?;
+            let sorted = loop {
+                match self
+                    .spec
+                    .sort_batch_reserved(&reserved.batch, &self.memory_pool)
+                {
+                    Ok(sorted) => break sorted,
+                    Err(BulkIngestError::CapacityExceeded { .. })
+                        if !self.inflight_spills.is_empty() =>
+                    {
+                        self.join_oldest_spill()?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             // Input batch is no longer needed; release its reservation now.
             drop(reserved);
-            if let Some((_, f, l)) = self
-                .spec
-                .inspect_batch_order_reserved(&sorted.batch, &self.memory_pool)?
-            {
+            if let Some((_, f, l)) = loop {
+                match self
+                    .spec
+                    .inspect_batch_order_reserved(&sorted.batch, &self.memory_pool)
+                {
+                    Ok(order) => break order,
+                    Err(BulkIngestError::CapacityExceeded { .. })
+                        if !self.inflight_spills.is_empty() =>
+                    {
+                        self.join_oldest_spill()?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } {
                 first_key = f;
                 last_key = l;
             }
@@ -993,7 +1256,7 @@ impl PartitionSortBuffer {
         self.buffered_bytes = self.buffered_bytes.saturating_add(batch_bytes);
 
         if self.buffered_bytes >= self.max_buffer_bytes {
-            self.spill_buffered_run()?;
+            self.spawn_background_spill()?;
         }
         Ok(())
     }
@@ -1013,17 +1276,22 @@ impl PartitionSortBuffer {
         max_shards: usize,
         cancel: &AtomicBool,
     ) -> Result<PartitionFinishPlan, BulkIngestError> {
+        if cancel.load(AtomicOrdering::Acquire) {
+            self.cancel_and_join_all_spills();
+            return Err(BulkIngestError::ShuttingDown);
+        }
+
         // Small-load in-memory fast path: zero disk spill.
-        if self.spilled_runs.is_empty() {
+        if self.spilled_runs.is_empty() && self.inflight_spills.is_empty() {
             if self.buffered.is_empty() {
                 return Ok(PartitionFinishPlan::Direct {
-                    spec: self.spec,
+                    spec: self.spec.clone_for_worker()?,
                     batches: Vec::new(),
                 });
             }
             if !self.window_had_inversion {
                 return Ok(PartitionFinishPlan::Direct {
-                    spec: self.spec,
+                    spec: self.spec.clone_for_worker()?,
                     batches: std::mem::take(&mut self.buffered),
                 });
             }
@@ -1035,14 +1303,18 @@ impl PartitionSortBuffer {
                 .sort_batch_reserved(&combined.batch, &self.memory_pool)?;
             drop(combined);
             return Ok(PartitionFinishPlan::Direct {
-                spec: self.spec,
+                spec: self.spec.clone_for_worker()?,
                 batches: vec![sorted],
             });
         }
 
-        if !self.buffered.is_empty() {
-            self.spill_buffered_run()?;
+        if !self.buffered.is_empty()
+            && let Err(error) = self.spill_buffered_run_cancellable(cancel)
+        {
+            self.cancel_and_join_all_spills();
+            return Err(error);
         }
+        self.drain_all_spills(cancel)?;
 
         // Compute interval-depth residency plan and verify the budget can hold
         // the minimum required concurrent cursors before reducing or merging.
@@ -1060,7 +1332,19 @@ impl PartitionSortBuffer {
             if cancel.load(AtomicOrdering::Acquire) {
                 return Err(BulkIngestError::ShuttingDown);
             }
-            self.reduce_spilled_runs(plan.max_fan_in, cancel)?;
+            let reduction_plan =
+                ResidencyPlan::compute(&self.spilled_runs, self.merge_residency_bytes, 1);
+            if reduction_plan.max_fan_in < 2 {
+                return Err(BulkIngestError::CapacityExceeded {
+                    detail: format!(
+                        "merge residency budget ({} bytes) cannot fit sequential reduction cursors (depth={}, reduction_fan_in={})",
+                        self.merge_residency_bytes,
+                        plan.max_interval_depth,
+                        reduction_plan.max_fan_in
+                    ),
+                });
+            }
+            self.reduce_spilled_runs(plan.max_fan_in, reduction_plan.max_fan_in, cancel)?;
             plan =
                 ResidencyPlan::compute(&self.spilled_runs, self.merge_residency_bytes, max_shards);
             if plan.max_fan_in == 0 || (plan.max_interval_depth > 1 && plan.max_fan_in < 2) {
@@ -1074,20 +1358,31 @@ impl PartitionSortBuffer {
         }
 
         Ok(PartitionFinishPlan::ParallelDisjoint {
-            spec: self.spec,
-            schema: self.schema,
-            runs: self.spilled_runs,
+            spec: self.spec.clone_for_worker()?,
+            schema: Arc::clone(&self.schema),
+            runs: std::mem::take(&mut self.spilled_runs),
             shards: plan.shards,
         })
     }
 
-    /// Spills `self.buffered` to one `8,192`-row block-indexed Arrow IPC run
-    /// and releases all buffered batch reservations on completion.
+    /// Synchronously spills `self.buffered` to one `8,192`-row block-indexed
+    /// Arrow IPC run and releases all buffered batch reservations on completion.
     ///
     /// On the `O(N)` verify-only fast path (`!self.window_had_inversion`),
     /// skips `concat_batches` and `lexsort_to_indices` completely and writes
     /// blocks directly from the already-monotonic batches.
+    #[cfg(test)]
     fn spill_buffered_run(&mut self) -> Result<(), BulkIngestError> {
+        let cancel = AtomicBool::new(false);
+        self.spill_buffered_run_cancellable(&cancel)
+    }
+
+    /// Synchronously spills `self.buffered` to one `8,192`-row block-indexed
+    /// Arrow IPC run while polling `cancel` between blocks.
+    fn spill_buffered_run_cancellable(
+        &mut self,
+        cancel: &AtomicBool,
+    ) -> Result<(), BulkIngestError> {
         if self.buffered.is_empty() {
             return Ok(());
         }
@@ -1097,49 +1392,22 @@ impl PartitionSortBuffer {
         self.window_last_key = None;
         self.window_had_inversion = false;
 
-        if !had_inv {
-            let run = write_block_indexed_run(
-                &self.spec,
-                &self.schema,
-                &self.memory_pool,
-                |write_block| {
-                    for reserved in &batches {
-                        let batch = &reserved.batch;
-                        let total_rows = batch.num_rows();
-                        let total_bytes = batch_buffer_bytes(batch);
-                        let mut offset = 0;
-                        while offset < total_rows {
-                            let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
-                            let est_bytes = total_bytes
-                                .saturating_mul(len)
-                                .div_ceil(total_rows.max(1))
-                                .max(1);
-                            write_block(batch.slice(offset, len), est_bytes)?;
-                            offset += len;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-            drop(batches);
-            if let Some(run) = run {
-                self.spilled_runs.push(Arc::new(run));
-            }
-            return Ok(());
+        if let Some(run) = spill_batches_to_run(
+            &self.spec,
+            &self.schema,
+            &self.memory_pool,
+            batches,
+            had_inv,
+            cancel,
+        )? {
+            self.spilled_runs.push(run);
         }
-
-        let combined = concat_reserved_batches(&self.schema, batches, &self.memory_pool)?;
-        let sorted = self
-            .spec
-            .sort_batch_reserved(&combined.batch, &self.memory_pool)?;
-        drop(combined);
-        let spill_res = self.spill_sorted_batch(&sorted.batch);
-        drop(sorted);
-        spill_res
+        Ok(())
     }
 
     /// Writes an already-sorted `sorted` batch as `8,192`-row Arrow IPC blocks
     /// with a key-only [`BlockKeyRange`] index.
+    #[cfg(test)]
     fn spill_sorted_batch(&mut self, sorted: &RecordBatch) -> Result<(), BulkIngestError> {
         if sorted.num_rows() == 0 {
             return Ok(());
@@ -1166,64 +1434,207 @@ impl PartitionSortBuffer {
         Ok(())
     }
 
-    /// Merges groups of at most `max_fan_in` spilled runs into new `8,192`-row
-    /// block-indexed runs so interval overlap depth stays within memory budget.
+    /// Reduces only overlapping interval components whose overlap depth exceeds
+    /// `target_max_fan_in`, merging chunks of up to `reduction_fan_in` runs
+    /// sequentially and dropping each consumed input chunk immediately after
+    /// writing its merged run.
+    ///
+    /// Disjoint runs and connected components whose overlap depth is already
+    /// `<= target_max_fan_in` are carried forward untouched with zero disk I/O.
     fn reduce_spilled_runs(
         &mut self,
-        max_fan_in: usize,
+        target_max_fan_in: usize,
+        reduction_fan_in: usize,
         cancel: &AtomicBool,
     ) -> Result<(), BulkIngestError> {
-        let fan_in = max_fan_in;
-        let old_runs = std::mem::take(&mut self.spilled_runs);
-        let mut next_runs = Vec::with_capacity(old_runs.len().div_ceil(fan_in));
+        let mut old_runs = std::mem::take(&mut self.spilled_runs);
+        old_runs.sort_unstable_by(|a, b| {
+            a.min_key
+                .cmp(&b.min_key)
+                .then_with(|| a.max_key.cmp(&b.max_key))
+        });
+
+        // Partition sorted runs into connected interval components (touching
+        // endpoints count as overlap, matching `interval_overlap_depth`).
+        let mut components: Vec<Vec<Arc<SpilledBlockRun>>> = Vec::new();
+        for run in old_runs {
+            let overlaps_prev =
+                components
+                    .last()
+                    .is_some_and(|comp: &Vec<Arc<SpilledBlockRun>>| {
+                        comp.iter().any(|existing| run.min_key <= existing.max_key)
+                    });
+            if overlaps_prev {
+                components
+                    .last_mut()
+                    .expect("non-empty components")
+                    .push(run);
+            } else {
+                components.push(vec![run]);
+            }
+        }
+
+        let mut next_runs = Vec::with_capacity(components.len());
         let full_range = KeyRangeShard { lo: None, hi: None };
 
-        for chunk in old_runs.chunks(fan_in) {
+        for mut component in components {
             if cancel.load(AtomicOrdering::Acquire) {
                 return Err(BulkIngestError::ShuttingDown);
             }
-            if chunk.len() == 1 {
-                next_runs.push(Arc::clone(&chunk[0]));
+            if component.len() <= target_max_fan_in
+                || interval_overlap_depth(&component) <= target_max_fan_in
+            {
+                next_runs.extend(component);
                 continue;
             }
-            let merged = write_block_indexed_run(
-                &self.spec,
-                &self.schema,
-                &self.memory_pool,
-                |write_block| {
-                    merge_key_range(
-                        chunk,
-                        &full_range,
-                        &self.spec,
-                        &self.schema,
-                        &self.memory_pool,
-                        cancel,
-                        |reserved| {
-                            let batch = &reserved.batch;
-                            let total_rows = batch.num_rows();
-                            let total_bytes = batch_buffer_bytes(batch);
-                            let mut offset = 0;
-                            while offset < total_rows {
-                                let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
-                                let est_bytes = total_bytes
-                                    .saturating_mul(len)
-                                    .div_ceil(total_rows.max(1))
-                                    .max(1);
-                                write_block(batch.slice(offset, len), est_bytes)?;
-                                offset += len;
-                            }
-                            Ok(())
-                        },
-                    )
-                },
-            )?;
-            if let Some(run) = merged {
-                next_runs.push(Arc::new(run));
+            while !component.is_empty() {
+                if cancel.load(AtomicOrdering::Acquire) {
+                    return Err(BulkIngestError::ShuttingDown);
+                }
+                let take_len = component.len().min(reduction_fan_in);
+                let chunk: Vec<Arc<SpilledBlockRun>> = component.drain(..take_len).collect();
+                if chunk.len() == 1 {
+                    next_runs.extend(chunk);
+                    continue;
+                }
+                let merged = write_block_indexed_run(
+                    &self.spec,
+                    &self.schema,
+                    &self.memory_pool,
+                    |write_block| {
+                        merge_key_range(
+                            &chunk,
+                            &full_range,
+                            &self.spec,
+                            &self.schema,
+                            &self.memory_pool,
+                            cancel,
+                            |reserved| {
+                                let batch = &reserved.batch;
+                                let total_rows = batch.num_rows();
+                                let total_bytes = batch_buffer_bytes(batch);
+                                let mut offset = 0;
+                                while offset < total_rows {
+                                    let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
+                                    let est_bytes = total_bytes
+                                        .saturating_mul(len)
+                                        .div_ceil(total_rows.max(1))
+                                        .max(1);
+                                    write_block(batch.slice(offset, len), est_bytes)?;
+                                    offset += len;
+                                }
+                                Ok(())
+                            },
+                        )
+                    },
+                )?;
+                // Drop consumed input runs immediately so their temporary spill
+                // files and retained key reservations are reclaimed before the
+                // next chunk runs.
+                drop(chunk);
+                if let Some(run) = merged {
+                    next_runs.push(Arc::new(run));
+                }
             }
         }
         self.spilled_runs = next_runs;
         Ok(())
     }
+}
+
+impl Drop for PartitionSortBuffer {
+    fn drop(&mut self) {
+        if !self.inflight_spills.is_empty() {
+            self.cancel_and_join_all_spills();
+        }
+    }
+}
+
+/// Spills `batches` (either already monotonic when `!had_inv` or requiring
+/// concat+sort when `had_inv`) to one `8,192`-row block-indexed Arrow IPC run
+/// while polling `cancel` between blocks and releasing all input batch
+/// reservations immediately on completion or error.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::ShuttingDown`] when `cancel` is signalled,
+/// [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses sort,
+/// concat, spill writer, scratch, or inspection reservations, or
+/// [`BulkIngestError::Internal`] / [`BulkIngestError::InvalidStream`] on IPC
+/// I/O or encoding failure.
+fn spill_batches_to_run(
+    spec: &SortKeySpec,
+    schema: &SchemaRef,
+    memory_pool: &Arc<dyn MemoryPool>,
+    batches: Vec<ReservedBatch>,
+    had_inv: bool,
+    cancel: &AtomicBool,
+) -> Result<Option<Arc<SpilledBlockRun>>, BulkIngestError> {
+    if batches.is_empty() {
+        return Ok(None);
+    }
+    if cancel.load(AtomicOrdering::Acquire) {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+
+    if !had_inv {
+        let run = write_block_indexed_run(spec, schema, memory_pool, |write_block| {
+            for reserved in &batches {
+                if cancel.load(AtomicOrdering::Acquire) {
+                    return Err(BulkIngestError::ShuttingDown);
+                }
+                let batch = &reserved.batch;
+                let total_rows = batch.num_rows();
+                let total_bytes = batch_buffer_bytes(batch);
+                let mut offset = 0;
+                while offset < total_rows {
+                    if cancel.load(AtomicOrdering::Acquire) {
+                        return Err(BulkIngestError::ShuttingDown);
+                    }
+                    let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
+                    let est_bytes = total_bytes
+                        .saturating_mul(len)
+                        .div_ceil(total_rows.max(1))
+                        .max(1);
+                    write_block(batch.slice(offset, len), est_bytes)?;
+                    offset += len;
+                }
+            }
+            Ok(())
+        })?;
+        drop(batches);
+        return Ok(run.map(Arc::new));
+    }
+
+    let combined = concat_reserved_batches(schema, batches, memory_pool)?;
+    if cancel.load(AtomicOrdering::Acquire) {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+    let sorted = spec.sort_batch_reserved(&combined.batch, memory_pool)?;
+    drop(combined);
+    let total_rows = sorted.batch.num_rows();
+    if total_rows == 0 {
+        return Ok(None);
+    }
+    let total_bytes = batch_buffer_bytes(&sorted.batch);
+    let run = write_block_indexed_run(spec, schema, memory_pool, |write_block| {
+        let mut offset = 0;
+        while offset < total_rows {
+            if cancel.load(AtomicOrdering::Acquire) {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
+            let est_bytes = total_bytes
+                .saturating_mul(len)
+                .div_ceil(total_rows.max(1))
+                .max(1);
+            write_block(sorted.batch.slice(offset, len), est_bytes)?;
+            offset += len;
+        }
+        Ok(())
+    })?;
+    drop(sorted);
+    Ok(run.map(Arc::new))
 }
 
 /// Concatenates `batches` into one [`ReservedBatch`], reserving the output
@@ -1299,9 +1710,34 @@ struct SpilledIpcBounds {
 /// the footer or metadata inspection scratch reservation, or
 /// [`BulkIngestError::Internal`] / [`BulkIngestError::InvalidStream`] when the
 /// written spill file cannot be read or has malformed IPC framing.
+#[cfg(test)]
 fn inspect_spilled_ipc_bounds(
     path: &Path,
     memory_pool: &Arc<dyn MemoryPool>,
+) -> Result<SpilledIpcBounds, BulkIngestError> {
+    inspect_spilled_ipc_bounds_with_known_decoded(path, memory_pool, None)
+}
+
+/// Inspects a completed Arrow IPC spill file on disk to derive conservative
+/// reader-initialization and per-block decoded bounds from its serialized
+/// FlatBuffer metadata.
+///
+/// When `known_decoded_bytes` is `Some` (provided by
+/// [`write_block_indexed_run`] directly from each written block's
+/// [`batch_slice_buffer_bytes`]), skips the per-buffer `seek + read_exact(8)`
+/// compressed-header scan while still reserving and validating footer and
+/// per-block FlatBuffer metadata against `memory_pool`.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+/// the footer or metadata inspection scratch reservation, or
+/// [`BulkIngestError::Internal`] / [`BulkIngestError::InvalidStream`] when the
+/// written spill file cannot be read or has malformed IPC framing.
+fn inspect_spilled_ipc_bounds_with_known_decoded(
+    path: &Path,
+    memory_pool: &Arc<dyn MemoryPool>,
+    known_decoded_bytes: Option<&[usize]>,
 ) -> Result<SpilledIpcBounds, BulkIngestError> {
     const IPC_ALIGNMENT_PAD_PER_BUFFER: usize = 64;
     const MIN_READER_INIT_BYTES: usize = 1024;
@@ -1355,7 +1791,9 @@ fn inspect_spilled_ipc_bounds(
         }
     })?;
 
-    let mut inspect_block = |block: &arrow::ipc::Block| -> Result<usize, BulkIngestError> {
+    let mut inspect_block = |block: &arrow::ipc::Block,
+                             known_decoded: Option<usize>|
+     -> Result<usize, BulkIngestError> {
         let offset = u64::try_from(block.offset()).map_err(|_| BulkIngestError::InvalidStream {
             detail: "negative spill IPC block offset".to_owned(),
         })?;
@@ -1396,7 +1834,13 @@ fn inspect_spilled_ipc_bounds(
             .or_else(|| msg.header_as_dictionary_batch().and_then(|d| d.data()));
         let (decoded_bytes, num_buffers) = if let Some(record_batch) = rb {
             let nbufs = record_batch.buffers().map_or(0, |b| b.len());
-            let decoded = if record_batch.compression().is_none() {
+            let decoded = if let Some(known) = known_decoded {
+                if record_batch.compression().is_none() {
+                    known.max(uncompressed_buffer_bytes(&record_batch, body_len)?)
+                } else {
+                    known
+                }
+            } else if record_batch.compression().is_none() {
                 uncompressed_buffer_bytes(&record_batch, body_len)?
             } else if let Some(buffers) = record_batch.buffers() {
                 let body_start = offset
@@ -1459,7 +1903,7 @@ fn inspect_spilled_ipc_bounds(
     let mut reader_init_bytes = footer_len.max(MIN_READER_INIT_BYTES);
     if let Some(dicts) = footer.dictionaries() {
         for dict in dicts {
-            let dict_bound = inspect_block(dict)?;
+            let dict_bound = inspect_block(dict, None)?;
             reader_init_bytes = reader_init_bytes.saturating_add(dict_bound);
         }
     }
@@ -1467,8 +1911,9 @@ fn inspect_spilled_ipc_bounds(
     let mut block_decoded_bounds = Vec::new();
     if let Some(record_batches) = footer.recordBatches() {
         block_decoded_bounds.reserve(record_batches.len());
-        for rb in record_batches {
-            block_decoded_bounds.push(inspect_block(rb)?);
+        for (idx, rb) in record_batches.iter().enumerate() {
+            let known = known_decoded_bytes.and_then(|slice| slice.get(idx).copied());
+            block_decoded_bounds.push(inspect_block(rb, known)?);
         }
     }
 
@@ -1520,13 +1965,15 @@ fn write_block_indexed_run(
         })?;
 
     let mut blocks = Vec::new();
+    let mut known_decoded_bytes = Vec::new();
 
     let write_result = producer(&mut |block: RecordBatch, est_bytes: usize| {
         if block.num_rows() == 0 {
             return Ok(());
         }
         let n = block.num_rows();
-        let block_write_bytes = batch_slice_buffer_bytes(&block)
+        let slice_bytes = batch_slice_buffer_bytes(&block);
+        let block_write_bytes = slice_bytes
             .max(est_bytes)
             .saturating_add(block.num_columns().saturating_mul(128))
             .saturating_add(512);
@@ -1546,6 +1993,7 @@ fn write_block_indexed_run(
             .map_err(|error| BulkIngestError::Internal {
                 detail: format!("write spill run block: {error}"),
             })?;
+        known_decoded_bytes.push(slice_bytes);
         blocks.push(BlockKeyRange {
             block_idx: blocks.len(),
             min_key: first_key,
@@ -1580,7 +2028,11 @@ fn write_block_indexed_run(
         return Ok(None);
     }
 
-    let bounds = match inspect_spilled_ipc_bounds(&path, memory_pool) {
+    let bounds = match inspect_spilled_ipc_bounds_with_known_decoded(
+        &path,
+        memory_pool,
+        Some(&known_decoded_bytes),
+    ) {
         Ok(bounds) => bounds,
         Err(error) => {
             let _ = std::fs::remove_file(&path);
@@ -3575,6 +4027,291 @@ mod tests {
             failures.is_empty(),
             "r3_spill_admits_before_work failures:\n{}",
             failures.join("\n")
+        );
+    }
+
+    /// Verifies that [`scaled_sort_budgets`] and
+    /// [`PartitionSortBuffer::for_memory_pool`] scale proportionally with
+    /// `MemoryLimit::Finite` (with no arbitrary upper ceiling on 32 GiB /
+    /// 64 GiB pods), never exceed `limit` on tight pools, fall back to
+    /// defaults on unbounded pools, and leave explicit constructors
+    /// deterministic.
+    #[test]
+    fn scaled_sort_budgets_scales_proportionally_from_finite_memory_pool() {
+        let pool_31g = bounded_memory_pool(31_usize << 30);
+        let (buf_31g, merge_31g) = scaled_sort_budgets(&pool_31g);
+        assert_eq!(buf_31g, (31_usize << 30) / 16);
+        assert_eq!(merge_31g, (31_usize << 30) / 4);
+
+        let pool_63g = bounded_memory_pool(63_usize << 30);
+        let (buf_63g, merge_63g) = scaled_sort_budgets(&pool_63g);
+        assert_eq!(buf_63g, (63_usize << 30) / 16);
+        assert_eq!(merge_63g, (63_usize << 30) / 4);
+        assert!(
+            buf_63g > (1_usize << 30),
+            "must not cap sort buffer at 1 GiB"
+        );
+        assert!(
+            merge_63g > (4_usize << 30),
+            "must not cap merge residency at 4 GiB"
+        );
+
+        let tight_pool = bounded_memory_pool(16 << 20);
+        let (buf_tight, merge_tight) = scaled_sort_budgets(&tight_pool);
+        assert_eq!(buf_tight, 16 << 20);
+        assert_eq!(merge_tight, 16 << 20);
+        assert!(buf_tight <= (16 << 20) && merge_tight <= (16 << 20));
+
+        let unbounded: Arc<dyn MemoryPool> =
+            Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
+        assert_eq!(
+            scaled_sort_budgets(&unbounded),
+            (DEFAULT_SORT_BUFFER_BYTES, DEFAULT_MERGE_RESIDENCY_BYTES)
+        );
+
+        let schema = test_schema();
+        let spec = SortKeySpec::try_new("test.scale", &schema, &test_sort_keys()).expect("spec");
+        let scaled_buf = PartitionSortBuffer::for_memory_pool(
+            spec,
+            Arc::clone(&schema),
+            Arc::clone(&pool_31g),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(scaled_buf.max_buffer_bytes, buf_31g);
+        assert_eq!(scaled_buf.merge_residency_bytes, merge_31g);
+
+        let spec_explicit =
+            SortKeySpec::try_new("test.explicit", &schema, &test_sort_keys()).expect("spec");
+        let explicit_buf =
+            PartitionSortBuffer::new(spec_explicit, schema, Arc::clone(&pool_31g), 2 << 20)
+                .with_merge_residency_bytes(4 << 20);
+        assert_eq!(explicit_buf.max_buffer_bytes, 2 << 20);
+        assert_eq!(explicit_buf.merge_residency_bytes, 4 << 20);
+    }
+
+    /// Verifies that [`PartitionSortBuffer::reduce_spilled_runs`] skips
+    /// completely disjoint depth-1 runs without rewriting them, merges only
+    /// overlapping components whose depth exceeds `target_max_fan_in`, and
+    /// immediately drops consumed input runs (unlinking their temp files).
+    #[test]
+    fn reduce_spilled_runs_skips_disjoint_runs_and_drops_consumed_chunks() {
+        let pool = bounded_memory_pool(32 << 20);
+        let schema = test_schema();
+        let spec = SortKeySpec::try_new("test.reduce", &schema, &test_sort_keys()).expect("spec");
+        let mut buf =
+            PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&pool), 1 << 20);
+
+        let mut expected = Vec::new();
+        let mut disjoint_paths = Vec::new();
+        for group in 0..3_i32 {
+            let base = group * 1_000;
+            let cids: Vec<i32> = (0..100_i32).map(|i| base + i).collect();
+            let times: Vec<i64> = (0..100_i64).collect();
+            for (&c, &t) in cids.iter().zip(&times) {
+                expected.push((c, t));
+            }
+            let batch = make_batch(&cids, &times);
+            buf.spill_sorted_batch(&batch).expect("spill disjoint run");
+            disjoint_paths.push(buf.spilled_runs.last().expect("run pushed").path.clone());
+        }
+
+        let mut overlapping_paths = Vec::new();
+        for run_idx in 0..4_i32 {
+            let cids: Vec<i32> = (0..100_i32).map(|i| 5_000 + i * 4 + run_idx).collect();
+            let times: Vec<i64> = (0..100_i64).map(|i| i + i64::from(run_idx)).collect();
+            for (&c, &t) in cids.iter().zip(&times) {
+                expected.push((c, t));
+            }
+            let batch = make_batch(&cids, &times);
+            buf.spill_sorted_batch(&batch)
+                .expect("spill overlapping run");
+            overlapping_paths.push(buf.spilled_runs.last().expect("run pushed").path.clone());
+        }
+        expected.sort_unstable();
+
+        assert_eq!(buf.spilled_runs.len(), 7);
+        assert_eq!(interval_overlap_depth(&buf.spilled_runs), 4);
+
+        let cancel = AtomicBool::new(false);
+        buf.reduce_spilled_runs(2, 4, &cancel)
+            .expect("reduce overlapping component");
+
+        assert_eq!(
+            buf.spilled_runs.len(),
+            4,
+            "3 untouched disjoint runs + 1 merged overlapping run"
+        );
+        assert_eq!(interval_overlap_depth(&buf.spilled_runs), 1);
+
+        let retained_paths: Vec<PathBuf> =
+            buf.spilled_runs.iter().map(|r| r.path.clone()).collect();
+        for path in &disjoint_paths {
+            assert!(
+                retained_paths.contains(path),
+                "disjoint run {} must not be rewritten",
+                path.display()
+            );
+            assert!(path.exists(), "disjoint run file must still exist on disk");
+        }
+        for path in &overlapping_paths {
+            assert!(
+                !path.exists(),
+                "consumed overlapping run {} must be unlinked immediately",
+                path.display()
+            );
+        }
+
+        let mut actual = Vec::new();
+        let full_shard = KeyRangeShard { lo: None, hi: None };
+        merge_key_range(
+            &buf.spilled_runs,
+            &full_shard,
+            &buf.spec,
+            &schema,
+            &pool,
+            &cancel,
+            |reserved| {
+                let b = &reserved.batch;
+                let c = b
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("i32");
+                let t = b
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("i64");
+                for i in 0..b.num_rows() {
+                    actual.push((c.value(i), t.value(i)));
+                }
+                Ok(())
+            },
+        )
+        .expect("merge reduced runs");
+        assert_eq!(actual, expected);
+
+        drop(buf);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Verifies that background spill workers spawned during
+    /// [`PartitionSortBuffer::push`] settle cleanly on cancellation, drop, and
+    /// pool capacity errors with zero leaked memory reservations.
+    #[test]
+    fn background_spill_workers_settle_on_cancel_and_error() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("counter_id", DataType::Int32, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let sort_keys = vec![LayoutSortKey {
+            column: "counter_id".to_owned(),
+            direction: SortDirection::Asc,
+            null_order: NullOrder::Last,
+        }];
+        let make_payload_batch = |start: i32, rows: usize, pad_len: usize| -> RecordBatch {
+            let ids: Vec<i32> = (0..rows)
+                .map(|i| start + i32::try_from(i).expect("row index fits i32"))
+                .collect();
+            let pad = "x".repeat(pad_len);
+            let payloads: Vec<String> = vec![pad; rows];
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("build payload batch")
+        };
+
+        // 1. Cancellation during active background spill settles all workers
+        //    and releases every reservation back to 0.
+        let cancel_pool = bounded_memory_pool(32 << 20);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let spec = SortKeySpec::try_new("test.cancel", &schema, &sort_keys).expect("spec");
+        let mut cancel_buf =
+            PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&cancel_pool), 1 << 20);
+        cancel_buf.spill_cancel = Arc::clone(&cancel_flag);
+        for run in 0..3_i32 {
+            let rb = ReservedBatch::try_new(
+                make_payload_batch(run * 1000, 600, 2048),
+                &cancel_pool,
+                "bg-cancel-src",
+            )
+            .expect("reserve cancel batch");
+            cancel_buf.push(rb).expect("push triggers background spill");
+        }
+        cancel_flag.store(true, AtomicOrdering::Release);
+        let cancel_err = cancel_buf
+            .into_finish_plan(2, &cancel_flag)
+            .err()
+            .expect("cancelled finish plan must fail");
+        assert!(
+            matches!(cancel_err, BulkIngestError::ShuttingDown),
+            "expected ShuttingDown, got {cancel_err:?}"
+        );
+        assert_eq!(
+            cancel_pool.reserved(),
+            0,
+            "all background spill reservations must return to 0 on cancel"
+        );
+
+        // 2. Drop while background spill workers are active joins every worker
+        //    before returning and releases all reservations to 0.
+        let drop_pool = bounded_memory_pool(32 << 20);
+        let drop_spec = SortKeySpec::try_new("test.drop", &schema, &sort_keys).expect("spec");
+        let mut drop_buf = PartitionSortBuffer::new(
+            drop_spec,
+            Arc::clone(&schema),
+            Arc::clone(&drop_pool),
+            1 << 20,
+        );
+        for run in 0..2_i32 {
+            let rb = ReservedBatch::try_new(
+                make_payload_batch(run * 1000, 600, 2048),
+                &drop_pool,
+                "bg-drop-src",
+            )
+            .expect("reserve drop batch");
+            drop_buf.push(rb).expect("push triggers background spill");
+        }
+        drop(drop_buf);
+        assert_eq!(
+            drop_pool.reserved(),
+            0,
+            "PartitionSortBuffer::drop must join background spills and release all reservations"
+        );
+
+        // 3. Background spill hitting CapacityExceeded propagates the error on
+        //    finish and leaves 0 bytes reserved.
+        let err_batch = make_payload_batch(0, 600, 2048);
+        let batch_bytes = super::super::ipc::batch_backing_bytes(&err_batch);
+        // Fits the input batch + key inspection, but NOT the spill writer's
+        // 512 KiB LZ4 encoder + block write workspace.
+        let err_pool = bounded_memory_pool(batch_bytes + 128 * 1024);
+        let err_spec = SortKeySpec::try_new("test.err", &schema, &sort_keys).expect("spec");
+        let mut err_buf = PartitionSortBuffer::new(
+            err_spec,
+            Arc::clone(&schema),
+            Arc::clone(&err_pool),
+            1 << 20,
+        );
+        let rb =
+            ReservedBatch::try_new(err_batch, &err_pool, "bg-err-src").expect("input batch fits");
+        err_buf.push(rb).expect("spawns background spill");
+        let finish_err = err_buf
+            .into_finish_plan(2, &AtomicBool::new(false))
+            .err()
+            .expect("background spill OOM must fail finish");
+        assert!(
+            matches!(finish_err, BulkIngestError::CapacityExceeded { .. }),
+            "expected CapacityExceeded from background spill, got {finish_err:?}"
+        );
+        assert_eq!(
+            err_pool.reserved(),
+            0,
+            "background spill error must release all reservations"
         );
     }
 }

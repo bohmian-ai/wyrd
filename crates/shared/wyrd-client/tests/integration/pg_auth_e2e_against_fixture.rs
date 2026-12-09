@@ -110,6 +110,7 @@ mod pg_tests {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect_err("a role-less token is authenticated, then permission-rejected");

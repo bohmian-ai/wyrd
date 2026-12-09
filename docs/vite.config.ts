@@ -1,8 +1,11 @@
+import { reactRouter } from '@react-router/dev/vite';
 import tailwindcss from '@tailwindcss/vite';
-import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vitest/config';
+import mdx from 'fumadocs-mdx/vite';
 import { readFileSync } from 'node:fs';
-import { BASE, ORIGIN } from './site.js';
+import { fileURLToPath } from 'node:url';
+import { defineConfig } from 'vitest/config';
+import { BASE } from './site.js';
+import * as MdxConfig from './source.config';
 
 // The released Wyrd version, read from `[workspace.package]` in the root
 // Cargo.toml that every crate and SDK version follows, so the header never
@@ -15,9 +18,15 @@ function wyrdVersion(): string {
 }
 
 export default defineConfig({
-  plugins: [tailwindcss(), sveltekit()],
-  define: { __WYRD_VERSION__: JSON.stringify(wyrdVersion()), __WYRD_SITE__: JSON.stringify(`${ORIGIN}${BASE}`) },
+  // GitHub Pages serves the build under BASE; react-router.config.ts sets the
+  // matching router basename.
+  base: `${BASE}/`,
+  // The React Router plugin owns routing and prerendering; unit tests render
+  // modules directly and do not need it.
+  plugins: [mdx(MdxConfig), tailwindcss(), !process.env.VITEST && reactRouter()],
+  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+  define: { __WYRD_VERSION__: JSON.stringify(wyrdVersion()) },
   test: {
-    include: ['src/**/*.test.ts']
+    include: ['src/**/*.test.{ts,tsx}']
   }
 });

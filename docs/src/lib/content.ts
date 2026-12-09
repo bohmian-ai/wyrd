@@ -1,10 +1,11 @@
-import type { Component } from 'svelte';
+import type { StructuredData } from 'fumadocs-core/mdx-plugins';
+import type { TableOfContents } from 'fumadocs-core/toc';
+import type { MDXContent } from 'mdx/types';
+import { toSlug } from './slug.js';
+
+export { toSlug };
 
 export type Pillar = 'wyrd' | 'fathom' | 'shared';
-
-// Availability of a task journey: `runnable` steps are backed by shipped
-// artifacts, `partial` pages lead with the supported portion and name the gap,
-// and `planned` pages stay out of primary navigation.
 
 // The approved reader-facing sections, in sidebar order. Only Build and verify
 // has topics; every other section lists its pages directly, so navigation is
@@ -32,39 +33,46 @@ export type DocMetadata = {
   topic?: string;
   order?: number;
   draft?: boolean;
-  // Date (YYYY-MM-DD) of the last commit that changed the page source. Injected
+  // Date (YYYY-MM-DD) of the last commit that changed the page source. Exported
   // at build time by the `remarkUpdated` plugin; absent for uncommitted pages.
   updated?: string;
 };
 
-export type DocModule = {
-  default: Component;
-  metadata: DocMetadata;
+/** A compiled content page as the Fumadocs MDX pipeline emits it. */
+export type CompiledDoc = {
+  default: MDXContent;
+  toc: TableOfContents;
+  structuredData: StructuredData;
 };
 
-// Eager glob: content modules are resolved at build time so the matched page
-// component is available synchronously during SSR/prerender (the rendered HTML
-// must contain the content, not an async-pending shell). The catch-all root is
-// docs/src/content/docs; an empty tree is a valid, landing-only site. Local
-// mock pages in docs/mocks/pages (gitignored) join only under
-// `vite dev --mode mocks`, for reviewing the shell without publishing anything.
-const modules = {
-  ...import.meta.glob<DocModule>('/src/content/docs/**/*.{svx,md}', { eager: true }),
-  ...(import.meta.env?.MODE === 'mocks'
-    ? import.meta.glob<DocModule>('/mocks/pages/**/*.{svx,md}', { eager: true })
+// Two globs over the same files. The eager one asks the MDX loader for the
+// frontmatter alone (`only: 'frontmatter'`), so navigation, head metadata, and
+// the sitemap read every page's metadata synchronously from a few kilobytes.
+// The lazy one compiles each page into its own chunk, fetched only when that
+// page is opened. `collection: 'docs'` names the collection in
+// source.config.ts whose options compile each page. An empty tree is a valid,
+// landing-only site. Local mock pages in docs/mocks/pages (gitignored) join
+// only under `--mode mocks`, for reviewing the shell without publishing
+// anything.
+const mocks = import.meta.env?.MODE === 'mocks';
+const frontmatters = {
+  ...import.meta.glob<Record<string, unknown>>('/src/content/docs/**/*.{md,mdx}', {
+    query: { collection: 'docs', only: 'frontmatter' },
+    import: 'frontmatter',
+    eager: true
+  }),
+  ...(mocks
+    ? import.meta.glob<Record<string, unknown>>('/mocks/pages/**/*.{md,mdx}', {
+        query: { collection: 'docs', only: 'frontmatter' },
+        import: 'frontmatter',
+        eager: true
+      })
     : {})
 };
-
-// Deterministic content-path → slug map. This is the single slug authority for
-// navigation and archetypes; scripts/generate_llms_txt.py mirrors it.
-// index → directory root; .svx/.md stripped; trailing slash removed.
-export function toSlug(path: string): string {
-  return path
-    .replace(/^\/(src\/content\/docs|mocks\/pages)\//, '')
-    .replace(/\.(svx|md)$/, '')
-    .replace(/(^|\/)index$/, '$1')
-    .replace(/\/$/, '');
-}
+const pages = {
+  ...import.meta.glob<CompiledDoc>('/src/content/docs/**/*.{md,mdx}', { query: { collection: 'docs' } }),
+  ...(mocks ? import.meta.glob<CompiledDoc>('/mocks/pages/**/*.{md,mdx}', { query: { collection: 'docs' } }) : {})
+};
 
 // Validate frontmatter for a single content file. Throws at build/module-evaluation
 // time so a missing or empty title is a hard build failure that names the file.
@@ -114,23 +122,60 @@ export function validateFrontmatter(contentPath: string, raw: unknown): DocMetad
   return result;
 }
 
-const bySlug = new Map<string, DocModule>(
-  Object.entries(modules).map(([path, mod]) => {
-    const metadata = validateFrontmatter(path, mod.metadata);
-    return [toSlug(path), { ...mod, metadata }];
-  })
+// `updated` is the commit date source.config.ts writes into the frontmatter,
+// never a hand-authored value.
+const bySlug = new Map<string, { metadata: DocMetadata; load: () => Promise<CompiledDoc> }>(
+  Object.entries(frontmatters).map(([path, frontmatter]) => [
+    toSlug(path),
+    { metadata: validateFrontmatter(path, frontmatter), load: pages[path] }
+  ])
 );
 
 // Drafts exist only in dev. A production build cannot look one up, so a
-// published page that links to a draft fails the prerender instead of
+// published page that links to a draft fails the link check instead of
 // shipping the draft. Single branch — no env sprawl.
 const isDev = import.meta.env?.DEV ?? false;
 
-export function getEntry(slug: string): DocModule | undefined {
+function published(slug: string) {
   const entry = bySlug.get(slug);
   return isDev || !entry?.metadata.draft ? entry : undefined;
 }
 
+/** The metadata of the published page at `slug`. */
+export function getEntry(slug: string): { metadata: DocMetadata } | undefined {
+  return published(slug);
+}
+
 export function allSlugs(): string[] {
-  return [...bySlug.keys()].filter((slug) => getEntry(slug) !== undefined);
+  return [...bySlug.keys()].filter((slug) => published(slug) !== undefined);
+}
+
+const loading = new Map<string, Promise<CompiledDoc>>();
+const loaded = new Map<string, CompiledDoc>();
+
+/**
+ * Load the body of the published page at `slug`: its own chunk in the
+ * browser. Returns the same promise on every call, so React's `use` can read
+ * it; rejects for a slug `getEntry` does not know.
+ */
+export function loadPage(slug: string): Promise<CompiledDoc> {
+  let promise = loading.get(slug);
+  if (!promise) {
+    const entry = published(slug);
+    promise = entry
+      ? entry.load().then((doc) => {
+          loaded.set(slug, doc);
+          return doc;
+        })
+      : Promise.reject(new Error(`No page is published at "${slug}".`));
+    // A failed fetch (offline, or a deploy replaced the chunk) stays retryable.
+    promise.catch(() => loading.delete(slug));
+    loading.set(slug, promise);
+  }
+  return promise;
+}
+
+/** The body of a page `loadPage` has already resolved, without waiting. */
+export function loadedPage(slug: string): CompiledDoc | undefined {
+  return loaded.get(slug);
 }

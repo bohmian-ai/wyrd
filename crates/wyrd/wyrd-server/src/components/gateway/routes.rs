@@ -22,6 +22,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use wyrd_gateway::{IngressDialect, MediaRequest, OpenAiMediaRoute, RequestJson, ResponseBody};
 use wyrd_runtime::resources::ByteCharge;
 use wyrd_runtime::{Action, Permission, Resource};
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::gateway::openai::{
     GatewayBatch, GatewayBatchCreateRequest, GatewayBatchList, GatewayBatchListQuery,
@@ -33,8 +34,11 @@ use wyrd_spec::gateway::openai::{
     GatewayTranslationForm, OpenAiErrorEnvelope,
 };
 use wyrd_spec::gateway::{
-    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayDecimal,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, GatewayOperation, GatewayUsageAmount, ModelRef,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayContractError, GatewayControlsView,
+    GatewayDeploymentsView, GatewayFallbackPolicy, GatewayGovernancePatch, GatewayGovernancePolicy,
+    GatewayModelPricing, GatewayOperation, GatewayOverviewView, GatewayPriceRetired,
+    GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
+    GatewayUsageAmount, GatewayViewQuery, ModelRef, ProviderCredentialInventory,
     ProviderCredentialView, ProviderCredentialWrite, ProviderDeployment,
     ProviderDeploymentsApplied, ProviderDeploymentsApply,
 };
@@ -79,6 +83,32 @@ pub fn gateway_router() -> OpenApiRouter<AppState> {
         .routes(routes!(put_fallback, get_fallback, delete_fallback))
         .routes(routes!(put_governance, get_governance, delete_governance))
         .routes(routes!(put_capture, get_capture))
+        .routes(routes!(get_status))
+        .routes(routes!(patch_governance))
+        .routes(routes!(add_price))
+        .routes(routes!(retire_price))
+        .routes(routes!(overview_view))
+        .routes(routes!(deployments_view))
+        .routes(routes!(controls_view))
+        .routes(routes!(pricing_view))
+        .routes(routes!(credential_inventory))
+}
+
+/// Decodes administration view paging through the stable Wyrd error
+/// contract.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for field `query` when malformed.
+fn view_query(
+    extracted: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<GatewayViewQuery> {
+    extracted.map(|Query(query)| query).map_err(|_| {
+        invalid(GatewayContractError::new(
+            "query",
+            "must be after, limit, model and before parameters",
+        ))
+        .into()
+    })
 }
 
 /// Parses a path segment as a credential name.
@@ -762,9 +792,10 @@ pub(crate) async fn delete_fallback(
     request_body = GatewayGovernancePolicy,
     responses(
         (status = 200, body = GatewayGovernancePolicy),
-        (status = 400, description = "Invalid governance policy or changed pricing version (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 400, description = "Invalid governance policy (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 409, description = "A stored pricing version was resent with different content; nothing is applied (WYRD_GATEWAY_409_RESOURCE_CONFLICT)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
         (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
     ),
@@ -775,8 +806,9 @@ pub(crate) async fn delete_fallback(
 /// Atomically replaces governance, retaining omitted pricing versions inactive.
 ///
 /// # Errors
-/// Returns `GatewayInvalidConfiguration` for an invalid body or policy or a changed
-/// pricing version, and authentication, permission, or storage errors.
+/// Returns `GatewayInvalidConfiguration` for an invalid body or policy,
+/// `GatewayResourceConflict` for a resent pricing version with different
+/// content, and authentication, permission, or storage errors.
 #[tracing::instrument(skip_all, fields(operation = "gateway.governance_policy.put"))]
 pub(crate) async fn put_governance(
     State(state): State<AppState>,
@@ -821,6 +853,337 @@ pub(crate) async fn get_governance(
         GatewayAdministration::new(&state)
             .governance(&caller)
             .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/views/overview",
+    params(GatewayViewQuery),
+    responses(
+        (status = 200, body = GatewayOverviewView),
+        (status = 400, description = "Invalid paging or model address (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/views/overview`.
+///
+/// One page of deployment names and this replica's call recording health, for
+/// the Overview screen.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for invalid paging, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.overview")
+)]
+pub(crate) async fn overview_view(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<Json<GatewayOverviewView>> {
+    let query = view_query(query)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .overview_view(&caller, &query)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/views/deployments",
+    params(GatewayViewQuery),
+    responses(
+        (status = 200, body = GatewayDeploymentsView),
+        (status = 400, description = "Invalid paging or model address (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/views/deployments`.
+///
+/// One page of deployments with credential state and replica-local cooldown,
+/// plus the fallback policy.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for invalid paging, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.deployments")
+)]
+pub(crate) async fn deployments_view(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<Json<GatewayDeploymentsView>> {
+    let query = view_query(query)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .deployments_view(&caller, &query)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/views/controls",
+    params(GatewayViewQuery),
+    responses(
+        (status = 200, body = GatewayControlsView),
+        (status = 400, description = "Invalid paging or model address (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/views/controls`.
+///
+/// Governance sections without pricing history, fallback, capture, quota
+/// state and one page of deployment models.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for invalid paging, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.controls")
+)]
+pub(crate) async fn controls_view(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<Json<GatewayControlsView>> {
+    let query = view_query(query)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .controls_view(&caller, &query)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/views/pricing",
+    params(GatewayViewQuery),
+    responses(
+        (status = 200, body = GatewayPricingView),
+        (status = 400, description = "Invalid paging or model address (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/views/pricing`.
+///
+/// One page of priced or listed models with the prices in force, and with
+/// `model` one page of its retained versions.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for invalid paging, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(skip(state, caller, query), fields(operation = "gateway.view.pricing"))]
+pub(crate) async fn pricing_view(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<Json<GatewayPricingView>> {
+    let query = view_query(query)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .pricing_view(&caller, &query)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/views/credentials",
+    params(GatewayViewQuery),
+    responses(
+        (status = 200, body = ProviderCredentialInventory),
+        (status = 400, description = "Invalid paging or model address (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/views/credentials`.
+///
+/// One page of redacted credentials with the deployments naming each.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for invalid paging, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(
+    skip(state, caller, query),
+    fields(operation = "gateway.view.credentials")
+)]
+pub(crate) async fn credential_inventory(
+    State(state): State<AppState>,
+    caller: Caller,
+    query: Result<Query<GatewayViewQuery>, QueryRejection>,
+) -> GatewayResult<Json<ProviderCredentialInventory>> {
+    let query = view_query(query)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .credential_inventory(&caller, &query)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/admin/gateway/governance-policy",
+    request_body = GatewayGovernancePatch,
+    responses(
+        (status = 200, body = GatewayGovernancePolicy),
+        (status = 400, description = "Invalid section or a budget currency differing from active pricing (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `PATCH /v1/admin/gateway/governance-policy`.
+///
+/// Replaces only the named governance sections; pricing and omitted sections
+/// stay as stored. The response carries no pricing.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an invalid body, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(skip_all, fields(operation = "gateway.governance_policy.patch"))]
+pub(crate) async fn patch_governance(
+    State(state): State<AppState>,
+    caller: Caller,
+    write: Result<Json<GatewayGovernancePatch>, JsonRejection>,
+) -> GatewayResult<Json<GatewayGovernancePolicy>> {
+    let write = body(write)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .patch_governance(&caller, write)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/gateway/model-prices",
+    request_body = GatewayPriceVersionWrite,
+    responses(
+        (status = 201, body = GatewayModelPricing),
+        (status = 400, description = "Invalid rates, a differing currency, or a version already effective then (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/admin/gateway/model-prices`.
+///
+/// Adds an active tenant pricing version for one model; earlier versions are
+/// kept.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an invalid body, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(skip_all, fields(operation = "gateway.model_price.add"))]
+pub(crate) async fn add_price(
+    State(state): State<AppState>,
+    caller: Caller,
+    write: Result<Json<GatewayPriceVersionWrite>, JsonRejection>,
+) -> GatewayResult<(StatusCode, Json<GatewayModelPricing>)> {
+    let write = body(write)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(
+            GatewayAdministration::new(&state)
+                .add_price(&caller, write)
+                .await?,
+        ),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/admin/gateway/model-prices/retire",
+    request_body = GatewayPriceRetirement,
+    responses(
+        (status = 200, body = GatewayPriceRetired),
+        (status = 400, description = "Invalid body (WYRD_GATEWAY_400_INVALID_CONFIGURATION)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `POST /v1/admin/gateway/model-prices/retire`.
+///
+/// Stops every active tenant pricing version of one model, retaining them.
+///
+/// # Errors
+/// Returns `GatewayInvalidConfiguration` for an invalid body, and
+/// authentication, permission, or storage errors.
+#[tracing::instrument(skip_all, fields(operation = "gateway.model_price.retire"))]
+pub(crate) async fn retire_price(
+    State(state): State<AppState>,
+    caller: Caller,
+    write: Result<Json<GatewayPriceRetirement>, JsonRejection>,
+) -> GatewayResult<Json<GatewayPriceRetired>> {
+    let write = body(write)?;
+    Ok(Json(
+        GatewayAdministration::new(&state)
+            .retire_price(&caller, write)
+            .await?,
+    ))
+}
+
+#[utoipa::path(
+    get,
+    path = "/admin/gateway/status",
+    responses(
+        (status = 200, body = GatewayStatusView),
+        (status = 401, description = "Authentication required (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 403, description = "Gateway permission required (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = 503, description = "Administration store or token verification unavailable (WYRD_SERVER_503_SERVICE_UNAVAILABLE, WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem, content_type = "application/problem+json"),
+        (status = "default", description = "Other gateway refusal (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem, content_type = "application/problem+json")
+    ),
+    tag = "Gateway"
+)]
+/// `GET /v1/admin/gateway/status`.
+///
+/// Reads price catalog freshness, prices in force, quota consumption,
+/// deployment cooldown, and metadata recording health as the answering
+/// replica's enforcement owners hold them.
+///
+/// # Errors
+/// Returns authentication, permission, or storage errors.
+#[tracing::instrument(skip(state, caller), fields(operation = "gateway.status.get"))]
+pub(crate) async fn get_status(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> GatewayResult<Json<GatewayStatusView>> {
+    Ok(Json(
+        GatewayAdministration::new(&state).status(&caller).await?,
     ))
 }
 
@@ -1521,7 +1884,14 @@ async fn openai_call(
     headers: Option<&HeaderMap>,
 ) -> Response {
     let result = match caller {
-        Ok(caller) => invoke_openai(state, &caller, clock, request, operation, headers).await,
+        // Boxed: the invocation's state machine is larger than a handler
+        // future should carry inline.
+        Ok(caller) => {
+            Box::pin(invoke_openai(
+                state, &caller, clock, request, operation, headers,
+            ))
+            .await
+        }
         Err(WyrdErrorResponse(error)) => Err(error),
     };
     match result {
@@ -1656,8 +2026,8 @@ pub(crate) async fn upload_file(
             let content_type = headers
                 .get(CONTENT_TYPE)
                 .and_then(|value| value.to_str().ok());
-            GatewayBatches::new(&state, context)
-                .upload(&caller, content_type, bytes)
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).upload(&caller, content_type, bytes))
                 .await
         }
     };
@@ -1836,9 +2206,8 @@ pub(crate) async fn create_batch(
         | (Ok(_), Err(error), _)
         | (Ok(_), Ok(_), Err(error)) => Err(error),
         (Ok(caller), Ok(context), Ok(body)) => {
-            GatewayBatches::new(&state, context)
-                .create(&caller, body.into_tree())
-                .await
+            // Boxed for the same reason as `openai_call`'s invocation.
+            Box::pin(GatewayBatches::new(&state, context).create(&caller, body.into_tree())).await
         }
     };
     batch_response(answer)
@@ -2239,7 +2608,7 @@ pub(super) fn token_bound(
         Some(GatewayUsageAmount {
             dimension: dimension.to_owned(),
             unit: "tokens".to_owned(),
-            quantity: GatewayDecimal::new(&quantity.to_string()).ok()?,
+            quantity: Decimal::new(&quantity.to_string()).ok()?,
         })
     };
     let mut bound = vec![amount("input_tokens", input)?];
@@ -2965,6 +3334,7 @@ mod usage_bound_tests {
                     json!({"mode": "disabled", "payload_fields": [], "version": 1}),
                 )
                 .expect("capture"),
+                enforcement_prices: None,
             };
             let body = json!({
                 "model": models[0].to_string(),

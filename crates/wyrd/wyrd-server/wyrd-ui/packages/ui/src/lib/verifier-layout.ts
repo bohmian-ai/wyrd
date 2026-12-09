@@ -390,7 +390,7 @@ export function layoutDefinition(graph: DefinitionGraph, room = 0): LaidDefiniti
     height: bottom - top + HEAD,
     nodes: all.map((node) => ({ key: node.id, type: node.type, x: node.x, y: node.y + dy, width: node.w, height: node.h })),
     stages: [
-      stage('Inputs', 0, 0),
+      ...(graph.inputs.length ? [stage('Inputs', 0, 0)] : []),
       ...(steps.length ? [stage('Steps', 1, reqCol - 1)] : []),
       stage(steps.length ? 'After all steps' : 'Requirements', reqCol, reqCol)
     ],

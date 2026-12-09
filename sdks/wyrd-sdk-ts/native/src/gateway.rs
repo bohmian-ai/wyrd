@@ -354,6 +354,24 @@ impl NativeGateway {
             NativeLifecycleResult::outcome(gateway.capture_policy().await)
         })
     }
+
+    /// Reads the tenant's Gateway status: catalog freshness, prices in
+    /// force, quota consumption, deployment cooldown, and recording health.
+    ///
+    /// # Errors
+    ///
+    /// Returns a napi error only when the status cannot be serialized; server
+    /// failures are returned in the result.
+    #[napi]
+    pub fn status<'env>(
+        &self,
+        env: &'env Env,
+    ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
+        let gateway = self.gateway.clone();
+        crate::trace::spawn(env, async move {
+            NativeLifecycleResult::outcome(gateway.status().await)
+        })
+    }
 }
 
 /// Decodes one JSON request body into its typed `wyrd-spec` contract.

@@ -133,6 +133,28 @@ pub fn evidence(
     }
 }
 
+/// The tenant-qualified private object of RUM source artifact `artifact_id`
+/// of application `application_id`.
+///
+/// Source maps live at `<tenant>/rum/<application_id>/<artifact_id>`,
+/// outside any Card, so the path carries an empty `card_uid` like
+/// [`evidence`]. Both segments are server-minted UUIDs, so the path is valid
+/// by construction.
+#[must_use]
+pub fn rum_source(
+    data_tenant_id: DataTenantId,
+    application_id: uuid::Uuid,
+    artifact_id: uuid::Uuid,
+) -> ValidatedPath {
+    let relative_path = format!("rum/{application_id}/{artifact_id}");
+    ValidatedPath {
+        full: format!("{data_tenant_id}/{relative_path}"),
+        data_tenant_id,
+        card_uid: String::new(),
+        relative_path,
+    }
+}
+
 /// The tenant-qualified object `<tenant>/code-review/<relative_path>` of the
 /// code-review pipeline's snapshot and context cache.
 ///

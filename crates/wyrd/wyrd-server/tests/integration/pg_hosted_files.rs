@@ -141,6 +141,7 @@ async fn evidence_refuses_tampered_body() {
             &wyrd_storage::tenant_path::validate_evidence(&stored, uploads.server.data_tenant_id())
                 .expect("the recorded File location validates"),
             b"jello".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
         )
         .await
         .expect("tamper");

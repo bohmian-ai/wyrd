@@ -54,6 +54,9 @@ pub enum SealTriggerReason {
     Age,
     /// Coordinated ingress-pressure seal toward the low-water mark.
     Pressure,
+    /// The volume's retained WAL passed its cap and this key pins the
+    /// oldest segment.
+    WalCap,
 }
 
 impl SealTriggerReason {
@@ -67,6 +70,7 @@ impl SealTriggerReason {
             Self::Size => "size",
             Self::Age => "age",
             Self::Pressure => "pressure",
+            Self::WalCap => "wal_cap",
         }
     }
 }
@@ -128,6 +132,9 @@ pub struct MemtableStats {
     pub writable_buckets: usize,
     /// Seal-key buckets with immutable generations currently present.
     pub immutable_buckets: usize,
+    /// Earliest accepted usage instant among metered writable or immutable
+    /// memtable generations, or `None` when none carry metered usage.
+    pub oldest_unemitted_usage_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Memory owned by one exact seal-key bucket, used by test-tier inspection.
@@ -346,6 +353,23 @@ impl Memtable {
         batch: RecordBatch,
         layout: Option<Arc<crate::scribe::layout_cache::LearnedLayout>>,
     ) -> Result<(), ScribeError> {
+        self.insert_with_layout_and_usage(seal_key, meta, batch, layout, None)
+    }
+
+    /// Inserts `batch` with its pinned Variant `layout` and optional
+    /// preparation-computed canonical `usage` summary.
+    ///
+    /// # Errors
+    /// Returns [`ScribeError::Internal`] if the bucket lock is poisoned or the
+    /// append's layout is not the generation's pinned layout.
+    pub(crate) fn insert_with_layout_and_usage(
+        &self,
+        seal_key: &SealKey,
+        meta: ScribeAppendMeta,
+        batch: RecordBatch,
+        layout: Option<Arc<crate::scribe::layout_cache::LearnedLayout>>,
+        usage: Option<crate::usage::UsageSummary>,
+    ) -> Result<(), ScribeError> {
         let mut buckets = self.writable.write().map_err(|e| ScribeError::Internal {
             detail: format!("memtable bucket lock poisoned: {e}"),
         })?;
@@ -367,7 +391,7 @@ impl Memtable {
             });
         }
 
-        bucket.append(meta, batch);
+        bucket.append_with_usage(meta, batch, usage);
         Ok(())
     }
 
@@ -578,6 +602,7 @@ impl Memtable {
             .iter()
             .map(crate::scribe::memory::retained_arrow_bytes)
             .sum();
+        let oldest_usage_at_micros = min_usage_ingested_at_micros(&replayed.seal_key, &batches);
         Ok(FrozenMemtable {
             seal_id: 0,
             // Both identities are stamped by the memtable that adopts this
@@ -592,6 +617,8 @@ impl Memtable {
             closed_at: Instant::now(),
             arrow_bytes,
             charge: Arc::default(),
+            usage: None,
+            oldest_usage_at_micros,
         })
     }
 
@@ -727,47 +754,6 @@ impl Memtable {
         Ok(frozen)
     }
 
-    /// Atomically freezes every non-empty writable key in stable identity order.
-    ///
-    /// The writable and immutable locks are held across the complete swap, so
-    /// readers observe either the old active generation or every new immutable
-    /// member. No Arrow batch or lease is duplicated.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ScribeError::Internal`] when either memtable lock is poisoned.
-    pub(crate) fn freeze_all_nonempty(&self) -> Result<Vec<FrozenMemtable>, ScribeError> {
-        let mut writable = self
-            .writable
-            .write()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("memtable writable lock poisoned: {error}"),
-            })?;
-        let mut immutable = self
-            .immutable
-            .write()
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("memtable immutable lock poisoned: {error}"),
-            })?;
-        let mut buckets: Vec<_> = writable
-            .drain()
-            .filter(|(_, bucket)| bucket.row_count != 0)
-            .collect();
-        buckets.sort_by_key(|(key, _)| key.to_string());
-        let mut frozen = Vec::with_capacity(buckets.len());
-        for (key, bucket) in buckets {
-            let seal_id = self.allocate_seal_id(&key)?;
-            let member = bucket.freeze(seal_id, self.shard_id);
-            self.register_hot_source(&key, seal_id)?;
-            immutable
-                .entry(key)
-                .or_default()
-                .push(ImmutableEntry::pending(member.clone()));
-            frozen.push(member);
-        }
-        Ok(frozen)
-    }
-
     /// Get the current row count for a seal-key.
     ///
     /// # Errors
@@ -823,9 +809,9 @@ impl Memtable {
 
     /// Snapshot all active seal-keys held by this shard's memtable.
     ///
-    /// Under batch-spread routing a shard may hold buckets for any (tenant,
-    /// table) combination, so this method returns every bucket the shard
-    /// actually holds rather than filtering by a recomputed routing key.
+    /// After a shard-count change, replay can leave a shard holding buckets
+    /// its key no longer routes to, so this method returns every bucket the
+    /// shard actually holds rather than filtering by a recomputed routing key.
     ///
     /// # Errors
     /// Returns [`ScribeError::Internal`] if the bucket lock is poisoned.
@@ -841,9 +827,9 @@ impl Memtable {
 
     /// Snapshot age-expired buckets held by this shard's memtable.
     ///
-    /// Under batch-spread routing a shard may hold buckets for any (tenant,
-    /// table) combination. This method returns all age-expired buckets the
-    /// shard actually holds rather than filtering by a recomputed routing key.
+    /// After a shard-count change, replay can leave a shard holding buckets
+    /// its key no longer routes to. This method returns all age-expired
+    /// buckets the shard actually holds rather than filtering by a recomputed routing key.
     ///
     /// # Errors
     /// Returns [`ScribeError::Internal`] if the writable bucket lock is poisoned.
@@ -1108,12 +1094,27 @@ impl Memtable {
         seal_id: u64,
         member: crate::scribe::assembly::StagedMemberId,
     ) -> Result<(), ScribeError> {
+        self.complete_durable(seal_id, DurableEvidence::Staged(member))
+    }
+
+    /// Mark a prepared generation durable with `evidence` of what holds its
+    /// rows; see [`Self::complete_staged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError::Internal`] when the immutable-generation lock is
+    /// poisoned or no generation carries `seal_id`.
+    pub fn complete_durable(
+        &self,
+        seal_id: u64,
+        evidence: DurableEvidence,
+    ) -> Result<(), ScribeError> {
         let mut immutable = self.immutable.write().map_err(|e| ScribeError::Internal {
             detail: format!("memtable immutable lock poisoned: {e}"),
         })?;
         for entries in immutable.values_mut() {
             if let Some(entry) = entries.iter_mut().find(|entry| entry.seal_id() == seal_id) {
-                entry.record_durable(DurableEvidence::Staged(member));
+                entry.record_durable(evidence);
                 return Ok(());
             }
         }
@@ -1272,12 +1273,32 @@ impl Memtable {
             retired.frozen.charge.hold(retained)?;
             immutable.retain(|_, values| !values.is_empty());
             drop(immutable);
-            drop(retired);
-            // The generation's authority is not released here. Dropping this
-            // Arrow copy is not a handover: the staged run is already
+            // A staged generation's authority is not released here. Dropping
+            // this Arrow copy is not a handover: the staged run is already
             // authoritative for these rows and stays so until the published
             // object replaces it, so the registry entry is released by the
             // publication owner once the member is retired from the volume.
+            // A directly published generation has no run; its rows were
+            // suppressed here only by its `Published` authority, so that
+            // authority leaves with this copy.
+            let published = matches!(
+                retired.state,
+                ImmutableState::Durable {
+                    evidence: DurableEvidence::Published,
+                    ..
+                }
+            );
+            let (seal_key, seal_id) = (retired.frozen.seal_key.clone(), retired.seal_id);
+            drop(retired);
+            if published && let Some(hot_sources) = &self.hot_sources {
+                hot_sources
+                    .release(&seal_key, self.ordinal(seal_id))
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!(
+                            "release published generation {seal_id} with its Arrow copy: {error}"
+                        ),
+                    })?;
+            }
             return Ok(token.wal_range);
         }
         Err(ScribeError::Internal {
@@ -1349,6 +1370,10 @@ impl Memtable {
             .map(|bucket| bucket.bytes_accumulated)
             .sum();
         let writable_buckets = writable.len();
+        let writable_oldest_usage = writable
+            .values()
+            .filter_map(|bucket| bucket.oldest_usage_at_micros)
+            .min();
         drop(writable);
 
         let immutable = self.immutable.read().map_err(|e| ScribeError::Internal {
@@ -1370,6 +1395,17 @@ impl Memtable {
             .flatten()
             .filter(|entry| entry.is_pending())
             .count();
+        let immutable_oldest_usage = immutable
+            .values()
+            .flatten()
+            .filter_map(|entry| entry.frozen.oldest_usage_at_micros)
+            .min();
+        let oldest_unemitted_usage_at = match (writable_oldest_usage, immutable_oldest_usage) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+        .and_then(chrono::DateTime::from_timestamp_micros);
 
         Ok(MemtableStats {
             writable_rows,
@@ -1380,6 +1416,7 @@ impl Memtable {
             pending_generations,
             writable_buckets,
             immutable_buckets: immutable.len(),
+            oldest_unemitted_usage_at,
         })
     }
 
@@ -1433,6 +1470,29 @@ impl Default for Memtable {
     }
 }
 
+/// Earliest `wyrd_ingested_at` timestamp (microseconds) across `batches` when
+/// `seal_key` belongs to a metered usage table, or `None` for excluded tables.
+fn min_usage_ingested_at_micros(seal_key: &SealKey, batches: &[RecordBatch]) -> Option<i64> {
+    crate::usage::usage_source(seal_key.tenant, &seal_key.table)?;
+    let mut oldest: Option<i64> = None;
+    for batch in batches {
+        let Some(column) = batch.column_by_name(wyrd_spec::vala::managed_columns::WYRD_INGESTED_AT)
+        else {
+            continue;
+        };
+        let Some(timestamps) = column
+            .as_any()
+            .downcast_ref::<arrow::array::TimestampMicrosecondArray>()
+        else {
+            continue;
+        };
+        if let Some(min_ts) = arrow::compute::min(timestamps) {
+            oldest = Some(oldest.map_or(min_ts, |current| current.min(min_ts)));
+        }
+    }
+    oldest
+}
+
 /// Per-seal-key bucket holding Arrow buffers + metadata.
 #[derive(Debug)]
 pub(crate) struct MemtableBucket {
@@ -1457,6 +1517,13 @@ pub(crate) struct MemtableBucket {
     /// Accounting owner shared by every holder of this bucket's batches,
     /// carried into its frozen generation.
     charge: Arc<crate::scribe::memory::RetainedArrowCharge>,
+    /// Combined canonical usage summary across this bucket's batches when
+    /// every batch arrived pre-metered from the preparation CPU lane.
+    usage: Option<crate::usage::UsageSummary>,
+    /// True while every batch appended to this bucket carried pre-computed usage.
+    all_batches_metered: bool,
+    /// Earliest accepted usage instant among metered rows in this bucket.
+    oldest_usage_at_micros: Option<i64>,
 }
 
 impl MemtableBucket {
@@ -1474,6 +1541,9 @@ impl MemtableBucket {
             first_insert_at: now,
             last_insert_at: now,
             charge: Arc::default(),
+            usage: None,
+            all_batches_metered: true,
+            oldest_usage_at_micros: None,
         }
     }
 
@@ -1491,7 +1561,47 @@ impl MemtableBucket {
     /// The bounds are computed here, once per batch, so a live read prunes
     /// the batch without scanning its rows. The tail seals into a shared run
     /// once it holds [`APPEND_RUN_LEN`] appends.
-    fn append(&mut self, meta: ScribeAppendMeta, batch: RecordBatch) {
+    fn append_with_usage(
+        &mut self,
+        meta: ScribeAppendMeta,
+        batch: RecordBatch,
+        usage: Option<crate::usage::UsageSummary>,
+    ) {
+        if let Some(summary) = usage {
+            if let Some(min_hour) = summary
+                .entries
+                .iter()
+                .map(|entry| entry.hour_start_micros)
+                .min()
+            {
+                self.oldest_usage_at_micros = Some(
+                    self.oldest_usage_at_micros
+                        .map_or(min_hour, |current| current.min(min_hour)),
+                );
+            }
+            if self.all_batches_metered {
+                self.usage = match self.usage.take() {
+                    None => Some(summary),
+                    Some(existing) => crate::usage::UsageSummary::combine([&existing, &summary])
+                        .ok()
+                        .or_else(|| {
+                            self.all_batches_metered = false;
+                            None
+                        }),
+                };
+            }
+        } else {
+            self.all_batches_metered = false;
+            self.usage = None;
+            if let Some(min_ts) =
+                min_usage_ingested_at_micros(&self.seal_key, std::slice::from_ref(&batch))
+            {
+                self.oldest_usage_at_micros = Some(
+                    self.oldest_usage_at_micros
+                        .map_or(min_ts, |current| current.min(min_ts)),
+                );
+            }
+        }
         self.row_count += batch.num_rows();
         self.bytes_accumulated += estimate_batch_bytes(&batch);
         self.tail.statistics.push(batch_statistics(&batch));
@@ -1572,6 +1682,8 @@ impl MemtableBucket {
             closed_at,
             arrow_bytes,
             charge: self.charge,
+            usage: self.usage,
+            oldest_usage_at_micros: self.oldest_usage_at_micros,
         }
     }
 
@@ -1600,12 +1712,15 @@ impl MemtableBucket {
 /// Both variants are equally authoritative for retirement; they differ only in
 /// who serves the rows. A staged member is Parquet this pod fsynced,
 /// checksum-validated, and registered as a query source, and it becomes a
-/// published object later when its assembly claim is due. A published key names
-/// rows already in the fenced file list.
+/// published object later when its assembly claim is due.
 #[derive(Debug, Clone)]
 pub enum DurableEvidence {
     /// Rows are durable and servable as a staged member on this pod's volume.
     Staged(crate::scribe::assembly::StagedMemberId),
+    /// Rows are already in the fenced file list: the generation reached the
+    /// staging target and published as its own direct claim, so its
+    /// authority is released when its Arrow copy retires.
+    Published,
 }
 
 /// The lifecycle state of one immutable generation.
@@ -1835,6 +1950,11 @@ pub struct FrozenMemtable {
     /// the generation's charged bytes into it (see
     /// [`crate::scribe::memory::RetainedArrowCharge`]).
     pub(crate) charge: Arc<crate::scribe::memory::RetainedArrowCharge>,
+    /// Pre-computed canonical usage summary from the preparation CPU lane,
+    /// when every batch in this generation was metered there.
+    pub usage: Option<crate::usage::UsageSummary>,
+    /// Earliest accepted usage instant among metered rows in this generation.
+    pub oldest_usage_at_micros: Option<i64>,
 }
 
 impl FrozenMemtable {
@@ -4994,95 +5114,6 @@ pub(crate) mod tests {
         )
     }
 
-    /// Automatic rotation snapshots every non-empty key in stable order and
-    /// leaves the active generation empty for the incoming unit.
-    #[test]
-    fn automatic_rotation_swaps_all_keys_before_incoming_unit() {
-        let memtable = Memtable::new();
-        let first = make_test_seal_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "spans"),
-            first.partition.clone(),
-        );
-        memtable
-            .insert(&first, make_test_meta(1), make_test_batch(1))
-            .expect("first active member");
-        memtable
-            .insert(&second, make_test_meta(2), make_test_batch(1))
-            .expect("second active member");
-
-        let frozen = memtable
-            .freeze_all_nonempty()
-            .expect("atomic all-key freeze");
-        assert_eq!(frozen.len(), 2);
-        assert!(
-            frozen
-                .windows(2)
-                .all(|pair| pair[0].seal_key.to_string() < pair[1].seal_key.to_string())
-        );
-        assert_eq!(memtable.stats().expect("cohort stats").writable_buckets, 0);
-        assert_eq!(
-            memtable
-                .stats()
-                .expect("cohort stats")
-                .immutable_generations,
-            2
-        );
-        memtable
-            .insert(&first, make_test_meta(3), make_test_batch(1))
-            .expect("incoming unit enters fresh generation");
-        assert_eq!(memtable.row_count(&first).expect("fresh active rows"), 1);
-        assert_eq!(
-            memtable.row_count(&second).expect("old key stays frozen"),
-            0
-        );
-    }
-
-    /// Proves a rotation cohort snapshots every non-empty active key exactly once.
-    ///
-    /// Empty buckets are excluded, while every populated key is returned in the
-    /// stable cohort and removed from the active generation before new ingress.
-    #[test]
-    fn cohort_snapshot_contains_every_nonempty_seal_key() {
-        let memtable = Memtable::new();
-        let first = make_test_seal_key();
-        let second = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "metrics"),
-            first.partition.clone(),
-        );
-        let empty = SealKey::new(
-            first.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "empty"),
-            first.partition.clone(),
-        );
-        for (key, lsn) in [(&first, 1), (&second, 2)] {
-            memtable
-                .insert(key, make_test_meta(lsn), make_test_batch(1))
-                .expect("populate cohort member");
-        }
-        memtable.writable.write().expect("writable lock").insert(
-            empty.clone(),
-            MemtableBucket::new(empty, make_test_batch(1).schema()),
-        );
-
-        let cohort = memtable.freeze_all_nonempty().expect("cohort snapshot");
-        let mut actual = cohort
-            .iter()
-            .map(|member| member.seal_key.to_string())
-            .collect::<Vec<_>>();
-        actual.sort();
-        let mut expected = [first.to_string(), second.to_string()];
-        expected.sort();
-        assert_eq!(actual, expected);
-        assert_eq!(cohort.len(), 2, "each populated key appears once");
-        assert_eq!(
-            memtable.stats().expect("post-snapshot stats").writable_rows,
-            0
-        );
-    }
-
     /// A provider cut suppresses exactly the generations a durable member serves.
     ///
     /// Publication is a fact about a generation, not about a WAL interval. WAL
@@ -5373,50 +5404,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Expired bucket discovery feeds the complete non-empty memtable freeze primitive.
-    ///
-    /// # Panics
-    ///
-    /// Panics if age discovery misses the expired key or the complete freeze
-    /// omits a younger peer. Owner WAL and clock behavior is proved in `shards`.
-    #[test]
-    fn expired_bucket_discovery_feeds_complete_nonempty_freeze() {
-        let memtable = Memtable::new();
-        let seal_key = make_test_seal_key();
-
-        let batch = make_test_batch(1);
-        memtable
-            .insert(&seal_key, make_test_meta(0), batch)
-            .expect("insert");
-
-        let mut buckets = memtable.writable.write().expect("writable lock");
-        buckets.get_mut(&seal_key).expect("bucket").first_insert_at = Instant::now()
-            .checked_sub(ACTIVE_GENERATION_MAX_AGE)
-            .expect("test clock supports age offset");
-        drop(buckets);
-
-        assert!(
-            memtable.should_seal(&seal_key).expect("should_seal"),
-            "600s active age triggers rotation"
-        );
-        let second = SealKey::new(
-            seal_key.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "age_peer"),
-            seal_key.partition,
-        );
-        memtable
-            .insert(&second, make_test_meta(1), make_test_batch(1))
-            .expect("younger peer");
-        let frozen = memtable
-            .freeze_all_nonempty()
-            .expect("whole-shard age swap");
-        assert_eq!(frozen.len(), 2, "age rotation includes the younger peer");
-        assert_eq!(
-            memtable.stats().expect("post-age stats").writable_buckets,
-            0
-        );
-    }
-
     /// Test-only retirement reports only bytes from generations it removed.
     ///
     /// A `PendingCommit` generation is ineligible and is excluded from the sweep.
@@ -5524,8 +5511,8 @@ pub(crate) mod tests {
     /// Victim selection depends only on the aggregated candidate set, never on
     /// how a seal-key's buckets were partitioned across shards.
     ///
-    /// This pins the D83 shard-count invariance: T35 batch-spread routing
-    /// scatters one seal-key's buckets over 16 shards, and the pressure path
+    /// A shard-count change can leave one seal-key's buckets on several
+    /// shards after replay, and the pressure path
     /// flattens every shard's `pressure_candidates` before selecting. Whether
     /// the same three buckets arrive as one list or split across four shard
     /// sub-lists (one empty), the flattened selection is identical.
@@ -5580,14 +5567,14 @@ pub(crate) mod tests {
         assert!(memtable.should_seal(&key).expect("should_seal"));
     }
 
-    /// Every seal cause and whole-generation rotation preserve a nonzero lane.
+    /// Every seal cause preserves a nonzero lane.
     ///
     /// # Panics
     ///
-    /// Panics when size, age, pressure, or full rotation rewrites the bound
-    /// shard identity or registers a different hot-source ordinal.
+    /// Panics when size, age, or pressure rewrites the bound shard identity or
+    /// registers a different hot-source ordinal.
     #[test]
-    fn nonzero_shard_survives_size_age_pressure_and_full_rotation() {
+    fn nonzero_shard_survives_size_age_and_pressure() {
         const SHARD: usize = 7;
         let exercise = |rotation_bytes: usize, max_age: Duration| {
             let registry = Arc::new(crate::scribe::hot_source::ScribeHotSourceRegistry::new());
@@ -5642,21 +5629,6 @@ pub(crate) mod tests {
                 .shard_id,
             SHARD
         );
-
-        let (_, rotation) = exercise(usize::MAX, Duration::from_mins(1));
-        let peer = SealKey::new(
-            key.tenant,
-            TableRef::new(BifrostNamespace::Bifrost, "nonzero-peer"),
-            key.partition.clone(),
-        );
-        for (candidate, lsn) in [(&key, 4), (&peer, 5)] {
-            rotation
-                .insert(candidate, make_test_meta(lsn), make_test_batch(1))
-                .expect("rotation member inserts");
-        }
-        let cohort = rotation.freeze_all_nonempty().expect("full rotation");
-        assert_eq!(cohort.len(), 2);
-        assert!(cohort.iter().all(|member| member.shard_id == SHARD));
     }
 
     /// Two revisions of one partition can hold the same generation ordinal:

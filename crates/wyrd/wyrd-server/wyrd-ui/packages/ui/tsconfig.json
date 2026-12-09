@@ -1,15 +1,17 @@
 {
   "compilerOptions": {
     "target": "es2023",
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "esnext",
     "moduleResolution": "bundler",
+    "jsx": "react-jsx",
     "strict": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "verbatimModuleSyntax": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "types": ["svelte", "vite/client"]
+    "types": ["node"]
   },
-  "include": ["src", "scripts"]
+  "include": ["src", "scripts", "vite.app.config.ts"]
 }

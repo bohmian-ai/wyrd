@@ -114,7 +114,7 @@ Wyrd verifies your system; your code runs it. Your app owns its code, models, an
 
 Page: /wyrd/get-started/setup/
 
-> Install the Wyrd 0.4.2 CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
+> Install the Wyrd CLI and SDK for Python, Rust, or TypeScript, start a local server with your coding agent or by hand, and check it with a verification that needs no model.
 
 Install Wyrd, then set up the rest with your coding agent or by hand. Either way you end with a local server running and your code connected to it.
 
@@ -132,7 +132,7 @@ Install Wyrd, then set up the rest with your coding agent or by hand. Either way
 
 ```bash
 uv init quickstart && cd quickstart
-uv add "wyrd-ai==0.4.2"
+uv add wyrd-ai
 ```
 
 Run the CLI as `uv run wyrd`.
@@ -140,9 +140,9 @@ Run the CLI as `uv run wyrd`.
 **Rust**
 
 ```bash
-cargo install wyrd-cli --version 0.4.2 --locked
+cargo install wyrd-cli --locked
 cargo new quickstart && cd quickstart
-cargo add wyrd-ai@0.4.2 tokio serde schemars --features tokio/full,serde/derive
+cargo add wyrd-ai tokio serde schemars --features tokio/full,serde/derive
 ```
 
 **TypeScript**
@@ -150,7 +150,7 @@ cargo add wyrd-ai@0.4.2 tokio serde schemars --features tokio/full,serde/derive
 ```bash
 mkdir quickstart && cd quickstart
 pnpm init && pnpm pkg set type=module
-pnpm add wyrd-ai@0.4.2
+pnpm add wyrd-ai
 ```
 
 Run the CLI as `pnpm wyrd`.
@@ -427,7 +427,7 @@ The key stays on the server. [LLM gateway](/wyrd/connect/set-up-the-llm-gateway/
 Download the sharing policy into `quickstart`:
 
 ```bash
-curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy.pdf
+curl -LO https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy.pdf
 ```
 
 Save the declaration and the program beside it, and run the program. The declaration builds the Service, the Verifier, and the judge Agent; the program declares them and verifies four releases. One report names a bank account, and two are shared for purposes other than an external audit:
@@ -437,7 +437,7 @@ Save the declaration and the program beside it, and run the program. The declara
 The program declares its inputs as Pydantic models. Add Pydantic with the SDK's extra:
 
 ```bash
-uv add "wyrd-ai[pydantic]==0.4.2"
+uv add "wyrd-ai[pydantic]"
 ```
 
 ```python title="finance_service.py"
@@ -1041,7 +1041,7 @@ Each row names its `execution_id`. To see the exact policy file a verdict used, 
 The revised policy also permits sharing for regulator requests. Download it over the original, and run the program again:
 
 ```bash
-curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/v0.4.2/examples/finance-release/company-sharing-policy-revised.pdf
+curl -L -o company-sharing-policy.pdf https://raw.githubusercontent.com/bohmian-ai/wyrd/main/examples/finance-release/company-sharing-policy-revised.pdf
 ```
 
 The server registers the changed file as a new policy version, and with it `release-check@0.1.1` and `finance-release@0.1.1`. The regulator request now passes:
@@ -1467,7 +1467,7 @@ const card = await (await Cards.connect()).get("default/Service/support-desk@1.0
 for (const edge of card.relationships.outbound_refs) console.log(edge.alias, edge.ref);
 ```
 
-It prints one line per component, with its alias and exact version. Fetching `support-prompt` instead shows, under `inbound_refs`, both the Agent and the Service that use it.
+It prints one line per component, with its alias and exact version. A Card read carries only the Cards it references. To find the Cards that use `support-prompt`, page them with `cards.related` (`POST /v1/cards/related` with `direction: inbound`), at most 50 per page with a `next_cursor` for the rest.
 
 ## 6. Change a component
 
@@ -1680,7 +1680,7 @@ You need the server and the `quickstart` directory from [Set up Wyrd](/wyrd/get-
 The Python program uses Pydantic models. Add them with the `pydantic` extra:
 
 ```bash
-uv add "wyrd-ai[pydantic]==0.4.2"
+uv add "wyrd-ai[pydantic]"
 ```
 
 Without Pydantic, map each input slot to its own schema, `inputs={"answer": {"type": "string"}}`. `Table` takes the row's whole object schema, and `write` takes a dictionary row.
@@ -2345,7 +2345,7 @@ Wyrd reads the repository from the `origin` remote, confirms that your tenant's 
 wyrd get --kind Repository --name <name> --version <version>
 ```
 
-Its `status.repository` shows `"selected": true`, the `selected_version`, and the repository's GitHub `full_name`.
+Its `status.repository` shows `"selected": true`, the `selected_version`, how many bindings that version declares in `selected_bindings`, and the repository's GitHub `full_name`.
 
 Declaring an unchanged `wyrd.toml` again reuses the same version. Changing the list declares a new version and selects it; a declaration that fails keeps the previous selection.
 
@@ -2383,11 +2383,11 @@ Open a pull request on the repository. When GitHub delivers the event, Wyrd queu
 wyrd execution status --execution-id <execution_id>
 ```
 
-Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, the head repository (it differs for a fork), the `generation` shared by every execution admitted together, its complete `members`, and the `delivery_id` or review `request_key` that admitted it. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
+Reading a pull request's execution, its results, and its evidence needs `executions:read` on the Repository, which a `viewer` binding on the Repository gives; no grant on the Verifier is needed. Its `pull_request` field shows what the execution was pinned to when GitHub's delivery was accepted: the pull request `number`, the `base` and `head` branch and exact commit, and the head repository (it differs for a fork). The `generation` shared by every execution admitted together and the `delivery_id` or review `request_key` that admitted it are recorded on each execution's row of `bifrost.github.pull_request_reviews`. The policy is always the repository's selected version at that moment, never `wyrd.toml` from the pull request's own branch.
 
 To review a pull request again without a new commit, send `POST /v1/integrations/github/pull-requests/reviews` with its `host`, `repository_id` and `number` and an `Idempotency-Key`, or call `review_pull_request` on `GithubConnection` in an SDK or `github_connection.review_pull_request` over MCP. Wyrd admits a new generation under the selected policy, supersedes the older one, and returns the `generation` and every member execution, refused ones included. A retry with the same key returns the same generation, even after the head moves. It needs `cards:read`, and `verifier:run` on every selected Verifier. A pull request that is closed, a draft, missing, or bound to no Verifier answers `WYRD_GITHUB_409_PULL_REQUEST_NOT_REVIEWABLE` with `details.reason`, and nothing is admitted.
 
-Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution in its `members` has a record; fewer visible records mean its handoff has not finished.
+Every member, refused ones included, keeps its pins in `bifrost.verification.execution_inputs` with origin `pull_request`, and its `recorded_at` is the time its generation observed the pull request. The current set is the generation with the latest `recorded_at`. A set is complete only when every execution its generation admitted has a record; fewer visible records mean its handoff has not finished.
 
 Opening, reopening, marking ready for review, pushing commits and changing the base branch queue a new run. Draft pull requests and title or description edits queue nothing. An unfinished run that no longer applies ends `cancelled` with one of these error codes and keeps its pins:
 
@@ -2429,7 +2429,7 @@ Wrap each request your app handles in a Run. Everything inside it (the model cal
 You need the support-desk Service from [Write a Verifier](/wyrd/build-and-verify/verify/author-a-verifier/) and a running server from [Set up Wyrd](/wyrd/get-started/setup/). Install the SDK with its telemetry and gateway extras, and the OpenAI client:
 
 ```bash
-uv add "wyrd-ai[otel,gateway]==0.4.2" openai
+uv add "wyrd-ai[otel,gateway]" openai
 ```
 
 ## 1. Connect at startup
@@ -3967,13 +3967,13 @@ The agent records each step as an OpenTelemetry span, and Wyrd stores the spans 
 **Python**
 
 ```bash
-uv add "wyrd-ai[otel,pydantic]==0.4.2"
+uv add "wyrd-ai[otel,pydantic]"
 ```
 
 **Rust**
 
 ```bash
-cargo add wyrd-ai@0.4.2 --features otel
+cargo add wyrd-ai --features otel
 cargo add opentelemetry@0.31 tracing@0.1 tracing-opentelemetry@0.32
 ```
 
@@ -5627,9 +5627,9 @@ spec:
                     accepted = group["accepted"] and len(support) >= 3
                     decisions.append({"primary": primary, "supporting_sweeps": sorted(support), "accepted": accepted, "reason": group["reason"] if not group["accepted"] or accepted else "Fewer than three independent sweeps support this finding."})
                     if accepted:
-                        finding = sweeps[key[0]]["findings"][key[1]]
+                        finding = dict(sweeps[key[0]]["findings"][key[1]])
                         if finding["id"] in ids:
-                            raise ValueError("Canonical finding ids must be unique.")
+                            finding["id"] = f'{finding["id"]}-s{key[0]}i{key[1]}'
                         ids.add(finding["id"])
                         findings.append(finding)
                 expected = {(sweep, index) for sweep, analysis in enumerate(sweeps) for index in range(len(analysis["findings"]))}
@@ -5803,7 +5803,7 @@ Calls made before this step are never recorded.
 ## 4. Make a request
 
 ```bash
-uv add "wyrd-ai[gateway]==0.4.2" openai
+uv add "wyrd-ai[gateway]" openai
 ```
 
 ```python title="call.py"
@@ -5895,7 +5895,7 @@ Add `WyrdMiddleware` to any ASGI app, such as FastAPI, Starlette, Django, or Lit
 ## Install
 
 ```bash
-uv add "wyrd-ai[otel]==0.4.2" uvicorn
+uv add "wyrd-ai[otel]" uvicorn
 ```
 
 Add your framework too, such as `uv add fastapi`. Then pull the Service into the app's directory, at build or deploy time rather than when the app starts:
@@ -6229,6 +6229,9 @@ Set these variables, then start `wyrd-server` with the same `WYRD_DATABASE_URL`:
 | `WYRD_OTLP_ENDPOINT` | Your OpenTelemetry collector's OTLP/gRPC URL, such as `http://collector:4317` | The server exports no traces to you; tenants' own timelines still work |
 | `WYRD_OTLP_SAMPLE_RATIO` | The share of traces exported to your collector, from `0` to `1` | `0.01`: 1% of traces |
 | `WYRD_TRACE_FILTER` | Which spans reach your collector, such as `info,wyrd_server=debug` | `info` |
+| `WYRD_SELF_COLLECT_SERVER_TRACES` | `true` to keep the server's own sampled traces, without customer data, for Platform admin's Performance page | Performance shows no server traces |
+| `WYRD_PLATFORM_METRICS_URL` | Your Prometheus-compatible backend's HTTP API base, such as `http://prometheus:9090`, scraping each server every 15 seconds with a `replica` label | Performance shows its metric panels as unconfigured |
+| `WYRD_PLATFORM_METRICS_BEARER_TOKEN_FILE` | Path to a file holding the backend's bearer token, if it needs one | The server calls the backend without a token |
 | `WYRD_LOG` | Which log lines the server writes. Keep `opentelemetry_sdk` warnings: they report dropped trace exports | `info` |
 
 ```bash
@@ -6725,7 +6728,7 @@ wyrd principal list --kind service
 wyrd principal access show --principal <principal-id>
 ```
 
-`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
+`show` prints one `grant` line per binding, with its binding ID, `role:scope`, and source (`direct`, `provider`, or `group:<name>`), then the combined permissions. It shows 50 grants at a time; when more remain it ends with a `next_cursor:` line, and `--after <cursor>` shows the next 50. The combined permissions are always complete. A Service account holds the grants it was created with; [Deploy a Service from CI](/wyrd/operate/deploy-a-service-from-ci/) creates one with `editor:all` and one with `workload:all`. A tenant administrator holds `admin:all`.
 
 ## 2. Bind or remove a role
 
@@ -8654,6 +8657,9 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | --- | --- | --- | --- |
 | `cards.list` | `cards:read` | List filters and optional cursor → `{items, next_cursor}` | List Card summaries |
 | `cards.get` | `cards:read` | `{card_ref}` or `{kind, card_uid}` → `{card, created_at, updated_at}` | Read one Card; pass exactly one form |
+| `cards.lookup` | `cards:read` | `{refs, uids, include_spec, include_inbound}`, at most 1000 refs and UIDs → `{items: [{card, spec?, inbound_refs?, more_inbound?}]}` | Read many exact Cards at once; missing, deleted and unreadable Cards are omitted; at most 50 readable inbound refs each |
+| `cards.related` | `cards:read` | `{card_ref, direction, kinds, include_spec, include_inbound, cursor}` → `{items, next_cursor}` | Page the readable Cards referencing (`inbound`) or referenced by (`outbound`) one exact Card, at most 50 per page |
+| `cards.repositories` | `cards:read` | `{query, show, repository_id, reachable, limit, cursor}` → `{items, next_cursor, total, undeclared_included}` | List Repository families joined to the GitHub connection, then reachable repositories without a Card |
 | `verification.get_binding` | `cards:read` | `{binding_id}` → binding status | Read one binding |
 | `verification.get_execution` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution status with its compact result | Read one execution |
 | `verification.get_execution_details` | `executions:read` on the execution's trusted parent | `{execution_id}` → execution details: checks, provenance, steps, and pinned evidence | Read what one completed execution ran |
@@ -8661,14 +8667,12 @@ Tool names contain dots, which many model providers refuse, so each framework fo
 | `verification.list_publications` | `executions:read` on the execution's trusted parent | `{execution_id, limit?, cursor?}` → `{execution_id, items, next_cursor}` | Page publication names, kinds, and producers |
 | `verification.get_publication` | `executions:read` on the execution's trusted parent | `{execution_id, step_id, name, attempt, item_index?, iteration_index?}` → publication | Read one publication's JSON value or manifest |
 | `verification.download_publication` | `executions:read` on the execution's trusted parent | The `verification.get_publication` arguments plus `path` for a directory → `{plan, size_bytes, sha256}` | Plan one publication file's download |
-| `verification.get_finding_feedback` | `executions:read` on the execution's trusted parent | `{execution_id, step, item?, finding, limit?, cursor?}` → `{mine?, others, next_cursor?}` | Read your assessment of one code review finding and a page of other authors'; name it from `review` in the execution details |
 | `verification.evidence` | `verifier:run` | `{files: [{sha256, size_bytes}]}` → `{uploads: [{sha256, upload_id, plan}]}` | Plan uploads for files the tenant lacks; complete each with `POST /v1/cards/upload/{upload_id}/complete` |
 | `verification.publish_evidence` | `verifier:run` on each subscribed Verifier | `{repository: "owner/name", tags: {commit}, input, value}` → `{evidence_id, repository, tags, input, status, matched_subscriptions, recorded_at}` | Publish a deferred input for one commit; waiting executions resume; `status` is `accepted` or `replayed` |
 | `verification.execute` | `verifier:run` on exact Verifier | Verifier, subject, optional `run_id`, and named input declarations → `VerificationResult` | Verify now and store the result; no Operator dispatch |
 | `verification.enqueue` | `verifier:run` on exact Verifier | The `verification.execute` arguments plus optional `idempotency_key` → `{execution_id}` | Queue a verification; poll `verification.get_execution` |
 | `verification.cancel` | `verifier:run` on the execution's Verifier | `{execution_id}` → `{execution_id, status}` | Cancel unfinished queued work; settled work keeps its status |
 | `verification.decide_approval` | `verifier:approve` on the execution's Verifier and `executions:read` on its trusted parent | `{execution_id, approval_id, decision, reason?}` → `{approval_id, status, actor_id, decided_at, reason}` | Approve or reject one pending approval; the same execution continues; the same decision and reason replays |
-| `verification.save_finding_feedback` | `executions:read` and `executions:write` on the execution's trusted parent | `{execution_id, target: {step, item?, finding}, assessment, note?, expected_revision?}` → `{target, result_id, author, assessment, note?, revision, created_at, updated_at}` | Save your `correct`, `incorrect`, or `not_actionable` assessment; a change names the revision last read; the same save replays |
 
 `cards.list.filter` is a query string, such as `labels.env = "prod" and labels.deprecated not exists`, over `labels.<key>`, `annotations.<key>`, and `attributes.<key>`, with `=`, `in`, `not exists`, `and`, `or`, and `not`; at most 64 predicates. A caller passes `next_cursor` back unchanged with the same filters. Missing and foreign-tenant Cards look the same. An execution's trusted parent is fixed when the work is accepted: the subject Card, the Verifier for direct work with no subject, or the Repository for pull request work; a grant on the Verifier that ran does not unlock it. An execution whose parent the caller cannot read answers not found. `verification.execute` refuses a scheduled drift Verifier.
 
@@ -8691,10 +8695,11 @@ Each write carries an `idempotency_key`. Repeating a request with its key change
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `bifrost.list_tables` | `bifrost_table:read` | `{}` → `{tables}` | List readable tables |
-| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description | Read one table's schema and layout |
-| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?}` → `{columns, rows, terminal}` | Run one bounded `SELECT` |
+| `bifrost.list_tables` | `bifrost_table:read` | `{prefix?, after?, limit?}` → `{tables}` | List readable tables; any argument returns one page in `namespace.name` byte order |
+| `bifrost.describe_table` | `bifrost_table:read` | `{namespace, name}` → table description: `user_fields`, `correlation_fields`, `envelope_fields` (the seven managed columns), layout | Read one table's schema and layout |
+| `bifrost.query` | scoped `bifrost_query:read` | `{sql, deadline_ms?, max_rows?, max_bytes?, profile?}` → `{columns, rows, terminal}` | Run one bounded `SELECT`; `profile: true` adds this run's executed profile as `terminal.profile` |
 | `bifrost.validate_predicate` | scoped `bifrost_query:read` | `{namespace, name, expression}` → `{expression}` | Check one `WHERE` filter over a table's columns, up to 8 KiB, and return it normalized |
+| `bifrost.query_profile` | the query's creator or `audit:read`, plus every source permission the query used | `{request_id}` → `{recorded_at, profile}` | Reopen a profiled query's executed profile without running it again |
 
 Gateway request and response payload columns also need `gateway_payload:read`.
 
@@ -8723,8 +8728,8 @@ A token already minted from a revoked credential lapses within five minutes.
 
 | Tool | Permission | Input → output | Purpose |
 | --- | --- | --- | --- |
-| `principals.access` | `service_accounts:write` | `{principal_id}` → AccessSummary | Read an account's grants, their sources, and combined permissions |
-| `principals.list_roles` | `service_accounts:write` | `{}` → RoleList | List built-in and custom roles |
+| `principals.access` | `service_accounts:write` | `{principal_id, after?}` → AccessSummary | Read one page of an account's grants and their sources with its complete combined permissions; pass `next_cursor` as `after` for the next page |
+| `principals.list_roles` | `service_accounts:write` | `{q?, name?, after?}` → RoleList | List one page of built-in and custom roles by name prefix `q`, or the one role named exactly `name`; pass `next_cursor` as `after` for the next page |
 | `principals.list_bindings` | `service_accounts:write` | `{principal_id?, group_id?, role?}` → RoleBindingList | List role bindings, optionally for one account, group, or role |
 | `principals.list_groups` | `service_accounts:write` | `{}` → GroupList | List local groups and their members |
 | `principals.put_role` | `*` | `{role, operations}` → RoleView | Create or replace a custom role |
@@ -8747,6 +8752,25 @@ A binding change reaches the subject's existing credentials within about five se
 | `operator_connections.create` | `operators:write` | `{request: CreateOperatorConnectionRequest}` → OperatorConnectionView | Create a Slack, PagerDuty, or HTTP connection |
 | `operator_connections.update` | `operators:write` | `{connection_id, request}` → OperatorConnectionView | Patch a connection; provider and name are fixed |
 | `operator_connections.disable` | `operators:write` | `{connection_id}` → OperatorConnectionView | Disable a connection |
+
+## Saved analytics
+
+Reads and runs are listed for every caller and authorized per asset: an asset
+the caller cannot read is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`. Saving and
+sharing are not MCP tools; use HTTP, an SDK, the CLI, or the UI. Every run
+uses the caller's own data authority; a refused or failed run is its
+`outcome`, not a tool error.
+
+| Tool | Permission | Input → output | Purpose |
+| --- | --- | --- | --- |
+| `analytics.list` | read on each asset | ListAnalyticsAssetsQuery → AnalyticsAssetList | List readable queries, charts and dashboards; `service_uid` lists a Service family's assets as viewed in that exact version |
+| `analytics.get` | read | `{id, revision?}` → AnalyticsAsset | Read the current or an exact revision |
+| `analytics.revisions` | read | `{id, after?}` → AssetRevisionList | List one page of at most 50 immutable revisions, newest first; pass `next_cursor` as `after` |
+| `analytics.references` | read | `{id, after?}` → AssetReferenceList | List one page of at most 50 readable references by referencing asset and pinned revision; `hidden` counts every reference in an unreadable asset, whatever the page; pass `next_cursor` as `after` |
+| `analytics.access` | manage | `{id, after?}` → AssetAccessList | Show maintainer, association and one page of at most 100 grants; pass `next_cursor` as `after` |
+| `analytics.execute` | read; the caller's data rights | `{request: ExecuteAnalyticsRequest}` → AnalyticsExecution | Run a saved or draft query or chart |
+| `analytics.execute_dashboard` | read; the caller's data rights | `{id, request: ExecuteDashboardRequest}` → DashboardExecution | Run a dashboard's panels, each with its own outcome |
+| `analytics.execute_dashboard_definition` | the caller's data rights | `{request: ExecuteDashboardDefinitionRequest}` → DashboardExecution | Run an unsaved dashboard definition in one request; `dashboard` is absent from the result |
 
 ## GitHub connection
 
@@ -8775,6 +8799,7 @@ Gateway tools address resources by exact `name` and never call a model.
 | `gateway.get_fallback_policy` | `gateway:read` | `{}` → fallback policy | Read the fallback policy |
 | `gateway.get_governance_policy` | `gateway:read` | `{}` → governance policy | Read limits, budgets, and pricing |
 | `gateway.get_capture_policy` | `gateway:read` | `{}` → versioned capture policy | Read the capture policy |
+| `gateway.get_status` | `gateway:read` | `{}` → Gateway status | Read catalog freshness, prices in force, quota consumption, cooldown, and recording health |
 | `gateway.put_provider_credential` | `gateway:write` | ProviderCredentialWrite → credential view | Create or rotate a credential |
 | `gateway.put_provider_deployment` | `gateway:write` | ProviderDeployment → deployment | Create or replace a deployment |
 | `gateway.apply_provider_deployments` | `gateway:write` | ProviderDeploymentsApply → applied credentials and deployments | Write credentials and deployments in one transaction |
@@ -9107,6 +9132,119 @@ Errors at runtime, when a stored secret is written or opened:
 | The unwrapped data key is not 32 bytes | Invalid data key |
 | The backend refuses, times out, cannot be reached, or has no usable credential | Backend unavailable, with the backend and one of `refused`, `timeout`, `transport`, or `credential` |
 
+# Browser RUM
+
+Page: /wyrd/reference/browser-rum/
+
+> Browser collector options, controls and diagnostics, the relay contract, source-map commands, HTTP routes, permissions and errors of Wyrd browser real-user monitoring.
+
+Browser RUM records what people's browsers did in an application: views, `fetch` and XHR requests, errors, named actions, long tasks and Web Vitals. The browser sends batches to the application's own same-origin relay, and the relay forwards them to Wyrd as the application's Service. The browser never holds a Wyrd credential.
+
+The pieces, in the order a team sets them up:
+
+| Piece | Owner |
+| --- | --- |
+| RUM application: a name, a Service and its allowed environments | `PUT /v1/rum/applications/{name}` or `Rum.put_application` |
+| Collector in the page | `initBrowserRum` from `wyrd-ai/browser` (`pnpm add wyrd-ai`) |
+| Relay: a same-origin route in the application's backend | `Rum.ingest` with a credential rooted at the application's Service |
+| Debug ids and private source maps from CI | `wyrd rum sourcemaps inject` and `wyrd rum sourcemaps upload` |
+| Sessions, errors and performance | **Observe → Browser** in the Wyrd UI, or the HTTP reads below |
+
+## Collector options
+
+`initBrowserRum(options)` starts collecting at once unless `initialState` is `stopped`. It throws a `TypeError` when `endpoint` is not same-origin or `release` or `environment` is empty.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `endpoint` | required | The relay URL, such as `/rum`; must be same-origin |
+| `release` | required | The deployed release; must be an exact version of the application's Service |
+| `environment` | required | One of the application's environments |
+| `initialState` | `started` | `stopped` waits for `start()`, for applications that decide consent themselves |
+| `signals` | all | Any of `view`, `resource`, `error`, `action`, `long_task`, `vital` |
+| `sessionSampleRate` | `1` | Fraction of sessions collected, 0 to 1. Every batch reports its rate |
+| `session.idleTimeoutMs` | `1800000` | Inactivity that starts a new session |
+| `session.maxDurationMs` | `14400000` | Longest one session lasts |
+| `session.storage` | `session_storage` | `memory` keeps the session per page instead of per tab |
+| `normalizeRoute` | URL path | Names a view; a navigation to the same name is not a new view |
+| `normalizeResource` | origin and path | Names a request, or returns `null` to skip it |
+| `beforeSend` | none | Returns the event, a redacted copy, or `null` to drop it |
+| `traceTargets` | none | Origins, `{ origin, pathPrefix }` objects or regular expressions whose requests receive a W3C `traceparent` |
+| `batch.maxEvents` | `100` | Events in one batch |
+| `batch.maxBytes` | `65536` | JSON bytes in one batch; a larger single event is dropped |
+| `batch.flushIntervalMs` | `5000` | Longest an event waits before its batch is sent |
+| `batch.maxQueueEvents` | `1000` | Events queued while a batch is in flight; newer events are dropped |
+| `batch.maxRetries` | `5` | Retries of one batch after a 408, 429, 5xx or network failure |
+| `batch.retryDelayMs` | `1000` | First retry delay, doubled per retry up to 60 seconds |
+
+The collector never reads DOM text, form values, request or response bodies, headers or cookies, and strips query strings and fragments from default names. A user id is sent only after `setUser`. Vitals are LCP and INP in milliseconds and CLS unitless; each view reports which of them its browser can measure, and a view whose browser cannot measure a vital counts as unknown, not zero.
+
+## Controls and diagnostics
+
+| Call | Effect |
+| --- | --- |
+| `start()` | Start or resume collection and delivery |
+| `stop()` | Stop collection and delivery; queued events stay |
+| `clear()` | Drop every queued and retrying event |
+| `flush()` | Send queued events now; resolves when the attempt settles |
+| `addAction(name, { durationMs })` | Record one named action |
+| `addError(error)` | Record one handled error |
+| `setUser(id)` | Attach a deliberately chosen user id to later events, or remove it with `null` |
+| `diagnostics()` | `state`, `sampled`, `queued`, `in_flight`, `delivered`, `failed_attempts`, `dropped` by reason, `last_failure` |
+
+Drop reasons are `queue_full`, `oversize`, `filtered`, `filter_failed`, `rejected`, `retries_exhausted` and `cleared`. Delivery never blocks the application's own requests or rendering.
+
+## Relay contract
+
+The relay posts the browser's JSON body unchanged to `POST /v1/rum/applications/{name}/batches` and returns the answer's status to the browser. Its credential must be rooted at the application's Service and hold `bifrost_record:write`. Wyrd takes the tenant, Service, environment and release check from that credential and the stored application, never from the batch. A retried batch, or an event already received in another batch, is stored once; the receipt counts `accepted` and `duplicates`. Apply the application's own session and abuse controls in the relay.
+
+## Source maps
+
+| Command | Effect |
+| --- | --- |
+| `wyrd rum sourcemaps inject DIR` | Gives every `.js` or `.mjs` bundle under `DIR` with a sibling `.map` a debug id derived from its content; rerunning changes nothing. Prints each bundle and its id as JSON |
+| `wyrd rum sourcemaps upload DIR --application NAME --release RELEASE [--url-prefix PATH]` | Uploads every `.map` under `DIR` as a private artifact; each minified path is `--url-prefix` (default `/`) joined with the bundle's path under `DIR` |
+
+An error resolves against an artifact with the matching debug id, or the same release and minified path. Wyrd never fetches frame URLs. Mapping status is `resolved`, `unmatched` (a later upload resolves it), `unavailable` (the map was deleted or expired), `pending` or `not_applicable` (no stack). The reported stack is always kept.
+
+### Expiring source maps
+
+Wyrd sets no expiry on source maps. `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` removes one map, its index row and its usage. To expire maps by age, add a lifecycle rule to the `WYRD_STORAGE_URL` bucket. The rule must match only the tenant's RUM prefix, because the same tenant prefix also holds Cards and Bifrost tables. Each map is stored at `<data_tenant_id>/rum/<application_id>/<artifact_id>`.
+
+| Store | Rule |
+| --- | --- |
+| S3 | Expiration `Days: N` with `Filter.Prefix` set to `<data_tenant_id>/rum/` |
+| GCS | `Delete` with `age: N` and `matchesPrefix: ["<data_tenant_id>/rum/"]` |
+| Azure | Base blob `delete` after `daysAfterCreationGreaterThan: N` with `prefixMatch: ["<container>/<data_tenant_id>/rum/"]` |
+
+Once a rule removes a map, its errors read with mapping `unavailable` and keep their reported stack. The map is still listed and still counted in usage until you delete it through the route.
+
+## HTTP routes and permissions
+
+| Route | Permission |
+| --- | --- |
+| `GET /v1/rum/applications` | `cards:read` on the Service family; lists only readable applications |
+| `GET`, `PUT`, `DELETE /v1/rum/applications/{name}` | `cards:read` or `cards:write` on the Service family |
+| `POST /v1/rum/applications/{name}/batches` | `bifrost_record:write`, rooted at the application's Service |
+| `POST /v1/rum/applications/{name}/sources` | `rum_source:write` |
+| `GET /v1/rum/applications/{name}/sources` | `rum_source:read` |
+| `DELETE /v1/rum/applications/{name}/sources/{artifact_id}` | `rum_source:write` |
+| `GET /v1/rum/applications/{name}/sessions`, `/sessions/{session_id}`, `/errors`, `/errors/{event_id}`, `/performance` | `cards:read` on the Service family and `bifrost_query:read` |
+| `GET /v1/rum/explorer` | the same, per section: one application's view, an error group's occurrences, and an open session or error in one request |
+
+Reads take `from` and `to` (ingestion time, `to` exclusive). Lists return 50 rows and a `next_cursor`; pass it back as `cursor` with the same application, window and filter to read the next 50, and a cursor from another read is refused with `WYRD_RUM_400_INVALID_REQUEST`. Sessions take `page` to keep only sessions that viewed that exact page, with all their events. Errors group by exact type and message, and their session counts are estimates. Performance reports each view's latest vital sample, ten slowest pages and requests, and the minimum and maximum sampling rate; a failed section is named in `problems` while the others still answer. An error's original frames appear only for a caller with `rum_source:read`; others see its mapping status alone. Events follow tenant table expiration, and source maps follow the bucket lifecycle rule above; RUM adds no default expiry.
+
+## Errors
+
+| Condition | Result |
+| --- | --- |
+| Malformed application, batch, identity, map or range; release not a version of the Service; environment not allowed | `WYRD_RUM_400_INVALID_REQUEST` naming `details.field` |
+| Body that does not match the wire schema | `WYRD_SPEC_400_VALIDATION` |
+| Unknown application, event, session or artifact in the tenant | `WYRD_RUM_404_NOT_FOUND` |
+| Missing permission | `WYRD_PERMISSION_403_DENIED_RBAC` |
+| Relay credential rooted at another Card | `WYRD_VALA_403_BIFROST_CARD_SCOPE` |
+| Relay credential with no Service root | `WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED` |
+| Ingest not acknowledged in time; the relay retries | `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` |
+
 # Error codes
 
 Page: /wyrd/api/errors/
@@ -9155,6 +9293,16 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AGENT_502_PROVIDER` | 502 | Provider call failed | Inspect the provider backend and retry once it is healthy. |
 | `WYRD_AGENT_504_TIMEOUT` | 504 | Agent run exceeded configured timeout | Increase the run timeout or reduce iteration count and tool latency. |
 
+## WYRD_ANALYTICS
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_ANALYTICS_400_INVALID_DEFINITION` | 400 | Invalid analytics definition | Fix the field named in details.field so the definition matches the published analytics schema, then retry. |
+| `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` | 404 | Analytics asset not found | Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible. |
+| `WYRD_ANALYTICS_409_ASSET_ARCHIVED` | 409 | Analytics asset is archived | Existing references keep working. Copy the archived revision to a new asset and reference the copy instead. |
+| `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` | 409 | Analytics asset has a private dependency | Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted. |
+| `WYRD_ANALYTICS_409_REVISION_CONFLICT` | 409 | Analytics asset revision conflict | Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy. |
+
 ## WYRD_AUTH
 
 | Code | Status | Title | Fix |
@@ -9195,6 +9343,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
+| `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` | 409 | Tenant member limit reached | Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry. |
 | `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT` | 409 | Workload family already has a runtime account | Each Service family has at most one family-restricted runtime account. Issue another credential on that account for rotation or concurrent releases, or first set the existing account's restriction to `unrestricted`. |
 | `WYRD_AUTH_413_CARD_SCOPE_TOO_LARGE` | 413 | Card scope too large | Reduce or split the selected root's declared Card graph so its transitive observation-target scope fits the token size limit, or select a root with a smaller graph. |
 | `WYRD_AUTH_429_EMAIL_ATTEMPTS` | 429 | Too many email requests | Wait `details.retry_after_seconds` until the fixed email window ends, then ask again. |
@@ -9292,7 +9441,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_GATEWAY_404_MODEL_UNAVAILABLE` | 404 | Gateway model unavailable | Request a model the tenant has deployed for this operation, or ask a tenant administrator to add a deployment or fallback candidate. |
 | `WYRD_GATEWAY_404_RESOURCE_NOT_FOUND` | 404 | Gateway resource not found in tenant | List provider credentials or deployments to confirm the name exists in the current tenant. |
 | `WYRD_GATEWAY_409_RESOURCE_CONFLICT` | 409 | Gateway resource conflicts with its current state | A revoked credential cannot be replaced, a credential referenced by a deployment cannot be deleted, a pricing version's content is immutable, and an identical batch creation still pending cannot be repeated. Use a new name or version, remove the referencing deployment first, or vary the batch metadata. |
-| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
+| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
 | `WYRD_GATEWAY_429_BUDGET_EXCEEDED` | 429 | Gateway budget exceeded | Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget. |
 | `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` | 429 | Gateway capture staging is full | Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate. |
 | `WYRD_GATEWAY_429_LIMIT_EXCEEDED` | 429 | Gateway limit exceeded | Retry after `details.retry_after_seconds`, reduce concurrency, or ask a tenant administrator to raise the limit. |
@@ -9442,6 +9591,13 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` | 503 | Transient Postgres or RLS misconfiguration; retry with backoff | Retry with exponential backoff (60s cap). If persistent, check Postgres connectivity, the tenant row, and the RLS role bindings. |
 | `WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED` | 507 | Artifact verification failed | Re-upload the artifact and retry finalization. |
 
+## WYRD_RUM
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_RUM_400_INVALID_REQUEST` | 400 | RUM request is invalid | Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments. |
+| `WYRD_RUM_404_NOT_FOUND` | 404 | RUM resource not found in tenant | List RUM applications or source artifacts to confirm the name exists in the current tenant. |
+
 ## WYRD_RUNTIME
 
 | Code | Status | Title | Fix |
@@ -9475,6 +9631,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_SERVER_503_NOT_READY` | 503 | Server not ready | Wait for readiness probes to recover; check the `details.checks` object for the failing component and reason code. |
+| `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` | 503 | Platform telemetry unavailable | Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently. |
 | `WYRD_SERVER_503_SERVICE_UNAVAILABLE` | 503 | Service unavailable | Retry with exponential backoff; the server is shedding load to protect inflight requests. |
 | `WYRD_SERVER_504_REQUEST_TIMEOUT` | 504 | Request timeout | Reduce the request size or split the operation; the server's per-request timeout was exceeded. |
 
@@ -9551,6 +9708,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
 | `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
+| `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
 | `WYRD_STORAGE_412_PRECONDITION` | 412 | Object changed during download | Delete the partial file and re-issue download init for a fresh URL. |
 | `WYRD_STORAGE_416_RANGE_NOT_SATISFIABLE` | 416 | Source changed mid-download | Delete the partial file and sidecar, then re-download. |
@@ -9578,22 +9736,32 @@ This page is generated from the error definitions in the Wyrd source.
 | --- | ---: | --- | --- |
 | `WYRD_TS_501_HEAVY_UPLOAD_DEFERRED` | 501 | TypeScript heavy upload is deferred | Use the CLI or Python SDK for heavy artifact uploads. |
 
+## WYRD_USAGE
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_USAGE_429_BUDGET_EXCEEDED` | 429 | Tenant resource budget exceeded | Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations. |
+
 ## WYRD_VALA
 
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_VALA_400_BIFROST_INVALID_COMPACTION_TARGET` | 400 | Invalid Bifrost compaction target | Omit compaction_target_file_size_bytes to follow the deployment default, or supply at least 134217728 bytes. |
-| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most four unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
+| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most five unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
 | `WYRD_VALA_400_BIFROST_INVALID_TABLE_EDIT` | 400 | Invalid Bifrost table edit | Describe the table and send at least one effective change: nullable top-level custom columns to add, existing top-level custom columns to rename to unused names, or partition, sort, and Bloom lists. |
 | `WYRD_VALA_400_BIFROST_RESERVED_COLUMN` | 400 | Reserved system column name | Rename the column; workload_card_uid, subject_card_uid, run_id, sub_principal_id, act_principal_id, and every wyrd_ name are reserved. |
 | `WYRD_VALA_400_BIFROST_TENANT_ISOLATION_COLUMN_MISSING` | 400 | Tenant isolation column missing | Add the server-managed data_tenant_id Utf8 column to the physical table schema. |
 | `WYRD_VALA_400_BIFROST_UNDECLARED_FIELD` | 400 | Undeclared Bifrost field | Remove the key or declare it on the table; store open data in a Variant field. |
 | `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE` | 400 | Unsupported Bifrost type | Use a supported Bifrost column type; store open data in a Variant field. |
+| `WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM` | 400 | Expiration horizon below minimum | Send a horizon at least as long as the minimum reported for this table. |
+| `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` | 400 | Expiration horizon out of range | Send an amount from 1 to 36500 days or 1 to 1200 months. |
+| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy. |
 | `WYRD_VALA_400_FILTER_INVALID` | 400 | Query filter invalid | Correct the filter value; see the error detail for the offending field. |
 | `WYRD_VALA_400_INGEST_PROTO` | 400 | Invalid ingest request | Fix the ingest request fields and retry with a valid Wyrd ingest payload. |
 | `WYRD_VALA_400_OTLP_REQUEST_MALFORMED` | 400 | OTLP request body malformed | The OTLP request body could not be decoded. Verify the Content-Type matches the encoding (application/x-protobuf or application/json) and that the payload is a valid OTLP ExportRequest. |
 | `WYRD_VALA_400_PAGE_TOKEN_INVALID` | 400 | Page token invalid | Restart the query from page 1 without a page_token. |
 | `WYRD_VALA_400_QUERY_INVALID_SQL` | 400 | Invalid or unsupported query SQL | Submit a single SELECT statement, or one EXPLAIN [ANALYZE] of it; DDL/DML and unsupported constructs are rejected. |
+| `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` | 400 | Query cannot be scoped to the Service | In a Service-scoped query read only tables with a workload_card_uid or subject_card_uid column, or run the query without Service scope. |
 | `WYRD_VALA_400_SCHEMA_PARSE` | 400 | Bifrost schema parse failed | Correct the column type or the row value so it satisfies the table's declared DataTypeSpec; declare a Variant field for open data. |
 | `WYRD_VALA_400_VARIANT_INVALID_JSON` | 400 | Invalid Variant JSON | Supply valid JSON text or a valid arrow.parquet.variant value for the Variant field; use try_parse_json in SQL to map invalid text to null. |
 | `WYRD_VALA_400_VARIANT_NUMERIC_OUT_OF_RANGE` | 400 | Variant numeric value out of range | Send integers within the signed 64-bit or Variant decimal range, or send the number as a string. |
@@ -9605,9 +9773,12 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE` | 403 | Reserved built-in write denied | Write through the supported observation or audit API instead of directly targeting a reserved built-in table. |
 | `WYRD_VALA_403_BIFROST_TENANT_BINDING_MISSING` | 403 | No tenant binding for OLAP operation | Acquire a TenantConn for a valid tenant before writing or querying Bifrost tables. |
 | `WYRD_VALA_403_CARD_UNRESOLVED` | 403 | Card reference unresolved | Use a card_ref that resolves to a declared card in the current tenant. |
+| `WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED` | 403 | Table expiration is deployment-owned | This table's horizon is set by deployment configuration; ask the deployment operator to change it. |
 | `WYRD_VALA_403_QUERY_FORBIDDEN` | 403 | Query forbidden | The principal lacks bifrost_query:read for this table. |
 | `WYRD_VALA_403_QUERY_PEER_SECURITY` | 403 | Query peer security validation failed | Reject the peer attempt and investigate credential/fence/replay state. |
+| `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` | 403 | Query profile forbidden | Reopen a profile you created, or ask for audit:read history authority; either way you must still hold read access to every table, Card, and payload the query read. |
 | `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` | 404 | Bifrost table not found | Create the table via the catalog API before writing or querying. |
+| `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` | 404 | Query profile not found | Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails. |
 | `WYRD_VALA_404_RUNNING_QUERY_NOT_FOUND` | 404 | Running query not found | Verify the request identity or list currently running queries for the authenticated tenant. |
 | `WYRD_VALA_404_TRACE_NOT_FOUND` | 404 | Trace not found | Confirm the trace_id and that it falls within the queried time window. |
 | `WYRD_VALA_409_BIFROST_BATCH_CONFLICT` | 409 | Batch id already committed with different rows | Another batch already committed this batch_id with different rows. Read the table to learn what was accepted; send new rows under a new batch_id. |

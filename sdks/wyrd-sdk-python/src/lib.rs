@@ -4,6 +4,9 @@
 //! without it compiles an empty library and never activates `PyO3` or an
 //! owner crate's Python boundary.
 
+#[cfg(feature = "python")]
+/// Saved queries, charts and dashboards.
+mod analytics;
 #[cfg(feature = "bench")]
 mod benchmark;
 #[cfg(feature = "python")]
@@ -28,6 +31,9 @@ mod operators;
 mod principals;
 #[cfg(feature = "python")]
 mod prompt;
+/// `PyO3` boundary for the browser RUM handle.
+#[cfg(feature = "python")]
+mod rum;
 #[cfg(feature = "python")]
 mod state;
 #[cfg(feature = "testing")]
@@ -36,6 +42,9 @@ mod testing;
 mod testing_cli;
 #[cfg(feature = "python")]
 mod trace;
+/// `PyO3` boundary for the tenant usage handle.
+#[cfg(feature = "python")]
+mod usage;
 #[cfg(feature = "python")]
 mod verify;
 
@@ -139,6 +148,11 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_submodule(&verify)?;
     register_submodule(py, "wyrd._wyrd.verify", &verify)?;
 
+    let analytics = PyModule::new(py, "analytics")?;
+    analytics::register(&analytics)?;
+    m.add_submodule(&analytics)?;
+    register_submodule(py, "wyrd._wyrd.analytics", &analytics)?;
+
     let operators = PyModule::new(py, "operators")?;
     operators::register(&operators)?;
     m.add_submodule(&operators)?;
@@ -148,6 +162,15 @@ fn _wyrd(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     github::register(&github)?;
     m.add_submodule(&github)?;
     register_submodule(py, "wyrd._wyrd.github", &github)?;
+
+    let rum = PyModule::new(py, "rum")?;
+    rum::register(&rum)?;
+    m.add_submodule(&rum)?;
+    register_submodule(py, "wyrd._wyrd.rum", &rum)?;
+    let usage = PyModule::new(py, "usage")?;
+    usage::register(&usage)?;
+    m.add_submodule(&usage)?;
+    register_submodule(py, "wyrd._wyrd.usage", &usage)?;
 
     let principals = PyModule::new(py, "auth")?;
     principals::register(&principals)?;

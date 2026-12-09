@@ -430,6 +430,7 @@ mod tests {
             ],
             error: None,
             arrow_ipc_eos,
+            profile: None,
         }
     }
 

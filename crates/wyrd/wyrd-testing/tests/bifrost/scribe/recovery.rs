@@ -58,6 +58,8 @@ pub(super) async fn read_documents(
             sql: sql.clone(),
             deadline_ms: Some(120_000),
             params: Vec::new(),
+            profile: false,
+            row_limit: None,
         })
         .await
         .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
@@ -90,7 +92,7 @@ pub(super) async fn read_documents(
 /// # Panics
 ///
 /// Panics when the WAL tree cannot be read.
-fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+pub(super) fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut segments = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -115,7 +117,7 @@ fn wal_segments(root: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// # Panics
 ///
 /// Panics when any segment remains after the case deadline.
-async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
+pub(super) async fn await_wal_retired(acknowledged: &[std::path::PathBuf]) {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let retained: Vec<_> = acknowledged.iter().filter(|path| path.exists()).collect();
@@ -190,6 +192,12 @@ async fn variant_staging_restores_and_publishes_once() {
             !acknowledged.is_empty(),
             "the acknowledgement is WAL-backed"
         );
+        // The append's audit decision shares the WAL segment, so it lands
+        // before the freeze and is staged with the run.
+        server
+            .settle_bifrost_outbox()
+            .await
+            .expect("the outbox settles");
         scribe
             .flush_writable_for_test()
             .await

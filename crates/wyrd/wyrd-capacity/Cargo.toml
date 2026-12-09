@@ -1,0 +1,68 @@
+[package]
+name = "wyrd-capacity"
+version = { workspace = true }
+edition = { workspace = true }
+license = { workspace = true }
+rust-version = { workspace = true }
+repository = { workspace = true }
+authors = { workspace = true }
+description = "Out-of-process capacity, L1/L2, and ClickBench benchmark driver and harness."
+
+[dependencies]
+arrow = { workspace = true }
+async-stream = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+datafusion = { workspace = true }
+flate2 = { workspace = true }
+futures-util = { workspace = true }
+hdrhistogram = { workspace = true }
+hex = { workspace = true }
+num-traits = { workspace = true }
+parquet = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+secrecy = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4", "v7"] }
+wyrd-benchmark = { workspace = true, features = ["bench"] }
+wyrd-client = { workspace = true, features = ["internal"] }
+wyrd-queue = { workspace = true }
+wyrd-spec = { workspace = true }
+wyrd-tls = { workspace = true }
+wyrd-tonic = { workspace = true, features = ["server", "client"] }
+wyrd-types = { workspace = true }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+http = { workspace = true }
+metrics = { workspace = true }
+metrics-exporter-prometheus = { workspace = true }
+parquet-variant-compute = { workspace = true }
+sqlx = { workspace = true, features = ["postgres"] }
+tokio = { workspace = true, features = ["test-util"] }
+wiremock = { workspace = true }
+
+# The opt-in benchmark experiments. Run only through `mise run benchmark:l1:*`,
+# `mise run benchmark:bifrost:clickbench`, and `mise run bench:l2:*`; only
+# their unit tests run in a lane, and their sweep smoke in `test:benchmark:l1`.
+[[bin]]
+name = "capacity"
+path = "src/bin/capacity/main.rs"
+bench = false
+
+[lints]
+workspace = true

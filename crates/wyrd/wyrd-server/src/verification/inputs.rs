@@ -222,7 +222,7 @@ impl InputRow {
         }
     }
 
-    /// A pull-request record's frozen PR source, generation and members,
+    /// A pull-request record's frozen source pins its extractor reads,
     /// `None` for any other origin.
     ///
     /// # Errors
@@ -814,6 +814,8 @@ impl<'q> InputResolver<'q> {
                 params: Vec::new(),
                 sql: sql.to_owned(),
                 deadline_ms: self.deadline_ms,
+                profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);

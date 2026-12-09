@@ -1193,7 +1193,7 @@ async fn speculative_disposition_controls_consumer_admission() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let cases = [
         Speculated {
             question: "SPEC-ADMIT-LATE-DECISION",
@@ -2000,8 +2000,23 @@ async fn repeat_stops_or_exhausts_without_overlapping() {
             desk.submit("repeat-takeover", json!(question)).await,
         ));
     }
-    for (question, _) in &executions {
+    let draft = TaskId::new("draft").expect("step");
+    for (question, execution) in &executions {
         desk.stalled_in("index=1", question).await;
+        desk.accepted(*execution, |state| {
+            state.publications.iter().any(|accepted| {
+                let producer = &accepted.publication.producer;
+                producer.step_id == draft
+                    && producer.iteration_index == Some(0)
+                    && producer.attempt == 1
+            }) && state.invocations.iter().any(|invocation| {
+                invocation.producer.step_id == draft
+                    && invocation.producer.iteration_index == Some(1)
+                    && invocation.producer.attempt == 1
+                    && invocation.settlement.is_none()
+            })
+        })
+        .await;
     }
     let ids: Vec<ExecutionId> = executions.iter().map(|(_, execution)| *execution).collect();
     let (stalled, desk) = desk.take_over(&ids).await;
@@ -2153,7 +2168,7 @@ async fn refinement_progresses_while_persistence_is_held() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
 
     held.hold(&[DIRECT]);
     let direct = {
@@ -2320,7 +2335,7 @@ async fn speculative_recovery_cannot_resurrect_content() {
     let builder = builder(&upstream).with_gateway_provider_root_for_test(
         held.uri().parse().expect("the held upstream's URL parses"),
     );
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let cases = [
         (
             "SPEC-ADMIT-LATE-DECISION-RECOVER",
@@ -2606,7 +2621,7 @@ async fn admission_bounds_fanout_across_tenants() {
     hold_sections(&upstream, "c", STALLED).await;
     hold_sections(&upstream, "d", STALLED).await;
     let builder = model_calls(&upstream, 2);
-    let desk = Desk::start_with(upstream, builder).await;
+    let desk = Box::pin(Desk::start_with(upstream, builder)).await;
     let other = desk.tenant("admission-other").await;
     let other_admin = other.client().expect("tenant B has a client").clone();
 

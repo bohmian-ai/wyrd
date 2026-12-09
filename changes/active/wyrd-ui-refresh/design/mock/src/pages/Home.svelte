@@ -7,8 +7,8 @@
     <span style="margin-left: auto; display: flex; gap: 8px; align-items: center;"></span>
   </header>
   
-  <section style="padding: 22px 24px; display: flex; align-items: center; gap: 16px; border-bottom: 1px solid var(--border);">
-    <div style="flex: 1">
+  <section style="padding: 22px 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 16px; border-bottom: 1px solid var(--border);">
+    <div style="flex: 1 1 280px; min-width: 0;">
       <h1 style="margin: 0; font-size: 28px; font-weight: 600;">Good evening, alice</h1>
       <p style="margin: 4px 0 0; color: var(--muted); font-size: 14px;">ui-live · 12 Services · <span style="color:var(--danger)">4 need attention</span> · last checked 12s ago</p>
     </div>
@@ -17,7 +17,7 @@
     </a>
   </section>
   
-  <div style="display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px 24px 32px;">
+  <div class="cols">
     <div style="display: flex; flex-direction: column; gap: 20px; min-width: 0;">
       <div class="panel" style="border-top: 2px solid var(--danger);">
         <div class="ph">
@@ -52,8 +52,8 @@
             <a class="vs" href="#/elsewhere/Unmocked" style="color:var(--declare)">All 12 ↗</a>
           </span>
         </div>
-        
-        <table>
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex: a scrollable table region must take focus so keyboard users can scroll it -->
+        <div class="scroll" role="region" aria-label="Services" tabindex="0"><table>
           <tbody>
             <tr>
               <th>Service</th>
@@ -153,10 +153,10 @@
                 ✓ verified</span></td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
     </div>
-    <aside style="display: flex; flex-direction: column; gap: 16px;">
+    <aside style="display: flex; flex-direction: column; gap: 16px; min-width: 0;">
       <div class="panel">
         <div class="ph">
           <span class="h">Observe · last 1h</span>
@@ -279,3 +279,15 @@
   </div>
 
 </div>
+
+<style>
+  .cols { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; padding: 20px 24px 32px; }
+  /* Panel headings wrap instead of squeezing; the Services table scrolls inside its panel. */
+  .ph { flex-wrap: wrap; row-gap: 4px; }
+  .scroll { overflow-x: auto; }
+  .scroll table { min-width: 560px; }
+  /* Below the shell's own breakpoint the summaries stack under the action work instead of crushing it. */
+  @media (max-width: 900px) {
+    .cols { grid-template-columns: minmax(0, 1fr); padding: 16px 16px 24px; }
+  }
+</style>

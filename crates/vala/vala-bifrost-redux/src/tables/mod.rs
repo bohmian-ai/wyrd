@@ -18,6 +18,7 @@ use wyrd_spec::vala::api::{
     NullOrderWire, PartitionFieldWire, PartitionTransformWire, PhysicalLayoutWire,
     SortDirectionWire, SortKeyWire,
 };
+pub use wyrd_spec::vala::expiration::ExpirationDeclaration;
 use wyrd_spec::vala::managed_columns::{
     DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION, SUBJECT_CARD_UID, SUBJECT_KIND,
     SUBJECT_NAME, SUBJECT_VERSION, WORKLOAD_CARD_UID, WYRD_INGESTED_AT,
@@ -30,22 +31,29 @@ pub mod drift;
 pub mod experiments;
 pub mod fields;
 pub mod gateway;
+pub mod github;
 pub mod logs;
 pub mod managed_columns;
 pub mod metrics;
+pub mod rum;
 pub mod signal;
 pub mod staged;
 pub mod storage;
 pub mod traces;
 pub mod verification;
 
-pub use audit::AuditLogTable;
+pub use audit::{
+    AuditLogTable, QUERY_PROFILE_DEFAULT_HORIZON, QueryProfilesTable, StorageHourlyTable,
+    UsageHourlyTable,
+};
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
 pub use experiments::{AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable};
 pub use gateway::CallsTable;
+pub use github::PullRequestReviewsTable;
 pub use logs::RecordsTable;
 pub use metrics::{PointsTable, SeriesTable};
+pub use rum::EventsTable as RumEventsTable;
 pub use storage::ObjectsTable;
 pub use traces::SpansTable;
 pub use verification::{
@@ -165,7 +173,8 @@ pub fn hourly_layout(
 }
 
 /// The six nullable Utf8 Service and subject dimensions every system table
-/// declares once, in ledger order.
+/// but `bifrost.system.usage_hourly` declares once, in ledger order; the
+/// usage projector's rows have no Service or subject.
 ///
 /// They are domain columns, not managed ones: a dynamic table never carries
 /// them, and the canonical signals already declare the three Service
@@ -339,6 +348,8 @@ pub struct BuiltinTableDefinition {
     /// row, the Parquet Bloom recipe, and every partition identity — is derived
     /// from that one canonical layout.
     pub physical_layout: fn() -> PhysicalLayoutWire,
+    /// Declared expiration eligibility; see [`DomainTable::EXPIRATION`].
+    pub expiration: ExpirationDeclaration,
 }
 
 /// Enforce the Variant contract over one supplied batch at the trust boundary.
@@ -608,6 +619,16 @@ pub trait DomainTable: Send + Sync + 'static {
     /// The pre-declared validator refuses a row that sets only some children
     /// of one of these columns; see [`refuse_partial_structs`].
     const WHOLE_STRUCTS: &'static [&'static str] = &[];
+
+    /// Whether, and under whose horizon, Forge may expire this table's whole
+    /// UTC time partitions.
+    ///
+    /// Retained by default: Wyrd makes no retention decision for a tenant. A
+    /// table opts in by declaring [`ExpirationDeclaration::Tenant`] (tenant
+    /// administrators set the horizon, optionally bounded below and
+    /// defaulted) or [`ExpirationDeclaration::Deployment`] (deployment
+    /// configuration sets it and tenants cannot write it).
+    const EXPIRATION: ExpirationDeclaration = ExpirationDeclaration::Retained;
 
     /// User-owned fields, excluding correlation and system fields.
     fn arrow_fields() -> Vec<Field>;
@@ -1270,11 +1291,12 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
         canonical_validator: T::CANONICAL_VALIDATOR,
         derived_columns: T::DERIVED_COLUMNS,
         physical_layout: T::physical_layout,
+        expiration: T::EXPIRATION,
     }
 }
 
-/// The single canonical list of nineteen server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 19] = [
+/// The single canonical list of twenty-four server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 24] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1287,6 +1309,7 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 19] = [
     definition::<EvidenceTable>(),
     definition::<ApprovalsTable>(),
     definition::<AuditLogTable>(),
+    definition::<QueryProfilesTable>(),
     definition::<CallsTable>(),
     definition::<ObjectsTable>(),
     definition::<RunsTable>(),
@@ -1294,11 +1317,15 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 19] = [
     definition::<MetricsTable>(),
     definition::<HardwareTable>(),
     definition::<AssociationsTable>(),
+    definition::<RumEventsTable>(),
+    definition::<UsageHourlyTable>(),
+    definition::<StorageHourlyTable>(),
+    definition::<PullRequestReviewsTable>(),
 ];
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 19] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 24] {
     &BUILTIN_TABLES
 }
 
@@ -1310,7 +1337,74 @@ pub fn builtin_table(namespace: &str, name: &str) -> Option<&'static BuiltinTabl
         .find(|definition| definition.namespace == namespace && definition.name == name)
 }
 
-/// Return the nineteen built-in logical FQNs in canonical order.
+/// Resolve the declared expiration eligibility of one logical table.
+///
+/// A built-in answers its own [`DomainTable::EXPIRATION`]; every
+/// caller-registered `bifrost.datasets` table is tenant-owned with no bound or
+/// default, so it is retained until a tenant administrator stores a horizon;
+/// any other name is retained.
+#[must_use]
+pub fn table_expiration(
+    namespace: crate::namespaces::BifrostNamespace,
+    name: &str,
+) -> ExpirationDeclaration {
+    let builtin = BUILTIN_TABLES.iter().find(|definition| {
+        definition.name == name
+            && crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)
+                == Some(namespace)
+    });
+    match builtin {
+        Some(definition) => definition.expiration,
+        None if namespace == crate::namespaces::BifrostNamespace::Datasets => {
+            ExpirationDeclaration::TENANT
+        }
+        None => ExpirationDeclaration::Retained,
+    }
+}
+
+/// The system owner's private platform diagnostics binding,
+/// `bifrost.traces.spans` under [`wyrd_spec::DataTenantId::SYSTEM_OWNER`].
+///
+/// The table definition itself is retained, so every tenant's own spans keep
+/// their existing retention; only this one binding carries a horizon.
+pub const PLATFORM_DIAGNOSTICS: (crate::namespaces::BifrostNamespace, &str) =
+    (crate::namespaces::BifrostNamespace::Traces, "spans");
+
+/// The deployment-owned expiration of the [`PLATFORM_DIAGNOSTICS`] binding:
+/// the fixed platform trace visibility window,
+/// [`wyrd_spec::platform_telemetry::RETENTION_DAYS`], which no tenant can
+/// write or clear.
+pub const PLATFORM_DIAGNOSTICS_EXPIRATION: ExpirationDeclaration =
+    ExpirationDeclaration::Deployment {
+        horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+            wyrd_spec::platform_telemetry::RETENTION_DAYS,
+        ),
+    };
+
+/// Every built-in table that declares expiration, as `(namespace, name,
+/// declaration)`.
+///
+/// Forge reads this to find tables whose horizon applies without any tenant
+/// policy row: deployment-owned tables and tenant tables with a default.
+pub fn expirable_builtins() -> impl Iterator<
+    Item = (
+        crate::namespaces::BifrostNamespace,
+        &'static str,
+        ExpirationDeclaration,
+    ),
+> {
+    BUILTIN_TABLES.iter().filter_map(|definition| {
+        let namespace =
+            crate::namespaces::BifrostNamespace::from_domain_namespace(definition.namespace)?;
+        (definition.expiration != ExpirationDeclaration::Retained).then_some((
+            namespace,
+            definition.name,
+            definition.expiration,
+        ))
+    })
+}
+
+/// Return the twenty-three built-in logical FQNs in canonical order.
 #[must_use]
 pub fn builtin_fqns() -> Vec<String> {
     BUILTIN_TABLES
@@ -1339,6 +1433,54 @@ mod tests {
     use wyrd_spec::vala::api::{VARIANT_MAX_DEPTH, VARIANT_MAX_ENCODED_BYTES};
     use wyrd_spec::vala::{ACT_PRINCIPAL_ID, SUB_PRINCIPAL_ID};
     use wyrd_types::variant::variant_field;
+
+    /// Usage history keeps 13 calendar months by default and at least, every
+    /// other built-in is retained, every dataset is tenant-owned with no bound
+    /// or default, and an unknown name is retained.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a resolved declaration differs from its table's.
+    #[test]
+    fn table_expiration_resolves_declarations() {
+        use crate::namespaces::BifrostNamespace;
+        for definition in &BUILTIN_TABLES {
+            let namespace = BifrostNamespace::from_domain_namespace(definition.namespace)
+                .expect("built-in namespace resolves");
+            assert_eq!(
+                table_expiration(namespace, definition.name),
+                definition.expiration
+            );
+        }
+        let thirteen_months = Some(wyrd_spec::vala::expiration::ExpirationHorizon::months(13));
+        assert_eq!(
+            table_expiration(BifrostNamespace::Audit, UsageHourlyTable::NAME),
+            ExpirationDeclaration::Tenant {
+                minimum: thirteen_months,
+                default: thirteen_months,
+            }
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Datasets, "events"),
+            ExpirationDeclaration::TENANT
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Rum, RumEventsTable::NAME),
+            ExpirationDeclaration::TENANT,
+            "browser events retain until a tenant administrator sets a horizon"
+        );
+        assert_eq!(
+            table_expiration(BifrostNamespace::Traces, "not_a_table"),
+            ExpirationDeclaration::Retained
+        );
+        assert_eq!(
+            expirable_builtins().count(),
+            BUILTIN_TABLES
+                .iter()
+                .filter(|definition| definition.expiration != ExpirationDeclaration::Retained)
+                .count()
+        );
+    }
 
     /// The registry owns three `OTel` signal tables and no removed physical name.
     ///
@@ -1441,8 +1583,9 @@ mod tests {
     /// non-null zoned timestamp, partitioned alone at the ledger granularity;
     /// attributable tables sort environment, Service name, and Service version
     /// nulls first, then time newest first, while audit sorts on time alone;
-    /// each Bloom default is exactly the ledger's; and every table declares
-    /// the six shared dimensions once.
+    /// each Bloom default is exactly the ledger's; and every table but usage
+    /// declares the six shared dimensions once. Usage sorts hour then source,
+    /// blooms its delivery id, and declares none of them.
     ///
     /// # Panics
     ///
@@ -1481,9 +1624,11 @@ mod tests {
                         PartitionTransformWire::Hour,
                         &["series_id", "metric_name"],
                     ),
-                    ("gateway", "calls") => {
-                        ("started_at", PartitionTransformWire::Hour, &["call_id"])
-                    }
+                    ("gateway", "calls") => (
+                        "started_at",
+                        PartitionTransformWire::Hour,
+                        &["call_id", "requested_deployment"],
+                    ),
                     ("drift", "observations") => {
                         ("created_at", PartitionTransformWire::Day, &["series"])
                     }
@@ -1540,10 +1685,43 @@ mod tests {
                     ("experiments", "metrics" | "hardware") => {
                         ("observed_at", PartitionTransformWire::Day, &[])
                     }
+                    ("rum", "events") => (
+                        "wyrd_ingested_at",
+                        PartitionTransformWire::Hour,
+                        &["application_id", "session_id", "event_id", "trace_id"],
+                    ),
                     ("system", "audit_log") => ("created_at", PartitionTransformWire::Day, &[]),
+                    ("system", "query_profiles") => (
+                        "recorded_at",
+                        PartitionTransformWire::Day,
+                        &["wyrd_request_id"],
+                    ),
+                    ("system", "usage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["delivery_id"])
+                    }
+                    ("system", "storage_hourly") => {
+                        ("hour_start", PartitionTransformWire::Day, &["origin"])
+                    }
+                    ("github", "pull_request_reviews") => (
+                        "observed_at",
+                        PartitionTransformWire::Day,
+                        &[
+                            "host",
+                            "repository_id",
+                            "pr_number",
+                            "head_sha",
+                            "generation",
+                            "request_key",
+                            "delivery_id",
+                            "execution_id",
+                            "verifier_card_uid",
+                        ],
+                    ),
                     _ => panic!("{fqn} declares no pinned time column"),
                 };
-            let audit = definition.name == "audit_log";
+            let usage = definition.name == "usage_hourly";
+            let storage_hourly = definition.name == "storage_hourly";
+            let audit = matches!(definition.name, "audit_log" | "query_profiles");
             // Tracking sorts and Blooms are their own approved layouts, pinned
             // by `tables::experiments`' layout test.
             let tracking = definition.namespace == "experiments";
@@ -1554,7 +1732,19 @@ mod tests {
                 vec![PartitionFieldWire::new(column, transform)],
                 "{fqn} partitions only on its time column"
             );
-            let sort = if audit {
+            let sort = if usage {
+                vec![sort_asc(column), sort_asc("source")]
+            } else if storage_hourly {
+                vec![sort_asc(column), sort_asc("origin")]
+            } else if definition.namespace == "github" {
+                vec![
+                    sort_asc("host"),
+                    sort_asc("repository_id"),
+                    sort_asc("pr_number"),
+                    sort_desc(column),
+                    sort_desc("generation"),
+                ]
+            } else if audit {
                 vec![sort_desc(column)]
             } else {
                 vec![
@@ -1567,16 +1757,19 @@ mod tests {
             if !tracking {
                 assert_eq!(declared.sort_keys, sort, "{fqn} sort keys");
             }
-            let blooms: Vec<&str> = if audit {
-                vec![
-                    "sub_principal_id",
-                    "act_principal_id",
-                    "wyrd_request_id",
-                    "resource",
-                ]
-            } else {
-                ATTRIBUTION.iter().chain(lookup).copied().collect()
-            };
+            let blooms: Vec<&str> =
+                if usage || storage_hourly || definition.name == "query_profiles" {
+                    lookup.to_vec()
+                } else if audit {
+                    vec![
+                        "sub_principal_id",
+                        "act_principal_id",
+                        "wyrd_request_id",
+                        "resource",
+                    ]
+                } else {
+                    ATTRIBUTION.iter().chain(lookup).copied().collect()
+                };
             if !tracking {
                 assert_eq!(declared.bloom_columns, blooms, "{fqn} Bloom defaults");
             }
@@ -1587,6 +1780,10 @@ mod tests {
                     .iter()
                     .filter(|field| field.name() == dimension)
                     .collect();
+                if usage || storage_hourly {
+                    assert!(declared.is_empty(), "{fqn} declares no {dimension}");
+                    continue;
+                }
                 assert_eq!(declared.len(), 1, "{fqn} declares {dimension} once");
                 assert_eq!(
                     declared[0].data_type(),
@@ -1862,12 +2059,12 @@ mod tests {
     /// The managed envelope Bifrost appends after a verification table's
     /// authored columns, in physical order.
     ///
-    /// This is the seven-field envelope the Bifrost design fixes for every
+    /// This is the eight-field envelope the Bifrost design fixes for every
     /// table: nullable `workload_card_uid`, `subject_card_uid`, and `run_id`,
-    /// the required `sub_principal_id`/`act_principal_id` pair, and the
-    /// required request and ingestion-time columns. The tenant is a property of
-    /// the physical table and of each Parquet footer, never a row column, and
-    /// Bifrost stamps no per-row position.
+    /// the required `sub_principal_id`/`act_principal_id` pair, the required
+    /// request and ingestion-time columns, and the required server-stamped
+    /// UUIDv7 `wyrd_row_id`. The tenant is a property of the physical table and
+    /// of each Parquet footer, never a row column.
     fn verification_managed_envelope() -> Vec<Field> {
         vec![
             utf8(WORKLOAD_CARD_UID, true),
@@ -1877,6 +2074,11 @@ mod tests {
             utf8(ACT_PRINCIPAL_ID, false),
             utf8(wyrd_spec::vala::WYRD_REQUEST_ID, false),
             ts_us_utc(WYRD_INGESTED_AT, false),
+            Field::new(
+                wyrd_spec::vala::WYRD_ROW_ID,
+                DataType::FixedSizeBinary(16),
+                false,
+            ),
         ]
     }
 
@@ -2287,9 +2489,9 @@ mod tests {
         assert_resource_promotions(&metrics, "metrics");
 
         for (fields, width) in [
-            (traces::spans::SPAN_FIELDS, 65),
-            (logs::records::LOG_FIELDS, 46),
-            (metrics::points::METRIC_FIELDS, 59),
+            (traces::spans::SPAN_FIELDS, 66),
+            (logs::records::LOG_FIELDS, 47),
+            (metrics::points::METRIC_FIELDS, 60),
         ] {
             assert_eq!(
                 managed_columns::canonical_physical_fields(fields).len(),
@@ -2344,6 +2546,47 @@ mod tests {
                 .expect("metrics project")
                 .0,
         ]
+    }
+
+    /// Every OTLP table's rows, nanosecond instants and 16-byte ids
+    /// included, round-trip through a sealed Vortex run unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a table's batch does not write, open, or decode back to
+    /// the rows written.
+    #[test]
+    fn otlp_rows_round_trip_through_a_sealed_vortex_run() {
+        let directory = tempfile::tempdir().expect("run directory");
+        for (name, batch) in ["spans", "logs", "metrics"]
+            .into_iter()
+            .zip(promotion_batches())
+        {
+            let registered =
+                iceberg::arrow::arrow_schema_to_schema_auto_assign_ids(&batch.schema())
+                    .expect("the batch has an Iceberg projection");
+            let stamped =
+                stamp_registered_field_ids(&batch, &registered).expect("the batch stamps");
+            let path = directory.path().join(format!("{name}.vortex"));
+            std::fs::write(
+                &path,
+                crate::vortex::tests::write_sealed(
+                    &stamped,
+                    &[],
+                    wyrd_spec::DataTenantId::new_v7(),
+                ),
+            )
+            .expect("the run is stored");
+            let decoded: Vec<RecordBatch> = crate::vortex::SealedRun::open_recovered(&path)
+                .expect("the run opens")
+                .into_batches(None, 8192)
+                .expect("the run decodes")
+                .collect::<Result<_, _>>()
+                .expect("every batch decodes");
+            let decoded = arrow::compute::concat_batches(&stamped.schema(), &decoded)
+                .expect("decoded batches share the sealed schema");
+            assert_eq!(decoded, stamped, "{name} rows round-trip");
+        }
     }
 
     /// Replace every row of `name` with a value no source field derives.

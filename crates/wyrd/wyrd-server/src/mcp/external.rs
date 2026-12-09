@@ -547,22 +547,34 @@ impl ExternalMcp {
             .tenant_conn(tenant)
             .await
             .map_err(registry_db_error)?;
-        let stored = wyrd_sql::queries::operator_connections::list_connections(&mut conn)
-            .await
-            .map_err(registry_db_error)?;
-        conn.commit().await.map_err(registry_db_error)?;
+        let connections =
+            wyrd_sql::queries::operator_connections::list_connections(&mut conn, None, None)
+                .await
+                .map_err(registry_db_error)?;
         // ponytail: the first matching connection in name order; add an
         // explicit choice if a tenant needs two identities at one origin.
-        let Some(stored) = stored.into_iter().find(|stored| {
-            stored.view.status == OperatorConnectionStatus::Active
+        let Some(matched) = connections.into_iter().find(|view| {
+            view.status == OperatorConnectionStatus::Active
                 && matches!(
-                    &stored.view.config,
+                    &view.config,
                     OperatorConnectionConfig::Http { origin, auth: HttpAuthScheme::Basic }
                         if origin == issuer
                 )
         }) else {
+            conn.commit().await.map_err(registry_db_error)?;
             return Ok(None);
         };
+        let Some(stored) = wyrd_sql::queries::operator_connections::get_connection(
+            &mut conn,
+            matched.connection_id,
+        )
+        .await
+        .map_err(registry_db_error)?
+        else {
+            conn.commit().await.map_err(registry_db_error)?;
+            return Ok(None);
+        };
+        conn.commit().await.map_err(registry_db_error)?;
         let unusable = || {
             upstream(
                 "external MCP authorization failed",

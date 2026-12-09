@@ -6,6 +6,7 @@ the session ``WyrdTestServer`` exports; each story writes its own fixed
 """
 
 import asyncio
+import json
 import threading
 import time
 import urllib.error
@@ -15,6 +16,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import pyarrow
 import pytest
@@ -496,3 +498,54 @@ def test_out_of_range_deadline_is_refused(wyrd_server: WyrdTestServer, deadline_
     with pytest.raises(WyrdError) as raised:
         asyncio.run(stream())
     assert raised.value.code == "WYRD_VALA_400_QUERY_INVALID_SQL"
+
+
+def reopened(bifrost: Bifrost, request_id: str) -> dict[str, Any]:
+    """The recorded profile of ``request_id``, once its history write lands."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return bifrost.profile(request_id)["profile"]
+        except WyrdError as error:
+            if error.code != "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND" or time.monotonic() > deadline:
+                raise
+            time.sleep(0.2)
+
+
+def test_profiled_sql_reports_and_reopens_its_own_execution(
+    wyrd_server: WyrdTestServer, bifrost: Bifrost, inferences: str
+) -> None:
+    query = (
+        f"SELECT model, SUM(tokens) AS tokens FROM {inferences}"
+        " WHERE status = $1 AND model <> $2 GROUP BY model"
+    )
+    binds = ["ok", "secret_bind_value"]
+
+    plain = bifrost.sql(query, binds)
+    profiled = bifrost.sql(query, binds, profile=True)
+
+    assert plain.terminal.profile is None
+    assert (
+        profiled.to_arrow().to_pylist()
+        == plain.to_arrow().to_pylist()
+        == [{"model": "opus", "tokens": 400}]
+    )
+    profile = profiled.terminal.profile
+    assert profile is not None
+    assert profile["outcome"] == "success"
+    assert profile["coverage"]["metrics"] == "complete"
+    assert any(node["operator"] == "AggregateExec" for node in profile["nodes"])
+    assert "secret_bind_value" not in json.dumps(profile)
+    assert reopened(bifrost, profile["request_id"]) == profile
+
+    stranger = Bifrost(
+        client=WyrdClient(
+            credential=wyrd_server.scoped_api_key("profile_stranger", ["bifrost_query:read"])
+        )
+    )
+    with pytest.raises(WyrdError) as refused:
+        stranger.profile(profile["request_id"])
+    assert refused.value.code == "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN"
+    with pytest.raises(WyrdError) as missing:
+        bifrost.profile("00000000-0000-7000-8000-000000000000")
+    assert missing.value.code == "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND"

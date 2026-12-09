@@ -69,7 +69,7 @@
             <a class="vs" href="#/query" style="color:var(--declare)">Open in Query ↗</a>
           </span>
         </div>
-        <div style="display:grid;grid-template-columns:repeat(5,minmax(0,1fr))">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,128px),1fr))">
           <div class="vital">
             <span class="h">Requests</span>
             <span class="vv">12,480</span>
@@ -102,7 +102,8 @@
           <span class="h">Components</span>
           <span class="vs">each node shows its own verification · click to open</span>
         </div>
-        <div class="pb" style="display:grid;grid-template-columns:minmax(0,180px) 40px minmax(0,220px) 40px minmax(0,1fr);align-items:center;padding:24px 16px">
+        <div class="scroll" role="region" aria-label="Components" tabindex="0">
+        <div class="pb" style="display:grid;grid-template-columns:minmax(0,180px) 40px minmax(0,220px) 40px minmax(220px,1fr);align-items:center;padding:24px 16px;min-width:600px">
           <div class="node self">
             <span style="display:flex;justify-content:space-between;gap:6px">
               <span class="kind" style="font-size:10px;padding:0 6px">
@@ -181,6 +182,7 @@
             </a>
           </div>
         </div>
+        </div>
       </div>
       <div class="panel">
         <div class="ph">
@@ -190,7 +192,7 @@
             <a class="vs" href="#/query" style="color:var(--declare)">Open in Query ↗</a>
           </span>
         </div>
-        <table>
+        <div class="scroll" role="region" aria-label="By component" tabindex="0"><table>
           <tbody>
             <tr>
               <th>card_uid</th>
@@ -223,7 +225,7 @@
               <td>—</td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
       <div class="panel">
         <div class="ph">
@@ -233,7 +235,7 @@
             <a class="vs" href="#/query" style="color:var(--declare)">Open in Query ↗</a>
           </span>
         </div>
-        <table>
+        <div class="scroll" role="region" aria-label="Verification" tabindex="0"><table>
           <tbody>
             <tr>
               <th>Verifier</th>
@@ -267,14 +269,14 @@
                 ✓ 0.06</span></td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
       <div class="panel">
         <div class="ph">
           <span class="h">Change Requests</span>
           <span class="vs">open changes to this Service</span>
         </div>
-        <table>
+        <div class="scroll" role="region" aria-label="Change Requests" tabindex="0"><table>
           <tbody>
             <tr>
               <th>Change Request</th>
@@ -295,10 +297,10 @@
                 ✓ verified</span></td>
             </tr>
           </tbody>
-        </table>
+        </table></div>
       </div>
     </div>
-    <aside style="flex: 1 1 320px; max-width: 380px; display: flex; flex-direction: column; gap: 16px;">
+    <aside style="flex: 1 1 320px; min-width: 0; max-width: 380px; display: flex; flex-direction: column; gap: 16px;">
       <div class="panel">
         <div class="ph">
           <span class="h">Deployment</span>
@@ -399,3 +401,12 @@ wyrd.service.card_uid=01a2f0b1…e4c09</pre>
   </div>
 
 </div>
+
+<style>
+  /* Narrow widths: panel headings wrap instead of squeezing, and dense diagrams and tables scroll inside their panel. */
+  .ph { flex-wrap: wrap; gap: 4px 12px; }
+  .scroll { overflow-x: auto; }
+  .scroll table { min-width: 600px; }
+  /* The leaf column above holds the longest badges, so it keeps 220px; a badge row still wraps rather than bleed. */
+  .node > span:first-child { flex-wrap: wrap; }
+</style>

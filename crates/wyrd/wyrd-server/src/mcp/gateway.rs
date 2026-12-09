@@ -45,6 +45,9 @@ pub(super) const GET_GOVERNANCE: &str = "gateway.get_governance_policy";
 /// Wire name of the effective capture policy read.
 pub(super) const GET_CAPTURE: &str = "gateway.get_capture_policy";
 
+/// Wire name of the Gateway status read.
+pub(super) const GET_STATUS: &str = "gateway.get_status";
+
 /// Wire name of the single redacted provider credential read.
 pub(super) const GET_CREDENTIAL: &str = "gateway.get_provider_credential";
 
@@ -86,12 +89,13 @@ pub(super) const DELETE_GOVERNANCE: &str = "gateway.delete_governance_policy";
 
 /// Every gateway tool in catalog order: reads, replacements, then destructive
 /// operations.
-pub(super) const TOOLS: [&str; 18] = [
+pub(super) const TOOLS: [&str; 19] = [
     LIST_CREDENTIALS,
     LIST_DEPLOYMENTS,
     GET_FALLBACK,
     GET_GOVERNANCE,
     GET_CAPTURE,
+    GET_STATUS,
     GET_CREDENTIAL,
     GET_DEPLOYMENT,
     PUT_CREDENTIAL,
@@ -211,6 +215,19 @@ pub(super) fn gated() -> Vec<(Tool, Permission)> {
             "Get gateway capture policy",
             "Read this tenant's effective gateway payload capture policy and its version. \
              Requires gateway read permission.",
+            literal(NO_INPUT),
+            Effect::Read,
+            Permission::gateway_read(),
+        ),
+        (
+            GET_STATUS,
+            "Get gateway status",
+            "Read this tenant's price catalog freshness, analytics and enforcement prices in \
+             force, quota limits with consumption, remaining allowance, reset and refusal code, \
+             replica-local deployment cooldown, and metadata recording health, as the answering \
+             replica's enforcement owners hold them. Consumption is approximate across replicas \
+             and labelled with its refresh time; null means unknown. Requires gateway read \
+             permission.",
             literal(NO_INPUT),
             Effect::Read,
             Permission::gateway_read(),
@@ -393,6 +410,10 @@ impl WyrdMcpHandler {
             GET_CAPTURE => {
                 no_arguments(name, arguments)?;
                 Ok(structured(gateway.capture(caller)).await)
+            }
+            GET_STATUS => {
+                no_arguments(name, arguments)?;
+                Ok(structured(Box::pin(gateway.status(caller))).await)
             }
             DELETE_FALLBACK => {
                 no_arguments(name, arguments)?;
@@ -582,7 +603,7 @@ async fn structured<T: Serialize>(
 mod tests {
     use rmcp::model::Tool;
 
-    use super::{TOOLS, gated};
+    use super::{APPLY_DEPLOYMENTS, DELETE_CREDENTIAL, PUT_CREDENTIAL, TOOLS, gated};
 
     /// Proves the catalog advertises every gateway tool once, in order, with
     /// object input schemas and effect annotations matching its operation.
@@ -591,10 +612,10 @@ mod tests {
     /// Panics when the advertised names or order differ from [`TOOLS`], when
     /// a tool lacks annotations, has effect hints that disagree with its
     /// read/destructive operation, or a non-object input schema, when the
-    /// credential write (index 7) lacks its description, a required storage
-    /// claim, or still denies accepting secrets, and when the collection
-    /// apply (index 9) or the name-keyed tool at index 14 has a different
-    /// schema title or required fields.
+    /// credential write lacks its description, a required storage claim, or
+    /// still denies accepting secrets, and when the collection apply or the
+    /// name-keyed credential delete has a different schema title or required
+    /// fields.
     #[test]
     fn gateway_catalog_annotates_every_administration_operation() {
         let tools: Vec<Tool> = gated().into_iter().map(|(tool, _)| tool).collect();
@@ -615,7 +636,13 @@ mod tests {
             }
             assert_eq!(tool.input_schema["type"], "object", "{name}");
         }
-        let put_credential = &tools[7];
+        let tool = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("the catalog advertises every named tool")
+        };
+        let put_credential = tool(PUT_CREDENTIAL);
         assert_eq!(
             put_credential.input_schema["title"],
             "ProviderCredentialWrite"
@@ -642,9 +669,12 @@ mod tests {
             "put-credential description still denies accepting any secret value: \
              {put_credential_description}"
         );
-        assert_eq!(tools[9].input_schema["title"], "ProviderDeploymentsApply");
         assert_eq!(
-            tools[14].input_schema["required"],
+            tool(APPLY_DEPLOYMENTS).input_schema["title"],
+            "ProviderDeploymentsApply"
+        );
+        assert_eq!(
+            tool(DELETE_CREDENTIAL).input_schema["required"],
             serde_json::json!(["name"])
         );
     }

@@ -28,7 +28,8 @@ drift, not permission for code and documentation to diverge.
   - [Data](#data) · [Model](#model) · [Artifact](#artifact) · [Experiment](#experiment)
   - [Prompt](#prompt) · [Agent](#agent) · [Mcp](#mcp)
   - [Service](#service) · [Audit](#audit)
-  - [Verifier](#verifier) · [Bifrost](#bifrost)
+  - [Verifier](#verifier) · [Bifrost](#bifrost) · [Browser RUM](#browser-rum) ·
+    [Saved analytics](#saved-analytics)
   - [Trigger](#trigger) · [Operator](#operator)
 - [Registry lifecycle](#registry-lifecycle) — composite declaration, card blob, idempotency
 - [Bifrost design](./bifrost-design.md) — OLAP warehouse: tables, Scribe ingest, Oracle admission, Forge, public surface
@@ -406,6 +407,17 @@ Gate is the server dispatcher, not a deployment role or client type. Language
 bindings wrap `wyrd_client::Bifrost`; they do not assemble independent query
 and ingest clients or implement their own HTTP or gRPC transports.
 
+Tenant usage follows the same rule. `GET /v1/usage`, the MCP read tool
+`usage.read`, `wyrd_client::Usage` and its Python (`wyrd.usage.Usage`) and
+TypeScript (`Usage`) projections, and Settings → Workspace → Usage all read one
+server-owned `UsageReport`: exact accepted-ingress totals by UTC hour or day and
+closed source, the meter version, accounting start, retained-from bound,
+recording freshness and provisional status, the tenant's stored and
+standalone object bytes now, and standalone storage accrued over the range,
+both reported apart from ingress. The caller needs `usage:read`. No surface
+regroups sources, infers compression, or owns a billing cap; mechanics are in
+`architecture/bifrost-design.md` § Ingress accounting.
+
 ---
 
 ## Kind catalog
@@ -431,6 +443,9 @@ relationship), `Skill`, and `Bifrost` (server state) are not Card kinds.
 Every Card uses one envelope: `apiVersion: wyrd/v1`, `metadata`, `kind`,
 `spec`, server-derived `relationships`, and server-managed `status`. There is
 no outer `kind: Card` wrapper and no `spec.type` discriminator.
+`relationships` holds the Card's outbound references only (`outbound`,
+`outbound_refs`); the Cards referencing it are paged through `cards.related`
+(see Related Cards), and a lookup's bounded `inbound_refs` preview.
 `metadata.labels` are short indexed classification fields that humans,
 agents, and inventory views filter on; `metadata.annotations` carry
 longer descriptive context that travels with the Card but is not indexed.
@@ -801,6 +816,8 @@ spec:
                                  # Importing it materializes the service's locked card snapshot
                                  # at runtime. Wyrd doesn't import this; the deploy image does.
   verified_by: [VerificationBinding]
+  charts?: [DeclaredChart]       # { name, title, visualization, query: inline } — versioned with
+                                 # the Service; validated at registration, never executed there.
 ```
 
 Identity is derived from the Service's `card_ref` and bound on first deploy
@@ -837,7 +854,12 @@ is a server-internal write holding no token, role, or grant; Scribe stamps
 each captured row with the verified pair the call ran under. Each `wyrd-server` process stages captures on its one
 Scribe outbox, which submits in-process when Scribe runs in the pod
 (`WYRD_TARGET`) and otherwise over the peer plane to a live, ready Scribe,
-retrying Scribe backpressure. A standalone capturing call reserves its outbox slot during
+retrying Scribe backpressure. Every terminal call, including one policy refuses
+after authentication, stages one non-content `bifrost.gateway.calls` row whatever the
+capture policy says. A call recording metadata alone reserves no slot and never
+waits: its row is staged unreserved and, when the outbox is full, shed and
+counted lost under the tenant, and `GET /admin/gateway/status` reports the
+replica's staged and lost counts. A standalone call that captures payload content reserves its outbox slot during
 admission, before it is charged or dispatched; while the outbox is full,
 admission backs off and retries until the call's deadline, and then refuses the
 call with the retryable `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`. A reserved
@@ -1310,8 +1332,15 @@ Content-Type: application/json
 Gateway request, token, concurrency and spending-budget checks use a per-server
 cache of tenant policy, refreshed shared usage and pending local reservations.
 Each server reserves atomically against its local view before provider dispatch.
-Quota admission and accounting do not await PostgreSQL; the existing Gateway
-background lifecycle batches usage writes and refreshes shared state. This
+Admission and settlement run in process memory and never await PostgreSQL on a
+held view. A tenant with no current shared view awaits one read-through load,
+shared by its concurrent calls and bounded by the call's deadline, then is
+admitted or denied as usual. The existing Gateway background lifecycle persists
+shared usage as per-server aggregates (window counts, concurrency leases and one
+absolute spend total per budget subject, target and period), never per-call
+rows, and
+refreshes shared state; a usage change another server commits is announced on
+`LISTEN`/`NOTIFY` and reloads that tenant's view in the background. This
 guarantee excludes explicit authentication/token exchanges and administration.
 
 Enforcement across servers is approximate, including monetary budgets. A
@@ -1322,16 +1351,220 @@ preserve tenant isolation and combine server contributions without losing local
 pending reservations or double-counting retried/committed updates. Local
 concurrency releases when execution ends, including stream completion.
 
-Missing usable policy/usage, unhealthy refresh or full pending-accounting state
-refuses quota-covered work before dispatch with retryable
-`503 WYRD_SERVER_503_SERVICE_UNAVAILABLE` until background recovery succeeds.
-Unknown policy is not assumed unrestricted. Cache misses do not substitute a
-synchronous quota-path database read. Buffers and background work remain bounded
+A cache miss never refuses a valid request. A read-through load that storage
+fails, or full pending-accounting state, refuses quota-covered work before
+dispatch with retryable `503 WYRD_SERVER_503_SERVICE_UNAVAILABLE`. Unknown
+policy is not assumed unrestricted. Buffers and background work remain bounded
 under the existing Gateway lifecycle, and normal shutdown drains accepted work;
 an expired shutdown deadline may lose unflushed usage.
 
 These approximate quota rules never relax permission checks, tenant isolation,
 credential handling, or the capture-slot reservation required before dispatch.
+
+#### Gateway pricing and status
+
+The server refreshes the genai-prices catalog in the background on
+`[gateway.price_catalog]`'s interval (hourly by default), validates each
+document, stores each content revision once, and activates the newest for
+analytics on every replica; a replica that cannot reach the source adopts the
+newest revision another stored. A failed refresh keeps the last-good revision
+and its age. No request fetches a price.
+
+Each call is valued twice from memory at admission. Analytics uses the tenant's
+active pricing versions, which override the catalog, then the active catalog
+revision; it fills `cost`, `currency` and `pricing_versions`. Enforcement uses
+the same tenant versions, then the catalog revision `catalog_revision` the
+governance policy pinned: a governance `PUT` with a budget or with
+`unknown_cost: reject` pins the revision active at that moment and any other
+policy pins none, so a catalog refresh never changes what an existing budget
+charges until the policy is saved again. `budget_cost`, `budget_currency` and
+`budget_pricing_versions` are set only when enforcement differs from
+analytics. A call with no usable price keeps a null cost, never zero. Without one,
+work a rejecting budget covers, or any work when `unknown_cost` is `reject`,
+is refused before dispatch; a report-only budget admits it with an unknown
+cost. Tiered rates
+apply by input token count. A usage dimension no rate names leaves the call
+unpriced, except a subset such as cached input, which its parent's rate
+already charges; a subset with its own rate is charged at it and removed from
+its parent, so nothing is counted twice.
+
+Tenant price versions are immutable, append-only history. A price change is a
+new version with its own effective time; the version in force is the latest
+active one effective at or before admission, and each call keeps the version
+and cost it was admitted under. A stored version's content (model, version,
+currency, effective time, rates) is written once and never rewritten:
+resending a version with identical content is accepted and writes nothing,
+and resending it with different content is refused with
+`WYRD_GATEWAY_409_RESOURCE_CONFLICT`. Eligibility is the separate `active`
+column, not part of the stored entry; retiring a model's versions, omitting a
+version from a governance `PUT`, or deleting governance sets only `active`.
+
+`GET /admin/gateway/status` (also MCP `gateway.get_status`, `wyrd gateway status`
+and each SDK) needs `gateway:read` and reports what this replica's enforcement
+owners hold: catalog source, state (`current`, `stale` past two intervals, or
+`unavailable`), revision and age; the pinned enforcement revision; the
+analytics and enforcement price in force per model; one quota entry per limit
+measure and budget with limit, consumption, remaining, reset, currency and the
+refusal code a covered call meets (null for a budget that only reports),
+always labelled approximate with its
+refresh time; replica-local deployment cooldown; and recording counts.
+Unknown values stay null. Status is not a strict cluster-wide total.
+
+The administration screens read bounded views instead of status, each needing
+`gateway:read` and costing a fixed number of flat SQL statements on one tenant
+transaction plus facts this replica holds in memory; none loads the runtime
+snapshot or opens a credential through KMS. Overview and credentials read one
+statement; Deployments two (the deployment page with credential state, then the
+policy row for fallback); Controls three (the policy row, the active pricing
+currency, the page of deployment models); Pricing four (the policy row, the
+active currency, the page of model identities, then one price batch for the
+shown models and an opened model beyond them, skipped when empty) and a fifth
+for the opened model's history. No view packs a page into SQL-built JSON.
+`GET /admin/gateway/views/{overview,deployments,controls,pricing,credentials}`
+page by name with `after` and `limit` (1–200, default 200) and answer `next`;
+`pricing` also takes `model` for one model's version history, newest first,
+paged by `before`; `credentials` also takes `name` to read just that
+credential, so a key linked from a deployment beyond the first page still
+shows. Controls carries governance without pricing. Section writes
+need `gateway:write`: `PATCH /admin/gateway/governance-policy` replaces only the
+named `limits`, `budgets` or `unknown_cost`; `POST /admin/gateway/model-prices`
+adds one tenant version (the server names it and refuses a clashing start or a
+second currency); `POST /admin/gateway/model-prices/retire` deactivates one
+model's versions, which are retained. A full governance `PUT` writes pricing in
+one set-based statement, so its cost does not grow with retained history.
+`GET /principals/choices` (`service_accounts:write`) pages assignable principals
+as id and label only, or resolves up to 200 `ids` in one batch, for subject
+pickers. `bifrost.gateway.calls` carries `requested_deployment`, the requested
+model's deployment as a Bloom-filtered scalar, so a deployment filter prunes
+other deployments' files; a warehouse holding the older built-in schema is
+rebuilt under the built-in schema rule.
+
+A spending budget (`GatewayBudget`) names its `subject`, its `target`
+(`all`, one deployment, or one model), its `period` and a positive amount;
+at most one budget exists per subject, target and period. Every provider
+attempt, including a chargeable failed or fallback attempt, counts against the
+budgets whose target matches its actual deployment and model. An omitted
+`on_exhaustion` is `allow_and_report`, which reports an exhausted budget
+without refusing; only an explicit `reject` refuses new covered calls.
+Admission checks each fallback candidate before dispatch: an exhausted
+rejecting budget removes only the candidates it covers, and the call is
+refused only when no candidate remains. An unpriced candidate's cost stays
+unknown; it is admitted unless a rejecting budget covers it or `unknown_cost`
+is `reject`, because a rejecting budget needs a bounded maximum cost. A
+report-only budget's spend counts only the known cost of the attempts it
+covers, so an unpriced attempt adds nothing to it and its cost stays
+unknown on its call and attempt records. `unknown_cost` stays a separate setting.
+
+#### Tenant resource policy and pricing
+
+Wyrd carries generic, versioned resource-policy and pricing contracts
+(`wyrd_spec::tenant_policy`). Core ships no plan names, prices or included
+commercial allowances. Operators supply values through these contracts, and
+enterprise billing owns agreements, invoices and payments.
+
+- **Shared primitives** (`wyrd_spec::accounting`). `Decimal` is the one
+  non-negative exact decimal carried as canonical text, used by Gateway prices
+  and costs and by resource pricing. `AccountingPeriod` is `calendar_day_utc`
+  or `calendar_month_utc`. `BudgetExhaustionAction` is `allow_and_report`
+  (the default when omitted) or `reject`. Currencies reuse the Gateway
+  `CurrencyCode`.
+- **Tenant policy.** `TenantPolicyDocument` is
+  `{"schema_version": "1", "spec": TenantPolicyV1}`, where `TenantPolicyV1`
+  holds `resources` and the tenant's Gateway `gateway` governance. A
+  `TenantPolicyRevision` pins one immutable server-minted
+  `TenantPolicyRevisionId`, its tenant, its PostgreSQL-derived `effective_from`
+  and the document. The document's schema version, the policy revision, the
+  usage meter version and Gateway price versions are independent identities.
+  An incompatible definition needs a new schema version.
+- **Resources** (`TenantResourcePolicyV1`). Every field is optional:
+  - `bifrost_ingress` (`IngressBudget`: period, positive bytes, action) limits
+    accepted logical Bifrost data per UTC period.
+  - `object_storage` (`StorageCapacityBudget`: positive bytes, action) limits
+    current retained standalone-object bytes, with no period.
+  - `default_retention` is an `ExpirationHorizon`; absent retains.
+  - `retention` holds exact-table `TableRetentionRule`s, at most one per
+    table. A horizon selects that duration, an explicit `null` retains, and a
+    table without a rule inherits the default. Retention reaches only eligible
+    Bifrost tables, under the existing expiration owner and its minimums. It
+    never expires Cards or standalone Files.
+  - `member_limit` is a positive tenant-member count enforced by the
+    membership provisioning owner. It is not a byte counter.
+
+  An absent budget is not configured. Budgets never reset when the policy
+  changes. Operator rules use the same types, are stored apart from the tenant
+  document under operator-only authority, and are evaluated alongside it. A
+  tenant edit cannot relax them: the smaller member limit applies, and each
+  budget is decided against both sources, the most severe answer winning.
+  Operator retention is a ceiling. A tenant-owned table's effective horizon is
+  the shorter of the tenant's choice and the operator's; a tenant retain does
+  not lift an operator horizon, an operator rule with `null` lifts the
+  operator default for that table, and table minimums still bind.
+  Deployment-configured tables keep their declared horizon.
+- **Resource pricing.** `UsagePricingDocument` is
+  `{"schema_version": "1", "spec": UsagePricing}`, and each
+  `UsagePricingRevision` has its own `UsagePricingRevisionId`. `UsagePricing`
+  has a `currency`, a monthly `base_fee`, an optional `bifrost_ingress`
+  (`IngressPricing`: `included_bytes` plus an overage `ByteRate`, an exact
+  `amount` per explicit `per_bytes` denominator) and an optional
+  `object_storage` (`StoragePricing`: `included_gib_month` and
+  `overage_per_gib_month`). Zero amounts are valid. An absent category has no
+  configured charge, and no pricing means no estimate. Included amounts never
+  refuse work; only budgets do. One pricing revision applies to a whole UTC
+  calendar month, and a change takes effect the next month without
+  repricing or proration. A usage report of exactly one UTC calendar month
+  carries a `UsageEstimate` under that month's revision: base, ingress,
+  storage and total amounts as exact decimals at the Gateway cost precision
+  (12 fractional digits, truncated). An unpriced category is zero; a charge
+  whose usage is not completely measured is `null`, and so is the total.
+- **Serving snapshot.** `TenantPolicySnapshot` (`schema_version` `"1"`) is
+  derived, rebuildable state assembled on read from the tenant's effective
+  policy revision and live PostgreSQL budget tables. It carries the effective
+  policy revision, the meter version, and optional current-day ingress,
+  current-month ingress and current-storage slots with their real source
+  timestamps. It has no history, and a missing slot is unknown, never zero.
+
+Documents decode with unknown fields refused. `TenantPolicyDocument::validate`
+refuses an out-of-range horizon, a duplicated retention table, and any Gateway
+governance violation, which it reports under `gateway.`. The server write
+owner validates each retention table name with the Bifrost table-name owner
+(`TableRef::parse_fqn`) and reports the offending
+`resources.retention[i].table`.
+
+Administration keeps each section with its existing owner. Tenant
+administrators read the effective policy at `GET /v1/tenant/policy`
+(`policy:read`) and replace their own budgets and member limit at
+`PUT /v1/tenant/policy/resources` (`policy:write`) at an expected revision;
+retention is written through the table expiration routes and Gateway
+governance through the Gateway routes, each advancing the revision in the
+same transaction that stores its section. Platform operators read and replace
+the operator rules, retention ceilings included, at
+`/platform/tenants/{tenant_id}/policy` and schedule pricing at
+`/platform/tenants/{tenant_id}/pricing`. Every write, from any source, mints
+one new effective revision; a stale expected revision is refused with 409 and
+changes nothing.
+
+Each replica caches tenants' effective rules and derived serving snapshot
+lazily. A cache hit answers budget admission with no SQL; concurrent misses
+share one bounded PostgreSQL read (`tenant_policy_entries`) that joins
+`wyrd.tenant_policies` with live active-period per-server ingress sums from
+`wyrd.tenant_ingress_budget_usage` (synced every 5–10s from each pod's
+in-memory Scribe acceptance counter) and current reconciled standalone bytes
+from `wyrd.tenant_storage_summary` (written solely by the hourly storage
+reconciler), with zero Oracle queries. Committed policy updates or deletions,
+storage summary updates, and ingress syncs that change a budgeted tenant's
+synced bytes hint the tenant on `wyrd_tenant_policy` (unchanged ingress
+heartbeats update freshness without emitting a hint). Each replica's listener
+marks hinted cached tenants dirty; a bounded background pull re-reads dirty
+tenants in batches (up to 256 every second) using the same single combined
+query, and a 60-second fallback reconciliation marks every cached tenant dirty
+so a dropped hint heals without reviving evicted entries or overwriting a newer
+fill. Because budget admission reads cached rules and synced control-plane
+totals, `reject` budgets are enforced eventually across replicas. Each slot
+carries its real source timestamp (`updated_at` for ingress, `measured_at` for
+storage), remains absent when unmeasured, and counts only inside its own period
+and within its per-resource staleness TTL (5 minutes for `bifrost_ingress`, 2
+hours for `object_storage`), after which an expired slot becomes unmeasured and
+emits a staleness metric rather than enforcing stale values indefinitely.
 
 #### Request correlator — `Wyrd-Request-Id`
 
@@ -1371,7 +1604,7 @@ one. Verification, its agent checks, and their gateway calls stay in that
 trace; deferred Verifier runs link to the request that enqueued them rather
 than becoming its children.
 
-Server spans export twice from one tracer provider:
+Server spans export from one tracer provider to up to three destinations:
 
 - The operator's configured trace backend (`WYRD_OTLP_ENDPOINT`) receives
   the server spans its own sampler samples: 1% of traces by default, or the
@@ -1419,6 +1652,20 @@ Server spans export twice from one tracer provider:
   conventions); the tenant id is never a span attribute. The copy is
   non-blocking and never fails the request, and it works with or without an
   operator endpoint and at operator ratio `0`.
+- With `WYRD_SELF_COLLECT_SERVER_TRACES=true`, the operator-sampled spans of
+  request work whose names are in the registered server-operation catalog
+  (`wyrd_spec::platform_telemetry::OPERATIONS`) are also written as safe
+  platform diagnostics to the system owner's `bifrost.traces.spans`, with no
+  external endpoint needed. Each record is rebuilt from the closed
+  `DiagnosticPolicy` fields (opaque ids, timing, operation, subsystem, closed
+  outcome, HTTP method and status, stable error code) and the writer's own
+  `wyrd-server` service name, version, replica and role; nothing is copied from
+  span attributes, events, links, status text, trace state or resource. Work
+  inside `wyrd_telemetry::diagnostic_work`, which the diagnostic writer and
+  reader open, is never projected. Platform administrators read these through
+  `/platform/telemetry/traces/*` (`wyrd_client::Platform::search_traces` and
+  `server_trace`); tenants never see them, and disabling collection or the
+  operator ratio leaves the tenant copy unchanged.
 
 Operator export uses the stock OpenTelemetry batch processor and its bounded,
 non-blocking queue; a full queue drops spans rather than delaying requests.
@@ -1544,10 +1791,13 @@ Consequences, stated so they stop drifting:
   validates the client-generated UUIDv7 `wyrd_batch_id` request field (the
   idempotency key; it is not a row column), stamps request-scoped
   `wyrd_request_id` and `wyrd_ingested_at` — the PostgreSQL admission instant,
-  read once per batch and never caller-supplied. Each table partitions on its
+  read once per batch and never caller-supplied — and stamps one row-scoped
+  `wyrd_row_id` (`FixedSizeBinary(16)`, UUIDv7, monotonic within a batch) per
+  row at Scribe admission. Each table partitions on its
   one declared time column, `wyrd_ingested_at` unless the registration names
-  another non-null timestamp column; any time value is accepted. Row
-  identity is batch-level; no per-row position is stamped.
+  another non-null timestamp column; any time value is accepted. Batch
+  idempotency remains batch-level; `wyrd_row_id` is volatile and excluded from
+  logical batch identity on retry.
 
 - **`card_uid` is optional and authorized, not trusted.** Its absence is valid
   generic telemetry and produces null `card_uid`; the authenticated publisher
@@ -3011,6 +3261,153 @@ including rows published while it runs. A Scribe that cannot be listed yields a
 degraded terminal; losing a Scribe whose capture was accepted fails the query,
 even before its first row. `bifrost-design.md` owns the source-selection and failure details.
 
+### Browser RUM
+
+Browser RUM is customer-application execution evidence linked to a Service: a
+browser's views, requests, errors, named actions, long tasks and Web Vitals,
+stored per tenant and read beside that Service's server traces. It is not a
+Card kind, a consent or policy engine, Session Replay, or direct public
+browser ingestion.
+
+```text
+browser (wyrd-ai/browser) -> application's same-origin relay
+  -> POST /v1/rum/applications/{name}/batches as the application's Service
+  -> Postgres event claims + Scribe outbox -> bifrost.rum.events
+  -> sessions, errors, performance reads -> HTTP and the Observe Browser view
+```
+
+- **Application.** A tenant RUM application (`wyrd.rum_applications`) names a
+  Service family and its allowed environments. A batch's release must be an
+  exact version of that Service. The browser cannot choose tenant, Service or
+  authority; the relay's credential and the stored application do.
+- **Collection.** `wyrd-ai/browser` is browser-safe: no native addon, Node API
+  or `WyrdClient`. Applications configure signals, sampling, session policy,
+  route and resource normalization, `beforeSend` filtering and redaction, and
+  the origins that receive W3C `traceparent`; they may start stopped and wire
+  their own consent through `start`, `stop` and `clear`. It never captures DOM
+  text, form values, bodies, headers or cookies. Delivery is bounded and never
+  blocks the page; diagnostics report queue, retries and drops.
+- **Ingest.** Event and batch ids are UUIDv7 and stable across retries.
+  Duplicate event ids within a single batch are rejected by request validation,
+  and each valid batch stages directly to Scribe under a deterministic batch-id
+  fence derived from `(application_id, batch_id)` with zero per-event PostgreSQL
+  receipt writes, so a retried batch stores nothing twice and `wyrd_ingested_at`
+  records the server-stamped ingestion time.
+- **Source maps.** CI injects content-derived debug ids
+  (`wyrd rum sourcemaps inject`) and uploads maps
+  (`wyrd rum sourcemaps upload`) as private storage objects indexed in
+  Postgres and recorded in the object inventory. Error reads resolve stacks by
+  debug id or by release and minified path, never by fetching frame URLs; a
+  late upload resolves earlier errors, and a deleted or expired map reports
+  `unavailable`. Original frames need `rum_source:read`.
+- **Reads.** Every read filters one application over a resolved absolute
+  ingestion-time (`ingested_at`) range. Sessions, a session's timeline, error
+  groups and an error's occurrences are pages of 50, reading 51, continued by
+  opaque cursors bound to the application, range and selection. A session
+  reports its latest event's release and environment and the first and last
+  client time of its events in range, not the session's lifetime. Errors
+  group exact stored type and message pairs with an approximate
+  affected-session estimate; a selected error is exact, with its mapping.
+  Performance runs seven statements, at most four at once, and answers once
+  after all settle: approximate p75 over each measured view's latest vital
+  sample, vital trends, and ten-row slow-page and slow-request previews, with
+  a failed section named in `problems` beside the others. Only requested
+  sections read events, and a failed application or permission check reads
+  none. The lowest and highest session sampling rates are reported, since
+  sampled data is not total traffic.
+- **Surfaces.** HTTP under `/v1/rum` and the Observe Browser view own
+  exploration reads; the `Rum` handle in `wyrd-client`, with Rust, Python and
+  TypeScript projections, covers applications, ingest and source maps only.
+  The CLI has the source-map commands. RUM has no MCP tools.
+- **Retention.** No RUM-specific default: events follow tenant table
+  expiration, and source artifacts follow the deployment's bucket lifecycle
+  rule on the tenant's `rum/` prefix; an expired object reads as an
+  `unavailable` mapping.
+
+[`wyrd-security-posture.md`](./wyrd-security-posture.md#resource-and-retained-data-visibility)
+owns the RUM permissions.
+
+### Saved analytics
+
+Saved queries, charts and dashboards are tenant resources, never Cards. Each
+has a stable `AnalyticsAssetId` and immutable numbered revisions. A definition
+holds SQL, typed parameter declarations, visualization settings and layout;
+it never holds results, credentials or rendered output. `wyrd-spec::analytics`
+owns the contract and its pure structural validation; the server
+`Analytics` owner in `wyrd-server` owns persistence, authorization and
+execution; HTTP `/v1/analytics/*`, `wyrd_client::Analytics` (Rust, Python,
+TypeScript), the `wyrd analytics` CLI and the `analytics.*` MCP tools are its
+projections.
+
+- **Revisions.** A save names the `base_revision` it edited; a stale base is
+  `WYRD_ANALYTICS_409_REVISION_CONFLICT` with `details.current_revision`, so
+  the editor rereads and merges instead of overwriting.
+- **Pins.** A chart's saved query and a dashboard's panels pin an exact
+  revision. Revising a library asset never changes what already pins it.
+  Archive refuses new placements (`WYRD_ANALYTICS_409_ASSET_ARCHIVED`) and
+  keeps existing pins working. Copy makes a new asset from one readable
+  revision, recording provenance.
+- **Association.** An asset is private to its maintainer unless associated
+  with a Service family, whose Card authority then governs it. A Service's
+  own `spec.charts` are versioned with the Service and carry inline queries.
+  Saving or revising an associated asset whose query cannot be restricted to
+  a Service population (a table without population columns) is
+  `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED`; the check plans the query and
+  runs nothing. Listing with `service_uid` reads a family's assets as viewed
+  in that exact version, so a reader of the version alone sees them.
+- **Access.** `GET /v1/analytics/assets/{id}/access` answers the maintainer,
+  association and one page of at most 100 explicit grants in grant order;
+  `next_cursor` passed as `after` reads the next page. A grant or revoke
+  answers the first page after the change. Dependency checks read the
+  recipient's own grants on the dependencies, never a displayed page.
+- **Execution.** Every run reads through the ordinary Bifrost query service
+  as the viewer, never the author. A Service-scoped run restricts every scan
+  to its `ResolvedPopulation`
+  ([Oracle](./bifrost-design.md#immutable-planning-and-source-authority)):
+  `exact` for `selections.scope` (one Service version's UID and its directly
+  declared component UIDs), or `family` for `family: true` with
+  `selections.service` (that recorded `service_name` across versions).
+  `family` beside `selections.scope` is `WYRD_SPEC_400_VALIDATION`. Each
+  outcome's executed query names the population that ran.
+  Result-schema drift is reported in the outcome and never edits the
+  definition. The executor resolves the selected range once per execution
+  and reaches SQL only through the query's typed `range_start`, `range_end`
+  and `bucket` bindings; it adds no time predicate to any scan. Time and
+  identity bounds are the statement's own: built-in and shared queries carry
+  explicit predicates on each source's time column, and authored SQL is
+  windowed only where it uses its range bindings. A dashboard runs at most
+  24 panels, at most `MAX_CONCURRENT_PANEL_READS = 4` reads at once,
+  deduplicating only reads identical in SQL, bindings and population within
+  one request; nothing is cached across requests or viewers. Each panel carries its own outcome, so a
+  refusal or failure never hides another panel. An unsaved definition
+  (built-in or declared charts) runs the same way through
+  `POST /v1/analytics/dashboards/execute`, so one page load is one request;
+  further `batches` of 24 and, with `family: true`, the Service family's
+  latest dashboard run in that same request under the same limit.
+- **Reopen.** `GET /v1/analytics/assets/{id}/query` returns a query or chart
+  with the query it runs, a saved reference resolved to its pinned revision in
+  the same read; the pinned target is authorized and audited like a direct
+  get, and a dashboard is `WYRD_ANALYTICS_400_INVALID_DEFINITION`.
+- **History and references.** `GET /v1/analytics/assets/{id}/revisions` and
+  `/references` answer pages of `COLLECTION_PAGE_SIZE = 50`, reading 51;
+  `next_cursor` passed as `after` continues only that collection of that
+  asset, and every page reauthorizes. Revisions are summaries, newest first,
+  without definitions. References are the current revisions pinning the
+  target, ordered by referencing asset id and pinned revision, with visibility
+  applied before `LIMIT`; `hidden` counts the unreadable entries of the whole
+  collection, whatever the page.
+- **Home.** `GET|PUT|DELETE /v1/analytics/home`, projected by the Rust,
+  Python and TypeScript `Analytics` clients only, read, set and clear one
+  pointer per tenant and principal (`wyrd.analytics_home_selections`) to an
+  ordinary dashboard. GET never writes and answers `dashboard: null` when
+  nothing is selected; a selected dashboard that became unreadable is
+  refused, never replaced by defaults, and an archived one still reads. PUT
+  accepts only a readable, unassociated, unarchived dashboard. DELETE clears
+  only the pointer. A saved empty dashboard stays empty.
+
+Access rules live in
+[the security posture](./wyrd-security-posture.md#saved-analytics-access).
+
 ### Coordination clock
 
 The system evaluating a time predicate owns the timestamp used by that
@@ -3135,13 +3532,16 @@ due only when the outbox commits them. A delivery is answered 2xx only after
 every execution of its generation is due, or after durable obsolete or
 refusal settlement establishes that no work is owed; a refusal settles as an
 `errored` execution, and an unavailable authority store answers non-2xx. A
-retained admission records the exact generation, source, selected policy and
-full member identities, including terminal refusals that never become runnable.
-Interrupted handoff must remain distinguishable from complete retained membership;
-neither an observed subset nor delayed older records can define a complete or
-newer current set. The existing verification input/event family retains these
-facts under existing tenant/Card/Verifier/payload read authorization, without
-a new SQL evidence ledger or history service. A
+generation's exact source, selected policy and every member execution,
+including terminal refusals that never become runnable, are recorded as one
+`bifrost.github.pull_request_reviews` row per execution, staged after the
+handoff's activations commit and never awaited, on a Scribe outbox lane no
+other write shares, so PR history is never an admission, input, activation or
+execution prerequisite. An interrupted handoff records
+no rows until a replay completes it; neither an observed subset nor delayed
+older records can define a complete or newer current set. The newest observed
+generation is current. Verifier and Repository refs are frozen when bindings
+resolve, so later Card edits never rename a settled member. A
 redelivery of an accepted generation that is still current and not
 deactivated re-stages the stored pins, never a newer policy; a newer source
 is admitted under the selected policy instead, and a closed or draft pull
@@ -3362,7 +3762,8 @@ GitHub request and survive disconnect; new PR work retains provider availability
 selected declaration authority and webhook checks.
 
 `status.repository` projects the server-managed `full_name`, whether this
-version is `selected`, and the family's `selected_version`. Adding repository
+version is `selected`, the family's `selected_version`, and the
+`selected_bindings` count that version declares. Adding repository
 access never creates a Repository Card or bindings, and `verified_by: []`
 selects no automatic reviews without disconnecting access.
 
@@ -3454,6 +3855,87 @@ retried up to 3 times with exponential backoff, then dead-lettered.
 The dead letter is reconciliation lineage on the Card row, not a canonical
 audit event: reconciliation evaluates no principal permission.
 
+### Card listing
+
+`ListCardsRequest.order` selects a listing's page order. `registration_asc`,
+the default, pages the tenant's readable versions oldest registration first.
+`version_desc` pages one family, named by `kind` and `name`
+(`WYRD_SPEC_400_VALIDATION` otherwise), highest SemVer precedence first,
+prerelease identifiers compared by SemVer rules and equal-precedence versions
+by UID, from a stored precedence key, so a family's page reads its index
+range whatever the family's size. Filters and readable scopes apply before
+`LIMIT`; a page reads one row past `limit` for its cursor, and a cursor
+continues only the order that issued it
+(`WYRD_REGISTRY_400_INVALID_CARD_SPEC` otherwise).
+
+### Card inventory
+
+`GET /v1/cards/inventory` returns `CardInventoryResponse`: one count per
+kind holding a readable version, and the newest registrations, newest
+first. Counts come in a fixed display order: Verifier, Service, Agent,
+Prompt, Model, Data, then any other kind by kind name; clients render that
+order rather than re-sorting. It covers exactly the versions a Card listing returns to the same
+caller under its `cards:read` grants: deleted versions are absent and
+prereleases are present. Both are read in one PostgreSQL transaction in
+the caller's tenant and are authorized and audited as
+`card.read.inventory`; a caller without Card read is refused with
+`WYRD_PERMISSION_403_DENIED_RBAC`, never given zero counts.
+
+### Card lookup
+
+`POST /v1/cards/lookup` takes `CardLookupRequest`: exact `refs` (kind,
+name, version) and `uids`, at most 1000 together, with optional
+`include_spec` and `include_inbound`. It returns `CardLookupResponse`:
+each live Card the caller may read once, as a summary ordered by kind,
+name and version, with its stored spec and its UID-bearing inbound refs
+when asked. Inbound refs are the first 50 live Cards the caller may read
+that point at the Card, by kind, name, version and UID; `more_inbound`
+says more exist. A missing, deleted or unreadable Card is omitted rather
+than refused, so a reader cannot tell them apart, and an unreadable Card
+never appears among inbound refs. More than 1000 entries is
+`WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE`. One SQL statement reads the
+batch through the Card identity indexes in the caller's tenant; it is
+authorized and audited as `card.read.lookup`. The MCP tool
+`cards.lookup` is the same read.
+
+### Related Cards
+
+`POST /v1/cards/related` takes `RelatedCardsRequest`: one exact
+`card_ref`, a `direction` (`inbound`, the Cards referencing it, or
+`outbound`, the Cards it references), optional `kinds`, `include_spec`,
+`include_inbound` and an opaque `cursor`. It returns
+`RelatedCardsResponse`: one page of at most 50 live related Cards the
+caller may read, each once, as lookup items ordered by kind, name, version
+and UID, with `next_cursor` for the rest. An absent or unreadable
+`card_ref` relates to nothing, so the page is empty. One SQL statement
+builds the page in the caller's tenant as one keyset range of the edge
+table: each edge stores both ends' kind, name, version and UID, so the
+`kinds` filter and the cursor bound the range and a page reads its own rows,
+with no sort over the Card's other edges. It is authorized and
+audited as `card.read.related`. The MCP tool `cards.related` is the same
+read.
+
+A Card read (HTTP by-ref and by-UID, MCP `cards.get`, every SDK and CLI
+get) never embeds the Cards that reference it: those are this paged
+collection, `direction: inbound`. A read issues the same statements
+whatever the number of referencing Cards.
+
+### Repository listing
+
+`GET /v1/cards/repositories` takes `ListRepositoriesRequest` query
+parameters (`query`, `show`, `repository_id`, `reachable`, `limit` up to
+200, default 50, and an opaque `cursor`). It returns
+`ListRepositoriesResponse`: one row per Repository Card family, with its
+version count, selected version, the version a row opens, the selected
+version's binding count and readiness, joined to the tenant's GitHub
+connection by provider repository id. Reachable repositories with no
+Card follow, only when the caller may read the GitHub connection
+(`undeclared_included`). Families sort by name, then undeclared rows by
+`owner/name`; `total` counts every row before filters. One SQL statement
+builds the page in the caller's tenant, authorized and audited as
+`card.read.repositories`. The MCP tool `cards.repositories` is the same
+read.
+
 ### Heavy artifacts
 
 A submission whose `artifacts` manifest is non-empty MUST be the sole
@@ -3466,15 +3948,19 @@ single-artifact, and expire after 3600s.
 
 PostgreSQL owns Card registry/declaration and upload coordination. Completed
 object metadata is authoritative in `bifrost.storage.objects` (see the Bifrost
-authority), including completion and deletion facts. Card file listing,
-hydration, previews and downloads, including workspace Artifact files and
-baseline file reads, use that shared inventory after existing Card/resource
-authorization. Registry identity/definition reads remain in PostgreSQL;
-manifest/upload-state rows never substitute for stored-object facts. Actual
-bytes use the existing authorized object-storage readers. Upload coordination
-is internal server state and is not queried or displayed by the Experiment UI.
-Activation re-verifies each declared upload and records it before the Card
-turns `Active`.
+authority), including completion and deletion facts. A standalone completed File
+bound to no Card is deleted through `DELETE /v1/storage/files/{upload_id}` under
+an explicit `storage:delete` grant; a Card's files are deleted only with the
+Card. Card file listing, hydration, previews and downloads, including workspace
+Artifact files and baseline file reads, use that shared inventory after existing
+Card/resource authorization. Registry identity/definition reads remain in
+PostgreSQL; manifest/upload-state rows never substitute for stored-object facts.
+Actual bytes use the existing authorized object-storage readers. Upload
+coordination is internal server state and is not queried or displayed by the
+Experiment UI. Activation re-verifies each declared upload and records it before
+the Card turns `Active`. Each Card listing summary carries a Service Card's
+`spec.description` as `description`, projected from the same row; every other
+kind carries none.
 
 ### Idempotency
 

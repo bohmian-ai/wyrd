@@ -67,6 +67,11 @@ macro_rules! id_type {
 
 id_type!(CardName, "Human-visible Card name.", validate_token);
 id_type!(CardUid, "Resolved immutable Card UID.", validate_uuid7);
+id_type!(
+    RumApplicationName,
+    "Tenant-unique name of one browser RUM application.",
+    validate_token
+);
 
 impl CardUid {
     /// Build a [`CardUid`] from a UUIDv7 value.
@@ -347,6 +352,33 @@ macro_rules! uuid7_id_type {
 }
 
 uuid7_id_type!(
+    /// Server-minted identity of one uploaded RUM source artifact.
+    ///
+    /// Keys the artifact's `wyrd.rum_source_artifacts` row and its private
+    /// object; replacing the map for the same identity mints a new one.
+    RumSourceArtifactId
+);
+
+uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant policy revision.
+    ///
+    /// The effective revision pins the tenant's complete evaluated policy,
+    /// including protected operator rules, so a change from either source
+    /// mints a new one. Distinct from the document's `schema_version`.
+    TenantPolicyRevisionId
+);
+
+uuid7_id_type!(
+    /// Server-minted identity of one immutable tenant resource-pricing
+    /// revision.
+    ///
+    /// A usage estimate names the one revision pinned for its UTC calendar
+    /// month. Distinct from the document's `schema_version` and from Gateway
+    /// model-price versions.
+    UsagePricingRevisionId
+);
+
+uuid7_id_type!(
     /// Durable identity of one projected verification binding.
     ///
     /// A binding is an inline `verified_by` entry on a Service, one of its
@@ -435,6 +467,12 @@ uuid7_id_type!(
 uuid7_id_type!(
     /// Durable identity of one optional local access group.
     AccessGroupId
+);
+
+uuid7_id_type!(
+    /// Durable identity of one saved analytics asset: a saved query, chart,
+    /// or dashboard. Revisions share it; a copy gets a new one.
+    AnalyticsAssetId
 );
 
 /// Generate a UUIDv7 string for Wyrd-owned identifiers.

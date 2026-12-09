@@ -35,16 +35,16 @@ use wyrd_spec::auth::{Attribution, GatewayAccess};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
     DeploymentAccess, GatewayAccountingEntryV1, GatewayCallId, GatewayCallOutcome,
-    GatewayCaptureMode, GatewayContractError, GatewayFallbackOverride, GatewayOperation,
-    GatewayPayloadField, GatewayUsageAmount, ModelRef,
+    GatewayCallTimingV1, GatewayCaptureMode, GatewayContractError, GatewayFallbackOverride,
+    GatewayOperation, GatewayPayloadField, GatewayUsageAmount, ModelRef,
 };
 use wyrd_spec::ids::{CardUid, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
+use wyrd_spec::tenant_policy::BudgetedResource;
 use wyrd_spec::trace::TraceContext;
 use wyrd_spec::vala::api::AuditOutcome;
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::vala::ids::RunId;
-use wyrd_sql::queries::cards::get_card_by_uid;
 
 use super::capture::{
     CallCapture, CallFacts, CaptureDrop, PayloadObjects, error_code, operation_name, record,
@@ -65,10 +65,6 @@ use crate::state::AppState;
 
 /// Audited operation name of every invocation decision.
 pub(crate) const OPERATION: &str = "gateway.invoke";
-
-/// Time past the caller deadline before an unsettled reservation or lease may
-/// be reclaimed by another admission.
-const RECLAIM_GRACE: TimeDelta = TimeDelta::minutes(1);
 
 /// `retry_after_seconds` of a call refused for want of a capture slot.
 const CAPTURE_RETRY_AFTER_SECONDS: u64 = 1;
@@ -225,8 +221,11 @@ pub struct GatewayInvocation<'a> {
     /// for a server-internal call, which records phase telemetry only.
     arrival: Option<std::time::Instant>,
     /// Deadline the caller fixed before waiting for its own admission; `None`
-    /// starts the call's relative timeout once it is routed.
+    /// starts the call's relative timeout before preparation.
     bound: Option<Instant>,
+    /// Deadline the public ingress fixed before authenticating the request,
+    /// which bounds an unbound call's preparation and admission too.
+    deadline: Option<Instant>,
     /// The workload the call is admitted as: [`Workload::Gateway`] for a
     /// standalone call, the initiating workload for a nested one.
     workload: Workload,
@@ -250,6 +249,8 @@ struct AdmittedCall {
     request_id: RequestId,
     /// Immutable admitted configuration, shared with the tenant snapshot cache.
     snapshot: Arc<GatewayTenantSnapshot>,
+    /// Price catalog revision active for analytics at admission.
+    catalog: Option<Arc<wyrd_gateway::PriceCatalog>>,
     /// Operation request body.
     body: RequestJson,
     /// Route and uploaded files of an Images or Audio call.
@@ -260,8 +261,6 @@ struct AdmittedCall {
     usage_bound: Option<Vec<GatewayUsageAmount>>,
     /// Admission time.
     admitted_at: DateTime<Utc>,
-    /// Reclaim time of reservations and leases.
-    expires_at: DateTime<Utc>,
     /// Absolute caller deadline.
     deadline: Instant,
     /// Model the caller requested.
@@ -321,10 +320,10 @@ impl AdmittedCall {
             tenant: self.tenant,
             principal: &self.principal,
             attribution: self.attribution,
-            governance: &self.snapshot.governance,
+            snapshot: &self.snapshot,
+            catalog: self.catalog.as_deref(),
             usage_bound: self.usage_bound.as_deref(),
             admitted_at: self.admitted_at,
-            expires_at: self.expires_at,
         }
     }
 }
@@ -337,6 +336,7 @@ impl<'a> GatewayInvocation<'a> {
             state,
             arrival: None,
             bound: None,
+            deadline: None,
             workload: Workload::Gateway,
             body: std::sync::Mutex::new(None),
         }
@@ -383,6 +383,7 @@ impl<'a> GatewayInvocation<'a> {
         operation: GatewayOperation,
     ) -> Self {
         self.body = std::sync::Mutex::new(clock.as_ref().and_then(IngressClock::body));
+        self.deadline = clock.as_ref().map(IngressClock::deadline);
         self.arrival = clock.map(|clock| clock.parsed(operation));
         self
     }
@@ -553,15 +554,31 @@ impl<'a> GatewayInvocation<'a> {
     ) -> Result<GatewayCallResponse, CallFailure> {
         let received = Instant::now();
         let (ingress, stream) = (request.ingress, request.stream);
+        let (operation, requested) = (request.operation, request.model.clone());
         let telemetry = CallTelemetry::new(request.operation, stream, self.arrival);
         let call_cancel = cancel.child_token();
+        let call_id = GatewayCallId::new_v7();
         let admitted = self
-            .admit_call(caller, request, &telemetry, &call_cancel)
+            .admit_call(caller, call_id, request, &telemetry, &call_cancel)
             .await;
         let (call, plan, admission) = match admitted {
             Ok(admitted) => admitted,
             Err(failure) => {
-                telemetry.answered(self.unsettled(&failure.error, cancel), Duration::ZERO);
+                let outcome = self.unsettled(&failure.error, cancel);
+                telemetry.answered(outcome, Duration::ZERO);
+                if outcome == GatewayCallOutcome::Cancelled {
+                    return Err(failure);
+                }
+                self.record_refusal(Refusal {
+                    caller,
+                    call_id,
+                    operation,
+                    ingress,
+                    stream,
+                    requested,
+                    received,
+                    error: &failure.error,
+                });
                 return Err(failure);
             }
         };
@@ -628,11 +645,14 @@ impl<'a> GatewayInvocation<'a> {
     ///
     /// Latency: on the request path, with no Postgres wait. The tenant
     /// snapshot is served from the process cache, and [`Self::admit`]
-    /// charges process memory. A standalone capturing call first waits
-    /// for a Scribe outbox capture slot ([`Self::capture_slot`]), which is
-    /// immediate unless the outbox is full; a [bound](Self::bounded) call
-    /// takes a free slot without waiting, else its capture is staged
-    /// unreserved and may be shed, so capture capacity never delays it. Every invoke-decision audit, here and per fallback
+    /// charges process memory. A standalone call whose policy captures
+    /// payloads first waits for a Scribe outbox capture slot
+    /// ([`Self::capture_slot`]), which is immediate unless the outbox is full;
+    /// a [bound](Self::bounded) call takes a free slot without waiting, else
+    /// its capture is staged unreserved and may be shed, so capture capacity
+    /// never delays it. A call recording metadata alone reserves no slot and
+    /// never waits: its row is staged unreserved and, under saturation, shed
+    /// and counted as lost. Every invoke-decision audit, here and per fallback
     /// model in [`Self::route`], is staged on the process audit outbox and is
     /// not a request-path round trip.
     ///
@@ -655,11 +675,11 @@ impl<'a> GatewayInvocation<'a> {
     async fn admit_call(
         &self,
         caller: &Caller,
+        call_id: GatewayCallId,
         mut request: GatewayCallRequest,
         telemetry: &CallTelemetry,
         cancel: &CancellationToken,
     ) -> Result<(AdmittedCall, CallPlan, Admission), CallFailure> {
-        let call_id = GatewayCallId::new_v7();
         tracing::Span::current().record("call_id", tracing::field::display(call_id.as_uuid()));
         if self.state.shutdown_token.is_cancelled() {
             return Err(WyrdError::ServiceUnavailable {
@@ -673,13 +693,16 @@ impl<'a> GatewayInvocation<'a> {
                 .validate_for(&request.model)
                 .map_err(invalid_request)?;
         }
-        let grace = TimeDelta::from_std(request.timeout)
-            .ok()
-            .and_then(|timeout| timeout.checked_add(&RECLAIM_GRACE))
-            .ok_or_else(|| {
-                invalid_request(GatewayContractError::new("timeout", "is out of range"))
-            })?;
+        TimeDelta::from_std(request.timeout).map_err(|_| {
+            invalid_request(GatewayContractError::new("timeout", "is out of range"))
+        })?;
         let tenant = caller.data_tenant_id;
+        // One deadline bounds the call from before its preparation: the
+        // caller's bound, else its ingress deadline, else its timeout from now.
+        let deadline = self
+            .bound
+            .or(self.deadline)
+            .unwrap_or_else(|| Instant::now() + request.timeout);
         let prepared = async {
             let started = std::time::Instant::now();
             let snapshot = GatewayAdministration::new(self.state)
@@ -689,6 +712,7 @@ impl<'a> GatewayInvocation<'a> {
             let started = std::time::Instant::now();
             self.decide(caller, OPERATION, &request.model, &snapshot)
                 .map_err(permission_deny_reason_to_wyrd)?;
+            self.admit_resources(tenant, &request, &snapshot).await?;
             // A caller's own call is owned by its verified workload root; a
             // server-derived context already names its accepted owner.
             let subject = Some(match request.subject.take() {
@@ -717,21 +741,15 @@ impl<'a> GatewayInvocation<'a> {
             telemetry.since(Phase::Route, started);
             Ok::<_, CallFailure>((snapshot, subject, trace, plan))
         };
-        // A bound caller's deadline covers this reversible preparation, which
-        // a refusal abandons before anything is charged.
-        let (snapshot, subject, trace, mut plan) = match self.bound {
-            Some(deadline) => tokio::time::timeout_at(deadline, prepared)
-                .await
-                .map_err(|_| expired(call_id))??,
-            None => prepared.await?,
-        };
+        // The deadline covers this reversible preparation, which a refusal
+        // abandons before anything is charged.
+        let (snapshot, subject, trace, mut plan) = tokio::time::timeout_at(deadline, prepared)
+            .await
+            .map_err(|_| expired(call_id))??;
 
-        // Admission is the capture-slot wait and the ledger statement. A
+        // Admission is the capture-slot wait and the ledger decision. A
         // bound call, a verification lane's, never waits for capture
         // capacity: it takes a free slot or stages its capture unreserved.
-        let deadline = self
-            .bound
-            .unwrap_or_else(|| Instant::now() + request.timeout);
         let started = std::time::Instant::now();
         // Process pressure pauses the call before it holds any reservation;
         // it registers as demand of its workload and tenant meanwhile.
@@ -761,7 +779,7 @@ impl<'a> GatewayInvocation<'a> {
                 .charge_infallible(u64::try_from(kept).unwrap_or(u64::MAX))
         });
         body_custody.attribute(&operation);
-        let capture_slot = if snapshot.capture.mode == GatewayCaptureMode::Disabled {
+        let capture_slot = if snapshot.capture.mode != GatewayCaptureMode::Payload {
             None
         } else if self.bound.is_some() {
             self.state.bifrost.scribe_outbox().reserve(1).ok()
@@ -773,19 +791,19 @@ impl<'a> GatewayInvocation<'a> {
         };
 
         let admitted_at = Utc::now();
-        let call = AdmittedCall {
+        let mut call = AdmittedCall {
             call_id,
             tenant,
             principal: caller.principal.clone(),
             attribution: caller.attribution(),
             request_id: caller.request_id.clone(),
             snapshot,
+            catalog: self.state.gateway.catalogs().active(),
             body: request.body,
             media: request.media,
             batch: request.batch,
             usage_bound: request.usage_bound,
             admitted_at,
-            expires_at: admitted_at + grace,
             deadline,
             requested: request.model,
             subject,
@@ -794,13 +812,52 @@ impl<'a> GatewayInvocation<'a> {
             operation,
             _body_custody: body_custody,
         };
-        // Only a bound caller's deadline can pass before the ledger is charged.
-        if self.bound.is_some_and(|bound| bound <= Instant::now()) {
+        if deadline <= Instant::now() {
             return Err(expired(call_id).into());
         }
-        let admission = self.admit(&call, &mut plan)?;
+        let admission = self.admit(&mut call, &mut plan).await?;
         telemetry.since(Phase::Admit, started);
         Ok((call, plan, admission))
+    }
+
+    /// Admits a standalone call's new work against the tenant's resource
+    /// budgets before anything is charged or dispatched: its call record is
+    /// Bifrost ingress, and a payload capture also stores a standalone object.
+    ///
+    /// A nested call belongs to work its initiator already admitted, and a
+    /// batch retrieval, cancellation or file read or deletion starts no new
+    /// work, so neither is checked. Fallback candidates share the tenant's
+    /// budgets, so one check covers every candidate.
+    ///
+    /// # Errors
+    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` for an exhausted explicit
+    /// `reject` budget, and `ServiceUnavailable` when the policy cannot be
+    /// read.
+    async fn admit_resources(
+        &self,
+        tenant: DataTenantId,
+        request: &GatewayCallRequest,
+        snapshot: &GatewayTenantSnapshot,
+    ) -> Result<(), WyrdError> {
+        let new_work = request.batch.as_ref().is_none_or(|action| {
+            matches!(
+                action,
+                BatchAction::UploadFile { .. } | BatchAction::CreateBatch
+            )
+        });
+        if self.workload != Workload::Gateway || !new_work {
+            return Ok(());
+        }
+        let resources: &[BudgetedResource] = if snapshot.capture.mode == GatewayCaptureMode::Payload
+        {
+            &[
+                BudgetedResource::BifrostIngress,
+                BudgetedResource::ObjectStorage,
+            ]
+        } else {
+            &[BudgetedResource::BifrostIngress]
+        };
+        self.state.admit(tenant, resources).await
     }
 
     /// Reserves one Scribe outbox slot for a capturing call's capture,
@@ -1141,35 +1198,54 @@ impl<'a> GatewayInvocation<'a> {
         tenant: DataTenantId,
         uid: &CardUid,
     ) -> Result<bool, WyrdError> {
-        let mut conn = self
+        Ok(self
             .state
-            .postgres
-            .tenant_conn(tenant)
-            .await
-            .map_err(unavailable)?;
-        match get_card_by_uid(&mut conn, uid).await {
-            Ok(row) => Ok(row.kind.is_observation_target()),
-            Err(WyrdError::RegistryCardNotFound { .. }) => Ok(false),
-            Err(error) => Err(error),
-        }
+            .gateway
+            .snapshots()
+            .card_kind(self.state.postgres.wyrd(), tenant, uid)
+            .await?
+            .is_some_and(|kind| kind.is_observation_target()))
     }
 
     /// Admits `call` against its limits and budgets.
     ///
-    /// Admits `call` against this server's quota usage, with no IO.
+    /// Decides in memory against this server's quota usage. When a covering
+    /// limit or budget needs the tenant's shared usage view and it is not
+    /// loaded or stale, waits within the call's deadline for the one
+    /// read-through [`GatewayUsage::ready`] shares, then decides again at a
+    /// fresh admission time, so a waited call charges the window and period
+    /// it is admitted in.
     ///
     /// # Errors
-    /// Returns the admission rejections of [`GatewayLedger::admit`]; a
-    /// rejection charges nothing.
+    /// Returns the admission rejections of [`GatewayLedger::admit`], the
+    /// storage error of a failed read-through, and `GatewayDeadlineExceeded`
+    /// when the deadline passes while waiting; a rejection charges nothing.
     #[tracing::instrument(name = "gateway.admit", level = "debug", skip_all)]
-    fn admit(&self, call: &AdmittedCall, plan: &mut CallPlan) -> Result<Admission, WyrdError> {
-        GatewayLedger::new(self.state.gateway.usage()).admit(&call.ledger(), plan)
+    async fn admit(
+        &self,
+        call: &mut AdmittedCall,
+        plan: &mut CallPlan,
+    ) -> Result<Admission, WyrdError> {
+        let usage = self.state.gateway.usage();
+        loop {
+            if let Some(admission) = GatewayLedger::new(usage).admit(&call.ledger(), plan)? {
+                return Ok(admission);
+            }
+            tokio::time::timeout_at(
+                call.deadline,
+                usage.ready(self.state.postgres.wyrd(), call.tenant),
+            )
+            .await
+            .map_err(|_| expired(call.call_id))??;
+            call.admitted_at = Utc::now();
+        }
     }
 
-    /// Terminal facts of `execution` when the admitted policy captures `call`.
+    /// Terminal facts of `task`'s `execution`, recorded under every capture
+    /// policy; `task` supplies the admitted call, ingress dialect, and stream
+    /// flag, and `timing` is the call's measured phase and content timing.
     ///
-    /// Returns `None` under `Disabled`, so a disabled tenant constructs no
-    /// capture state. Only a selected response is kept: the adapter's
+    /// Only a selected response is kept: the adapter's
     /// credential-free projection taken from `execution`, either JSON or
     /// streamed text kept inline, or media bytes (buffered or generated
     /// speech) as a typed object reference whose bytes are collected for
@@ -1184,18 +1260,15 @@ impl<'a> GatewayInvocation<'a> {
     /// the charge of a streamed response capture's content, which the facts
     /// carry until the outbox takes it over.
     fn facts(
-        call: &AdmittedCall,
+        task: &CallTask,
         operation: GatewayOperation,
-        ingress: IngressDialect,
-        stream: bool,
         execution: &mut CallExecution,
         entries: Option<&[GatewayAccountingEntryV1]>,
         custody: Option<ByteCharge>,
-    ) -> Option<CallFacts> {
+        timing: GatewayCallTimingV1,
+    ) -> CallFacts {
+        let (call, ingress, stream) = (&task.call, task.ingress, task.stream);
         let policy = &call.snapshot.capture;
-        if policy.mode == GatewayCaptureMode::Disabled {
-            return None;
-        }
         let mut objects = PayloadObjects::default();
         let response = if selects(policy, GatewayPayloadField::Response) {
             match (
@@ -1219,7 +1292,7 @@ impl<'a> GatewayInvocation<'a> {
         } else {
             Ok(None)
         };
-        Some(CallFacts {
+        CallFacts {
             call_id: call.call_id,
             tenant: call.tenant,
             attribution: call.attribution,
@@ -1236,8 +1309,11 @@ impl<'a> GatewayInvocation<'a> {
                 .map_or_else(Utc::now, |attempt| attempt.terminal_at),
             outcome: execution.outcome,
             error_code: error_code(execution.outcome),
+            refused: false,
+            timing,
             attempts: execution.attempts.clone(),
             entries: entries.map(<[_]>::to_vec).unwrap_or_default(),
+            budget: None,
             policy: policy.clone(),
             subject: call.subject.clone(),
             trace: call.trace.clone(),
@@ -1245,62 +1321,144 @@ impl<'a> GatewayInvocation<'a> {
             response,
             objects,
             custody,
-        })
+        }
     }
 
-    /// Projects the capture of one terminal call, if selected, and stages it
-    /// on the process Scribe outbox.
+    /// Projects the record of one terminal call and stages it on the
+    /// process Scribe outbox.
     ///
     /// Runs after the caller has its answer; every outcome is counted by
-    /// [`record`]. Request-content resolution and object get, put, and
-    /// read-back are bounded by the admitted call's absolute deadline, so a
-    /// hung dependency cannot hold facts, object bytes, or this task past the
-    /// call; work still running when it passes is dropped, releasing what it
-    /// held, and one [`CaptureDrop::Unavailable`] is recorded. Staging never
-    /// waits: it spends the slot admission reserved, which is never shed, or
-    /// for a bound call that found none stages unreserved, and
-    /// the outbox owns encoding and delivery. `body` is the call's request
-    /// body, moved in so capture redacts and encodes it without a copy.
+    /// [`record`] and in the tenant's recording health. Request-content
+    /// resolution and object get, put, and read-back are bounded by the
+    /// admitted call's absolute deadline, so a hung dependency cannot hold
+    /// facts, object bytes, or this task past the call; payload work that
+    /// fails or is still running when it passes drops only the payload,
+    /// releasing what it held, and the row is still staged with both payload
+    /// columns null. Staging never waits: it spends the slot admission
+    /// reserved for a payload-capturing call, which is never shed, or stages
+    /// unreserved, and the outbox owns encoding and delivery. `body` is the
+    /// call's request body, moved in so capture redacts and encodes it
+    /// without a copy.
     async fn capture(
         state: &AppState,
         call: &AdmittedCall,
         body: RequestJson,
-        facts: Option<CallFacts>,
+        mut facts: CallFacts,
     ) {
-        let Some(mut facts) = facts else {
-            return;
-        };
+        let tenant = call.tenant;
         let work = async {
+            let mut unavailable = None;
             if selects(&facts.policy, GatewayPayloadField::Request) {
-                request_content(body.into_tree(), call.media.as_ref(), &mut facts.objects)
-                    .await
-                    .map(|content| facts.request = Some(content))
-                    .map_err(|_| CaptureDrop::Payload)?;
+                let content =
+                    request_content(body.into_tree(), call.media.as_ref(), &mut facts.objects);
+                match tokio::time::timeout_at(call.deadline, content).await {
+                    Ok(Ok(content)) => facts.request = Some(content),
+                    Ok(Err(_)) => unavailable = Some(CaptureDrop::Payload),
+                    Err(_) => unavailable = Some(CaptureDrop::Unavailable),
+                }
             }
             let mut capture = CallCapture::from_facts(facts)?;
-            capture.persist(state).await?;
+            if let Some(drop) = unavailable {
+                capture.drop_payload(drop);
+            }
+            match tokio::time::timeout_at(call.deadline, capture.persist(state)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(drop)) => capture.drop_payload(drop),
+                Err(_) => capture.drop_payload(CaptureDrop::Unavailable),
+            }
             Ok(capture)
         }
         .instrument(tracing::debug_span!("gateway.capture"));
-        let result = match tokio::time::timeout_at(call.deadline, work).await {
-            Ok(Ok(mut capture)) => {
-                let tenant = capture.tenant();
-                match (&call.capture_slot, capture.take_custody()) {
-                    (Some(slot), Some(custody)) => slot.stage_charged(tenant, capture, custody),
-                    (Some(slot), None) => slot.stage(tenant, capture),
+        let result = match work.await {
+            Ok(mut capture) => {
+                let payload = capture.payload_drop();
+                let staged = match (&call.capture_slot, capture.take_custody()) {
+                    (Some(slot), Some(custody)) => {
+                        slot.stage_charged(tenant, capture, custody);
+                        true
+                    }
+                    (Some(slot), None) => {
+                        slot.stage(tenant, capture);
+                        true
+                    }
                     // The unreserved outbox charges the record itself; the
                     // content's charge returns only once it has.
                     (None, custody) => {
-                        state.bifrost.scribe_outbox().stage(tenant, capture);
+                        let staged = state.bifrost.scribe_outbox().stage(tenant, capture);
                         drop(custody);
+                        staged
                     }
+                };
+                if staged {
+                    payload.map_or(Ok(()), Err)
+                } else {
+                    Err(CaptureDrop::Shed)
                 }
-                Ok(())
             }
-            Ok(Err(drop)) => Err(drop),
-            Err(_) => Err(CaptureDrop::Unavailable),
+            Err(drop) => Err(drop),
         };
-        record(call.call_id, result);
+        record(state.gateway.recorder(), tenant, call.call_id, result);
+    }
+
+    /// Records an authenticated call refused before execution as one
+    /// metadata row: refused, failed, with the refusal's stable error code
+    /// and no attempts.
+    ///
+    /// Only a refusal of a tenant whose snapshot is cached is recorded, so a
+    /// cold snapshot's `ServiceUnavailable` is not, and recording never loads
+    /// one. A warm tenant's enforcement refusal is, including the 503 of
+    /// unusable shared usage; drain and caller cancellation are not refusals
+    /// and never reach here. The row is staged unreserved without waiting, so
+    /// recording never delays the refusal; a shed row is counted as lost.
+    fn record_refusal(&self, refusal: Refusal<'_>) {
+        let tenant = refusal.caller.data_tenant_id;
+        let Some(snapshot) = self.state.gateway.snapshots().cached(tenant) else {
+            return;
+        };
+        let now = Utc::now();
+        let facts = CallFacts {
+            call_id: refusal.call_id,
+            tenant,
+            attribution: refusal.caller.attribution(),
+            request_id: refusal.caller.request_id.clone(),
+            operation: refusal.operation,
+            ingress: refusal.ingress,
+            streaming: refusal.stream,
+            requested: refusal.requested,
+            resolved: None,
+            started_at: now,
+            terminal_at: now,
+            outcome: GatewayCallOutcome::Failed,
+            error_code: Some(refusal.error.code().to_owned()),
+            refused: true,
+            timing: GatewayCallTimingV1 {
+                admission_ms: Some(millis(refusal.received.elapsed())),
+                ..GatewayCallTimingV1::default()
+            },
+            attempts: Vec::new(),
+            entries: Vec::new(),
+            budget: None,
+            policy: snapshot.capture.clone(),
+            subject: None,
+            trace: wyrd_telemetry::continued_context(),
+            request: None,
+            response: Ok(None),
+            objects: PayloadObjects::default(),
+            custody: None,
+        };
+        let result = CallCapture::from_facts(facts).and_then(|capture| {
+            if self.state.bifrost.scribe_outbox().stage(tenant, capture) {
+                Ok(())
+            } else {
+                Err(CaptureDrop::Shed)
+            }
+        });
+        record(
+            self.state.gateway.recorder(),
+            tenant,
+            refusal.call_id,
+            result,
+        );
     }
 
     /// Records the terminal request, attempt, routing, usage, and cost
@@ -1371,6 +1529,32 @@ impl<'a> GatewayInvocation<'a> {
                 .record(value);
         }
     }
+}
+
+/// An authenticated call refused before execution, as
+/// [`GatewayInvocation::record_refusal`] records it.
+struct Refusal<'a> {
+    /// Verified caller.
+    caller: &'a Caller,
+    /// The call's identity.
+    call_id: GatewayCallId,
+    /// Requested operation.
+    operation: GatewayOperation,
+    /// Dialect the caller spoke.
+    ingress: IngressDialect,
+    /// Whether the caller asked for a stream.
+    stream: bool,
+    /// Model the caller requested.
+    requested: ModelRef,
+    /// Receipt time.
+    received: Instant,
+    /// The refusal the caller receives.
+    error: &'a WyrdError,
+}
+
+/// Whole milliseconds of `elapsed`, saturating.
+fn millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The caller's answer as the execution task hands it over.
@@ -1510,22 +1694,23 @@ impl CallTask {
             .as_ref()
             .ok()
             .map(|accounted| accounted.entries.as_slice());
-        let mut facts = GatewayInvocation::facts(
-            &self.call,
-            operation,
-            self.ingress,
-            self.stream,
-            &mut execution,
-            entries,
-            None,
-        );
-        let outcome = match (&accounted, facts.as_mut()) {
-            (Ok(_), _) => execution.outcome,
-            (Err(error), facts) => {
-                if let Some(facts) = facts {
-                    facts.outcome = GatewayCallOutcome::Failed;
-                    facts.error_code = Some(error.code().to_owned());
-                }
+        let timing = GatewayCallTimingV1 {
+            admission_ms: Some(millis(self.spawned.duration_since(self.received))),
+            provider_wait_ms: (!execution.attempts.is_empty()).then(|| millis(upstream)),
+            first_content_ms: None,
+            generation_ms: None,
+        };
+        let mut facts =
+            GatewayInvocation::facts(&self, operation, &mut execution, entries, None, timing);
+        facts.budget = accounted
+            .as_ref()
+            .ok()
+            .and_then(|accounted| accounted.budget.clone());
+        let outcome = match &accounted {
+            Ok(_) => execution.outcome,
+            Err(error) => {
+                facts.outcome = GatewayCallOutcome::Failed;
+                facts.error_code = Some(error.code().to_owned());
                 GatewayCallOutcome::Failed
             }
         };
@@ -1603,14 +1788,28 @@ impl CallTask {
             capture: None,
             custody: None,
             last_byte: None,
+            first_content: None,
             relay: Duration::ZERO,
         });
         self.telemetry.phase(Phase::Relay, end.relay);
         if let Some(last) = attempts.last_mut() {
             last.outcome = end.outcome;
+            last.failure =
+                (end.outcome == GatewayCallOutcome::Failed).then_some(FailureClass::AfterOutput);
             last.terminal_at = end.terminal_at;
             last.usage = end.usage;
         }
+        let since_receipt =
+            |at: std::time::Instant| millis(at.saturating_duration_since(self.received.into_std()));
+        let call_timing = GatewayCallTimingV1 {
+            admission_ms: Some(millis(self.spawned.duration_since(self.received))),
+            provider_wait_ms: Some(millis(timing.until_last_byte(end.last_byte))),
+            first_content_ms: end.first_content.map(since_receipt),
+            generation_ms: end
+                .first_content
+                .zip(end.last_byte)
+                .map(|(first, last)| millis(last.saturating_duration_since(first))),
+        };
         attempt_span.record("outcome", outcome_name(end.outcome));
         match end.outcome {
             GatewayCallOutcome::Succeeded => {}
@@ -1648,15 +1847,18 @@ impl CallTask {
             }
         }
         let entries = priced.as_ref().ok().map(|priced| priced.entries.as_slice());
-        let facts = GatewayInvocation::facts(
-            &self.call,
+        let mut facts = GatewayInvocation::facts(
+            &self,
             operation,
-            self.ingress,
-            self.stream,
             &mut accounted,
             entries,
             custody,
+            call_timing,
         );
+        facts.budget = priced
+            .as_ref()
+            .ok()
+            .and_then(|priced| priced.budget.clone());
         GatewayInvocation::observe(operation, self.received, end.outcome, &accounted, entries);
         let started = std::time::Instant::now();
         let body = std::mem::take(&mut self.call.body);

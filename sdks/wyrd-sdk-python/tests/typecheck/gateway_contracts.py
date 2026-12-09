@@ -57,9 +57,11 @@ def gateway_contract_shapes_are_typed_dicts() -> tuple[object, ...]:
         "budgets": [
             {
                 "subject": {"role": {"role_name": "analyst"}},
+                "target": "all",
                 "period": "calendar_month_utc",
                 "amount": "10",
                 "currency": "USD",
+                "on_exhaustion": "reject",
             }
         ],
         "pricing": [],

@@ -1701,3 +1701,119 @@ async fn access_changes_reach_another_replica_within_the_bound() {
     );
     replica.shutdown().await.expect("replica shuts down");
 }
+
+/// The choice list a subject picker reads pages every assignable principal
+/// by id with only an id and a label, resolves already-referenced ids beyond
+/// the first page in one batch, and never names a deleted, tenant
+/// administrator, or foreign principal.
+///
+/// # Panics
+/// Panics when the server fails to start, a fixture fails, or a page differs.
+#[tokio::test(flavor = "current_thread")]
+async fn principal_choices_page_and_resolve_referenced_ids() {
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let (admin, admin_jwt) = user(&server, "pc-admin", &["admin"]).await;
+    let (deleted, _) = service(&server, "pc-deleted", &[]).await;
+    let tenant_admin = Uuid::now_v7();
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    assert!(
+        delete_service_account(&mut conn, deleted)
+            .await
+            .expect("principal deletes")
+    );
+    insert_service_account(
+        &mut conn,
+        tenant_admin,
+        "tenant_admin",
+        None,
+        "pc-tenant-admin",
+        None,
+        Attribution::direct(PrincipalId::new(admin)),
+    )
+    .await
+    .expect("tenant administrator inserts");
+    let mut services = Vec::new();
+    for index in 0..205 {
+        let id = Uuid::now_v7();
+        insert_service_account(
+            &mut conn,
+            id,
+            "service",
+            None,
+            &format!("pc-service-{index:03}"),
+            None,
+            Attribution::direct(PrincipalId::new(admin)),
+        )
+        .await
+        .expect("service inserts");
+        services.push(id);
+    }
+    conn.commit().await.expect("fixture commits");
+    let other = server.seed_tenant("pc-other").await.expect("tenant seeds");
+    let foreign = server
+        .bootstrap_service_in_tenant(other, "pc-foreign", &["workload"])
+        .await
+        .expect("foreign service bootstraps")
+        .id()
+        .as_uuid();
+
+    let mut listed = Vec::new();
+    let mut uri = "/v1/principals/choices?limit=200".to_owned();
+    let mut pages = 0;
+    loop {
+        let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        pages += 1;
+        for choice in page["choices"].as_array().expect("choices") {
+            let mut fields: Vec<&str> = choice
+                .as_object()
+                .expect("choice object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            fields.sort_unstable();
+            assert_eq!(fields, ["label", "principal_id"], "{choice}");
+            listed.push(choice["principal_id"].as_str().expect("id").to_owned());
+        }
+        match page["next"].as_str() {
+            Some(next) => uri = format!("/v1/principals/choices?limit=200&after={next}"),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 2, "206 assignable principals span two pages");
+    for shown in services.iter().chain([&admin]) {
+        assert!(listed.contains(&shown.to_string()), "{shown} is missing");
+    }
+    for hidden in [deleted, tenant_admin, foreign] {
+        assert!(!listed.contains(&hidden.to_string()), "{hidden} is listed");
+    }
+
+    let beyond = services.last().expect("a service");
+    let uri = format!("/v1/principals/choices?ids={beyond},{deleted},{foreign}");
+    let (status, page) = call(&server, &admin_jwt, Method::GET, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(
+        page,
+        json!({"choices": [{"principal_id": beyond, "label": "pc-service-204"}], "next": null})
+    );
+
+    let too_many = vec![Uuid::nil().to_string(); 201].join(",");
+    for uri in [
+        "/v1/principals/choices?limit=0".to_owned(),
+        "/v1/principals/choices?limit=201".to_owned(),
+        "/v1/principals/choices?ids=not-a-uuid".to_owned(),
+        format!("/v1/principals/choices?ids={too_many}"),
+    ] {
+        let (status, body) = call(&server, &admin_jwt, Method::GET, &uri).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["code"], json!("WYRD_SPEC_400_VALIDATION"), "{uri}");
+    }
+    let (_, viewer_jwt) = user(&server, "pc-viewer", &["viewer"]).await;
+    let (status, _) = call(&server, &viewer_jwt, Method::GET, "/v1/principals/choices").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

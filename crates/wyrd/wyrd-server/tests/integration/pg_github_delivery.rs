@@ -1228,7 +1228,10 @@ async fn after_queue_cleanup(deployment: &Deployment, execution: Uuid, before: &
             "{field} is retained: {served}"
         );
     }
-    assert!(served["pull_request"]["generation"].is_string(), "{served}");
+    assert!(
+        served["pull_request"]["head"]["sha"].is_string(),
+        "{served}"
+    );
     let (after,): (i64,) = sqlx::query_as("SELECT count(*) FROM wyrd.verifier_executions")
         .fetch_one(&pool)
         .await
@@ -1243,7 +1246,7 @@ async fn after_queue_cleanup(deployment: &Deployment, execution: Uuid, before: &
 }
 
 /// A delivered PR execution reads the same after its terminal scheduling
-/// row is removed: its PR source, generation and members, completed status,
+/// row is removed: its PR source pins, completed status,
 /// selected result and delivered outcome all come from its retained records.
 ///
 /// # Panics
@@ -1254,7 +1257,7 @@ async fn a_delivered_execution_reads_the_same_after_queue_cleanup() {
     let execution = deployment.admit(&sha('a'), "opened").await;
     let before = outcome(&deployment, execution).await;
     assert_eq!(before["github_delivery"], json!({"status": "delivered"}));
-    assert_eq!(before["pull_request"]["members"], json!([execution]));
+    assert_eq!(before["pull_request"]["head"]["sha"], json!(sha('a')));
 
     after_queue_cleanup(&deployment, execution, &before).await;
 }

@@ -48,6 +48,16 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AGENT_502_PROVIDER` | 502 | Provider call failed | Inspect the provider backend and retry once it is healthy. |
 | `WYRD_AGENT_504_TIMEOUT` | 504 | Agent run exceeded configured timeout | Increase the run timeout or reduce iteration count and tool latency. |
 
+## WYRD_ANALYTICS
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_ANALYTICS_400_INVALID_DEFINITION` | 400 | Invalid analytics definition | Fix the field named in details.field so the definition matches the published analytics schema, then retry. |
+| `WYRD_ANALYTICS_404_ASSET_NOT_FOUND` | 404 | Analytics asset not found | Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible. |
+| `WYRD_ANALYTICS_409_ASSET_ARCHIVED` | 409 | Analytics asset is archived | Existing references keep working. Copy the archived revision to a new asset and reference the copy instead. |
+| `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` | 409 | Analytics asset has a private dependency | Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted. |
+| `WYRD_ANALYTICS_409_REVISION_CONFLICT` | 409 | Analytics asset revision conflict | Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy. |
+
 ## WYRD_AUTH
 
 | Code | Status | Title | Fix |
@@ -88,6 +98,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_AUTH_409_ADMIN_CONFLICT` | 409 | Admin resource already exists or is still referenced | A trusted issuer or workload binding with this key already exists, or the issuer still has live bindings. Use a distinct key, or delete the bindings first (or with --cascade). |
 | `WYRD_AUTH_409_CONNECTION_CONFLICT` | 409 | Tenant OIDC connection conflict | Re-read GET /v1/identity/oidc/connections and retry with the current `expected_revision`. Activation also requires a valid recovery API key for a headless principal of this tenant that holds `identity_connections:write`. |
 | `WYRD_AUTH_409_CONNECTION_NOT_TESTED` | 409 | Tenant OIDC candidate is not freshly tested | Run POST /v1/identity/oidc/candidate/test against this exact candidate revision, complete the provider sign-in at the returned authorization_url, and activate within 15 minutes of that successful test. |
+| `WYRD_AUTH_409_MEMBER_LIMIT_REACHED` | 409 | Tenant member limit reached | Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry. |
 | `WYRD_AUTH_409_WORKLOAD_BINDING_CONFLICT` | 409 | Workload family already has a runtime account | Each Service family has at most one family-restricted runtime account. Issue another credential on that account for rotation or concurrent releases, or first set the existing account's restriction to `unrestricted`. |
 | `WYRD_AUTH_413_CARD_SCOPE_TOO_LARGE` | 413 | Card scope too large | Reduce or split the selected root's declared Card graph so its transitive observation-target scope fits the token size limit, or select a root with a smaller graph. |
 | `WYRD_AUTH_429_EMAIL_ATTEMPTS` | 429 | Too many email requests | Wait `details.retry_after_seconds` until the fixed email window ends, then ask again. |
@@ -185,7 +196,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_GATEWAY_404_MODEL_UNAVAILABLE` | 404 | Gateway model unavailable | Request a model the tenant has deployed for this operation, or ask a tenant administrator to add a deployment or fallback candidate. |
 | `WYRD_GATEWAY_404_RESOURCE_NOT_FOUND` | 404 | Gateway resource not found in tenant | List provider credentials or deployments to confirm the name exists in the current tenant. |
 | `WYRD_GATEWAY_409_RESOURCE_CONFLICT` | 409 | Gateway resource conflicts with its current state | A revoked credential cannot be replaced, a credential referenced by a deployment cannot be deleted, a pricing version's content is immutable, and an identical batch creation still pending cannot be repeated. Use a new name or version, remove the referencing deployment first, or vary the batch metadata. |
-| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
+| `WYRD_GATEWAY_422_COST_UNBOUNDED` | 422 | Gateway call cost cannot be bounded | A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count. |
 | `WYRD_GATEWAY_429_BUDGET_EXCEEDED` | 429 | Gateway budget exceeded | Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget. |
 | `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` | 429 | Gateway capture staging is full | Nothing of the refused call was charged or sent upstream: retry the identical call after `details.retry_after_seconds`, or lower the request rate. |
 | `WYRD_GATEWAY_429_LIMIT_EXCEEDED` | 429 | Gateway limit exceeded | Retry after `details.retry_after_seconds`, reduce concurrency, or ask a tenant administrator to raise the limit. |
@@ -335,6 +346,13 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` | 503 | Transient Postgres or RLS misconfiguration; retry with backoff | Retry with exponential backoff (60s cap). If persistent, check Postgres connectivity, the tenant row, and the RLS role bindings. |
 | `WYRD_REGISTRY_507_ARTIFACT_VERIFY_FAILED` | 507 | Artifact verification failed | Re-upload the artifact and retry finalization. |
 
+## WYRD_RUM
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_RUM_400_INVALID_REQUEST` | 400 | RUM request is invalid | Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments. |
+| `WYRD_RUM_404_NOT_FOUND` | 404 | RUM resource not found in tenant | List RUM applications or source artifacts to confirm the name exists in the current tenant. |
+
 ## WYRD_RUNTIME
 
 | Code | Status | Title | Fix |
@@ -368,6 +386,7 @@ This page is generated from the error definitions in the Wyrd source.
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_SERVER_503_NOT_READY` | 503 | Server not ready | Wait for readiness probes to recover; check the `details.checks` object for the failing component and reason code. |
+| `WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE` | 503 | Platform telemetry unavailable | Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently. |
 | `WYRD_SERVER_503_SERVICE_UNAVAILABLE` | 503 | Service unavailable | Retry with exponential backoff; the server is shedding load to protect inflight requests. |
 | `WYRD_SERVER_504_REQUEST_TIMEOUT` | 504 | Request timeout | Reduce the request size or split the operation; the server's per-request timeout was exceeded. |
 
@@ -444,6 +463,7 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_STORAGE_404_OBJECT_NOT_FOUND` | 404 | Object not found in backend | Verify card_uid and relative_path; re-upload if the object was deleted. |
 | `WYRD_STORAGE_404_UPLOAD_NOT_FOUND` | 404 | Upload id not found | Use the upload_id returned by POST /v1/cards/upload/init. |
 | `WYRD_STORAGE_409_ENCRYPTION_MISSING` | 409 | Server-side encryption verification failed | Configure backend server-side encryption and retry. |
+| `WYRD_STORAGE_409_UPLOAD_CARD_OWNED` | 409 | Card files are deleted with their Card | Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id. |
 | `WYRD_STORAGE_409_UPLOAD_NOT_PENDING` | 409 | Cannot complete or abort a terminal upload | Inspect upload status; only pending uploads can be completed or aborted. |
 | `WYRD_STORAGE_412_PRECONDITION` | 412 | Object changed during download | Delete the partial file and re-issue download init for a fresh URL. |
 | `WYRD_STORAGE_416_RANGE_NOT_SATISFIABLE` | 416 | Source changed mid-download | Delete the partial file and sidecar, then re-download. |
@@ -471,22 +491,32 @@ This page is generated from the error definitions in the Wyrd source.
 | --- | ---: | --- | --- |
 | `WYRD_TS_501_HEAVY_UPLOAD_DEFERRED` | 501 | TypeScript heavy upload is deferred | Use the CLI or Python SDK for heavy artifact uploads. |
 
+## WYRD_USAGE
+
+| Code | Status | Title | Fix |
+| --- | ---: | --- | --- |
+| `WYRD_USAGE_429_BUDGET_EXCEEDED` | 429 | Tenant resource budget exceeded | Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations. |
+
 ## WYRD_VALA
 
 | Code | Status | Title | Fix |
 | --- | ---: | --- | --- |
 | `WYRD_VALA_400_BIFROST_INVALID_COMPACTION_TARGET` | 400 | Invalid Bifrost compaction target | Omit compaction_target_file_size_bytes to follow the deployment default, or supply at least 134217728 bytes. |
-| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most four unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
+| `WYRD_VALA_400_BIFROST_INVALID_PHYSICAL_LAYOUT` | 400 | Invalid Bifrost physical layout | Declare a non-null UTC timestamp time column partitioned by hour or day plus at most two identity, bucket (2 to 1024), or truncate dimensions over string or integer columns, at most five unique scalar sort keys, and at most sixteen string, integer, or binary Bloom columns. |
 | `WYRD_VALA_400_BIFROST_INVALID_TABLE_EDIT` | 400 | Invalid Bifrost table edit | Describe the table and send at least one effective change: nullable top-level custom columns to add, existing top-level custom columns to rename to unused names, or partition, sort, and Bloom lists. |
 | `WYRD_VALA_400_BIFROST_RESERVED_COLUMN` | 400 | Reserved system column name | Rename the column; workload_card_uid, subject_card_uid, run_id, sub_principal_id, act_principal_id, and every wyrd_ name are reserved. |
 | `WYRD_VALA_400_BIFROST_TENANT_ISOLATION_COLUMN_MISSING` | 400 | Tenant isolation column missing | Add the server-managed data_tenant_id Utf8 column to the physical table schema. |
 | `WYRD_VALA_400_BIFROST_UNDECLARED_FIELD` | 400 | Undeclared Bifrost field | Remove the key or declare it on the table; store open data in a Variant field. |
 | `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE` | 400 | Unsupported Bifrost type | Use a supported Bifrost column type; store open data in a Variant field. |
+| `WYRD_VALA_400_EXPIRATION_BELOW_MINIMUM` | 400 | Expiration horizon below minimum | Send a horizon at least as long as the minimum reported for this table. |
+| `WYRD_VALA_400_EXPIRATION_HORIZON_INVALID` | 400 | Expiration horizon out of range | Send an amount from 1 to 36500 days or 1 to 1200 months. |
+| `WYRD_VALA_400_EXPIRATION_NOT_SUPPORTED` | 400 | Table does not support expiration | List expirable tables with GET /v1/bifrost/expiration; this table is retained and accepts no policy. |
 | `WYRD_VALA_400_FILTER_INVALID` | 400 | Query filter invalid | Correct the filter value; see the error detail for the offending field. |
 | `WYRD_VALA_400_INGEST_PROTO` | 400 | Invalid ingest request | Fix the ingest request fields and retry with a valid Wyrd ingest payload. |
 | `WYRD_VALA_400_OTLP_REQUEST_MALFORMED` | 400 | OTLP request body malformed | The OTLP request body could not be decoded. Verify the Content-Type matches the encoding (application/x-protobuf or application/json) and that the payload is a valid OTLP ExportRequest. |
 | `WYRD_VALA_400_PAGE_TOKEN_INVALID` | 400 | Page token invalid | Restart the query from page 1 without a page_token. |
 | `WYRD_VALA_400_QUERY_INVALID_SQL` | 400 | Invalid or unsupported query SQL | Submit a single SELECT statement, or one EXPLAIN [ANALYZE] of it; DDL/DML and unsupported constructs are rejected. |
+| `WYRD_VALA_400_QUERY_POPULATION_UNSUPPORTED` | 400 | Query cannot be scoped to the Service | In a Service-scoped query read only tables with a workload_card_uid or subject_card_uid column, or run the query without Service scope. |
 | `WYRD_VALA_400_SCHEMA_PARSE` | 400 | Bifrost schema parse failed | Correct the column type or the row value so it satisfies the table's declared DataTypeSpec; declare a Variant field for open data. |
 | `WYRD_VALA_400_VARIANT_INVALID_JSON` | 400 | Invalid Variant JSON | Supply valid JSON text or a valid arrow.parquet.variant value for the Variant field; use try_parse_json in SQL to map invalid text to null. |
 | `WYRD_VALA_400_VARIANT_NUMERIC_OUT_OF_RANGE` | 400 | Variant numeric value out of range | Send integers within the signed 64-bit or Variant decimal range, or send the number as a string. |
@@ -498,9 +528,12 @@ This page is generated from the error definitions in the Wyrd source.
 | `WYRD_VALA_403_BIFROST_RESERVED_BUILTIN_WRITE` | 403 | Reserved built-in write denied | Write through the supported observation or audit API instead of directly targeting a reserved built-in table. |
 | `WYRD_VALA_403_BIFROST_TENANT_BINDING_MISSING` | 403 | No tenant binding for OLAP operation | Acquire a TenantConn for a valid tenant before writing or querying Bifrost tables. |
 | `WYRD_VALA_403_CARD_UNRESOLVED` | 403 | Card reference unresolved | Use a card_ref that resolves to a declared card in the current tenant. |
+| `WYRD_VALA_403_EXPIRATION_DEPLOYMENT_OWNED` | 403 | Table expiration is deployment-owned | This table's horizon is set by deployment configuration; ask the deployment operator to change it. |
 | `WYRD_VALA_403_QUERY_FORBIDDEN` | 403 | Query forbidden | The principal lacks bifrost_query:read for this table. |
 | `WYRD_VALA_403_QUERY_PEER_SECURITY` | 403 | Query peer security validation failed | Reject the peer attempt and investigate credential/fence/replay state. |
+| `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN` | 403 | Query profile forbidden | Reopen a profile you created, or ask for audit:read history authority; either way you must still hold read access to every table, Card, and payload the query read. |
 | `WYRD_VALA_404_BIFROST_TABLE_NOT_FOUND` | 404 | Bifrost table not found | Create the table via the catalog API before writing or querying. |
+| `WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND` | 404 | Query profile not found | Run the query again with profiling requested; a profile is retained only for the deployment's retention window and is not recorded when recording fails. |
 | `WYRD_VALA_404_RUNNING_QUERY_NOT_FOUND` | 404 | Running query not found | Verify the request identity or list currently running queries for the authenticated tenant. |
 | `WYRD_VALA_404_TRACE_NOT_FOUND` | 404 | Trace not found | Confirm the trace_id and that it falls within the queried time window. |
 | `WYRD_VALA_409_BIFROST_BATCH_CONFLICT` | 409 | Batch id already committed with different rows | Another batch already committed this batch_id with different rows. Read the table to learn what was accepted; send new rows under a new batch_id. |

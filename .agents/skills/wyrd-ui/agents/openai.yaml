@@ -1,6 +1,6 @@
 interface:
   display_name: "Wyrd UI"
-  short_description: "Work on the Wyrd SvelteKit UI."
+  short_description: "Work on the Wyrd React UI."
   default_prompt: "Use $wyrd-ui to edit, debug, style, or extend the Wyrd UI in crates/wyrd/wyrd-server/wyrd-ui."
 
 policy:

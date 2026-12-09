@@ -14,9 +14,10 @@
 //! superseded.
 //!
 //! A reservation freezes each binding's Verifier, subject, Trigger,
-//! Operators and accepted authority with the PR pins before any input record
-//! is staged, so a retry after a crash reuses the first accepted policy and
-//! identities. Its rows are `pending` but due at `infinity`, which no claim
+//! Operators and accepted authority with the PR pins, and the exact Verifier
+//! and Repository Card references, before any record is staged, so a retry
+//! after a crash reuses the first accepted policy and identities without
+//! reading a Card again. Its rows are `pending` but due at `infinity`, which no claim
 //! reaches, until [`VerifierExecutionQueue::activate_pull_requests`] admits
 //! them once Scribe acknowledged their input records. Cancellation fences
 //! every later settlement exactly as [`VerifierExecutionQueue::cancel`] does,
@@ -31,6 +32,7 @@ use wyrd_runtime::principal::PrincipalId;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
 use wyrd_spec::ids::{BindingId, CardUid, ExecutionId, RepositoryId};
+use wyrd_spec::reference::CardRef;
 use wyrd_spec::verification::execution::PullRequestActivation;
 use wyrd_spec::verification::{VerificationError, VerificationExecutionStatus};
 
@@ -70,8 +72,10 @@ macro_rules! generation_columns {
     () => {
         concat!(
             "SELECT execution_id, binding_id, status, next_attempt_at = 'infinity' AS reserved,
-                    authority IS NULL AS refused, verifier_card_uid, card_uid, owner_card_uid,
-                    sub_principal_id, act_principal_id, pull_request, pr_observed_at,
+                    authority IS NULL AS refused, error, verifier_card_uid, card_uid,
+                    owner_card_uid, sub_principal_id, act_principal_id, pull_request,
+                    pull_request->'verifier' AS verifier_ref,
+                    pull_request->'repository' AS repository_ref, pr_observed_at,
                     pr_deactivated_at, ",
             subject_columns!("verifier_executions"),
             " FROM wyrd.verifier_executions WHERE "
@@ -95,14 +99,6 @@ const REQUESTED_SQL: &str = concat!(
     this_pull_request!(),
     " AND pull_request->>'request_key' = $4 ORDER BY binding_id"
 );
-
-/// Record the complete member list `$1`, in binding order, in every member's
-/// pins.
-const MEMBERS_SQL: &str = "
-    UPDATE wyrd.verifier_executions
-       SET pull_request = jsonb_set(pull_request, '{members}', to_jsonb($1::uuid[]))
-     WHERE execution_id = ANY($1)
-";
 
 /// Every tenant holding an execution of a PR generation not deactivated.
 const PULL_REQUEST_TENANTS_SQL: &str =
@@ -222,11 +218,30 @@ const WAKE_SQL: &str = "
     RETURNING execution_id
 ";
 
-/// Reserve one runnable execution of binding `$6` for PR pins `$15` observed
-/// at `$16`: `pending` and due at `infinity` until its handoff activates it.
-/// A binding deleted since its target was read joins no row.
-const RESERVE_SQL: &str = "
-    INSERT INTO wyrd.verifier_executions (
+/// The exact Card reference of the `wyrd.cards` row aliased `$1`, as the
+/// stored pins hold it.
+macro_rules! card_ref {
+    ($card:literal) => {
+        concat!(
+            "jsonb_build_object('kind', ",
+            $card,
+            ".kind, 'name', ",
+            $card,
+            ".name, 'version', ",
+            $card,
+            ".version, 'uid', ",
+            $card,
+            ".card_uid)"
+        )
+    };
+}
+
+/// Reserve one runnable execution of binding `$6` for PR pins `$14` observed
+/// at `$15`: `pending` and due at `infinity` until its handoff activates it.
+/// Its pins also freeze the exact Verifier `$2` and Repository `$5` Card
+/// references. A binding deleted since its target was read joins no row.
+const RESERVE_SQL: &str = concat!(
+    "INSERT INTO wyrd.verifier_executions (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         sub_principal_id, act_principal_id, authority, max_attempts,
@@ -234,16 +249,23 @@ const RESERVE_SQL: &str = "
     )
     SELECT $1, wyrd.current_tenant(), $2, $3, $4, 'pull_request', $5, $6, $7, $8, $9,
            $10, $11, $12, $13, 'infinity', statement_timestamp(), statement_timestamp(),
-           $14, $15
-     WHERE EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)
-";
+           $14::jsonb || jsonb_build_object('verifier', ",
+    card_ref!("v"),
+    ", 'repository', ",
+    card_ref!("r"),
+    "), $15
+      FROM wyrd.cards v, wyrd.cards r
+     WHERE v.card_uid = $2 AND r.card_uid = $5
+       AND EXISTS (SELECT 1 FROM wyrd.verification_bindings WHERE binding_id = $6)"
+);
 
 /// Record binding `$2` refused at admission of PR pins `$7` observed at `$8`
 /// as one terminal errored execution `$1` with error `$5`, serving `$3` and
-/// recorded by `$4`. A missing binding or Verifier
-/// Card inserts nothing.
-const REFUSE_SQL: &str = "
-    INSERT INTO wyrd.verifier_executions (
+/// recorded by `$4`, its pins freezing the exact Verifier and Repository
+/// Card references. A missing binding, Verifier or Repository Card inserts
+/// nothing.
+const REFUSE_SQL: &str = concat!(
+    "INSERT INTO wyrd.verifier_executions (
         execution_id, data_tenant_id, verifier_card_uid, verifier_version, card_uid,
         origin, owner_card_uid, binding_id, trigger_uid, trigger_digest, operators,
         sub_principal_id, act_principal_id, status, error, max_attempts,
@@ -252,11 +274,17 @@ const REFUSE_SQL: &str = "
     SELECT $1, wyrd.current_tenant(), b.verifier_card_uid, v.version, b.card_uid,
            'pull_request', b.owner_card_uid, b.binding_id, b.trigger_uid, b.trigger_digest,
            b.operators, $3, $4, 'errored', $5, $6,
-           statement_timestamp(), statement_timestamp(), statement_timestamp(), $7, $8
+           statement_timestamp(), statement_timestamp(), statement_timestamp(),
+           $7::jsonb || jsonb_build_object('verifier', ",
+    card_ref!("v"),
+    ", 'repository', ",
+    card_ref!("r"),
+    "), $8
       FROM wyrd.verification_bindings b
       JOIN wyrd.cards v ON v.card_uid = b.verifier_card_uid
-     WHERE b.binding_id = $2
-";
+      JOIN wyrd.cards r ON r.card_uid = b.owner_card_uid
+     WHERE b.binding_id = $2"
+);
 
 /// Make reserved executions `$1` due at statement time; an execution already
 /// activated, cancelled or settled is left as it is.
@@ -399,8 +427,12 @@ pub struct PullRequestExecution {
     /// Whether admission refused it: a terminal `errored` execution
     /// without accepted authority, which never becomes runnable.
     pub refused: bool,
+    /// The refusal a refused execution settled with; `None` otherwise.
+    pub refusal: Option<VerificationError>,
     /// Exact Verifier.
     pub verifier_card_uid: CardUid,
+    /// The exact Verifier Card reference frozen at reservation.
+    pub verifier: CardRef,
     /// Exact subject.
     pub card_uid: CardUid,
     /// The subject's exact registered scope, its retained read parent;
@@ -412,11 +444,87 @@ pub struct PullRequestExecution {
     pub attribution: Attribution,
 }
 
+/// The admission metadata every execution of one PR generation stores: the
+/// source pins its executions consume, and the bookkeeping only admission,
+/// replay and delivery read.
+///
+/// The stored object also holds each execution's frozen `verifier` and the
+/// generation's `repository` Card references, which the reservation adds
+/// and [`PullRequestGeneration`] reads beside it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PullRequestPins {
+    /// The source pins, recorded as the execution's inputs.
+    #[serde(flatten)]
+    pub source: PullRequestActivation,
+    /// The admission every execution of this source shares.
+    pub generation: Uuid,
+    /// Provider delivery that admitted the source; absent for an explicit
+    /// review request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_id: Option<String>,
+    /// Idempotency key of the explicit review request that admitted the
+    /// source; absent for a provider delivery. A retry of the same key for
+    /// the same pull request replays this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_key: Option<String>,
+    /// What admitted the generation.
+    pub cause: PullRequestCause,
+    /// The pull request's title when the generation was admitted; display
+    /// only, so a later title edit admits nothing.
+    pub title: String,
+    /// The base repository's `owner/name` when the generation was admitted;
+    /// display only, since a rename keeps `repository_id`.
+    pub full_name: String,
+}
+
+/// What admitted one PR generation: the provider delivery's
+/// `pull_request` action, or an explicit fresh-review request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestCause {
+    /// The pull request was opened.
+    Opened,
+    /// The pull request was reopened.
+    Reopened,
+    /// A draft was marked ready for review.
+    ReadyForReview,
+    /// A new head was pushed.
+    Synchronize,
+    /// The base branch changed.
+    Edited,
+    /// A draft conversion was delivered while GitHub shows the PR ready.
+    ConvertedToDraft,
+    /// A close was delivered while GitHub shows the PR open.
+    Closed,
+    /// A fresh review was requested through Wyrd.
+    FreshReview,
+}
+
+impl PullRequestCause {
+    /// The cause as `bifrost.github.pull_request_reviews.admission_cause`
+    /// records it: the provider action, or `fresh_review`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::Reopened => "reopened",
+            Self::ReadyForReview => "ready_for_review",
+            Self::Synchronize => "synchronize",
+            Self::Edited => "edited",
+            Self::ConvertedToDraft => "converted_to_draft",
+            Self::Closed => "closed",
+            Self::FreshReview => "fresh_review",
+        }
+    }
+}
+
 /// A PR's newest generation as stored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PullRequestGeneration {
     /// The frozen pins every execution shares.
-    pub activation: PullRequestActivation,
+    pub pins: PullRequestPins,
+    /// The exact selected Repository Card reference frozen at reservation.
+    pub repository: CardRef,
     /// PostgreSQL time before the provider read that confirmed the source.
     pub observed_at: DateTime<Utc>,
     /// Whether the PR was closed, drafted or lost access since.
@@ -431,7 +539,7 @@ impl PullRequestGeneration {
     /// new source.
     #[must_use]
     pub fn reviews(&self, source: &PullRequestActivation) -> bool {
-        let current = &self.activation;
+        let current = &self.pins.source;
         current.base.ref_name == source.base.ref_name
             && current.head.sha == source.head.sha
             && current.head_repository_id == source.head_repository_id
@@ -490,6 +598,8 @@ struct GenerationRow {
     reserved: Option<bool>,
     /// Whether the row has no accepted authority.
     refused: Option<bool>,
+    /// The settled or cancellation error.
+    error: Option<Json<VerificationError>>,
     /// Verifier.
     verifier_card_uid: Uuid,
     /// Subject.
@@ -505,7 +615,11 @@ struct GenerationRow {
     /// Accepting actor.
     act_principal_id: Uuid,
     /// Frozen pins.
-    pull_request: Json<PullRequestActivation>,
+    pull_request: Json<PullRequestPins>,
+    /// Frozen exact Verifier reference.
+    verifier_ref: Json<CardRef>,
+    /// Frozen exact Repository reference.
+    repository_ref: Json<CardRef>,
     /// Observation time.
     pr_observed_at: DateTime<Utc>,
     /// Deactivation time.
@@ -546,13 +660,16 @@ fn cancelled_of(rows: Vec<EndedRow>) -> Result<Vec<CancelledExecution>, SqlxErro
 fn generation_of(rows: Vec<GenerationRow>) -> Result<Option<PullRequestGeneration>, SqlxError> {
     let mut current: Option<PullRequestGeneration> = None;
     for row in rows {
+        let refused = row.refused.unwrap_or(false);
         let execution = PullRequestExecution {
             execution_id: stored(ExecutionId::new(row.execution_id))?,
             binding_id: stored(BindingId::new(row.binding_id))?,
             status: stored(row.status.parse())?,
             reserved: row.reserved.unwrap_or(false),
-            refused: row.refused.unwrap_or(false),
+            refused,
+            refusal: row.error.filter(|_| refused).map(|Json(error)| error),
             verifier_card_uid: stored(CardUid::from_uuid(row.verifier_card_uid))?,
+            verifier: row.verifier_ref.0,
             subject: subject_scope(
                 &stored(CardUid::from_uuid(row.card_uid))?,
                 row.subject_kind,
@@ -566,7 +683,8 @@ fn generation_of(rows: Vec<GenerationRow>) -> Result<Option<PullRequestGeneratio
             ),
         };
         let generation = current.get_or_insert_with(|| PullRequestGeneration {
-            activation: row.pull_request.0,
+            pins: row.pull_request.0,
+            repository: row.repository_ref.0,
             observed_at: row.pr_observed_at,
             deactivated: row.pr_deactivated_at.is_some(),
             executions: Vec::new(),
@@ -830,10 +948,9 @@ impl VerifierExecutionQueue {
         .await
     }
 
-    /// Reserve a new generation of the locked PR for `activation` observed
-    /// at `observed_at`: cancel every older unfinished execution of the PR
-    /// as superseded, then freeze one execution per target and record the
-    /// generation's complete member list in every member's pins.
+    /// Reserve a new generation of the locked PR for `pins` observed at
+    /// `observed_at`: cancel every older unfinished execution of the PR as
+    /// superseded, then freeze one execution per target.
     ///
     /// A runnable target freezes its binding's exact Verifier version,
     /// subject, Trigger and Operators with its accepted authority, reserved
@@ -848,15 +965,16 @@ impl VerifierExecutionQueue {
     /// # Errors
     /// Returns the database error when a statement fails, or a decode error
     /// when a stored readiness is unknown.
-    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.reserve", generation = %activation.generation))]
+    #[tracing::instrument(skip_all, fields(operation = "verification.pull_request.reserve", generation = %pins.generation))]
     pub async fn reserve_pull_request(
         &self,
         conn: &mut TenantConn<'_>,
-        activation: &PullRequestActivation,
+        pins: &PullRequestPins,
         observed_at: DateTime<Utc>,
         targets: &[PullRequestTarget],
     ) -> Result<Admitted<Reserved>, SqlxError> {
         timed("pull_request_reserve", async {
+            let activation = &pins.source;
             let key = PullRequestKey {
                 host: &activation.host,
                 repository_id: &activation.repository_id,
@@ -891,7 +1009,7 @@ impl VerifierExecutionQueue {
                                 .bind(authority.attribution().act_principal_id.as_uuid())
                                 .bind(Json(authority.authority()))
                                 .bind(max_attempts)
-                                .bind(Json(activation))
+                                .bind(Json(pins))
                                 .bind(observed_at)
                                 .execute(&mut **conn.transaction())
                                 .await?;
@@ -914,7 +1032,7 @@ impl VerifierExecutionQueue {
                     .bind(attribution.act_principal_id.as_uuid())
                     .bind(Json(&error))
                     .bind(max_attempts)
-                    .bind(Json(activation))
+                    .bind(Json(pins))
                     .bind(observed_at)
                     .execute(&mut **conn.transaction())
                     .await?;
@@ -922,11 +1040,6 @@ impl VerifierExecutionQueue {
                     reserved.push(execution_id);
                 }
             }
-            let members: Vec<Uuid> = reserved.iter().map(ExecutionId::as_uuid).collect();
-            sqlx::query(MEMBERS_SQL)
-                .bind(&members)
-                .execute(&mut **conn.transaction())
-                .await?;
             let cancelled = self.fence_principals(conn, accepted).await?;
             let superseded_ids = superseded_rows
                 .into_iter()
@@ -1049,5 +1162,31 @@ impl VerifierExecutionQueue {
                 .collect()
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone as _, Utc};
+
+    use super::PullRequestHistory;
+
+    /// An observation at or before the PR's latest is obsolete, so no two
+    /// generations of one PR share an observation time and the latest review
+    /// never ties its predecessor.
+    #[test]
+    fn an_observation_tying_the_latest_is_obsolete() {
+        let latest = Utc
+            .timestamp_opt(1_764_000_000, 123_456_000)
+            .single()
+            .expect("a valid instant");
+        let history = PullRequestHistory {
+            latest_at: Some(latest),
+            current: None,
+        };
+        assert!(history.obsolete(latest - Duration::microseconds(1)));
+        assert!(history.obsolete(latest), "a tie is obsolete");
+        assert!(!history.obsolete(latest + Duration::microseconds(1)));
+        assert!(!PullRequestHistory::default().obsolete(latest));
     }
 }

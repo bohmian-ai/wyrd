@@ -52,11 +52,12 @@ mod pg_tests {
     /// Every operation a caller holding tenant administration (`*`),
     /// `verifier:run`, `operators:write`, `gateway:write`, and
     /// `gateway:delete` can discover: every read, then that caller's writes.
-    const CATALOG: [&str; 71] = [
+    const CATALOG: [&str; 85] = [
         "bifrost.list_tables",
         "bifrost.describe_table",
         "bifrost.query",
         "bifrost.validate_predicate",
+        "bifrost.query_profile",
         "principals.list_credentials",
         "principals.me",
         "principals.access",
@@ -65,6 +66,9 @@ mod pg_tests {
         "principals.list_groups",
         "cards.get",
         "cards.list",
+        "cards.lookup",
+        "cards.related",
+        "cards.repositories",
         "verification.get_binding",
         "verification.get_execution",
         "verification.list_invocations",
@@ -84,8 +88,18 @@ mod pg_tests {
         "gateway.get_fallback_policy",
         "gateway.get_governance_policy",
         "gateway.get_capture_policy",
+        "gateway.get_status",
         "gateway.get_provider_credential",
         "gateway.get_provider_deployment",
+        "analytics.list",
+        "analytics.get",
+        "analytics.revisions",
+        "analytics.references",
+        "analytics.access",
+        "analytics.execute",
+        "analytics.execute_dashboard",
+        "analytics.execute_dashboard_definition",
+        "usage.read",
         "wyrd.guide",
         "principals.revoke_credential",
         "principals.set_workload_restriction",
@@ -541,6 +555,24 @@ mod pg_tests {
             "another tenant's table is never listed: {listed_names:?}"
         );
 
+        let page_arguments = serde_json::json!({ "prefix": "bifrost.bifrost.", "limit": 1 })
+            .as_object()
+            .ok_or("page arguments are an object")?
+            .clone();
+        let page = structured(
+            client
+                .call_tool(
+                    CallToolRequestParams::new("bifrost.list_tables")
+                        .with_arguments(page_arguments),
+                )
+                .await?,
+        )?;
+        let page = page["tables"]
+            .as_array()
+            .ok_or("a page returns a tables array")?;
+        assert_eq!(page.len(), 1, "a page holds at most its limit: {page:?}");
+        assert_eq!(page[0]["namespace"], serde_json::json!("bifrost.bifrost"));
+
         let described = structured(
             client
                 .call_tool(crate::connectivity::operation(
@@ -584,6 +616,30 @@ mod pg_tests {
                 .as_object()
                 .is_some_and(|meta| !meta.is_empty())),
             "field metadata reaches the agent: {correlation:?}"
+        );
+        let envelope: Vec<&str> = described["envelope_fields"]
+            .as_array()
+            .ok_or("describe returns the managed envelope")?
+            .iter()
+            .filter_map(|field| field["name"].as_str())
+            .collect();
+        assert_eq!(
+            envelope,
+            [
+                "workload_card_uid",
+                "subject_card_uid",
+                "run_id",
+                "sub_principal_id",
+                "act_principal_id",
+                "wyrd_request_id",
+                "wyrd_ingested_at",
+                "wyrd_row_id"
+            ],
+            "the agent sees every managed envelope column, in stored order, as its own class"
+        );
+        assert!(
+            !field_names.iter().any(|name| envelope.contains(name)),
+            "no envelope column is a user field: {field_names:?}"
         );
         let layout = &described["physical_layout"];
         assert!(

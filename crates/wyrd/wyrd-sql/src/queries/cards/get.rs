@@ -9,7 +9,8 @@ use wyrd_spec::ids::{CardName, CardUid};
 use crate::row_types::cards::{CardRow, ParsedCardRow};
 use crate::tenant_conn::TenantConn;
 
-const SELECT_BY_UID: &str = r"
+/// The non-deleted Card row at one UID.
+pub(super) const SELECT_BY_UID: &str = r"
     SELECT card_uid, data_tenant_id, kind, name, version,
            spec, spec_hash, artifact_hash, labels, annotations,
            status, sub_principal_id, act_principal_id, created_at, updated_at, card_blob_uri
@@ -17,13 +18,18 @@ const SELECT_BY_UID: &str = r"
     WHERE card_uid = $1 AND status != 'deleted'
 ";
 
-const SELECT_BY_REF: &str = r"
+/// The live Card row at one exact `kind`, `name` and `version`.
+///
+/// Live is the `cards_identity_unique` predicate, so the read is one probe of
+/// that index and at most one row: a deleted, failed or expired row at the
+/// identity is not the Card it names.
+pub(super) const SELECT_BY_REF: &str = r"
     SELECT card_uid, data_tenant_id, kind, name, version,
            spec, spec_hash, artifact_hash, labels, annotations,
            status, sub_principal_id, act_principal_id, created_at, updated_at, card_blob_uri
     FROM wyrd.cards
     WHERE kind = $1 AND name = $2 AND version = $3
-      AND status != 'deleted'
+      AND status NOT IN ('deleted', 'failed', 'expired')
 ";
 
 const SELECT_SCOPES: &str = r"
@@ -114,7 +120,10 @@ pub async fn get_card_for_reconciliation(
     })
 }
 
-/// Load one card by its `(kind, name, version)` identity tuple.
+/// Load the live card at its `(kind, name, version)` identity tuple.
+///
+/// A failed or expired row at the identity reads as not found here and stays
+/// readable by UID through [`get_card_by_uid`].
 ///
 /// # Errors
 /// Same error surface as [`get_card_by_uid`].
@@ -159,8 +168,9 @@ pub async fn get_card_by_ref(
 /// Find a card by identity without turning an absent row into a public 404.
 ///
 /// Identity is the tenant's flat `kind`, `name`, and `version`. `Ok(None)`
-/// means no non-deleted row is visible at that identity in the caller's
-/// tenant, which is distinct from a failed lookup.
+/// means no live row (not deleted, failed or expired) is visible at that
+/// identity in the caller's tenant, which is distinct from a failed lookup;
+/// a failed or expired row never blocks a redeclare of its version.
 ///
 /// # Errors
 /// Returns registry unavailability when the query fails, and

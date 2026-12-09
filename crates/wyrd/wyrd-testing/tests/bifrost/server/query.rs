@@ -32,6 +32,8 @@ fn request(sql: &str) -> BifrostQueryRequest {
         params: Vec::new(),
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     }
 }
 
@@ -2281,5 +2283,157 @@ async fn configured_default_deadline_is_shared_by_local_and_forwarded_queries()
         }
     }
     cluster.shutdown().await?;
+    Ok(())
+}
+
+/// One table-listing page is one bounded catalog statement.
+///
+/// With three datasets under one prefix, `GET /v1/bifrost/tables` with that
+/// prefix and `limit=2` returns the first two in name order, and the page
+/// after the last of them returns the third. Each page executes exactly one
+/// statement against `vala.bifrost_tables` inside its handler, apart from the
+/// tenant binding and transaction control, and that statement carries the
+/// `LIMIT`.
+///
+/// # Errors
+/// Returns the server, bootstrap or request failure.
+///
+/// # Panics
+/// Panics when a page exceeds its limit, its order differs, or a page runs
+/// other than one bounded catalog statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn table_page_is_one_bounded_catalog_statement() -> Result<(), ServerJourneyError> {
+    use super::expiration::{admin, call, register};
+    use axum::http::StatusCode;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["bifrost.table.list"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "table-page-admin").await?;
+    let prefix = format!("listed_{}_", uuid::Uuid::now_v7().simple());
+    let names = (0..3)
+        .map(|index| format!("{prefix}{index}"))
+        .collect::<Vec<_>>();
+    for name in &names {
+        register(&server, &jwt, name).await?;
+    }
+    let fqn = |name: &str| format!("bifrost.datasets.{name}");
+
+    let mut pages = Vec::new();
+    for after in [None, Some(fqn(&names[1]))] {
+        let after = after
+            .map(|after| format!("&after={after}"))
+            .unwrap_or_default();
+        let uri = format!("/v1/bifrost/tables?prefix=bifrost.datasets.{prefix}&limit=2{after}");
+        statements.take();
+        let (status, page) = call(&server, &jwt, "GET", &uri, None).await?;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let catalog = statements.take_touching(&["vala.bifrost_tables"]);
+        assert_eq!(
+            catalog.len(),
+            1,
+            "one catalog statement per page: {catalog:?}"
+        );
+        assert!(
+            catalog[0].1.contains("LIMIT"),
+            "the page is bounded: {catalog:?}"
+        );
+        pages.push(
+            page.as_array()
+                .ok_or("a page is an array")?
+                .iter()
+                .map(|table| {
+                    format!(
+                        "{}.{}",
+                        table["namespace"].as_str().unwrap_or_default(),
+                        table["name"].as_str().unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        pages,
+        vec![vec![fqn(&names[0]), fqn(&names[1])], vec![fqn(&names[2])]],
+        "pages follow name order within the prefix"
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+/// One HTTP analytical read costs the same PostgreSQL work whatever it returns.
+///
+/// Every Observe, Verify and pull request section is one `POST /v1/query`.
+/// Read inside one caller span, authentication, capability admission, stream
+/// authority admission and per-frame revalidation execute PostgreSQL only to
+/// load the caller's authorization snapshot and the read table's cut on the
+/// first read. A later 1-row or 50-row answer executes at most those
+/// statements again (a cached cut may be reread once it ages), so a page's
+/// control cost never grows with its rows.
+///
+/// # Errors
+/// Returns the server, bootstrap, request or frame decoding failure.
+///
+/// # Panics
+/// Panics when a read fails, returns another row count, or a later read runs
+/// a PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_http_read_runs_the_same_postgres_statements_at_one_and_fifty_rows()
+-> Result<(), ServerJourneyError> {
+    use super::expiration::admin;
+    use tracing::Instrument as _;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.read"]);
+    let server = WyrdTestServer::start_bound().await?;
+    let jwt = admin(&server, "read-cost-admin").await?;
+    let mut costs = Vec::new();
+    for rows in [1_u64, 1, 50] {
+        let values = (1..=rows)
+            .map(|value| format!("({value})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = serde_json::to_vec(&request(&format!(
+            "SELECT v.column1 AS value FROM (VALUES {values}) AS v \
+             CROSS JOIN (SELECT count(*) AS spans FROM bifrost.traces.spans) AS s"
+        )))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/query")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.read")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let terminal = wyrd_tonic::frame_codec::FrameDecoder::new(16 << 20)
+            .push::<proto::QueryStreamFrame>(&bytes)?
+            .into_iter()
+            .find_map(|frame| match frame.frame {
+                Some(proto::query_stream_frame::Frame::Terminal(terminal)) => Some(terminal),
+                _ => None,
+            })
+            .ok_or("the read ends with a terminal frame")?;
+        assert_eq!(terminal.row_count, rows, "{executed:?}");
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its authority");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the row count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    server.shutdown().await?;
     Ok(())
 }

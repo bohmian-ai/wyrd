@@ -384,7 +384,7 @@ async fn type_mismatch_and_ambiguous_reference_carry_the_planners_detail() {
     for (sql, detail) in [
         (
             format!("SELECT value + 1 AS n FROM {QUERY_ROWS}"),
-            "Cannot coerce arithmetic expression Utf8 + Int64",
+            "Cannot coerce arithmetic expression Utf8View + Int64",
         ),
         (
             format!("SELECT id FROM {QUERY_ROWS} a JOIN {QUERY_ROWS} b ON a.id = b.id"),

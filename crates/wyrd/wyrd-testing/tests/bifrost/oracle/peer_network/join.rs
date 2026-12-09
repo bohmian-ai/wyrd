@@ -205,6 +205,8 @@ async fn fused_row_count(
             params: Vec::new(),
             sql: sql.to_owned(),
             deadline_ms: None,
+            profile: false,
+            row_limit: None,
         })
         .await?;
     let mut rows = 0;

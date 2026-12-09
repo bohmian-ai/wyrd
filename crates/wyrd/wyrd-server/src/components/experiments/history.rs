@@ -1041,6 +1041,8 @@ impl HistoryReader {
                 params: binds.0,
                 sql,
                 deadline_ms: Some(i64::try_from(self.budget.as_millis()).unwrap_or(i64::MAX)),
+                profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);

@@ -460,4 +460,125 @@ mod pg_tests {
         cluster.shutdown().await?;
         Ok(())
     }
+
+    /// An agent profiles one query and reopens that same execution from
+    /// query history, and a reader without history authority is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the MCP profile journey cannot be driven to its claims.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
+    async fn agent_profiles_a_query_and_reopens_it_through_mcp() {
+        prove_profile_mcp_journey()
+            .await
+            .expect("MCP profile journey");
+    }
+
+    /// Drives [`agent_profiles_a_query_and_reopens_it_through_mcp`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first claim that broke.
+    async fn prove_profile_mcp_journey() -> Result<(), JourneyError> {
+        let server = wyrd_testing::WyrdTestServer::builder()
+            .start_bound()
+            .await?;
+        let tenant = server.data_tenant_id();
+        server
+            .ensure_builtin_table_for_test(tenant, "traces", "spans")
+            .await?;
+        server
+            .seed_role(
+                "profile_mcp_reader",
+                &[wyrd_runtime::Permission {
+                    resource: wyrd_runtime::Resource::BifrostQuery,
+                    action: wyrd_runtime::Action::Read,
+                    scope: wyrd_runtime::PermissionScope::All,
+                }],
+            )
+            .await?;
+        let mut agents = Vec::new();
+        for (name, role) in [
+            ("profile-mcp-agent", "admin"),
+            ("profile-mcp-stranger", "profile_mcp_reader"),
+        ] {
+            let wyrd_testing::Bootstrap::Machine { api_key, .. } = server
+                .bootstrap_service_in_tenant(tenant, name, &[role])
+                .await?
+            else {
+                return Err("machine bootstrap returned a user".into());
+            };
+            let token = bearer(&server, &api_key).await?;
+            agents.push(
+                ().serve_with_lifecycle(transport(&server, &token)?, discover())
+                    .await?,
+            );
+        }
+        let reopen = |request_id: &serde_json::Value| {
+            CallToolRequestParams::new("bifrost.query_profile").with_arguments(
+                serde_json::json!({"request_id": request_id})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
+
+        let profiled = structured(
+            agents[0]
+                .call_tool(query(serde_json::json!({
+                    "sql": "SELECT COUNT(*) AS spans FROM bifrost.traces.spans WHERE name <> $1",
+                    "params": ["secret_bind_value"],
+                    "profile": true,
+                })))
+                .await?,
+        )?;
+        let profile = &profiled["terminal"]["profile"];
+        if profile["outcome"] != "success" || profile["nodes"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err(
+                format!("the profiled terminal carried no executed graph: {profile}").into(),
+            );
+        }
+        if profile.to_string().contains("secret_bind_value") {
+            return Err("the profile rendered a bound value".into());
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        let reopened = loop {
+            let outcome = agents[0].call_tool(reopen(&profile["request_id"])).await?;
+            if outcome.is_error != Some(true) {
+                break structured(outcome)?;
+            }
+            let refusal = problem(outcome)?;
+            if refusal["code"] != "WYRD_VALA_404_QUERY_PROFILE_NOT_FOUND"
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Err(format!("the profile was never reopenable: {refusal}").into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        };
+        if &reopened["profile"] != profile {
+            return Err(format!("reopen returned {reopened}, not the terminal profile").into());
+        }
+        let plain = structured(
+            agents[0]
+                .call_tool(query(serde_json::json!({
+                    "sql": "SELECT COUNT(*) AS spans FROM bifrost.traces.spans",
+                })))
+                .await?,
+        )?;
+        if !plain["terminal"]["profile"].is_null() {
+            return Err("an unprofiled query reported a profile".into());
+        }
+
+        let refused = problem(agents[1].call_tool(reopen(&profile["request_id"])).await?)?;
+        if refused["code"] != "WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN" {
+            return Err(format!("a stranger reopened the profile: {refused}").into());
+        }
+        for agent in agents {
+            agent.cancel().await?;
+        }
+        server.shutdown().await?;
+        Ok(())
+    }
 }

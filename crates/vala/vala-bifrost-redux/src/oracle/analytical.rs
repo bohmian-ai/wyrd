@@ -539,6 +539,9 @@ impl WorkerSessionBuilder for AnalyticalSessionBuilder {
                     "Oracle analytical stage was never authorized on this node".to_owned(),
                 )
             })?;
+        // The leader's only user codec, at the same position: a stage's
+        // Vortex scans decode with it and are then bound to this tenant.
+        config.set_distributed_user_codec(super::vortex_scan::vortex_stage_codec());
         config.set_distributed_worker_plan_rewrite_handler(TenantWarehouseReads::new(
             Arc::clone(&self.objects),
             tenant,
@@ -3007,6 +3010,60 @@ fn install_graph_runtime(
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// A query's planning session optimizes its logical plan under the
+    /// distributed planner's own settings, so an uncorrelated scalar subquery
+    /// is already a join when the distributed planner builds the root.
+    ///
+    /// The distributed planner disables physical uncorrelated scalar
+    /// subqueries; a logical plan optimized under any other setting keeps the
+    /// subquery, and the planner then refuses to build it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the logical plan keeps the subquery or the root does not
+    /// build.
+    #[tokio::test]
+    async fn the_planning_session_rewrites_scalar_subqueries_before_the_distributed_build() {
+        let fixture = GraphFixture::new(Utc::now());
+        let handle = fixture.execution_handle();
+        let planning = SessionContext::new_with_state(
+            handle
+                .planning_state(SessionContext::new().state())
+                .expect("the planning state composes"),
+        );
+        let (schema, batch) = fixture_batch();
+        planning
+            .register_table(
+                "events",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+                        .expect("the table builds"),
+                ),
+            )
+            .expect("the table registers");
+        let logical = planning
+            .sql("SELECT value FROM events WHERE value = (SELECT max(value) FROM events)")
+            .await
+            .expect("the statement plans")
+            .into_optimized_plan()
+            .expect("the plan optimizes");
+        assert!(
+            !logical.display_indent().to_string().contains("<subquery>"),
+            "{}",
+            logical.display_indent()
+        );
+
+        handle
+            .bind_planning_workers(&planning, &[])
+            .expect("no remote workers bind");
+        let state = planning.state();
+        state
+            .query_planner()
+            .create_physical_plan(&logical, &state)
+            .await
+            .expect("the distributed planner builds the root");
+    }
+
     /// Distributed rewrites retain executable ordering and distribution
     /// requirements, including the per-task scans hidden behind leaf variants.
     ///
@@ -3018,8 +3075,7 @@ mod tests {
     #[tokio::test]
     async fn distributed_rewrites_preserve_physical_requirements() {
         use datafusion::common::tree_node::TreeNode as _;
-        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-        use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::prelude::ParquetReadOptions;
         use datafusion_distributed::{DistributedExec, DistributedLeafExec};
         use parquet::arrow::ArrowWriter;
@@ -3087,17 +3143,14 @@ mod tests {
                 "must exercise distribution: {sql}"
             );
             let options = context.copied_config().options().clone();
-            let checker = SanityCheckPlan::new();
-            checker
-                .optimize(Arc::clone(&plan), &options)
-                .unwrap_or_else(|error| {
-                    panic!("invalid distributed plan for {sql}: {error}");
-                });
+            check_plan_tree_sanity(&plan, &options.optimizer).unwrap_or_else(|error| {
+                panic!("invalid distributed plan for {sql}: {error}");
+            });
             let mut variants = 0;
             plan.apply(|node| {
                 if let Some(leaf) = node.downcast_ref::<DistributedLeafExec>() {
                     for variant in leaf.variants() {
-                        checker.optimize(Arc::clone(variant), &options)?;
+                        check_plan_tree_sanity(variant, &options.optimizer)?;
                         variants += 1;
                     }
                 }
@@ -6768,15 +6821,21 @@ impl AnalyticalExecutionHandle {
         ))
     }
 
-    /// Composes the planning-only session the pinned distributed build runs in.
+    /// Makes `state` the planning-only session the pinned distributed build
+    /// runs in, from its first logical step to its physical root.
     ///
     /// This session exists so a candidate plan can be *proposed* before this
-    /// query owns anything Analytical. It reuses the admitted query's own
-    /// state — catalog, registered providers, runtime, and grant-derived
-    /// config — and adds exactly what the pinned planner consults while it
-    /// transforms: the frozen worker set, the union and live-leaf placement
-    /// rules, and the configured scan bytes per task. Task counts, leaf
-    /// splitting, and the plan's encoding are upstream's own. It deliberately installs no channel
+    /// query owns anything Analytical. It keeps the admitted query's own
+    /// state, catalog, runtime, and grant-derived config, and adds what the
+    /// pinned planner consults: its own planner and optimizer settings, the
+    /// union and live-leaf placement rules, and the configured scan bytes per
+    /// task. The logical optimizer runs in this session too, so it rewrites
+    /// the plan under the settings the distributed planner expects; the
+    /// planner disables physical uncorrelated scalar subqueries, for one,
+    /// and relies on the optimizer having turned each into a join. The frozen
+    /// worker set is bound later by [`Self::bind_planning_workers`], once live
+    /// discovery has fixed the roster. Task counts, leaf splitting, and the
+    /// plan's encoding are upstream's own. It deliberately installs no channel
     /// resolver: channels are resolved from the execution `TaskContext`, which
     /// only the authoritative leader session supplies, so nothing built here
     /// can dial a peer.
@@ -6786,20 +6845,15 @@ impl AnalyticalExecutionHandle {
     ///
     /// # Errors
     ///
-    /// Returns [`BifrostError::Internal`] when a participant endpoint in the
-    /// frozen cut is not a valid URL.
-    pub(super) fn planning_session(
-        &self,
-        local: &SessionContext,
-        oracles: &[OracleQueryParticipant],
-    ) -> Result<SessionContext, BifrostError> {
-        let urls = self
-            .remote_participants(oracles)?
-            .into_iter()
-            .map(|(url, _)| url)
-            .collect::<Vec<_>>();
-        let mut config = local.copied_config();
-        config.set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
+    /// Returns [`BifrostError::QueryExecutionFailed`] when a distributed
+    /// planner option is refused.
+    pub(super) fn planning_state(&self, state: SessionState) -> Result<SessionState, BifrostError> {
+        let mut state = super::live::LiveUnionBoundary::install(
+            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(state),
+        )
+        .with_distributed_planner()
+        .build();
+        let config = state.config_mut();
         // Bifrost's scan is one union of this table's source kinds —
         // published Iceberg, leader hot files, and the leader-owned live
         // Scribe leaf. Upstream's isolator would give that union one task per child
@@ -6809,20 +6863,42 @@ impl AnalyticalExecutionHandle {
         config
             .set_distributed_children_isolator_unions(false)
             .map_err(|_| BifrostError::QueryExecutionFailed)?;
+        // The leader's only user codec. The execution session is built from
+        // this session's configuration, so it carries the codec without
+        // installing it again.
+        config.set_distributed_user_codec(super::vortex_scan::vortex_stage_codec());
         if let Some(bytes) = self.config.file_scan_bytes_per_task {
             config
                 .set_distributed_file_scan_config_bytes_per_partition(bytes)
                 .map_err(|_| BifrostError::QueryExecutionFailed)?;
         }
-        let state = super::live::LiveUnionBoundary::install(
-            datafusion::execution::session_state::SessionStateBuilder::new_from_existing(
-                local.state(),
-            )
-            .with_config(config),
-        )
-        .with_distributed_planner()
-        .build();
-        Ok(SessionContext::new_with_state(state))
+        Ok(state)
+    }
+
+    /// Binds the frozen roster's remote Oracles as the workers of `planning`,
+    /// a session [`Self::planning_state`] composed, before its physical root
+    /// is built.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BifrostError::Internal`] when a participant endpoint in the
+    /// frozen cut is not a valid URL.
+    pub(super) fn bind_planning_workers(
+        &self,
+        planning: &SessionContext,
+        oracles: &[OracleQueryParticipant],
+    ) -> Result<(), BifrostError> {
+        let urls = self
+            .remote_participants(oracles)?
+            .into_iter()
+            .map(|(url, _)| url)
+            .collect::<Vec<_>>();
+        planning
+            .state_ref()
+            .write()
+            .config_mut()
+            .set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
+        Ok(())
     }
 
     /// Moves one query's running-registry owner onto its already-registered graph.
@@ -6909,13 +6985,12 @@ impl AnalyticalExecutionHandle {
         );
         config.set_distributed_worker_resolver(AnalyticalWorkerResolver { urls });
         config.set_distributed_channel_resolver(resolver);
-        // No user codec is installed on this path: every node the plan
-        // carries is `DataFusion`'s own. Anyone who adds one must install it
-        // exactly once and in the same position on followers. Upstream stores
-        // user codecs as an ordered list and encodes the position of the codec
-        // that matched, so an extra entry shifts every position past it and
-        // the follower refuses the plan with "Can't find required codec in
-        // codec list".
+        // `config` comes from the planning session, which installed the Vortex
+        // stage codec as its only user codec; followers install the same one
+        // codec. Install no other here: upstream stores user codecs as an
+        // ordered list and encodes the position of the codec that matched, so
+        // an extra entry shifts every position past it and the follower
+        // refuses the plan with "Can't find required codec in codec list".
         let state = datafusion::execution::session_state::SessionStateBuilder::new()
             .with_default_features()
             .with_config(config)
@@ -7221,6 +7296,22 @@ pub(super) struct AnalyticalGraphMetricFold {
     /// The graph, not the admission guard, owns an Analytical root, so the
     /// root is gone before the graph waits for the envelope's children.
     profile: Arc<super::profile::QueryProfile>,
+    /// The executed coordinator plan, taken by a settled fold.
+    ///
+    /// A fold dropped unsettled — a failed, cancelled, or expired graph —
+    /// snapshots the leader's own operator values from it into a requested
+    /// profile, reporting the remote stages as missing, before the plan and
+    /// its reservations are released with the fold.
+    unfolded: Option<Arc<dyn ExecutionPlan>>,
+}
+
+impl Drop for AnalyticalGraphMetricFold {
+    /// Snapshots the unsettled coordinator plan into a requested profile.
+    fn drop(&mut self) {
+        if let Some(plan) = self.unfolded.take() {
+            self.profile.snapshot_unfolded(plan.as_ref());
+        }
+    }
 }
 
 impl fmt::Debug for AnalyticalGraphMetricFold {
@@ -7241,8 +7332,12 @@ impl AnalyticalGraphMetricFold {
         profile: Arc<super::profile::QueryProfile>,
     ) -> Self {
         Self {
-            fold: Box::pin(super::exec::record_distributed_scan_metrics(plan, sink)),
+            fold: Box::pin(super::exec::record_distributed_scan_metrics(
+                Arc::clone(&plan),
+                sink,
+            )),
             profile,
+            unfolded: Some(plan),
         }
     }
 
@@ -7256,7 +7351,8 @@ impl AnalyticalGraphMetricFold {
     ) -> Self {
         Self {
             fold,
-            profile: Arc::new(super::profile::QueryProfile::new()),
+            profile: Arc::new(super::profile::QueryProfile::requested(None)),
+            unfolded: None,
         }
     }
 
@@ -7272,9 +7368,12 @@ impl AnalyticalGraphMetricFold {
     /// all: the plan this process built was never the coordinator's metric
     /// carrier, so there is no second plan to read instead.
     pub(super) async fn settle(
-        self,
+        mut self,
     ) -> datafusion::error::Result<Option<AnalyticalPhysicalEvidence>> {
-        let executed = self.fold.await?;
+        let executed = (&mut self.fold).await?;
+        // The rewritten plan replaces the coordinator's own; only it is
+        // snapshotted, so the unsettled plan is released here.
+        drop(self.unfolded.take());
         // The rewritten plan is the only place the executed stages exist as one
         // tree, and the evidence read below is a projection of it. Rendering it
         // here is what makes a missing sort, aggregate, or join diagnosable

@@ -21,7 +21,8 @@ use wyrd_client::config::ClientConfig;
 use wyrd_client::error::WyrdClientError;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::{
-    Evidence, Experiments, GithubConnection, GlobalConfig, OperatorConnections, Principals,
+    Analytics, Evidence, Experiments, GithubConnection, GlobalConfig, OperatorConnections,
+    Principals, Rum,
     WyrdClient,
 };
 
@@ -100,6 +101,17 @@ pub async fn operator_connections(server: &str) -> Result<OperatorConnections, W
     Ok(OperatorConnections::connect_with(&from_global(Some(server))?).await?)
 }
 
+/// Build the saved analytics handle for one deployment.
+///
+/// The caller's credential comes from the ambient chain; `server` re-points
+/// only the endpoint.
+///
+/// # Errors
+/// Returns the same construction errors as [`from_global`], or the stable error of a refused required credential exchange.
+pub async fn analytics(server: &str) -> Result<Analytics, WyrdCliError> {
+    Ok(Analytics::connect_with(&from_global(Some(server))?).await?)
+}
+
 /// Build the tenant GitHub connection handle for one deployment.
 ///
 /// The caller's credential comes from the ambient chain; `server` re-points
@@ -109,6 +121,17 @@ pub async fn operator_connections(server: &str) -> Result<OperatorConnections, W
 /// Returns the same construction errors as [`from_global`], or the stable error of a refused required credential exchange.
 pub async fn github(server: &str) -> Result<GithubConnection, WyrdCliError> {
     Ok(GithubConnection::connect_with(&from_global(Some(server))?).await?)
+}
+
+/// Build the browser RUM handle for one deployment.
+///
+/// The caller's credential comes from the ambient chain; `server` re-points
+/// only the endpoint.
+///
+/// # Errors
+/// Returns the same construction errors as [`from_global`], or the stable error of a refused required credential exchange.
+pub async fn rum(server: &str) -> Result<Rum, WyrdCliError> {
+    Ok(Rum::connect_with(&from_global(Some(server))?).await?)
 }
 
 /// Build the deferred evidence publisher for one deployment.

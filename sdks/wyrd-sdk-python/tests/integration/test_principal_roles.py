@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from wyrd import WyrdError, verify
 from wyrd.auth import Principals
 from wyrd.bifrost import Bifrost
-from wyrd.cards import CardRef, Cards
+from wyrd.cards import CardKind, CardRef, Cards
 from wyrd.state import WyrdState
 from wyrd.testing import WyrdTestServer
 
@@ -210,6 +210,59 @@ def test_a_built_in_role_refuses_a_new_description(server: WyrdTestServer) -> No
     with pytest.raises(WyrdError) as refused:
         principals.put_role("viewer", {"operations": READS, "description": "Mine now"})
     assert refused.value.code == "WYRD_SPEC_400_VALIDATION"
+
+
+def test_roles_page_by_name_prefix_and_resolve_beyond_the_first_page(
+    server: WyrdTestServer,
+) -> None:
+    principals = Principals(client_of(server))
+    names = [f"ledger_page_{index:02}" for index in range(55)]
+    for name in names:
+        principals.put_role(name, {"operations": READS})
+
+    first = principals.roles(q="LEDGER_PAGE_")
+    assert len(first["roles"]) == 50
+    assert first["next_cursor"] is not None
+    rest = principals.roles(q="ledger_page_", after=first["next_cursor"])
+    assert [role["name"] for role in first["roles"] + rest["roles"]] == names
+    assert rest["next_cursor"] is None
+
+    with pytest.raises(WyrdError) as elsewhere:
+        principals.roles(q="ledger_", after=first["next_cursor"])
+    assert elsewhere.value.code == "WYRD_SPEC_400_VALIDATION"
+
+    (late,) = principals.roles(name="ledger_page_54")["roles"]
+    assert late["name"] == "ledger_page_54"
+    edited = principals.put_role(
+        "ledger_page_54", {"operations": READS, "description": "Edited beyond the first page"}
+    )
+    assert edited["description"] == "Edited beyond the first page"
+
+
+def test_every_grant_page_carries_the_complete_permissions(server: WyrdTestServer) -> None:
+    principal, _key = issue(server)
+    principals = Principals(client_of(server))
+    principals.put_role("ledger_reader", {"operations": READS})
+    for family in range(50):
+        principals.bind(
+            {
+                "subject": {"principal": {"id": principal, "kind": "service"}},
+                "role": "ledger_reader",
+                "scope": {"card": {"family": {"kind": "Prompt", "name": f"ledger-{family:02}"}}},
+            }
+        )
+    principals.bind(bind_all(principal, "service", "editor"))
+
+    page = principals.access(principal)
+    assert len(page["grants"]) == 50
+    assert "editor" not in {grant["role"] for grant in page["grants"]}
+    later = principals.access(principal, after=page["next_cursor"])
+    assert later["next_cursor"] is None
+    assert later["grants"][-1]["role"] == "editor"
+    assert later["permissions"] == page["permissions"]
+    assert all(
+        permission in page["permissions"] for permission in later["grants"][-1]["permissions"]
+    )
 
 
 def test_users_manage_personal_keys(server: WyrdTestServer) -> None:
@@ -431,6 +484,176 @@ def test_a_family_bound_viewer_reads_only_that_family(server: WyrdTestServer) ->
     with pytest.raises(WyrdError) as hidden:
         own.get(other)
     assert hidden.value.code == "WYRD_REGISTRY_404_CARD_NOT_FOUND"
+
+
+def test_the_card_inventory_counts_only_readable_versions(server: WyrdTestServer) -> None:
+    cards = Cards(client_of(server))
+    one = declare(cards, "cards/repository_declaration/code-review.yaml")["code-review"]
+    other = declare(cards, "cards/repository_declaration/unrelated.yaml")["unrelated-check"]
+    two = declare(cards, "cards/repository_declaration/code-review-2.yaml")["code-review"]
+    family = server.scoped_api_key(
+        "inventory_family",
+        [
+            {
+                "resource": "cards",
+                "action": "read",
+                "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}},
+            }
+        ],
+    )
+    version = server.scoped_api_key(
+        "inventory_version",
+        [
+            {
+                "resource": "cards",
+                "action": "read",
+                "scope": {
+                    "card": {
+                        "version": {"kind": "Verifier", "name": "code-review", "uid": str(one.uid)}
+                    }
+                },
+            }
+        ],
+    )
+
+    by_family = Cards(client_of(server, family)).inventory()
+    assert by_family.counts == [(CardKind.Verifier, 2)]
+    assert [summary.uid for summary in by_family.recent] == [str(two.uid), str(one.uid)]
+    by_version = Cards(client_of(server, version)).inventory()
+    assert by_version.counts == [(CardKind.Verifier, 1)]
+    assert [summary.uid for summary in by_version.recent] == [str(one.uid)]
+    admin = cards.inventory()
+    listed = cards.list(kind="Verifier", include_prerelease=True, limit=200)
+    assert [count for kind, count in admin.counts if kind == CardKind.Verifier] == [
+        len(listed.items)
+    ]
+    ours = [str(two.uid), str(other.uid), str(one.uid)]
+    assert [summary.uid for summary in admin.recent if summary.uid in ours] == ours
+
+    with pytest.raises(WyrdError) as refused:
+        Cards(
+            client_of(server, server.scoped_api_key("inventory_no_cards", ["executions:read"]))
+        ).inventory()
+    assert refused.value.code == DENIED
+    outsider = Cards(
+        client_of(
+            server,
+            server.bootstrap_service_in_tenant(server.seed_tenant("inventory-other"), ["admin"]),
+        )
+    ).inventory()
+    assert all(kind != CardKind.Verifier for kind, _ in outsider.counts)
+    assert not {summary.uid for summary in outsider.recent} & set(ours)
+
+
+def test_the_card_lookup_returns_only_live_readable_cards(server: WyrdTestServer) -> None:
+    cards = Cards(client_of(server))
+    one = declare(cards, "cards/repository_declaration/code-review.yaml")["code-review"]
+    two = declare(cards, "cards/repository_declaration/code-review-2.yaml")["code-review"]
+    other = declare(cards, "cards/repository_declaration/unrelated.yaml")["unrelated-check"]
+    missing = CardRef("Verifier", "code-review", "9.9.9")
+    family = server.scoped_api_key(
+        "lookup_family",
+        [
+            {
+                "resource": "cards",
+                "action": "read",
+                "scope": {"card": {"family": {"kind": "Verifier", "name": "code-review"}}},
+            }
+        ],
+    )
+
+    def names(items: list) -> list[str]:
+        return [f"{item.card.name}@{item.card.version}" for item in items]
+
+    found = Cards(client_of(server, family)).lookup(
+        [two, other, one, missing], include_inbound=True
+    )
+    assert names(found) == ["code-review@1.0.0", "code-review@2.0.0"]
+    assert [(item.spec, item.inbound_refs) for item in found] == [(None, []), (None, [])]
+
+    admin = cards.lookup(uids=[str(other.uid)], include_spec=True)
+    assert names(admin) == ["unrelated-check@1.0.0"]
+    assert admin[0].spec is not None
+    assert admin[0].spec["description"] == "Lives beside wyrd.toml but no Repository selects it."
+    cards.delete(other)
+    assert cards.lookup(uids=[str(other.uid)]) == []
+    assert names(cards.lookup([two, other, one])) == ["code-review@1.0.0", "code-review@2.0.0"]
+
+    prompt = declare(cards, "cards/ui_cards/support-reply-1.1.0.yaml")["support-reply"]
+    agent = declare(cards, "cards/ui_cards/reply-agent.yaml")["reply-agent"]
+    prompt_reader = Cards(
+        client_of(
+            server,
+            server.scoped_api_key(
+                "lookup_prompt_family",
+                [
+                    {
+                        "resource": "cards",
+                        "action": "read",
+                        "scope": {"card": {"family": {"kind": "Prompt", "name": "support-reply"}}},
+                    }
+                ],
+            ),
+        )
+    )
+    seen = prompt_reader.lookup([prompt], uids=[str(agent.uid)], include_inbound=True)
+    assert [
+        (f"{item.card.name}@{item.card.version}", item.inbound_refs, item.more_inbound)
+        for item in seen
+    ] == [("support-reply@1.1.0", [], False)]
+    assert prompt_reader.related(prompt, "inbound").items == []
+    assert prompt_reader.related(agent, "outbound").items == []
+    exact = Cards(
+        client_of(
+            server,
+            server.scoped_api_key(
+                "lookup_prompt_version",
+                [
+                    {
+                        "resource": "cards",
+                        "action": "read",
+                        "scope": {
+                            "card": {
+                                "version": {
+                                    "kind": "Prompt",
+                                    "name": "support-reply",
+                                    "uid": str(prompt.uid),
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "resource": "cards",
+                        "action": "read",
+                        "scope": {"card": {"family": {"kind": "Agent", "name": "reply-agent"}}},
+                    },
+                ],
+            ),
+        )
+    )
+    referred = exact.lookup([prompt], include_inbound=True)
+    assert [str(source.uid) for source in referred[0].inbound_refs or []] == [str(agent.uid)]
+    users = exact.related(prompt, "inbound")
+    assert (names(users.items), users.next_cursor) == (["reply-agent@1.0.0"], None)
+    # A Card read names only what the Card references: the Prompt's read never lists the Agent paged above.
+    assert exact.get(prompt).relationships == {}
+    assert [edge["ref"]["name"] for edge in exact.get(agent).relationships["outbound_refs"]] == [
+        "support-reply"
+    ]
+    uses = cards.related(agent, "outbound", kinds=[CardKind.Prompt], include_spec=True)
+    assert names(uses.items) == ["support-reply@1.1.0"]
+    assert uses.items[0].spec is not None
+
+    unread = Cards(client_of(server, server.scoped_api_key("lookup_no_cards", ["executions:read"])))
+    with pytest.raises(WyrdError) as refused:
+        unread.lookup([one])
+    assert refused.value.code == DENIED
+    with pytest.raises(WyrdError) as refused:
+        unread.related(prompt, "inbound")
+    assert refused.value.code == DENIED
+    with pytest.raises(WyrdError) as over:
+        cards.lookup([one] * 1001)
+    assert over.value.code == "WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE"
 
 
 def test_a_release_grants_nothing_and_its_account_holds_only_its_grants(

@@ -1691,6 +1691,8 @@ async fn drive_sql(
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(STATEMENT_DEADLINE_MS),
+                profile: false,
+                row_limit: None,
             },
         )
         .await?;
@@ -1985,6 +1987,7 @@ fn sql_terminal_rejects_failed_output_after_rows() {
             .problem(),
         )),
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     };
     failed
         .validate()

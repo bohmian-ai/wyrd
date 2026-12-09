@@ -1,0 +1,33 @@
+.wyrd-empty-state {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  border: 1px dashed var(--border);
+  border-radius: var(--r);
+  padding: 22px 16px;
+  color: var(--muted);
+  font: 12px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+.wyrd-empty-state[data-state='error'] {
+  border-color: var(--danger);
+}
+.wyrd-empty-state[data-state='denied'] {
+  border-color: var(--warn);
+}
+.wyrd-empty-state-word {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-empty-state-title {
+  color: var(--text);
+  font: 600 13px var(--font-sans);
+}
+.wyrd-empty-state-detail {
+  margin: 0;
+}
+.wyrd-empty-state-code {
+  font: inherit;
+}

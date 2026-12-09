@@ -164,6 +164,8 @@ pub(super) fn operations() -> &'static Catalog<Operation> {
             .chain(read(experiments::descriptors_unscoped()))
             .chain(read(operators::descriptors_unscoped()))
             .chain(read(github::descriptors_unscoped()))
+            .chain(read(super::analytics::descriptors()))
+            .chain(read(super::usage::descriptors()))
             .chain(read(vec![guide::descriptor()]))
             .chain(write(
                 principals::write_descriptors(),

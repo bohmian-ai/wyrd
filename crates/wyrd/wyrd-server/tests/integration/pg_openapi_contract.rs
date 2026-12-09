@@ -270,6 +270,10 @@ async fn the_served_document_describes_the_composed_surface() {
         "/auth/revoke",
         "/platform/tenants",
         "/platform/stored-secrets/maintenance",
+        "/platform/telemetry/status",
+        "/platform/telemetry/metrics/query",
+        "/platform/telemetry/traces/search",
+        "/platform/telemetry/traces/{trace_id}",
         "/v1/admin/gateway/provider-credentials",
         "/v1/admin/gateway/provider-credentials/{name}",
         "/v1/admin/gateway/provider-credentials/{name}/revoke",
@@ -1229,7 +1233,11 @@ async fn gateway_operations_publish_problem_json_refusals() {
         ("/v1/admin/gateway/fallback-policy", "put", &["400"]),
         ("/v1/admin/gateway/fallback-policy", "get", &[]),
         ("/v1/admin/gateway/fallback-policy", "delete", &[]),
-        ("/v1/admin/gateway/governance-policy", "put", &["400"]),
+        (
+            "/v1/admin/gateway/governance-policy",
+            "put",
+            &["400", "409"],
+        ),
         ("/v1/admin/gateway/governance-policy", "get", &[]),
         ("/v1/admin/gateway/governance-policy", "delete", &[]),
         ("/v1/admin/gateway/capture-policy", "put", &["400"]),
@@ -1240,7 +1248,7 @@ async fn gateway_operations_publish_problem_json_refusals() {
         assert_eq!(
             responses.get("409").is_some(),
             specific.contains(&"409"),
-            "{method} {path} publishes 409 only for reachable credential conflicts"
+            "{method} {path} publishes 409 only for reachable conflicts"
         );
         for status in ["401", "403", "503", "default"].iter().chain(specific) {
             assert_eq!(
@@ -1840,6 +1848,10 @@ async fn verification_contract_publishes_sixteen_typed_operations_and_the_local_
             ("/v1/verification/executions/{execution_id}/details", "get"),
             ("/v1/verification/executions/{execution_id}/feedback", "get"),
             ("/v1/verification/executions/{execution_id}/feedback", "put"),
+            (
+                "/v1/verification/executions/{execution_id}/inputs/{slot}/download",
+                "get"
+            ),
             (
                 "/v1/verification/executions/{execution_id}/invocations",
                 "get"

@@ -493,7 +493,8 @@ async fn build_bifrost_external_dependencies(
 ///
 /// Returns [`ServerBootError`] when built-in table reconciliation, Scribe,
 /// Forge, Oracle, role fencing, or request-boundary construction fails before
-/// publication.
+/// publication; a failure after the storage recorder is bound releases it, so
+/// later object mutations through that storage are refused.
 ///
 /// # Panics
 ///
@@ -518,6 +519,7 @@ pub async fn compose_bifrost(
         advertise_addr,
         data_root,
         shutdown,
+        tenant_policies,
         #[cfg(feature = "test-support")]
         test_controls,
     } = inputs;
@@ -606,19 +608,12 @@ pub async fn compose_bifrost(
                 ServerBootError::Scribe("Scribe role fence exceeds the WAL epoch range".to_owned())
             })?),
         );
-        let scribe_output_volume = bifrost_resources
-            .scribe()
-            .and_then(|resources| resources.output_scratch())
-            .ok_or_else(|| {
-                ServerBootError::Scribe(
-                    "live Scribe role requires a registered output scratch root".to_owned(),
-                )
-            })?;
         let configured_geometry = scribe_config
             .scribe_geometry(
                 resolve_forge_config(&forge_runtime)
                     .0
                     .default_target_file_size_bytes,
+                u64::try_from(bifrost_resources.plan().managed_memory_bytes).unwrap_or(u64::MAX),
             )
             .map_err(|error| ServerBootError::Scribe(error.to_string()))?;
         #[cfg(feature = "test-support")]
@@ -702,13 +697,14 @@ pub async fn compose_bifrost(
         // and a field added to only one of them compiles cleanly on the
         // all-features route while breaking the default-feature production
         // server. One initializer makes that divergence unrepresentable.
-        // The unstaged bound keeps two rotated generations waiting per staging
-        // worker, so staging never idles for lack of work, and never lets the
-        // backlog hold more than half the shared memory queries also use.
+        // The freeze bound keeps two frozen hot-target keys waiting per
+        // staging worker, so staging never idles for lack of work; a key past
+        // its target beyond that stays writable until staging drains. It never
+        // exceeds half the shared memory queries also use.
         let admission_defaults = AdmissionConfig {
             memory_limit_bytes: pod_memory_limit,
-            immutable_limit_bytes: geometry
-                .shard_generation_rotation_usize()
+            immutable_limit_bytes: usize::try_from(geometry.staging_target_file_size_bytes())
+                .unwrap_or(usize::MAX)
                 .saturating_mul(2)
                 .saturating_mul(scribe_workers.persistence_cpu_threads)
                 .min(pod_memory_limit / 2),
@@ -729,12 +725,12 @@ pub async fn compose_bifrost(
             64,
             scribe_workers.persistence_cpu_threads,
         )
+        .with_usage_emitter_required(true)
         .with_operator_pool(postgres.operator_pool().ok_or_else(|| {
             ServerBootError::Scribe(
                 "Scribe publication requires the platform operator pool".to_owned(),
             )
-        })?)
-        .with_output_scratch(scribe_output_volume);
+        })?);
         #[cfg(feature = "test-support")]
         let persistence = persistence.with_test_faults(
             test_controls
@@ -815,12 +811,21 @@ pub async fn compose_bifrost(
     let forge = if roles.contains(&BifrostRuntimeRole::ForgeCoordinator)
         || roles.contains(&BifrostRuntimeRole::ForgeWorker)
     {
-        let (forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        let (mut forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
+        forge_config.max_plan_parallelism =
+            ForgeConfig::default_max_plan_parallelism(resource_plan.effective_cpu);
         #[cfg(feature = "test-support")]
         let forge_config = test_controls
             .as_ref()
             .and_then(|controls| controls.forge_config.clone())
             .unwrap_or(forge_config);
+        // Query history expires physically after the window its reads honour.
+        let forge_config = ForgeConfig {
+            query_profile_horizon: wyrd_spec::vala::expiration::ExpirationHorizon::days(
+                bifrost_config.oracle.query_profile_retention_days,
+            ),
+            ..forge_config
+        };
         #[cfg(feature = "test-support")]
         let object_store: Arc<dyn ForgeObjectStore> = test_controls
             .as_ref()
@@ -964,127 +969,149 @@ pub async fn compose_bifrost(
         Some(postgres.wyrd().clone()),
         Some(bifrost_resources.process().memory()),
     );
-    let scribe = if let Some(parts) = scribe {
-        let fragment_security_audit = Arc::new(
-            crate::oracle::PostgresPeerSecurityAudit::try_new(
-                &postgres,
-                Arc::clone(&scribe_outbox),
-            )
-            .await
-            .map_err(|error| ServerBootError::Scribe(error.to_string()))?,
-        );
-        let fragment_authority = Arc::new(crate::oracle::OraclePeerAuthority::new(
-            fragment_security_audit.clone(),
-        ));
-        Some(Arc::new(Scribe::new(crate::state::ScribeBuildInputs {
-            ingest: parts.scribe,
-            catalog: Arc::clone(&bifrost),
-            resources: bifrost_resources.scribe().ok_or_else(|| {
-                ServerBootError::Scribe(
-                    "selected Scribe role has no root-derived resource capability".to_owned(),
-                )
-            })?,
-            cluster: Arc::clone(&cluster_registry),
-            registered_role: parts.scribe_role,
-            fragment_verifier: fragment_authority,
-            fragment_security_audit,
-            process_drain: shutdown.clone(),
-            activated: peer_tls.is_none(),
-        })))
-    } else {
-        None
-    };
-    let oracle = OracleRoleBuilder {
-        postgres: Arc::clone(&postgres),
-        catalog: Arc::clone(&bifrost),
-        resources: bifrost_resources.clone(),
-        config: &bifrost_config,
-        target,
-        deployment_profile,
-        cluster: Arc::clone(&cluster_registry),
-        node_id,
-        advertise_addr: &advertise_addr,
-        peer_tls: peer_tls.clone(),
-        local_scribe: scribe.clone(),
-        audit: Arc::clone(&scribe_outbox),
-        shutdown: shutdown.clone(),
-    }
-    .build()
-    .await?;
-    let forwarding_audit = Arc::new(
-        PostgresPeerSecurityAudit::try_new(&postgres, Arc::clone(&scribe_outbox))
-            .await
-            .map_err(|error| ServerBootError::OraclePeer(error.to_string()))?,
-    );
-    let forwarding_authority = Arc::new(OraclePeerAuthority::new(forwarding_audit));
-    let query_controls = oracle.as_ref().map_or_else(
-        || {
-            crate::oracle::RunningQueryControls::new(
-                None,
-                Arc::new(crate::oracle::OracleLifecycleTransport::new(
-                    Arc::clone(&cluster_registry),
-                    node_id,
-                    peer_tls.clone(),
+    // Every confirmed Bifrost object effect is recorded on the outbox from
+    // here on, before any role writes; standalone storage binds when the
+    // application state is assembled. A composition that fails after this
+    // releases the binding, as shutdown does, so the outbox's sink does not
+    // keep the storage owner alive.
+    let recorder = bifrost_storage.recorder().clone();
+    recorder.bind(Arc::new(Arc::clone(&scribe_outbox)));
+    let composed = async {
+        let scribe = if let Some(parts) = scribe {
+            parts.scribe.set_usage_emitter(Arc::new(
+                crate::components::usage::projector::ScribeUsageEmitter::new(Arc::clone(
+                    &scribe_outbox,
                 )),
-                Arc::clone(&cluster_registry),
-            )
-        },
-        |runtime| runtime.query_controls().clone(),
-    );
-    let query_forwarder = Arc::new(crate::oracle::ReadyOracleForwarder::new(
-        crate::oracle::ReadyOracleForwarderInputs {
+            ));
+            let ingress_observer: Arc<dyn vala_bifrost_redux::usage::IngressBudgetObserver> =
+                Arc::clone(tenant_policies.ingress_budget()) as _;
+            parts.scribe.set_ingress_observer(ingress_observer);
+            let fragment_security_audit = Arc::new(
+                crate::oracle::PostgresPeerSecurityAudit::try_new(
+                    &postgres,
+                    Arc::clone(&scribe_outbox),
+                )
+                .await
+                .map_err(|error| ServerBootError::Scribe(error.to_string()))?,
+            );
+            let fragment_authority = Arc::new(crate::oracle::OraclePeerAuthority::new(
+                fragment_security_audit.clone(),
+            ));
+            Some(Arc::new(Scribe::new(crate::state::ScribeBuildInputs {
+                ingest: parts.scribe,
+                catalog: Arc::clone(&bifrost),
+                resources: bifrost_resources.scribe().ok_or_else(|| {
+                    ServerBootError::Scribe(
+                        "selected Scribe role has no root-derived resource capability".to_owned(),
+                    )
+                })?,
+                cluster: Arc::clone(&cluster_registry),
+                registered_role: parts.scribe_role,
+                fragment_verifier: fragment_authority,
+                fragment_security_audit,
+                process_drain: shutdown.clone(),
+                activated: peer_tls.is_none(),
+            })))
+        } else {
+            None
+        };
+        let oracle = OracleRoleBuilder {
+            postgres: Arc::clone(&postgres),
+            catalog: Arc::clone(&bifrost),
+            resources: bifrost_resources.clone(),
+            config: &bifrost_config,
+            target,
+            deployment_profile,
             cluster: Arc::clone(&cluster_registry),
-            local_oracle: oracle.as_ref().map(|runtime| Arc::clone(runtime.engine())),
-            local_node_id: node_id,
-            local_fence: oracle
-                .as_ref()
-                .map(|runtime| runtime.registered_role().fencing_token),
-            tls: peer_tls,
-            authority: forwarding_authority,
-            config: OracleConfig {
-                default_deadline: bifrost_config.oracle.default_query_deadline(),
-                max_deadline: bifrost_config.oracle.max_query_deadline(),
-                ..OracleConfig::default()
+            node_id,
+            advertise_addr: &advertise_addr,
+            peer_tls: peer_tls.clone(),
+            local_scribe: scribe.clone(),
+            audit: Arc::clone(&scribe_outbox),
+            shutdown: shutdown.clone(),
+        }
+        .build()
+        .await?;
+        let forwarding_audit = Arc::new(
+            PostgresPeerSecurityAudit::try_new(&postgres, Arc::clone(&scribe_outbox))
+                .await
+                .map_err(|error| ServerBootError::OraclePeer(error.to_string()))?,
+        );
+        let forwarding_authority = Arc::new(OraclePeerAuthority::new(forwarding_audit));
+        let query_controls = oracle.as_ref().map_or_else(
+            || {
+                crate::oracle::RunningQueryControls::new(
+                    None,
+                    Arc::new(crate::oracle::OracleLifecycleTransport::new(
+                        Arc::clone(&cluster_registry),
+                        node_id,
+                        peer_tls.clone(),
+                    )),
+                    Arc::clone(&cluster_registry),
+                )
             },
-            workloads: bifrost_resources.process().workloads().clone(),
-        },
-    ));
-    let interceptor =
-        vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
-    let ingest_limits = scribe_config.ingest_limits();
-    let gate = match scribe.as_ref() {
-        Some(runtime) => vala_bifrost_redux::gate::Gate::with_scribe(
-            Arc::clone(runtime.ingest()),
-            interceptor,
-            ingest_limits,
-        ),
-        None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
+            |runtime| runtime.query_controls().clone(),
+        );
+        let query_forwarder = Arc::new(crate::oracle::ReadyOracleForwarder::new(
+            crate::oracle::ReadyOracleForwarderInputs {
+                cluster: Arc::clone(&cluster_registry),
+                local_oracle: oracle.as_ref().map(|runtime| Arc::clone(runtime.engine())),
+                local_node_id: node_id,
+                local_fence: oracle
+                    .as_ref()
+                    .map(|runtime| runtime.registered_role().fencing_token),
+                tls: peer_tls,
+                authority: forwarding_authority,
+                config: OracleConfig {
+                    default_deadline: bifrost_config.oracle.default_query_deadline(),
+                    max_deadline: bifrost_config.oracle.max_query_deadline(),
+                    ..OracleConfig::default()
+                },
+                workloads: bifrost_resources.process().workloads().clone(),
+            },
+        ));
+        let interceptor =
+            vala_bifrost_redux::gate::auth::ingest_auth_interceptor(Arc::clone(&token_verifier));
+        let ingest_limits = scribe_config.ingest_limits();
+        let gate = match scribe.as_ref() {
+            Some(runtime) => vala_bifrost_redux::gate::Gate::with_scribe(
+                Arc::clone(runtime.ingest()),
+                interceptor,
+                ingest_limits,
+            ),
+            None => vala_bifrost_redux::gate::Gate::without_scribe(interceptor, ingest_limits),
+        }
+        .with_query_dispatch(Arc::clone(&query_forwarder)
+            as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>)
+        .with_audit(Arc::clone(&scribe_outbox))
+        .with_card_registry(cards)
+        .with_ingress_admission(tenant_policies.ingress_admission(operator_pool.clone()));
+        Ok::<_, ServerBootError>(crate::state::ComposedBifrost {
+            bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
+                gate,
+                scribe,
+                forge,
+                oracle,
+                bifrost_storage,
+                transport: bifrost_resources.transport_admission(),
+                token_verifier,
+                query_forwarder: Some(query_forwarder),
+                query_controls: Some(query_controls),
+                scribe_outbox,
+                membership_poller,
+                #[cfg(feature = "test-support")]
+                resources: Some(bifrost_resources.clone()),
+            }),
+            coordination_runtime,
+            compaction_runtime,
+            data_root,
+        })
     }
-    .with_query_dispatch(
-        Arc::clone(&query_forwarder) as Arc<dyn vala_bifrost_redux::contracts::OracleQueryDispatch>
-    )
-    .with_audit(Arc::clone(&scribe_outbox))
-    .with_card_registry(cards);
-    Ok(crate::state::ComposedBifrost {
-        bifrost: crate::state::Bifrost::assembled(crate::state::BifrostComposition {
-            gate,
-            scribe,
-            forge,
-            oracle,
-            bifrost_storage,
-            transport: bifrost_resources.transport_admission(),
-            token_verifier,
-            query_forwarder: Some(query_forwarder),
-            query_controls: Some(query_controls),
-            scribe_outbox,
-            membership_poller,
-            #[cfg(feature = "test-support")]
-            resources: Some(bifrost_resources.clone()),
-        }),
-        coordination_runtime,
-        compaction_runtime,
-        data_root,
-    })
+    .await;
+    if composed.is_err() {
+        recorder.release();
+    }
+    composed
 }
 
 /// Derives one Forge worker's local compaction-admission bounds.
@@ -1092,23 +1119,24 @@ pub async fn compose_bifrost(
 /// Every bound comes from values the immutable [`ResourcePlan`] already
 /// resolved, so a node cannot admit compaction work its own resource plan did
 /// not reserve. Memory is not bounded here: each rewrite charges the shared
-/// governor through its own pool. Running parallelism is twelve units per
-/// effective CPU, `RisingWave`'s Iceberg-mode compactor multiplier over its
-/// worker threads (`ceil(effective_cpu × 12)`), and waiting parallelism is
-/// four times that, so a burst of planned work queues rather than being refused
-/// while earlier plans still run. Tenant fairness is unrelated to either and
-/// stays with the SQL fair claim.
+/// governor through its own pool. Running parallelism is one unit per
+/// effective CPU (`effective_cpu.max(1)`), and waiting parallelism is roomy
+/// (`(effective_cpu × 16).max(64)`) so all `BinPack` plans of a compaction
+/// attempt fit in the pending queue without rejection while earlier plans run
+/// within the pod's CPU and memory budget. Tenant fairness is unrelated to
+/// either and stays with the SQL fair claim.
 fn forge_compaction_worker_config(
     plan: &ResourcePlan,
     forge_runtime: &ForgeRuntimeConfig,
 ) -> ForgeWorkerConfig {
-    let max_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(12))
+    let max_task_parallelism = u32::try_from(plan.effective_cpu).unwrap_or(u32::MAX).max(1);
+    let pending_task_parallelism = u32::try_from(plan.effective_cpu.saturating_mul(16).max(64))
         .unwrap_or(u32::MAX)
-        .max(1);
+        .max(max_task_parallelism);
     ForgeWorkerConfig {
         per_tenant_active_cap: forge_runtime.resolved_per_tenant_active_cap(),
         max_task_parallelism,
-        pending_task_parallelism: max_task_parallelism.saturating_mul(4),
+        pending_task_parallelism,
         ..ForgeWorkerConfig::default()
     }
 }
@@ -1333,6 +1361,7 @@ impl AppState {
             auth.token_verifier = None;
         }
         let process = dependencies.resources.process();
+        let tenant_policies = Arc::<crate::components::tenant_policy::TenantPolicies>::default();
         let crate::state::ComposedBifrost {
             bifrost,
             coordination_runtime,
@@ -1354,10 +1383,18 @@ impl AppState {
             advertise_addr: dependencies.advertise_addr,
             data_root: dependencies.data_root,
             shutdown: shutdown.clone(),
+            tenant_policies: Arc::clone(&tenant_policies),
             #[cfg(feature = "test-support")]
             test_controls: bifrost_test_controls,
         })
         .await?;
+        if config.telemetry.self_collect_server_traces
+            && let Some(replica) = bifrost.node_id()
+        {
+            bifrost.attach_diagnostics(
+                crate::components::platform::telemetry::DiagnosticWriter::new(replica, config.role),
+            );
+        }
         attach_human_logins(
             &mut auth,
             &dependencies.postgres,
@@ -1412,11 +1449,28 @@ impl AppState {
                 return Err(error);
             }
         };
+        let platform_telemetry = match config.platform_metrics.endpoint().and_then(|url| {
+            crate::components::platform::telemetry::PlatformTelemetry::new(
+                url.as_ref(),
+                config.platform_metrics.bearer_token.clone(),
+                config.telemetry.operator_sample_ratio().unwrap_or_default(),
+                config.telemetry.trace_filter.clone(),
+                config.telemetry.self_collect_server_traces,
+            )
+            .map_err(|message| crate::config::ConfigError::Invalid { message })
+        }) {
+            Ok(telemetry) => telemetry,
+            Err(error) => {
+                rollback_roles(&bifrost).await;
+                return Err(error.into());
+            }
+        };
         let state = Self::assembled(crate::state::AppStateInner {
             settings: ServerSettings {
                 deployment_profile: config.deployment_profile,
                 role: config.role,
                 limits: config.limits.into_state(),
+                query_profile_retention: config.bifrost.oracle.query_profile_retention(),
             },
             external_mcp: crate::mcp::external::ExternalMcp::new(
                 Arc::clone(&dependencies.postgres),
@@ -1429,9 +1483,11 @@ impl AppState {
             bifrost,
             auth,
             gateway,
+            tenant_policies,
             resources: process.clone(),
             verification,
             mcp: Mcp::default(),
+            platform_telemetry,
             github,
             health: Health::default(),
             shutdown_token: shutdown,
@@ -1496,10 +1552,15 @@ impl AppState {
         if !config.role.serves_api() {
             return workers;
         }
-        workers.push(self.auth.refresh_worker(postgres, shutdown.clone()));
+        workers.push(self.auth.refresh_worker(
+            postgres,
+            shutdown.clone(),
+            Arc::clone(self.gateway.api_keys()),
+        ));
         workers.extend(self.auth.maintenance_worker(shutdown.clone()));
         workers.extend(self.auth.directory_worker(postgres, shutdown.clone()));
         workers.push(self.gateway.refresh_worker(postgres, shutdown.clone()));
+        workers.extend(self.tenant_policies.refresh_worker(self, shutdown.clone()));
         workers.extend(self.verification.refresh_worker(postgres, shutdown.clone()));
         #[cfg(feature = "test-support")]
         let held = self.test_hooks.hold_verification_runner;
@@ -1972,6 +2033,7 @@ impl OracleRoleBuilder<'_> {
             cluster: Arc::clone(&cluster),
             local_role: role.clone(),
             memory: OracleMemoryResources { resources },
+            profiles: crate::query::service::query_profile_recorder(Arc::clone(&audit)),
             audit,
             reservations,
             stage_authority: Some(stage_authority),
@@ -2494,19 +2556,41 @@ mod tests {
         let forge_runtime = ForgeRuntimeConfig::default();
         let worker = super::forge_compaction_worker_config(&plan, &forge_runtime);
         assert_eq!(
-            worker.max_task_parallelism, 72,
-            "twelve per effective CPU, the Iceberg compactor multiplier"
+            worker.max_task_parallelism, 6,
+            "one parallelism unit per effective CPU"
         );
         assert_eq!(
-            worker.pending_task_parallelism, 288,
-            "four times running parallelism may wait"
+            worker.pending_task_parallelism, 96,
+            "pending queue holds (effective_cpu * 16).max(64)"
         );
         assert_eq!(worker.per_tenant_active_cap, 1);
         worker
             .validate()
             .expect("composition-derived bounds are usable");
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            3,
+            "per-plan parallelism allocates half of effective CPU clamped to 1..=8"
+        );
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(1), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(2), 1);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(4), 2);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(16), 8);
+        assert_eq!(ForgeConfig::default_max_plan_parallelism(64), 8);
+        plan.effective_cpu = 16;
+        let worker_16 = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_16.max_task_parallelism, 16);
+        assert_eq!(worker_16.pending_task_parallelism, 256);
         plan.effective_cpu = 0;
-        super::forge_compaction_worker_config(&plan, &forge_runtime)
+        assert_eq!(
+            ForgeConfig::default_max_plan_parallelism(plan.effective_cpu),
+            1,
+            "per-plan parallelism never falls below one"
+        );
+        let worker_zero = super::forge_compaction_worker_config(&plan, &forge_runtime);
+        assert_eq!(worker_zero.max_task_parallelism, 1);
+        assert_eq!(worker_zero.pending_task_parallelism, 64);
+        worker_zero
             .validate()
             .expect("running parallelism never falls below one");
 
@@ -2558,15 +2642,15 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the resolved config or interval differs from the compiled
-    /// defaults, including the 1 GiB deployment file target.
+    /// defaults, including the 2 GiB deployment file target.
     #[test]
     fn resolve_forge_config_defaults_match_compiled_defaults() {
         let (config, maintenance_interval) = resolve_forge_config(&ForgeRuntimeConfig::default());
         assert_eq!(config, ForgeConfig::default());
         assert_eq!(
             config.default_target_file_size_bytes,
-            1024 * 1024 * 1024,
-            "an unset deployment file target is 1 GiB, not Iceberg's 512 MiB"
+            2 * 1024 * 1024 * 1024,
+            "an unset deployment file target is 2 GiB, not Iceberg's 512 MiB"
         );
         assert_eq!(maintenance_interval, DEFAULT_MAINTENANCE_INTERVAL);
     }
@@ -2586,11 +2670,11 @@ mod tests {
             orphan_gc_max_list_pages: Some(64),
             orphan_gc_run_budget_secs: Some(30),
             maintenance_interval_secs: Some(45),
-            target_file_size_bytes: Some(2_147_483_648),
+            target_file_size_bytes: Some(4_294_967_296),
             ..ForgeRuntimeConfig::default()
         };
         let (config, maintenance_interval) = resolve_forge_config(&runtime);
-        assert_eq!(config.default_target_file_size_bytes, 2_147_483_648);
+        assert_eq!(config.default_target_file_size_bytes, 4_294_967_296);
         assert_eq!(config.orphan_gc_ttl, Duration::from_hours(1));
         assert_eq!(config.snapshot_retention, Duration::from_hours(12));
         assert_eq!(config.orphan_gc_max_list_pages, 64);

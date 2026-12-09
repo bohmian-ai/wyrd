@@ -20,15 +20,16 @@ exec "$root/scripts/postgres/with-test-postgres.sh" -- bash -c '
   set -Eeuo pipefail
   rm -rf .wyrd
   config=${WYRD_CONFIG_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/wyrd}
-  ./target/debug/wyrd-server migrate
-  ./target/debug/wyrd-server "$@" &
+  server_bin=${CARGO_TARGET_DIR:-./target}/debug/wyrd-server
+  "$server_bin" migrate
+  "$server_bin" "$@" &
   server=$!
   trap "kill -INT $server 2>/dev/null; wait $server" EXIT INT TERM
   until curl -sf http://127.0.0.1:8080/readyz >/dev/null; do
     kill -0 "$server" 2>/dev/null || exit 1
     sleep 1
   done
-  key=$(printf "development-local\n" | ./target/debug/wyrd-server setup --tenant dev --admin-username development --admin-password-stdin --server http://127.0.0.1:8080 | sed -n "s/^admin_credential: //p")
+  key=$(printf "development-local\n" | "$server_bin" setup --tenant dev --admin-username development --admin-password-stdin --server http://127.0.0.1:8080 | sed -n "s/^admin_credential: //p")
   [[ -n $key ]] || { echo "wyrd-server setup printed no tenant credential" >&2; exit 1; }
   # SDKs and the CLI refuse a saved credential others can read.
   mkdir -p "$config"
@@ -36,6 +37,6 @@ exec "$root/scripts/postgres/with-test-postgres.sh" -- bash -c '
   printf "[default]\napi_key = \"%s\"\n" "$key" > "$config/credentials.toml"
   chmod 600 "$config/credentials.toml"
   printf "\nwyrd-server ready on http://127.0.0.1:8080; tenant dev key saved to %s\n" "$config/credentials.toml"
-  printf "Sign in to tenant dev as development / development-local.\n\n"
+  printf "Sign in to tenant dev or /platform as development / development-local.\n\n"
   wait "$server"
 ' _ "$@"

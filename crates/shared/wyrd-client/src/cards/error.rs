@@ -122,6 +122,7 @@ mod tests {
                 include_prerelease: false,
                 limit: None,
                 cursor: None,
+                order: None,
             })
             .await
             .expect_err("an unreachable token exchange is a transport failure");

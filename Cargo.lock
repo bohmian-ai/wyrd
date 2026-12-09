@@ -130,6 +130,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "alp"
+version = "0.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2916af7a226350979de64665dc17a8b3f04568c00a1eb5485278aa1bcaa62591"
+dependencies = [
+ "itertools 0.15.0",
+ "num-traits",
+]
+
+[[package]]
 name = "ambient-authority"
 version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -261,6 +271,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arcref"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28f6098a1e8ab66ff91324cce8fea6643101882cf7d09c85acdb1485ecf61e29"
+
+[[package]]
 name = "argon2"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -292,50 +308,103 @@ checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
 
 [[package]]
 name = "arrow"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-arith",
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-csv",
- "arrow-data",
- "arrow-ipc",
- "arrow-json",
- "arrow-ord",
- "arrow-row",
- "arrow-schema",
- "arrow-select",
- "arrow-string",
+ "arrow-arith 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-csv 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-row 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-string 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+]
+
+[[package]]
+name = "arrow"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-arith 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-csv 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-row 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-string 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
 ]
 
 [[package]]
 name = "arrow-arith"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "chrono",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-arith"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "num-traits",
 ]
 
 [[package]]
 name = "arrow-array"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
  "ahash",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "chrono",
  "chrono-tz",
  "half",
  "hashbrown 0.17.1",
+ "libc",
+ "num-complex",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-array"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "ahash",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "chrono",
+ "chrono-tz",
+ "half",
+ "hashbrown 0.17.1",
+ "libc",
  "num-complex",
  "num-integer",
  "num-traits",
@@ -343,8 +412,19 @@ dependencies = [
 
 [[package]]
 name = "arrow-buffer"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
+dependencies = [
+ "bytes",
+ "half",
+ "num-bigint 0.5.1",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-buffer"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
 dependencies = [
  "bytes",
  "half",
@@ -354,16 +434,37 @@ dependencies = [
 
 [[package]]
 name = "arrow-cast"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-ord",
- "arrow-schema",
- "arrow-select",
- "atoi 3.1.0",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "atoi 3.1.1",
+ "base64 0.23.1",
+ "chrono",
+ "comfy-table",
+ "half",
+ "lexical-core",
+ "num-traits",
+ "ryu",
+]
+
+[[package]]
+name = "arrow-cast"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "atoi 3.1.1",
  "base64 0.23.1",
  "chrono",
  "comfy-table",
@@ -375,22 +476,46 @@ dependencies = [
 
 [[package]]
 name = "arrow-cmp"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+]
+
+[[package]]
+name = "arrow-cmp"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
 ]
 
 [[package]]
 name = "arrow-csv"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-cast",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "chrono",
+ "csv",
+ "csv-core",
+ "regex",
+]
+
+[[package]]
+name = "arrow-csv"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "csv",
  "csv-core",
@@ -399,11 +524,23 @@ dependencies = [
 
 [[package]]
 name = "arrow-data"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-buffer",
- "arrow-schema",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "half",
+ "num-integer",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-data"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "half",
  "num-integer",
  "num-traits",
@@ -411,15 +548,15 @@ dependencies = [
 
 [[package]]
 name = "arrow-flight"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-data",
- "arrow-ipc",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "base64 0.23.1",
  "bytes",
  "futures",
@@ -431,30 +568,69 @@ dependencies = [
 
 [[package]]
 name = "arrow-ipc"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
- "arrow-select",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "flatbuffers",
  "lz4_flex",
- "zstd 0.14.0",
+ "zstd 0.14.5",
+]
+
+[[package]]
+name = "arrow-ipc"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "flatbuffers",
+ "lz4_flex",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "arrow-json"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-ord",
- "arrow-schema",
- "arrow-select",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "chrono",
+ "half",
+ "indexmap 2.14.2",
+ "itoa",
+ "lexical-core",
+ "memchr",
+ "num-traits",
+ "ryu",
+ "serde_core",
+ "serde_json",
+ "simdutf8",
+]
+
+[[package]]
+name = "arrow-json"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "half",
  "indexmap 2.14.2",
@@ -470,62 +646,128 @@ dependencies = [
 
 [[package]]
 name = "arrow-ord"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-cmp",
- "arrow-data",
- "arrow-schema",
- "arrow-select",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cmp 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+]
+
+[[package]]
+name = "arrow-ord"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cmp 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
 ]
 
 [[package]]
 name = "arrow-row"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "half",
+]
+
+[[package]]
+name = "arrow-row"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "half",
 ]
 
 [[package]]
 name = "arrow-schema"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
+ "bitflags 2.13.0",
+ "serde_core",
+ "serde_json",
+]
+
+[[package]]
+name = "arrow-schema"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "bitflags 2.13.0",
  "serde_core",
  "serde_json",
 ]
 
 [[package]]
 name = "arrow-select"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
  "ahash",
- "arrow-array",
- "arrow-buffer",
- "arrow-cmp",
- "arrow-data",
- "arrow-schema",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cmp 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "num-traits",
+]
+
+[[package]]
+name = "arrow-select"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "ahash",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cmp 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "num-traits",
 ]
 
 [[package]]
 name = "arrow-string"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-schema",
- "arrow-select",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "memchr",
+ "num-traits",
+ "regex",
+ "regex-syntax",
+]
+
+[[package]]
+name = "arrow-string"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "memchr",
  "num-traits",
  "regex",
@@ -603,6 +845,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-channel"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "924ed96dd52d1b75e9c1a3e6275715fd320f5f9439fb5a4a11fa51f4221158d2"
+dependencies = [
+ "concurrent-queue",
+ "event-listener-strategy",
+ "futures-core",
+ "pin-project-lite",
+]
+
+[[package]]
 name = "async-compression"
 version = "0.4.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,6 +869,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-executor"
+version = "1.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
+dependencies = [
+ "async-task",
+ "concurrent-queue",
+ "fastrand",
+ "futures-lite",
+ "pin-project-lite",
+ "slab",
+]
+
+[[package]]
+name = "async-fs"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8034a681df4aed8b8edbd7fbe472401ecf009251c8b40556b304567052e294c5"
+dependencies = [
+ "async-lock",
+ "blocking",
+ "futures-lite",
+]
+
+[[package]]
+name = "async-io"
+version = "2.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "456b8a8feb6f42d237746d4b3e9a178494627745c3c56c6ea55d92ba50d026fc"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "concurrent-queue",
+ "futures-io",
+ "futures-lite",
+ "parking",
+ "polling",
+ "rustix",
+ "slab",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "async-lock"
 version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -623,6 +920,53 @@ dependencies = [
  "event-listener",
  "event-listener-strategy",
  "pin-project-lite",
+]
+
+[[package]]
+name = "async-net"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b948000fad4873c1c9339d60f2623323a0cfd3816e5181033c6a5cb68b2accf7"
+dependencies = [
+ "async-io",
+ "blocking",
+ "futures-lite",
+]
+
+[[package]]
+name = "async-process"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc50921ec0055cdd8a16de48773bfeec5c972598674347252c0399676be7da75"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "async-lock",
+ "async-signal",
+ "async-task",
+ "blocking",
+ "cfg-if",
+ "event-listener",
+ "futures-lite",
+ "rustix",
+]
+
+[[package]]
+name = "async-signal"
+version = "0.2.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52b5aaafa020cf5053a01f2a60e8ff5dccf550f0f77ec54a4e47285ac2bab485"
+dependencies = [
+ "async-io",
+ "async-lock",
+ "atomic-waker",
+ "cfg-if",
+ "futures-core",
+ "futures-io",
+ "rustix",
+ "signal-hook-registry",
+ "slab",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -648,6 +992,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-task"
+version = "4.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b75356056920673b02621b35afd0f7dda9306d03c79a30f5c56c44cf256e3de"
+
+[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -669,9 +1019,9 @@ dependencies = [
 
 [[package]]
 name = "atoi"
-version = "3.1.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a8bbe9949e43a1edaa043038c68703b04774156afdfb62ba2cef5bf93d67be"
+checksum = "d12c37257553c19e9aee6cba77814fdc9e07844abfc8b3a2c377cd920ee5a993"
 dependencies = [
  "num-traits",
 ]
@@ -869,6 +1219,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "better_io"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef0a3155e943e341e557863e69a708999c94ede624e37865c8e2a91b94efa78f"
+
+[[package]]
 name = "bigdecimal"
 version = "0.4.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -918,6 +1274,16 @@ version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "bit-vec"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0"
+dependencies = [
+ "borsh",
  "serde",
 ]
 
@@ -1005,6 +1371,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "blocking"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a70e4329df6cb94385eed412ec92375c3cdd8a6e502493d1229b6414e4036dfa"
+dependencies = [
+ "async-channel",
+ "async-task",
+ "futures-io",
+ "futures-lite",
+ "piper",
 ]
 
 [[package]]
@@ -1117,10 +1496,23 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "chrono",
+ "half",
+ "indexmap 2.14.2",
+ "simdutf8",
+ "uuid",
+]
+
+[[package]]
+name = "bohmian-parquet-variant"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "half",
  "indexmap 2.14.2",
@@ -1130,13 +1522,29 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant-compute"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow",
- "arrow-schema",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-json",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "bohmian-parquet-variant-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "chrono",
+ "half",
+ "indexmap 2.14.2",
+ "num-traits",
+ "uuid",
+]
+
+[[package]]
+name = "bohmian-parquet-variant-compute"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "half",
  "indexmap 2.14.2",
@@ -1146,13 +1554,28 @@ dependencies = [
 
 [[package]]
 name = "bohmian-parquet-variant-json"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "base64 0.23.1",
- "bohmian-parquet-variant",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "chrono",
+ "ryu",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "bohmian-parquet-variant-json"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "base64 0.23.1",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "chrono",
+ "ryu",
  "serde_json",
  "uuid",
 ]
@@ -1187,6 +1610,30 @@ name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
+
+[[package]]
+name = "borsh"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
+dependencies = [
+ "borsh-derive",
+ "bytes",
+ "cfg_aliases",
+]
+
+[[package]]
+name = "borsh-derive"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
+dependencies = [
+ "once_cell",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
 
 [[package]]
 name = "brotli"
@@ -1744,6 +2191,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const_for"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "988d3bd6bf67b6d7ae2b519c55296fa57411c27c312575e47b2975f8d1d8590b"
+
+[[package]]
 name = "constant_time_eq"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2182,9 +2635,9 @@ checksum = "978747c1d849a7d2ee5e8adc0159961c48fb7e5db2f06af6723b80123bb53856"
 dependencies = [
  "cfg-if",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2196,9 +2649,9 @@ dependencies = [
  "cfg-if",
  "crossbeam-utils",
  "hashbrown 0.14.5",
- "lock_api",
+ "lock_api 0.4.14",
  "once_cell",
- "parking_lot_core",
+ "parking_lot_core 0.9.12",
 ]
 
 [[package]]
@@ -2209,11 +2662,11 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "datafusion"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bzip2",
  "chrono",
@@ -2250,22 +2703,22 @@ dependencies = [
  "liblzma",
  "log",
  "object_store",
- "parking_lot",
- "parquet",
+ "parking_lot 0.13.0",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "sqlparser",
  "tempfile",
  "tokio",
  "url",
  "uuid",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "datafusion-catalog"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "dashmap 6.2.1",
  "datafusion-common",
@@ -2280,16 +2733,16 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "tokio",
 ]
 
 [[package]]
 name = "datafusion-catalog-listing"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "datafusion-catalog",
  "datafusion-common",
@@ -2309,13 +2762,13 @@ dependencies = [
 
 [[package]]
 name = "datafusion-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-ipc",
- "arrow-schema",
- "bohmian-parquet-variant-compute",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "foldhash 0.2.0",
  "half",
@@ -2326,7 +2779,7 @@ dependencies = [
  "log",
  "num-traits",
  "object_store",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "recursive",
  "sqlparser",
  "tokio",
@@ -2336,8 +2789,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-common-runtime"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
  "futures",
  "log",
@@ -2346,10 +2799,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-compression",
  "async-trait",
  "bytes",
@@ -2372,21 +2825,22 @@ dependencies = [
  "liblzma",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
+ "pin-project-lite",
  "rand 0.9.5",
  "tokio",
  "tokio-util",
  "url",
- "zstd 0.14.0",
+ "zstd 0.14.5",
 ]
 
 [[package]]
 name = "datafusion-datasource-arrow"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-ipc",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2406,10 +2860,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-csv"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2429,10 +2883,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-json"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2452,11 +2906,11 @@ dependencies = [
 
 [[package]]
 name = "datafusion-datasource-parquet"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2477,19 +2931,19 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "object_store",
- "parking_lot",
- "parquet",
+ "parking_lot 0.13.0",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "tokio",
 ]
 
 [[package]]
 name = "datafusion-distributed"
 version = "4.0.0"
-source = "git+https://github.com/bohmian-ai/datafusion-distributed?rev=bbbd1d9af4633499b736a98da62868ce32bc3d16#bbbd1d9af4633499b736a98da62868ce32bc3d16"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion-distributed?rev=7f0aa22cb7904c08c263ec1e7a146f112609db73#7f0aa22cb7904c08c263ec1e7a146f112609db73"
 dependencies = [
  "arrow-flight",
- "arrow-ipc",
- "arrow-select",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bincode",
  "bytes",
@@ -2508,7 +2962,7 @@ dependencies = [
  "pin-project",
  "prost",
  "rand 0.9.5",
- "sketches-ddsketch",
+ "sketches-ddsketch 0.3.1",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -2521,16 +2975,16 @@ dependencies = [
 
 [[package]]
 name = "datafusion-doc"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 
 [[package]]
 name = "datafusion-execution"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-buffer",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "dashmap 6.2.1",
@@ -2540,7 +2994,7 @@ dependencies = [
  "futures",
  "log",
  "object_store",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project-lite",
  "rand 0.9.5",
  "tempfile",
@@ -2551,11 +3005,11 @@ dependencies = [
 
 [[package]]
 name = "datafusion-expr"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "chrono",
  "datafusion-common",
@@ -2569,16 +3023,17 @@ dependencies = [
  "indexmap 2.14.2",
  "itertools 0.15.0",
  "recursive",
+ "serde",
  "serde_json",
  "sqlparser",
 ]
 
 [[package]]
 name = "datafusion-expr-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "indexmap 2.14.2",
  "itertools 0.15.0",
@@ -2586,11 +3041,12 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-buffer",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "base64 0.23.1",
  "blake2 0.11.0",
  "blake3",
@@ -2617,11 +3073,11 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-aggregate"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-select",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-doc",
  "datafusion-execution",
@@ -2639,10 +3095,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-aggregate-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-expr-common",
  "datafusion-physical-expr-common",
@@ -2650,11 +3106,11 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-nested"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-ord",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-doc",
  "datafusion-execution",
@@ -2674,28 +3130,30 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-table"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "datafusion-catalog",
  "datafusion-common",
  "datafusion-expr",
  "datafusion-physical-expr",
  "datafusion-physical-plan",
- "parking_lot",
+ "datafusion-proto-common",
+ "datafusion-proto-models",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "datafusion-functions-variant"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-compute",
- "bohmian-parquet-variant-json",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-expr",
  "serde_json",
@@ -2703,10 +3161,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-window"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-doc",
  "datafusion-expr",
@@ -2719,8 +3177,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-functions-window-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
  "datafusion-common",
  "datafusion-physical-expr-common",
@@ -2728,8 +3186,8 @@ dependencies = [
 
 [[package]]
 name = "datafusion-macros"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
  "datafusion-doc",
  "quote",
@@ -2738,10 +3196,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-optimizer"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "datafusion-common",
  "datafusion-expr",
@@ -2757,11 +3215,11 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-expr",
  "datafusion-expr-common",
@@ -2772,7 +3230,8 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itertools 0.15.0",
- "parking_lot",
+ "memchr",
+ "parking_lot 0.13.0",
  "petgraph 0.8.3",
  "recursive",
  "regex",
@@ -2781,10 +3240,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr-adapter"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-expr",
  "datafusion-functions",
@@ -2795,10 +3254,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-expr-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "datafusion-common",
  "datafusion-expr-common",
@@ -2806,21 +3265,22 @@ dependencies = [
  "hashbrown 0.17.1",
  "indexmap 2.14.2",
  "itertools 0.15.0",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project",
  "regex",
 ]
 
 [[package]]
 name = "datafusion-physical-optimizer"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-expr-common",
+ "datafusion-functions-window",
  "datafusion-physical-expr",
  "datafusion-physical-expr-common",
  "datafusion-physical-plan",
@@ -2832,14 +3292,15 @@ dependencies = [
 
 [[package]]
 name = "datafusion-physical-plan"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
- "arrow-data",
- "arrow-ipc",
- "arrow-ord",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "bytes",
  "datafusion-common",
@@ -2861,18 +3322,19 @@ dependencies = [
  "itertools 0.15.0",
  "log",
  "num-traits",
- "parking_lot",
+ "parking_lot 0.13.0",
  "pin-project-lite",
+ "serde",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "datafusion-proto"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-catalog",
  "datafusion-catalog-listing",
  "datafusion-common",
@@ -2895,18 +3357,18 @@ dependencies = [
 
 [[package]]
 name = "datafusion-proto-common"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "prost",
 ]
 
 [[package]]
 name = "datafusion-proto-models"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
  "datafusion-common",
  "datafusion-proto-common",
@@ -2915,10 +3377,10 @@ dependencies = [
 
 [[package]]
 name = "datafusion-pruning"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "datafusion-common",
  "datafusion-datasource",
  "datafusion-expr-common",
@@ -2930,25 +3392,26 @@ dependencies = [
 
 [[package]]
 name = "datafusion-session"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow-schema",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "datafusion-common",
  "datafusion-execution",
  "datafusion-expr",
  "datafusion-physical-plan",
  "futures",
- "parking_lot",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]
 name = "datafusion-sql"
-version = "55.1.0"
-source = "git+https://github.com/bohmian-ai/datafusion?rev=1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a#1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a"
+version = "56.0.0"
+source = "git+file:///home/thorrester/Documents/GitHub/datafusion?rev=2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4#2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "bigdecimal",
  "chrono",
  "datafusion-common",
@@ -3190,6 +3653,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9bda8e21c04aca2ae33ffc2fd8c23134f3cac46db123ba97bd9d3f3b8a4a85e1"
 
 [[package]]
+name = "dtype_dispatch"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab23e69df104e2fd85ee63a533a22d2132ef5975dc6b36f9f3e5a7305e4a8ed7"
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3330,6 +3799,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enum-iterator"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4549325971814bda7a44061bf3fe7e487d447cba01e4220a4b454d630d7a016"
+dependencies = [
+ "enum-iterator-derive",
+]
+
+[[package]]
+name = "enum-iterator-derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "685adfa4d6f3d765a26bc5dbc936577de9abf756c1feeb3089b01dd395034842"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3444,6 +3933,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6e8948ce679d00a02a94739ea185595dca7118ed04feb991127e443bd3d761f"
 
 [[package]]
+name = "fastlanes"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c966d9bb8e3cd79271b9700a056b645eb6aff63d2ae9a52b3f816edaa5288629"
+dependencies = [
+ "const_for",
+ "cpufeatures 0.3.0",
+ "num-traits",
+ "pastey",
+ "seq-macro",
+]
+
+[[package]]
 name = "fastnum"
 version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3487,6 +3989,17 @@ name = "fearless_simd"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+
+[[package]]
+name = "fearless_simd_macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e91d94c6885390b81782d7ee60fd6583b33907333a8b340de25ccf468353315"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
 
 [[package]]
 name = "ff"
@@ -3648,6 +4161,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
+name = "fsst-rs"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5913457b566e8b6b401c99cd6eb4f32bfe9ce19e34f9790d39b019ec00c65db"
+dependencies = [
+ "rustc-hash",
+]
+
+[[package]]
 name = "funty"
 version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3702,8 +4224,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d930c203dd0b6ff06e0201a4a2fe9149b43c684fd4420555b26d21b1a02956f"
 dependencies = [
  "futures-core",
- "lock_api",
- "parking_lot",
+ "lock_api 0.4.14",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -3711,6 +4233,19 @@ name = "futures-io"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cecba35d7ad927e23624b22ad55235f2239cfa44fd10428eecbeba6d6a717718"
+
+[[package]]
+name = "futures-lite"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
+dependencies = [
+ "fastrand",
+ "futures-core",
+ "futures-io",
+ "parking",
+ "pin-project-lite",
+]
 
 [[package]]
 name = "futures-macro"
@@ -3969,6 +4504,10 @@ name = "hashbrown"
 version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+dependencies = [
+ "ahash",
+ "allocator-api2",
+]
 
 [[package]]
 name = "hashbrown"
@@ -4037,9 +4576,9 @@ checksum = "adbed896e99325bc312778bb9c9c289d795d51c12775c44dd5e4352f679c7e46"
 
 [[package]]
 name = "hayro-cmap"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a14afde3344be69225fec4f6f44f6a219a3a492f9d8301eb25ef608fe4b7014c"
+checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
 dependencies = [
  "brotli 8.0.4",
  "hayro-postscript",
@@ -4247,6 +4786,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
 
 [[package]]
+name = "humansize"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb51c9a029ddc91b07a787f1d86b53ccfa49b0e86688c946ebe8d3555685dd7"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "humantime"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4361,21 +4909,21 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=9850dfd7161fb7f654ad6ef02625142775ad5189#9850dfd7161fb7f654ad6ef02625142775ad5189"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "apache-avro",
  "array-init",
- "arrow-arith",
- "arrow-array",
- "arrow-buffer",
- "arrow-cast",
- "arrow-ord",
- "arrow-row",
- "arrow-schema",
- "arrow-select",
- "arrow-string",
+ "arrow-arith 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ord 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-row 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-string 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "as-any",
  "async-trait",
  "backon",
@@ -4396,7 +4944,7 @@ dependencies = [
  "murmur3",
  "once_cell",
  "ordered-float 4.6.0",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "roaring",
@@ -4420,7 +4968,7 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-sql"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=9850dfd7161fb7f654ad6ef02625142775ad5189#9850dfd7161fb7f654ad6ef02625142775ad5189"
 dependencies = [
  "async-trait",
  "iceberg",
@@ -4431,7 +4979,7 @@ dependencies = [
 [[package]]
 name = "iceberg-compaction-core"
 version = "0.1.0"
-source = "git+https://github.com/bohmian-ai/iceberg-compaction?rev=21ceaf7172d7666e30e2f8527e70f22a7aea9741#21ceaf7172d7666e30e2f8527e70f22a7aea9741"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-compaction?rev=f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196#f06b5efd0c9ba6e066eee134db5a2c1eb9b4e196"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -4444,7 +4992,7 @@ dependencies = [
  "iceberg-datafusion",
  "itertools 0.13.0",
  "mixtrics",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "port_scanner",
  "rand 0.9.5",
  "tempfile",
@@ -4459,7 +5007,7 @@ dependencies = [
 [[package]]
 name = "iceberg-datafusion"
 version = "0.10.0"
-source = "git+https://github.com/bohmian-ai/iceberg-rust?rev=e849bc4fa46430e6278a4c201106cdd68dc5b244#e849bc4fa46430e6278a4c201106cdd68dc5b244"
+source = "git+file:///home/thorrester/Documents/GitHub/iceberg-rust?rev=9850dfd7161fb7f654ad6ef02625142775ad5189#9850dfd7161fb7f654ad6ef02625142775ad5189"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4467,7 +5015,7 @@ dependencies = [
  "datafusion",
  "futures",
  "iceberg",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "tokio",
  "uuid",
 ]
@@ -4783,13 +5331,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
  "defmt",
- "jiff-core",
- "jiff-static",
- "jiff-tzdb",
+ "jiff-core 0.1.1",
+ "jiff-static 0.2.38",
+ "jiff-tzdb 0.1.9",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+]
+
+[[package]]
+name = "jiff"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "107f2e89536b6818514025f6787b0d94d819e54fe3b40365275fc753de485b3f"
+dependencies = [
+ "jiff-core 1.0.2",
+ "jiff-static 1.0.3",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link",
 ]
 
 [[package]]
@@ -4803,15 +5367,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "jiff-core"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d44c923edf2bf456a982253f1a9ee1f6e89e421dffd0065d9b9a581da0def58f"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "jiff-static"
 version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
- "jiff-core",
+ "jiff-core 0.1.1",
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4996f71e569e3a3e32b925c28ef8f0027dc30bb1d594b33eeda409eea185f5c8"
+dependencies = [
+ "jiff-core 1.0.2",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
 ]
 
 [[package]]
@@ -4819,6 +5404,21 @@ name = "jiff-tzdb"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fa8377070c6bae868759445e5a77f66d84f0b72f3a054bfb00e6d038b8282da7"
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb 1.0.0",
+]
 
 [[package]]
 name = "jiter"
@@ -4979,6 +5579,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lasso"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e14eda50a3494b3bf7b9ce51c52434a761e383d7238ce1dd5dcec2fbc13e9fb"
+dependencies = [
+ "dashmap 6.2.1",
+ "hashbrown 0.14.5",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5079,9 +5689,9 @@ checksum = "34b357333733e8260735ba5894eb928c02ecc69c78715f01a8019e7fa7f2db4c"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
@@ -5176,6 +5786,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lock_api"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65d91b22da179613dcf4d6ec8349563f52a363f6849e03b00dd0a185ec4a59af"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
 name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5200,7 +5819,7 @@ dependencies = [
  "log",
  "md-5",
  "nom 8.0.0",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rangemap",
  "sha2 0.11.0",
  "stringprep",
@@ -5338,8 +5957,8 @@ dependencies = [
  "metrics",
  "quanta",
  "rand 0.9.5",
- "rand_xoshiro",
- "sketches-ddsketch",
+ "rand_xoshiro 0.7.0",
+ "sketches-ddsketch 0.3.1",
 ]
 
 [[package]]
@@ -5437,7 +6056,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2c46b5adfb7a3ae4996d327a5bdc90e78fec025806dd312bdbe6f07a755e0ec9"
 dependencies = [
  "itertools 0.15.0",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -5453,7 +6072,7 @@ dependencies = [
  "equivalent",
  "event-listener",
  "futures-util",
- "parking_lot",
+ "parking_lot 0.12.5",
  "portable-atomic",
  "smallvec",
  "tagptr",
@@ -5565,7 +6184,7 @@ version = "1.6.0"
 source = "git+https://github.com/bohmian-ai/monty?rev=e54ecafaad8323d88ded7ca2a73ede62d30cf441#e54ecafaad8323d88ded7ca2a73ede62d30cf441"
 dependencies = [
  "chrono",
- "jiff",
+ "jiff 0.2.38",
  "monty-macros",
  "nix",
  "num-bigint 0.4.8",
@@ -5874,6 +6493,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "num_enum"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d0bca838442ec211fa11de3a8b0e0e8f3a4522575b5c4c06ed722e005036f26"
+dependencies = [
+ "num_enum_derive",
+ "rustversion",
+]
+
+[[package]]
+name = "num_enum_derive"
+version = "0.7.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "680998035259dcfcafe653688bf2aa6d3e2dc05e98be6ab46afb089dc84f1df8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "oauth2"
 version = "5.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5992,10 +6632,10 @@ dependencies = [
  "itertools 0.15.0",
  "md-5",
  "nix",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "quick-xml",
- "rand 0.10.2",
+ "rand 0.10.4",
  "reqwest 0.13.4",
  "rustls-pki-types",
  "serde",
@@ -6025,12 +6665,27 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
+dependencies = [
+ "parking_lot_core 0.9.12",
+]
 
 [[package]]
 name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+
+[[package]]
+name = "onpair"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "551fd23025cecec818858be20d2259b61eb45ea386f96aceb6dff861166a518c"
+dependencies = [
+ "fearless_simd 1.3.0",
+ "hashbrown 0.17.1",
+ "memchr",
+ "rand 0.10.4",
+]
 
 [[package]]
 name = "oorandom"
@@ -6236,8 +6891,18 @@ version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
 dependencies = [
- "lock_api",
- "parking_lot_core",
+ "lock_api 0.4.14",
+ "parking_lot_core 0.9.12",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9cf937ca4e1d0b7578784559063422fc39ae7c5a00f02471f2614d5486fd226"
+dependencies = [
+ "lock_api 0.5.0",
+ "parking_lot_core 0.10.0",
 ]
 
 [[package]]
@@ -6248,26 +6913,38 @@ checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
 dependencies = [
  "cfg-if",
  "libc",
- "redox_syscall",
+ "redox_syscall 0.5.18",
+ "smallvec",
+ "windows-link",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
+dependencies = [
+ "libc",
+ "redox_syscall 0.9.5",
  "smallvec",
  "windows-link",
 ]
 
 [[package]]
 name = "parquet"
-version = "60.0.0"
-source = "git+https://github.com/bohmian-ai/arrow-rs?rev=71df385e7ca6d85230e8992d5c16c1496796823d#71df385e7ca6d85230e8992d5c16c1496796823d"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba#9924758fdc4d94e7bf12d4de99f01d623a28fcba"
 dependencies = [
  "ahash",
- "arrow-array",
- "arrow-buffer",
- "arrow-data",
- "arrow-ipc",
- "arrow-schema",
- "arrow-select",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "base64 0.23.1",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-compute",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "brotli 9.0.0",
  "bytes",
  "chrono",
@@ -6286,7 +6963,43 @@ dependencies = [
  "snap",
  "tokio",
  "twox-hash",
- "zstd 0.14.0",
+ "zstd 0.14.5",
+]
+
+[[package]]
+name = "parquet"
+version = "60.2.0"
+source = "git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240#f45d930c50c2513d5a2245cea46b826230536240"
+dependencies = [
+ "ahash",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-select 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "base64 0.23.1",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "brotli 9.0.0",
+ "bytes",
+ "chrono",
+ "flate2",
+ "futures",
+ "half",
+ "hashbrown 0.17.1",
+ "lz4_flex",
+ "num-bigint 0.5.1",
+ "num-integer",
+ "num-traits",
+ "object_store",
+ "ring",
+ "seq-macro",
+ "simdutf8",
+ "snap",
+ "tokio",
+ "twox-hash",
+ "zstd 0.14.5",
 ]
 
 [[package]]
@@ -6311,6 +7024,18 @@ name = "pastey"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
+name = "pco"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "195dc59a2713f074331d6a5338b22d0795b9fc3f6e304f53b6aa24e3d8cb7d9e"
+dependencies = [
+ "better_io",
+ "dtype_dispatch",
+ "half",
+ "rand_xoshiro 0.6.0",
+]
 
 [[package]]
 name = "pem"
@@ -6549,9 +7274,9 @@ dependencies = [
 
 [[package]]
 name = "pic-scale"
-version = "0.7.14"
+version = "0.7.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d76fd225dc3b8f089eaac369a74f57f557faffbd5da109ddd4e011010ab3ca10"
+checksum = "63e8eae12c5cbac280532217d2ef10211d4a97fd25b15cfdbb42803a2aed64c2"
 dependencies = [
  "num-traits",
  "pxfm",
@@ -6582,6 +7307,17 @@ name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+
+[[package]]
+name = "piper"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c835479a4443ded371d6c535cbfd8d31ad92c5d23ae9770a61bc155e4992a3c1"
+dependencies = [
+ "atomic-waker",
+ "fastrand",
+ "futures-io",
+]
 
 [[package]]
 name = "pkcs1"
@@ -6649,6 +7385,20 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "polling"
+version = "3.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d0e4f59085d47d8241c88ead0f274e8a0cb551f3625263c05eb8dd897c34218"
+dependencies = [
+ "cfg-if",
+ "concurrent-queue",
+ "hermit-abi",
+ "pin-project-lite",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6757,7 +7507,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0de1b847b39c8131db0467e9df1ff60e6d0562ab8e9a16e568ad0fdb372e2f2"
 dependencies = [
  "predicates-core",
- "termtree",
+ "termtree 0.5.1",
 ]
 
 [[package]]
@@ -6787,6 +7537,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
 dependencies = [
  "elliptic-curve",
+]
+
+[[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
@@ -7062,7 +7821,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -7167,9 +7926,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7f5fa3a058cd35567ef9bfa5e75732bee0f9e4c55fa90477bef2dfcdbc4be80"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",
@@ -7246,6 +8005,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
 dependencies = [
  "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f97cdb2a36ed4183de61b2f824cc45c9f1037f28afe0a322e9fff4c108b5aaa"
+dependencies = [
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -7376,6 +8144,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redox_syscall"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
+dependencies = [
+ "bitflags 2.13.0",
+]
+
+[[package]]
 name = "redox_users"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7418,7 +8195,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "itoa",
  "micromap",
- "parking_lot",
+ "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
 ]
@@ -7577,7 +8354,7 @@ dependencies = [
  "oauth2",
  "pastey",
  "pin-project-lite",
- "rand 0.10.2",
+ "rand 0.10.4",
  "reqwest 0.13.4",
  "rmcp-macros",
  "schemars 1.2.1",
@@ -8246,7 +9023,7 @@ dependencies = [
  "futures-util",
  "log",
  "once_cell",
- "parking_lot",
+ "parking_lot 0.12.5",
  "serial_test_derive",
 ]
 
@@ -8439,6 +9216,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sketches-ddsketch"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e53e2f8d4e9c692f23a90208fad6a64862f413e286d533f1f649f160e2d5caee"
+
+[[package]]
 name = "skrifa"
 version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8477,6 +9260,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "smol"
+version = "2.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a33bd3e260892199c3ccfc487c88b2da2265080acb316cd920da72fdfd7c599f"
+dependencies = [
+ "async-channel",
+ "async-executor",
+ "async-fs",
+ "async-io",
+ "async-lock",
+ "async-net",
+ "async-process",
+ "blocking",
+ "futures-lite",
+]
+
+[[package]]
 name = "snap"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8509,7 +9309,7 @@ version = "0.9.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
 dependencies = [
- "lock_api",
+ "lock_api 0.4.14",
 ]
 
 [[package]]
@@ -8690,7 +9490,7 @@ dependencies = [
  "log",
  "md-5",
  "memchr",
- "rand 0.10.2",
+ "rand 0.10.4",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -8921,7 +9721,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "96374855068f47402c3121c6eed88d29cb1de8f3ab27090e273e420bdabcf050"
 dependencies = [
  "futures",
- "parking_lot",
+ "parking_lot 0.12.5",
 ]
 
 [[package]]
@@ -8942,6 +9742,12 @@ name = "termtree"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
+
+[[package]]
+name = "termtree"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4d1330fe7f7f872cd05165130b10602d667b205fd85be09be2814b115d4ced9"
 
 [[package]]
 name = "thin-vec"
@@ -9095,7 +9901,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
@@ -9158,8 +9964,8 @@ checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
 dependencies = [
  "serde",
  "serde_spanned",
- "toml_datetime",
- "toml_edit",
+ "toml_datetime 0.6.11",
+ "toml_edit 0.22.27",
 ]
 
 [[package]]
@@ -9172,6 +9978,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "toml_edit"
 version = "0.22.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9180,9 +9995,30 @@ dependencies = [
  "indexmap 2.14.2",
  "serde",
  "serde_spanned",
- "toml_datetime",
+ "toml_datetime 0.6.11",
  "toml_write",
- "winnow",
+ "winnow 0.7.15",
+]
+
+[[package]]
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+dependencies = [
+ "indexmap 2.14.2",
+ "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_parser",
+ "winnow 1.0.5",
+]
+
+[[package]]
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow 1.0.5",
 ]
 
 [[package]]
@@ -9250,9 +10086,9 @@ dependencies = [
 
 [[package]]
 name = "tonic-prost"
-version = "0.14.6"
+version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50849f68853be452acf590cde0b146665b8d507b3b8af17261df47e02c209ea0"
+checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
 dependencies = [
  "bytes",
  "prost",
@@ -9610,6 +10446,9 @@ name = "twox-hash"
 version = "2.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ea3136b675547379c4bd395ca6b938e5ad3c3d20fad76e7fe85f9e0d011419c"
+dependencies = [
+ "rand 0.9.5",
+]
 
 [[package]]
 name = "typed-builder"
@@ -9898,14 +10737,16 @@ name = "vala-bifrost-redux"
 version = "0.4.2"
 dependencies = [
  "arc-swap",
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "async-channel",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
  "blake3",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-compute",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "bytes",
  "chrono",
  "crc32c",
@@ -9926,7 +10767,7 @@ dependencies = [
  "mini-moka",
  "num-traits",
  "object_store",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "pin-project",
  "prost",
  "rand 0.8.7",
@@ -9952,6 +10793,9 @@ dependencies = [
  "uuid",
  "vala-bifrost-redux",
  "vala-sql",
+ "vortex",
+ "vortex-datafusion",
+ "vortex-onpair",
  "workspace-hack",
  "wyrd-auth-verify",
  "wyrd-bench",
@@ -9971,8 +10815,8 @@ dependencies = [
 name = "vala-drift"
 version = "0.4.2"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "num-traits",
  "serde",
  "serde_json",
@@ -9988,7 +10832,7 @@ dependencies = [
 name = "vala-ingest"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "bytes",
  "vala-bifrost-redux",
  "workspace-hack",
@@ -10002,6 +10846,7 @@ dependencies = [
  "chrono",
  "metrics",
  "secrecy",
+ "serde",
  "serde_json",
  "sqlx",
  "tokio",
@@ -10019,7 +10864,7 @@ dependencies = [
 name = "vala-verify"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "chrono",
  "jsonpath-rust",
@@ -10092,6 +10937,776 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vortex"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "vortex-alp",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-btrblocks",
+ "vortex-buffer",
+ "vortex-bytebool",
+ "vortex-datetime-parts",
+ "vortex-decimal-byte-parts",
+ "vortex-edition",
+ "vortex-elias-fano",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-fastlanes",
+ "vortex-file",
+ "vortex-fsst",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-ipc",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-metrics",
+ "vortex-parquet-variant",
+ "vortex-pco",
+ "vortex-scan",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-sparse",
+ "vortex-utils",
+ "vortex-uuid",
+ "vortex-zigzag",
+ "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-alp"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "alp",
+ "fearless_simd 1.3.0",
+ "fearless_simd_macros",
+ "itertools 0.14.0",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-fastlanes",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-array"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arc-swap",
+ "arcref",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bytes",
+ "cfg-if",
+ "enum-iterator",
+ "fearless_simd 1.3.0",
+ "fearless_simd_macros",
+ "flatbuffers",
+ "futures",
+ "half",
+ "humansize",
+ "inventory",
+ "itertools 0.14.0",
+ "jiff 1.0.3",
+ "num-traits",
+ "num_enum",
+ "parking_lot 0.12.5",
+ "paste",
+ "pin-project-lite",
+ "prost",
+ "prost-types",
+ "rand 0.10.4",
+ "rustc-hash",
+ "simdutf8",
+ "smallvec",
+ "static_assertions",
+ "tracing",
+ "vortex-array-macros",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-array-macros"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.5",
+]
+
+[[package]]
+name = "vortex-arrow"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "base64 0.23.1",
+ "futures",
+ "itertools 0.14.0",
+ "num-traits",
+ "simdutf8",
+ "tracing",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-scan",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-btrblocks"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "itertools 0.14.0",
+ "parking_lot 0.12.5",
+ "pco",
+ "rand 0.10.4",
+ "vortex-alp",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compressor",
+ "vortex-datetime-parts",
+ "vortex-decimal-byte-parts",
+ "vortex-edition",
+ "vortex-elias-fano",
+ "vortex-error",
+ "vortex-fastlanes",
+ "vortex-fsst",
+ "vortex-mask",
+ "vortex-onpair",
+ "vortex-pco",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-sparse",
+ "vortex-utils",
+ "vortex-zigzag",
+ "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-buffer"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "allocator-api2",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bitvec",
+ "bytes",
+ "fearless_simd 1.3.0",
+ "fearless_simd_macros",
+ "itertools 0.14.0",
+ "num-traits",
+ "simdutf8",
+ "vortex-error",
+]
+
+[[package]]
+name = "vortex-bytebool"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-compressor"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "parking_lot 0.12.5",
+ "rand 0.10.4",
+ "rustc-hash",
+ "tracing",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-compute"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "vortex-buffer",
+]
+
+[[package]]
+name = "vortex-datafusion"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "async-trait",
+ "datafusion-catalog",
+ "datafusion-common",
+ "datafusion-common-runtime",
+ "datafusion-datasource",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions",
+ "datafusion-functions-nested",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-adapter",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
+ "datafusion-proto",
+ "datafusion-pruning",
+ "futures",
+ "itertools 0.14.0",
+ "object_store",
+ "parking_lot 0.12.5",
+ "prost",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "vortex",
+ "vortex-arrow",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-datetime-parts"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-decimal-byte-parts"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "prost",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-edition"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "parking_lot 0.12.5",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-elias-fano"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-error"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "flatbuffers",
+ "jiff 1.0.3",
+ "object_store",
+ "prost",
+ "tokio",
+]
+
+[[package]]
+name = "vortex-expr"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "itertools 0.14.0",
+ "parking_lot 0.12.5",
+ "prost",
+ "smallvec",
+ "tracing",
+ "vortex-array",
+ "vortex-error",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-fastlanes"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "fastlanes",
+ "fearless_simd 1.3.0",
+ "itertools 0.14.0",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-file"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "async-channel",
+ "async-trait",
+ "bytes",
+ "flatbuffers",
+ "futures",
+ "itertools 0.14.0",
+ "moka",
+ "object_store",
+ "parking_lot 0.12.5",
+ "pin-project-lite",
+ "prost",
+ "tokio",
+ "tracing",
+ "url",
+ "vortex-alp",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-btrblocks",
+ "vortex-buffer",
+ "vortex-bytebool",
+ "vortex-datetime-parts",
+ "vortex-decimal-byte-parts",
+ "vortex-edition",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-fastlanes",
+ "vortex-fsst",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-layout",
+ "vortex-mask",
+ "vortex-metrics",
+ "vortex-onpair",
+ "vortex-pco",
+ "vortex-scan",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-sparse",
+ "vortex-utils",
+ "vortex-zigzag",
+ "vortex-zstd",
+]
+
+[[package]]
+name = "vortex-fsst"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "fsst-rs",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-functions"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "itertools 0.14.0",
+ "jiff 1.0.3",
+ "memchr",
+ "num-traits",
+ "parking_lot 0.12.5",
+ "prost",
+ "regex",
+ "regex-syntax",
+ "rustc-hash",
+ "tracing",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-io"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "async-channel",
+ "async-executor",
+ "async-fs",
+ "async-stream",
+ "async-trait",
+ "bytes",
+ "crossbeam-channel",
+ "futures",
+ "glob",
+ "object_store",
+ "parking_lot 0.12.5",
+ "pin-project-lite",
+ "smol",
+ "tokio",
+ "tracing",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-metrics",
+ "vortex-session",
+ "vortex-utils",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "vortex-ipc"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "bytes",
+ "flatbuffers",
+ "futures",
+ "itertools 0.14.0",
+ "pin-project-lite",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-json"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "prost",
+ "serde_json",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-edition",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-layout"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arcref",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "async-channel",
+ "async-lock",
+ "async-stream",
+ "async-trait",
+ "bit-vec 0.10.2",
+ "flatbuffers",
+ "futures",
+ "itertools 0.14.0",
+ "moka",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "paste",
+ "pin-project-lite",
+ "prost",
+ "roaring",
+ "rustc-hash",
+ "smallvec",
+ "termtree 1.0.0",
+ "tokio",
+ "tracing",
+ "twox-hash",
+ "uuid",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-btrblocks",
+ "vortex-buffer",
+ "vortex-decimal-byte-parts",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-mask",
+ "vortex-metrics",
+ "vortex-scan",
+ "vortex-sequence",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-mask"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "itertools 0.14.0",
+ "vortex-buffer",
+ "vortex-error",
+]
+
+[[package]]
+name = "vortex-metrics"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "parking_lot 0.12.5",
+ "sketches-ddsketch 0.4.2",
+]
+
+[[package]]
+name = "vortex-onpair"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "fastlanes",
+ "num-traits",
+ "onpair",
+ "parking_lot 0.12.5",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-fastlanes",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-parquet-variant"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-buffer 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "chrono",
+ "prost",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-json",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-pco"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "pco",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-scan"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "async-lock",
+ "async-trait",
+ "bit-vec 0.10.2",
+ "futures",
+ "itertools 0.14.0",
+ "once_cell",
+ "parking_lot 0.12.5",
+ "roaring",
+ "rustc-hash",
+ "sketches-ddsketch 0.4.2",
+ "smallvec",
+ "tracing",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-io",
+ "vortex-mask",
+ "vortex-session",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-sequence"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "prost",
+ "smallvec",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-expr",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-session"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arc-swap",
+ "lasso",
+ "parking_lot 0.12.5",
+ "vortex-error",
+ "vortex-utils",
+]
+
+[[package]]
+name = "vortex-sparse"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "itertools 0.14.0",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-functions",
+ "vortex-mask",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-utils"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "dashmap 6.2.1",
+ "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "vortex-uuid"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "uuid",
+ "vortex-array",
+ "vortex-arrow",
+ "vortex-buffer",
+ "vortex-error",
+ "vortex-session",
+]
+
+[[package]]
+name = "vortex-zigzag"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "num-traits",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-compute",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "zigzag",
+]
+
+[[package]]
+name = "vortex-zstd"
+version = "0.1.0"
+source = "git+file:///home/thorrester/Documents/GitHub/vortex?rev=abd79986d482c898c92631575abccc0f9a19ace6#abd79986d482c898c92631575abccc0f9a19ace6"
+dependencies = [
+ "itertools 0.14.0",
+ "num-traits",
+ "prost",
+ "vortex-array",
+ "vortex-buffer",
+ "vortex-edition",
+ "vortex-error",
+ "vortex-mask",
+ "vortex-session",
+ "zstd 0.14.5",
+]
 
 [[package]]
 name = "vsimd"
@@ -10525,6 +12140,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "winx"
 version = "0.36.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10569,12 +12193,14 @@ version = "0.4.1"
 dependencies = [
  "ahash",
  "aho-corasick",
+ "allocator-api2",
  "arrayvec",
- "arrow",
- "arrow-array",
- "arrow-cast",
- "arrow-ipc",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-array 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-cast 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-data 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-ipc 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "async-compression",
  "aws-lc-rs",
  "aws-lc-sys",
@@ -10595,15 +12221,32 @@ dependencies = [
  "clap",
  "clap_builder",
  "compression-codecs",
+ "concurrent-queue",
  "console",
  "crossbeam-epoch",
  "crossbeam-utils",
  "crypto-common 0.1.7",
+ "dashmap 6.2.1",
+ "datafusion",
+ "datafusion-common",
+ "datafusion-datasource",
+ "datafusion-datasource-arrow",
+ "datafusion-datasource-csv",
+ "datafusion-datasource-json",
+ "datafusion-datasource-parquet",
+ "datafusion-execution",
+ "datafusion-expr",
+ "datafusion-functions-nested",
+ "datafusion-functions-table",
+ "datafusion-physical-expr",
+ "datafusion-physical-expr-common",
+ "datafusion-physical-plan",
  "digest 0.10.7",
  "digest 0.11.3",
  "either",
  "errno",
  "fastrand",
+ "flatbuffers",
  "flate2",
  "foldhash 0.2.0",
  "form_urlencoded",
@@ -10637,13 +12280,11 @@ dependencies = [
  "lexical-parse-integer",
  "lexical-util",
  "libc",
- "liblzma",
- "liblzma-sys",
  "linux-raw-sys",
+ "lock_api 0.4.14",
  "log",
  "md-5",
  "memchr",
- "miniz_oxide 0.8.9",
  "moka",
  "nix",
  "num-bigint 0.4.8",
@@ -10656,6 +12297,9 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "parking_lot 0.12.5",
+ "parking_lot_core 0.9.12",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=9924758fdc4d94e7bf12d4de99f01d623a28fcba)",
  "percent-encoding",
  "petgraph 0.8.3",
  "phf 0.12.1",
@@ -10665,7 +12309,7 @@ dependencies = [
  "proc-macro2",
  "prost",
  "quick-xml",
- "rand 0.10.2",
+ "rand 0.10.4",
  "rand 0.8.7",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
@@ -10675,6 +12319,7 @@ dependencies = [
  "regex-syntax",
  "reqwest 0.12.28",
  "reqwest 0.13.4",
+ "ring",
  "rmcp",
  "rustix",
  "rustls",
@@ -10690,7 +12335,7 @@ dependencies = [
  "signature",
  "simd-adler32",
  "simdutf8",
- "sketches-ddsketch",
+ "sketches-ddsketch 0.3.1",
  "slab",
  "smallvec",
  "socket2",
@@ -10703,7 +12348,6 @@ dependencies = [
  "syn 2.0.118",
  "syn 3.0.5",
  "sync_wrapper",
- "sysinfo",
  "temp-env",
  "thiserror 2.0.21",
  "time",
@@ -10711,7 +12355,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-stream",
  "tokio-util",
- "toml_edit",
+ "toml_edit 0.22.27",
  "tonic",
  "tower",
  "tower-http",
@@ -10722,12 +12366,13 @@ dependencies = [
  "url",
  "uuid",
  "winapi",
- "windows",
  "windows-sys 0.61.2",
  "zerocopy",
  "zeroize",
  "zstd 0.13.3",
+ "zstd 0.14.5",
  "zstd-safe 7.2.4",
+ "zstd-safe 8.4.0",
  "zstd-sys",
 ]
 
@@ -10758,7 +12403,7 @@ dependencies = [
 name = "wyrd-ai"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
  "base64 0.22.1",
  "chrono",
@@ -10775,6 +12420,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "wiremock",
  "workspace-hack",
  "wyrd-ai",
@@ -10797,6 +12443,7 @@ dependencies = [
  "futures-util",
  "jsonwebtoken",
  "lettre",
+ "lru",
  "rand 0.9.5",
  "secrecy",
  "serde",
@@ -10805,6 +12452,7 @@ dependencies = [
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "unicode-normalization",
  "url",
@@ -10933,6 +12581,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "wyrd-capacity"
+version = "0.4.2"
+dependencies = [
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "async-stream",
+ "async-trait",
+ "axum",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bytes",
+ "chrono",
+ "clap",
+ "datafusion",
+ "flate2",
+ "futures-util",
+ "hdrhistogram",
+ "hex",
+ "http",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "num-traits",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "rand 0.9.5",
+ "reqwest 0.13.4",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "sysinfo",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "wiremock",
+ "workspace-hack",
+ "wyrd-benchmark",
+ "wyrd-client",
+ "wyrd-queue",
+ "wyrd-spec",
+ "wyrd-tls",
+ "wyrd-tonic",
+ "wyrd-types",
+]
+
+[[package]]
 name = "wyrd-cards"
 version = "0.4.2"
 dependencies = [
@@ -10958,7 +12655,7 @@ dependencies = [
 name = "wyrd-cli"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "assert_cmd",
  "async-trait",
  "axum",
@@ -10985,7 +12682,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
- "toml_edit",
+ "toml_edit 0.22.27",
  "tracing-subscriber",
  "url",
  "uuid",
@@ -11012,8 +12709,8 @@ dependencies = [
 name = "wyrd-client"
 version = "0.4.2"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-stream",
  "async-trait",
  "base64 0.22.1",
@@ -11045,7 +12742,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "toml",
- "toml_edit",
+ "toml_edit 0.22.27",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
@@ -11117,6 +12814,7 @@ dependencies = [
  "uuid",
  "vala-sql",
  "workspace-hack",
+ "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
 ]
@@ -11247,7 +12945,7 @@ dependencies = [
 name = "wyrd-mcp"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -11280,12 +12978,12 @@ dependencies = [
 name = "wyrd-queue"
 version = "0.4.2"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-trait",
- "bohmian-parquet-variant",
- "bohmian-parquet-variant-compute",
- "bohmian-parquet-variant-json",
+ "bohmian-parquet-variant 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-json 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "futures-util",
  "serde",
  "serde_json",
@@ -11343,8 +13041,8 @@ dependencies = [
 name = "wyrd-sdk-python"
 version = "0.4.2"
 dependencies = [
- "arrow",
- "arrow-schema",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "futures-util",
  "pyo3",
@@ -11377,7 +13075,7 @@ dependencies = [
 name = "wyrd-sdk-ts"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "napi",
  "napi-build",
@@ -11399,7 +13097,7 @@ dependencies = [
 name = "wyrd-sdk-ts-testing"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "napi",
  "napi-build",
@@ -11435,7 +13133,7 @@ name = "wyrd-server"
 version = "0.4.2"
 dependencies = [
  "arc-swap",
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-stream",
  "async-trait",
  "axum",
@@ -11732,6 +13430,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "ulid",
  "url",
  "uuid",
@@ -11747,6 +13446,7 @@ dependencies = [
 name = "wyrd-storage"
 version = "0.4.2"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
@@ -11771,6 +13471,7 @@ dependencies = [
  "wiremock",
  "workspace-hack",
  "wyrd-dev-fixtures",
+ "wyrd-runtime",
  "wyrd-spec",
  "wyrd-sql",
  "wyrd-testing",
@@ -11803,12 +13504,12 @@ dependencies = [
 name = "wyrd-testing"
 version = "0.4.2"
 dependencies = [
- "arrow",
+ "arrow 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "async-stream",
  "async-trait",
  "axum",
  "base64 0.22.1",
- "bohmian-parquet-variant-compute",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "bytes",
  "chrono",
  "clap",
@@ -11831,7 +13532,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
- "parquet",
+ "parquet 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "rand 0.9.5",
  "rcgen",
  "reqwest 0.13.4",
@@ -11863,6 +13564,7 @@ dependencies = [
  "wyrd-auth-oidc",
  "wyrd-auth-verify",
  "wyrd-benchmark",
+ "wyrd-capacity",
  "wyrd-client",
  "wyrd-crypt",
  "wyrd-dev-fixtures",
@@ -11924,8 +13626,8 @@ dependencies = [
 name = "wyrd-types"
 version = "0.4.2"
 dependencies = [
- "arrow-schema",
- "bohmian-parquet-variant-compute",
+ "arrow-schema 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
+ "bohmian-parquet-variant-compute 60.2.0 (git+file:///home/thorrester/Documents/GitHub/arrow-rs?rev=f45d930c50c2513d5a2245cea46b826230536240)",
  "chrono",
  "schemars 1.2.1",
  "serde",
@@ -12133,6 +13835,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zigzag"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70b40401a28d86ce16a330b863b86fd7dbee4d7c940587ab09ab8c019f9e3fdf"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "zip"
 version = "8.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12181,11 +13892,11 @@ dependencies = [
 
 [[package]]
 name = "zstd"
-version = "0.14.0"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf06bd8162af0734b344780deb55b42a2429ae430870d13fcc12f238e880fe6e"
+checksum = "465cb081cac3a28a84ef547702dba1fe0f4a9f22e4e57a0b675ceee028c2af80"
 dependencies = [
- "zstd-safe 8.0.0",
+ "zstd-safe 8.4.0",
 ]
 
 [[package]]
@@ -12199,18 +13910,18 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "8.0.0"
+version = "8.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae42c0555055784c70058d19ba8e275528e8a99a706684868ace5da4e716a4ab"
+checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.1.0+zstd.1.5.7"
+version = "2.2.0+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ef0a8027ec3ee71300ab3bcbcd0393f434aa72b91ca6d635a39941deae8eea0"
+checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
 dependencies = [
  "cc",
  "pkg-config",
@@ -12218,9 +13929,9 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.3"
+version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
 
 [[package]]
 name = "zune-jpeg"

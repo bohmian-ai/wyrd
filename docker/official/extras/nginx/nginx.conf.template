@@ -78,12 +78,15 @@ http {
         }
 
         # The platform console's pages are the UI's, ahead of the server's
-        # `/platform/*` API: the entry, its page data, and the `/platform/ui`
-        # subtree. Every other `/platform` path stays the server's.
+        # `/platform/*` API: the entry, React Router single-fetch data routes,
+        # and the `/platform/ui` subtree. Other `/platform` paths stay the server's.
         location = /platform {
             proxy_pass http://wyrd_ui;
         }
-        location = /platform/__data.json {
+        location = /platform.data {
+            proxy_pass http://wyrd_ui;
+        }
+        location = /platform/ui.data {
             proxy_pass http://wyrd_ui;
         }
         location = /platform/ui {

@@ -36,6 +36,7 @@ controls required to operate those boundaries.
 | `wyrd-server` replica to replica | Mutual TLS from one dedicated cluster CA with the fixed `wyrd-peer` identity; the receiver checks every operation's context against its own state |
 | Application to Postgres | Tenant traffic runs under RLS through `TenantConn` or the named single-statement owners; the operator pool is excluded from handlers by construction. Operators supply the logins; boot refuses superuser and `BYPASSRLS` logins. Production uses a separate tenant login that does not own Wyrd's objects, so RLS confines it even if compromised. One ordinary login (local and small self-hosted) keeps RLS per pool, but a process compromise could set the operator flag and reach every tenant |
 | Application to object storage | Workload identity or short-lived credentials; tenant-qualified prefixes; encryption in transit and at rest |
+| `wyrd-server` to the price catalog | One operator-configured URL (`[gateway.price_catalog]`) fetched in the background over TLS, bounded in size and time, validated before it is stored or activated, and never fetched on a request path; no tenant data is sent, and a revision is deployment-wide reference data, not tenant authority |
 | GitHub to `wyrd-server` | Webhooks are accepted only with a valid `X-Hub-Signature-256` HMAC over the raw body under the deployment's webhook secret, and name a tenant only through the one SECURITY DEFINER installation-to-tenant lookup; setup and callback parameters are hints that never confer tenant rights until GitHub confirms the installation and the authorizing user's access |
 
 ## Principal and credential lifecycle
@@ -766,6 +767,38 @@ tenant, different-operator or break-glass proof cannot authorize the mutation.
 CLI/API credentials remain their separate authorization channel; the global key
 is never sent to Node or a browser. No platform refresh-token flow is added.
 
+### Platform telemetry
+
+Platform administrators read fleet metrics and the server's own sampled
+diagnostics under `platform_telemetry:read`, part of the built-in platform
+administrator set. It is a platform-plane permission: it grants no tenant
+read, Observe, Query or archival access, and no tenant token, tenant session or
+tenant grant reaches its routes. Each of the four routes (`GET
+/platform/telemetry/status`, `POST /platform/telemetry/metrics/query`, `POST
+/platform/telemetry/traces/search`, `GET /platform/telemetry/traces/{trace_id}`)
+authenticates a platform session, rechecks the live principal and grant, and
+stages its allow or deny decision before any backend call, so a withdrawn grant
+is refused even when the metric answer is cached. One metrics query carries
+every panel a view shows (at most 16) over one window, so a page read stages
+one decision; the server fans the panels out within its four-call backend bound
+and one deadline, and a failed panel answers its own problem.
+
+No request names an owner, table, SQL or PromQL. Metric panels are fixed
+server-owned queries against the deployment-configured Prometheus-compatible
+backend; its URL and bearer token are operator configuration that never reaches
+a response or a browser, and only closed dimensions (`replica`, `role` and each
+panel's declared labels) leave the adapter. Trace reads are fixed queries over
+the system owner's `bifrost.traces.spans` under a SYSTEM read authority whose
+only grant is that table, revalidated row by row through the closed diagnostic
+policy in `wyrd-spec`. Self-collected diagnostics are a closed projection built
+from registered static operations and trusted numeric and categorical fields;
+they never copy tenant identifiers, payloads, names, paths, SQL, exceptions,
+headers, baggage, trace state or credentials. Peer-submitted diagnostic frames
+are revalidated against the same policy before Scribe admits them under the
+system owner. Diagnostic reads and writes run inside trusted diagnostic work and
+are never themselves projected; no request header can select that exclusion.
+Platform trace policy is deployment configuration, never tenant-writable.
+
 ### Delegation and federation
 
 - Cross-service delegation uses RFC 8693 token exchange: the actor presents
@@ -958,6 +991,19 @@ takes effect at the next accepted run. Source revocation remains an independent
 check. External calls use integration credentials, never forwarded Wyrd caller
 credentials.
 
+`usage:read` is `All`-scoped within the verified tenant and reads only that
+tenant's accepted-ingress totals, freshness, stored bytes and storage
+accrued over the range. Each check is
+audited; it never reads another tenant's usage or the delivery queues.
+
+`storage:delete` is explicit-only and `All`-scoped within the verified tenant:
+only a grant that names `storage` and `delete` satisfies it. The built-in
+admin wildcard, any `storage:*` or `*:delete` wildcard, and `verifier:run`
+never do, and delegation never mints it from a wildcard. It authorizes
+`DELETE /v1/storage/files/{upload_id}` for a completed File bound to no Card;
+another tenant's File is not found and a Card-owned File is refused. Each
+check is audited.
+
 Bindings apply only to compatible operations at that scope or its applicable
 descendants. Reject unknown, cross-tenant and wholly inapplicable assignments;
 never promote missing or incompatible scope to All. Resource, action and scope
@@ -1052,6 +1098,26 @@ unattributed telemetry stay table-scoped; captured gateway payloads need separat
 permission even in predicates, and audit history needs explicit tenant audit read.
 See [Bifrost public surface](bifrost-design.md#public-surface) for source enforcement.
 
+Browser RUM keeps three separate authorities. A RUM application is
+configuration on its Service family: writing one needs `cards:write` on that
+family. Ingest is a relay, never the browser: it needs `bifrost_record:write`
+and a credential rooted at the application's Service, so the tenant, Service,
+release and environment come from the credential and the stored application,
+never from browser JSON or Origin; another Service's root is refused with
+`WYRD_VALA_403_BIFROST_CARD_SCOPE` and a rootless runtime credential with
+`WYRD_AUTH_403_WORKLOAD_CONTEXT_REQUIRED`. Reading events needs `cards:read`
+on the Service family and `bifrost_query:read`. Uploading or deleting a private
+source map needs `rum_source:write`; seeing its original frames or listing artifacts needs
+`rum_source:read`, which event read never implies. Browser records are tenant
+data and never enter platform diagnostics.
+
+A retained query profile reopens only for its creator or a holder of tenant
+`audit:read`, and only while the reader currently holds every source
+permission the profiled execution recorded, respecting key ceilings; losing
+either refuses with `WYRD_VALA_403_QUERY_PROFILE_FORBIDDEN`. The profile row
+itself is read as SYSTEM, so `bifrost.system.query_profiles` grants no query
+access to any tenant principal.
+
 ### Access administration
 
 Settings → Access exposes Users, Service accounts, Roles and optional Groups
@@ -1078,6 +1144,55 @@ link/identifier to request access through an existing communication channel. An
 admin responds with an ordinary binding; current sessions benefit after normal
 propagation. Help reveals no hidden target, owner, admin roster or installation
 inventory. There is no persisted request queue, notification or message sending.
+
+Administration reads are bounded. `GET /v1/access/roles` answers 50 Roles by
+name (reading 51) with `next_cursor`, optionally only names starting with the
+literal, case-insensitive `q`, or exactly the Role `name` (exclusive of `q`
+and `after`); holder counts are read for the shown Roles only, and Role
+pickers load pages on demand, never assuming one page is every Role.
+`GET /v1/principals/{id}/access` answers the account's complete combined
+`permissions` beside one 50-grant provenance page (`after`, `next_cursor`) in
+three targeted reads. HTTP/UI-only `GET /v1/access/counts` answers People and
+Service-account counts by status and the Role total.
+`/v1/operator-connections`, `/v1/admin/trusted-issuers`, `/platform/tenants`
+and `/platform/admins` take optional `limit` (1–200) and `after` and answer a
+page object with `next`; without `limit` they answer the complete list, which
+the client, CLI and MCP keep. Issuer and connection lists carry no secret
+material. HTTP/UI-only `GET /platform/overview` answers deployment totals and
+login settings, each figure under its own permission decision, with no
+directory rows.
+
+### Saved analytics access
+
+Definition access and data access are separate. Definition access to a saved
+query, chart or dashboard comes from its maintainer, explicit grants (role
+bindings at the `analytics:<asset id>` scope), tenant-scope `analytics:*`, or,
+for a Service-associated asset, that Service family's Card authority: family
+read reads it, family write edits it, and an exact-version reader reads it
+only when viewing that version. Built-in asset roles are `analytics_reader`
+(read), `analytics_editor` (read, save revisions) and `analytics_manager`
+(read, save, manage access). The maintainer is an account, not an owner;
+`creator` is history. Deactivating the creator leaves grants, pins and the
+maintainer unchanged; an admin reassigns the maintainer.
+
+Every save requires `bifrost_query:read`; associating requires the family's
+Card write. Sharing an asset whose pinned dependencies (walked transitively)
+include an unassociated one the recipient neither maintains nor holds a grant
+on is refused with `WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY` and grants nothing,
+unless the request sets `include_dependencies`; then the sharer must manage
+each such dependency, and the recipient gets read on it. An unreadable asset is `WYRD_ANALYTICS_404_ASSET_NOT_FOUND`,
+indistinguishable from a missing one; reference listings apply that
+visibility before paging and count unreadable reference entries without naming
+them. Execution never borrows definition authority:
+it reads as the viewer under their own table grants, verification row
+visibility and, when Service-scoped, the Oracle population restriction. A
+family-mode run needs Card read on the whole Service family; an exact-version
+grant does not widen to it, and without it the run is
+`WYRD_REGISTRY_404_CARD_NOT_FOUND`. A personal Home selection is the caller's
+own pointer: selecting grants nothing on the dashboard, every read of it
+reauthorizes, and losing access refuses it rather than showing defaults. Every
+decision is audited with resource `analytics/<id>`; SQL text and parameter
+values never enter audit.
 
 ### Auth crate boundaries
 
@@ -1198,6 +1313,23 @@ is not an SSRF control.
 - `OperatorPool` is restricted to named platform operations whose owner checks
   tenant equality, lease generation, and fence before mutation. It is not a
   generic query escape hatch.
+- Table expiration policies are tenant state under forced RLS. Only
+  `table_expiration:write`, held by the tenant `admin` role, sets or clears
+  one, and `table_expiration:read` lists them; each decision is audited. A
+  tenant credential can name only its own registered tables, receives the
+  tenant-scoped *not found* for any other, and cannot change a
+  deployment-configured horizon. Forge alone enumerates policies across
+  tenants, through one named `OperatorPool` read, and re-reads a table's
+  policy under its claim before removing data.
+- Tenant resource policy is tenant state under forced RLS. `policy:read` and
+  `policy:write`, held by the tenant `admin` role, read the effective policy
+  and replace only the tenant's own resource rules at an expected revision.
+  The operator's rules, retention ceilings included, and resource pricing are
+  written only on the platform plane under `/platform/tenants/{tenant_id}`,
+  in an operator session; protect triggers refuse a tenant session that
+  tries. Each plane refuses the other's credential. The background refresh
+  and the replica cache read across tenants only through named
+  `OperatorPool` operations fenced by lease and revision.
 - Bifrost object keys, Iceberg namespaces, WAL, staged runs, Scribe objects,
   Oracle spill, caches, and telemetry are tenant-qualified.
 - Encryption keys are scoped so compromise or erasure of one tenant does not
@@ -1254,10 +1386,16 @@ CREATE POLICY tenant_isolation ON wyrd.example
 ```
 
 Every table also carries an `operator_access` policy that targets only the
-login that ran the migrations and admits sessions with `app.operator=on`.
+login that ran the migrations and admits sessions with `app.operator=on`
+through `wyrd.operator_session()` in both `USING` and `WITH CHECK`.
 Platform and catalog pools set that flag; tenant pools never do, and a separate
 tenant login gains nothing by setting it because the policy does not apply to
-it.
+it. `platform.tenants` and `platform.principals`, read page by page on the
+operator session, write `USING` as `((SELECT wyrd.operator_session()))`: the
+same check evaluated once per statement, so a directory page walks its
+ordering index instead of sorting the table. Readiness accepts that form only
+on a table without the `tenant_isolation` policy; every other expression,
+and any additional permissive policy, fails it.
 
 `TenantConn` binds the verified tenant and opens the transaction in one round
 trip, and is the only code that builds this statement or issues raw
@@ -1288,6 +1426,14 @@ must be refused, never rebound. On a matching transaction, the caller retains
 commit/rollback ownership. The exception is confined to those owner methods,
 not arbitrary raw connections, extra statements or new bypasses. Other tenant
 work continues through TenantConn.
+
+The Scribe group fence is a confined operator-session write, beside Scribe's
+WAL-stream operator reads. After a WAL group syncs, one `OperatorPool`
+transaction records `vala.scribe_batch_commits` control rows for every batch in
+the group. Each row's tenant is its batch's authenticated tenant, every
+statement names `data_tenant_id`, and each waiter receives only its own batch's
+outcome, never another tenant's row. It is not a general RLS bypass; tenant
+reads of fences stay on TenantConn.
 
 Postgres enforces only tenant isolation and table-local invariants that hold
 for every login. Wyrd's RBAC is the single permission model: migrations add no

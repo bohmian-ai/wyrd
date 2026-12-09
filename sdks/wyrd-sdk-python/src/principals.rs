@@ -9,9 +9,10 @@ use pyo3::prelude::*;
 use pyo3::types::PyModule;
 use serde_json::Value;
 use wyrd_client::principals::{
-    AccessGroupId, CreateGroupRequest, CreateRoleBindingRequest, CreateServicePrincipalRequest,
-    CredentialListQuery, PrincipalId, PrincipalQuery, Principals as NativePrincipals,
-    PutRoleRequest, RevokePrincipalRequest, RoleBindingId, RoleBindingQuery, WorkloadRestriction,
+    AccessGroupId, AccessQuery, CreateGroupRequest, CreateRoleBindingRequest,
+    CreateServicePrincipalRequest, CredentialListQuery, PrincipalId, PrincipalQuery,
+    Principals as NativePrincipals, PutRoleRequest, RevokePrincipalRequest, RoleBindingId,
+    RoleBindingQuery, RoleQuery, WorkloadRestriction,
 };
 use wyrd_utils::py::{WyrdPyResult, pyobject_to_json};
 
@@ -276,26 +277,45 @@ impl Principals {
         to_python(py, &page)
     }
 
-    /// One account's current access: its bindings, their sources, and the
-    /// scoped permissions they compile to.
+    /// One account's current access: the page of bindings after `after`,
+    /// the previous page's `next_cursor`, with their sources, and the scoped
+    /// permissions every binding compiles to.
     ///
     /// # Errors
     /// Raises `WyrdError` when `principal_id` is malformed, the caller lacks
-    /// `service_accounts:write`, the account is not assignable, or the
-    /// request fails.
-    fn access(&self, py: Python<'_>, principal_id: &str) -> WyrdPyResult<Py<PyAny>> {
+    /// `service_accounts:write`, the account is not assignable, `after` is
+    /// not a cursor of this account's grants, or the request fails.
+    #[pyo3(signature = (principal_id, *, after=None))]
+    fn access(
+        &self,
+        py: Python<'_>,
+        principal_id: &str,
+        after: Option<String>,
+    ) -> WyrdPyResult<Py<PyAny>> {
         let id = self::principal_id(principal_id)?;
-        let access = crate::trace::block_on(py, self.handle(py)?.access(&id))?;
+        let query = AccessQuery { after };
+        let access = crate::trace::block_on(py, self.handle(py)?.access(&id, &query))?;
         to_python(py, &access)
     }
 
-    /// Every role and the operations it bundles.
+    /// One page of roles and the operations they bundle, in name order:
+    /// names starting with `q`, exactly `name`, or after `after`, the
+    /// previous page's `next_cursor`.
     ///
     /// # Errors
-    /// Raises `WyrdError` when the caller lacks `service_accounts:write` or the
-    /// request fails.
-    fn roles(&self, py: Python<'_>) -> WyrdPyResult<Py<PyAny>> {
-        let roles = crate::trace::block_on(py, self.handle(py)?.roles())?;
+    /// Raises `WyrdError` when the caller lacks `service_accounts:write`,
+    /// `name` is combined with `q` or `after`, `after` is not a cursor of
+    /// this search, or the request fails.
+    #[pyo3(signature = (*, q=None, name=None, after=None))]
+    fn roles(
+        &self,
+        py: Python<'_>,
+        q: Option<String>,
+        name: Option<String>,
+        after: Option<String>,
+    ) -> WyrdPyResult<Py<PyAny>> {
+        let query = RoleQuery { q, name, after };
+        let roles = crate::trace::block_on(py, self.handle(py)?.roles(&query))?;
         to_python(py, &roles)
     }
 

@@ -857,6 +857,7 @@ pub async fn dispatch_list(args: ListArgs) -> Result<ExitCode, WyrdCliError> {
         include_prerelease: args.include_prerelease,
         limit: args.limit,
         cursor: args.cursor,
+        order: None,
     };
     let cards = build_cards(args.connection.server.as_deref()).await?;
     let response = cards

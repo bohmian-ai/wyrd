@@ -15,6 +15,147 @@ export declare class NativeAbort {
   abort(): void
 }
 
+/** Saved query, chart and dashboard handle over the shared `wyrd_client` handle. */
+export declare class NativeAnalytics {
+  /**
+   * Lists readable assets from a serialized `ListAnalyticsAssetsQuery`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  list(queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Saves one new asset from a serialized `CreateAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  create(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one asset at its current revision.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  get(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one asset at one exact revision.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revision(id: string, revision: number): Promise<NativeLifecycleResult>
+  /**
+   * Lists the page of one asset's revisions a serialized
+   * `AssetPageQuery` names, newest first.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revisions(id: string, queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Saves a new revision from a serialized `UpdateAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  update(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Copies one readable revision from a serialized `CopyAnalyticsAssetRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  copy(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Archives one asset.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  archive(id: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists the page of readable references to one asset a serialized
+   * `AssetPageQuery` names, with the hidden count.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  references(id: string, queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Shows one asset's maintainer, association and the page of explicit
+   * grants a serialized `ListAssetAccessQuery` names.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  access(id: string, queryJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Grants access from a serialized `GrantAssetAccessRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  grant(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Revokes one explicit grant.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  revoke(id: string, bindingId: string): Promise<NativeLifecycleResult>
+  /**
+   * Reassigns the maintainer from a serialized `SetMaintainerRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  setMaintainer(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one query or chart from a serialized `ExecuteAnalyticsRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  execute(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one dashboard from a serialized `ExecuteDashboardRequest`.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  executeDashboard(id: string, requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Runs one unsaved dashboard definition from a serialized
+   * `ExecuteDashboardDefinitionRequest`; nothing is stored.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  executeDashboardDefinition(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads the caller's personal Home selection; never writes.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  home(): Promise<NativeLifecycleResult>
+  /**
+   * Selects one readable, unassociated, unarchived dashboard as Home.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  selectHome(dashboardId: string): Promise<NativeLifecycleResult>
+  /**
+   * Clears the caller's Home selection; no dashboard is deleted.
+   *
+   * # Errors
+   * See the impl note.
+   */
+  resetHome(): Promise<NativeLifecycleResult>
+}
+
 /** One shared Rust authoring value, edited in place by its YAML field names. */
 export declare class NativeAuthored {
   /**
@@ -517,6 +658,19 @@ export declare class NativeBifrost {
    */
   status(requestId: string): Promise<NativeLifecycleResult>
   /**
+   * Reopens one profiled query's executed profile from query history.
+   *
+   * Reopening never reruns the query. Cancelling the JavaScript promise
+   * abandons the pending HTTP request.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the native result cannot be projected;
+   * validation, not-found, and denial failures are returned in
+   * [`NativeLifecycleResult`].
+   */
+  profile(requestId: string): Promise<NativeLifecycleResult>
+  /**
    * Requests server-side cancellation without closing a local stream.
    *
    * Once the server accepts cancellation, abandoning the JavaScript promise
@@ -543,7 +697,8 @@ export declare class NativeBifrost {
    */
   traceTimeline(traceId: string): Promise<NativeLifecycleResult>
   /**
-   * Lists the compact entries of every table the caller may read.
+   * Lists the compact entries the caller may read: every one, or the
+   * bounded page `query_json`, a `ListTablesQuery`, selects.
    *
    * The server's authorized `BifrostTableEntry` values, unchanged and
    * without schemas; JavaScript describes one table with `describeTable`
@@ -552,9 +707,10 @@ export declare class NativeBifrost {
    * # Errors
    *
    * Returns a napi error only when the native result cannot be projected;
-   * Wyrd control failures are returned in [`NativeLifecycleResult`].
+   * a malformed selection and Wyrd control failures are returned in
+   * [`NativeLifecycleResult`].
    */
-  listTables(): Promise<NativeLifecycleResult>
+  listTables(queryJson?: string | undefined | null): Promise<NativeLifecycleResult>
   /**
    * Describes one registered table's stored physical schema.
    *
@@ -722,6 +878,47 @@ export declare class NativeCards {
    * and registry failures are returned in the result.
    */
   uploadArtifact(source: string, metadataJson: string, specJson: string, extract: boolean): Promise<NativeLifecycleResult>
+  /**
+   * Counts the caller's readable Card versions per kind and returns the
+   * newest registrations.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the inventory cannot be serialized; an
+   * authorization or registry failure is returned in the result.
+   */
+  inventory(): Promise<NativeLifecycleResult>
+  /**
+   * Reads many Cards by exact ref or UID in one request.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the response cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  lookup(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads one page of the Cards related to one exact Card.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the page cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  related(requestJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists one page of Repository families with their selection, access
+   * and binding count.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the page cannot be serialized; a
+   * malformed request, authorization or registry failure is returned in
+   * the result.
+   */
+  repositories(requestJson: string): Promise<NativeLifecycleResult>
   /**
    * Lists the server inventory of one Card by exact reference.
    *
@@ -1206,6 +1403,16 @@ export declare class NativeGateway {
    * failures are returned in the result.
    */
   capturePolicy(): Promise<NativeLifecycleResult>
+  /**
+   * Reads the tenant's Gateway status: catalog freshness, prices in
+   * force, quota consumption, deployment cooldown, and recording health.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the status cannot be serialized; server
+   * failures are returned in the result.
+   */
+  status(): Promise<NativeLifecycleResult>
 }
 
 /** Tenant-scoped GitHub connection handle over the shared `wyrd_client` handle. */
@@ -1387,24 +1594,26 @@ export declare class NativePrincipals {
    */
   list(queryJson: string): Promise<NativeLifecycleResult>
   /**
-   * Reads one account's current access: its bindings, their sources, and
-   * the permissions they compile to.
+   * Reads one account's current access: the page of bindings a
+   * serialized `AccessQuery` names, their sources, and the permissions
+   * every binding compiles to.
    *
    * # Errors
    *
    * Returns a napi error only when the response cannot be serialized; a
    * malformed argument or server refusal is returned in the result.
    */
-  access(principalId: string): Promise<NativeLifecycleResult>
+  access(principalId: string, queryJson: string): Promise<NativeLifecycleResult>
   /**
-   * Lists every role and its operations.
+   * Lists the page of roles and their operations a serialized
+   * `RoleQuery` names.
    *
    * # Errors
    *
    * Returns a napi error only when the response cannot be serialized; a
    * malformed argument or server refusal is returned in the result.
    */
-  roles(): Promise<NativeLifecycleResult>
+  roles(queryJson: string): Promise<NativeLifecycleResult>
   /**
    * Creates or replaces a custom role from a serialized `PutRoleRequest`.
    *
@@ -1515,6 +1724,80 @@ export declare class NativeQueryStart {
   get errorDetailsJson(): string | null
 }
 
+/** Browser RUM handle over the shared `wyrd_client` handle. */
+export declare class NativeRum {
+  /**
+   * Creates or replaces application `name` from a serialized
+   * `RumApplicationWrite`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized; a
+   * malformed argument or server refusal is returned in the result.
+   */
+  putApplication(name: string, applicationJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Reads application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  application(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Lists one page of the caller tenant's applications from a serialized
+   * `RumApplicationPage`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  applications(pageJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Deletes application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  deleteApplication(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Relays one serialized browser `RumBatch` to application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the receipt cannot be serialized; a
+   * malformed batch or server refusal is returned in the result.
+   */
+  ingest(name: string, batchJson: string): Promise<NativeLifecycleResult>
+  /**
+   * Uploads one private source map of application `name` under a
+   * serialized `RumSourceArtifactIdentity`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the artifact cannot be serialized; a
+   * malformed identity or server refusal is returned in the result.
+   */
+  uploadSource(name: string, identityJson: string, sourceMap: Uint8Array): Promise<NativeLifecycleResult>
+  /**
+   * Lists application `name`'s live source artifacts.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  sources(name: string): Promise<NativeLifecycleResult>
+  /**
+   * Deletes source artifact `artifact_id` of application `name`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the answer cannot be serialized.
+   */
+  deleteSource(name: string, artifactId: string): Promise<NativeLifecycleResult>
+}
+
 /**
  * One invocation, or one Card-scoped view of it, over the shared `Run`.
  *
@@ -1580,6 +1863,19 @@ export declare class NativeRun {
   write(table: string | undefined | null, rowJson: string): Promise<NativeLifecycleResult>
 }
 
+/** Tenant-scoped usage handle over the shared `wyrd_client` handle. */
+export declare class NativeUsage {
+  /**
+   * Reads the caller tenant's usage for one JSON-encoded `UsageQuery`.
+   *
+   * # Errors
+   *
+   * Returns a napi error only when the report cannot be serialized; a
+   * malformed query or a server refusal is returned in the result.
+   */
+  read(queryJson: string): Promise<NativeLifecycleResult>
+}
+
 /**
  * A host argument: canonical JSON plus the authoring values standing at
  * positions inside it, each a copy taken when the argument was composed.
@@ -1605,6 +1901,14 @@ export declare class NativeValue {
 
 /** Node-facing handle to one authenticated [`WyrdClient`]. */
 export declare class NativeWyrdClient {
+  /**
+   * Connects one analytics handle that calls the server as this client.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  analytics(): Promise<NativeAnalyticsConnection>
   /**
    * Connects one Card registry handle that calls the server as this client.
    *
@@ -1813,6 +2117,29 @@ export declare class NativeWyrdClient {
    * Never returns a napi error; failures are carried in the result.
    */
   principals(): Promise<NativePrincipalsConnection>
+  /**
+   * Connects one RUM handle that calls the server as this client.
+   *
+   * Completes any credential exchange this client requires before
+   * resolving, as `Rum::connect_with` does.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  rum(): Promise<NativeRumConnection>
+  /**
+   * Connects one usage handle that calls the server as this client.
+   *
+   * Completes any credential exchange this client requires before
+   * resolving, as `Usage::connect_with` does. A refused or unreachable
+   * exchange is returned as catalog metadata.
+   *
+   * # Errors
+   *
+   * Never returns a napi error; failures are carried in the result.
+   */
+  usage(): Promise<NativeUsageConnection>
   /**
    * Rebuilds the handle of execution `id` as this client's principal.
    *
@@ -2051,6 +2378,14 @@ export interface NativeAccessTokenResult {
   error?: NativeWyrdError
 }
 
+/** Closed result of connecting one analytics handle: the handle or a catalog error. */
+export interface NativeAnalyticsConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeAnalytics
+  /** Catalog failure otherwise. */
+  error?: NativeWyrdError
+}
+
 /** Closed result of connecting one Bifrost client: a handle or a catalog error. */
 export interface NativeBifrostConnection {
   /** Connected client when construction succeeded. */
@@ -2229,6 +2564,16 @@ export interface NativeQueryRequest {
   deadlineMs?: number
   /** Ordered bind values for the `$1..$n` placeholders in `sql`. */
   params?: Array<NativeQueryParam>
+  /**
+   * Whether the terminal carries the executed profile and the profile is
+   * recorded in query history; omitted means no profile.
+   */
+  profile?: boolean
+  /**
+   * Most rows the server produces, valid in `1..=u32::MAX`; omitted
+   * means no server row limit.
+   */
+  rowLimit?: number
 }
 
 /** One raw native iterator step consumed by the TypeScript Arrow facade. */
@@ -2252,6 +2597,14 @@ export interface NativeQueryStep {
   errorRemediation?: string
   /** Serialized JSON-safe structured details for a failed native step. */
   errorDetailsJson?: string
+}
+
+/** Closed result of connecting one RUM handle: the handle or a catalog error. */
+export interface NativeRumConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeRum
+  /** Catalog failure otherwise. */
+  error?: NativeWyrdError
 }
 
 /**
@@ -2308,6 +2661,17 @@ export interface NativeTableConfigResult {
   /** The table config when it was declared or described. */
   config?: NativeTableConfig
   /** Catalog failure when declaration or description failed. */
+  error?: NativeWyrdError
+}
+
+/**
+ * Closed result of connecting one usage handle: the handle or a catalog
+ * error.
+ */
+export interface NativeUsageConnection {
+  /** Connected handle when the connection succeeded. */
+  handle?: NativeUsage
+  /** Catalog failure otherwise. */
   error?: NativeWyrdError
 }
 

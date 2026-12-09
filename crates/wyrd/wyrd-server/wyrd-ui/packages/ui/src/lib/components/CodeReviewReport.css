@@ -1,0 +1,204 @@
+/* The paragraph and list resets come first: every class rule below outranks them, as it did the element rules they port. */
+.wyrd-code-review-report-p,
+.wyrd-code-review-report-ul {
+  margin: 0;
+}
+.wyrd-code-review-report-ul {
+  padding-left: 18px;
+  font-size: 13px;
+}
+.wyrd-code-review-report {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.wyrd-code-review-report-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+}
+.wyrd-code-review-report-push {
+  margin-left: auto;
+}
+.wyrd-code-review-report-summary,
+.wyrd-code-review-report-field,
+.wyrd-code-review-report-anchor {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.wyrd-code-review-report-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--bg);
+}
+.wyrd-code-review-report-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 14px;
+  border-right: 1px solid var(--border-soft);
+  font: 11px var(--font-mono);
+  color: var(--muted);
+}
+.wyrd-code-review-report-metric:last-child {
+  border-right: 0;
+}
+.wyrd-code-review-report-metric b {
+  font: 18px var(--font-mono);
+  color: var(--text);
+  font-weight: 400;
+}
+.wyrd-code-review-report-metric .wyrd-code-review-report-badge {
+  align-self: flex-start;
+}
+.wyrd-code-review-report-label {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.wyrd-code-review-report-badge.wyrd-code-review-report-sev {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 2px solid var(--sev);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--sev);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+}
+.wyrd-code-review-report [data-severity='critical'] {
+  --sev: var(--sev-critical);
+}
+.wyrd-code-review-report [data-severity='high'] {
+  --sev: var(--sev-high);
+}
+.wyrd-code-review-report [data-severity='medium'] {
+  --sev: var(--sev-medium);
+}
+.wyrd-code-review-report [data-severity='low'] {
+  --sev: var(--sev-low);
+}
+.wyrd-code-review-report-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.wyrd-code-review-report-finding {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.wyrd-code-review-report-finding > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  cursor: pointer;
+}
+.wyrd-code-review-report-finding > summary:hover {
+  background: var(--surface-hover);
+}
+.wyrd-code-review-report-finding > summary:focus-visible,
+.wyrd-code-review-report-fix > summary:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: -2px;
+}
+.wyrd-code-review-report-finding[open] > summary {
+  border-bottom: 1px solid var(--border-soft);
+}
+/* Only this component's own fields take the inset, never a child component's root. */
+.wyrd-code-review-report-finding > .wyrd-code-review-report-field {
+  margin: 10px 12px;
+}
+.wyrd-code-review-report-title {
+  font-weight: 600;
+}
+.wyrd-code-review-report-anchor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  font-size: 12px;
+}
+.wyrd-code-review-report-fix > summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.wyrd-code-review-report-fix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.wyrd-code-review-report-cites {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.wyrd-code-review-report-prose,
+.wyrd-code-review-report-note {
+  font-size: 13px;
+}
+.wyrd-code-review-report-note {
+  max-width: 80ch;
+  color: var(--muted);
+}
+.wyrd-code-review-report-small {
+  font-size: 12px;
+}
+.wyrd-code-review-report-muted {
+  color: var(--muted);
+}
+.wyrd-code-review-report-mono {
+  font-family: var(--font-mono);
+}
+.wyrd-code-review-report-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px dashed var(--border);
+  border-radius: var(--r);
+  padding: 0 6px;
+  color: var(--muted);
+  font: 11px/17px var(--font-mono);
+  white-space: nowrap;
+}
+.wyrd-code-review-report-tag b {
+  color: var(--text);
+  font-weight: 400;
+}
+.wyrd-code-review-report-banner {
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--warn);
+  border-radius: var(--r);
+  padding: 8px 12px;
+  background: var(--surface);
+  font-size: 13px;
+}
+.wyrd-code-review-report-tool {
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 0 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--font-sans);
+  cursor: pointer;
+}
+.wyrd-code-review-report-tool:hover {
+  background: var(--surface-hover);
+}

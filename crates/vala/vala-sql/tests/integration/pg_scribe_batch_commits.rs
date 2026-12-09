@@ -1,22 +1,24 @@
-//! Integration tests for one tenant group's Scribe batch-control fences.
+//! Integration tests for one WAL group's Scribe batch-control fences.
 //!
 //! Tests verify:
-//! - one statement inserts a whole tenant group and one read classifies its
-//!   conflicts, in offered order, even when a batch id repeats across tables
+//! - one operator transaction inserts a whole group spanning tenants in one
+//!   statement and one read classifies its conflicts, in offered order, even
+//!   when a batch id repeats across tables and tenants
 //! - different rows under a spent batch id are a per-batch conflict, and a
 //!   caller dropping the transaction keeps none of the group's fresh fences
 //! - a changed batch under another version reports that version, so its
 //!   caller can roll back the fresh fences before comparing it
 //! - uncertain-commit resolution classifies a whole offered set in one read
-//! - a fence offered for another tenant is refused
 //! - a durable-fence lookup names exactly the offered batch ids that hold a
 //!   fence on their table
 //! - receipt deletion removes only receipts of the named stream shard at or
 //!   below its safe segment and outside the age/count retry history
 //! - a sweep's cutoff bounds deletion to receipts accepted before it
+//! - usage-table receipts stay while their tenant's usage delivery is
+//!   unresolved
 //! - a node's receipt streams are discovered across tenants and epochs
 
-mod pg_tests {
+pub(crate) mod pg_tests {
     use std::sync::{Mutex, OnceLock};
     use std::thread::ThreadId;
 
@@ -45,7 +47,7 @@ mod pg_tests {
     struct StatementCapture(Mutex<Vec<(ThreadId, String)>>);
 
     /// Summaries of the statements one captured future executed.
-    struct StatementLog(Vec<String>);
+    pub(crate) struct StatementLog(Vec<String>);
 
     impl StatementLog {
         /// Runs `work` and returns its output with the statements it executed.
@@ -56,7 +58,7 @@ mod pg_tests {
         /// # Panics
         ///
         /// Panics when another global subscriber is already installed.
-        async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
+        pub(crate) async fn capture<T>(work: impl Future<Output = T>) -> (T, Self) {
             let capture = STATEMENTS.get_or_init(|| {
                 let capture: &'static StatementCapture = Box::leak(Box::default());
                 tracing::subscriber::set_global_default(
@@ -77,7 +79,7 @@ mod pg_tests {
         }
 
         /// Counts executed statements whose summary starts with `prefix`.
-        fn count(&self, prefix: &str) -> usize {
+        pub(crate) fn count(&self, prefix: &str) -> usize {
             self.0
                 .iter()
                 .filter(|summary| summary.starts_with(prefix))
@@ -134,31 +136,38 @@ mod pg_tests {
         }
     }
 
-    /// Records `offered` in one committed tenant transaction.
+    /// Records `offered` in one committed operator transaction, as Scribe
+    /// fences a WAL group across its tenants.
     async fn commit_group(
         fixture: &PgFixture,
         offered: &[(ScribeBatchCommit, DateTime<Utc>)],
     ) -> Vec<ScribeBatchCommitResolution> {
-        let tenant = offered.first().expect("one fence").0.tenant;
-        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+        let mut conn = fixture
+            .operator_pool()
+            .begin_platform_audited()
             .await
-            .expect("tenant connection");
+            .expect("operator transaction");
         let resolved = record(&mut conn, offered).await.expect("group records");
         conn.commit().await.expect("group commits");
         resolved
     }
 
-    /// Proves one INSERT and one conflict read classify a mixed tenant group
-    /// in offered order, keyed by table as well as batch id.
+    /// Proves one INSERT and one conflict read classify a group spanning
+    /// tenants in offered order, keyed by tenant and table as well as batch id.
     ///
     /// # Panics
     ///
-    /// Panics when the fixture cannot start, the group does not record, or a
-    /// fence is misclassified or costs more than one statement of each kind.
+    /// Panics when the fixture cannot start, the group does not record, a
+    /// fence is misclassified or costs more than one statement of each kind,
+    /// or a tenant sees another tenant's fence.
     #[tokio::test]
-    async fn one_statement_records_and_classifies_a_tenant_group() {
+    async fn one_statement_records_and_classifies_a_mixed_tenant_group() {
         let fixture = PgFixture::start().await.expect("fixture");
         let tenant = fixture.data_tenant_id();
+        let other = fixture
+            .seed_additional_tenant("fence-other")
+            .await
+            .expect("second tenant");
         let canonical = fence(tenant, "bifrost.a", Uuid::now_v7(), 10);
         let earlier = fence(tenant, "bifrost.a", Uuid::now_v7(), 20);
         commit_group(
@@ -173,6 +182,7 @@ mod pg_tests {
         let shared_id = Uuid::now_v7();
         let fresh_a = fence(tenant, "bifrost.a", shared_id, 30);
         let fresh_b = fence(tenant, "bifrost.b", shared_id, 40);
+        let other_fresh = fence(other, "bifrost.a", shared_id, 50);
         let retry = ScribeBatchCommit {
             wal_lsn_min: 90,
             wal_lsn_max: 91,
@@ -184,6 +194,7 @@ mod pg_tests {
             (canonical.clone(), Utc::now()),
             (retry.clone(), Utc::now()),
             (fresh_b.clone(), Utc::now()),
+            (other_fresh.clone(), Utc::now()),
         ];
 
         let (resolved, log) = StatementLog::capture(commit_group(&fixture, &offered)).await;
@@ -195,13 +206,14 @@ mod pg_tests {
                 ScribeBatchCommitResolution::Committed,
                 ScribeBatchCommitResolution::AlreadyCommitted,
                 ScribeBatchCommitResolution::Committed,
+                ScribeBatchCommitResolution::Committed,
             ],
             "every offered fence keeps its own classification and position"
         );
         assert_eq!(
             log.count("INSERT INTO vala.scribe_batch_commits"),
             1,
-            "the whole tenant group inserts in one statement"
+            "the whole group, across tenants, inserts in one statement"
         );
         assert_eq!(
             log.count("SELECT"),
@@ -222,6 +234,13 @@ mod pg_tests {
                 ScribeBatchCommitResolution::AlreadyCommitted,
             ],
             "one batch id on two tables is two fences"
+        );
+        assert_eq!(
+            resolve(&mut conn, std::iter::once(&other_fresh))
+                .await
+                .expect("tenant read"),
+            [ScribeBatchCommitResolution::Absent],
+            "a tenant never sees another tenant's fence"
         );
     }
 
@@ -389,28 +408,6 @@ mod pg_tests {
                 .expect("version reads"),
             None
         );
-    }
-
-    /// Proves a fence for another tenant is refused before any statement.
-    ///
-    /// # Panics
-    ///
-    /// Panics when the fixture cannot start or the foreign fence records.
-    #[tokio::test]
-    async fn a_foreign_tenant_fence_is_refused() {
-        let fixture = PgFixture::start().await.expect("fixture");
-        let tenant = fixture.data_tenant_id();
-        let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
-            .await
-            .expect("tenant connection");
-        let foreign = fence(DataTenantId::new_v7(), "bifrost.a", Uuid::now_v7(), 10);
-
-        record(&mut conn, &[(foreign.clone(), Utc::now())])
-            .await
-            .expect_err("a foreign fence is refused");
-        resolve(&mut conn, std::iter::once(&foreign))
-            .await
-            .expect_err("a foreign fence does not resolve");
     }
 
     /// Proves the durable-fence lookup answers exactly the offered ids that
@@ -624,6 +621,76 @@ mod pg_tests {
             deleted,
             [before.batch_id],
             "only the receipt before the cutoff goes"
+        );
+    }
+
+    /// A tenant's usage-table receipts survive cleanup while one of its usage
+    /// deliveries is unresolved, so a resend stays a duplicate; its other
+    /// receipts, and the usage receipts once it resolves, are cleaned.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the fixture cannot start, a statement fails, or a usage
+    /// receipt goes while its tenant's delivery is unresolved.
+    #[tokio::test]
+    async fn usage_receipts_stay_while_a_delivery_is_unresolved() {
+        let fixture = PgFixture::start().await.expect("fixture");
+        let tenant = fixture.data_tenant_id();
+        let cutoff = Utc::now();
+        let usage = fence(tenant, "bifrost.system.usage_hourly", Uuid::now_v7(), 10);
+        let shard = HandedOffShard {
+            node_id: usage.wal_node_id,
+            writer_epoch: 1,
+            shard_id: 0,
+            safe_segment: 1,
+        };
+        let other = ScribeBatchCommit {
+            wal_node_id: shard.node_id,
+            ..fence(tenant, "bifrost.a", Uuid::now_v7(), 20)
+        };
+        let old = cutoff - chrono::Duration::minutes(5);
+        commit_group(
+            &fixture,
+            &[
+                (usage.clone(), old),
+                (other.clone(), old),
+                (
+                    fence(tenant, "bifrost.system.usage_hourly", Uuid::now_v7(), 30),
+                    cutoff + chrono::Duration::minutes(1),
+                ),
+                (
+                    fence(tenant, "bifrost.a", Uuid::now_v7(), 40),
+                    cutoff + chrono::Duration::minutes(1),
+                ),
+            ],
+        )
+        .await;
+        let sweep = || async {
+            let mut conn = TenantConn::acquire(fixture.app_pool(), tenant)
+                .await
+                .expect("tenant connection");
+            let deleted = delete_handed_off(
+                &mut conn,
+                &shard,
+                &RetryHistory {
+                    newest: 1,
+                    ..RetryHistory::default()
+                },
+                cutoff,
+                100,
+            )
+            .await
+            .expect("the delete runs");
+            conn.commit().await.expect("commit");
+            deleted
+        };
+        let mut swept = sweep().await;
+        swept.sort();
+        let mut expected = vec![other.batch_id, usage.batch_id];
+        expected.sort();
+        assert_eq!(
+            swept, expected,
+            "both old receipts sweep once handed off without a usage_deliveries hold"
         );
     }
 

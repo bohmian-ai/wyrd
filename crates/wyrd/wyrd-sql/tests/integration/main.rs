@@ -11,9 +11,12 @@ mod pg_cards_declare;
 /// Code-review cache metadata: pointer publication, collection claims and context expiry.
 mod pg_code_review_cache;
 mod pg_drift_baselines;
+mod pg_gateway_prices;
 mod pg_gateway_usage;
 /// Tenant GitHub installation slots, revision fences and login state.
 mod pg_github_installations;
+/// One notification listener subscribed to several channels.
+mod pg_listener;
 /// Required company SSO and its credential sweep.
 mod pg_login_policy;
 mod pg_login_state;
@@ -24,6 +27,8 @@ mod pg_platform_social;
 mod pg_query_compile;
 /// Cross-tenant stored-secret maintenance slots.
 mod pg_stored_secrets;
+/// Tenant resource policy lifecycle, refresh claims, member limit and pricing.
+mod pg_tenant_policies;
 mod pg_tenant_slug;
 mod pg_verification_bindings;
 /// Per-author finding feedback revisions, paging and tenant isolation.

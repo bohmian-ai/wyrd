@@ -36,6 +36,9 @@ mod signup;
 /// Wrapping-key lifecycle and stored-secret maintenance journeys.
 mod stored_secrets;
 
+/// Tenant resource policy over its tenant and platform routes.
+mod tenant_policy;
+
 /// The one header every Wyrd plane authenticates on.
 ///
 /// Spelled here rather than imported because the server keeps it private: a test
@@ -4835,9 +4838,7 @@ async fn system_audit_decisions(
     let mut decisions = Vec::new();
     for stream in replayed.values().filter(|stream| {
         stream.seal_key.tenant == DataTenantId::SYSTEM_OWNER
-            && vala_bifrost_redux::tables::AuditLogTable::admits_system_owner(
-                &stream.seal_key.table,
-            )
+            && stream.seal_key.table.name == "audit_log"
     }) {
         for record in &stream.data_records {
             let reader =

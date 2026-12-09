@@ -19,6 +19,7 @@ emulator = ["cloud"]
 wyrd-sql = { path = "../wyrd-sql", version = "0.4.2" }
 vala-sql = { path = "../../vala/vala-sql", version = "0.4.2" }
 wyrd-spec = { workspace = true }
+wyrd-runtime = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 reqwest = { workspace = true }
@@ -38,6 +39,7 @@ tempfile = { workspace = true }
 bytes = { workspace = true }
 object_store = { workspace = true }
 futures-util = { workspace = true }
+async-trait = { workspace = true }
 wyrd-tls = { workspace = true }
 wyrd-utils = { workspace = true }
 

@@ -1,5 +1,6 @@
 //! Bounded immutable-generation persistence for Scribe.
 
+use std::collections::HashSet;
 use std::path::Path;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -23,9 +24,9 @@ use crate::catalog::{TenantTableBinding, TenantTableKey};
 use crate::contracts::ScribeError;
 use crate::maintenance::StagingFilePublisher;
 use crate::parquet::object_uploader::{
-    BifrostParquetUploader, BifrostUploadRole, ParquetObjectIdentity, VerifiedParquetObject,
+    BifrostParquetUploader, ParquetObjectIdentity, VerifiedParquetObject,
 };
-use crate::resources::{ScratchVolume, ScribeResources};
+use crate::resources::ScribeResources;
 #[cfg(any(test, feature = "test-support"))]
 use crate::scribe::assembly::StagingBacklog;
 use crate::scribe::assembly::StagingClaim;
@@ -35,12 +36,10 @@ use crate::scribe::execution_lanes::{
 };
 use crate::scribe::file_list_writer;
 use crate::scribe::memory::{MemoryCategory, PARQUET_TRANSFER_BUFFER_BYTES};
-use crate::scribe::memtable::FrozenMemtable;
+use crate::scribe::memtable::{DurableEvidence, FrozenMemtable};
 use crate::scribe::parquet_writer::BoundedParquetArtifactSet;
 use crate::scribe::seal_key::SealKey;
-use crate::scribe::staging::{
-    RecoveredPublication, ScribeStaging, StageElection, StagedArtifactClaim,
-};
+use crate::scribe::staging::{RecoveredPublication, ScribeStaging};
 #[cfg(any(test, feature = "test-support"))]
 use crate::scribe::staging_runtime::PublishedClaimObservation;
 use crate::scribe::staging_runtime::{ClaimTakeError, DrivenClaim, ScribeStagingRuntime};
@@ -52,33 +51,27 @@ fn register_idle_persistence_queue() {
     metrics::gauge!("bifrost_scribe_persistence_queue_depth").set(0.0);
 }
 
-/// Removes one claim's scratch directory after a known-unpublished terminal.
+/// Names where one immutable generation's rows came from.
 ///
-/// [`ScribeClaimScratch`](crate::resources::ScribeClaimScratch) deletes on its
-/// explicit blocking boundary and never in `Drop`, because a dropped owner may
-/// sit on a Tokio worker. Dropping it therefore retains the charge and poisons
-/// shared volume health, which the resource-health worker escalates into
-/// terminating the pod. A publication that never committed is retryable, so its
-/// scratch is cleaned here instead. A cleanup failure has already poisoned
-/// health inside the resource layer; it is logged and swallowed so the caller
-/// still reports the original publication error.
-async fn discard_claim_scratch(scratch: crate::resources::ScribeClaimScratch) {
-    let outcome = tokio::task::spawn_blocking(move || scratch.cleanup()).await;
-    match outcome {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::error!(
-            operation = "scribe_claim_scratch_discard",
-            outcome = "cleanup_failed",
-            error = %error,
-            "Scribe claim scratch cleanup failed after a refused publication"
-        ),
-        Err(error) => tracing::error!(
-            operation = "scribe_claim_scratch_discard",
-            outcome = "task_failed",
-            error = %error,
-            "Scribe claim scratch cleanup task failed after a refused publication"
-        ),
-    }
+/// # Errors
+///
+/// Returns [`ScribeError::Internal`] when the shard lane does not fit the
+/// staged member width.
+fn staged_origin(
+    generation: &ImmutableGeneration,
+) -> Result<crate::scribe::member_stager::StagedMemberOrigin, ScribeError> {
+    Ok(crate::scribe::member_stager::StagedMemberOrigin {
+        node_id: generation.stream.node_id,
+        writer_epoch: generation.stream.writer_epoch,
+        shard: u16::try_from(generation.shard_id).map_err(|_| ScribeError::Internal {
+            detail: "shard lane identity exceeds the staged member width".to_owned(),
+        })?,
+        generation: generation.generation_id.0,
+        wal: crate::scribe::hot_stage::StagedLsnRange {
+            min: generation.wal_lsn_min.as_u64(),
+            max: generation.wal_lsn_max.as_u64(),
+        },
+    })
 }
 
 /// Closed `stage` label set of `bifrost_scribe_persist_stage_seconds`.
@@ -174,9 +167,23 @@ pub struct PersistenceFaults {
         Arc<Mutex<Option<crate::scribe::file_list_writer::PublicationFenceBarrier>>>,
     /// Claim-publication progress a test can await instead of polling.
     claim_probe: Arc<watch::Sender<ClaimPublicationProbe>>,
+    /// Member-staging progress a test can await instead of polling.
+    stage_probe: Arc<watch::Sender<StagePersistenceProbe>>,
     /// Logical table the claim faults and the published-claim probe select;
     /// `None` selects every table.
     target_table: Arc<Mutex<Option<String>>>,
+}
+
+/// Member-staging progress observed through [`PersistenceFaults`].
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug, Clone, Copy, Default)]
+struct StagePersistenceProbe {
+    /// Whether the next selected generation stops before it stages.
+    hold_next: bool,
+    /// Generations stopped before staging; they never resume.
+    held: usize,
+    /// Generations whose runs are durable and that wait for their predecessor.
+    awaiting_predecessor: usize,
 }
 
 /// Claim-publication progress observed through [`PersistenceFaults`].
@@ -268,6 +275,53 @@ impl PersistenceFaults {
         self.claim_probe.send_modify(|probe| probe.held -= 1);
     }
 
+    /// Stops the next generation of the selected table before it creates its
+    /// member directory, for good: the hold never releases, so the generation
+    /// leaves nothing on the volume and only the WAL holds its rows, as when
+    /// the process dies with the generation still queued.
+    pub fn hold_next_stage_for_test(&self) {
+        self.stage_probe.send_modify(|probe| probe.hold_next = true);
+    }
+
+    /// Waits until a generation is stopped by [`Self::hold_next_stage_for_test`].
+    pub async fn wait_for_held_stage_for_test(&self) {
+        let mut probe = self.stage_probe.subscribe();
+        let _ = probe.wait_for(|probe| probe.held > 0).await;
+    }
+
+    /// Waits until at least `count` generations of selected tables have
+    /// durable runs and wait for their predecessor to register.
+    pub async fn wait_for_predecessor_waits_for_test(&self, count: usize) {
+        let mut probe = self.stage_probe.subscribe();
+        let _ = probe
+            .wait_for(|probe| probe.awaiting_predecessor >= count)
+            .await;
+    }
+
+    /// Stops a selected generation for good while the one-shot hold is armed.
+    async fn pass_stage_hold(&self, table_name: &str) {
+        if !self.targets(table_name) {
+            return;
+        }
+        let mut taken = false;
+        self.stage_probe.send_if_modified(|probe| {
+            taken = std::mem::take(&mut probe.hold_next);
+            probe.held += usize::from(taken);
+            taken
+        });
+        if taken {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Records a selected generation waiting for its predecessor to register.
+    fn note_predecessor_wait(&self, table_name: &str) {
+        if self.targets(table_name) {
+            self.stage_probe
+                .send_modify(|probe| probe.awaiting_predecessor += 1);
+        }
+    }
+
     /// Records that a publisher waited for a claim another publication drives.
     fn note_claim_slot_wait(&self) {
         self.claim_probe
@@ -319,8 +373,7 @@ impl PersistenceFaults {
     }
 
     /// Fails the next claim publication after its fenced commit landed and
-    /// every member recorded it as `Published`, before any member moves to
-    /// cleanup.
+    /// its claim record names that commit, before any member is removed.
     pub fn fail_next_claim_retirement(&self) {
         self.claim_retirement.store(true, Ordering::Release);
     }
@@ -511,8 +564,8 @@ pub struct ImmutableGeneration {
     pub stream: StreamIdentity,
     /// Pod-local shard lane that owns this generation.
     ///
-    /// Used for approximate memory-accounting attribution under batch-spread
-    /// routing. The originating shard is the lane that froze the writable bucket.
+    /// Used for approximate memory-accounting attribution. The originating
+    /// shard is the lane that froze the writable bucket.
     pub shard_id: usize,
     /// Inclusive minimum WAL LSN.
     pub wal_lsn_min: WalLsn,
@@ -544,6 +597,11 @@ pub struct ImmutableGeneration {
     pub opened_at: std::time::Instant,
     /// Monotonic detach time.
     pub closed_at: std::time::Instant,
+    /// Pre-computed canonical usage summary from the preparation CPU lane,
+    /// when every batch in this generation was metered there.
+    pub usage: Option<crate::usage::UsageSummary>,
+    /// Earliest accepted usage instant among metered rows in this generation.
+    pub oldest_usage_at_micros: Option<i64>,
 }
 
 impl ImmutableGeneration {
@@ -591,6 +649,8 @@ impl ImmutableGeneration {
             replay_identity: Mutex::new(None),
             opened_at: frozen.opened_at,
             closed_at: frozen.closed_at,
+            usage: frozen.usage.clone(),
+            oldest_usage_at_micros: frozen.oldest_usage_at_micros,
         }
     }
 
@@ -613,6 +673,8 @@ impl ImmutableGeneration {
             closed_at: self.closed_at,
             arrow_bytes: self.arrow_bytes,
             charge: Arc::clone(&self.charge),
+            usage: self.usage.clone(),
+            oldest_usage_at_micros: self.oldest_usage_at_micros,
         }
     }
 }
@@ -622,16 +684,15 @@ impl ImmutableGeneration {
 pub(crate) struct PersistenceCompletion {
     /// Generation identity reconciled by the owning shard.
     pub(crate) generation_id: GenerationId,
-    /// Durable staged member identity when staging succeeded.
+    /// What holds the generation's rows durably once persistence succeeded.
     ///
-    /// This, not a file-list key, is what the owning shard retires against: the
-    /// member's rows survive and are servable without the WAL behind them long
-    /// before the claim that publishes them is due.
-    pub(crate) staged: Option<crate::scribe::assembly::StagedMemberId>,
+    /// Usually a staged member, which is what the owning shard retires
+    /// against: the member's rows survive and are servable without the WAL
+    /// behind them long before the claim that publishes them is due. A
+    /// target-size generation is published directly instead.
+    pub(crate) durable: Option<DurableEvidence>,
     /// WAL segments retained until shard retirement.
     pub(crate) wal_segments: Vec<WalSegmentRef>,
-    /// WAL handle required for grace-ordered retirement.
-    pub(crate) wal: crate::scribe::wal::WalHandle,
     /// Arrow bytes released after the generation becomes retireable.
     pub(crate) arrow_bytes: usize,
     /// Replay identity returned after the persistence attempt settles.
@@ -691,8 +752,9 @@ pub struct ScribePersistenceConfig {
     pub queue_items: usize,
     /// Number of asynchronous persistence workers.
     pub workers: usize,
-    /// Generation-scoped output scratch capability required before encoding.
-    pub output_scratch: Option<Arc<ScratchVolume>>,
+    /// When true, staged claims carrying metered usage will not retire until
+    /// `set_usage_emitter` has been bound.
+    pub require_usage_emitter: bool,
     /// Concrete test-tier fault points; production uses the default no-fault value.
     #[cfg(any(test, feature = "test-support"))]
     pub faults: PersistenceFaults,
@@ -717,7 +779,7 @@ impl ScribePersistenceConfig {
             operator_pool: None,
             queue_items: queue_items.max(1),
             workers: workers.max(1),
-            output_scratch: None,
+            require_usage_emitter: false,
             #[cfg(any(test, feature = "test-support"))]
             faults: PersistenceFaults::default(),
         }
@@ -730,10 +792,10 @@ impl ScribePersistenceConfig {
         self
     }
 
-    /// Installs the generation-owned output scratch authority.
+    /// Require a bound usage emitter before retiring metered staged claims.
     #[must_use]
-    pub fn with_output_scratch(mut self, output_scratch: ScratchVolume) -> Self {
-        self.output_scratch = Some(Arc::new(output_scratch));
+    pub const fn with_usage_emitter_required(mut self, required: bool) -> Self {
+        self.require_usage_emitter = required;
         self
     }
 
@@ -771,6 +833,9 @@ pub(crate) struct PersistenceRuntimeContext {
     /// Catalog holding the retained revisions staged members are written
     /// under; absent only where every table stays at its initial revision.
     pub(crate) catalog: Option<Arc<crate::catalog::BifrostCatalog>>,
+    /// Late-bound emitter that writes published `UsageSummary` rows directly
+    /// to `bifrost.system.usage_hourly` before retiring staged records.
+    pub(crate) usage_emitter: Arc<std::sync::RwLock<Option<Arc<dyn crate::usage::UsageEmitter>>>>,
     /// Deterministic fault points used only by test-tier persistence paths.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) faults: PersistenceFaults,
@@ -800,6 +865,9 @@ pub struct PersistenceRuntime {
     /// `None` only for the workerless test constructors, which have no staged
     /// members to settle.
     worker: Option<Arc<PersistenceWorker>>,
+    /// Whether this runtime defers retiring metered claims until a usage
+    /// emitter is attached.
+    require_usage_emitter: bool,
 }
 
 /// Reason a non-blocking persistence submission retained ownership of its job.
@@ -847,6 +915,7 @@ impl PersistenceRuntime {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         }
     }
 
@@ -867,6 +936,7 @@ impl PersistenceRuntime {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         };
         (runtime, receiver)
     }
@@ -894,6 +964,7 @@ impl PersistenceRuntime {
         context: &PersistenceRuntimeContext,
         operator_pool: Option<&OperatorPool>,
         workers: usize,
+        require_usage_emitter: bool,
     ) -> Option<Arc<ScribeStagingRuntime>> {
         let stage_root = context.memory.stage_root()?.to_path_buf();
         let operator_pool = operator_pool?.clone();
@@ -907,7 +978,7 @@ impl PersistenceRuntime {
             crate::scribe::hot_stage::ScribeHotStage::new(stage_root)
                 .with_wal_root(context.wal.base_dir().to_path_buf()),
         );
-        let publisher = crate::scribe::claim_publication::ClaimPublisher::new(
+        let mut publisher = crate::scribe::claim_publication::ClaimPublisher::new(
             Arc::clone(&stage),
             ScribeStageMover::new(context.wal.base_dir(), Arc::clone(&context.operator)),
             ScribePublicationReconciler::new(
@@ -917,6 +988,7 @@ impl PersistenceRuntime {
                 context.faults.clone(),
             ),
         );
+        publisher.set_usage_emitter_slot(Arc::clone(&context.usage_emitter), require_usage_emitter);
         Some(Arc::new(
             ScribeStagingRuntime::new(stage, publisher, config)
                 .with_hot_sources(Arc::clone(&context.hot_sources))
@@ -960,7 +1032,6 @@ impl PersistenceRuntime {
     ) -> Arc<Self> {
         let (sender, receiver) = mpsc::channel::<Box<PersistenceJob>>(config.queue_items);
         register_idle_persistence_queue();
-        let output_scratch = config.output_scratch.clone();
         let reconciler = config.operator_pool.as_ref().map(|pool| {
             ScribePublicationReconciler::new(
                 pool.clone(),
@@ -974,12 +1045,17 @@ impl PersistenceRuntime {
         let recovery_memory = context.memory.clone();
         let failures = Arc::new(Mutex::new(Vec::new()));
         let receiver = Arc::new(tokio::sync::Mutex::new(receiver));
-        let staging = Self::build_staging(&context, config.operator_pool.as_ref(), config.workers);
+        let require_usage_emitter = config.require_usage_emitter;
+        let staging = Self::build_staging(
+            &context,
+            config.operator_pool.as_ref(),
+            config.workers,
+            require_usage_emitter,
+        );
         let worker = Arc::new(PersistenceWorker::new(
             config.operator_pool,
             Arc::clone(&failures),
             context,
-            output_scratch,
             (staging, config.workers),
         ));
         let runtime_state = Arc::new(Self {
@@ -994,6 +1070,7 @@ impl PersistenceRuntime {
             recovery_operator: Some(recovery_operator),
             recovery_memory: Some(recovery_memory),
             worker: Some(Arc::clone(&worker)),
+            require_usage_emitter,
         });
         let mut tasks = Vec::with_capacity(config.workers);
         for _ in 0..config.workers {
@@ -1021,6 +1098,20 @@ impl PersistenceRuntime {
             }
         }
         runtime_state
+    }
+
+    /// Whether retiring metered staged claims requires a bound usage emitter.
+    pub(crate) const fn requires_usage_emitter(&self) -> bool {
+        self.require_usage_emitter
+    }
+
+    /// Earliest accepted usage hour among unretired staged members, if any.
+    pub(crate) fn oldest_unemitted_usage_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.staging.as_ref())
+            .and_then(|staging| staging.backlog(None).ok())
+            .and_then(|backlog| backlog.oldest_unemitted_usage_at)
     }
 
     /// Try to enqueue a job without waiting in the shard owner.
@@ -1114,6 +1205,14 @@ impl PersistenceRuntime {
             sender.take();
         }
         self.drained.notify_waiters();
+    }
+
+    /// The pod's staging runtime, or `None` when this runtime has no worker
+    /// or was provisioned without staging.
+    pub(crate) fn staging_runtime(&self) -> Option<Arc<ScribeStagingRuntime>> {
+        self.worker
+            .as_ref()
+            .and_then(|worker| worker.staging.clone())
     }
 
     /// Waits for queued persistence jobs after [`Self::close`] has run.
@@ -1314,7 +1413,9 @@ impl PersistenceRuntime {
     ///
     /// Runs before admission opens, so the members that survived the previous
     /// process are owned again before any new one is staged over them. A pod
-    /// without staging restores nothing and reports zero.
+    /// without staging restores nothing and reports zero. It runs after
+    /// [`Self::recover_staged_publications`], whose `reconciled` publications
+    /// settle the direct claims they belong to.
     ///
     /// # Errors
     ///
@@ -1322,7 +1423,10 @@ impl PersistenceRuntime {
     /// control pool to re-resolve write recipes with, and propagates the
     /// staged namespace's fail-closed recovery refusals unchanged. Startup
     /// stops rather than opening admission over evidence it cannot vouch for.
-    pub(crate) async fn restore_staging(&self) -> Result<usize, ScribeError> {
+    pub(crate) async fn restore_staging(
+        &self,
+        reconciled: &HashSet<String>,
+    ) -> Result<usize, ScribeError> {
         let Some(worker) = &self.worker else {
             return Ok(0);
         };
@@ -1335,16 +1439,17 @@ impl PersistenceRuntime {
             .ok_or_else(|| ScribeError::Internal {
                 detail: "Scribe staged recovery has no control pool for write recipes".to_owned(),
             })?;
-        staging.restore(pool).await
+        staging.restore(pool, reconciled).await
     }
 
-    /// Reconciles durable staged publications before WAL replay opens readiness.
+    /// Reconciles durable staged publications before WAL replay opens readiness
+    /// and returns the identity of every publication it committed.
     ///
     /// # Errors
     ///
     /// Returns an internal error when runtime recovery dependencies are absent
     /// or any manifest/upload/fenced publication/cleanup step fails closed.
-    pub(crate) async fn recover_staged_publications(&self) -> Result<usize, ScribeError> {
+    pub(crate) async fn recover_staged_publications(&self) -> Result<HashSet<String>, ScribeError> {
         let wal = self
             .recovery_wal
             .as_ref()
@@ -1488,8 +1593,6 @@ struct PersistenceWorker {
     memory: ScribeResources,
     /// Optional local wake-up publisher used after confirmed file-list commits.
     staging_file_publisher: Option<StagingFilePublisher>,
-    /// Generation-owned scratch authority required before writer creation.
-    output_scratch: Option<Arc<ScratchVolume>>,
     /// Test-only fault points for deterministic persistence-path coverage.
     #[cfg(any(test, feature = "test-support"))]
     faults: PersistenceFaults,
@@ -1501,12 +1604,17 @@ struct PersistenceWorker {
     staging: Option<Arc<ScribeStagingRuntime>>,
 }
 
-/// Separate Scribe mover that uploads finalized stages but owns no catalog decision.
+/// Scribe publication owner for streamed objects, their manifests, and restart recovery.
+///
+/// It owns no catalog decision: the fenced reconciler commits, and this owner
+/// only records what an attempt uploaded and settles it at restart.
 pub struct ScribeStageMover {
-    /// Durable local namespace that owns election and crash-recovery manifests.
+    /// Durable local namespace holding publication manifests.
     staging: ScribeStaging,
-    /// Shared bounded uploader that converges deterministic remote content.
+    /// Read-back verifier for objects a committed publication names.
     uploader: BifrostParquetUploader,
+    /// Store final objects stream into.
+    objects: Arc<dyn ObjectStore>,
 }
 
 impl ScribeStageMover {
@@ -1515,266 +1623,227 @@ impl ScribeStageMover {
     pub fn new(wal_root: &Path, operator: Arc<dyn ObjectStore>) -> Self {
         Self {
             staging: ScribeStaging::new(wal_root),
-            uploader: BifrostParquetUploader::new(operator),
+            uploader: BifrostParquetUploader::new(Arc::clone(&operator)),
+            objects: operator,
         }
     }
 
-    /// Finalizes, elects, and verifies each artifact while retaining every local winner.
+    /// Returns the object storage final objects stream into, driven on the
+    /// current runtime.
     ///
-    /// Returns each elected local winner together with what the verifying
-    /// read-back observed about the remote object, so publication can check its
-    /// promotion evidence against the bytes that now exist rather than against
-    /// the bytes it intended to write.
+    /// # Panics
+    ///
+    /// Panics when called outside a Tokio runtime.
+    #[must_use]
+    pub(crate) fn remote_objects(&self) -> crate::scribe::parquet_writer::RemoteObjects {
+        crate::scribe::parquet_writer::RemoteObjects {
+            objects: Arc::clone(&self.objects),
+            runtime: Handle::current(),
+        }
+    }
+
+    /// Describes each streamed artifact as the object its upload confirmed.
+    ///
+    /// Streaming already completed every upload and checked its stored
+    /// length, so this reads nothing remote.
     ///
     /// # Errors
     ///
-    /// Returns an internal error for staging, manifest, identity, or upload failure.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may leave elected local stages, a publication manifest, or
-    /// verified remote objects. Those artifacts are intentionally retained so
-    /// startup recovery can converge the same deterministic publication.
-    pub(crate) async fn stage_and_upload_candidate(
-        &self,
-        object_base: &str,
+    /// Returns an internal error when an artifact was written locally rather
+    /// than streamed, or its identity or checksum is malformed.
+    pub(crate) fn streamed_objects(
         artifacts: &BoundedParquetArtifactSet,
-        chunk: &mut [u8],
-    ) -> Result<(Vec<StagedArtifactClaim>, Vec<VerifiedParquetObject>), ScribeError> {
-        let mut claims = Vec::with_capacity(artifacts.len());
-        let publication_identity = Self::publication_identity(object_base);
-        for artifact in artifacts {
-            let identity =
-                ParquetObjectIdentity::new(artifact.object_identity.clone()).map_err(|error| {
-                    ScribeError::Internal {
-                        detail: format!("invalid deterministic Scribe object identity: {error}"),
-                    }
-                })?;
-            let mut sha256 = [0_u8; 32];
-            hex::decode_to_slice(&artifact.checksum, &mut sha256).map_err(|error| {
-                ScribeError::Internal {
-                    detail: format!("invalid staged Parquet SHA-256: {error}"),
+    ) -> Result<Vec<VerifiedParquetObject>, ScribeError> {
+        artifacts
+            .iter()
+            .map(|artifact| {
+                if artifact.local_path.is_some() {
+                    return Err(ScribeError::Internal {
+                        detail: format!(
+                            "Scribe object {} was written locally, not streamed",
+                            artifact.object_identity
+                        ),
+                    });
                 }
-            })?;
-            let logical_identity = format!("{publication_identity}-artifact-{}", artifact.ordinal);
-            let election = self
-                .staging
-                .stage_and_elect(
-                    &logical_identity,
-                    &artifact.scratch_path,
-                    &identity,
-                    sha256,
-                    artifact.file_size,
-                    chunk,
-                )
-                .await?;
-            let claim = match election {
-                StageElection::Winner(claim) | StageElection::ExistingWinner(claim) => claim,
-            };
-            claims.push(claim);
-        }
-        let mut verified = Vec::with_capacity(claims.len());
-        for claim in &claims {
-            let identity =
-                ParquetObjectIdentity::new(claim.object_key.clone()).map_err(|error| {
+                let identity = ParquetObjectIdentity::new(artifact.object_identity.clone())
+                    .map_err(|error| ScribeError::Internal {
+                        detail: format!("invalid deterministic Scribe object identity: {error}"),
+                    })?;
+                let mut sha256 = [0_u8; 32];
+                hex::decode_to_slice(&artifact.checksum, &mut sha256).map_err(|error| {
                     ScribeError::Internal {
-                        detail: format!("invalid recovered Scribe object identity: {error}"),
+                        detail: format!("invalid streamed Parquet SHA-256: {error}"),
                     }
                 })?;
-            let object = self
-                .uploader
-                .upload_file_verified(
-                    &identity,
-                    &claim.staged_path,
-                    claim.sha256,
-                    claim.length,
-                    chunk,
-                    BifrostUploadRole::Scribe,
-                )
-                .await
-                .map_err(|error| ScribeError::Internal {
-                    detail: format!("verified staged upload failed: {error}"),
-                })?;
-            verified.push(object);
-        }
-        Ok((claims, verified))
+                Ok(VerifiedParquetObject {
+                    identity,
+                    sha256,
+                    length: artifact.file_size,
+                })
+            })
+            .collect()
     }
 
-    /// Persists one complete member manifest after every candidate converges.
+    /// Persists one complete publication manifest after every object uploaded.
     ///
     /// # Errors
     ///
-    /// Returns an internal error when the complete rows or durable stage
-    /// claims contradict their deterministic generation identity.
+    /// Returns an internal error when the rows contradict their identity or
+    /// the manifest cannot be made durable.
     pub(crate) async fn persist_publication(
         &self,
         object_base: &str,
         actor_stream: StreamIdentity,
         rows: &[file_list_writer::FileListArtifactInsert],
-        claims: &[StagedArtifactClaim],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> Result<(), ScribeError> {
         self.staging
             .persist_publication(
                 &Self::publication_identity(object_base),
                 actor_stream,
                 rows,
-                claims,
+                usage,
             )
             .await
     }
 
     /// Derives the stable local publication-manifest identity for one member.
-    fn publication_identity(object_base: &str) -> String {
+    pub(crate) fn publication_identity(object_base: &str) -> String {
         format!(
             "publication-{}",
             hex::encode(Sha256::digest(object_base.as_bytes()))
         )
     }
 
-    /// Removes finalized stages only after committed or already-identical publication.
+    /// Removes the publication manifest once its rows are committed.
     ///
     /// # Errors
     ///
-    /// Returns an internal error when exact local cleanup cannot be fsynced.
-    ///
-    /// # Cancellation
-    ///
-    /// Cancellation may clean only a prefix of the claims. Exact cleanup is
-    /// idempotent, and the publication manifest remains until every claim has
-    /// been processed.
-    pub(crate) async fn cleanup_published(
-        &self,
-        claims: &[StagedArtifactClaim],
-    ) -> Result<(), ScribeError> {
-        let publication_identity = claims
-            .first()
-            .and_then(|claim| {
-                claim
-                    .logical_identity
-                    .rsplit_once("-artifact-")
-                    .map(|value| value.0)
-            })
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "published Scribe claims lack generation identity".to_owned(),
-            })?;
-        for claim in claims {
-            self.staging.cleanup_published(claim).await?;
-        }
-        self.staging.cleanup_publication(publication_identity).await
+    /// Returns an internal error when the removal cannot be fsynced.
+    pub(crate) async fn cleanup_published(&self, object_base: &str) -> Result<(), ScribeError> {
+        self.staging
+            .cleanup_publication(&Self::publication_identity(object_base))
+            .await
     }
 
-    /// Reconciles all durable publication manifests before WAL replay/readiness.
+    /// Settles every durable publication manifest before WAL replay/readiness
+    /// and returns the identity of every publication it committed.
     ///
     /// # Errors
     ///
     /// Returns an internal error when manifest validation, remote verification,
-    /// fenced SQL convergence, or local post-publication cleanup fails.
+    /// fenced SQL convergence, or manifest cleanup fails.
     ///
     /// # Cancellation
     ///
-    /// Cancellation stops at the current publication. Already committed
-    /// publications remain valid and uncleaned manifests are retried on startup.
+    /// Cancellation stops at the current publication. Already settled
+    /// publications remain valid and the rest are retried on startup.
     async fn recover_publications(
         &self,
         reconciler: &ScribePublicationReconciler,
         memory: &ScribeResources,
-    ) -> Result<usize, ScribeError> {
-        // Namespace-wide orphan classification and winner completion belong
-        // only to startup recovery. Live workers perform per-identity election
-        // so they cannot race recovery against another active attempt.
+    ) -> Result<HashSet<String>, ScribeError> {
         let _transfer_owner = memory
             .try_reserve_maintenance(MemoryCategory::Persistence, PARQUET_TRANSFER_BUFFER_BYTES)?;
-        let mut recovered = 0_usize;
+        let mut recovered = HashSet::new();
         let mut chunk = vec![0_u8; PARQUET_TRANSFER_BUFFER_BYTES];
-        let _recovered_stages = self.staging.recover(&mut chunk).await?;
-        let publications = self.staging.recover_publications(&mut chunk).await?;
+        let publications = self.staging.recover_publications().await?;
         for publication in publications {
-            self.recover_publication(reconciler, publication, &mut chunk)
-                .await?;
-            recovered = recovered
-                .checked_add(1)
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "recovered Scribe publication count overflow".to_owned(),
-                })?;
+            let identity = publication.logical_identity.clone();
+            if self
+                .recover_publication(reconciler, publication, &mut chunk)
+                .await?
+            {
+                recovered.insert(identity);
+            }
         }
         Ok(recovered)
     }
 
-    /// Replays one validated durable publication in upload/catalog/cleanup order.
+    /// Settles one validated durable publication; returns whether it committed.
     ///
-    /// `vala.file_list` is read first, because a published key is never
-    /// uploaded again:
+    /// `vala.file_list` is read first:
     ///
-    /// - a committed set only has its objects read back, then the publication
-    ///   replays and cleans up;
-    /// - an absent set uploads each object, which writes only a missing or
-    ///   contradicting key, then publishes and cleans up;
-    /// - a partial or contradicting set fails closed with no upload and no
-    ///   cleanup, leaving the manifest for an operator.
+    /// - a committed set has its objects read back, then the identical
+    ///   publication replays and its manifest is removed;
+    /// - an absent set is discarded: its objects are unpublished, and the
+    ///   claim resumes from its staged runs or retained WAL, which stayed
+    ///   authoritative, and writes them again;
+    /// - a partial or contradicting set fails closed, leaving the manifest
+    ///   for an operator.
     ///
     /// # Errors
     ///
     /// Returns an internal error when the publication state cannot be read or
-    /// conflicts, object identity or verification fails, fenced SQL
-    /// publication is not known committed, or exact post-commit cleanup
-    /// cannot complete.
+    /// conflicts, a committed object fails verification, the replay is not
+    /// known committed, or the manifest cannot be removed.
     ///
     /// # Cancellation
     ///
-    /// Cancellation can occur after remote convergence or an ambiguous commit.
-    /// The durable publication manifest and staged files remain authoritative for
-    /// a later retry; cleanup begins only after a confirmed commit.
+    /// Cancellation leaves the manifest for the next startup attempt.
     async fn recover_publication(
         &self,
         reconciler: &ScribePublicationReconciler,
         publication: RecoveredPublication,
         chunk: &mut [u8],
-    ) -> Result<(), ScribeError> {
+    ) -> Result<bool, ScribeError> {
         tracing::debug!(
             source_stream = %publication.actor_stream,
             recovery_actor = %reconciler.actor_stream,
             publication = %publication.logical_identity,
-            "reconciling staged publication under the active replacement fence"
+            "settling a durable Scribe publication under the active replacement fence"
         );
-        let state = reconciler.publication_state(&publication.rows).await?;
-        if state == file_list_writer::ArtifactSetPublication::Conflict {
-            return Err(ScribeError::Internal {
+        match reconciler.publication_state(&publication.rows).await? {
+            file_list_writer::ArtifactSetPublication::Conflict => Err(ScribeError::Internal {
                 detail: "recovered Scribe publication contradicts the file list".to_owned(),
-            });
-        }
-        for claim in &publication.claims {
-            let identity =
-                ParquetObjectIdentity::new(claim.object_key.clone()).map_err(|error| {
-                    ScribeError::Internal {
-                        detail: format!("invalid recovered Scribe object identity: {error}"),
-                    }
-                })?;
-            let verified = if state == file_list_writer::ArtifactSetPublication::Committed {
-                self.uploader
-                    .verify_published(&identity, claim.sha256, claim.length, chunk)
-                    .await
-            } else {
-                self.uploader
-                    .upload_file_verified(
-                        &identity,
-                        &claim.staged_path,
-                        claim.sha256,
-                        claim.length,
-                        chunk,
-                        BifrostUploadRole::Scribe,
-                    )
-                    .await
-            };
-            verified.map_err(|error| ScribeError::Internal {
-                detail: format!("recovered staged upload failed: {error}"),
-            })?;
-        }
-        match reconciler.publish(&publication.rows).await {
-            ScribePublicationOutcome::Committed(_) => {
-                self.cleanup_published(&publication.claims).await
+            }),
+            file_list_writer::ArtifactSetPublication::Absent => {
+                self.staging
+                    .cleanup_publication(&publication.logical_identity)
+                    .await?;
+                Ok(false)
             }
-            ScribePublicationOutcome::KnownNotCommitted(error)
-            | ScribePublicationOutcome::UnknownCommitOutcome(error) => Err(error),
+            file_list_writer::ArtifactSetPublication::Committed => {
+                for row in &publication.rows {
+                    let identity =
+                        ParquetObjectIdentity::new(row.file_path.clone()).map_err(|error| {
+                            ScribeError::Internal {
+                                detail: format!(
+                                    "invalid recovered Scribe object identity: {error}"
+                                ),
+                            }
+                        })?;
+                    let mut sha256 = [0_u8; 32];
+                    hex::decode_to_slice(&row.file_checksum, &mut sha256).map_err(|error| {
+                        ScribeError::Internal {
+                            detail: format!("invalid recovered Scribe checksum: {error}"),
+                        }
+                    })?;
+                    let length =
+                        u64::try_from(row.file_size).map_err(|_| ScribeError::Internal {
+                            detail: "recovered Scribe object size is negative".to_owned(),
+                        })?;
+                    self.uploader
+                        .verify_published(&identity, sha256, length, chunk)
+                        .await
+                        .map_err(|error| ScribeError::Internal {
+                            detail: format!("recovered Scribe object failed verification: {error}"),
+                        })?;
+                }
+                match reconciler
+                    .publish(&publication.rows, publication.usage.as_ref())
+                    .await
+                {
+                    ScribePublicationOutcome::Committed(_) => {
+                        self.staging
+                            .cleanup_publication(&publication.logical_identity)
+                            .await?;
+                        Ok(true)
+                    }
+                    ScribePublicationOutcome::KnownNotCommitted(error)
+                    | ScribePublicationOutcome::UnknownCommitOutcome(error) => Err(error),
+                }
+            }
         }
     }
 }
@@ -1944,13 +2013,15 @@ impl ScribePublicationReconciler {
             .map_err(ScribeError::from)
     }
 
-    /// Attempts or reconciles one exact full-set publication.
+    /// Attempts or reconciles one exact full-set publication and its usage
+    /// contribution.
     ///
     /// Any error is conservatively unknown because the SQL owner crosses the
     /// COMMIT boundary internally; callers retain objects and WAL authority.
     pub(crate) async fn publish(
         &self,
         rows: &[file_list_writer::FileListArtifactInsert],
+        usage: Option<&crate::usage::UsageSummary>,
     ) -> ScribePublicationOutcome {
         #[cfg(any(test, feature = "test-support"))]
         let publication_barrier = self.faults.take_publication_barrier(rows);
@@ -1962,6 +2033,7 @@ impl ScribePublicationReconciler {
             &self.operator_pool,
             self.actor_stream,
             rows,
+            usage,
         )
         .await
         {
@@ -2011,7 +2083,6 @@ impl PersistenceWorker {
         operator_pool: Option<OperatorPool>,
         failures: Arc<Mutex<Vec<String>>>,
         context: PersistenceRuntimeContext,
-        output_scratch: Option<Arc<ScratchVolume>>,
         (staging, claim_budget): (Option<Arc<ScribeStagingRuntime>>, usize),
     ) -> Self {
         let claim_budget = claim_budget.max(1);
@@ -2030,7 +2101,6 @@ impl PersistenceWorker {
             claim_budget,
             memory: context.memory,
             staging_file_publisher: context.staging_file_publisher,
-            output_scratch,
             #[cfg(any(test, feature = "test-support"))]
             faults: context.faults,
             staging,
@@ -2108,20 +2178,18 @@ impl PersistenceWorker {
             .ok()
             .and_then(|mut identity| identity.take());
         let completion = match result {
-            Ok(member) => PersistenceCompletion {
+            Ok(evidence) => PersistenceCompletion {
                 generation_id: generation.generation_id,
-                staged: Some(member),
+                durable: Some(evidence),
                 wal_segments: generation.wal_segments.clone(),
-                wal: generation.wal.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
                 error: None,
             },
             Err(error) => PersistenceCompletion {
                 generation_id: generation.generation_id,
-                staged: None,
+                durable: None,
                 wal_segments: generation.wal_segments.clone(),
-                wal: generation.wal.clone(),
                 arrow_bytes: generation.arrow_bytes,
                 replay_identity,
                 error: Some(error.to_string()),
@@ -2142,7 +2210,7 @@ impl PersistenceWorker {
         generation: &Arc<ImmutableGeneration>,
         job: &PersistenceJob,
         order: StagingOrder,
-    ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
+    ) -> Result<DurableEvidence, ScribeError> {
         self.persist_once(generation, &job.binding, order).await
     }
 
@@ -2204,9 +2272,11 @@ impl PersistenceWorker {
         tracing::debug!(generation_id, "persistence job finished");
     }
 
-    /// Stages one generation durably and returns the member it became.
+    /// Makes one generation durable and returns what now holds its rows.
     ///
-    /// The ordering is the durable contract. The generation's rows are sorted,
+    /// A generation whose Arrow bytes reach the staging target publishes as
+    /// its own direct claim (see [`Self::publish_direct`]); every other one is
+    /// staged as a member. The ordering is the durable contract. The generation's rows are sorted,
     /// encoded, fsynced and preflighted onto the staging volume, the staged
     /// record that makes them a query source is published — which is what
     /// allows the WAL behind those rows to be retired, because the record's
@@ -2239,18 +2309,159 @@ impl PersistenceWorker {
         generation: &Arc<ImmutableGeneration>,
         binding: &TenantTableBinding,
         order: StagingOrder,
-    ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
+    ) -> Result<DurableEvidence, ScribeError> {
         let generation_id = generation.generation_id.0;
         let frozen = generation.frozen_snapshot();
-        let staged = self
-            .stage_member(generation, binding, &frozen, order.predecessor)
-            .await;
-        let member = staged?;
+        let staging = self.staging()?;
+        let evidence = if staging.publishes_directly(&frozen) {
+            self.publish_direct(&staging, generation, binding, &frozen, order.predecessor)
+                .await?;
+            DurableEvidence::Published
+        } else {
+            DurableEvidence::Staged(
+                self.stage_member(generation, binding, &frozen, order.predecessor)
+                    .await?,
+            )
+        };
         if let Some(successor) = order.successor {
             let _ = successor.send(());
         }
-        tracing::debug!(generation_id, "generation is durable on the staging volume");
-        Ok(member)
+        tracing::debug!(generation_id, "generation is durable");
+        Ok(evidence)
+    }
+
+    /// Resolves the registered write recipe one frozen generation encodes
+    /// under.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the operator capability is absent or the
+    /// recipe cannot be resolved.
+    async fn resolve_recipe(
+        &self,
+        generation: &ImmutableGeneration,
+        binding: &TenantTableBinding,
+        frozen: &FrozenMemtable,
+    ) -> Result<crate::scribe::write_recipe::WriteRecipe, ScribeError> {
+        let recipe_started = std::time::Instant::now();
+        let recipe = crate::scribe::write_recipe::resolve_write_recipe(
+            self.operator_pool
+                .as_ref()
+                .ok_or_else(|| ScribeError::Internal {
+                    detail: "writer-v2 staging requires the operator control capability".to_owned(),
+                })?,
+            self.catalog.as_deref(),
+            binding,
+            &generation.seal_key,
+            &frozen.schema,
+        )
+        .await?;
+        record_persist_stage("resolve_recipe", recipe_started);
+        Ok(recipe)
+    }
+
+    /// Publishes one target-size generation as its own claim, without a run.
+    ///
+    /// The claim record is formed before anything is encoded, so a crash at
+    /// any later point leaves a floor that keeps recovery from folding a later
+    /// generation of the shard past rows only the WAL holds. The generation is
+    /// encoded into claim scratch and, once `predecessor` has made the
+    /// previous generation of the seal key durable, uploaded and committed
+    /// through the same fenced publication a merged claim uses; the claim's
+    /// WAL range is folded only after the commit is recorded. Until then the
+    /// generation stays pending, its Arrow copy serves its rows, and its WAL
+    /// is retained.
+    ///
+    /// A commit whose response was lost but which reconciled as committed is
+    /// complete: the generation is durable and its caller is told so, with a
+    /// warning, rather than retrying a publication that already landed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScribeError`] when the recipe, record, scratch, encode,
+    /// predecessor, transfer buffer, or fenced publication fails. The claim's
+    /// record survives a failure, and a retry of the generation re-forms the
+    /// same claim, so an uncertain publication is reconciled rather than
+    /// published as a new claim.
+    async fn publish_direct(
+        &self,
+        staging: &Arc<ScribeStagingRuntime>,
+        generation: &ImmutableGeneration,
+        binding: &TenantTableBinding,
+        frozen: &FrozenMemtable,
+        predecessor: Option<oneshot::Receiver<()>>,
+    ) -> Result<(), ScribeError> {
+        let recipe = self.resolve_recipe(generation, binding, frozen).await?;
+        let context = crate::scribe::staging_runtime::ClaimContext {
+            schema: Arc::clone(&frozen.schema),
+            layout: (*recipe.layout).clone(),
+            sort_order_id: recipe.sort_order_id,
+            binding: binding.clone(),
+        };
+        let direct = staging.direct_claim(
+            &crate::scribe::member_stager::StageMemberRequest {
+                frozen,
+                binding,
+                layout: &recipe.layout,
+                origin: staged_origin(generation)?,
+                memory: self.memory.clone(),
+                ready_at: chrono::Utc::now(),
+            },
+            context,
+        )?;
+        if staging.form_direct(&direct).await? {
+            return staging.finish_direct(&direct).await;
+        }
+        let claim = direct.claim();
+        tracing::debug!(claim = %claim.id(), stage = "encode_direct", "persist stage start");
+        let encode_started = std::time::Instant::now();
+        let encoded = self
+            .persistence_cpu
+            .submit(ScribePersistenceCpuOp::EncodeDirect(Box::new(
+                crate::scribe::execution_lanes::EncodeDirectOp {
+                    frozen: Box::new(frozen.clone()),
+                    direct: Box::new(direct.clone()),
+                    remote: staging.remote_objects(),
+                    memory: self.memory.clone(),
+                    staging: Arc::clone(staging),
+                },
+            )))
+            .await;
+        let artifacts = match encoded? {
+            ScribePersistenceCpuResult::DirectEncoded(artifacts) => *artifacts,
+            _ => {
+                return Err(ScribeError::Internal {
+                    detail: "persistence lane returned the wrong direct encode result".to_owned(),
+                });
+            }
+        };
+        record_persist_stage("encode", encode_started);
+        let published = async {
+            if let Some(predecessor) = predecessor {
+                let wait_started = std::time::Instant::now();
+                predecessor.await.map_err(|_| ScribeError::Internal {
+                    detail: "the previous generation of this seal key failed to stage".to_owned(),
+                })?;
+                record_persist_stage("predecessor_wait", wait_started);
+            }
+            staging
+                .publish_direct(&direct, &artifacts, self.actor_stream)
+                .await
+        }
+        .await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.faults.note_claim_published(&claim.key().table().name);
+        self.publish_staging_hint(claim.key());
+        if let Some(detail) = published.unacknowledged {
+            tracing::warn!(
+                operation = "scribe_direct_publication",
+                outcome = "reconciled",
+                claim = %claim.id(),
+                detail = %detail,
+                "Scribe direct publication lost its commit response and reconciled as committed"
+            );
+        }
+        Ok(())
     }
 
     /// Encodes and registers one frozen generation as a durable staged member.
@@ -2272,26 +2483,17 @@ impl PersistenceWorker {
         predecessor: Option<oneshot::Receiver<()>>,
     ) -> Result<crate::scribe::assembly::StagedMemberId, ScribeError> {
         let staging = self.staging()?;
-        let recipe_started = std::time::Instant::now();
-        let recipe = crate::scribe::write_recipe::resolve_write_recipe(
-            self.operator_pool
-                .as_ref()
-                .ok_or_else(|| ScribeError::Internal {
-                    detail: "writer-v2 staging requires the operator control capability".to_owned(),
-                })?,
-            self.catalog.as_deref(),
-            binding,
-            &generation.seal_key,
-            &frozen.schema,
-        )
-        .await?;
-        record_persist_stage("resolve_recipe", recipe_started);
+        let recipe = self.resolve_recipe(generation, binding, frozen).await?;
         tracing::debug!(
             generation_id = generation.generation_id.0,
             stage = "stage_member",
             "persist stage start"
         );
         let staged_started = std::time::Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        self.faults
+            .pass_stage_hold(&generation.seal_key.table.name)
+            .await;
         #[cfg(any(test, feature = "test-support"))]
         let _encode_guard = self.faults.begin_encode().await;
         let staged = match self
@@ -2301,21 +2503,7 @@ impl PersistenceWorker {
                     frozen: Box::new(frozen.clone()),
                     binding: binding.clone(),
                     recipe,
-                    origin: crate::scribe::member_stager::StagedMemberOrigin {
-                        node_id: generation.stream.node_id,
-                        writer_epoch: generation.stream.writer_epoch,
-                        shard: u16::try_from(generation.shard_id).map_err(|_| {
-                            ScribeError::Internal {
-                                detail: "shard lane identity exceeds the staged member width"
-                                    .to_owned(),
-                            }
-                        })?,
-                        generation: generation.generation_id.0,
-                        wal: crate::scribe::hot_stage::StagedLsnRange {
-                            min: generation.wal_lsn_min.as_u64(),
-                            max: generation.wal_lsn_max.as_u64(),
-                        },
-                    },
+                    origin: staged_origin(generation)?,
                     memory: self.memory.clone(),
                     staging: Arc::clone(&staging),
                 },
@@ -2324,6 +2512,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::MemberStaged(staged) => *staged,
             ScribePersistenceCpuResult::ClaimAssembled(_)
+            | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
                     detail: "persistence lane returned the wrong staging result".to_owned(),
@@ -2335,13 +2524,16 @@ impl PersistenceWorker {
         let member = staged.member();
         if let Some(predecessor) = predecessor {
             let wait_started = std::time::Instant::now();
+            #[cfg(any(test, feature = "test-support"))]
+            self.faults
+                .note_predecessor_wait(&generation.seal_key.table.name);
             predecessor.await.map_err(|_| ScribeError::Internal {
                 detail: "the previous generation of this seal key failed to stage".to_owned(),
             })?;
             record_persist_stage("predecessor_wait", wait_started);
         }
         let register_started = std::time::Instant::now();
-        staging.register_member(staged, chrono::Utc::now()).await?;
+        staging.register_member(staged).await?;
         record_persist_stage("register_member", register_started);
         Ok(member)
     }
@@ -2430,25 +2622,34 @@ impl PersistenceWorker {
         let mut in_flight = futures_util::stream::FuturesUnordered::new();
         let mut published = 0_usize;
         let mut failure = None;
+        let mut retried_once = false;
+        let mut take_failed = false;
         loop {
             // Registered before any claim is asked for, so a drive that ends
             // while this pass runs still wakes a waiting publisher.
             let mut released = std::pin::pin!(staging.claim_released());
             let mut exhausted = None;
-            if failure.is_none() {
+            if !retried_once {
+                retried_once = true;
                 match staging.retryable_claims() {
                     Ok(claims) => {
                         in_flight.extend(claims.into_iter().map(|claim| drive(claim, true)));
                     }
-                    Err(error) => failure = Some(error),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
-            while failure.is_none() && exhausted.is_none() && in_flight.len() < self.claim_budget {
+            while !take_failed && exhausted.is_none() && in_flight.len() < self.claim_budget {
                 match next() {
                     Ok(Some(claim)) => in_flight.push(drive(claim, false)),
                     Ok(None) => break,
                     Err(ClaimTakeError::BudgetExhausted { budget }) => exhausted = Some(budget),
-                    Err(ClaimTakeError::Failed(error)) => failure = Some(error),
+                    Err(ClaimTakeError::Failed(error)) => {
+                        failure.get_or_insert(error);
+                        take_failed = true;
+                    }
                 }
             }
             if in_flight.is_empty() {
@@ -2614,56 +2815,23 @@ impl PersistenceWorker {
     /// # Errors
     ///
     /// Returns [`ScribeError`] when the claim's runs no longer match their
-    /// records, when output scratch cannot be created, when a merged batch or
-    /// the upload chunk cannot be charged to the shared root, when the lane returns the wrong result, or when the fenced publication is
-    /// refused or uncertain.
+    /// records, when a merged batch or upload part buffers cannot be charged to
+    /// the shared root, when an object upload fails, when the lane returns the
+    /// wrong result, or when the fenced publication is refused or uncertain.
     async fn publish_claim(
         &self,
         staging: &Arc<ScribeStagingRuntime>,
         claim: &DrivenClaim,
     ) -> Result<(), ScribeError> {
         let runs = staging.gather(claim).await?;
-        let scratch = self
-            .output_scratch
-            .as_ref()
-            .ok_or_else(|| ScribeError::Internal {
-                detail: "Scribe output scratch is unavailable before claim assembly".to_owned(),
-            })?
-            .create_scribe_claim(&claim.key().node_id().to_string(), &claim.id().to_string())
-            .map_err(|error| ScribeError::Internal {
-                detail: format!("Scribe claim scratch creation failed: {error}"),
-            })?;
         #[cfg(any(test, feature = "test-support"))]
         self.faults.pass_object_write_hold().await;
         #[cfg(any(test, feature = "test-support"))]
         let _object_write_guard = self.faults.begin_object_write().await;
-        let mut assembled = match self
-            .assemble_claim_output(staging, claim, &runs, scratch.path())
-            .await
-        {
-            Ok(assembled) => assembled,
-            Err(error) => {
-                // Assembly never reached the fenced publication, so nothing this
-                // claim produced can be authoritative. Remove the scratch
-                // directory now, on a blocking boundary, rather than leaving it
-                // for restart reconciliation.
-                discard_claim_scratch(scratch).await;
-                return Err(error);
-            }
-        };
-        assembled.artifacts.attach_scratch(scratch)?;
-        // The upload's one transfer chunk is the only buffer publication owns.
-        let transfer = self
-            .memory
-            .try_reserve_maintenance(MemoryCategory::Persistence, PARQUET_TRANSFER_BUFFER_BYTES);
-        let published = match transfer {
-            Ok(_transfer) => {
-                staging
-                    .publish(claim, &runs, &assembled, self.actor_stream)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
+        let assembled = self.assemble_claim_output(staging, claim, &runs).await?;
+        let published = staging
+            .publish(claim, &runs, &assembled, self.actor_stream)
+            .await;
         if let Err(error) = &published {
             tracing::warn!(
                 operation = "scribe_claim_publication",
@@ -2676,12 +2844,6 @@ impl PersistenceWorker {
                 "Scribe claim publication was refused; its members stay staged"
             );
         }
-        // The scratch is disposable once the candidate has been uploaded: the
-        // object and its publication manifest are the recovery evidence, and the
-        // success path deletes the scratch immediately after the commit anyway.
-        // Cleaning it on both terminals keeps a refused publication retryable
-        // instead of poisoning volume health through the artifact set's drop.
-        assembled.artifacts.cleanup().await?;
         let published = published?;
         #[cfg(any(test, feature = "test-support"))]
         self.faults.note_claim_published(&claim.key().table().name);
@@ -2697,11 +2859,7 @@ impl PersistenceWorker {
         Ok(())
     }
 
-    /// Merges one claim's gathered runs into sealed artifacts under `scratch_dir`.
-    ///
-    /// Split out of [`Self::publish_claim`] so every pre-publication failure
-    /// surfaces as one error value whose caller still owns the claim scratch and
-    /// can clean it explicitly.
+    /// Merges one claim's gathered runs into objects streamed to object storage.
     ///
     /// # Errors
     ///
@@ -2713,7 +2871,6 @@ impl PersistenceWorker {
         staging: &Arc<ScribeStagingRuntime>,
         claim: &StagingClaim,
         runs: &ClaimRuns,
-        scratch_dir: &Path,
     ) -> Result<AssembledClaim, ScribeError> {
         #[cfg(any(test, feature = "test-support"))]
         if self.fail_before_sql_commit() {
@@ -2735,7 +2892,7 @@ impl PersistenceWorker {
                 crate::scribe::execution_lanes::AssembleClaimOp {
                     claim: Box::new(claim.clone()),
                     runs: Box::new(runs.clone()),
-                    scratch_dir: scratch_dir.to_path_buf(),
+                    remote: staging.remote_objects(),
                     memory: self.memory.clone(),
                     staging: Arc::clone(staging),
                 },
@@ -2744,6 +2901,7 @@ impl PersistenceWorker {
         {
             ScribePersistenceCpuResult::ClaimAssembled(assembled) => *assembled,
             ScribePersistenceCpuResult::MemberStaged(_)
+            | ScribePersistenceCpuResult::DirectEncoded(_)
             | ScribePersistenceCpuResult::ReplayRestored(_) => {
                 return Err(ScribeError::Internal {
                     detail: "persistence lane returned the wrong assembly result".to_owned(),
@@ -2859,6 +3017,7 @@ mod tests {
             recovery_operator: None,
             recovery_memory: None,
             worker: None,
+            require_usage_emitter: false,
         }
     }
 
@@ -3122,12 +3281,10 @@ mod tests {
                 .compose_roles()
                 .expect("test role resources");
             let memory = roles.scribe().expect("test Scribe resources");
-            let output_scratch = memory.output_scratch().expect("test Scribe output scratch");
             let hot_sources = Arc::new(crate::scribe::hot_source::ScribeHotSourceRegistry::new());
             let runtime = PersistenceRuntime::start(
                 ScribePersistenceConfig::new(Arc::new(database.vala_postgres().clone()), 1, 1)
-                    .with_operator_pool(database.operator_pool().clone())
-                    .with_output_scratch(output_scratch),
+                    .with_operator_pool(database.operator_pool().clone()),
                 PersistenceRuntimeContext {
                     operator: Arc::new(object_store::memory::InMemory::new()),
                     wal: Arc::clone(&wal),
@@ -3138,6 +3295,7 @@ mod tests {
                     geometry: crate::scribe::geometry::ScribeGeometry::default(),
                     hot_sources: Arc::clone(&hot_sources),
                     catalog: None,
+                    usage_emitter: Arc::new(std::sync::RwLock::new(None)),
                     faults: PersistenceFaults::default(),
                 },
                 &Handle::current(),
@@ -3205,6 +3363,8 @@ mod tests {
                 opened_at: std::time::Instant::now(),
                 closed_at: std::time::Instant::now(),
                 shard_id: 0,
+                usage: None,
+                oldest_usage_at_micros: None,
             })
         }
 
@@ -3224,6 +3384,7 @@ mod tests {
                     false,
                 ),
                 arrow::datatypes::Field::new("value", arrow::datatypes::DataType::Int64, false),
+                crate::tables::fields::ts_us_utc(wyrd_spec::vala::WYRD_INGESTED_AT, false),
             ]))
         }
 
@@ -3293,6 +3454,12 @@ mod tests {
                             .with_timezone("+00:00"),
                         ),
                         Arc::new(arrow::array::Int64Array::from(vec![1_i64])),
+                        Arc::new(
+                            arrow::array::TimestampMicrosecondArray::from(vec![
+                                1_767_225_600_000_000_i64,
+                            ])
+                            .with_timezone("+00:00"),
+                        ),
                     ],
                 )
                 .expect("valid persistence fixture batch"),
@@ -3507,7 +3674,9 @@ mod tests {
         database: wyrd_dev_fixtures::pg::PgFixture,
         /// WAL root whose staged namespace holds the publication manifests.
         wal_root: tempfile::TempDir,
-        /// Startup-recovery mover over the WAL root and an in-memory store.
+        /// Store the published objects live in.
+        objects: Arc<object_store::memory::InMemory>,
+        /// Startup-recovery mover over the WAL root and `objects`.
         mover: ScribeStageMover,
         /// Fenced reconciler publishing as `actor`.
         reconciler: ScribePublicationReconciler,
@@ -3541,10 +3710,8 @@ mod tests {
             .await
             .expect("register Scribe publication fence");
             let wal_root = tempfile::tempdir().expect("WAL root");
-            let mover = ScribeStageMover::new(
-                wal_root.path(),
-                Arc::new(object_store::memory::InMemory::new()),
-            );
+            let objects = Arc::new(object_store::memory::InMemory::new());
+            let mover = ScribeStageMover::new(wal_root.path(), objects.clone());
             let reconciler = ScribePublicationReconciler::new(
                 database.operator_pool().clone(),
                 actor,
@@ -3553,6 +3720,7 @@ mod tests {
             Self {
                 database,
                 wal_root,
+                objects,
                 mover,
                 reconciler,
                 memory: ScribeResources::for_test(),
@@ -3560,39 +3728,31 @@ mod tests {
             }
         }
 
-        /// Stages one artifact holding `content` and durably records the
+        /// Uploads one object holding `content` and durably records the
         /// one-row publication covering WAL LSNs `lsn`, as a process that
-        /// crashed before post-commit cleanup leaves it.
+        /// crashed after streaming and before post-commit cleanup leaves it.
+        /// Returns the publication's rows.
         ///
         /// # Panics
         ///
-        /// Panics when the source file, stage election, or manifest cannot be
-        /// written.
-        async fn persist(&self, generation: &str, content: &[u8], lsn: (i64, i64)) {
-            let source = self.wal_root.path().join(format!("{generation}.parquet"));
-            tokio::fs::write(&source, content)
-                .await
-                .expect("source write");
+        /// Panics when the object or manifest cannot be written.
+        async fn persist(
+            &self,
+            generation: &str,
+            content: &[u8],
+            lsn: (i64, i64),
+        ) -> Vec<file_list_writer::FileListArtifactInsert> {
             let object_key = format!("tenant/table/{generation}.parquet");
-            let identity = ParquetObjectIdentity::new(object_key.clone()).expect("object key");
+            object_store::ObjectStoreExt::put(
+                self.objects.as_ref(),
+                &object_store::path::Path::from(object_key.as_str()),
+                content.to_vec().into(),
+            )
+            .await
+            .expect("object upload");
             let digest: [u8; 32] = Sha256::digest(content).into();
             let length = u64::try_from(content.len()).expect("fixture length");
             let staging = crate::scribe::staging::ScribeStaging::new(self.wal_root.path());
-            let claim = match staging
-                .stage_and_elect(
-                    &format!("{generation}-artifact-0"),
-                    &source,
-                    &identity,
-                    digest,
-                    length,
-                    &mut [0_u8; 8],
-                )
-                .await
-                .expect("stage election")
-            {
-                crate::scribe::staging::StageElection::Winner(claim)
-                | crate::scribe::staging::StageElection::ExistingWinner(claim) => claim,
-            };
             let tenant = self.database.data_tenant_id();
             // Whole seconds survive the Postgres round trip exactly, so the
             // committed row reads back identical to the replayed one.
@@ -3629,9 +3789,22 @@ mod tests {
                 ),
             }];
             staging
-                .persist_publication(generation, self.actor, &rows, &[claim])
+                .persist_publication(generation, self.actor, &rows, None)
                 .await
                 .expect("publication manifest");
+            rows
+        }
+
+        /// Commits `rows` through the fenced reconciler, as the live path does.
+        ///
+        /// # Panics
+        ///
+        /// Panics when the publication does not commit.
+        async fn commit(&self, rows: &[file_list_writer::FileListArtifactInsert]) {
+            assert!(matches!(
+                self.reconciler.publish(rows, None).await,
+                ScribePublicationOutcome::Committed(_)
+            ));
         }
 
         /// Runs startup publication recovery exactly as the runtime does.
@@ -3643,6 +3816,7 @@ mod tests {
             self.mover
                 .recover_publications(&self.reconciler, &self.memory)
                 .await
+                .map(|recovered| recovered.len())
         }
 
         /// Reads the actor node's `bifrost.traces.spans` revision row, if any.
@@ -3674,29 +3848,40 @@ mod tests {
         }
     }
 
-    /// A publication committed before revision tracking finishes startup
-    /// recovery at logical revision 0, and later publications still advance.
+    /// Startup recovery discards an uncommitted publication and replays a
+    /// committed one, including one committed before revision tracking.
     ///
-    /// The first recovery commits the set fresh. Deleting its revision row then
-    /// leaves exactly what the revision migration leaves for an earlier
-    /// commit: matching `vala.file_list` rows and no revision row. Re-staging
-    /// the same manifest is the publication a pre-upgrade process committed
-    /// and crashed before cleaning up. Its exact replay must settle and clean
-    /// up without a revision; the next fresh publication then takes revision
-    /// 1, and replaying that one keeps 1.
+    /// An uncommitted manifest is discarded without touching the file list:
+    /// its claim's staged runs or WAL stay authoritative and publish again.
+    /// A committed set whose revision row is then deleted is exactly what the
+    /// revision migration leaves for an earlier commit: its replay settles and
+    /// cleans up without inventing a revision; the next fresh publication takes
+    /// revision 1, and replaying that one keeps 1.
     ///
     /// # Panics
     ///
-    /// Panics if the pre-revision replay keeps recovery failing, any replay
-    /// duplicates rows or invents a revision, cleanup leaves a manifest, or a
-    /// fresh publication does not advance the revision.
+    /// Panics if an uncommitted manifest publishes or survives, the
+    /// pre-revision replay keeps recovery failing, any replay duplicates rows
+    /// or invents a revision, cleanup leaves a manifest, or a fresh
+    /// publication does not advance the revision.
     #[tokio::test(flavor = "current_thread")]
     async fn a_publication_committed_before_revision_tracking_recovers_at_revision_zero() {
         let fixture = PublicationRecoveryFixture::start().await;
         fixture
+            .persist("generation-0", b"uncommitted set", (1, 2))
+            .await;
+        assert_eq!(fixture.recover().await.expect("discard recovery"), 0);
+        assert_eq!(
+            fixture.file_rows().await,
+            0,
+            "a discarded set publishes nothing"
+        );
+        assert_eq!(fixture.recover().await.expect("discarded manifest"), 0);
+
+        let rows = fixture
             .persist("generation-1", b"pre-revision set", (1, 2))
             .await;
-        assert_eq!(fixture.recover().await.expect("fresh recovery"), 1);
+        fixture.commit(&rows).await;
         assert_eq!(fixture.revision().await, Some(1));
         sqlx::query("DELETE FROM vala.bifrost_table_publication_revisions WHERE node_id=$1")
             .bind(fixture.actor.node_id.as_uuid())
@@ -3704,9 +3889,6 @@ mod tests {
             .await
             .expect("model the pre-revision committed state");
 
-        fixture
-            .persist("generation-1", b"pre-revision set", (1, 2))
-            .await;
         assert_eq!(
             fixture
                 .recover()
@@ -3722,14 +3904,11 @@ mod tests {
         );
         assert_eq!(fixture.recover().await.expect("cleaned recovery"), 0);
 
-        fixture
+        let rows = fixture
             .persist("generation-2", b"post-revision set", (3, 4))
             .await;
-        assert_eq!(fixture.recover().await.expect("fresh publication"), 1);
+        fixture.commit(&rows).await;
         assert_eq!(fixture.revision().await, Some(1));
-        fixture
-            .persist("generation-2", b"post-revision set", (3, 4))
-            .await;
         assert_eq!(fixture.recover().await.expect("exact replay"), 1);
         assert_eq!(fixture.file_rows().await, 2);
         assert_eq!(

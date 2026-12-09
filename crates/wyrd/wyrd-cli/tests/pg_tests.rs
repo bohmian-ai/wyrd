@@ -397,10 +397,14 @@ impl LocalDev {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("browser client")
-            .post(format!("{origin}/t/local/login?/password"))
+            .post(format!("{origin}/t/local/login"))
             .header("origin", &origin)
             .header("accept", "text/html")
-            .form(&[("username", "admin"), ("password", password)])
+            .form(&[
+                ("intent", "password"),
+                ("username", "admin"),
+                ("password", password),
+            ])
             .send()
             .await
             .expect("password sign-in");

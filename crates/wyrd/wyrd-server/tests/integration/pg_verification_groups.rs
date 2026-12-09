@@ -231,6 +231,7 @@ impl Support {
             VerifierExecutionQueue::default(),
             BackgroundAuthority::new(state.auth.tenant_issuer(state.bifrost.scribe_outbox())),
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
+            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
         .with_groups(
@@ -253,6 +254,7 @@ impl Support {
             VerifierExecutionQueue::default(),
             authority,
             DriftEngine::new(state.clone(), Duration::from_secs(30)),
+            Arc::clone(&state.tenant_policies),
             Duration::from_secs(1),
         )
         .with_groups(
@@ -1527,6 +1529,60 @@ async fn frozen_trigger(assertion: &PgPool, execution: ExecutionId) -> Option<St
     .fetch_one(assertion)
     .await
     .expect("the execution reads")
+}
+
+/// An exhausted ingress `reject` budget refuses a due group's handoff the
+/// way a refused owner does: one terminal errored group execution records
+/// the typed budget refusal with nothing staged or evaluated, and the
+/// pending group is consumed rather than polled again.
+///
+/// # Panics
+/// Panics when the group is handed off, refused otherwise, left pending, or
+/// recorded with authority, a snapshot, a result or a dispatch.
+#[tokio::test]
+async fn exhausted_ingress_budget_refuses_due_groups() {
+    let support = Support::start().await;
+    support.turn("budgeted", "one", None).await;
+    support
+        .server
+        .flush_bifrost()
+        .await
+        .expect("Bifrost flushes");
+    let state = support.server.state();
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            support.server.data_tenant_id(),
+            &serde_json::from_value(json!({ "bifrost_ingress": {
+                "period": "calendar_month_utc", "bytes": 10, "on_exhaustion": "reject",
+            } }))
+            .expect("valid resource rules"),
+            10,
+        )
+        .await;
+    support.make_due().await;
+    let capacity = Arc::new(Semaphore::new(4));
+    let scheduler = support.scheduler(&capacity);
+    let stop = CancellationToken::new();
+
+    let refused = scheduler.group_pass(&stop).await.expect("the pass runs");
+    let [GroupHandoff::Errored(refused)] = refused.as_slice() else {
+        panic!("the budget refuses the group: {refused:?}");
+    };
+    assert!(
+        support.pending("budgeted").await.is_none(),
+        "it is consumed"
+    );
+    assert_eq!(
+        support.errored("budgeted").await,
+        [("WYRD_USAGE_429_BUDGET_EXCEEDED".to_owned(), true)]
+    );
+    let readback = support.execution(*refused).await;
+    assert_eq!(readback["status"], "errored", "{readback}");
+    assert!(readback["dispatches"].as_array().is_some_and(Vec::is_empty));
+    let again = scheduler.group_pass(&stop).await.expect("the pass runs");
+    assert!(again.is_empty(), "a refusal is not polled again: {again:?}");
 }
 
 /// A failed handoff never consumes its source work. When Scribe refuses the

@@ -12,13 +12,22 @@ use std::path::Path;
 
 use schemars::SchemaGenerator;
 use serde_json::{Map, Value, json, to_string_pretty};
+use wyrd_spec::analytics::{
+    AnalyticsAsset, AnalyticsAssetList, AnalyticsAssetQuery, AnalyticsAssetSummary,
+    AnalyticsExecution, AnalyticsHome, AssetAccessList, AssetPageQuery, AssetReferenceList,
+    AssetRevisionList, CopyAnalyticsAssetRequest, CreateAnalyticsAssetRequest, DashboardExecution,
+    ExecuteAnalyticsRequest, ExecuteDashboardDefinitionRequest, ExecuteDashboardRequest,
+    GrantAssetAccessRequest, ListAnalyticsAssetsQuery, ListAssetAccessQuery,
+    SelectAnalyticsHomeRequest, SetMaintainerRequest, UpdateAnalyticsAssetRequest,
+};
 use wyrd_spec::auth::{
-    AbsoluteUrl, AccessSummary, CallbackQuery, CreateGroupRequest, CreateRoleBindingRequest,
-    CreateServicePrincipalRequest, CreateServicePrincipalResponse, CredentialListQuery,
-    CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList, IssuedCredential,
-    IssuerUrl, LoginInitResponse, PrincipalKindTag, PrincipalPage, PrincipalQuery, PutRoleRequest,
-    RevokePrincipalRequest, RoleBindingList, RoleBindingQuery, RoleList, TokenAudience,
-    TokenRequest, TokenResponse,
+    AbsoluteUrl, AccessCounts, AccessQuery, AccessSummary, CallbackQuery, CreateGroupRequest,
+    CreateRoleBindingRequest, CreateServicePrincipalRequest, CreateServicePrincipalResponse,
+    CredentialListQuery, CredentialListResponse, CurrentUserProfile, GatewayAccess, GroupList,
+    IssuedCredential, IssuerUrl, LoginInitResponse, PrincipalChoicePage, PrincipalChoiceQuery,
+    PrincipalKindTag, PrincipalPage, PrincipalQuery, PutRoleRequest, RevokePrincipalRequest,
+    RoleBindingList, RoleBindingQuery, RoleList, RoleQuery, TokenAudience, TokenRequest,
+    TokenResponse,
 };
 use wyrd_spec::card::agent::AgentSpec;
 use wyrd_spec::card::artifact::{ArtifactSpec, FrameworkAdapterRef};
@@ -59,9 +68,12 @@ use wyrd_spec::experiment::{
 };
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
-    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayFallbackOverride,
-    GatewayFallbackPolicy, GatewayGovernancePolicy, ProviderCredentialView,
-    ProviderCredentialWrite, ProviderDeployment,
+    GatewayCapturePolicy, GatewayCapturePolicyWrite, GatewayControlsView, GatewayDeploymentsView,
+    GatewayFallbackOverride, GatewayFallbackPolicy, GatewayGovernancePatch,
+    GatewayGovernancePolicy, GatewayModelPricing, GatewayOverviewView, GatewayPriceRetired,
+    GatewayPriceRetirement, GatewayPriceVersionWrite, GatewayPricingView, GatewayStatusView,
+    GatewayViewQuery, ProviderCredentialInventory, ProviderCredentialView, ProviderCredentialWrite,
+    ProviderDeployment,
 };
 use wyrd_spec::github_connection::{
     GithubConnectResponse, GithubConnectionView, GithubPullRequestReviewRequest,
@@ -73,11 +85,19 @@ use wyrd_spec::operator_connection::{
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
     ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardFilePreview,
-    CardFilePreviewRequest, CardLifecycleStatus, CardLocator, CardSubmission, CardSummary,
-    CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
-    DeclarationReceipt, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    CardFilePreviewRequest, CardInventoryResponse, CardLifecycleStatus, CardLocator,
+    CardLookupRequest, CardLookupResponse, CardSubmission, CardSummary, CardUploadEntry,
+    CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind, DeclarationReceipt,
+    DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
+    GetCardResponse, ListCardsRequest, ListCardsResponse, ListRepositoriesRequest,
+    ListRepositoriesResponse, ListVersionsResponse, RelatedCardsRequest, RelatedCardsResponse,
     RelativeArtifactPath, StoredArtifactEntry,
+};
+use wyrd_spec::rum::{
+    RumApplication, RumApplicationList, RumApplicationPage, RumApplicationWrite, RumBatch,
+    RumBatchReceipt, RumErrorDetail, RumErrorGroupList, RumErrorOccurrenceList, RumExplorer,
+    RumExplorerQuery, RumPageQuery, RumPerformance, RumRange, RumSessionList, RumSessionTimeline,
+    RumSourceArtifact, RumSourceArtifactIdentity, RumSourceArtifactList,
 };
 use wyrd_spec::run::{RunKind, RunRef};
 use wyrd_spec::security::{SecretRef, TlsConfig};
@@ -86,15 +106,25 @@ use wyrd_spec::storage::{
     LocalBlobUploadResponse, PartUrlResponse, UploadCompleteRequest, UploadCompleteResponse,
     UploadInitRequest, UploadInitResponse, UploadPlan, VerificationGuarantee, WireProtocol,
 };
+use wyrd_spec::tenant_policy::{
+    PutTenantResourcesRequest, TenantPolicyDocument, TenantPolicyRevision, TenantResourcesRevision,
+    UsagePricingDocument, UsagePricingRevision,
+};
+use wyrd_spec::usage::{UsageQuery, UsageReport};
+use wyrd_spec::vala::BifrostError;
 use wyrd_spec::vala::api::{
     AlterTableRequest, AuditEvent, AuditOutcome, AuthMethod, BifrostQueryRequest,
     BifrostTableDescription, BifrostTableEntry, CancelRunningQueryRequest,
     CancelRunningQueryResponse, DataTypeSpec, FieldSpec as BifrostFieldSpec,
-    GetRunningQueryRequest, ListRunningQueriesResponse, NullOrderWire, PhysicalLayoutWire,
-    QueryTerminalFrame, RegisterOutcome, RegisterTableRequest, RegisterTableResponse,
-    RunningQueryLifecycleState, RunningQueryProgress, RunningQuerySummary, SortDirectionWire,
-    SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit, ValidatePredicateRequest,
-    ValidatePredicateResponse,
+    GetRunningQueryRequest, ListRunningQueriesResponse, ListTablesQuery, NullOrderWire,
+    PhysicalLayoutWire, QueryTerminalFrame, RegisterOutcome, RegisterTableRequest,
+    RegisterTableResponse, RunningQueryLifecycleState, RunningQueryProgress, RunningQuerySummary,
+    SortDirectionWire, SortKeyWire, TableStatus, TimeGranularityWire, TimeUnit,
+    ValidatePredicateRequest, ValidatePredicateResponse,
+};
+use wyrd_spec::vala::expiration::ExpirationHorizon;
+use wyrd_spec::vala::query_profile::{
+    GetQueryProfileRequest, QueryExecutionProfile, QueryProfileHistoryEntry,
 };
 use wyrd_spec::vala::trace::SpanRecord;
 use wyrd_spec::verification::execution::{
@@ -261,6 +291,13 @@ fn contracts() -> Value {
         CardSummary,
         ListCardsRequest,
         ListCardsResponse,
+        CardInventoryResponse,
+        CardLookupRequest,
+        CardLookupResponse,
+        RelatedCardsRequest,
+        RelatedCardsResponse,
+        ListRepositoriesRequest,
+        ListRepositoriesResponse,
         ListVersionsResponse,
         CardLocator,
         ArtifactInventoryResponse,
@@ -281,15 +318,20 @@ fn contracts() -> Value {
         CredentialListQuery,
         CurrentUserProfile,
         AccessSummary,
+        AccessQuery,
+        AccessCounts,
         CreateRoleBindingRequest,
         RoleBindingList,
         RoleBindingQuery,
         RoleList,
+        RoleQuery,
         PutRoleRequest,
         GroupList,
         CreateGroupRequest,
         PrincipalPage,
         PrincipalQuery,
+        PrincipalChoicePage,
+        PrincipalChoiceQuery,
         SecretRef,
         TlsConfig,
         GatewayAccess,
@@ -304,6 +346,18 @@ fn contracts() -> Value {
         GatewayAccountingEntryV1,
         GatewayCallPayloadV1,
         GatewayAttemptSpanFieldsV1,
+        GatewayStatusView,
+        GatewayViewQuery,
+        GatewayOverviewView,
+        GatewayDeploymentsView,
+        GatewayControlsView,
+        GatewayPricingView,
+        ProviderCredentialInventory,
+        GatewayGovernancePatch,
+        GatewayPriceVersionWrite,
+        GatewayModelPricing,
+        GatewayPriceRetirement,
+        GatewayPriceRetired,
         BifrostTableEntry,
         BifrostTableDescription,
         TableStatus,
@@ -327,9 +381,13 @@ fn contracts() -> Value {
         GetRunningQueryRequest,
         CancelRunningQueryRequest,
         CancelRunningQueryResponse,
+        ListTablesQuery,
         ValidatePredicateRequest,
         ValidatePredicateResponse,
         QueryTerminalFrame,
+        QueryExecutionProfile,
+        GetQueryProfileRequest,
+        QueryProfileHistoryEntry,
         AuditEvent,
         AuthMethod,
         AuditOutcome,
@@ -366,6 +424,14 @@ fn contracts() -> Value {
         GithubConnectionView,
         GithubPullRequestReviewRequest,
         GithubPullRequestReviewResponse,
+        UsageQuery,
+        UsageReport,
+        TenantPolicyDocument,
+        TenantPolicyRevision,
+        PutTenantResourcesRequest,
+        TenantResourcesRevision,
+        UsagePricingDocument,
+        UsagePricingRevision,
         SpanRecord,
         ExperimentSource,
         RunSummary,
@@ -380,6 +446,47 @@ fn contracts() -> Value {
         RunFilesQuery,
         CardFilePreviewRequest,
         CardFilePreview,
+        RumApplicationWrite,
+        RumApplication,
+        RumApplicationList,
+        RumApplicationPage,
+        RumExplorer,
+        RumExplorerQuery,
+        RumBatch,
+        RumBatchReceipt,
+        RumSourceArtifactIdentity,
+        RumSourceArtifact,
+        RumSourceArtifactList,
+        RumRange,
+        RumPageQuery,
+        RumSessionList,
+        RumSessionTimeline,
+        RumErrorGroupList,
+        RumErrorOccurrenceList,
+        RumErrorDetail,
+        RumPerformance,
+        AnalyticsAsset,
+        AnalyticsAssetList,
+        AnalyticsAssetQuery,
+        AnalyticsAssetSummary,
+        AnalyticsExecution,
+        AnalyticsHome,
+        AssetAccessList,
+        AssetPageQuery,
+        AssetReferenceList,
+        AssetRevisionList,
+        CopyAnalyticsAssetRequest,
+        CreateAnalyticsAssetRequest,
+        DashboardExecution,
+        ExecuteAnalyticsRequest,
+        ExecuteDashboardDefinitionRequest,
+        ExecuteDashboardRequest,
+        GrantAssetAccessRequest,
+        ListAnalyticsAssetsQuery,
+        ListAssetAccessQuery,
+        SelectAnalyticsHomeRequest,
+        SetMaintainerRequest,
+        UpdateAnalyticsAssetRequest,
     )
     .into_iter()
     .collect();
@@ -511,11 +618,89 @@ fn write_problem_examples(out: &Path) -> Result<(), Box<dyn StdError>> {
             },
         ),
         (
+            "telemetryUnavailable",
+            WyrdError::PlatformTelemetryUnavailable {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
             "recentLogin",
             WyrdError::RecentLoginRequired {
                 message: String::new(),
                 details: json!({}),
             },
+        ),
+        (
+            "analyticsNotFound",
+            WyrdError::AnalyticsAssetNotFound {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsConflict",
+            WyrdError::AnalyticsRevisionConflict {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsInvalid",
+            WyrdError::AnalyticsInvalidDefinition {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsPrivateDependency",
+            WyrdError::AnalyticsPrivateDependency {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "analyticsArchived",
+            WyrdError::AnalyticsAssetArchived {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "rumInvalid",
+            WyrdError::RumInvalidRequest {
+                message: String::new(),
+                details: json!({}),
+            },
+        ),
+        (
+            "expirationNotSupported",
+            BifrostError::ExpirationNotSupported {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationDeploymentOwned",
+            BifrostError::ExpirationDeploymentOwned {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationHorizonInvalid",
+            BifrostError::ExpirationHorizonInvalid {
+                table: String::new(),
+            }
+            .into(),
+        ),
+        (
+            "expirationBelowMinimum",
+            BifrostError::ExpirationBelowMinimum {
+                table: String::new(),
+                minimum: ExpirationHorizon::days(1),
+            }
+            .into(),
         ),
         (
             "internal",

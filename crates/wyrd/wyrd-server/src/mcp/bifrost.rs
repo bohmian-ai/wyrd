@@ -1,4 +1,4 @@
-//! The four read-only Bifrost capabilities Wyrd advertises over MCP.
+//! The five read-only Bifrost capabilities Wyrd advertises over MCP.
 //!
 //! The adapter owns exactly three things: parsing a closed request, projecting
 //! the answer an agent can act on, and translating failure onto the protocol.
@@ -15,7 +15,7 @@ use rmcp::service::{RequestContext, RoleServer};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::vala::api::BifrostTableEntry;
+use wyrd_spec::vala::api::{BifrostTableEntry, ListTablesQuery, MAX_TABLE_PAGE};
 
 use super::WyrdMcpHandler;
 use crate::bifrost::service;
@@ -34,11 +34,14 @@ pub(super) const VALIDATE_PREDICATE: &str = "bifrost.validate_predicate";
 /// Wire name of the bounded read-only query.
 pub(super) const QUERY: &str = crate::query::collect::QUERY;
 
+/// Wire name of the executed-profile reopen from query history.
+pub(super) const QUERY_PROFILE: &str = "bifrost.query_profile";
+
 /// The exact catalog every ordinary Wyrd server advertises.
 ///
 /// Order is part of the contract an agent reads: discovery, then description,
 /// then the query those two exist to make writable, then the predicate check
-/// a query filter can be held to.
+/// a query filter can be held to, then the reopen of a profiled query.
 #[must_use]
 pub(crate) fn descriptors() -> Vec<Tool> {
     vec![
@@ -46,6 +49,7 @@ pub(crate) fn descriptors() -> Vec<Tool> {
         describe_table_tool(),
         query_tool(),
         validate_predicate_tool(),
+        query_profile_tool(),
     ]
 }
 
@@ -74,10 +78,26 @@ fn list_tables_tool() -> Tool {
         LIST_TABLES,
         "List Bifrost tables",
         "List the Bifrost tables this caller's tenant is authorized to read, as compact \
-         namespace, name, and status entries.",
+         namespace, name, and status entries. With no arguments it lists every table; with \
+         any of prefix, after, or limit it returns one page in byte order of namespace.name.",
         serde_json::json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "prefix": {
+                    "type": "string",
+                    "description": "Only tables whose namespace.name starts with this, case-sensitive, such as bifrost.traces."
+                },
+                "after": {
+                    "type": "string",
+                    "description": "Only tables whose namespace.name sorts after this: the last name of the previous page."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_TABLE_PAGE,
+                    "description": "Most entries to return; defaults to the maximum when prefix or after is set."
+                }
+            },
             "additionalProperties": false
         }),
     )
@@ -156,6 +176,29 @@ fn validate_predicate_tool() -> Tool {
     )
 }
 
+/// Descriptor for the executed-profile reopen.
+fn query_profile_tool() -> Tool {
+    read_tool(
+        QUERY_PROFILE,
+        "Reopen a query profile",
+        "Return the executed profile a bifrost.query run with profile=true recorded, by its \
+         request_id, without running the query again. Only its creator or a holder of \
+         audit:read may reopen it, and only while still holding read access to every table, \
+         Card, and payload the query read.",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "request_id": {
+                    "type": "string",
+                    "description": "The profiled run's request_id, as terminal.profile.request_id reports it."
+                }
+            },
+            "required": ["request_id"],
+            "additionalProperties": false
+        }),
+    )
+}
+
 /// Arguments accepted by [`DESCRIBE_TABLE`].
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -199,23 +242,16 @@ impl WyrdMcpHandler {
     ///
     /// # Errors
     ///
-    /// Returns MCP invalid params for any supplied key. Catalog authorization,
-    /// audit, and availability failures become canonical structured tool errors.
+    /// Returns MCP invalid params for an unknown key or a wrongly typed value.
+    /// An out-of-range limit, catalog authorization, audit, and availability
+    /// failures become canonical structured tool errors.
     pub(super) async fn list_tables(
         &self,
         caller: Caller,
         arguments: Option<serde_json::Map<String, JsonValue>>,
     ) -> Result<CallToolResult, ErrorData> {
-        if arguments
-            .as_ref()
-            .is_some_and(|arguments| !arguments.is_empty())
-        {
-            return Err(ErrorData::invalid_params(
-                "bifrost.list_tables accepts no arguments; omit them or send an empty object.",
-                None,
-            ));
-        }
-        let result = service::list_tables(&self.state, caller)
+        let query: ListTablesQuery = parse_arguments(LIST_TABLES, arguments)?;
+        let result = service::list_tables(&self.state, caller, &query)
             .await
             .map(|tables| {
                 CallToolResult::structured(serde_json::json!({
@@ -280,6 +316,40 @@ impl WyrdMcpHandler {
             result
                 .unwrap_or_else(|error| CallToolResult::structured_error(error.as_problem_json())),
         )
+    }
+
+    /// Reopen one executed profile through the query service.
+    ///
+    /// # Errors
+    ///
+    /// Returns MCP invalid params for malformed arguments. Not-found,
+    /// authorization, and availability failures become canonical structured
+    /// tool errors.
+    pub(super) async fn query_profile(
+        &self,
+        caller: Caller,
+        arguments: Option<serde_json::Map<String, JsonValue>>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let arguments: wyrd_spec::vala::query_profile::GetQueryProfileRequest =
+            parse_arguments(QUERY_PROFILE, arguments)?;
+        let result = async {
+            let entry = crate::query::service::get_query_profile(
+                &self.state,
+                &caller,
+                arguments.request_id,
+            )
+            .await?;
+            serde_json::to_value(&entry)
+                .map(CallToolResult::structured)
+                .map_err(|error| WyrdError::Internal {
+                    message: format!("{QUERY_PROFILE} could not serialize its profile: {error}"),
+                    details: serde_json::json!({"tool": QUERY_PROFILE}),
+                })
+        }
+        .await;
+        Ok(result.unwrap_or_else(|error: WyrdError| {
+            CallToolResult::structured_error(error.as_problem_json())
+        }))
     }
 
     /// Run a bounded query through the authenticated service and collect its result.
@@ -350,8 +420,15 @@ mod tests {
         names.sort_unstable();
         assert_eq!(
             names,
-            vec!["deadline_ms", "max_bytes", "max_rows", "params", "sql"],
-            "the query input is exactly the five closed fields"
+            vec![
+                "deadline_ms",
+                "max_bytes",
+                "max_rows",
+                "params",
+                "profile",
+                "sql"
+            ],
+            "the query input is exactly the six closed fields"
         );
         assert_eq!(
             properties["params"]["items"]["type"],

@@ -3,10 +3,12 @@
  * loads every panel through the host's `tools/call` as the same caller, and
  * follows the host's theme. Built into one self-contained HTML file.
  */
-import '@fontsource/familjen-grotesk/latin-400.css';
-import '@fontsource/familjen-grotesk/latin-600.css';
-import '@fontsource/familjen-grotesk/latin-700.css';
-import '@fontsource/fragment-mono/latin-400.css';
+import '@fontsource/inter/latin-400.css';
+import '@fontsource/inter/latin-600.css';
+import '@fontsource/inter/latin-700.css';
+import '@fontsource/jetbrains-mono/latin-400.css';
+import '@fontsource/jetbrains-mono/latin-500.css';
+import '@fontsource/jetbrains-mono/latin-600.css';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { mcpExecutor } from '../lib/mcp.js';
 import { mountView } from '../lib/view.js';
@@ -16,7 +18,9 @@ const executor = mcpExecutor(app);
 let view: { destroy(): void } | undefined;
 
 function theme() {
-  document.documentElement.dataset.mode = app.getHostContext()?.theme === 'dark' ? 'dark' : 'light';
+  const dark = app.getHostContext()?.theme === 'dark';
+  document.documentElement.dataset.mode = dark ? 'dark' : 'light';
+  document.documentElement.classList.toggle('dark', dark);
 }
 
 app.onhostcontextchanged = theme;

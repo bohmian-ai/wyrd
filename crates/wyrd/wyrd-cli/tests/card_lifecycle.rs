@@ -752,10 +752,7 @@ mod pg_tests {
     use wyrd_client::cards::CardSelector;
     use wyrd_client::config::ClientConfig;
     use wyrd_client::transport::{HttpTransport, ResolvedCredential};
-    use wyrd_server::components::storage::inventory::{
-        ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-    };
-    use wyrd_spec::auth::Attribution;
+    use wyrd_server::components::storage::inventory::{ObjectOrigin, ObjectState};
     use wyrd_testing::Bootstrap;
     use wyrd_testing::principal::within_propagation;
 
@@ -1531,31 +1528,34 @@ mod pg_tests {
 
         // Record a completed inventory object whose path escapes its Card; a
         // read refuses it rather than serving a path outside the Card.
-        ObjectInventory::new(server.state())
-            .record(
-                server.data_tenant_id(),
-                Attribution::unresolved(),
-                &[ObjectFact {
-                    storage_path: original_storage_path
-                        .trim_start_matches("wyrd://")
-                        .to_owned(),
-                    upload_id: None,
-                    backend: server.state().storage.backend().to_string(),
-                    sha256: Some(
-                        base64::engine::general_purpose::STANDARD
-                            .encode(sha2::Sha256::digest(b"cli-card-artifact")),
-                    ),
-                    size_bytes: 17,
-                    content_type: None,
-                    sse_marker: None,
-                    origin: ObjectOrigin::CardFile,
-                    card_uid: Some(uid.parse().expect("the Card uid parses")),
-                    relative_path: Some("../escape".to_owned()),
-                    state: ObjectState::Completed,
-                }],
-            )
-            .await
-            .expect("the escaping object records");
+        let (acked_tx, acked_rx) = tokio::sync::oneshot::channel();
+        let fact = wyrd_spec::storage::ObjectFact {
+            storage_path: original_storage_path
+                .trim_start_matches("wyrd://")
+                .to_owned(),
+            backend: server.state().storage.backend(),
+            size_bytes: 17,
+            origin: ObjectOrigin::CardFile,
+            card_uid: Some(uid.parse().expect("the Card uid parses")),
+            relative_path: Some("../escape".to_owned()),
+            state: ObjectState::Completed,
+            recorded_at: chrono::Utc::now(),
+            detail: wyrd_spec::storage::ObjectDetail {
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(sha2::Sha256::digest(b"cli-card-artifact")),
+                ),
+                ..wyrd_spec::storage::ObjectDetail::default()
+            },
+        };
+        server.state().bifrost.scribe_outbox().stage(
+            server.data_tenant_id(),
+            wyrd_server::scribe_outbox::ScribeWrite::from(wyrd_runtime::objects::StagedObject {
+                fact,
+                acked: acked_tx,
+            }),
+        );
+        acked_rx.await.expect("the escaping object records");
         let unsafe_path = run_cli_async_with_token!(
             &jwt,
             "pull",
@@ -3631,7 +3631,10 @@ mod pg_tests {
         let roles = Principals::connect_with(&WyrdClient::from_parts(auth, transport, config.grpc))
             .await
             .expect("principals connect")
-            .roles()
+            .roles(&wyrd_spec::auth::RoleQuery {
+                name: Some("cli_reader".to_owned()),
+                ..wyrd_spec::auth::RoleQuery::default()
+            })
             .await
             .expect("roles read")
             .roles;

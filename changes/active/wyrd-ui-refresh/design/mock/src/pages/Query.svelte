@@ -19,6 +19,7 @@
   let limit = $state(1000);
   let search = $state('');
   let open = $state(new Set(['traces', 'traces.spans']));
+  let schemaOpen = $state(false);
 
   const result = $derived(current.result);
   const numericCols = $derived(result.columns.filter((c) => NUMERIC.test(c.data_type)).map((c) => c.name));
@@ -96,7 +97,11 @@
 </script>
 
 <div class="ws">
-  <aside class="schema" aria-label="Schema browser">
+  <!-- Below 900px the schema browser and examples fold behind this control so SQL and results get the full width. -->
+  <button class="schema-toggle" type="button" aria-expanded={schemaOpen} aria-controls="query-schema" onclick={() => (schemaOpen = !schemaOpen)}>
+    <span class="car" aria-hidden="true">{schemaOpen ? '▾' : '▸'}</span>Schema and examples<span class="vs">bifrost · {current.title}</span>
+  </button>
+  <aside id="query-schema" class="schema" class:closed={!schemaOpen} aria-label="Schema browser">
     <div class="side-h"><span class="h">Schema</span><span class="vs">bifrost</span></div>
     <label class="search"><span class="sr-only">Filter tables and columns</span><input class="mono" placeholder="Filter tables and columns" bind:value={search} /></label>
     <div class="tree" role="tree" aria-label="bifrost tables">
@@ -161,7 +166,8 @@
           <span class="h">SQL</span>
           <span class="vs">one read-only SELECT · server deadline 2 h</span>
         </div>
-        <div class="editor mono" style:height="{editorHeight}px" aria-label="SQL editor">
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex: long SQL lines scroll inside the editor, so keyboard users must be able to focus it -->
+        <div class="editor mono" style:height="{editorHeight}px" role="region" aria-label="SQL editor" tabindex="0">
           {#each lines as line, n (n)}
             <div class="ln"><span class="no">{n + 1}</span><span class="code-line">{#each tokens(line) as tok, i (i)}{#if tok.c}<span class={tok.c}>{tok.t}</span>{:else}{tok.t}{/if}{/each}</span></div>
           {/each}
@@ -333,7 +339,7 @@
   .examples a.on { background: var(--declare-soft); box-shadow: inset 2px 0 0 var(--declare); }
 
   .work { min-width: 0; }
-  .head { display: flex; align-items: center; gap: 8px; padding: 14px 24px; border-bottom: 1px solid var(--border); }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 14px 24px; border-bottom: 1px solid var(--border); }
   .head h1 { margin: 0 8px 0 0; font: 600 20px var(--font-sans); }
   .name { color: var(--muted); font: 13px var(--font-sans); }
   .grow { flex: 1; }
@@ -342,6 +348,7 @@
   .body { display: flex; flex-direction: column; gap: 16px; padding: 20px 24px 32px; }
 
   .sqlp { position: relative; }
+  .sqlp .ph { flex-wrap: wrap; gap: 4px 12px; }
   /* A work surface, not a code block: page surface and ink in both modes. Lime strings and amber numbers read only on
      the dark field; on the light field they fall back to ink, so keywords and binds carry the highlighting. */
   .editor { --str: var(--code-string); --num: var(--code-number); overflow: auto; padding: 10px 0; background: var(--surface); color: var(--text); font-size: 12.5px; line-height: 20px; }
@@ -360,8 +367,8 @@
   .grip::after { content: ''; display: block; width: 32px; height: 2px; margin: 2px auto 0; background: var(--border); }
   .grip:hover::after, .grip:focus-visible::after { background: var(--declare); }
 
-  .rbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
-  .tabs { display: flex; }
+  .rbar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
+  .tabs { display: flex; flex-wrap: wrap; }
   .tab.off { opacity: 0.5; cursor: not-allowed; }
   .status { margin-left: auto; font-size: 11.5px; color: var(--muted); }
   .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
@@ -387,7 +394,7 @@
   .grid .rn { position: sticky; left: 0; width: 1%; padding: 0 10px; background: var(--surface-2); color: var(--muted); text-align: right; }
   .grid th.rn { z-index: 2; }
   .null { color: var(--muted); font-style: italic; }
-  .tfoot { display: flex; justify-content: space-between; padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+  .tfoot { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; padding: 8px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 
   .chartview { display: grid; grid-template-columns: minmax(0, 1fr) 260px; }
   .plot { min-width: 0; padding: 16px; }
@@ -401,7 +408,23 @@
   .seg button.on { background: var(--declare-soft); border-color: var(--selected-border); color: var(--declare); position: relative; }
   .seg button:disabled { color: var(--muted); cursor: not-allowed; }
 
-  .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+  .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 16px; align-items: start; }
   .details .kv { margin: 0; }
+  /* A long data_type widens the Columns table past a phone; it scrolls inside its panel. */
+  .details > .panel { min-width: 0; overflow-x: auto; }
   .bt { border-top: 1px solid var(--border); }
+
+  /* The disclosure exists only where the schema browser cannot sit beside the work area. */
+  .schema-toggle { display: none; }
+  @media (max-width: 900px) {
+    .ws { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+    .schema-toggle { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px; padding: 8px 16px; border: 0; border-bottom: 1px solid var(--border); background: var(--nav-surface); color: var(--text); font: 600 13px var(--font-sans); text-align: left; white-space: nowrap; cursor: pointer; }
+    .schema-toggle .vs { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; }
+    .schema { position: static; height: auto; max-height: 70vh; border-right: 0; border-bottom: 1px solid var(--border); }
+    .schema.closed { display: none; }
+    .head { padding: 12px 16px; }
+    .body { padding: 16px 16px 24px; }
+    .chartview { grid-template-columns: minmax(0, 1fr); }
+    .builder { border-left: 0; border-top: 1px solid var(--border); }
+  }
 </style>

@@ -27,8 +27,10 @@ use crate::forge::error::ForgeError;
 /// Minimum width the core's file-name generator pads its ordinal to.
 const ORDINAL_WIDTH: usize = 5;
 
-/// Object suffix every rewrite output carries.
+/// Object suffix for Parquet rewrite outputs.
 const OUTPUT_SUFFIX: &str = ".parquet";
+/// Object suffix for Vortex rewrite outputs.
+const VORTEX_OUTPUT_SUFFIX: &str = ".vortex";
 
 /// Length of a hyphenated UUID in its canonical text form.
 ///
@@ -103,11 +105,14 @@ impl<'path> ForgeOutputIdentity<'path> {
                 "rewrite output {path} carries a non-canonical partition segment"
             )));
         }
-        let stem = file_name.strip_suffix(OUTPUT_SUFFIX).ok_or_else(|| {
-            invariant(format!(
-                "rewrite output {path} is not a {OUTPUT_SUFFIX} object"
-            ))
-        })?;
+        let stem = file_name
+            .strip_suffix(OUTPUT_SUFFIX)
+            .or_else(|| file_name.strip_suffix(VORTEX_OUTPUT_SUFFIX))
+            .ok_or_else(|| {
+                invariant(format!(
+                    "rewrite output {path} is not a {OUTPUT_SUFFIX} or {VORTEX_OUTPUT_SUFFIX} object"
+                ))
+            })?;
         let (attempt_text, remainder) = stem
             .split_at_checked(UUID_TEXT_LEN)
             .and_then(|(attempt, rest)| Some((attempt, rest.strip_prefix('-')?)))

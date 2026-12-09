@@ -1915,7 +1915,7 @@ async fn proven(config: ClientConfig) -> Result<WyrdClient, WyrdCliError> {
     Cards::connect_with(&client).await?.list(ListCardsRequest {
             kind: None, name: None, version_range: None,
             status: None, filter: None, include_prerelease: false,
-            limit: Some(1), cursor: None,
+            limit: Some(1), cursor: None, order: None,
         }).await
             .map_err(|_| dev_error("saved credential", "the ready server refused a fresh client's saved credential; restore the requested tenant's key or explicitly recover its administration"))?;
     Ok(client)

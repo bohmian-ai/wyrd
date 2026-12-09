@@ -65,6 +65,8 @@ impl Mcp {
     }
 }
 
+/// Saved analytics tools.
+mod analytics;
 pub(crate) mod bifrost;
 pub(crate) mod cards;
 mod discovery;
@@ -78,6 +80,8 @@ mod operators;
 mod principals;
 #[cfg(feature = "test-support")]
 pub mod probe;
+/// Tenant usage over MCP.
+mod usage;
 mod verification;
 
 /// The only MCP protocol revision Wyrd serves.
@@ -389,6 +393,10 @@ impl WyrdMcpHandler {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.validate_predicate(caller, arguments).await
             }
+            bifrost::QUERY_PROFILE => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                self.query_profile(caller, arguments).await
+            }
             principals::LIST_CREDENTIALS => {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.mcp_list_credentials(caller, arguments)
@@ -439,6 +447,24 @@ impl WyrdMcpHandler {
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
+            cards::LOOKUP => {
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_lookup_cards(caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            cards::RELATED => {
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_related_cards(caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            cards::REPOSITORIES => {
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
+                self.mcp_list_repositories(caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
             verification::GET_BINDING => {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.mcp_get_binding(caller, arguments)
@@ -485,6 +511,13 @@ impl WyrdMcpHandler {
                     .await
                     .map_err(wyrd_error_to_mcp)
             }
+            name if analytics::TOOLS.contains(&name) => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited per asset by the operation.
+                self.mcp_analytics(name, caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
             name if gateway::TOOLS.contains(&name) => {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.gateway_tool(name, caller, arguments).await
@@ -504,6 +537,13 @@ impl WyrdMcpHandler {
                 let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the operation.
                 self.mcp_github(name, caller, arguments)
+                    .await
+                    .map_err(wyrd_error_to_mcp)
+            }
+            usage::READ => {
+                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                // Authorized and audited by the read.
+                self.mcp_usage(caller, arguments)
                     .await
                     .map_err(wyrd_error_to_mcp)
             }

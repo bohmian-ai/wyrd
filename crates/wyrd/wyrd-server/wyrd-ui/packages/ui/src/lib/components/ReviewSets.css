@@ -1,0 +1,39 @@
+.wyrd-review-sets-sets {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.wyrd-review-sets-setrow {
+  display: flex;
+  text-decoration: none;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 14px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border-soft);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.wyrd-review-sets-setrow:last-child {
+  border-bottom: 0;
+}
+.wyrd-review-sets-setrow:hover {
+  background: var(--surface-hover);
+}
+.wyrd-review-sets-setrow[aria-current='true'] {
+  background: var(--declare-soft);
+  box-shadow: inset 2px 0 0 var(--declare);
+}
+.wyrd-review-sets-push {
+  margin-left: auto;
+}
+.wyrd-review-sets-pager {
+  display: flex;
+  gap: 14px;
+}

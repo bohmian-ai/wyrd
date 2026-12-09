@@ -454,7 +454,7 @@ impl<'a> GithubDeliveries<'a> {
         let mut wait = BACKOFF;
         let mut last = DeliveryFailure::Unavailable;
         for _ in 0..ATTEMPTS {
-            let outcome = match self.allowed(activation, repository).await {
+            let outcome = match self.allowed(execution_id, activation, repository).await {
                 Ok(token) => write
                     .send(app, &token, execution_id, (repository, activation.number))
                     .await
@@ -480,14 +480,15 @@ impl<'a> GithubDeliveries<'a> {
     }
 
     /// A token for `repository`, the repository of `activation`, minted
-    /// only while the tenant still has access to it and the activation is
-    /// still its PR's current, active generation.
+    /// only while the tenant still has access to it and `execution_id` is
+    /// still a member of its PR's current, active generation.
     ///
     /// # Errors
     /// Returns [`Halt::Skipped`] with `access_removed` or `superseded`, and
     /// [`Halt::Again`] when either cannot be read now.
     async fn allowed(
         &self,
+        execution_id: ExecutionId,
         activation: &PullRequestActivation,
         repository: u64,
     ) -> Result<SecretString, Halt> {
@@ -525,7 +526,11 @@ impl<'a> GithubDeliveries<'a> {
             .map_err(|error| again(&error))?;
         conn.commit().await.map_err(|error| again(&error))?;
         let current = history.current.is_some_and(|generation| {
-            !generation.deactivated && generation.activation.generation == activation.generation
+            !generation.deactivated
+                && generation
+                    .executions
+                    .iter()
+                    .any(|execution| execution.execution_id == execution_id)
         });
         if !current {
             return Err(Halt::Skipped(GithubDeliveryReason::Superseded));

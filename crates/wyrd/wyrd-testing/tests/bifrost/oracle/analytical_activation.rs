@@ -65,6 +65,8 @@ fn request(sql: &str) -> BifrostQueryRequest {
         params: Vec::new(),
         sql: sql.to_owned(),
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     }
 }
 
@@ -664,7 +666,7 @@ async fn single_planner_root_selects_path_and_capacity() {
 ///
 /// The two failures are driven through the real public entry rather than an
 /// injector: a planning refusal is armed on the coordinator's own engine, and a
-/// stale source is produced by deleting one published Parquet object while its
+/// stale source is produced by deleting one published Vortex object while its
 /// Iceberg metadata and manifests still reference it.
 /// Local and forwarded post-pin holds also prove the original signed deadline.
 ///
@@ -801,13 +803,22 @@ async fn prove_single_planner_routing() -> Result<(), JourneyError> {
     }
 
     // A pinned object that no longer exists is terminal on the ordinary
-    // normal-root scan: the pinned cut still names the one-object table's only
-    // object, so the leader must fail its one attempt rather than repin,
-    // replan, or rebuild.
-    let object = pinned_parquet(&cluster, &scan_table)?;
+    // normal-root scan: create a fresh uncached one-object table, pin its cut,
+    // remove its object so StaleMarkingReads fails the uncached segment/footer
+    // read, and verify the leader fails its sole attempt rather than repinning
+    // or rebuilding.
+    let stale_table = format!("single_planner_stale_{}", uuid::Uuid::now_v7().simple());
+    cluster.register_table(PEER_SCRIBE, &stale_table).await?;
+    cluster
+        .ingest_rows(PEER_SCRIBE, &stale_table, 0, FIXTURE_ROWS, FIXTURE_GROUPS)
+        .await?;
+    cluster.refresh_snapshot(COORDINATOR).await?;
+    let object = pinned_object(&cluster, &stale_table)?;
     cluster.remove_storage_object(&object)?;
+    let stale_sql =
+        format!("SELECT id FROM bifrost.bifrost.{stale_table} WHERE filter_key = 'group_0'");
     let stale_cut =
-        expect_single_build_failure(&mut cluster, &client, &scan_sql, "missing pinned object")
+        expect_single_build_failure(&mut cluster, &client, &stale_sql, "missing pinned object")
             .await?;
     // Each phase froze its own membership, so an observation carried over from
     // the refusal above could not be mistaken for this phase's evidence.
@@ -967,11 +978,11 @@ async fn prove_preparation_deadline(
     Ok(())
 }
 
-/// Returns one published Parquet data object of `table`, relative to the store.
+/// Returns one published Vortex data object of `table`, relative to the store.
 ///
-/// Only row-bearing Parquet objects are eligible, so the caller deletes data
+/// Only row-bearing Vortex objects are eligible, so the caller deletes data
 /// while every Iceberg metadata and manifest file the snapshot depends on
-/// stays intact. The peer fixture seals its rows to staged hot Parquet and
+/// stays intact. The peer fixture seals its rows to staged hot Vortex and
 /// runs no Forge compaction, so this is that hot object; the pinned cut names
 /// it exactly as it names a compacted one, and the stale-source branch under
 /// test does not distinguish the two.
@@ -980,7 +991,7 @@ async fn prove_preparation_deadline(
 ///
 /// Returns a description when the store cannot be walked or holds no pinned
 /// data object for `table`.
-fn pinned_parquet(cluster: &PeerCluster, table: &str) -> Result<String, JourneyError> {
+fn pinned_object(cluster: &PeerCluster, table: &str) -> Result<String, JourneyError> {
     let root = cluster.storage_root().to_path_buf();
     let mut seen: Vec<String> = Vec::new();
     let mut pending = vec![root.clone()];
@@ -996,7 +1007,7 @@ fn pinned_parquet(cluster: &PeerCluster, table: &str) -> Result<String, JourneyE
                 .components()
                 .any(|component| component.as_os_str() == "metadata");
             seen.push(relative.clone());
-            if !is_metadata && relative.contains(table) && relative.ends_with(".parquet") {
+            if !is_metadata && relative.contains(table) && relative.ends_with(".vortex") {
                 return Ok(relative);
             }
         }
@@ -1167,6 +1178,8 @@ async fn prove_public_activation() -> Result<(), JourneyError> {
         params: Vec::new(),
         sql: analytical_sql.clone(),
         deadline_ms: Some(2_000),
+        profile: false,
+        row_limit: None,
     };
     match run_public_request(&client, &queued).await {
         Err(error) if error.to_string().contains("query execution timed out") => {}

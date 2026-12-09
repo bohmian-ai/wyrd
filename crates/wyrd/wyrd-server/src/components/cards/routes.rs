@@ -18,8 +18,8 @@ use wyrd_spec::error::{WyrdError, WyrdProblem};
 use wyrd_spec::ids::{CardName, CardUid, IdempotencyKey};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::registry::{
-    CardDeclarationOutcome, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
-    GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    CardDeclarationOutcome, CardInventoryResponse, DeclareCardRequest, DeclareCardResponse,
+    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
 };
 use wyrd_spec::storage::IDEMPOTENCY_KEY_HEADER;
 use wyrd_spec::vala::api::AuditOutcome;
@@ -39,6 +39,10 @@ use utoipa_axum::routes;
 pub fn cards_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_cards_http, declare_card_http))
+        .routes(routes!(card_inventory_http))
+        .routes(routes!(super::lookup::lookup_cards_http))
+        .routes(routes!(super::lookup::related_cards_http))
+        .routes(routes!(super::lookup::list_repositories_http))
         .routes(routes!(get_card_http, delete_card_http))
         .routes(routes!(get_card_by_ref_http, delete_card_by_ref_http))
         .routes(routes!(get_latest_card_http))
@@ -398,6 +402,45 @@ pub(crate) async fn list_cards_for(
     service::list_cards(state, caller, request, objects).await
 }
 
+/// Count the caller's readable Card versions per kind and return the newest.
+///
+/// Serves Home's inventory: the caller's `cards:read` grants (family or exact
+/// version) decide which versions in the caller's tenant are counted, and the
+/// counts arrive in the server-owned display order.
+///
+/// # Errors
+/// Returns `WYRD_PERMISSION_403_DENIED_RBAC` when the principal holds no Card
+/// read grant, the authentication errors of the [`Caller`] extractor, and
+/// `WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE` when the registry read fails.
+#[utoipa::path(
+    get,
+    path = "/cards/inventory",
+    responses(
+        (status = 200, description = "Readable versions per kind and the newest registrations", body = CardInventoryResponse),
+        (status = 401, description = "The request carried no usable access token \
+          (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, \
+          WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
+        (status = 403, description = "The principal may not read Cards \
+          (WYRD_PERMISSION_403_DENIED_RBAC, WYRD_AUTH_403_PRINCIPAL_ORPHANED)",
+         body = WyrdProblem),
+        (status = 503, description = "The registry is unavailable, or no verifier is \
+          configured for the access token \
+          (WYRD_REGISTRY_503_REGISTRY_UNAVAILABLE, \
+          WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Cards"
+)]
+#[tracing::instrument(skip(state, caller), fields(operation = "card.read.inventory"))]
+async fn card_inventory_http(
+    State(state): State<AppState>,
+    caller: Caller,
+) -> Result<Json<CardInventoryResponse>, WyrdErrorResponse> {
+    let objects = authorize_card_objects(&state, &caller, "card.read.inventory", "cards")?;
+    Ok(Json(
+        service::card_inventory_for(&state, &caller, objects).await?,
+    ))
+}
+
 /// List server-authoritative stored artifacts for one Card.
 #[utoipa::path(
     get,
@@ -448,6 +491,8 @@ async fn list_artifacts_http(
         ("Idempotency-Key" = String, Header, description = "Stable key reused for retries", example = "card-register-001")
     ),
     responses(
+        (status = 429, description = "An exhausted tenant object_storage budget rejects new work; \
+          details.violations names each budget (WYRD_USAGE_429_BUDGET_EXCEEDED)", body = WyrdProblem),
         (status = 201, description = "Card registered",
          body = wyrd_spec::registry::DeclareCardResponse),
         (status = 400, description = "The submission is not a valid Card, or its idempotency key is missing or malformed (WYRD_REGISTRY_400_INVALID_CARD_SPEC, WYRD_REGISTRY_400_SPEC_TOO_LARGE, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_REQUIRED, WYRD_REGISTRY_400_IDEMPOTENCY_KEY_INVALID, WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
@@ -829,7 +874,9 @@ struct VersionListQuery {
 /// # Errors
 /// Returns `WYRD_SPEC_400_VALIDATION` at location `query` when a key is
 /// unknown, such as the removed `space`, missing, or not the expected type.
-fn card_query<T>(extracted: Result<Query<T>, QueryRejection>) -> Result<T, WyrdErrorResponse> {
+pub(super) fn card_query<T>(
+    extracted: Result<Query<T>, QueryRejection>,
+) -> Result<T, WyrdErrorResponse> {
     extracted
         .map(|Query(query)| query)
         .map_err(|rejection| invalid_shape("query", rejection.body_text()))
@@ -842,7 +889,7 @@ fn card_query<T>(extracted: Result<Query<T>, QueryRejection>) -> Result<T, WyrdE
 /// drop. Card selectors and envelopes carry no secret material. Syntax,
 /// content-type, and body-limit rejections never come here: they keep their
 /// native 400, 415, and typed 413 responses.
-fn invalid_shape(location: &str, reason: String) -> WyrdErrorResponse {
+pub(super) fn invalid_shape(location: &str, reason: String) -> WyrdErrorResponse {
     WyrdErrorResponse::from(WyrdError::Validation {
         message: format!(
             "card request {location} does not match the contract; Cards are named by kind, \

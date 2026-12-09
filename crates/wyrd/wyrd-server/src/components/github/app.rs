@@ -116,7 +116,8 @@ pub(crate) struct PullRequestSide {
 pub(crate) struct PullRequestRepository {
     /// Stable repository id.
     pub(crate) id: u64,
-    /// `owner/name`; display only, since a rename keeps `id`.
+    /// The repository's current `owner/name`; GitHub omits it for a
+    /// deleted fork.
     #[serde(default)]
     pub(crate) full_name: Option<String>,
 }
@@ -125,11 +126,10 @@ pub(crate) struct PullRequestRepository {
 /// GitHub's current state of the pull request.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PullRequestBody {
-    /// Title; display only, so a body without one still admits.
-    #[serde(default)]
-    pub(crate) title: Option<String>,
     /// `open` or `closed`.
     pub(crate) state: String,
+    /// The pull request's current title.
+    pub(crate) title: String,
     /// Whether it is a draft.
     #[serde(default)]
     pub(crate) draft: bool,

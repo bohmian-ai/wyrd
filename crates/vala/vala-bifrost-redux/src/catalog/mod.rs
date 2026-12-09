@@ -29,10 +29,12 @@ pub use bifrost_catalog::{
     BifrostCatalog, CompactionRegistration, CreateTableRequest, MAX_PHYSICAL_LEAF_COLUMNS,
     PinnedIcebergFile, PinnedSealedTable, TableDefinition, TableUid,
 };
+pub(crate) use bifrost_catalog::{CachedPinnedSnapshot, CachedSnapshotDataFile};
 #[cfg(any(test, feature = "test-support"))]
 pub use bifrost_catalog::{
     inject_metadata_not_found_for_test, pause_next_alter_after_publication_for_test,
-    reset_cut_reads_for_test, reset_sealed_pin_count_for_test, sealed_pin_count_for_test,
+    reset_cut_reads_for_test, reset_metadata_reads_for_test, reset_sealed_pin_count_for_test,
+    sealed_pin_count_for_test,
 };
 pub use error::BifrostCatalogError;
 pub use layout::{

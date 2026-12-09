@@ -8,7 +8,6 @@ use wyrd_runtime::{DelegationStep, Principal, needs_root_resolution};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::CardUid;
 
-use crate::components::auth::routes::store_unavailable;
 use crate::components::auth::token_extract::verify_authenticated_principal;
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
@@ -74,9 +73,10 @@ impl AuthenticatedPrincipal {
     ///
     /// A bearer already signing `root` is returned unchanged without a store
     /// read; a rootless bearer is narrowed to `root` under its signed Card
-    /// access by [`select_request_root`], in a read-only tenant transaction
-    /// that records no activity. Every bearer ingress that accepts the
-    /// selector routes through here.
+    /// access by [`select_request_root`] over the authority cache's root
+    /// graph, which reads the tenant store only on a miss and records no
+    /// activity. Every bearer ingress that accepts the selector routes
+    /// through here.
     ///
     /// # Errors
     /// Returns [`WyrdError::SignedWorkloadMismatch`] for a different signed
@@ -95,14 +95,14 @@ impl AuthenticatedPrincipal {
         if !needs_root_resolution(principal, &self.verified.delegation_chain, root)? {
             return Ok(self);
         }
-        let mut conn = state
-            .postgres
-            .tenant_conn(principal.tenant_id)
-            .await
-            .map_err(store_unavailable)?;
-        Ok(select_request_root(&mut conn, &self.verified, root)
-            .await?
-            .map_or(self, |selected| Self::from_verified(Arc::new(selected))))
+        Ok(select_request_root(
+            &state.auth.authority,
+            state.postgres.wyrd(),
+            &self.verified,
+            root,
+        )
+        .await?
+        .map_or(self, |selected| Self::from_verified(Arc::new(selected))))
     }
 }
 

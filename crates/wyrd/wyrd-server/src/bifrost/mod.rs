@@ -3,5 +3,6 @@
 //! conversion and schema fingerprinting the register path needs.
 
 pub mod convert;
+pub mod expiration;
 pub mod routes;
 pub mod service;

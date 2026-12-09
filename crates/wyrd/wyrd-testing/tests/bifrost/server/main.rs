@@ -6,8 +6,11 @@
 
 mod audit_retention;
 mod experiment_tracking;
+mod expiration;
 mod observe_ingest;
 mod owner_inspection;
+mod platform_telemetry;
 mod query;
 mod query_lifecycle;
+mod rum;
 mod verification_runtime;

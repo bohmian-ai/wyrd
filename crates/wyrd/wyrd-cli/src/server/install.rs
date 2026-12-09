@@ -465,24 +465,16 @@ fn extract(bundle: &Path, dest: &Path) -> Result<(), WyrdCliError> {
     })
 }
 
-/// Modules the pinned adapter-node build generates at the top of `ui/build`:
-/// the listener entry, the handler it serves, and the env and shim support
-/// both import.
-const UI_MODULES: [&str; 4] = [
-    "ui/build/index.js",
-    "ui/build/handler.js",
-    "ui/build/env.js",
-    "ui/build/shims.js",
-];
+/// The standalone Node listener and React Router v7 server bundle.
+const UI_MODULES: [&str; 2] = ["ui/build/index.js", "ui/build/server/index.js"];
 
 /// The one rule deciding whether an extracted version directory is a
 /// runnable installation, applied to fresh extractions, cached versions
 /// before activation, and the active installation.
 ///
 /// `scripts/build.sh bundle` stages the `wyrd-server` binary and the
-/// adapter-node production UI: a module `ui/package.json`, the non-empty
-/// generated [`UI_MODULES`], at least one generated server chunk under
-/// `ui/build/server`, the client manifest `ui/build/client/_app/version.json`,
+/// React Router v7 production UI: a module `ui/package.json`, the non-empty
+/// generated [`UI_MODULES`], client static assets under `ui/build/client`,
 /// and an installed `ui/node_modules/<name>/package.json` for every declared
 /// production dependency. These static layout checks reject empty markers
 /// and partial payloads; loading the JavaScript stays with the launch-time
@@ -500,9 +492,8 @@ fn check_payload(dir: &Path) -> Result<(), String> {
     };
     required("wyrd-server")?;
     UI_MODULES.into_iter().try_for_each(required)?;
-    required("ui/build/client/_app/version.json")?;
-    if !contains_file(&dir.join("ui/build/server")) {
-        return Err("ui/build/server has no generated server chunks".to_owned());
+    if !contains_file(&dir.join("ui/build/client")) {
+        return Err("ui/build/client has no generated client assets".to_owned());
     }
     let package = std::fs::read(dir.join("ui/package.json"))
         .ok()

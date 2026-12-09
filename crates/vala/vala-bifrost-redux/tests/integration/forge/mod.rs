@@ -9,6 +9,7 @@ mod compaction_admission;
 mod expired_cleanup;
 mod managed_rewrite;
 mod orphan_cleanup;
+mod partition_expiry;
 mod production_routes;
 mod promotion;
 mod publication;

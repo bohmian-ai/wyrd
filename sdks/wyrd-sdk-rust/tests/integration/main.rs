@@ -38,6 +38,10 @@ mod query_bifrost;
 mod query_coverage;
 /// A connected repository's review policy, declared and selected.
 mod repository_declaration;
+/// Browser RUM ingest, reads, and private source-map resolution.
+mod rum;
+/// Saved queries, charts and dashboards shared and run as each viewer.
+mod saved_analytics;
 mod saved_user_auth;
 mod scheduled_drift_alerts_operator;
 /// Every handle's `connect` forms against a real server.
@@ -47,6 +51,8 @@ mod signed_in_development;
 mod support;
 /// The canonical support desk, from the checked-in example.
 mod support_desk;
+/// Rows of known size read back as exact tenant usage.
+mod usage;
 /// Hosted verification under contended process memory and its deadline.
 mod verification_capacity;
 /// Every Verifier action and Run check kind, and every extractable format.

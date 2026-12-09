@@ -85,13 +85,16 @@ const chartFields = {
  * RFC 3339 bounds and `$3` as the bucket interval, casting them in SQL.
  */
 export const ChartInputSchema = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('timeseries'), ...chartFields, x: column, y: z.array(column).min(1), series: column.optional() }).strict(),
+  z.object({ type: z.literal('timeseries'), ...chartFields, x: column, y: z.array(column).min(1), series: column.optional(), mark: z.enum(['line', 'bar']).optional() }).strict(),
   z.object({ type: z.literal('bar'), ...chartFields, x: column, y: z.array(column).min(1) }).strict(),
   z.object({ type: z.literal('stat'), ...chartFields, y: z.array(column).length(1).optional() }).strict(),
   z.object({ type: z.literal('table'), ...chartFields }).strict()
 ]);
 
-/** The input of `CardHeader`: one exact Card plus the host's tabs. */
+/** A `cards.list` version-page continuation: the opaque `next_cursor` of the page before. */
+const versionCursor = z.string().min(1).max(1000);
+
+/** The input of `CardHeader`: one exact Card plus the host's tabs; `chooser` opens the version chooser on its page, absent `cursor` the first. */
 export const CardHeaderInputSchema = z
   .object({
     cardRef: CardRefSchema,
@@ -99,12 +102,10 @@ export const CardHeaderInputSchema = z
       .array(z.object({ id: z.string().min(1), label: z.string().min(1) }).strict())
       .max(12)
       .optional(),
-    tab: z.string().min(1).optional()
+    tab: z.string().min(1).optional(),
+    chooser: z.object({ cursor: versionCursor.optional() }).strict().optional()
   })
   .strict();
-
-/** The pages an inventory follows through `cards.list` cursors at most. */
-export const INVENTORY_PAGES = 20;
 
 /** Inventory filters; each maps onto the `cards.list` request field of the same meaning. */
 const inventoryFilters = {
@@ -118,10 +119,11 @@ const inventoryFilters = {
   include_prerelease: z.boolean().optional()
 };
 
-/** The input of `CardInventory`: filters and how many server pages to show. */
-export const CardInventoryInputSchema = z
-  .object({ ...inventoryFilters, pages: z.number().int().min(1).max(INVENTORY_PAGES).optional() })
-  .strict();
+/** A `cards.list` continuation: the opaque `next_cursor` of the page before. */
+const inventoryCursor = z.string().min(1).max(1000);
+
+/** The input of `CardInventory`: filters and the page; absent `cursor` is the first page. */
+export const CardInventoryInputSchema = z.object({ ...inventoryFilters, cursor: inventoryCursor.optional() }).strict();
 
 /** The input of an exact-Card detail component. */
 export const CardDetailInputSchema = z.object({ cardRef: CardRefSchema }).strict();
@@ -138,23 +140,59 @@ export const PromptInputSchema = z.object({ cardRef: promptRef }).strict();
 /** The input of a Verifier component: one exact Verifier Card. */
 export const VerifierInputSchema = z.object({ cardRef: CardRefSchema.extend({ kind: z.literal('Verifier') }) }).strict();
 
+/** A `cards.related` continuation: the opaque `next_cursor` of the page before. */
+const relatedCursor = z.string().min(1).max(1000);
+
+/** The input of a related-Card panel: its exact Card and the page; absent `cursor` is the first page. */
+const relatedPage = <T extends z.ZodRawShape>(schema: z.ZodObject<T>) => schema.extend({ cursor: relatedCursor.optional() }).strict();
+
+/** The input of `RelationshipList`: its exact Card, the page and, when given, the only kinds of referencing Cards it lists. */
+export const RelationshipListInputSchema = CardDetailInputSchema.extend({
+  cursor: relatedCursor.optional(),
+  kinds: z.array(z.enum(CARD_KINDS)).min(1).max(CARD_KINDS.length).optional()
+}).strict();
+
+/** Show the next page of a related-Card panel. */
+const moreRelated = {
+  description: "Show the next page of related Cards, continuing from this page's server cursor; Back returns to this one.",
+  input: z.object({ cursor: relatedCursor }).strict(),
+  completion: 'host-navigation'
+} as const;
+
 /** The Show choices of the Repositories index: every row, ready ones, registered ones that start nothing, and repositories with no Card. */
 export const REPOSITORY_SHOWS = ['all', 'ready', 'inactive', 'undeclared'] as const;
-const repositoryFilters = { query: z.string().max(200).optional(), show: z.enum(REPOSITORY_SHOWS).optional() };
+const repositoryFilters = {
+  query: z.string().max(200).optional(),
+  show: z.enum(REPOSITORY_SHOWS).optional(),
+  /** The opaque `next_cursor` of the page before this one; absent for the first page. */
+  cursor: z.string().min(1).max(1000).optional()
+};
 
-/** The input of `RepositoryIndex`: the search text and the Show choice. */
+/** The input of `RepositoryIndex`: the search text, the Show choice and the page. */
 export const RepositoryIndexInputSchema = z.object(repositoryFilters).strict();
 
-/** The input of `RepositoryPolicy`: one exact Repository Card and which declaration text to show. */
+/** The input of `RepositoryPolicy`: one exact Repository Card, which declaration text to show and, when open, the version chooser's page. */
 export const RepositoryPolicyInputSchema = z
-  .object({ cardRef: CardRefSchema.extend({ kind: z.literal('Repository') }), declaration: z.enum(['yaml', 'toml']).optional() })
+  .object({
+    cardRef: CardRefSchema.extend({ kind: z.literal('Repository') }),
+    declaration: z.enum(['yaml', 'toml']).optional(),
+    chooser: z.object({ cursor: versionCursor.optional() }).strict().optional()
+  })
   .strict();
 
-/** One pull request of one Repository Card and, when known, one of its review sets: what a link to its review sets names. */
-export const PullRequestRefSchema = z.object({ repository: z.string().min(1).max(200), number: z.number().int().min(1), generation: z.string().min(1).max(64).optional() }).strict();
+/** A pull request's provider identity: the provider web host and the stable base repository id. */
+const pullRequestIdentity = { host: z.string().min(1).max(255), repository_id: z.string().min(1).max(64) };
 
-/** One pull request of one Repository Card, by the Card name its admissions recorded and its number, and, for a pinned link, one exact review set. */
-export const ReviewSetsInputSchema = PullRequestRefSchema;
+/**
+ * One pull request of one Repository Card, by the Card name a host routes by
+ * and its number, and when known its provider identity and one exact review
+ * set: what a link to its reviews names. A link without the identity is
+ * resolved once through the Repository Card.
+ */
+export const PullRequestRefSchema = z
+  .object({ repository: z.string().min(1).max(200), number: z.number().int().min(1), ...pullRequestIdentity, generation: z.string().min(1).max(64) })
+  .partial({ host: true, repository_id: true, generation: true })
+  .strict();
 
 /** The input of `RepositoryDeclare`: the provider's stable id of one reachable repository. */
 export const RepositoryDeclareInputSchema = z.object({ repositoryId: z.string().min(1).max(64) }).strict();
@@ -189,15 +227,30 @@ export const ExecutionInputSchema = z
     invocations: z.string().min(1).max(4096).optional(),
     publications: z.string().min(1).max(4096).optional(),
     /** Continue the open finding's other reviewers from this cursor. */
-    feedback: z.string().min(1).max(2048).optional()
+    feedback: z.string().min(1).max(2048).optional(),
+    /** The selected session source's page: the index of its first member in the recorded source, a multiple of 50. */
+    members: z.number().int().min(0).multipleOf(50).optional()
   })
   .strict();
 
-/** The input of `VersionDiff`: one exact Prompt and another registered version; absent, the version before it. */
+/**
+ * The input of `VersionDiff`: one exact Prompt, the page of its versions
+ * (absent `cursor` is the first) and, once the reader chose one, the exact
+ * counterpart to compare with, by its own UID when known. Absent, nothing
+ * is compared.
+ */
 export const VersionDiffInputSchema = z
-  .object({ cardRef: promptRef, otherVersion: exactVersion.optional() })
+  .object({ cardRef: promptRef, cursor: versionCursor.optional(), otherVersion: exactVersion.optional(), otherUid: z.string().min(1).optional() })
   .strict()
+  .refine((input) => input.otherUid === undefined || input.otherVersion !== undefined, { message: 'names the counterpart chosen by otherVersion', path: ['otherUid'] })
   .refine((input) => input.otherVersion !== input.cardRef.version, { message: 'must differ from cardRef.version', path: ['otherVersion'] });
+
+/** Show one page of a Card family's versions. */
+const moreVersions = {
+  description: "Show this page of the Card family's versions, continuing from a server cursor; absent, the first page. Back returns to the page before.",
+  input: z.object({ cursor: versionCursor.optional() }).strict(),
+  completion: 'host-navigation'
+} as const;
 
 /** Open one exact Card version. */
 const openCard = {
@@ -219,8 +272,8 @@ const declareRepository = {
 /** A bind value: JSON null, boolean, number, or string. */
 const queryParam = z.union([z.null(), z.boolean(), z.number(), z.string()]);
 
-/** Wyrd ownership columns every canonical signal table carries. */
-const OWNERSHIP = ['workload_card_uid', 'subject_card_uid', 'run_id'] as const;
+/** Wyrd ownership columns every canonical signal table carries, with the subject identity stamped beside its Card UID. */
+const OWNERSHIP = ['workload_card_uid', 'subject_card_uid', 'subject_kind', 'subject_name', 'subject_version', 'run_id'] as const;
 /** Resource labels the signal tables promote; kept apart from Wyrd ownership. */
 const RESOURCE = ['service_name', 'service_version', 'service_namespace', 'deployment_environment', 'scope_name'] as const;
 
@@ -244,29 +297,81 @@ const SPAN_FILTERS = [
  * direct execution is never queued: `completed` once its result is visible,
  * else `not recorded`.
  */
-// Every read of this population binds its range first, so `$1` here is the range start. An execution's
-// states and result are recorded after its input, so the joins read from that start on, with an hour of
-// slack for clocks, and never the tenant's whole history.
+// A range read binds its range first, so `$1` there is the range start. An execution's states and result are
+// recorded after its input, so the joins read from that start on, with an hour of slack for clocks, and never
+// the tenant's whole history.
 // ponytail: states and results stay unbounded above, since work accepted in the range may end any time later.
 const SINCE = "$1::timestamptz - INTERVAL '1 hour'";
-export const EXECUTIONS =
+/**
+ * The execution population over one source predicate: `events` selects the
+ * status and checkpoint rows, `results` (empty or ending in AND) narrows the
+ * selected result, and `inputs` (empty or a WHERE) the input records. Range,
+ * identity and binding reads share this one status and result selection.
+ * `repository` is the subject's Card name when the subject is a Repository
+ * Card, so one family matches across its versions and never another kind
+ * sharing the name.
+ */
+const executionSource = (events: string, results: string, inputs: string) =>
   '(SELECT i.execution_id, i.recorded_at, i.verifier_card_uid, i.binding_id, i.group_id, i.origin, i.run_id, ' +
-  'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, i.service_name, i.service_version, i.deployment_environment, ' +
-  // A pull request execution's Repository Card and number as one value, the review set that admitted it, the head it
-  // reviewed and the policy version that admitted it; text, so no other origin's input is ever cast.
-  "CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '#' || (i.inputs ->> 'number') END AS pull_request, CASE WHEN i.origin = 'pull_request' THEN i.inputs ->> 'generation' END AS review_set, " +
-  "CASE WHEN i.origin = 'pull_request' THEN i.inputs -> 'head' ->> 'sha' END AS head, CASE WHEN i.origin = 'pull_request' THEN i.subject_name || '@' || i.subject_version END AS policy, " +
-  'r.result_id, r.verdict, r.ended_at, ' +
-  "CASE WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END ELSE coalesce(q.status, 'pending') END AS status " +
+  'i.subject_kind, i.subject_name, i.subject_version, i.subject_card_uid, i.workload_card_uid, ' +
+  "CASE WHEN i.subject_kind = 'Repository' THEN i.subject_name END AS repository, i.service_name, i.service_version, i.deployment_environment, " +
+  'r.result_id, r.verdict, r.started_at, r.ended_at, r.window_start, r.window_end, ' +
+  "CASE WHEN i.origin = 'direct' THEN CASE WHEN r.result_id IS NOT NULL THEN 'completed' ELSE 'not recorded' END ELSE coalesce(s.status, 'pending') END AS status " +
   'FROM bifrost.verification.execution_inputs i ' +
   // Rows of one instant have no recorded order; the event id only makes the choice repeatable.
-  "LEFT JOIN (SELECT execution_id, last_value(status ORDER BY occurred_at, event_id) AS status FROM bifrost.verification.execution_events WHERE event = 'status' " +
-  `AND occurred_at >= ${SINCE} GROUP BY execution_id) q ON q.execution_id = i.execution_id ` +
-  "LEFT JOIN (SELECT e.execution_id, e.value -> 'terminal' ->> 'result_id' AS result_id " +
-  'FROM bifrost.verification.execution_events e ' +
-  `JOIN (SELECT execution_id, max(sequence) AS sequence FROM bifrost.verification.execution_events WHERE event = 'checkpoint' AND occurred_at >= ${SINCE} GROUP BY execution_id) l ` +
-  `ON l.execution_id = e.execution_id AND l.sequence = e.sequence WHERE e.event = 'checkpoint' AND e.occurred_at >= ${SINCE}) s ON s.execution_id = i.execution_id ` +
-  `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND r.ended_at >= ${SINCE} AND (i.origin = 'direct' OR r.result_id = s.result_id)) AS executions`;
+  `LEFT JOIN (
+    SELECT execution_id,
+      last_value(status ORDER BY occurred_at, event_id)
+        FILTER (WHERE event = 'status') AS status,
+      last_value(value -> 'terminal' ->> 'result_id' ORDER BY sequence, event_id)
+        FILTER (WHERE event = 'checkpoint') AS result_id
+    FROM bifrost.verification.execution_events
+    WHERE ${events} AND event IN ('status', 'checkpoint')
+    GROUP BY execution_id
+  ) s ON s.execution_id = i.execution_id ` +
+  `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND ${results}(i.origin = 'direct' OR r.result_id = s.result_id)${inputs}) AS executions`;
+const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${SINCE} AND `, '');
+
+/**
+ * The same population for exactly the executions `ids` names, such as
+ * `$1, $2`: one identity lookup with no time window, so an execution of any
+ * age keeps its recorded status and selected result.
+ */
+export const executionsById = (ids: string): string => executionSource(`execution_id IN (${ids})`, '', ` WHERE i.execution_id IN (${ids})`);
+
+/**
+ * The same population for the executions whose selected result completed in
+ * the range, `$1` inclusive to `$2` exclusive, whenever they were admitted:
+ * each result's finish time bounds the scan, and the input, status and
+ * checkpoint reads are limited to those executions. `inputs`, empty or
+ * starting with AND, narrows the input records further. A row whose
+ * `result_id` is null has no selected result in range; a queued execution's
+ * unselected retry never counts as its outcome.
+ */
+export const executionsCompleted = (inputs = ''): string => {
+  const ids = 'SELECT execution_id FROM bifrost.verification.results WHERE ended_at >= $1::timestamptz AND ended_at < $2::timestamptz';
+  return executionSource(`execution_id IN (${ids})`, 'r.ended_at >= $1::timestamptz AND r.ended_at < $2::timestamptz AND ', ` WHERE i.execution_id IN (${ids})${inputs}`);
+};
+
+/** The same population for every execution of one binding, `binding` its placeholder: the whole retained history, never a guessed window. */
+export const executionsOfBinding = (binding: string): string =>
+  executionSource(`execution_id IN (SELECT execution_id FROM bifrost.verification.execution_inputs WHERE binding_id = ${binding})`, '', ` WHERE i.binding_id = ${binding}`);
+
+/** Execution columns only the pull request review record holds: read through {@link withReviews}, and only by a read that names one. */
+export const REVIEW_COLUMNS = ['pull_request', 'review_set', 'head', 'policy', 'pr_repository', 'pr_host', 'pr_repository_id', 'pr_number'] as const;
+
+/**
+ * `source` (an `executions` population) with each execution's frozen pull
+ * request review record: its Repository policy name and number as one label,
+ * the generation that admitted it, the head it reviewed, the policy version,
+ * and the provider identity a link names. Another origin reads nulls.
+ */
+export const withReviews = (source: string): string =>
+  '(SELECT executions.*, ' +
+  "p.repository_policy_ref['name'] || '#' || CAST(p.pr_number AS VARCHAR) AS pull_request, p.generation AS review_set, p.head_sha AS head, " +
+  "p.repository_policy_ref['name'] || '@' || p.repository_policy_ref['version'] AS policy, " +
+  "p.repository_policy_ref['name'] AS pr_repository, p.host AS pr_host, p.repository_id AS pr_repository_id, p.pr_number " +
+  `FROM ${source} LEFT JOIN bifrost.github.pull_request_reviews p ON p.execution_id = executions.execution_id AND p.verifier_card_uid = executions.verifier_card_uid) AS executions`;
 
 /**
  * The Observe signals and their canonical tables, and Verify's `executions`:
@@ -315,7 +420,7 @@ export const SIGNALS = {
     time: 'recorded_at',
     columns: ['recorded_at', 'verifier_card_uid', 'subject_name', 'run_id', 'group_id', 'service_name', 'status', 'verdict'],
     filters: [
-      'status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id', 'origin', 'binding_id', 'subject_kind', 'subject_version',
+      'status', 'verdict', 'verifier_card_uid', 'service_name', 'subject_name', 'run_id', 'group_id', 'repository', 'origin', 'binding_id', 'subject_kind', 'subject_version',
       'subject_card_uid', 'workload_card_uid', 'service_version', 'deployment_environment', 'execution_id', 'result_id', 'pull_request', 'review_set'
     ],
     more: ['ended_at', 'pull_request', 'review_set', 'head', 'policy']
@@ -331,18 +436,21 @@ export function signalColumns(signal: Signal): readonly string[] {
   return [...new Set([...SIGNALS[signal].columns, ...SIGNALS[signal].filters, ...SIGNALS[signal].more])];
 }
 
-/** Columns that order a list's rows sharing the sort value and event time: each row's identity. A metric point list has none and is not sorted or paged. */
+/**
+ * Columns that order a list's rows sharing the sort value and event time:
+ * each row's unique identity.
+ */
 export const TIES: Record<Signal, readonly string[]> = {
   traces: ['trace_id', 'span_id'],
   spans: ['trace_id', 'span_id'],
-  logs: ['observed_time_unix_nano', 'wyrd_request_id'],
-  metrics: [],
+  logs: ['wyrd_row_id'],
+  metrics: ['wyrd_row_id'],
   executions: ['execution_id']
 };
 
-/** Columns a list of `signal` sorts by on the server: its default and filter columns but its ids. */
+/** Columns a list of `signal` sorts by on the server: its default and filter columns but its ids. Recorded metric points keep their newest-first order. */
 export function sortColumns(signal: Signal): readonly string[] {
-  if (!TIES[signal].length) return [];
+  if (signal === 'metrics') return [];
   return [...new Set<string>([...SIGNALS[signal].columns, ...SIGNALS[signal].filters])].filter((column) => !(IDS as readonly string[]).includes(column));
 }
 
@@ -364,6 +472,16 @@ export function cursorColumns(signal: Signal, sort?: ListSort): readonly string[
 
 /** One page cursor: the cursor columns' values of the row a page starts after or ends before. */
 const cursor = z.array(queryParam).min(1).max(8);
+
+/**
+ * One pull request by its provider identity and number, and, for a pinned
+ * link, one exact review generation. `history` continues the review history
+ * after one generation and `members` the selected review's members after
+ * one member, each as that row's cursor values.
+ */
+export const ReviewSetsInputSchema = z
+  .object({ ...pullRequestIdentity, number: z.number().int().min(1), generation: z.string().min(1).max(64).optional(), history: cursor.optional(), members: cursor.optional() })
+  .strict();
 
 /** One WHERE clause: a column equal to a bound value, or with `not`, distinct from it. A null value matches an unset column. */
 export const FilterSchema = z.object({ column: z.string().min(1), value: queryParam, not: z.boolean().optional() }).strict();
@@ -443,8 +561,7 @@ export const RecordTableInputSchema = z.union([
       if (input.after && input.before) context.addIssue({ code: 'custom', path: ['before'], message: 'a page reads after or before one row, not both' });
       const page = input.after ? 'after' : 'before';
       const keys = input.after ?? input.before;
-      if (keys && !TIES[input.signal].length) context.addIssue({ code: 'custom', path: [page], message: `a ${input.signal} list is not paged` });
-      else if (keys && keys.length !== cursorColumns(input.signal, input.sort).length)
+      if (keys && keys.length !== cursorColumns(input.signal, input.sort).length)
         context.addIssue({ code: 'custom', path: [page], message: `a cursor holds ${cursorColumns(input.signal, input.sort).join(', ')}` });
       knownColumns(input.signal, input.columns ?? [], columns, ['columns'], context);
       knownColumns(input.signal, (input.where ?? []).map((each) => each.column), SIGNALS[input.signal].filters, ['where'], context);
@@ -456,10 +573,8 @@ export const RecordTableInputSchema = z.union([
 /** The input of `TraceWaterfall`: one exact trace; `spanId` marks the selected span. Range is navigation context only. */
 export const TraceWaterfallInputSchema = z.object({ traceId, spanId: spanId.optional(), range: RangeSchema.optional() }).strict();
 
-/** One log record's exact identity: its event and observed instants and the request that wrote it. */
-export const LogKeySchema = z
-  .object({ time_unix_nano: z.string().min(1), observed_time_unix_nano: z.string().min(1), wyrd_request_id: z.string().min(1) })
-  .strict();
+/** One log record's exact identity: its event instant and server-stamped row id (hex). */
+export const LogKeySchema = z.object({ time_unix_nano: z.string().min(1), wyrd_row_id: z.string().min(1) }).strict();
 
 /** The input of `RecordDetail`: one exact span, or one log record. */
 export const RecordDetailInputSchema = z.union([z.object({ traceId, spanId }).strict(), z.object({ log: LogKeySchema }).strict()]);
@@ -547,7 +662,7 @@ export const components = {
   },
   CardHeader: {
     description:
-      'An exact Card version: name, kind, version select, status, uid copy, tabs, and the primary action.',
+      'An exact Card version: name, kind, lifecycle status, uid copy, tabs, the primary action and, once opened, a chooser of one page of its family\'s versions, highest SemVer precedence first.',
     input: CardHeaderInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
@@ -556,6 +671,7 @@ export const components = {
         input: z.object({ card_ref: CardRefSchema }).strict(),
         completion: 'host-navigation'
       },
+      'card.versions': moreVersions,
       'card.tab': {
         description: 'Show one of the host-supplied tabs.',
         input: z.object({ tab: z.string().min(1) }).strict(),
@@ -581,8 +697,8 @@ export const components = {
         completion: 'host-navigation'
       },
       'cards.more': {
-        description: "Show one more page, following the last page's server cursor.",
-        input: z.object({ pages: z.number().int().min(2).max(INVENTORY_PAGES) }).strict(),
+        description: "Show the next page, continuing from this page's server cursor; Back returns to this one.",
+        input: z.object({ cursor: inventoryCursor }).strict(),
         completion: 'host-navigation'
       },
       'card.open': openCard
@@ -595,10 +711,11 @@ export const components = {
     emits: {}
   },
   RelationshipList: {
-    description: "An exact Card's server-derived relationships: each exact outbound and inbound Card reference.",
-    input: CardDetailInputSchema,
+    description:
+      "An exact Card's server-derived relationships: each exact outbound Card reference, then one page of the readable Cards referencing it, of the given kinds when named, paged by server cursor.",
+    input: RelationshipListInputSchema,
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   ArtifactTable: {
     description: 'The files registration recorded for one exact Card version: relative path, size, SHA-256 digest and content type.',
@@ -620,22 +737,24 @@ export const components = {
     emits: {}
   },
   UsedBy: {
-    description: "The Agents whose spec references an exact Prompt, from its server-derived inbound relationships, with each Agent's execution route.",
-    input: PromptInputSchema,
+    description:
+      'One page of the exact readable Agents whose spec references an exact Prompt, from its server-derived inbound relationships, paged by server cursor.',
+    input: relatedPage(PromptInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   VersionDiff: {
     description:
-      'The authored differences between two registered versions of one Prompt: provider, model, system text, messages, settings, response format and derived variables.',
+      "One page of a Prompt family's versions, highest SemVer precedence first, and, once the reader chooses one, the authored differences from that exact version: provider, model, system text, messages, settings, response format and derived variables.",
     input: VersionDiffInputSchema,
-    states: ['populated', 'empty', 'denied', 'error', 'loading'],
+    states: ['populated', 'denied', 'error', 'loading'],
     emits: {
       'prompt.compare': {
-        description: 'Compare the Prompt with this other registered version.',
-        input: z.object({ other_version: exactVersion }).strict(),
+        description: 'Compare the Prompt with this other exact registered version, by its UID when given.',
+        input: z.object({ other_version: exactVersion, other_uid: z.string().min(1).optional() }).strict(),
         completion: 'host-navigation'
-      }
+      },
+      'card.versions': moreVersions
     }
   },
   VerifierDefinition: {
@@ -647,10 +766,10 @@ export const components = {
   },
   RunsOn: {
     description:
-      "The Services and Agents whose bindings pin an exact Verifier version, from its server-derived inbound relationships, with each binding's subject and when it runs.",
-    input: VerifierInputSchema,
+      "One page of the readable Services and Agents referencing an exact Verifier version, from its server-derived inbound relationships, with each binding that pins it, its subject and when it runs, paged by server cursor.",
+    input: relatedPage(VerifierInputSchema),
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
-    emits: { 'card.open': openCard }
+    emits: { 'card.open': openCard, 'related.more': moreRelated }
   },
   RepositoryIndex: {
     description:
@@ -658,7 +777,7 @@ export const components = {
     input: RepositoryIndexInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
-      'repository.filter': { description: 'Replace the search text and Show choice.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
+      'repository.filter': { description: 'Replace the search text and Show choice, or open the next page of the same filter.', input: z.object(repositoryFilters).strict(), completion: 'host-navigation' },
       'card.open': openCard,
       'repository.declare': declareRepository,
       'connection.open': openConnection
@@ -666,11 +785,12 @@ export const components = {
   },
   RepositoryPolicy: {
     description:
-      "One exact Repository Card version: whether it is the selected policy, GitHub access, automatic verification, its exact Verifier bindings and its read-only declaration as Card YAML or a wyrd.toml projection.",
+      "One exact Repository Card version: whether it is the selected policy, GitHub access and automatic verification from its server-derived status, its exact Verifier bindings, its read-only declaration as Card YAML or a wyrd.toml projection and, once opened, a chooser of one page of its versions, highest SemVer precedence first.",
     input: RepositoryPolicyInputSchema,
     states: ['populated', 'denied', 'error', 'loading'],
     emits: {
       'card.version': { description: 'View another exact version of this Repository; selection does not change.', input: z.object({ card_ref: CardRefSchema }).strict(), completion: 'host-navigation' },
+      'card.versions': moreVersions,
       'card.open': openCard,
       'repository.declaration': { description: 'Show the declaration as Card YAML or as a wyrd.toml projection.', input: z.object({ declaration: z.enum(['yaml', 'toml']) }).strict(), completion: 'host-navigation' },
       'connection.open': openConnection
@@ -678,13 +798,14 @@ export const components = {
   },
   ReviewSets: {
     description:
-      "One pull request of a Repository: its retained review sets newest first, the latest or one pinned set selected, and that set's frozen members, each with its own status, verdict and failed requirements. A set has no combined verdict.",
+      "One pull request by its provider identity: its retained review generations newest first, 50 per page, the latest or one pinned generation selected, and that generation's frozen members 50 per page, each with its own recorded admission, execution status, verdict and failed requirements. A generation has no combined verdict.",
     input: ReviewSetsInputSchema,
     states: ['populated', 'empty', 'denied', 'error', 'loading'],
     emits: {
       'review_set.open': {
-        description: 'Show one exact review set of this pull request, or with no generation follow the latest.',
-        input: z.object({ generation: z.string().min(1).max(64).optional() }).strict(),
+        description:
+          'Show one exact review generation of this pull request, or with no generation follow the latest; `history` continues the review history and `members` the generation\'s members after the given row.',
+        input: z.object({ generation: z.string().min(1).max(64).optional(), history: cursor.optional(), members: cursor.optional() }).strict(),
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open one exact member execution.', input: z.object({ execution_id: z.string().min(1).max(200) }).strict(), completion: 'host-navigation' },
@@ -723,8 +844,13 @@ export const components = {
         completion: 'host-navigation'
       },
       'execution.page': {
-        description: "Read the page after the one shown, following the server's opaque cursor.",
-        input: z.union([z.object({ invocations: z.string().min(1) }).strict(), z.object({ publications: z.string().min(1) }).strict(), z.object({ feedback: z.string().min(1) }).strict()]),
+        description: "Read another page: the next one after the server's opaque cursor, or the selected session source's members from one recorded index.",
+        input: z.union([
+          z.object({ invocations: z.string().min(1) }).strict(),
+          z.object({ publications: z.string().min(1) }).strict(),
+          z.object({ feedback: z.string().min(1) }).strict(),
+          z.object({ members: z.number().int().min(0).multipleOf(50) }).strict()
+        ]),
         completion: 'host-navigation'
       },
       'execution.open': {
@@ -763,7 +889,7 @@ export const components = {
         completion: 'host-navigation'
       },
       'record.open': { description: 'Open the exact trace an input names, read with the viewer\'s current permissions.', input: spanRef, completion: 'host-navigation' },
-      'pull_request.open': { description: 'Open the review sets of the pull request this execution was admitted for, pinned to its own review set.', input: PullRequestRefSchema, completion: 'host-navigation' },
+      'pull_request.open': { description: 'Open the reviews of the pull request this execution was admitted for, pinned to its own review generation when it was recorded.', input: PullRequestRefSchema, completion: 'host-navigation' },
       'card.open': openCard
     }
   },
@@ -852,6 +978,7 @@ export type CardHeaderInput = z.infer<typeof CardHeaderInputSchema>;
 export type CardInventoryInput = z.infer<typeof CardInventoryInputSchema>;
 /** A validated exact-Card detail input. */
 export type CardDetailInput = z.infer<typeof CardDetailInputSchema>;
+export type RelationshipListInput = z.infer<typeof RelationshipListInputSchema>;
 /** A validated `CardFacts` input. */
 export type CardFactsInput = z.infer<typeof CardFactsInputSchema>;
 /** A validated `RepositoryIndex` input. */
@@ -860,7 +987,9 @@ export type RepositoryIndexInput = z.infer<typeof RepositoryIndexInputSchema>;
 export type RepositoryPolicyInput = z.infer<typeof RepositoryPolicyInputSchema>;
 /** A validated `RepositoryDeclare` input. */
 export type RepositoryDeclareInput = z.infer<typeof RepositoryDeclareInputSchema>;
-/** One pull request whose review sets are read. */
+/** A link to one pull request's reviews. */
+export type PullRequestRef = z.infer<typeof PullRequestRefSchema>;
+/** One pull request whose review generations are read. */
 export type ReviewSetsInput = z.infer<typeof ReviewSetsInputSchema>;
 /** A validated `GithubIntegration` input. */
 export type GithubIntegrationInput = z.infer<typeof GithubIntegrationInputSchema>;

@@ -1,0 +1,333 @@
+.wyrd-card-inventory {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+.wyrd-card-inventory-find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.wyrd-card-inventory-btn {
+  height: 34px;
+  min-width: 34px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--text);
+  font: 13px var(--font-sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.wyrd-card-inventory-btn:hover:not(:disabled),
+.wyrd-card-inventory-status:hover {
+  background: var(--surface-hover);
+}
+.wyrd-card-inventory-btn[aria-pressed='true'] {
+  border-color: var(--selected-border);
+  background: var(--declare-soft);
+}
+.wyrd-card-inventory-field {
+  flex: 1 1 520px;
+  min-width: 0;
+  height: 34px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 10px;
+  border: 1px solid var(--selected-border);
+  border-radius: var(--r);
+  background: var(--surface);
+  color: var(--muted);
+}
+.wyrd-card-inventory-field:focus-within {
+  border-color: var(--declare);
+}
+.wyrd-card-inventory-word {
+  color: var(--muted);
+  font: 12px var(--font-mono);
+  text-transform: uppercase;
+}
+.wyrd-card-inventory-status .wyrd-card-inventory-word {
+  font: 11px var(--font-sans);
+  text-transform: none;
+}
+.wyrd-card-inventory-field input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-field input::placeholder {
+  color: var(--muted);
+}
+.wyrd-card-inventory-kbd {
+  border: 1px solid var(--border);
+  padding: 0 5px;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+}
+.wyrd-card-inventory-status {
+  position: relative;
+  min-width: 190px;
+  justify-content: space-between;
+}
+.wyrd-card-inventory-status select {
+  appearance: none;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text);
+  font: 13px var(--font-sans);
+  text-align: right;
+  cursor: pointer;
+}
+.wyrd-card-inventory-status select option {
+  background: var(--surface);
+  color: var(--text);
+}
+.wyrd-card-inventory-status:focus-within {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+.wyrd-card-inventory-caption {
+  margin: 14px 0 10px;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 16px;
+}
+.wyrd-card-inventory-kinds {
+  flex: 0 0 180px;
+  display: flex;
+  flex-direction: column;
+}
+.wyrd-card-inventory-h {
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.wyrd-card-inventory-kinds .wyrd-card-inventory-h {
+  margin: 8px 0 6px;
+}
+.wyrd-card-inventory-kf {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 0 -8px;
+  border: 0;
+  border-radius: var(--r);
+  padding: 4px 8px;
+  background: none;
+  color: var(--text);
+  font: 12px var(--font-mono);
+  text-align: left;
+  cursor: pointer;
+}
+.wyrd-card-inventory-kf:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.wyrd-card-inventory-kf[aria-current='true'] {
+  background: var(--declare-soft);
+  box-shadow: inset 2px 0 0 var(--declare);
+}
+.wyrd-card-inventory-main {
+  flex: 999 1 560px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.wyrd-card-inventory-card {
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  background: var(--surface);
+}
+.wyrd-card-inventory-scroll {
+  overflow-x: auto;
+}
+.wyrd-card-inventory-cr {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1.4fr) 104px 112px 150px 96px;
+  align-items: center;
+  gap: 12px;
+  min-width: 680px;
+  height: 38px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--text);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-cr.wyrd-card-inventory-h {
+  height: 30px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.wyrd-card-inventory-row {
+  position: relative;
+}
+.wyrd-card-inventory-row:hover,
+.wyrd-card-inventory-row:has(.wyrd-card-inventory-hit:focus-visible) {
+  background: var(--surface-2);
+}
+/* The row's own control covers it, so a click anywhere on the row opens that version. */
+.wyrd-card-inventory-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  cursor: pointer;
+}
+.wyrd-card-inventory-hit:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: -2px;
+}
+.wyrd-card-inventory-hit:disabled {
+  cursor: default;
+}
+.wyrd-card-inventory-row > [role='cell'] {
+  pointer-events: none;
+}
+.wyrd-card-inventory-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wyrd-card-inventory-sub {
+  color: var(--muted);
+}
+.wyrd-card-inventory-right {
+  text-align: right;
+}
+.wyrd-card-inventory-kind {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--selected-border);
+  border-radius: var(--r);
+  padding: 1px 7px;
+  background: var(--declare-soft);
+  color: color-mix(in srgb, var(--declare) 45%, var(--text));
+  font: 10.5px var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.wyrd-card-inventory-st {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid currentColor;
+  border-radius: var(--r);
+  padding: 0 6px;
+  font: 11px var(--font-mono);
+  white-space: nowrap;
+}
+.wyrd-card-inventory-st.wyrd-card-inventory-st-active {
+  color: var(--ok);
+}
+.wyrd-card-inventory-st.wyrd-card-inventory-st-pending {
+  color: color-mix(in srgb, var(--declare) 65%, var(--text));
+}
+.wyrd-card-inventory-st.wyrd-card-inventory-st-deprecated,
+.wyrd-card-inventory-st.wyrd-card-inventory-st-expired {
+  color: var(--muted);
+}
+.wyrd-card-inventory-st.wyrd-card-inventory-st-failed {
+  color: var(--danger);
+}
+.wyrd-card-inventory-copy {
+  position: relative;
+  z-index: 1;
+  pointer-events: auto;
+  border: 0;
+  padding: 0 2px;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.wyrd-card-inventory-copy:hover {
+  color: var(--declare);
+}
+.wyrd-card-inventory-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  margin-top: -1px;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-more {
+  margin-left: auto;
+  text-decoration: none;
+  height: 28px;
+  font-size: 12px;
+}
+.wyrd-card-inventory-state {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  border: 1px dashed color-mix(in srgb, var(--muted) 40%, var(--border));
+  padding: 16px;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-state.wyrd-card-inventory-bad {
+  border-color: color-mix(in srgb, var(--danger) 35%, var(--bg));
+}
+.wyrd-card-inventory-state b {
+  color: var(--text);
+  font: var(--weight-strong) 13px var(--font-sans);
+}
+.wyrd-card-inventory-state code {
+  color: var(--text);
+  font: 12px var(--font-mono);
+}
+.wyrd-card-inventory-link {
+  align-self: flex-start;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--declare);
+  font: 12px var(--font-mono);
+  cursor: pointer;
+}
+.wyrd-card-inventory-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+/* `:where` keeps these two below every control's own rule, as the source's bare element selectors were. */
+:where(.wyrd-card-inventory) :is(button, select, input):focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+.wyrd-card-inventory-field input:focus-visible,
+.wyrd-card-inventory-status select:focus-visible {
+  outline: 0;
+}
+:where(.wyrd-card-inventory) :is(button, select, input):disabled {
+  cursor: default;
+}

@@ -127,10 +127,10 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub use wyrd_client::{
-    Bifrost, Experiments, Gateway, GithubConnection, GlobalConfig, OperatorConnections, Platform,
-    Principals, QueueConfig, WyrdClient, bifrost, cards, client, config, environment, error,
-    experiments, gateway_admin, github, global_config, observe, operator_connections, platform,
-    state, verify,
+    Analytics, Bifrost, Experiments, Gateway, GithubConnection, GlobalConfig, OperatorConnections,
+    Platform, Principals, QueueConfig, Rum, Usage, WyrdClient, analytics, bifrost, cards, client,
+    config, environment, error, experiments, gateway_admin, github, global_config, observe,
+    operator_connections, platform, rum, state, usage, verify,
 };
 
 /// Tenant principal administration: the [`auth::Principals`] handle and its
@@ -258,6 +258,8 @@ mod tests {
         let _ = super::experiments::StartRun::exact;
         let _ = super::auth::Principals::connect;
         let _ = super::auth::Principals::connect_with;
+        let _ = super::analytics::Analytics::connect;
+        let _ = super::analytics::Analytics::connect_with;
         let _ = super::operator_connections::OperatorConnections::connect;
         let _ = super::operator_connections::OperatorConnections::connect_with;
         let _ = super::github::GithubConnection::connect;

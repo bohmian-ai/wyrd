@@ -22,15 +22,16 @@ use wyrd_auth::social::SocialSignIn;
 use wyrd_runtime::Permission;
 use wyrd_spec::auth::{
     ConfigureMailRelayRequest, ConfigureSocialProviderRequest, EnableSocialProviderRequest,
-    LoginSettings, MailSettings, MailTestRequest, MailTestResponse, SocialProvider,
-    SocialProviderTestRequest, SocialProviderTestResponse, SocialProviderView,
-    SocialProvidersResponse,
+    LoginSettings, MailSettings, MailTestRequest, MailTestResponse, PlatformOverview,
+    SocialProvider, SocialProviderState, SocialProviderTestRequest, SocialProviderTestResponse,
+    SocialProviderView, SocialProvidersResponse,
 };
 use wyrd_spec::error::{WyrdError, WyrdProblem};
 
 use super::identity::{authorize, authorize_read, commit_decision, decide, operator};
 use crate::auth::RequestOrigin;
 use crate::components::auth::PlatformCaller;
+use crate::components::platform::routes::{directory, provision_error};
 use crate::http::error::WyrdErrorResponse;
 use crate::state::AppState;
 use utoipa_axum::router::OpenApiRouter;
@@ -48,6 +49,7 @@ const MAIL_RESOURCE: &str = "platform:mail";
 /// Build the authenticated platform social sign-in routes.
 pub fn platform_social_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .routes(routes!(read_overview))
         .routes(routes!(list_providers))
         .routes(routes!(configure_provider))
         .routes(routes!(test_provider))
@@ -117,6 +119,75 @@ fn provider(name: &str) -> Result<SocialProvider, WyrdErrorResponse> {
             details: serde_json::json!({ "provider": name }),
         })
     })
+}
+
+/// Read the deployment at a glance: the active workspace count, the shared
+/// providers enabled, whether a mail relay is configured, and the login
+/// settings, without any directory rows.
+///
+/// Each figure keeps the permission decision its own read makes
+/// (`tenants:read` for workspaces, platform identity read for the rest), and
+/// the four decisions and reads run concurrently.
+///
+/// # Errors
+/// Returns a stable Wyrd error when the caller lacks any of those reads or a
+/// read fails.
+#[utoipa::path(
+    get,
+    path = "/platform/overview",
+    responses(
+        (status = 200, description = "Deployment totals and login settings", body = PlatformOverview),
+        (status = 401, description = "Platform session required (WYRD_AUTH_401_UNAUTHENTICATED)", body = WyrdProblem),
+        (status = 403, description = "Tenant reading or platform identity read not granted \
+          (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 500, description = "A platform store read failed (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem),
+        (status = 503, description = "The platform store is unavailable \
+          (WYRD_AUTH_503_VERIFY_UNAVAILABLE)", body = WyrdProblem)
+    ),
+    tag = "Platform"
+)]
+#[tracing::instrument(name = "platform.overview", level = "info", skip(state, caller))]
+async fn read_overview(
+    State(state): State<AppState>,
+    caller: PlatformCaller,
+    RequestOrigin(origin): RequestOrigin,
+) -> Result<Json<PlatformOverview>, WyrdErrorResponse> {
+    let pool = operator(&state)?;
+    let audit = state.bifrost.scribe_outbox();
+    let read = &Permission::platform_identity_read();
+    let directory = directory(&state)?;
+    let (active_workspaces, providers, mail, login_settings) = tokio::try_join!(
+        async {
+            directory
+                .count_active(&caller)
+                .await
+                .map_err(provision_error)
+        },
+        async {
+            authorize_read(&pool, audit, &caller, read, SOCIAL_PROVIDERS_RESOURCE).await?;
+            Ok(social(&state)?.views(&origin).await?)
+        },
+        async {
+            authorize_read(&pool, audit, &caller, read, MAIL_RESOURCE).await?;
+            Ok(mail(&state)?.settings().await?)
+        },
+        async {
+            authorize_read(&pool, audit, &caller, read, LOGIN_SETTINGS_RESOURCE).await?;
+            Ok::<_, WyrdErrorResponse>(social(&state)?.settings().await?)
+        },
+    )?;
+    let enabled = providers
+        .providers
+        .iter()
+        .filter(|provider| provider.state == Some(SocialProviderState::Enabled))
+        .count();
+    Ok(Json(PlatformOverview {
+        active_workspaces,
+        providers_enabled: enabled as u64,
+        providers_total: providers.providers.len() as u64,
+        mail_relay_configured: mail.relay.is_some(),
+        login_settings,
+    }))
 }
 
 /// Read every shared provider, configured or not, with no secret.

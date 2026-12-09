@@ -4269,12 +4269,22 @@ pub fn oracle_query_memory_limit(managed_memory_bytes: usize) -> usize {
         .min(managed_memory_bytes)
 }
 
+/// Fixed execution batch size for every Oracle session.
+///
+/// 16,384 rows amortizes per-batch DataFusion operator dispatch and vector
+/// setup on wide analytical scans without inflating per-query working sets.
+pub const ORACLE_BATCH_SIZE: usize = 16_384;
+
+/// Ratio of input rows to distinct groups below which partial aggregation
+/// skips local hashing and streams directly to final aggregation.
+const ORACLE_SKIP_PARTIAL_AGGREGATION_PROBE_RATIO_THRESHOLD: f64 = 0.5;
+
 /// `DataFusion` session shape for one Oracle query, leader or follower.
 ///
-/// Partitions come from [`oracle_target_partitions`](crate::scan_sizing::oracle_target_partitions); every other execution
-/// option, including batch size, join preference, and the sort-merge
-/// reservation, stays at the `DataFusion` default. No
-/// knob is derived from the memory grant.
+/// Partitions come from [`oracle_target_partitions`](crate::scan_sizing::oracle_target_partitions);
+/// execution batch size and partial-aggregation skip threshold are fixed
+/// Oracle defaults, while join preference and sort-merge reservation stay at
+/// the `DataFusion` defaults. No knob is derived from the memory grant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OracleSessionShape {
     /// `DataFusion` target partition count for this query.
@@ -4341,7 +4351,9 @@ impl OracleSessionShape {
         &self,
         config: datafusion::execution::context::SessionConfig,
     ) -> datafusion::execution::context::SessionConfig {
-        let mut config = config.with_target_partitions(self.target_partitions);
+        let mut config = config
+            .with_target_partitions(self.target_partitions)
+            .with_batch_size(ORACLE_BATCH_SIZE);
         let parquet_options = &mut config.options_mut().execution.parquet;
         parquet_options.pushdown_filters = true;
         parquet_options.reorder_filters = true;
@@ -4351,6 +4363,11 @@ impl OracleSessionShape {
             .options_mut()
             .execution
             .use_row_number_estimates_to_optimize_partitioning = true;
+        config
+            .options_mut()
+            .execution
+            .skip_partial_aggregation_probe_ratio_threshold =
+            ORACLE_SKIP_PARTIAL_AGGREGATION_PROBE_RATIO_THRESHOLD;
         config.options_mut().optimizer.max_passes = 2;
         config.options_mut().optimizer.repartition_file_scans = false;
         config
@@ -6259,7 +6276,7 @@ mod tests {
             .data_cache()
             .expect("an Oracle node has a range cache");
         let path = object_store::path::Path::from("tenant/spans/a.parquet");
-        ranges.put(&path, 0..MIB as u64, &vec![7; MIB]);
+        let _ = ranges.put(&path, 0..MIB as u64, bytes::Bytes::from(vec![7; MIB]));
         assert!(
             process.memory().used() >= idle + MIB as u64,
             "a cached range charges its retained bytes"
@@ -6425,8 +6442,8 @@ mod tests {
         assert!(Arc::ptr_eq(&task.runtime_env(), execution.runtime()));
         assert_eq!(
             state.config().batch_size(),
-            datafusion::prelude::SessionConfig::new().batch_size(),
-            "batch size is the engine default, not a grant-derived value"
+            ORACLE_BATCH_SIZE,
+            "batch size is the fixed Oracle default, not a grant-derived value"
         );
         assert!(!execution.runtime().disk_manager.tmp_files_enabled());
     }
@@ -6696,14 +6713,24 @@ mod tests {
         );
     }
 
-    /// A session shape sets only partitions; batch size and join preference
-    /// stay at the `DataFusion` defaults.
+    /// A session shape sets partitions and Oracle's fixed execution defaults;
+    /// join preference and sort-spill reservation stay at the `DataFusion`
+    /// defaults.
     #[test]
     fn oracle_session_shape_sets_only_partitions() {
         let config = OracleSessionShape::new(16).session_config();
         let defaults = SessionConfig::new();
         assert_eq!(config.target_partitions(), 16);
-        assert_eq!(config.batch_size(), defaults.batch_size());
+        assert_eq!(config.batch_size(), ORACLE_BATCH_SIZE);
+        assert!(
+            (config
+                .options()
+                .execution
+                .skip_partial_aggregation_probe_ratio_threshold
+                - ORACLE_SKIP_PARTIAL_AGGREGATION_PROBE_RATIO_THRESHOLD)
+                .abs()
+                < f64::EPSILON
+        );
         assert_eq!(
             config.options().optimizer.prefer_hash_join,
             defaults.options().optimizer.prefer_hash_join

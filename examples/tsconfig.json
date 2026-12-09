@@ -10,6 +10,5 @@
     "target": "ES2023",
     "types": ["node"]
   },
-  "include": ["*/*.ts"],
-  "exclude": ["ui-app"]
+  "include": ["*/*.ts"]
 }

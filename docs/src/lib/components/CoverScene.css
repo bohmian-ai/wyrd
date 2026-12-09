@@ -1,0 +1,14 @@
+.cover-scene {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+/* Narrow screens: a landscape band under the copy instead of a tall field. */
+@media (max-width: 900px) {
+  .cover-scene {
+    top: auto;
+    height: 400px;
+  }
+}

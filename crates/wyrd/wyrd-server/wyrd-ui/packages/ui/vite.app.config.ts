@@ -2,7 +2,7 @@
  * Builds `dist/wyrd-view.html`: the MCP App as one HTML file with its script,
  * styles and fonts inline, so a host needs no CSP `connectDomains` or assets.
  */
-import { svelte } from '@sveltejs/vite-plugin-svelte';
+import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
 
 /** Fold the IIFE chunk and its stylesheet into a single HTML asset. */
@@ -26,7 +26,7 @@ const singleFile: Plugin = {
 };
 
 export default defineConfig({
-  plugins: [svelte(), singleFile],
+  plugins: [react(), singleFile],
   // A library build keeps `process.env.NODE_ENV`; the HTML runs in a browser, which has no `process`.
   define: { 'process.env.NODE_ENV': JSON.stringify('production') },
   build: {

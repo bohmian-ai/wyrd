@@ -1,0 +1,70 @@
+.wyrd-verifier-graph-zoom {
+  display: inline-flex;
+  align-items: center;
+}
+.wyrd-verifier-graph-value {
+  min-width: 40px;
+  padding-right: 8px;
+  color: var(--muted);
+  font: 11px var(--font-mono);
+  text-align: right;
+}
+.wyrd-verifier-graph-zoom button {
+  min-width: 30px;
+  height: 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--r);
+  padding: 0 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--font-mono);
+  cursor: pointer;
+}
+.wyrd-verifier-graph-zoom button + button {
+  border-left: 0;
+}
+.wyrd-verifier-graph-zoom button:hover:enabled {
+  background: var(--surface-hover);
+}
+.wyrd-verifier-graph-zoom button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+.wyrd-verifier-graph-zoom button:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+.wyrd-verifier-graph {
+  min-width: 0;
+  min-height: 132px;
+}
+/* React Flow, restyled with Wyrd tokens. Nothing animates and nothing casts a shadow. */
+.wyrd-verifier-graph .react-flow {
+  --xy-background-color: var(--surface);
+  --xy-edge-stroke: var(--muted);
+  overflow: clip;
+  background: var(--surface);
+}
+.wyrd-verifier-graph .react-flow__node {
+  border: 0;
+  border-radius: var(--r);
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: default;
+}
+.wyrd-verifier-graph .react-flow__node.stage {
+  pointer-events: none;
+}
+.wyrd-verifier-graph .react-flow__handle {
+  width: 1px;
+  min-width: 0;
+  height: 1px;
+  min-height: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}

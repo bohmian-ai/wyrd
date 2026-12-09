@@ -27,16 +27,16 @@ use wyrd_runtime::permission::{Action, PermissionScope, Resource};
 use wyrd_spec::error::WyrdError;
 
 use wyrd_spec::auth::CardPermissionScope;
-use wyrd_spec::ids::{ApprovalId, ExecutionId, VerificationResultId};
+use wyrd_spec::ids::{ApprovalId, ExecutionId, SlotName, VerificationResultId};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::storage::{DownloadInitResponse, StorageBackendKind};
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_spec::verification::execution::{
     ApprovalOccurrenceState, ApprovalReceipt, ApprovalStatus, CancelExecutionResponse,
     EXECUTION_PAGE_DEFAULT, EXECUTION_PAGE_MAX, ExecutionInvocation, ExecutionPageQuery,
-    HistoryProjection, InvocationPage, InvocationProgress, InvocationSettlement, OutcomeDetails,
-    Publication, PublicationContent, PublicationFile, PublicationPage, PublicationSelector,
-    PublicationSummary, PullRequestActivation, Speculation, StepResult,
+    HistoryProjection, InputDeclaration, InvocationPage, InvocationProgress, InvocationSettlement,
+    OutcomeDetails, Publication, PublicationContent, PublicationFile, PublicationPage,
+    PublicationSelector, PublicationSummary, PullRequestActivation, Speculation, StepResult,
 };
 use wyrd_spec::verification::state::{
     AcceptedPublication, ExecutionIdentity, ExecutionState, InvocationRecord, RecordedApproval,
@@ -54,6 +54,7 @@ use super::VerificationControl;
 use crate::audit;
 use crate::components::auth::Caller;
 use crate::components::github::delivery::GithubDeliveries;
+use crate::components::storage::inventory::ObjectInventory;
 use crate::scribe_outbox::ScribeWrite;
 use crate::state::registry_db_error;
 use crate::verification::approvals::ApprovalDecisions;
@@ -76,6 +77,23 @@ const DOWNLOAD_PUBLICATION: &str = "verification.execution.publication.download"
 
 /// Audit operation of one publication file's local bytes.
 const READ_PUBLICATION_CONTENT: &str = "verification.execution.publication.content";
+
+/// Audit operation of one execution input file download.
+const DOWNLOAD_INPUT: &str = "verification.execution.input.download";
+
+/// Result of downloading an execution's [`InputDeclaration::File`] input:
+/// either a direct local byte stream or a presigned cloud redirect URL.
+pub(crate) enum InputDownload {
+    /// Local storage backend byte stream and exact byte length.
+    Stream {
+        /// Byte stream of the stored file.
+        stream: BoxStream<'static, Result<Bytes, StorageError>>,
+        /// Exact length in bytes.
+        len: u64,
+    },
+    /// Presigned download URL on cloud storage backends.
+    Redirect(String),
+}
 
 /// Audit operation of a cancellation.
 const CANCEL: &str = "verification.execution.cancel";
@@ -995,6 +1013,74 @@ impl<'a> VerificationControl<'a> {
             )
             .await?;
         wyrd_storage::service::download_local_object(&self.state.storage, &object).await
+    }
+
+    /// Download one file input declared on `execution_id`: streams bytes on the
+    /// local storage backend, or hands back a presigned redirect URL on cloud
+    /// backends.
+    ///
+    /// Authorizes `executions:read` on the execution's trusted parent, works
+    /// for both queued and direct executions, and resolves the stored evidence
+    /// object by `(tenant, sha256, size_bytes)` from the execution's recorded
+    /// input declaration.
+    ///
+    /// # Errors
+    /// Returns [`WyrdError::VerificationExecutionNotFound`] when the execution
+    /// or its input record is absent or hidden by parent scope,
+    /// [`WyrdError::Validation`] when `slot` is absent or not an
+    /// [`InputDeclaration::File`], [`WyrdError::Internal`] when the retained
+    /// declaration is malformed, and query-visibility, registry, or storage
+    /// errors when backing reads fail.
+    pub(crate) async fn download_input(
+        &self,
+        caller: &Caller,
+        execution_id: ExecutionId,
+        slot: &SlotName,
+    ) -> Result<InputDownload, WyrdError> {
+        let retained = self
+            .retained(caller, execution_id, DOWNLOAD_INPUT, Action::Read)
+            .await?;
+        let records = InputResolver::new(&retained.query, None);
+        let row = records
+            .record(execution_id)
+            .await?
+            .ok_or_else(|| execution_not_found(execution_id))?;
+        let raw = row
+            .inputs
+            .get(slot.as_str())
+            .ok_or_else(|| invalid("execution has no such input slot", "slot"))?;
+        let decl: InputDeclaration = serde_json::from_value(raw.clone()).map_err(|error| {
+            WyrdError::internal(format!("malformed input declaration: {error}"))
+        })?;
+        let InputDeclaration::File {
+            sha256, size_bytes, ..
+        } = decl
+        else {
+            return Err(invalid("input slot is not a file declaration", "slot"));
+        };
+        let object = ObjectInventory::new(self.state)
+            .file_object(caller.data_tenant_id, &sha256, size_bytes)
+            .await?
+            .ok_or_else(|| {
+                WyrdError::from(wyrd_spec::error::WyrdStorageError::ObjectNotFound {
+                    storage_path: format!("execution/{execution_id}/inputs/{slot}"),
+                })
+            })?;
+        if self.state.storage.backend() == StorageBackendKind::Local {
+            let (stream, len) =
+                wyrd_storage::service::download_local_object(&self.state.storage, &object).await?;
+            Ok(InputDownload::Stream { stream, len })
+        } else {
+            let plan = wyrd_storage::service::download_plan(
+                &self.state.storage,
+                &object,
+                self.state.storage.presign_ttl_secs(),
+                size_bytes,
+                base64::engine::general_purpose::STANDARD.encode(sha256.as_bytes()),
+            )
+            .await?;
+            Ok(InputDownload::Redirect(plan.plan.get_url))
+        }
     }
 
     /// Authorize `operation` on the publication `selector` names and locate

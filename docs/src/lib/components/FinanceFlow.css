@@ -1,0 +1,277 @@
+.fig {
+  --gateway: var(--warn);
+  margin: 24px 0 0;
+}
+.fig .sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+.fig svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.fig .hint {
+  display: none;
+  margin: 0 0 8px;
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+/* Below 1000px the diagram keeps its drawn size and scrolls inside the
+ * figure, so labels stay readable and the page never scrolls sideways. */
+@media (max-width: 1000px) {
+  .fig .hint {
+    display: block;
+  }
+  .fig .scroll {
+    overflow-x: auto;
+  }
+  .fig svg {
+    min-width: 960px;
+  }
+}
+
+.fig text {
+  fill: var(--text);
+  font-family: var(--font-sans);
+}
+.fig .frame {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.fig .frame.wyrd {
+  fill: color-mix(in srgb, var(--declare) 22%, var(--bg));
+  fill-opacity: 0.4;
+  stroke: var(--declare);
+  stroke-width: 1.5;
+  stroke-dasharray: none;
+}
+.fig .rule {
+  stroke: var(--muted);
+  stroke-opacity: 0.5;
+}
+.fig .rule.w {
+  stroke: var(--declare);
+  stroke-opacity: 0.6;
+}
+.fig .link {
+  fill: none;
+  stroke: var(--declare);
+  stroke-dasharray: 2 3;
+}
+.fig .port,
+.fig .stripe {
+  fill: var(--declare);
+}
+.fig .band {
+  fill: color-mix(in srgb, var(--declare) 22%, var(--bg));
+}
+.fig .slot {
+  fill: none;
+  stroke: var(--muted);
+}
+.fig .src text {
+  font: 9.5px var(--font-mono);
+  white-space: pre;
+}
+.fig .ln text {
+  fill: var(--muted);
+  font: 10px var(--font-mono);
+  text-anchor: end;
+}
+.fig .cap {
+  fill: var(--muted);
+  font: 10px var(--font-mono);
+  letter-spacing: 0.12em;
+}
+.fig .cap.w {
+  fill: var(--declare);
+}
+.fig .cap.out {
+  fill: var(--text);
+}
+.fig .name {
+  font-size: 12px;
+}
+.fig .mark {
+  font: 10px var(--font-mono);
+}
+.fig .mid {
+  text-anchor: middle;
+}
+.fig .end {
+  text-anchor: end;
+}
+
+/* Gateway: amber, small, attached to the Agent check only. */
+.fig .frame.gw,
+.fig .link.gw {
+  stroke: var(--gateway);
+}
+.fig .cap.gw,
+.fig .dot.gw {
+  fill: var(--gateway);
+}
+/* Bifrost: lime, quiet, downstream of the response. */
+.fig .tap {
+  fill: none;
+  stroke: var(--evidence);
+  stroke-opacity: 0.6;
+  stroke-dasharray: 1 3;
+}
+.fig .tap-port,
+.fig .cap.bif,
+.fig .dot.ev {
+  fill: var(--evidence);
+}
+.fig .frame.bif {
+  stroke: var(--evidence);
+  stroke-opacity: 0.6;
+}
+
+/* A beat element shows only during its beats. */
+.fig .band,
+.fig .mark,
+.fig .cap.out,
+.fig .dot {
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.fig .on {
+  opacity: 1;
+}
+/* Progress fills grow from the left; the Agent's spans two beats and the call's the whole round trip. */
+.fig .fill {
+  fill: var(--ok);
+  transform: scaleX(0);
+  transform-box: fill-box;
+  transform-origin: left center;
+  transition: transform 0.15s linear;
+}
+.fig .fill.on {
+  transform: none;
+}
+.fig .fill.agent {
+  transition-duration: 0.42s;
+}
+.fig .fill.call {
+  fill: var(--declare);
+  transition-duration: 0.85s;
+}
+.fig .fill.bad {
+  fill: var(--danger);
+}
+
+/* Pulses: each lasts slightly less than its beat, endpoints set per dot. */
+.fig .dot {
+  fill: var(--text);
+  transition: none;
+}
+.fig .dot.call {
+  fill: var(--declare);
+}
+.fig .dot.ok {
+  fill: var(--ok);
+}
+.fig .dot.bad {
+  fill: var(--danger);
+}
+.fig .dot.on {
+  animation: fig-move 0.19s linear both;
+}
+.fig .dot.ev.on {
+  animation: fig-move-fade 0.35s linear var(--delay) both;
+}
+@keyframes fig-move {
+  from {
+    transform: translate(var(--x0), var(--y0));
+  }
+  to {
+    transform: translate(var(--x1), var(--y1));
+  }
+}
+/* Capture pulses stay invisible through their delay and fade out on arrival. */
+@keyframes fig-move-fade {
+  0% {
+    transform: translate(var(--x0), var(--y0));
+    opacity: 0;
+  }
+  15%,
+  80% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--x1), var(--y1));
+    opacity: 0;
+  }
+}
+.fig.halt .dot.on {
+  animation-play-state: paused;
+}
+
+.fig figcaption {
+  margin-top: 12px;
+}
+.fig .status {
+  margin: 0;
+  font-size: 15px;
+}
+.fig .controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font: 12px var(--font-mono);
+}
+.fig .controls button {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--muted);
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+.fig .tag {
+  margin-right: auto;
+}
+.fig .controls label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.fig .controls input {
+  accent-color: var(--declare);
+  margin: 0;
+}
+.fig .controls button:hover {
+  border-color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fig .dot {
+    display: none;
+  }
+  .fig .band,
+  .fig .mark,
+  .fig .cap.out,
+  .fig .fill {
+    transition: none;
+  }
+}

@@ -23,6 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::FmtSpan;
 use uuid::Uuid;
@@ -40,14 +41,14 @@ use wyrd_runtime::{
     Action, Permission, PermissionSet, Principal, PrincipalId, PrincipalKind, Resource,
 };
 use wyrd_spec::DataTenantId;
+use wyrd_spec::accounting::Decimal;
 use wyrd_spec::auth::GatewayAccess;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::gateway::{
-    CurrencyCode, FALLBACK_HEADER, GatewayAccountingEntryId, GatewayAccountingEntryV1,
-    GatewayBudgetReservationId, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
-    GatewayCapturePolicyWrite, GatewayDecimal, GatewayFallbackOverride, GatewayLimit,
-    GatewayLimitSubject, GatewayOperation, GatewayPayloadField, GatewayPolicySubject,
-    GatewayPolicyTarget, GatewayUsageAmount, ModelRef, ProviderDeployment,
+    FALLBACK_HEADER, GatewayCallId, GatewayCallOutcome, GatewayCaptureMode,
+    GatewayCapturePolicyWrite, GatewayFallbackOverride, GatewayLimit, GatewayLimitSubject,
+    GatewayOperation, GatewayPayloadField, GatewayPolicyTarget, GatewayPriceVersionWrite,
+    GatewayUsageAmount, ModelRef, ProviderDeployment,
 };
 use wyrd_spec::ids::{ProviderCredentialName, ProviderDeploymentName};
 use wyrd_spec::request_id::RequestId;
@@ -187,14 +188,21 @@ impl ProviderDispatch for LaneProbe {
     }
 }
 
-/// Starts `state`'s gateway background work, as a booted server does, and
-/// waits until its snapshot listener is live, so administrative writes warm
-/// the replica's caches and calls are admitted from them.
+/// Starts `state`'s gateway background work and its tenant policy listener,
+/// as a booted server does, and waits until its gateway snapshot listener is
+/// live, so administrative writes warm the replica's caches and calls are
+/// admitted from them. The policy listener holds no clone of `state`, so
+/// tests may still take its owners back.
 async fn serving(state: AppState) -> AppState {
     let (_, worker) = state
         .gateway
         .refresh_worker(state.postgres.wyrd(), state.shutdown_token.clone());
     tokio::spawn(worker);
+    tokio::spawn(
+        state
+            .tenant_policies
+            .follow_for_test(&state, state.shutdown_token.clone()),
+    );
     state.gateway.snapshots().listening().await;
     state
 }
@@ -203,7 +211,10 @@ async fn serving(state: AppState) -> AppState {
 async fn replica(fixture: &PgFixture, dispatch: Arc<dyn ProviderDispatch>) -> AppState {
     serving(test_state(fixture).await.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -264,7 +275,7 @@ fn amount(dimension: &str, quantity: u64) -> GatewayUsageAmount {
     GatewayUsageAmount {
         dimension: dimension.to_owned(),
         unit: "tokens".to_owned(),
-        quantity: GatewayDecimal::new(&quantity.to_string()).expect("quantity"),
+        quantity: Decimal::new(&quantity.to_string()).expect("quantity"),
     }
 }
 
@@ -394,9 +405,10 @@ async fn configure(
         .expect("governance stores");
 }
 
-/// Daily tenant budget of `amount` USD.
+/// Daily tenant budget of `amount` USD over every call, refusing once exhausted.
 fn daily_budget(amount: &str) -> Value {
-    json!([{"subject": "tenant", "period": "calendar_day_utc", "amount": amount, "currency": "USD"}])
+    json!([{"subject": "tenant", "target": "all", "period": "calendar_day_utc", "amount": amount,
+        "currency": "USD", "on_exhaustion": "reject"}])
 }
 
 /// Decodes a handler response body as JSON.
@@ -407,56 +419,50 @@ async fn body_json(response: axum::response::Response) -> Value {
     serde_json::from_slice(&bytes).expect("json body")
 }
 
-/// Reads and decodes every budget reservation entry of `call_id`, the only
-/// ledger entries Postgres keeps; a call's attempt and call entries travel
-/// with its capture instead, which [`captured`] reads.
-async fn entries(
-    fixture: &PgFixture,
-    tenant: DataTenantId,
-    call_id: GatewayCallId,
-) -> Vec<GatewayAccountingEntryV1> {
-    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let rows: Vec<Value> = sqlx::query_scalar(
-        "SELECT entry FROM wyrd.gateway_accounting_entries WHERE call_id = $1 \
-         ORDER BY recorded_at, entry_id",
-    )
-    .bind(call_id.as_uuid())
-    .fetch_all(&mut **conn.transaction())
-    .await
-    .expect("ledger reads");
-    conn.commit().await.expect("ledger read commits");
-    rows.into_iter()
-        .map(|row| serde_json::from_value(row).expect("ledger entry decodes"))
-        .collect()
-}
-
-/// Appends a raw ledger document as `kind`, returning whether it was new.
+/// Every server's committed spend of `tenant`'s one-day budget periods,
+/// summed: reserved cost of unsettled calls plus actual cost of settled ones.
 ///
 /// # Panics
-/// Panics when the tenant connection, append, or commit fails.
-async fn append_raw(
+/// Panics when the tenant connection, read, or commit fails.
+async fn day_spend(fixture: &PgFixture, tenant: DataTenantId) -> GatewayCost {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let spend: String = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(spend), 0)::text FROM wyrd.gateway_usage_spend \
+         WHERE period_end - period_start = interval '1 day'",
+    )
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("spend reads");
+    conn.commit().await.expect("spend read commits");
+    GatewayCost::parse(&spend).expect("spend decodes")
+}
+
+/// Stores another server's committed tenant spend of `[start, end)`, as a
+/// server that stopped with that spend would have left it.
+///
+/// # Panics
+/// Panics when the tenant connection, write, or commit fails.
+async fn seed_spend(
     fixture: &PgFixture,
     tenant: DataTenantId,
-    kind: &str,
-    call_id: Uuid,
-    entry: &Value,
-) -> bool {
+    start: chrono::DateTime<Utc>,
+    end: chrono::DateTime<Utc>,
+    spend: &str,
+) {
     let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
-    let inserted = sqlx::query(
-        "INSERT INTO wyrd.gateway_accounting_entries (data_tenant_id, entry_id, call_id, kind, entry) \
-         VALUES (wyrd.current_tenant(), $1, $2, $3, $4) ON CONFLICT DO NOTHING",
+    sqlx::query(
+        "INSERT INTO wyrd.gateway_usage_spend \
+         (data_tenant_id, subject, target, period_start, period_end, server_id, spend) \
+         VALUES (wyrd.current_tenant(), '\"tenant\"', '\"all\"', $1, $2, $3, $4::numeric)",
     )
+    .bind(start)
+    .bind(end)
     .bind(Uuid::now_v7())
-    .bind(call_id)
-    .bind(kind)
-    .bind(entry)
+    .bind(spend)
     .execute(&mut **conn.transaction())
     .await
-    .expect("ledger append")
-    .rows_affected()
-        == 1;
-    conn.commit().await.expect("ledger append commits");
-    inserted
+    .expect("spend seeds");
+    conn.commit().await.expect("spend seed commits");
 }
 
 /// Stores the `Metadata` capture policy, so every later call's usage, cost,
@@ -496,13 +502,13 @@ fn captured(scribe: &RecordingScribe, call_id: GatewayCallId) -> Value {
 ///
 /// # Panics
 /// Panics when the row records no cost or a malformed one.
-fn row_cost(row: &Value) -> GatewayDecimal {
+fn row_cost(row: &Value) -> Decimal {
     let cost = match &row["cost"] {
         Value::String(cost) => cost.clone(),
         Value::Number(cost) => cost.to_string(),
         other => panic!("the row records no cost: {other} in {row}"),
     };
-    GatewayDecimal::new(&cost).expect("captured cost is a decimal")
+    Decimal::new(&cost).expect("captured cost is a decimal")
 }
 
 /// Attempt that fails before reaching the provider, so nothing is billed.
@@ -513,11 +519,17 @@ fn failed_before_dispatch() -> AttemptResult {
     }
 }
 
-/// Loads `tenants`' snapshots and usage into a replica started after their
-/// configuration, as its background reload would.
+/// Loads `tenants`' snapshots, usage and resource budgets into a replica
+/// started after their configuration, as its background reload and first
+/// admitted call would.
 async fn warm(state: &AppState, tenants: impl IntoIterator<Item = DataTenantId>) {
+    let operator = state
+        .postgres
+        .operator_pool()
+        .expect("the fixture has an operator pool");
     for tenant in tenants {
         GatewayAdministration::new(state).warm(tenant).await;
+        state.tenant_policies.warm_for_test(&operator, tenant).await;
     }
 }
 
@@ -534,23 +546,23 @@ fn served(state: &AppState, tenant: DataTenantId) -> Arc<wyrd_gateway::GatewayTe
         .expect("tenant snapshot served")
 }
 
-/// Waits until `state`'s background reload replaces `before` as the
-/// snapshot it serves `tenant`, as after a change another writer notified.
+/// Waits until `state`'s background reload serves a snapshot for `tenant`
+/// satisfying `ready`, as after a change another writer notified.
 ///
 /// # Panics
 ///
-/// Panics when no reload installs within ten seconds.
+/// Panics when no matching snapshot installs within ten seconds.
 async fn reloaded(
     state: &AppState,
     tenant: DataTenantId,
-    before: &Arc<wyrd_gateway::GatewayTenantSnapshot>,
+    ready: impl Fn(&Arc<wyrd_gateway::GatewayTenantSnapshot>) -> bool,
 ) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while state
             .gateway
             .snapshots()
             .cached(tenant)
-            .is_none_or(|snapshot| Arc::ptr_eq(&snapshot, before))
+            .is_none_or(|snapshot| !ready(&snapshot))
         {
             tokio::task::yield_now().await;
         }
@@ -590,28 +602,13 @@ async fn window_tokens(fixture: &PgFixture, tenant: DataTenantId) -> i64 {
 }
 
 /// Asserts a decimal equals `expected` numerically.
-fn assert_cost(actual: &GatewayDecimal, expected: &str) {
+fn assert_cost(actual: &Decimal, expected: &str) {
     assert_eq!(
         GatewayCost::from_decimal(actual),
         GatewayCost::parse(expected).expect("expected cost"),
         "{} != {expected}",
         actual.as_str()
     );
-}
-
-/// The settlement entry among `entries`, as `(actual, released)`.
-fn settlement(entries: &[GatewayAccountingEntryV1]) -> (&GatewayDecimal, &GatewayDecimal) {
-    entries
-        .iter()
-        .find_map(|entry| match entry {
-            GatewayAccountingEntryV1::BudgetReservationSettled {
-                actual_cost,
-                released_cost,
-                ..
-            } => Some((actual_cost, released_cost)),
-            _ => None,
-        })
-        .expect("reservation settled")
 }
 
 /// Dispatch recording the resolved provider key of every attempt, so a test
@@ -674,7 +671,10 @@ async fn managed_replica(
     let state = state.with_owners_for_test(|owners| owners.auth.kms = kms.clone());
     serving(state.with_owners_for_test(|owners| {
         owners.gateway = crate::components::gateway::Gateway::new(
-            crate::config::GatewayConfig::default(),
+            crate::config::GatewayConfig {
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                ..crate::config::GatewayConfig::default()
+            },
             GatewayEngine::new(
                 CredentialResolver::default(),
                 DeploymentHealth::default(),
@@ -904,7 +904,10 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
     let foreign = managed_envelope(&fixture, second).await;
     let snapshot = served(&rewrapped, first);
     replace_managed_envelope(&fixture, first, &foreign).await;
-    reloaded(&rewrapped, first, &snapshot).await;
+    reloaded(&rewrapped, first, |current| {
+        !Arc::ptr_eq(current, &snapshot)
+    })
+    .await;
     assert_refused(&rewrapped, first, "another tenant's envelope opened").await;
     let unconfigured = managed_replica(&fixture, None, dispatch.clone()).await;
     warm(&unconfigured, [first, second]).await;
@@ -933,7 +936,7 @@ async fn gateway_managed_credentials_resolve_per_tenant_across_restart_and_rotat
         )
         .await
         .expect("revoke");
-    reloaded(&rewrapped, second, &served).await;
+    reloaded(&rewrapped, second, |current| !Arc::ptr_eq(current, &served)).await;
     assert_refused(&rewrapped, second, "a revoked credential resolved").await;
     assert_eq!(
         dispatch.seen().len(),
@@ -1150,8 +1153,245 @@ async fn gateway_invocation_authorizes_each_model_and_accounts_attempts() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        3,
-        "internal and public calls share one accounting"
+        4,
+        "internal and public calls, and the authenticated refusal, share one accounting"
+    );
+}
+
+/// A price change appends a version that values only calls admitted after
+/// it: a call admitted before, and still in flight when the change commits,
+/// keeps its original price version and cost.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test]
+async fn a_price_change_values_only_calls_admitted_after_it() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let scribe = Arc::new(RecordingScribe::default());
+    let state = scribe.record(replica(&fixture, dispatch.clone()).await);
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    capture_metadata(&state, tenant).await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    let invocation = GatewayInvocation::new(&state);
+    let write: GatewayPriceVersionWrite = serde_json::from_value(json!({
+        "model": model("dep-a/a"), "currency": "USD",
+        "effective_at": Utc::now() - TimeDelta::seconds(1),
+        "rates": [
+            {"dimension": "input_tokens", "unit": "1m_tokens", "price": "4"},
+            {"dimension": "output_tokens", "unit": "1m_tokens", "price": "16"},
+        ],
+    }))
+    .expect("price decodes");
+
+    dispatch.push(Step::Park(completed(100, 50)));
+    let early = invocation.invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)));
+    let change = async {
+        dispatch.entered.notified().await;
+        let entry = GatewayAdministration::new(&state)
+            .add_price(&admin(tenant), write)
+            .await
+            .expect("price adds");
+        warm(&state, [tenant]).await;
+        dispatch.push(Step::Return(completed(100, 50)));
+        let late = invocation
+            .invoke(&caller, request("dep-a/a", None, Duration::from_secs(30)))
+            .await
+            .expect("later call completes");
+        dispatch.release.notify_one();
+        (entry, late)
+    };
+    let (early, (entry, late)) = tokio::join!(early, change);
+    let early = early.expect("earlier call completes");
+    drain_gateway(&state).await;
+
+    let before = captured(&scribe, early.call_id);
+    assert_eq!(before["pricing_versions"], json!(["a-v1"]), "{before}");
+    assert_cost(&row_cost(&before), "0.0006");
+    let after = captured(&scribe, late.call_id);
+    assert_eq!(after["pricing_versions"], json!([entry.version]), "{after}");
+    assert_cost(&row_cost(&after), "0.0012");
+}
+
+/// A tenant ingress budget, with `on_exhaustion`, of 10 bytes, exhausted by
+/// 10 published measured bytes.
+async fn exhaust_ingress(fixture: &PgFixture, state: &AppState, on_exhaustion: &str) {
+    let rules = json!({ "bifrost_ingress": {
+        "period": "calendar_day_utc", "bytes": 10, "on_exhaustion": on_exhaustion,
+    } });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            fixture.data_tenant_id(),
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+}
+
+/// An exhausted tenant ingress `reject` budget refuses a new standalone call
+/// with the typed budget refusal before any candidate, fallback included,
+/// dispatches, while a call admitted earlier completes and settles and a
+/// nested call of already admitted verification work still runs; an
+/// exhausted `allow_and_report` budget admits a new call.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test]
+async fn exhausted_resource_budget_refuses_new_calls_before_dispatch() {
+    use wyrd_runtime::resources::Workload;
+
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+
+    dispatch.push(Step::Park(completed(100, 50)));
+    let parked = tokio::spawn({
+        let (state, caller, request) = (state.clone(), caller.clone(), call());
+        async move {
+            GatewayInvocation::new(&state)
+                .invoke(&caller, request)
+                .await
+        }
+    });
+    dispatch.entered.notified().await;
+    exhaust_ingress(&fixture, &state, "reject").await;
+
+    dispatch.push(Step::Return(failed(1, 1)));
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("a new call is refused");
+    let WyrdError::ResourceBudgetExceeded { details, .. } = &refused else {
+        panic!("a budget refusal, got {refused:?}");
+    };
+    assert_eq!(details["violations"][0]["resource"], "bifrost_ingress");
+    assert_eq!(dispatch.seen(), ["dep-a"], "no candidate dispatched");
+
+    dispatch.release.notify_one();
+    parked
+        .await
+        .expect("parked task joins")
+        .expect("the admitted call completes");
+    dispatch.push(Step::Return(completed(1, 1)));
+    GatewayInvocation::new(&state)
+        .nested(Workload::Verification)
+        .invoke(&caller, call())
+        .await
+        .expect("dep-a's failure falls back to dep-b");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-a", "dep-b"],
+        "admitted verification work still calls, fallback included"
+    );
+    drain_gateway(&state).await;
+
+    exhaust_ingress(&fixture, &state, "allow_and_report").await;
+    dispatch.push(Step::Return(completed(1, 1)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect("a tracking budget admits");
+    drain_gateway(&state).await;
+}
+
+/// Under the `Payload` capture policy a new call's record is Bifrost ingress
+/// and its captured object a standalone object, so exhausted `reject` budgets
+/// on both refuse it at admission naming both violations, before any
+/// provider sees it; a call admitted before exhaustion still completes and
+/// records both its call row and its captured object's inventory row.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a seed or call, or an assertion fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exhausted_budgets_refuse_new_capturing_calls_and_keep_admitted_captures() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica_with_fixture_catalog(&fixture, dispatch.clone()).await;
+    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    GatewayAdministration::new(&state)
+        .put_capture(
+            &admin(tenant),
+            GatewayCapturePolicyWrite {
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
+            },
+        )
+        .await
+        .expect("payload policy stores");
+    let (state, scribe) = RecordingScribe::attach(state);
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+
+    dispatch.push(Step::Park(media_completed(PAYLOAD_OBJECT_BYTES)));
+    let parked = tokio::spawn({
+        let (state, caller, request) = (state.clone(), caller.clone(), call());
+        async move {
+            GatewayInvocation::new(&state)
+                .invoke(&caller, request)
+                .await
+        }
+    });
+    dispatch.entered.notified().await;
+    let rules = json!({
+        "bifrost_ingress": {"period": "calendar_day_utc", "bytes": 10, "on_exhaustion": "reject"},
+        "object_storage": {"bytes": 10, "on_exhaustion": "reject"},
+    });
+    state
+        .tenant_policies
+        .set_usage_for_test(
+            &state.postgres,
+            tenant,
+            &serde_json::from_value(rules).expect("valid resource rules"),
+            10,
+        )
+        .await;
+
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("a new capturing call is refused");
+    let WyrdError::ResourceBudgetExceeded { details, .. } = &refused else {
+        panic!("a budget refusal, got {refused:?}");
+    };
+    let resources: Vec<_> = details["violations"]
+        .as_array()
+        .expect("violations")
+        .iter()
+        .map(|violation| violation["resource"].clone())
+        .collect();
+    assert_eq!(
+        resources,
+        [json!("bifrost_ingress"), json!("object_storage")]
+    );
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a"],
+        "the refused call dispatched nothing"
+    );
+
+    dispatch.release.notify_one();
+    let admitted = parked
+        .await
+        .expect("parked task joins")
+        .expect("the admitted call completes");
+    drain_gateway(&state).await;
+    captured(&scribe, admitted.call_id);
+    let inventory = scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table == crate::scribe_outbox::ScribeTable::Objects.fqn())
+        .count();
+    assert_eq!(
+        inventory, 1,
+        "the admitted call's captured object is inventoried"
     );
 }
 
@@ -1233,15 +1473,16 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
     );
 
     first.release.notify_one();
-    let settled = parked
+    parked
         .await
         .expect("parked task joins")
         .expect("parked call completes");
     drain_gateway(&a).await;
-    let ledger = entries(&fixture, tenant, settled.call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.0006");
-    assert_cost(released, "0.0114");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0006").expect("cost"),
+        "settlement replaces the hold with the actual cost"
+    );
 
     second.push(Step::Return(completed(100, 50)));
     second.push(Step::Return(completed(100, 50)));
@@ -1258,17 +1499,17 @@ async fn gateway_admission_shares_limits_and_budgets_once_synchronized() {
     drain_gateway(&b).await;
 }
 
-/// Admission never assumes an unloaded tenant is unlimited and recovers in
-/// the background: a replica started after configuration refuses its first
-/// call with `ServiceUnavailable` before any dispatch and then admits once
-/// its snapshot and usage load; a restarted replica sees a running call's
+/// Admission never assumes an unloaded tenant is unlimited and never
+/// refuses it for being unloaded: a replica started after configuration
+/// reads the tenant's snapshot and usage through on its first call and
+/// admits it without a retry; a restarted replica sees a running call's
 /// committed concurrency; and a policy change another replica writes
 /// applies once its notification reloads the snapshot.
 ///
 /// # Panics
 ///
-/// Panics when the fixture or a call fails, a cold call dispatches or is
-/// refused otherwise, or a limit applies differently.
+/// Panics when the fixture or a call fails, a cold call is refused or
+/// dispatches more than once, or a limit applies differently.
 #[tokio::test]
 async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
     let fixture = PgFixture::start().await.expect("fixture starts");
@@ -1290,26 +1531,11 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
     let call = || request("dep-a/a", None, Duration::from_secs(30));
 
     let cold = replica(&fixture, cold_dispatch.clone()).await;
-    let refused = GatewayInvocation::new(&cold)
+    cold_dispatch.push(Step::Return(completed(10, 5)));
+    GatewayInvocation::new(&cold)
         .invoke(&caller, call())
         .await
-        .expect_err("an unloaded tenant is refused");
-    assert!(
-        matches!(refused, WyrdError::ServiceUnavailable { .. }),
-        "{refused:?}"
-    );
-    cold_dispatch.push(Step::Return(completed(10, 5)));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match GatewayInvocation::new(&cold).invoke(&caller, call()).await {
-                Ok(_) => break,
-                Err(WyrdError::ServiceUnavailable { .. }) => tokio::task::yield_now().await,
-                Err(error) => panic!("a loading tenant is only refused as unavailable: {error:?}"),
-            }
-        }
-    })
-    .await
-    .expect("background work loads the tenant");
+        .expect("an unloaded tenant's first call reads through and is admitted");
     assert_eq!(
         cold_dispatch.seen(),
         ["dep-a"],
@@ -1336,9 +1562,12 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
         "{over:?}"
     );
 
-    let before = served(&restarted, tenant);
     configure(&a, tenant, concurrency(2), json!([]), "allow_unpriced").await;
-    reloaded(&restarted, tenant, &before).await;
+    reloaded(&restarted, tenant, |snapshot| {
+        snapshot.governance.limits.len() == 1
+            && snapshot.governance.limits[0].concurrent_calls == NonZeroU64::new(2)
+    })
+    .await;
     dispatch.push(Step::Return(completed(10, 5)));
     GatewayInvocation::new(&restarted)
         .invoke(&caller, call())
@@ -1352,6 +1581,104 @@ async fn usage_cache_bounds_staleness_restarts_and_policy_changes() {
         .expect("parked call completes");
     drain_gateway(&a).await;
     drain_gateway(&restarted).await;
+}
+
+/// A warm tenant whose covering limit cannot be checked because its shared
+/// usage cannot be read is refused with the retryable 503 before dispatch,
+/// and the refusal is still recorded as one refused metadata row with the
+/// stable code and no attempts under the metadata policy, which captures no
+/// payload; once storage recovers the next call reads through and runs.
+///
+/// The unreadable usage is a replica whose snapshot was reloaded directly,
+/// without the usage synchronization `warm` also runs, while the shared
+/// window table is renamed away.
+///
+/// # Panics
+/// Panics when the fixture or a call fails, the refused call dispatches, or
+/// the refusal is not recorded exactly once.
+#[tokio::test]
+async fn warm_unhealthy_policy_refusal_is_recorded() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let limit = json!([serde_json::to_value(GatewayLimit {
+        subject: GatewayLimitSubject::Tenant,
+        target: GatewayPolicyTarget::All,
+        requests_per_minute: None,
+        tokens_per_minute: None,
+        concurrent_calls: NonZeroU64::new(1),
+    })
+    .expect("limit encodes")]);
+    let setup = replica(&fixture, Scripted::shared()).await;
+    configure(&setup, tenant, limit, json!([]), "allow_unpriced").await;
+    capture_metadata(&setup, tenant).await;
+    drain_gateway(&setup).await;
+
+    let (dispatch, scribe) = (Scripted::shared(), Arc::new(RecordingScribe::default()));
+    let state = scribe.record(replica(&fixture, dispatch.clone()).await);
+    let snapshots = state.gateway.snapshots();
+    while !snapshots
+        .reload(state.postgres.wyrd(), state.gateway.config(), tenant)
+        .await
+        .expect("snapshot loads")
+    {}
+    assert!(snapshots.cached(tenant).is_some(), "the snapshot is warm");
+    let caller = invoker(tenant, 1, [open_access()]);
+    let call = || request("dep-a/a", None, Duration::from_secs(30));
+    let superuser = fixture.superuser_pool().expect("superuser pool");
+    let rename = |sql: &'static str| {
+        let superuser = superuser.clone();
+        async move {
+            sqlx::query(sql)
+                .execute(&superuser)
+                .await
+                .expect("usage window table renames");
+        }
+    };
+    rename("ALTER TABLE wyrd.gateway_usage_windows RENAME TO gateway_usage_windows_hidden").await;
+    let refused = GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect_err("unreadable usage refuses the covered call");
+    assert_eq!(refused.code(), "WYRD_SERVER_503_SERVICE_UNAVAILABLE");
+    assert!(
+        dispatch.seen().is_empty(),
+        "a refused call never dispatches"
+    );
+
+    rename("ALTER TABLE wyrd.gateway_usage_windows_hidden RENAME TO gateway_usage_windows").await;
+    dispatch.push(Step::Return(completed(10, 5)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, call())
+        .await
+        .expect("recovered storage admits the next call");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a"],
+        "only the admitted call dispatched"
+    );
+    drain_gateway(&state).await;
+
+    let rows = scribe.calls();
+    let first = rows.first().cloned().map(Value::Object).expect("a row");
+    assert_eq!(first["refused"], json!(true), "{first}");
+    assert_eq!(first["outcome"], json!("failed"), "{first}");
+    assert_eq!(
+        first["error_code"],
+        json!("WYRD_SERVER_503_SERVICE_UNAVAILABLE"),
+        "{first}"
+    );
+    assert_eq!(first["attempt_count"], json!(0), "{first}");
+    assert!(
+        first["payload_object_refs"].is_null() || first["payload_object_refs"] == json!([]),
+        "a refusal carries no payload: {first}"
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["refused"] == json!(false))
+            .count(),
+        1,
+        "the recovered call is recorded as executed: {rows:?}"
+    );
 }
 
 /// A snapshot reload that fails on storage stops serving the stale policy
@@ -1546,49 +1873,26 @@ async fn gateway_drain_retries_usage_writes_until_commit_or_deadline() {
     );
 }
 
-/// The ledger fences replayed reservations, an abandoned expired reservation
-/// is never settled and so keeps counting at its full reserved cost, and a
-/// deadline-exceeded call captures unknown usage and cost and settles at the
-/// reservation.
+/// Another server's committed spend keeps counting after that server
+/// stops, and a deadline-exceeded call captures unknown usage and cost and
+/// keeps its full reserved cost.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test]
-async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
+async fn gateway_ledger_settles_unknown_cost_at_reservation() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let (state, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
     configure(&state, tenant, json!([]), daily_budget("0.01"), "reject").await;
     capture_metadata(&state, tenant).await;
-
-    let now = Utc::now();
-    let period_start = now
+    let day = Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .expect("midnight")
         .and_utc();
-    let abandoned_call = GatewayCallId::new_v7();
-    let abandoned = serde_json::to_value(GatewayAccountingEntryV1::BudgetReservationCreated {
-        entry_id: GatewayAccountingEntryId::new_v7(),
-        reservation_id: GatewayBudgetReservationId::new_v7(),
-        call_id: abandoned_call,
-        data_tenant_id: tenant,
-        subject: GatewayPolicySubject::Tenant,
-        reserved_cost: GatewayDecimal::new("0.005").expect("reserved"),
-        currency: CurrencyCode::new("USD").expect("currency"),
-        created_at: now - TimeDelta::seconds(2),
-        period_start,
-        period_end: period_start + TimeDelta::days(1),
-        expires_at: now - TimeDelta::seconds(1),
-    })
-    .expect("reservation encodes");
-    let kind = "budget_reservation_created";
-    assert!(append_raw(&fixture, tenant, kind, abandoned_call.as_uuid(), &abandoned).await);
-    assert!(
-        !append_raw(&fixture, tenant, kind, abandoned_call.as_uuid(), &abandoned).await,
-        "a replayed reservation is fenced"
-    );
+    seed_spend(&fixture, tenant, day, day + TimeDelta::days(1), "0.005").await;
 
     dispatch.push(Step::Hang);
     let error = GatewayInvocation::new(&state)
@@ -1604,12 +1908,6 @@ async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
     let call_id: GatewayCallId =
         serde_json::from_value(details["call_id"].clone()).expect("call id detail");
 
-    assert_eq!(
-        entries(&fixture, tenant, abandoned_call).await.len(),
-        1,
-        "an abandoned reservation stays unsettled"
-    );
-
     drain_gateway(&state).await;
     let row = captured(&scribe, call_id);
     assert_eq!(row["outcome"], "timed_out", "{row}");
@@ -1617,14 +1915,15 @@ async fn gateway_ledger_fences_replays_and_settles_unknown_cost() {
         row.get("usage").is_none() && row.get("cost").is_none(),
         "{row}"
     );
-    let ledger = entries(&fixture, tenant, call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.002");
-    assert_cost(released, "0");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.007").expect("cost"),
+        "the stopped server's spend plus the full 0.002 hold"
+    );
 }
 
 /// A reservation covers every billable `(candidate, deployment)` attempt, a
-/// longer period's reservation sharing the day's start never counts against the
+/// longer period's spend sharing the day's start never counts against the
 /// day budget, and a call that bills nothing releases its whole reservation.
 ///
 /// # Panics
@@ -1636,53 +1935,28 @@ async fn gateway_budget_reservations_cover_attempts_in_exact_periods() {
     let dispatch = Scripted::shared();
     let state = replica(&fixture, dispatch.clone()).await;
     configure(&state, tenant, json!([]), daily_budget("0.03"), "reject").await;
-    let now = Utc::now();
-    let day_start = now
+    let day = Utc::now()
         .date_naive()
         .and_hms_opt(0, 0, 0)
         .expect("midnight")
         .and_utc();
-    let month_call = GatewayCallId::new_v7();
-    let month = serde_json::to_value(GatewayAccountingEntryV1::BudgetReservationCreated {
-        entry_id: GatewayAccountingEntryId::new_v7(),
-        reservation_id: GatewayBudgetReservationId::new_v7(),
-        call_id: month_call,
-        data_tenant_id: tenant,
-        subject: GatewayPolicySubject::Tenant,
-        reserved_cost: GatewayDecimal::new("0.025").expect("reserved"),
-        currency: CurrencyCode::new("USD").expect("currency"),
-        created_at: now,
-        period_start: day_start,
-        period_end: day_start + TimeDelta::days(31),
-        expires_at: now + TimeDelta::hours(1),
-    })
-    .expect("reservation encodes");
-    let kind = "budget_reservation_created";
-    assert!(append_raw(&fixture, tenant, kind, month_call.as_uuid(), &month).await);
+    seed_spend(&fixture, tenant, day, day + TimeDelta::days(31), "0.025").await;
+    warm(&state, [tenant]).await;
     let caller = invoker(tenant, 1, [open_access()]);
     let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(10));
 
     dispatch.push(Step::Return(failed(1000, 500)));
     dispatch.push(Step::Return(completed(1000, 500)));
-    let billed = GatewayInvocation::new(&state)
+    GatewayInvocation::new(&state)
         .invoke(&caller, bounded())
         .await
         .expect("the day budget ignores the longer period's spend");
     drain_gateway(&state).await;
-    let ledger = entries(&fixture, tenant, billed.call_id).await;
-    let reserved = ledger
-        .iter()
-        .find_map(|entry| match entry {
-            GatewayAccountingEntryV1::BudgetReservationCreated { reserved_cost, .. } => {
-                Some(reserved_cost)
-            }
-            _ => None,
-        })
-        .expect("reservation created");
-    assert_cost(reserved, "0.012");
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0.012");
-    assert_cost(released, "0");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.012").expect("cost"),
+        "both billable attempts are charged"
+    );
 
     // A fresh replica attempts both deployments.
     let fresh = replica(&fixture, dispatch.clone()).await;
@@ -1693,18 +1967,351 @@ async fn gateway_budget_reservations_cover_attempts_in_exact_periods() {
         .invoke(&caller, bounded())
         .await
         .expect_err("no attempt reaches a provider");
-    let WyrdError::GatewayUpstreamUnavailable { details, .. } = &error else {
-        panic!("expected upstream unavailable: {error:?}");
-    };
-    let call_id: GatewayCallId =
-        serde_json::from_value(details["call_id"].clone()).expect("call id detail");
+    assert!(
+        matches!(error, WyrdError::GatewayUpstreamUnavailable { .. }),
+        "{error:?}"
+    );
     drain_gateway(&fresh).await;
-    let ledger = entries(&fixture, tenant, call_id).await;
-    let (actual, released) = settlement(&ledger);
-    assert_cost(actual, "0");
-    assert_cost(released, "0.012");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.012").expect("cost"),
+        "an unbilled call releases its whole reservation"
+    );
     drain_gateway(&state).await;
-    drain_gateway(&fresh).await;
+}
+
+/// Each `(subject, target)` budget's committed spend of today's day
+/// periods, summed over servers, as `(subject, target, spend)` JSON text
+/// triples sorted bytewise.
+///
+/// # Panics
+/// Panics when the tenant connection, read, or commit fails.
+async fn day_spend_by_budget(
+    fixture: &PgFixture,
+    tenant: DataTenantId,
+) -> Vec<(String, String, String)> {
+    let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
+    let mut rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT subject::text, target::text, SUM(spend)::text FROM wyrd.gateway_usage_spend \
+         WHERE period_end - period_start = interval '1 day' GROUP BY subject, target",
+    )
+    .fetch_all(&mut **conn.transaction())
+    .await
+    .expect("spend reads");
+    conn.commit().await.expect("spend read commits");
+    rows.sort();
+    rows
+}
+
+/// Budgets with Tenant, Principal, and Role subjects over All, Deployment,
+/// and Model targets each charge the actual provider attempts their target
+/// covers, through in-memory reservation and settlement with no SQL on the
+/// warm path:
+///
+/// 1. a billed failure on the requested deployment and its fallback's
+///    completion charge the deployment and model budgets one attempt each,
+///    and the tenant-wide budget their sum once;
+/// 2. a report-only budget past its amount admits, while an exhausted
+///    rejecting deployment budget removes only the candidate it covers, so
+///    the call falls back before dispatch and the rejecting budget is not
+///    charged;
+/// 3. an unbounded call drops the candidate a rejecting budget covers, is
+///    admitted where only report-only budgets apply, and its known actual
+///    cost is still charged.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn gateway_budgets_charge_actual_attempts_by_target_and_action() {
+    let capture = wyrd_testing::StatementCapture::installed(&["gateway_cache"]);
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    let caller_id = principal(1);
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        json!([
+            {"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+             "amount": "0.001", "currency": "USD"},
+            {"subject": {"principal": {"principal_id": caller_id}},
+             "target": {"deployment": {"deployment": "dep-a"}},
+             "period": "calendar_day_utc", "amount": "0.008", "currency": "USD",
+             "on_exhaustion": "reject"},
+            {"subject": {"role": {"role_name": "ops"}},
+             "target": {"model": {"model": model("dep-b/b")}},
+             "period": "calendar_day_utc", "amount": "1", "currency": "USD",
+             "on_exhaustion": "allow_and_report"},
+        ]),
+        "allow_unpriced",
+    )
+    .await;
+    warm(&state, [tenant]).await;
+    let mut caller = invoker(tenant, 1, [open_access()]);
+    caller
+        .principal
+        .roles
+        .push(wyrd_runtime::RoleRef::new("ops").expect("role name"));
+    let invocation = GatewayInvocation::new(&state);
+    let bounded = || request("dep-a/a", Some((1000, 500)), Duration::from_secs(10));
+    let expect = |all: &str, deployment: &str, model: &str| {
+        let caller_id = caller_id.as_uuid();
+        let mut rows = vec![
+            (
+                "\"tenant\"".to_owned(),
+                "\"all\"".to_owned(),
+                all.to_owned(),
+            ),
+            (
+                format!("{{\"principal\": {{\"principal_id\": \"{caller_id}\"}}}}"),
+                "{\"deployment\": {\"deployment\": \"dep-a\"}}".to_owned(),
+                deployment.to_owned(),
+            ),
+            (
+                "{\"role\": {\"role_name\": \"ops\"}}".to_owned(),
+                "{\"model\": {\"model\": {\"model\": \"b\", \"deployment\": \"dep-b\"}}}"
+                    .to_owned(),
+                model.to_owned(),
+            ),
+        ];
+        rows.sort();
+        rows
+    };
+    let span = || tracing::info_span!("gateway_cache_budgets");
+
+    // Each bounded attempt costs 1000 * 2 / 1M + 500 * 8 / 1M = 0.006.
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(1000, 500)));
+    capture.take();
+    invocation
+        .invoke(&caller, bounded())
+        .instrument(span())
+        .await
+        .expect("a report-only budget past its amount admits");
+    assert_eq!(capture.take(), Vec::new(), "warm budgets issue no SQL");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.012", "0.006", "0.006"),
+        "each attempt charges the budgets its actual deployment and model match"
+    );
+
+    // dep-a's budget holds 0.006 of 0.008: another 0.006 cannot fit.
+    dispatch.push(Step::Return(completed(100, 50)));
+    capture.take();
+    invocation
+        .invoke(&caller, bounded())
+        .instrument(span())
+        .await
+        .expect("the uncovered fallback is admitted");
+    assert_eq!(capture.take(), Vec::new(), "warm budgets issue no SQL");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-b", "dep-b"],
+        "the exhausted rejecting budget's candidate is never dispatched"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.0126", "0.006", "0.0066"),
+        "the fallback's 0.0006 is charged where its target matches"
+    );
+
+    dispatch.push(Step::Return(completed(100, 50)));
+    invocation
+        .invoke(&caller, request("dep-a/a", None, Duration::from_secs(10)))
+        .await
+        .expect("report-only budgets admit an unbounded call");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-b", "dep-b", "dep-b"],
+        "a rejecting budget's unbounded candidate is never dispatched"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend_by_budget(&fixture, tenant).await,
+        expect("0.0132", "0.006", "0.0072"),
+        "a known actual cost is charged though it was unbounded at admission"
+    );
+}
+
+/// Every Tenant, Principal, and Role subject budget over All, Deployment,
+/// and Model targets charges exactly the attempts its target covers: a billed
+/// failure on `dep-a/a` (0.006) and its `dep-b/b` fallback's completion
+/// (0.0006) charge each All budget their sum, each `dep-a` Deployment budget
+/// the first attempt, and each `dep-b/b` Model budget the second, while
+/// budgets of another principal or role are not charged.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn gateway_budgets_charge_every_subject_and_target_combination() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let state = replica(&fixture, dispatch.clone()).await;
+    let caller_id = principal(1);
+    let subjects = [
+        json!("tenant"),
+        json!({"principal": {"principal_id": caller_id}}),
+        json!({"role": {"role_name": "ops"}}),
+    ];
+    let targets = [
+        (json!("all"), "0.0066"),
+        (json!({"deployment": {"deployment": "dep-a"}}), "0.006"),
+        (json!({"model": {"model": model("dep-b/b")}}), "0.0006"),
+    ];
+    let budget = |subject: &Value, target: &Value| {
+        json!({"subject": subject, "target": target, "period": "calendar_day_utc",
+            "amount": "1", "currency": "USD"})
+    };
+    let mut budgets: Vec<Value> = subjects
+        .iter()
+        .flat_map(|subject| targets.iter().map(|(target, _)| budget(subject, target)))
+        .collect();
+    budgets.push(budget(
+        &json!({"principal": {"principal_id": principal(2)}}),
+        &json!("all"),
+    ));
+    budgets.push(budget(
+        &json!({"role": {"role_name": "other"}}),
+        &json!("all"),
+    ));
+    configure(&state, tenant, json!([]), json!(budgets), "allow_unpriced").await;
+    warm(&state, [tenant]).await;
+    let mut caller = invoker(tenant, 1, [open_access()]);
+    caller
+        .principal
+        .roles
+        .push(wyrd_runtime::RoleRef::new("ops").expect("role name"));
+
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((1000, 500)), Duration::from_secs(10)),
+        )
+        .await
+        .expect("the fallback answers");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+
+    let mut expected: Vec<(Value, Value, GatewayCost)> = subjects
+        .iter()
+        .flat_map(|subject| {
+            targets.iter().map(|(target, spend)| {
+                (
+                    subject.clone(),
+                    target.clone(),
+                    GatewayCost::parse(spend).expect("cost"),
+                )
+            })
+        })
+        .collect();
+    let mut charged: Vec<(Value, Value, GatewayCost)> = day_spend_by_budget(&fixture, tenant)
+        .await
+        .into_iter()
+        .map(|(subject, target, spend)| {
+            (
+                serde_json::from_str(&subject).expect("subject json"),
+                serde_json::from_str(&target).expect("target json"),
+                GatewayCost::parse(&spend).expect("spend decodes"),
+            )
+        })
+        .collect();
+    let order = |row: &(Value, Value, GatewayCost)| (row.0.to_string(), row.1.to_string());
+    expected.sort_by_key(order);
+    charged.sort_by_key(order);
+    assert_eq!(
+        charged, expected,
+        "each applicable budget charges exactly the attempts its target covers"
+    );
+}
+
+/// A report-only budget is charged only the known cost of the attempts its
+/// target covers, so an unpriced attempt's cost stays unknown rather than
+/// being spent as zero or as the bound of a candidate that never ran, and the
+/// separately configured `reject` unknown-cost policy still refuses an
+/// unpriced candidate where only report-only budgets apply.
+///
+/// # Panics
+/// Panics when the Postgres fixture, a call, or an assertion fails.
+#[tokio::test]
+async fn report_only_budgets_leave_unpriced_cost_unknown() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let dispatch = Scripted::shared();
+    let (state, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
+    let report_only = json!([{"subject": "tenant", "target": "all",
+        "period": "calendar_day_utc", "amount": "1", "currency": "USD"}]);
+    configure(
+        &state,
+        tenant,
+        json!([]),
+        report_only.clone(),
+        "allow_unpriced",
+    )
+    .await;
+    capture_metadata(&state, tenant).await;
+    warm(&state, [tenant]).await;
+    let caller = invoker(tenant, 1, [open_access()]);
+    // `dep-a/u` has no price; its `dep-b/b` fallback bounds at 0.006.
+    let unpriced = || request("dep-a/u", Some((1000, 500)), Duration::from_secs(10));
+
+    dispatch.push(Step::Return(completed(1000, 500)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("a report-only budget admits an unpriced call");
+    assert_eq!(dispatch.seen(), ["dep-a"]);
+    drain_gateway(&state).await;
+    let row = scribe
+        .calls()
+        .last()
+        .cloned()
+        .expect("the call is recorded");
+    assert_eq!(row["outcome"], "succeeded", "{row:?}");
+    assert!(row.get("cost").is_none(), "its cost stays unknown: {row:?}");
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::zero(),
+        "neither zero nor the fallback's bound is spent as its cost"
+    );
+
+    dispatch.push(Step::Return(failed(1000, 500)));
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("the priced fallback answers");
+    assert_eq!(dispatch.seen(), ["dep-a", "dep-a", "dep-b"]);
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0006").expect("cost"),
+        "only the priced fallback's known cost is spent"
+    );
+
+    configure(&state, tenant, json!([]), report_only, "reject").await;
+    dispatch.push(Step::Return(completed(100, 50)));
+    GatewayInvocation::new(&state)
+        .invoke(&caller, unpriced())
+        .await
+        .expect("the priced fallback answers");
+    assert_eq!(
+        dispatch.seen(),
+        ["dep-a", "dep-a", "dep-b", "dep-b"],
+        "the unknown-cost policy drops the unpriced candidate before dispatch"
+    );
+    drain_gateway(&state).await;
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0.0012").expect("cost")
+    );
 }
 
 /// A token limit holds the call's bounded token exposure at admission so a
@@ -1790,10 +2397,10 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         tenant,
         principal: &caller.principal,
         attribution: caller.attribution(),
-        governance: &snapshot.governance,
+        snapshot: &snapshot,
+        catalog: None,
         usage_bound: Some(&usage_bound),
         admitted_at,
-        expires_at: admitted_at + TimeDelta::minutes(1),
     };
     let mut plan = CallPlan::new(
         &snapshot,
@@ -1803,7 +2410,10 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
         None,
     );
     let ledger = GatewayLedger::new(state.gateway.usage());
-    let mut admission = ledger.admit(&call, &mut plan).expect("past admission");
+    let mut admission = ledger
+        .admit(&call, &mut plan)
+        .expect("past admission")
+        .expect("the view is current");
     let execution = CallExecution {
         outcome: GatewayCallOutcome::Succeeded,
         response: None,
@@ -1814,6 +2424,7 @@ async fn gateway_token_limits_hold_exposure_in_the_admission_window() {
             model: model("dep-a/a"),
             provider: "openai",
             outcome: GatewayCallOutcome::Succeeded,
+            failure: None,
             billable: true,
             usage: usage(40, 2),
             started_at: Utc::now(),
@@ -1894,6 +2505,7 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
         model: model(served),
         provider: "openai",
         outcome: GatewayCallOutcome::Succeeded,
+        failure: None,
         billable: true,
         usage,
         started_at: admitted_at,
@@ -1935,10 +2547,10 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             tenant,
             principal: &caller.principal,
             attribution: caller.attribution(),
-            governance: &snapshot.governance,
+            snapshot: &snapshot,
+            catalog: None,
             usage_bound: Some(&usage_bound),
             admitted_at,
-            expires_at: admitted_at + TimeDelta::minutes(1),
         };
         let mut plan = CallPlan::new(
             &snapshot,
@@ -1948,7 +2560,10 @@ async fn gateway_targeted_token_limits_settle_covered_attempts_only() {
             None,
         );
         let ledger = GatewayLedger::new(state.gateway.usage());
-        let mut admission = ledger.admit(&call, &mut plan).expect("admission");
+        let mut admission = ledger
+            .admit(&call, &mut plan)
+            .expect("admission")
+            .expect("the view is current");
         let mut accounted = Accounted::new(
             &call,
             &admission,
@@ -2001,7 +2616,7 @@ async fn race_admissions(limits: Value, budgets: Value) -> (usize, Vec<WyrdError
     let superuser = fixture.superuser_pool().expect("superuser pool");
     let mut barrier = superuser.begin().await.expect("barrier begins");
     sqlx::query(
-        "LOCK TABLE wyrd.gateway_accounting_entries, wyrd.gateway_usage_windows, \
+        "LOCK TABLE wyrd.gateway_usage_spend, wyrd.gateway_usage_windows, \
          wyrd.gateway_usage_concurrency IN SHARE MODE",
     )
     .execute(&mut *barrier)
@@ -2148,6 +2763,7 @@ async fn gateway_onboards_compatible_provider_at_runtime() {
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -2917,6 +3533,7 @@ async fn http_replica(fixture: &PgFixture, tenant: DataTenantId, secret: &Path) 
         owners.gateway = crate::components::gateway::Gateway::new(
             crate::config::GatewayConfig {
                 endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                 credential_bindings: std::collections::BTreeMap::from([(
                     wyrd_spec::ids::CredentialBindingName::new("deepseek-file").expect("binding"),
                     crate::config::GatewayCredentialBinding {
@@ -3380,6 +3997,180 @@ async fn batch_deployment(replica: &AppState, tenant: DataTenantId, base_url: &s
     )
 }
 
+/// An exhausted tenant ingress `reject` budget refuses new provider batch
+/// work, a file upload or a batch creation, with the typed budget refusal
+/// before any provider request, while retrieving, cancelling and reading or
+/// deleting the files of a batch created earlier still reach the provider;
+/// an exhausted `allow_and_report` budget admits a new upload.
+///
+/// # Panics
+///
+/// Panics when the fixture, provider mock, or configuration cannot be set up,
+/// or when a status, refusal, or provider-request assertion differs.
+#[tokio::test]
+async fn exhausted_resource_budget_refuses_new_batch_work_and_keeps_accepted_batches() {
+    let fixture = PgFixture::start().await.expect("fixture starts");
+    let tenant = fixture.data_tenant_id();
+    let upstream = MockServer::start().await;
+    let provider_batch = |status: &str| {
+        json!({"id": "b-up-1", "object": "batch", "status": status, "endpoint": "/v1/chat/completions",
+               "input_file_id": "file-up-1", "output_file_id": "out-up-1", "error_file_id": null})
+    };
+    Mock::given(method("POST"))
+        .and(path("/v1/files"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "file-up-1", "object": "file", "purpose": "batch"})),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("validating")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/batches/b-up-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("completed")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/batches/b-up-1/cancel"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(provider_batch("cancelling")))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/files/out-up-1/content"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw("{\"custom_id\":\"a\"}\n", "application/octet-stream"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/v1/files/file-up-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"id": "file-up-1", "object": "file", "deleted": true})),
+        )
+        .mount(&upstream)
+        .await;
+    let secret = tempfile::NamedTempFile::new().expect("secret file");
+    std::fs::write(secret.path(), "sk-deepseek\n").expect("secret writes");
+    let state = http_replica(&fixture, tenant, secret.path()).await;
+    let caller = batch_deployment(&state, tenant, &format!("{}/v1", upstream.uri())).await;
+    let upload = || {
+        let line = json!({"custom_id": "a", "method": "POST", "url": "/v1/chat/completions",
+            "body": {"model": "deepseek/deepseek-chat", "messages": [{"role": "user", "content": "hi"}]}});
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("multipart/form-data; boundary=wyrd"),
+        );
+        let form = format!(
+            "--wyrd\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--wyrd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"in.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n{line}\r\n--wyrd--\r\n"
+        );
+        super::routes::upload_file(
+            State(state.clone()),
+            Ok(caller.clone()),
+            headers,
+            Ok(axum::body::Bytes::from(form)),
+        )
+    };
+    let create = |file_id: &str, n: &str| {
+        super::routes::create_batch(
+            State(state.clone()),
+            Ok(caller.clone()),
+            HeaderMap::new(),
+            Ok(JsonBody::from(json!({
+                "input_file_id": file_id, "endpoint": "/v1/chat/completions",
+                "completion_window": "24h", "metadata": {"n": n},
+            }))),
+        )
+    };
+    let received = |route: &'static str, verb: &'static str| {
+        let upstream = &upstream;
+        async move {
+            upstream
+                .received_requests()
+                .await
+                .expect("recording")
+                .into_iter()
+                .filter(|request| request.url.path() == route && request.method.as_str() == verb)
+                .count()
+        }
+    };
+    let assert_refused = |response: Response| async move {
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body_json(response).await["error"]["code"],
+            "WYRD_USAGE_429_BUDGET_EXCEEDED"
+        );
+    };
+
+    let uploaded = upload().await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let file_id = body_json(uploaded).await["id"]
+        .as_str()
+        .expect("file id")
+        .to_owned();
+    let created = create(&file_id, "accepted").await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let batch_id = body_json(created).await["id"]
+        .as_str()
+        .expect("batch id")
+        .to_owned();
+
+    exhaust_ingress(&fixture, &state, "reject").await;
+    assert_refused(upload().await).await;
+    assert_refused(create(&file_id, "new").await).await;
+    assert_eq!(received("/v1/files", "POST").await, 1, "no new upload");
+    assert_eq!(received("/v1/batches", "POST").await, 1, "no new batch");
+
+    let batch = |id: String| axum::extract::Path(id);
+    let read = super::routes::get_batch(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(batch_id.clone()),
+    )
+    .await;
+    assert_eq!(body_json(read).await["status"], "completed");
+    let output = format!("file-{}-output", batch_id.trim_start_matches("batch_"));
+    let content = super::routes::file_content(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(output),
+    )
+    .await;
+    assert_eq!(content.status(), StatusCode::OK);
+    let cancelled = super::routes::cancel_batch(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(batch_id),
+    )
+    .await;
+    assert_eq!(body_json(cancelled).await["status"], "cancelling");
+    let deleted = super::routes::delete_file(
+        State(state.clone()),
+        Ok(caller.clone()),
+        HeaderMap::new(),
+        batch(file_id),
+    )
+    .await;
+    assert_eq!(body_json(deleted).await["deleted"], true);
+    assert_eq!(received("/v1/batches/b-up-1", "GET").await, 1);
+    assert_eq!(received("/v1/batches/b-up-1/cancel", "POST").await, 1);
+    assert_eq!(received("/v1/files/out-up-1/content", "GET").await, 1);
+    assert_eq!(received("/v1/files/file-up-1", "DELETE").await, 1);
+
+    exhaust_ingress(&fixture, &state, "allow_and_report").await;
+    assert_eq!(upload().await.status(), StatusCode::OK, "tracking admits");
+    drain_gateway(&state).await;
+}
+
 /// Batch creations release their replay claim exactly when no provider can
 /// have created the batch: a drain refusal on one replica and an unusable
 /// credential both leave nothing pending, so the identical creation succeeds
@@ -3830,14 +4621,15 @@ async fn drain_gateway(state: &AppState) {
 }
 
 /// Proves capture follows the admitted policy without changing the call:
-/// `Disabled` submits nothing, `Metadata` writes one row plus one span per
-/// attempt, the row naming the admitting request, and a pod reaching no Scribe drops
-/// capture while the call still answers.
+/// `Disabled` still records its metadata row and attempt span, `Metadata`
+/// writes one row plus one span per attempt, the row naming the admitting
+/// request, and a pod reaching no Scribe drops capture while the call still
+/// answers.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gateway_capture_follows_policy_and_never_affects_the_call() {
+async fn gateway_capture_records_metadata_under_every_policy_and_never_affects_the_call() {
     let fixture = PgFixture::start().await.expect("fixture starts");
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
@@ -3849,12 +4641,21 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     let (disabled, scribe) = RecordingScribe::attach(replica(&fixture, dispatch.clone()).await);
     warm(&disabled, [tenant]).await;
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&disabled)
+    let response = GatewayInvocation::new(&disabled)
         .invoke(&caller, call())
         .await
         .expect("disabled call completes");
     drain_gateway(&disabled).await;
-    assert_eq!(scribe.attempts(), 0, "a disabled call submits nothing");
+    assert_eq!(
+        scribe.rows(),
+        2,
+        "a disabled call records its metadata row and attempt span"
+    );
+    let row = self::captured(&scribe, response.call_id);
+    assert!(
+        row["usage"].is_array(),
+        "the disabled row carries accounting"
+    );
 
     GatewayAdministration::new(&state)
         .put_capture(
@@ -3915,17 +4716,20 @@ async fn gateway_capture_follows_policy_and_never_affects_the_call() {
     drain_gateway(&unavailable).await;
 }
 
-/// Proves a standalone capturing call waits for a Scribe outbox capture slot
-/// during admission instead of having its capture shed, while a bound
-/// verification call never waits for one.
+/// Proves a standalone payload-capturing call waits for a Scribe outbox
+/// capture slot during admission instead of having its capture shed, while a
+/// bound verification call, and any call recording metadata alone, never
+/// waits for one.
 ///
-/// While every reservable slot is held, a call with a short deadline is
-/// refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL` after waiting out
-/// that deadline, before any provider sees it and with nothing captured. A
-/// call bound to its own deadline, as a verification lane's call is, is
+/// While every reservable slot is held, a payload-capturing call with a
+/// short deadline is refused with `WYRD_GATEWAY_429_CAPTURE_STAGING_FULL`
+/// after waiting out that deadline, before any provider sees it. A call
+/// bound to its own deadline, as a verification lane's call is, is
 /// dispatched at once and answers well before that bound. A standalone call
 /// admitted while the slots are held waits, is admitted once they are
-/// released, answers, and its capture row is written.
+/// released, answers, and its capture row is written. Under the `Metadata`
+/// policy a call with the same short deadline answers at once while every
+/// slot is held, and its row is still written.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -3940,12 +4744,12 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
         .put_capture(
             &admin(tenant),
             GatewayCapturePolicyWrite {
-                mode: GatewayCaptureMode::Metadata,
-                payload_fields: BTreeSet::new(),
+                mode: GatewayCaptureMode::Payload,
+                payload_fields: BTreeSet::from([GatewayPayloadField::Response]),
             },
         )
         .await
-        .expect("metadata policy stores");
+        .expect("payload policy stores");
     let caller = invoker(tenant, 1, [open_access()]);
     let reservable = crate::scribe_outbox::SCRIBE_CAPACITY * wyrd_runtime::outbox::RESERVED_SHARE.0
         / wyrd_runtime::outbox::RESERVED_SHARE.1;
@@ -4017,6 +4821,31 @@ async fn capturing_call_waits_for_a_capture_slot_and_refuses_at_its_deadline() {
     assert_eq!(answered.status, 200);
     drain_gateway(&state).await;
     captured(&scribe, answered.call_id);
+
+    capture_metadata(&state, tenant).await;
+    let held = state
+        .bifrost
+        .scribe_outbox()
+        .reserve(reservable)
+        .expect("every reservable slot is held again");
+    dispatch.push(Step::Return(completed(100, 50)));
+    let started = tokio::time::Instant::now();
+    let metadata = GatewayInvocation::new(&state)
+        .invoke(
+            &caller,
+            request("dep-a/a", Some((1000, 500)), Duration::from_millis(200)),
+        )
+        .await
+        .expect("a metadata-only call reserves no capture slot");
+    assert_eq!(metadata.status, 200);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "a metadata-only call waited {:?} for capture capacity",
+        started.elapsed()
+    );
+    drain_gateway(&state).await;
+    drop(held);
+    captured(&scribe, metadata.call_id);
 }
 
 /// Proves a call's Run and Card UID attribution is authorized before
@@ -4145,13 +4974,22 @@ async fn gateway_correlation_is_authorized_before_dispatch_and_captured() {
         "no refused attribution dispatched"
     );
     assert_eq!(
-        scribe
-            .received()
-            .iter()
-            .filter(|frame| frame.table == "bifrost.gateway.calls")
-            .count(),
-        1,
-        "no refused attribution captured"
+        scribe.calls().len(),
+        3,
+        "each refused attribution is recorded beside the dispatched call"
+    );
+    let refused = scribe
+        .calls()
+        .into_iter()
+        .filter(|row| row["refused"] == json!(true))
+        .collect::<Vec<_>>();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(
+            |row| row["error_code"] == json!("WYRD_VALA_403_BIFROST_CARD_SCOPE")
+                && row["attempt_count"] == json!(0)
+        ),
+        "a refusal records its code and no attempt: {refused:?}"
     );
 }
 
@@ -4203,7 +5041,10 @@ async fn replica_with_fixture_catalog(
     let state = crate::test_support::test_app_state(postgres, storage, catalog)
         .with_owners_for_test(|owners| {
             owners.gateway = crate::components::gateway::Gateway::new(
-                crate::config::GatewayConfig::default(),
+                crate::config::GatewayConfig {
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
+                    ..crate::config::GatewayConfig::default()
+                },
                 GatewayEngine::new(
                     CredentialResolver::default(),
                     DeploymentHealth::default(),
@@ -4239,8 +5080,9 @@ fn media_completed(bytes: &[u8]) -> AttemptResult {
 /// grants and audits every verdict, an absent, lifecycle-expired, or foreign
 /// object returns one stable not-found outcome while its Bifrost reference
 /// remains, replaced bytes and catalog or storage outages return the stable
-/// unavailable error without a locator, and a storage failure drops the
-/// capture without touching the call.
+/// unavailable error without a locator, deleting the object refunds none of
+/// the calls' provider spend, and a storage failure drops the capture
+/// without touching the call.
 ///
 /// # Panics
 ///
@@ -4252,7 +5094,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     let tenant = fixture.data_tenant_id();
     let dispatch = Scripted::shared();
     let state = replica_with_fixture_catalog(&fixture, dispatch.clone()).await;
-    configure(&state, tenant, json!([]), json!([]), "allow_unpriced").await;
+    // A report-only budget keeps the tenant's provider spend without
+    // requiring a cost bound.
+    let budget = json!([{"subject": "tenant", "target": "all", "period": "calendar_day_utc",
+        "amount": "100", "currency": "USD", "on_exhaustion": "allow_and_report"}]);
+    configure(&state, tenant, json!([]), budget, "allow_unpriced").await;
     GatewayAdministration::new(&state)
         .put_capture(
             &admin(tenant),
@@ -4274,6 +5120,12 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             .expect("the captured call completes");
     }
     drain_gateway(&state).await;
+    let spent = day_spend(&fixture, tenant).await;
+    assert_eq!(
+        spent,
+        GatewayCost::parse("0.0012").expect("cost"),
+        "both priced calls are spent"
+    );
 
     let digest = format!(
         "sha256:{}",
@@ -4288,12 +5140,86 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         !published.contains("captured-object-bytes"),
         "no captured bytes reach Bifrost: {published}"
     );
+    // The inventory row below records the object's path for the platform;
+    // every other row, the call record included, carries no locator.
+    let records: String = scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table != crate::scribe_outbox::ScribeTable::Objects.fqn())
+        .map(|frame| String::from_utf8_lossy(&frame.ipc).into_owned())
+        .collect();
     assert!(
-        !published.contains("payload-objects") && !published.contains(&tenant.to_string()),
-        "no storage path or backend locator reaches Bifrost: {published}"
+        !records.contains("payload-objects") && !records.contains(&tenant.to_string()),
+        "no storage path or backend locator reaches a record: {records}"
     );
 
     let path = object_path(tenant, &digest).expect("the digest derives a key");
+    // The inventory records physical writes, not calls: a call that finds the
+    // identical bytes already stored writes nothing and adds no fact, while
+    // two calls that both find the object absent both write it. Whatever the
+    // interleaving, every fact is a completed write of the one object, at one
+    // backend and path and its exact length, by one of the calls.
+    let mut intakes = Vec::new();
+    for frame in scribe
+        .received()
+        .iter()
+        .filter(|frame| frame.table == crate::scribe_outbox::ScribeTable::Objects.fqn())
+    {
+        assert_eq!(
+            frame.tenant, tenant,
+            "the inventory row is the tenant's own"
+        );
+        for batch in
+            arrow::ipc::reader::StreamReader::try_new(std::io::Cursor::new(frame.ipc.clone()), None)
+                .expect("the inventory stream opens")
+        {
+            use arrow::array::{Array as _, AsArray as _};
+            let batch = batch.expect("the inventory batch decodes");
+            let text = |name: &str, row: usize| {
+                let column = batch
+                    .column_by_name(name)
+                    .expect("column")
+                    .as_string::<i32>();
+                column.is_valid(row).then(|| column.value(row).to_owned())
+            };
+            let sizes = batch
+                .column_by_name("size_bytes")
+                .expect("size column")
+                .as_primitive::<arrow::datatypes::Int64Type>();
+            for row in 0..batch.num_rows() {
+                intakes.push((
+                    text("origin", row),
+                    (text("backend", row), text("storage_path", row)),
+                    text("state", row),
+                    sizes.value(row),
+                    text(vala_bifrost_redux::tables::storage::INTAKE_ID, row),
+                ));
+            }
+        }
+    }
+    assert!(
+        !intakes.is_empty(),
+        "the stored object is a completed inventory fact: {intakes:?}"
+    );
+    let locations: BTreeSet<_> = intakes.iter().map(|intake| intake.1.clone()).collect();
+    assert_eq!(
+        locations.len(),
+        1,
+        "every fact names the one physical object: {intakes:?}"
+    );
+    for (origin, (_, stored), state, size, identity) in &intakes {
+        assert_eq!(origin.as_deref(), Some("gateway_capture"));
+        assert_eq!(stored.as_deref(), Some(path.full.as_str()));
+        assert_eq!(state.as_deref(), Some("completed"));
+        assert_eq!(
+            *size,
+            i64::try_from(PAYLOAD_OBJECT_BYTES.len()).expect("fits")
+        );
+        assert!(
+            identity.as_deref().is_some_and(|id| id.ends_with(&digest)),
+            "a fact's intake is the call that wrote the digest: {identity:?}"
+        );
+    }
     let parent = path.full.rsplit_once('/').expect("the key has a parent").0;
     let prefix = wyrd_storage::tenant_path::validate(parent, tenant).expect("the prefix validates");
     assert_eq!(
@@ -4371,13 +5297,21 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
 
     state
         .storage
-        .put_object(&path, b"replaced-object-bytes".to_vec())
+        .put_object(
+            &path,
+            b"replaced-object-bytes".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the stored bytes are replaced under the digest key");
     unavailable(fetch(reader.clone(), digest.clone()).await).await;
     state
         .storage
-        .put_object(&path, PAYLOAD_OBJECT_BYTES.to_vec())
+        .put_object(
+            &path,
+            PAYLOAD_OBJECT_BYTES.to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the original bytes are restored");
     let foreign_bytes = b"another-tenant-object-bytes";
@@ -4394,6 +5328,7 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
             )
             .expect("the digest derives a key"),
             foreign_bytes.to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
         )
         .await
         .expect("another tenant's object is stored");
@@ -4434,6 +5369,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         status(fetch(reader.clone(), digest.clone()).await),
         StatusCode::NOT_FOUND,
         "an expired object returns the same stable not-found outcome"
+    );
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        spent,
+        "deleting the captured object refunds no provider spend"
     );
     assert!(
         published.contains(&digest),
@@ -4493,7 +5433,11 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
     warm(&failing, [tenant]).await;
     failing
         .storage
-        .put_object(&prefix, b"not a directory".to_vec())
+        .put_object(
+            &prefix,
+            b"not a directory".to_vec(),
+            wyrd_spec::storage::ObjectDetail::default(),
+        )
         .await
         .expect("the blocker writes where the object directory must go");
     let (failing, unpublished) = RecordingScribe::attach(failing);
@@ -4507,9 +5451,14 @@ async fn gateway_payload_objects_are_authorized_convergent_and_stable_when_expir
         matches!(&unaffected.body, ResponseBody::Media(answer) if answer.bytes == PAYLOAD_OBJECT_BYTES),
         "the caller's answer is unchanged"
     );
+    assert_eq!(
+        unpublished.calls().len(),
+        1,
+        "unavailable payload storage still stages the call's metadata"
+    );
     assert!(
-        unpublished.attempts() == 0,
-        "the whole capture is dropped before any row is submitted"
+        !unpublished.published().contains("sha256:"),
+        "the metadata row references no unstored object"
     );
 }
 
@@ -4671,8 +5620,9 @@ async fn gateway_selected_speech_persists_one_retrievable_object() {
 
 /// Proves captured generated speech keeps its memory charge from the relay's
 /// clean end until the capture settles: while its object read is parked the
-/// bytes stay counted against gateway work; a capture storage then fails
-/// drops and returns the charge, and an unparked capture stages its row with
+/// bytes stay counted against gateway work; a failed payload store drops the
+/// payload, stages the metadata row, and returns the charge, and an unparked
+/// capture stages its row with
 /// the outbox taking the charge over, so process memory returns to its
 /// starting use once delivered, never charged twice or left behind.
 ///
@@ -4800,9 +5750,13 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
     .expect("the writer opens");
     drain_gateway(&state).await;
     assert_eq!(
-        scribe.attempts(),
-        0,
-        "a capture storage fails stages nothing"
+        scribe.calls().len(),
+        1,
+        "a failed payload store still stages the call's metadata"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
     );
     assert_eq!(workloads.workload_bytes(Workload::Gateway), 0);
     assert_eq!(
@@ -4828,9 +5782,9 @@ async fn captured_speech_stays_charged_until_its_capture_settles() {
 
 /// Proves post-response capture work is bounded by the admitted call's
 /// absolute deadline. With the captured object's storage read parked on a
-/// FIFO, the call still answers, its capture is dropped once as
-/// unavailable when the deadline passes, nothing is staged, and the capture
-/// task ends so tracked gateway work drains while the dependency is still
+/// FIFO, the call still answers, its payload is dropped once as
+/// unavailable when the deadline passes, only the metadata row is staged,
+/// and the capture task ends so tracked gateway work drains while the dependency is still
 /// parked.
 ///
 /// # Panics
@@ -4891,10 +5845,18 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
         "the caller's answer is unchanged"
     );
     drain_gateway(&state).await;
-    assert_eq!(scribe.attempts(), 0, "no row is submitted");
+    assert_eq!(
+        scribe.calls().len(),
+        1,
+        "the call's metadata row is still staged"
+    );
+    assert!(
+        !scribe.published().contains(&digest),
+        "the metadata row references no unstored object"
+    );
     assert!(
         recorder.series.lock().expect("series").contains(dropped),
-        "the expired capture is dropped as unavailable"
+        "the expired payload is dropped as unavailable"
     );
     // Release the blocking reader still parked on the FIFO.
     drop(
@@ -4906,8 +5868,9 @@ async fn gateway_capture_work_ends_at_the_call_deadline() {
 }
 
 /// Proves capture follows the policy admitted with each call: disabling
-/// capture while a `Metadata` call is in flight still captures that call, and
-/// only calls admitted afterwards go uncaptured.
+/// capture while a `Metadata` call is in flight records that call under the
+/// `Metadata` version, and only calls admitted afterwards record the
+/// `Disabled` version, each still as a metadata row.
 ///
 /// # Panics
 /// Panics when the Postgres fixture, a seed or call, or an assertion fails.
@@ -4947,21 +5910,31 @@ async fn gateway_capture_policy_change_affects_only_later_admissions() {
         .await
         .expect("disabled policy stores");
     dispatch.release.notify_one();
-    in_flight
+    let first = in_flight
         .await
         .expect("call task joins")
         .expect("the call admitted under Metadata completes");
 
     dispatch.push(Step::Return(completed(100, 50)));
-    GatewayInvocation::new(&state)
+    let second = GatewayInvocation::new(&state)
         .invoke(&caller, call())
         .await
         .expect("the call admitted under Disabled completes");
     drain_gateway(&state).await;
     assert_eq!(
         scribe.rows(),
-        2,
-        "only the Metadata admission delivers its call row and attempt span"
+        4,
+        "both admissions deliver their call row and attempt span"
+    );
+    let version = |call_id| self::captured(&scribe, call_id)["capture_policy_version"].clone();
+    let (metadata, disabled) = (version(first.call_id), version(second.call_id));
+    assert_ne!(
+        metadata, disabled,
+        "each row records the policy admitted with its call"
+    );
+    assert!(
+        metadata.as_u64().expect("a version") < disabled.as_u64().expect("a version"),
+        "the in-flight call keeps the earlier Metadata version"
     );
 }
 
@@ -5096,7 +6069,8 @@ impl<'a> MakeWriter<'a> for TraceBuffer {
 /// keeps the scrubbed content. An image encoding it as base64 in a value or
 /// member name keeps its caller bytes but publishes no row or object, and a
 /// non-JSON refusal holding it as plain base64 or a base64 `data:` URL relays
-/// only its status and persists neither. Disabled capture keeps the operational traces;
+/// only its status and persists neither. Disabled capture keeps the operational traces
+/// and still records metadata;
 /// metrics use only closed labels and the active-calls gauge returns to zero;
 /// one call's ingress, authorization, routing, admission, execution, attempt,
 /// translation, accounting, and capture spans share its `gateway.call` span.
@@ -5220,6 +6194,7 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             owners.gateway = crate::components::gateway::Gateway::new(
                 crate::config::GatewayConfig {
                     endpoints: wyrd_gateway::BuiltinEndpoints::default(),
+                    price_catalog: crate::config::GatewayPriceCatalogConfig::offline_for_test(),
                     credential_bindings: std::collections::BTreeMap::from([(
                         wyrd_spec::ids::CredentialBindingName::new("canary-file").expect("binding"),
                         crate::config::GatewayCredentialBinding {
@@ -5318,7 +6293,10 @@ async fn gateway_observations_are_bounded_correlated_and_secret_free() {
             "Disabled capture keeps the {span} span: {disabled_traces}"
         );
     }
-    assert!(!disabled_traces.contains("gateway.capture"));
+    assert!(
+        disabled_traces.contains("gateway.capture"),
+        "Disabled capture still records the call's metadata"
+    );
 
     gateway
         .put_capture(
@@ -5683,7 +6661,7 @@ async fn gateway_batch_listing_is_one_bounded_pruned_read() {
             &mut conn,
             foreign.batch_id,
             "up-500",
-            &json!({"object": "batch", "status": "completed"}),
+            &json!({"id": "up-500", "object": "batch", "status": "completed"}),
         )
         .await
         .expect("record")
@@ -5716,7 +6694,7 @@ async fn gateway_batch_listing_is_one_bounded_pruned_read() {
                 &mut conn,
                 row.batch_id,
                 &format!("up-{id}"),
-                &json!({"object": "batch", "status": "completed"}),
+                &json!({"id": format!("up-{id}"), "object": "batch", "status": "completed"}),
             )
             .await
             .expect("record")
@@ -6137,19 +7115,19 @@ async fn gateway_terminal_spans_classify_every_call_and_attempt() {
 /// counts a charge twice: a buffered call answers, and its request metric and
 /// published Metadata call row say `succeeded`, while persistence of its
 /// settlement is refused; the refused batch keeps its charges and the next
-/// synchronization commits each reservation entry once; a replayed
-/// (uncertain) write of the same absolute rows and entries adds nothing; two
+/// synchronization commits its spend total once; a replayed (uncertain)
+/// write of the same absolute rows and totals adds nothing; two
 /// servers' window tokens accumulate rather than overwrite; and a call ended
 /// by its deadline frees its local concurrency for the next call.
 ///
 /// Persistence is refused by a `NOT VALID` check constraint on the fixture's
-/// own database refusing reservation settlements.
+/// own database refusing any spend.
 ///
 /// # Panics
 ///
 /// Panics when a fixture or the fault fails, an answered call fails, or a
-/// metric series, published row, log line, persisted window, or ledger entry
-/// differs from those outcomes.
+/// metric series, published row, log line, persisted window, or spend
+/// total differs from those outcomes.
 #[tokio::test]
 async fn background_usage_reconciles_retries_and_remote_updates() {
     let recorder = SeriesRecorder::default();
@@ -6183,8 +7161,8 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
 
     let superuser = fixture.superuser_pool().expect("superuser pool");
     sqlx::query(
-        "ALTER TABLE wyrd.gateway_accounting_entries ADD CONSTRAINT settlement_fault \
-         CHECK (kind <> 'budget_reservation_settled') NOT VALID",
+        "ALTER TABLE wyrd.gateway_usage_spend ADD CONSTRAINT settlement_fault \
+         CHECK (spend = 0) NOT VALID",
     )
     .execute(&superuser)
     .await
@@ -6222,40 +7200,24 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
         row["outcome"] == "succeeded" && row["usage"].is_array(),
         "{row}"
     );
-    assert!(
-        !entries(&fixture, tenant, response.call_id)
-            .await
-            .iter()
-            .any(|entry| matches!(
-                entry,
-                GatewayAccountingEntryV1::BudgetReservationSettled { .. }
-            )),
+    assert_eq!(
+        day_spend(&fixture, tenant).await,
+        GatewayCost::parse("0").expect("cost"),
         "nothing settled is persisted while refused"
     );
 
-    sqlx::query("ALTER TABLE wyrd.gateway_accounting_entries DROP CONSTRAINT settlement_fault")
+    sqlx::query("ALTER TABLE wyrd.gateway_usage_spend DROP CONSTRAINT settlement_fault")
         .execute(&superuser)
         .await
         .expect("settlement fault removes");
     persist(&a).await;
     persist(&a).await;
-    let ledger = entries(&fixture, tenant, response.call_id).await;
-    assert!(
-        matches!(
-            ledger.as_slice(),
-            [
-                GatewayAccountingEntryV1::BudgetReservationCreated { .. },
-                GatewayAccountingEntryV1::BudgetReservationSettled { .. }
-            ]
-        ),
-        "the retried batch commits each entry once: {ledger:?}"
-    );
-    let (actual, _) = settlement(&ledger);
-    assert_cost(actual, "0.00006");
+    let settled = GatewayCost::parse("0.00006").expect("cost");
+    assert_eq!(day_spend(&fixture, tenant).await, settled, "committed once");
     assert_eq!(window_tokens(&fixture, tenant).await, 15);
 
-    // An uncertain commit is retried with the same absolute rows and entries.
-    let replayed = {
+    // An uncertain commit is retried with the same absolute rows and totals.
+    {
         let mut conn = fixture.tenant_conn_for(tenant).await.expect("tenant conn");
         let rows: Vec<(Uuid, chrono::DateTime<Utc>, i64, i64)> = sqlx::query_as(
             "SELECT server_id, window_start, requests, tokens FROM wyrd.gateway_usage_windows",
@@ -6267,18 +7229,13 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
         let key = serde_json::to_value((GatewayLimitSubject::Tenant, GatewayPolicyTarget::All))
             .expect("key encodes")
             .to_string();
-        let created: Value = sqlx::query_scalar(
-            "SELECT entry FROM wyrd.gateway_accounting_entries WHERE kind = 'budget_reservation_created'",
+        let spend: Vec<wyrd_sql::queries::gateway_admission::GatewayBudgetSpend> = sqlx::query_as(
+            "SELECT subject, target, period_start, period_end, spend::text AS spend \
+                 FROM wyrd.gateway_usage_spend",
         )
-        .fetch_one(&mut **conn.transaction())
+        .fetch_all(&mut **conn.transaction())
         .await
-        .expect("entry reads");
-        let entry_id: Uuid = sqlx::query_scalar(
-            "SELECT entry_id FROM wyrd.gateway_accounting_entries WHERE kind = 'budget_reservation_created'",
-        )
-        .fetch_one(&mut **conn.transaction())
-        .await
-        .expect("entry id reads");
+        .expect("spend reads");
         wyrd_sql::queries::gateway_admission::sync_gateway_usage(
             &mut conn,
             &wyrd_sql::queries::gateway_admission::GatewayUsageWrite {
@@ -6292,24 +7249,18 @@ async fn background_usage_reconciles_retries_and_remote_updates() {
                 window_floor: window_start,
                 concurrency: &[],
                 concurrency_lease_seconds: 30.0,
-                entries: &[wyrd_sql::queries::gateway_admission::GatewayUsageEntry {
-                    entry_id: Uuid::now_v7(),
-                    call_id: response.call_id.as_uuid(),
-                    kind: "budget_reservation_created",
-                    entry: created,
-                }],
+                spend: &spend,
+                publish: true,
             },
         )
         .await
         .expect("replay writes");
         conn.commit().await.expect("replay commits");
-        entry_id
-    };
-    let ledger = entries(&fixture, tenant, response.call_id).await;
+    }
     assert_eq!(
-        ledger.len(),
-        2,
-        "a replayed reservation is fenced: {replayed}"
+        day_spend(&fixture, tenant).await,
+        settled,
+        "a replay adds no spend"
     );
     assert_eq!(
         window_tokens(&fixture, tenant).await,
@@ -7036,10 +7987,12 @@ async fn lane_wait_spends_the_agent_call_budget() {
     assert_eq!(permits.available_permits(), 1);
     drain_gateway(&state).await;
 
-    // With the replica's snapshot cache warm, preparation and an open capture
-    // slot complete without waiting, so a bound that has already passed
-    // reaches the check before the ledger write: the call is refused there,
-    // never admitted, executed, or captured.
+    // With the replica's snapshot and policy caches warm, preparation and an
+    // open capture slot complete without waiting, so a bound that has already
+    // passed reaches the check before the ledger write: the call is refused
+    // there, never admitted, executed, or captured. The lane's nested calls
+    // never read resource policies, so the policy cache is warmed here.
+    warm(&state, [tenant]).await;
     let captured = scribe.calls().len();
     let decisions = audit_decisions(&scribe, tenant).len();
     let failure = GatewayInvocation::new(&state)
@@ -7061,8 +8014,12 @@ async fn lane_wait_spends_the_agent_call_budget() {
     drain_gateway(&state).await;
     assert_eq!(
         scribe.calls().len(),
-        captured,
-        "a call refused before the ledger is never captured"
+        captured + 1,
+        "a call refused before the ledger is recorded once, as a refusal"
+    );
+    assert_eq!(
+        scribe.calls().last().map(|row| row["refused"].clone()),
+        Some(json!(true))
     );
     assert_eq!(dispatch.seen().len(), 2, "nor dispatched");
     assert_eq!(
@@ -7404,7 +8361,12 @@ async fn call_bodies_count_against_the_calling_workload_while_the_call_runs() {
     assert_eq!(workloads.workload_bytes(Workload::Verification), 0);
 
     let custody = BodyCustody::new(state.resources.memory().charge_infallible(4096));
-    let clock = IngressClock::authenticated(None, std::time::Instant::now(), Some(custody.clone()));
+    let clock = IngressClock::authenticated(
+        None,
+        std::time::Instant::now(),
+        Some(custody.clone()),
+        tokio::time::Instant::now() + Duration::from_secs(30),
+    );
     let running = tokio::spawn({
         let (state, caller) = (state.clone(), caller.clone());
         async move {

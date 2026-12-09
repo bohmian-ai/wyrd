@@ -1,0 +1,63 @@
+/* `[data-language]` is always present; it lifts these rules over a Panel body's own `pre` rule whatever the stylesheet order. */
+pre.wyrd-code[data-language] {
+  margin: 0;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r);
+  padding: 10px 12px;
+  background: var(--code-bg);
+  color: var(--code-text);
+  font: 12px/1.55 var(--font-mono);
+  font-variant-ligatures: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 20em;
+  overflow-y: auto;
+}
+pre.wyrd-code[data-language]:focus-visible {
+  outline: 2px solid var(--declare);
+  outline-offset: 2px;
+}
+pre.wyrd-code[data-language]:has(.wyrd-code-ln) {
+  padding-left: 0;
+  padding-right: 0;
+}
+.wyrd-code-ln {
+  display: block;
+  border-left: 2px solid transparent;
+  padding-right: 12px;
+}
+.wyrd-code-no {
+  display: inline-block;
+  width: 3.5em;
+  padding-right: 10px;
+  text-align: right;
+  color: var(--code-muted);
+  user-select: none;
+}
+.wyrd-code-ln[data-mark='hit'] {
+  border-left-color: var(--declare);
+  background: var(--code-hit);
+}
+.wyrd-code-ln[data-mark='del'] {
+  border-left-color: var(--danger);
+}
+.wyrd-code-ln[data-mark='add'] {
+  border-left-color: var(--ok);
+}
+.wyrd-code [data-role='keyword'] {
+  color: var(--code-keyword);
+}
+.wyrd-code [data-role='string'] {
+  color: var(--code-string);
+}
+.wyrd-code [data-role='constant'],
+.wyrd-code [data-role='function'] {
+  color: var(--code-number);
+}
+.wyrd-code [data-role='comment'],
+.wyrd-code [data-role='punctuation'] {
+  color: var(--code-muted);
+}
+.wyrd-code [data-role='comment'] {
+  font-style: italic;
+}

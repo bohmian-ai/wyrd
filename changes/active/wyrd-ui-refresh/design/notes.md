@@ -1,132 +1,103 @@
 # Wyrd UI refresh
 
-Status: exploring
+Status: CLOSE-001's [execution state](../closeout-001-state.md) owns its actual
+acceptance/progress. CLOSE-002's [finalized design](closeout-002/README.md) and
+existing task/review records own its reconciliation and remediation. CLOSE-003
+is [finalized for planning](closeout-003/README.md) on 2026-12-01: agreed SQL
+completions and specification revision 8 are reconciled. No implementation,
+native-proof or CLOSE-002 PASS is implied by this documentation work.
 
-## Problem
+## Problem and outcome
 
-- Home, Query, Service, Data and Model are unbuilt (`wyrd-ui-main-integration`
-  TASK-006, 008, 010, 011). Agent, Model, Data and Service fall back to the
-  generic Card page, which shows only CardFacts and RelationshipList. Home is a
-  placeholder.
-- The built pages have drifted from their approved designs, and some surfaces
-  fail on the live stack (see the review below).
+Close out the UI refresh with readable bounded queries and the necessary shared
+server/storage foundations. An implementor can use the approved contracts without
+reconstructing three days of conversation or redesigning page behavior.
 
-## Desired outcome
+## Governing purpose
 
-The unbuilt pages look and read as the preview in [mock/](mock/) does, in both
-modes, on brand tokens only, showing nothing the Wyrd and Bifrost contracts do
-not provide. See [mock/README.md](mock/README.md) for routes and how to run it.
+All three closeout tasks are the final reconciliation of TASK-001–TASK-010 and
+their remediation work. Reuse correct integrated behavior and tests, simplify or
+replace what the approved design rejects, remove obsolete machinery, integrate
+selected outstanding work and verify the combined result. These are not fresh
+implementations of the earlier tasks. Each closeout task owns its assigned
+portion; final cross-task reconciliation completes in CLOSE-003.
 
-## Review of the built pages
+## Scope and task sequence
 
-Live dev:full stack, 2026-11-24, 1440px, both modes.
+Exactly three sequential tasks are approved:
 
-| Page | Keep | Deltas against its approved design | Live bugs |
-|---|---|---|---|
-| Observe · Traces | The layout as it is: StatStrip, FacetRail, RecordTable, TraceWaterfall drawer | none found | none |
-| Observe · Logs | Same layout as Traces | none | Shows "Unable to open this workspace · WYRD_SPEC_500_INTERNAL" |
-| Observe · Metrics | Same layout | none | Prints raw JSON: `WYRD_SPEC_400_VALIDATION` "input.range.from: expected string, received null". It must render a stable problem, and the empty range must bind |
-| Observe · GenAI | Disabled tab | none | Its route returns 404, which the page labels as a 500 (the same mislabel as `/login`) |
-| Verify | List, facets, drawer | Missing from the approved verification mock: the Failed column, the Failed-requirement facet, the Repository facet and grouping, and the held banner | none |
-| Execution page | VerificationExecution, VerifierGraph | Missing: the Verifier name as the h1, "triggered by", and the drift window pager | The Verifier definition panel shows `WYRD_STORAGE_404_OBJECT_NOT_FOUND`. This may come from the stale external stack and is not yet reproduced on a fresh stack |
-| Verifier Card | VerifierDefinition, RunsOn | "Results in Verify" passes no time range | none |
-| Cards list | Keep as built | none | none |
-| Prompt Card | PromptMessages, PromptVariables, UsedBy, VersionDiff | none | none |
-| Service Card | none (generic page) | Everything in the Service mock | Card blob 404, as on the execution page |
-| Navigation rail | Home, Cards, Repositories · Observe, Verify, Query | The canvas shows Changes. It stays out while Change Requests are gated | none |
+1. CLOSE-001: server/storage/contracts, generic OSS policy/accounting foundations,
+   selective PR-REVIEWS integration and retained Oracle/Bifrost fixes.
+2. CLOSE-002: Observe and Verify page implementations.
+3. CLOSE-003: Cards, Home and settings, then integrated verification.
 
-The refresh does not restyle Observe, Verify, Cards or the Prompt and Verifier
-pages. Their work is the deltas and bug fixes in the table.
+Per-page SQL remains under closeout-001-sql, one section folder and one file per
+page. That folder name does not move all UI implementation into CLOSE-001.
+Experiment page work is deferred to verdict-response-mapping.
 
-## Proposed implementation
+## Current contract owners
 
-The mock is the approved look for these pages; the build happens in the
-`wyrd-ui-main-integration` tasks that own them.
+| Owner | Approved responsibility |
+|---|---|
+| [CLOSE-002 design](closeout-002/README.md) | Finalized Observe/Verify reconciliation, consumer map, dependencies and observable proof |
+| [CLOSE-003 design](closeout-003/README.md) | Finalized remaining-page contracts, administration/analytics SQL and integrated-proof scope |
+| [Closeout](closeout.md) | Three-task boundary and simplicity/read-budget/test/review standards |
+| [Tenant policy](closeout-001-tenant-policy.md) | Versioned contracts, activation, operator/tenant authority and resolved audit decisions |
+| [Policy flow](closeout-001-tenant-policy-flow.md) | Shared admission integration, lifecycle, caches, background batches, claims and snapshot schema |
+| [Resource accounting](closeout-001-resource-accounting.md) | Non-overlapping ingress/storage categories, resource/pricing contracts and precision |
+| [Storage recording](closeout-001-storage-recording.md) | Shared physical mutation recording, self-recording exception, timestamps, deletion and recovery |
+| [PR schema](closeout-001-schema.md) | Approved flat PR metadata linked by execution_id/verifier_card_uid |
+| [Branch disposition](closeout-001-disposition.md) | Existing branch behavior to keep/adapt/defer/exclude and required integrated checks |
+| [Per-page SQL](closeout-001-sql/README.md) | Approved page behavior, sources, SQL, pagination, filters, loading and read ceilings |
+| [Existing native proof](closeout-001-runtime-sql-proof.md) | Actual RUM evidence and its limits, not proof of all pages or published-file pruning |
 
-| Mock route | Owner task | Source |
-|---|---|---|
-| `#/home` | TASK-011 | `mock/src/pages/Home.svelte` |
-| `#/service`, `#/service/charts` | TASK-010 | `Service.svelte`, `ServiceCharts.svelte` |
-| `#/data`, `#/model` | TASK-008 | `Data.svelte`, `Model.svelte` |
-| `#/query` | TASK-006 | `Query.svelte`, `query-examples.js` |
+## Settled audit dispositions
 
-Home, Service, Service charts, Data and Model are the canvas boards with every
-colour mapped to a token and the Data/Model hero gradient dropped.
+- PR work is approved. The existing UIPERF-PR-REVIEWS branch is the integration
+  source, not a fresh feature to propose again. Reuse it selectively and adapt
+  its nested member writer to the approved flat schema. Do not import dirty
+  FIND-8 recovery or PR-history acknowledgment prerequisites. Verification is
+  independent; PRs only trigger ordinary queued admission.
+- Budgets are optional, default AllowAndReport and reject only by explicit opt-in.
+  Operator rules are separately protected from tenant edits; both sources share
+  existing effective-revision, worker and cache machinery. Preserve the approved
+  public TenantPolicyRevision.document contract. No replacement public wrapper.
+- Bifrost data is charged/measured as ingress with storage included. Standalone
+  Cards/artifacts/Files use storage-time, not upload ingress. Provider spending
+  is separate. OSS owns generic contracts/enforcement; enterprise supplies terms.
+- Resource price changes take effect next UTC calendar month; historical
+  estimates retain their revision. Reuse existing decimal precision. Exact
+  measurements do not imply infinitely exact decimal cost representation.
+- storage.objects inventories confirmed managed object effects, including
+  Bifrost files, except its own backing files. file_list/Iceberg keep their
+  existing custody and reference roles. Shared recording replaces per-producer
+  emitters, with existing bounded outbox/recovery mechanisms.
+- Cards and completed standalone Files never auto-expire. Explicit authorized
+  Card deletion owns attached files. Standalone File DELETE uses existing
+  UploadId and explicitly assigned admin storage:delete authority. Inventory
+  deletion follows confirmed physical deletion.
+- Existing body limits and contract validation are the bounds foundation.
+  Invented 256-rule caps, new numeric/recovery frameworks, PromQL/server metric
+  functions and additional review loops remain excluded.
 
-### Query
+## Specification alignment
 
-An analytics workspace (Snowflake worksheets, BigQuery console, Beekeeper
-Studio as references), on the brand's panels and tokens:
-
-- **Schema browser** (left, 296px): `bifrost.*` namespaces → tables with
-  column counts → columns as name plus Arrow type in muted text
-  (`FixedSizeBinary` shortened to `Binary`; the full type is the title). A
-  table's own fields and the 7-column Wyrd envelope list separately. The table
-  the SQL reads is highlighted. Filter box; Examples below. Reads the existing
-  `GET /bifrost/tables` endpoints.
-- **Header**: time range (binds `$1`/`$2`), Limit (`max_rows`), Copy SQL, Run.
-- **SQL panel**: highlighted editor on `--surface`/`--text` in both modes
-  (keywords and binds in `--declare`; strings and numbers in code colours on
-  the dark field only); a binds strip; a bottom handle resizes it by drag or
-  ArrowUp/ArrowDown (`role="separator"`).
-- **Results / Chart / Details** tabs over one `BoundedQueryResult`, with the
-  terminal status, row count, query class, `max_rows` and CSV. History shows
-  disabled.
-  - Results: headings with name and Arrow type, row numbers, right-aligned
-    formatted numbers, 1px column rules, muted `NULL`, heading sort in the page
-    (as `RecordTable` already sorts authored SQL), footer with rows, columns and
-    order.
-  - Chart: the package `Chart` plus a builder that edits only
-    `ChartInputSchema` fields (type, x, y, series, unit, title).
-  - Details: the terminal frame and `source_completion`, the `bifrost.query`
-    request fields, the same read from the CLI, and the columns.
-
-Proposed for the build: extend `RecordTable`'s authored-SQL mode with the
-Results treatment above rather than adding a second table component, so
-Observe's SQL lists and Query share one grid.
-
-## Constraints and non-goals
-
-- `brand/DESIGN.md` applies. The mock imports the package's `theme.css` and
-  nothing else.
-- The server owns meaning. Every number is a bounded Bifrost query or a Card
-  field; the chart plots rows as returned.
-- Out of scope while gated: Change Requests, Service charts, query history,
-  saved queries, pass-rate targets, previous-period comparisons, likely-cause
-  hints. Chart aggregate, sort and axis labels are not in `ChartInputSchema`.
-
-## Decisions and alternatives
-
-- User, 2026-11-24: aligned with the UI in the mock.
-- User: Query is an analytics workspace, not the canvas port, and every field
-  it shows comes from an existing contract. Card uid links and correlation tags
-  in Query were rejected as overkill.
-- User: the editor must not be dark in light mode; a type legend of symbols was
-  rejected because readers cannot decode it.
-- User: "Open in Query" must not appear where it leads nowhere. Done in
-  `packages/ui`: `Chart` and `RecordTable` draw it only when the host passes
-  `onaction`; `components.json` and `ui-library.test.ts` updated;
-  `mise run ui:check` passes. This also removes the dead link from the live
-  `/query` route. Uncommitted.
-- Rejected: a separate page system that restyles every page.
-
-## Standards conflicts
-
-- `brand/DESIGN.md` (Color semantics): "Code blocks sit on the dark panel
-  field in both modes." The Query editor is a work surface, not a code block,
-  so it follows the page surface. Disposition: revised. DESIGN.md (Tokens &
-  modes) now says an editor is a work surface on `--surface`/`--text` in both
-  modes.
-
-## Open questions
-
-1. Does this packet close once TASK-006, 008, 010 and 011 adopt the mock, or
-   does it also carry the Observe, Verify and execution-page fixes from the
-   review?
-2. `#/service/charts` is in the mock, but Service charts (`ServiceSpec.charts`)
-   is gated. Keep it as the future design, or drop it from this packet?
-3. Narrow widths (390px) are not mocked. Mock them now, or at spec time?
+[The existing spec](../spec.md) has been reconciled in place with these subsequent
+maintainer approvals for accounting, OSS scope, policy, retention and deletion.
+The prior extra spec-delta file has been removed; it is not another source to
+hand to a planner. Per-page/contract details remain in their existing owners.
 
 ## Handoff
 
-Not ready for `$wyrd-spec` until questions 1 and 2 are answered.
+CLOSE-001 acceptance and delivered inputs remain tracked by its existing
+task/state; do not reopen its design or alter its worktrees. CLOSE-002's finalized
+amendments are recorded in [spec revision 7](../spec.md), and
+[its single proposed task](../tasks/CLOSE-002-observe-verify-reconciliation.md)
+implements Observe/Verify queries and page reconciliation after the predecessor
+supplies its reviewed output. Native SQL/read-budget/journey proof remains
+execution work. CLOSE-003's finalized design and [specification revision 8](../spec.md) retain
+RUM and all other assigned pages plus final cross-task proof. Its administration
+and analytics SQL owners adopt the existing sketches with the agreed contract
+completions. [The proposed CLOSE-003 task](../tasks/CLOSE-003-cards-settings-integrated-closeout.md)
+carries these outcomes and their connected acceptance scenarios. Execution waits
+for accepted CLOSE-002 output; planning initiates no implementation or review.

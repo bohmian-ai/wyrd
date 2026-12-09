@@ -11,8 +11,9 @@ use wyrd_runtime::Permission;
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::ids::OperatorConnectionId;
 use wyrd_spec::operator_connection::{
-    ConnectionSecret, CreateOperatorConnectionRequest, OperatorConnectionStatus,
-    OperatorConnectionView, UpdateOperatorConnectionRequest,
+    ConnectionSecret, CreateOperatorConnectionRequest, OperatorConnectionPage,
+    OperatorConnectionQuery, OperatorConnectionStatus, OperatorConnectionView,
+    UpdateOperatorConnectionRequest,
 };
 use wyrd_sql::queries::operator_connections::{
     ConnectionChange, NewConnection, get_connection, insert_connection, list_connections,
@@ -23,6 +24,7 @@ use zeroize::Zeroizing;
 use super::secrets::{OperatorSecrets, SecretIdentity};
 use crate::audit;
 use crate::components::auth::Caller;
+use crate::http::DirectoryLimit;
 use crate::state::{AppState, registry_db_error};
 
 /// Audit operation of a connection create.
@@ -147,15 +149,19 @@ impl<'a> OperatorConnectionControl<'a> {
         }
     }
 
-    /// List the tenant's connections, redacted.
+    /// List the tenant's connections, redacted, in provider then name order:
+    /// every connection without a `limit`, else one page after `after`.
     ///
     /// # Errors
-    /// Returns [`WyrdError::PermissionDeniedRbac`] without `operators:read`,
-    /// or a registry error.
+    /// Returns [`WyrdError::Validation`] for a page size outside 1–200,
+    /// [`WyrdError::PermissionDeniedRbac`] without `operators:read`, or a
+    /// registry error.
     pub(crate) async fn list(
         &self,
         caller: &Caller,
-    ) -> Result<Vec<OperatorConnectionView>, WyrdError> {
+        query: &OperatorConnectionQuery,
+    ) -> Result<OperatorConnectionPage, WyrdError> {
+        let limit = DirectoryLimit::new(query.limit)?;
         audit::authorize(
             self.state,
             caller,
@@ -167,11 +173,12 @@ impl<'a> OperatorConnectionControl<'a> {
             .state
             .registry_tenant_conn(caller.data_tenant_id)
             .await?;
-        let rows = list_connections(&mut conn)
+        let mut connections = list_connections(&mut conn, query.after, limit.fetch())
             .await
             .map_err(registry_db_error)?;
         conn.commit().await.map_err(registry_db_error)?;
-        Ok(rows.into_iter().map(|row| row.view).collect())
+        let next = limit.page(&mut connections, |view| view.connection_id);
+        Ok(OperatorConnectionPage { connections, next })
     }
 
     /// Read one connection, redacted.
@@ -371,5 +378,127 @@ impl<'a> OperatorConnectionControl<'a> {
             operation,
             resource,
         )
+    }
+}
+
+/// Postgres-backed proofs for the redacted Operator connection directory.
+#[cfg(test)]
+mod pg_tests {
+    use wyrd_dev_fixtures::pg::PgFixture;
+    use wyrd_runtime::Permission;
+    use wyrd_spec::error::WyrdError;
+    use wyrd_spec::ids::OperatorConnectionId;
+    use wyrd_spec::operator_connection::OperatorConnectionQuery;
+
+    use super::OperatorConnectionControl;
+    use crate::components::auth::Caller;
+    use crate::test_support::{StatementLog, fixture_state};
+
+    /// Insert `count` Slack connections named `ops-<from>`… into the fixture
+    /// tenant, past the row policy and the sealing they never need here.
+    ///
+    /// # Panics
+    /// Panics when the insert fails.
+    async fn seed(fixture: &PgFixture, from: i32, count: i32) {
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        sqlx::query(
+            "INSERT INTO wyrd.operator_connections
+                 (connection_id, data_tenant_id, provider, name, config, secret_ciphertext,
+                  secret_version, sub_principal_id, act_principal_id, updated_by,
+                  created_at, updated_at)
+             SELECT id, $1, 'slack', format('ops-%s', lpad((g + $2 - 1)::text, 3, '0')),
+                    '{\"provider\":\"slack\",\"workspace_id\":\"T1\"}', '\\x07', 1,
+                    gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now()
+               FROM unnest($3::uuid[]) WITH ORDINALITY AS seeded(id, g)",
+        )
+        .bind(fixture.data_tenant_id().as_uuid())
+        .bind(from)
+        .bind((0..count).map(|_| uuid::Uuid::now_v7()).collect::<Vec<_>>())
+        .execute(&superuser)
+        .await
+        .expect("connections seed");
+    }
+
+    /// A user of the fixture tenant holding exactly `permissions`.
+    fn caller(fixture: &PgFixture, permissions: &[Permission]) -> Caller {
+        let tenant = fixture.data_tenant_id();
+        Caller {
+            data_tenant_id: tenant,
+            principal: wyrd_runtime::Principal::new(
+                wyrd_spec::auth::PrincipalId::new(uuid::Uuid::now_v7()),
+                wyrd_runtime::PrincipalKind::User,
+                tenant,
+                wyrd_runtime::PermissionSet::from_iter(permissions.iter().cloned()),
+            ),
+            request_id: wyrd_spec::request_id::RequestId::now_v7(),
+            delegation_chain: Vec::new(),
+            executed_by: None,
+        }
+    }
+
+    /// A connection page is one redacted read whether the tenant has one
+    /// connection or fifty; continuation reaches every connection once in
+    /// provider/name order; no page size still answers the complete list
+    /// the client, CLI and MCP rely on; and a refused page size or caller
+    /// reads nothing.
+    #[tokio::test]
+    async fn connection_pages_are_one_read_at_any_size() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let state = fixture_state(&fixture).await;
+        let reader = caller(&fixture, &[Permission::operators_read()]);
+        let control = OperatorConnectionControl::new(&state);
+        let page = |limit: Option<u32>, after: Option<OperatorConnectionId>| {
+            OperatorConnectionQuery { limit, after }
+        };
+        let reads = |log: &StatementLog| log.naming(&["wyrd.operator_connections"]).len();
+
+        seed(&fixture, 0, 1).await;
+        let (one, log) = StatementLog::capture(control.list(&reader, &page(Some(20), None))).await;
+        let one = one.expect("one-connection page");
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
+        assert_eq!((one.connections.len(), one.next), (1, None));
+
+        seed(&fixture, 1, 49).await;
+        let (first, log) =
+            StatementLog::capture(control.list(&reader, &page(Some(20), None))).await;
+        let first = first.expect("first page");
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
+        assert_eq!(first.connections.len(), 20);
+        let (rest, log) =
+            StatementLog::capture(control.list(&reader, &page(Some(40), first.next))).await;
+        let rest = rest.expect("last page");
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
+        assert_eq!((rest.connections.len(), rest.next), (30, None));
+        let names: Vec<String> = first
+            .connections
+            .iter()
+            .chain(&rest.connections)
+            .map(|view| view.name.to_string())
+            .collect();
+        let expected: Vec<String> = (0..50).map(|index| format!("ops-{index:03}")).collect();
+        assert_eq!(names, expected);
+
+        let (all, log) = StatementLog::capture(control.list(&reader, &page(None, None))).await;
+        let all = all.expect("complete list");
+        assert_eq!(reads(&log), 1, "{:?}", log.0);
+        assert_eq!((all.connections.len(), all.next), (50, None));
+
+        for limit in [0, 201] {
+            let (refused, log) =
+                StatementLog::capture(control.list(&reader, &page(Some(limit), None))).await;
+            assert!(
+                matches!(refused, Err(WyrdError::Validation { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(reads(&log), 0, "{:?}", log.0);
+        }
+        let (denied, log) =
+            StatementLog::capture(control.list(&caller(&fixture, &[]), &page(Some(20), None)))
+                .await;
+        assert!(
+            matches!(denied, Err(WyrdError::PermissionDeniedRbac { .. })),
+            "{denied:?}"
+        );
+        assert_eq!(reads(&log), 0, "{:?}", log.0);
     }
 }

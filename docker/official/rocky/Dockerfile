@@ -1,6 +1,7 @@
 # The Wyrd application image on Rocky Linux (amd64 only): wyrd-server, the
 # Node BFF, and nginx. It copies the Linux bundle `scripts/build.sh` stages
-# in release/ and compiles nothing:
+# in release/ and compiles nothing. The bundle must be built on Rocky Linux 9,
+# whose glibc it then links:
 #
 #   scripts/build.sh image rocky wyrd:rocky
 #
@@ -23,7 +24,7 @@ COPY docker/official/extras/nginx/nginx.conf.template /etc/nginx/nginx.conf.temp
 COPY docker/official/extras/entrypoint.sh /entrypoint.sh
 # The image's Node loads the BFF and every runtime dependency it ships with.
 RUN chmod 0755 /usr/local/bin/wyrd-server /entrypoint.sh \
-  && cd /app/ui && node --input-type=module -e 'await import("./build/handler.js")' && cd / \
+  && cd /app/ui && node --input-type=module -e 'await import("./build/server/index.js"); await import("@react-router/node")' && cd / \
   && mkdir -p /var/lib/wyrd/storage /var/lib/wyrd/bifrost /var/lib/nginx /var/log/nginx \
   && chown -R wyrd:wyrd /etc/nginx /var/lib/wyrd /var/lib/nginx /var/log/nginx
 

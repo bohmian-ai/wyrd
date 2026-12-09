@@ -1,0 +1,750 @@
+{
+  "scope": "Approved RUM SQL against an isolated repository-managed server/Postgres and real bifrost.rum.events; production code unchanged",
+  "git_head": "b857207b502a463b5b922ea3687e615afa54c75b",
+  "server_version": "0.4.2",
+  "cargo_lock_engine": "DataFusion 55.1.0, fork revision 1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a",
+  "binary_provenance_limit": "Used existing target/debug server and native SDK; did not rebuild the server for this experiment. Lock pin is recorded, not asserted as embedded binary commit metadata.",
+  "cases": [
+    {
+      "views": 1,
+      "events": 63,
+      "sample_rate": 1
+    },
+    {
+      "views": 50,
+      "events": 455,
+      "sample_rate": 0.25
+    },
+    {
+      "views": 51,
+      "events": 463,
+      "sample_rate": 0.25
+    }
+  ],
+  "base_queries": [
+    {
+      "case": 1,
+      "name": "tiles",
+      "ok": true,
+      "returned_rows": 3,
+      "sql_sha256": "cad0a86d3ba628b532be6c061beb9da47fd049281b68e5180767d64033305a16"
+    },
+    {
+      "case": 1,
+      "name": "pages",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "e5698bf357587e07758da4f334ff084790912304e16173ae1940e9f1911c2dac"
+    },
+    {
+      "case": 1,
+      "name": "resources",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "675ea14f8d0ffad6daf789e54a0c30781712c13b23130b9394894ba36e25cbc6"
+    },
+    {
+      "case": 1,
+      "name": "sampling",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "5e8c3f08c834262ec8ffb0f833543c400863d9f13ec8405ab3cbd93e982e3a29"
+    },
+    {
+      "case": 1,
+      "name": "trend_LCP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 1,
+      "name": "trend_INP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 1,
+      "name": "trend_CLS",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 1,
+      "name": "sessions",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "398b4a59c0d66059fa7adf3630d86336caab1ed55389eeaabc0be938e37a9781"
+    },
+    {
+      "case": 1,
+      "name": "groups",
+      "ok": true,
+      "returned_rows": 2,
+      "sql_sha256": "722c1e5c68ef97da21896d24a2c9e422f4ac718e4b61e650f27f933d92364b0d"
+    },
+    {
+      "case": 1,
+      "name": "occurrences",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "81fd764d1df698f4d53b3f715023dd4df7e9c70520029a1cce412fd99732c2ba"
+    },
+    {
+      "case": 1,
+      "name": "timeline",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "ece5c527f503f1a7a37a01e7458e7636efa09b7cb9f91334553fe80f558747ed"
+    },
+    {
+      "case": 50,
+      "name": "tiles",
+      "ok": true,
+      "returned_rows": 3,
+      "sql_sha256": "cad0a86d3ba628b532be6c061beb9da47fd049281b68e5180767d64033305a16"
+    },
+    {
+      "case": 50,
+      "name": "pages",
+      "ok": true,
+      "returned_rows": 2,
+      "sql_sha256": "e5698bf357587e07758da4f334ff084790912304e16173ae1940e9f1911c2dac"
+    },
+    {
+      "case": 50,
+      "name": "resources",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "675ea14f8d0ffad6daf789e54a0c30781712c13b23130b9394894ba36e25cbc6"
+    },
+    {
+      "case": 50,
+      "name": "sampling",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "5e8c3f08c834262ec8ffb0f833543c400863d9f13ec8405ab3cbd93e982e3a29"
+    },
+    {
+      "case": 50,
+      "name": "trend_LCP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 50,
+      "name": "trend_INP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 50,
+      "name": "trend_CLS",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 50,
+      "name": "sessions",
+      "ok": true,
+      "returned_rows": 50,
+      "sql_sha256": "398b4a59c0d66059fa7adf3630d86336caab1ed55389eeaabc0be938e37a9781"
+    },
+    {
+      "case": 50,
+      "name": "groups",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "722c1e5c68ef97da21896d24a2c9e422f4ac718e4b61e650f27f933d92364b0d"
+    },
+    {
+      "case": 50,
+      "name": "occurrences",
+      "ok": true,
+      "returned_rows": 50,
+      "sql_sha256": "81fd764d1df698f4d53b3f715023dd4df7e9c70520029a1cce412fd99732c2ba"
+    },
+    {
+      "case": 50,
+      "name": "timeline",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "ece5c527f503f1a7a37a01e7458e7636efa09b7cb9f91334553fe80f558747ed"
+    },
+    {
+      "case": 51,
+      "name": "tiles",
+      "ok": true,
+      "returned_rows": 3,
+      "sql_sha256": "cad0a86d3ba628b532be6c061beb9da47fd049281b68e5180767d64033305a16"
+    },
+    {
+      "case": 51,
+      "name": "pages",
+      "ok": true,
+      "returned_rows": 2,
+      "sql_sha256": "e5698bf357587e07758da4f334ff084790912304e16173ae1940e9f1911c2dac"
+    },
+    {
+      "case": 51,
+      "name": "resources",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "675ea14f8d0ffad6daf789e54a0c30781712c13b23130b9394894ba36e25cbc6"
+    },
+    {
+      "case": 51,
+      "name": "sampling",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "5e8c3f08c834262ec8ffb0f833543c400863d9f13ec8405ab3cbd93e982e3a29"
+    },
+    {
+      "case": 51,
+      "name": "trend_LCP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 51,
+      "name": "trend_INP",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 51,
+      "name": "trend_CLS",
+      "ok": true,
+      "returned_rows": 1,
+      "sql_sha256": "11cef5bc18b9fdf4f8e7df5669729798bf3b5e7b9f087f02a08b0e668fdad02b"
+    },
+    {
+      "case": 51,
+      "name": "sessions",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "398b4a59c0d66059fa7adf3630d86336caab1ed55389eeaabc0be938e37a9781"
+    },
+    {
+      "case": 51,
+      "name": "groups",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "722c1e5c68ef97da21896d24a2c9e422f4ac718e4b61e650f27f933d92364b0d"
+    },
+    {
+      "case": 51,
+      "name": "occurrences",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "81fd764d1df698f4d53b3f715023dd4df7e9c70520029a1cce412fd99732c2ba"
+    },
+    {
+      "case": 51,
+      "name": "timeline",
+      "ok": true,
+      "returned_rows": 51,
+      "sql_sha256": "ece5c527f503f1a7a37a01e7458e7636efa09b7cb9f91334553fe80f558747ed"
+    }
+  ],
+  "checks": [
+    {
+      "name": "1:three_vitals",
+      "passed": true
+    },
+    {
+      "name": "1:CLS:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "1:INP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "1:LCP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "1:latest_lcp_excludes_old_outlier",
+      "passed": true
+    },
+    {
+      "name": "1:page_view_count",
+      "passed": true
+    },
+    {
+      "name": "1:page_lcp_count",
+      "passed": true
+    },
+    {
+      "name": "1:resource_counts",
+      "passed": true
+    },
+    {
+      "name": "1:resource_percent",
+      "passed": true
+    },
+    {
+      "name": "1:common_error_count",
+      "passed": true
+    },
+    {
+      "name": "1:session_estimate_tolerance",
+      "passed": true
+    },
+    {
+      "name": "1:sampling",
+      "passed": true
+    },
+    {
+      "name": "1:LCP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "1:INP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "1:CLS:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "50:three_vitals",
+      "passed": true
+    },
+    {
+      "name": "50:CLS:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "50:INP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "50:LCP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "50:latest_lcp_excludes_old_outlier",
+      "passed": true
+    },
+    {
+      "name": "50:page_view_count",
+      "passed": true
+    },
+    {
+      "name": "50:page_lcp_count",
+      "passed": true
+    },
+    {
+      "name": "50:resource_counts",
+      "passed": true
+    },
+    {
+      "name": "50:resource_percent",
+      "passed": true
+    },
+    {
+      "name": "50:common_error_count",
+      "passed": true
+    },
+    {
+      "name": "50:session_estimate_tolerance",
+      "passed": true
+    },
+    {
+      "name": "50:sampling",
+      "passed": true
+    },
+    {
+      "name": "50:LCP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "50:INP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "50:CLS:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "51:three_vitals",
+      "passed": true
+    },
+    {
+      "name": "51:CLS:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "51:INP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "51:LCP:one_sample_per_view",
+      "passed": true
+    },
+    {
+      "name": "51:latest_lcp_excludes_old_outlier",
+      "passed": true
+    },
+    {
+      "name": "51:page_view_count",
+      "passed": true
+    },
+    {
+      "name": "51:page_lcp_count",
+      "passed": true
+    },
+    {
+      "name": "51:resource_counts",
+      "passed": true
+    },
+    {
+      "name": "51:resource_percent",
+      "passed": true
+    },
+    {
+      "name": "51:common_error_count",
+      "passed": true
+    },
+    {
+      "name": "51:session_estimate_tolerance",
+      "passed": true
+    },
+    {
+      "name": "51:sampling",
+      "passed": true
+    },
+    {
+      "name": "51:LCP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "51:INP:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "51:CLS:trend_measured_count",
+      "passed": true
+    },
+    {
+      "name": "sessions_cursor:all_51_once",
+      "passed": true
+    },
+    {
+      "name": "page_membership:26_sessions",
+      "passed": true
+    },
+    {
+      "name": "page_membership:keeps_non_view_events",
+      "passed": true
+    },
+    {
+      "name": "groups_cursor:all_52_once",
+      "passed": true
+    },
+    {
+      "name": "occurrences_cursor:receipt_ties",
+      "passed": true
+    },
+    {
+      "name": "timeline_cursor:all_63_once",
+      "passed": true
+    },
+    {
+      "name": "selected_error:one_record",
+      "passed": true
+    },
+    {
+      "name": "empty_window:no_fake_measurements",
+      "passed": true
+    }
+  ],
+  "additional_queries": [
+    {
+      "name": "sessions_next",
+      "ok": true,
+      "returned_rows": 1
+    },
+    {
+      "name": "sessions_page_filter",
+      "ok": true,
+      "returned_rows": 26
+    },
+    {
+      "name": "groups_next",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "occurrences_next",
+      "ok": true,
+      "returned_rows": 1
+    },
+    {
+      "name": "timeline_next",
+      "ok": true,
+      "returned_rows": 13
+    },
+    {
+      "name": "selected_error",
+      "ok": true,
+      "returned_rows": 1
+    },
+    {
+      "name": "empty_window",
+      "ok": true,
+      "returned_rows": 0
+    },
+    {
+      "name": "explain_tiles",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_pages",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_resources",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_sampling",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_trend_LCP",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_trend_INP",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_trend_CLS",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_sessions",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_groups",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_occurrences",
+      "ok": true,
+      "returned_rows": 2
+    },
+    {
+      "name": "explain_timeline",
+      "ok": true,
+      "returned_rows": 2
+    }
+  ],
+  "plans": [
+    {
+      "name": "explain_tiles",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: latest_vitals.name ASC NULLS LAST\n  Projection: latest_vitals.name, count(Int64(1)) AS count(*) AS measured_views, approx_percentile_cont(latest_vitals.value,Float64(0.75)) AS p75\n    Aggregate: groupBy=[[latest_vitals.name]], aggr=[[count(Int64(1)), approx_percentile_cont(latest_vitals.value, Float64(0.75))]]\n      SubqueryAlias: latest_vitals\n        Projection: bifrost.rum.events.name, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS value\n          Aggregate: groupBy=[[bifrost.rum.events.view_id, bifrost.rum.events.name]], aggr=[[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n            Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.name, bifrost.rum.events.value\n              Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"vital\")\n                TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name, value], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"vital\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[name@0 as name, count(Int64(1))@1 as measured_views, approx_percentile_cont(latest_vitals.value,Float64(0.75))@2 as p75]\n  SortExec: expr=[name@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Single, gby=[name@0 as name], aggr=[count(Int64(1)), approx_percentile_cont(latest_vitals.value,Float64(0.75))]\n      ProjectionExec: expr=[name@1 as name, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as value]\n        AggregateExec: mode=Final, gby=[view_id@0 as view_id, name@1 as name], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n          CoalescePartitionsExec\n            AggregateExec: mode=Partial, gby=[view_id@0 as view_id, name@3 as name], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n              UnionExec\n                DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital)]\n                LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_pages",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: lcp_p75_ms DESC NULLS LAST, views DESC NULLS FIRST, p.page ASC NULLS LAST, fetch=10\n  Projection: p.page, count(Int64(1)) AS count(*) AS views, count(v.lcp) AS lcp_views, count(v.inp) AS inp_views, count(v.cls) AS cls_views, approx_percentile_cont(v.lcp,Float64(0.75)) AS lcp_p75_ms, approx_percentile_cont(v.inp,Float64(0.75)) AS inp_p75_ms, approx_percentile_cont(v.cls,Float64(0.75)) AS cls_p75\n    Aggregate: groupBy=[[p.page]], aggr=[[count(Int64(1)), count(v.lcp), count(v.inp), count(v.cls), approx_percentile_cont(v.lcp, Float64(0.75)), approx_percentile_cont(v.inp, Float64(0.75)), approx_percentile_cont(v.cls, Float64(0.75))]]\n      Projection: p.page, v.lcp, v.inp, v.cls\n        Left Join: p.view_id = v.view_id\n          SubqueryAlias: p\n            SubqueryAlias: page_views\n              Projection: bifrost.rum.events.view_id, last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS page\n                Aggregate: groupBy=[[bifrost.rum.events.view_id]], aggr=[[last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n                  Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.name\n                    Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"view\")\n                      TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"view\")]\n          SubqueryAlias: v\n            SubqueryAlias: view_vitals\n              Projection: bifrost.rum.events.view_id, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS lcp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS inp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS cls\n                Aggregate: groupBy=[[bifrost.rum.events.view_id]], aggr=[[last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n                  Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.name, bifrost.rum.events.value\n                    Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"vital\")\n                      TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name, value], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"vital\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[page@0 as page, count(Int64(1))@1 as views, count(v.lcp)@2 as lcp_views, count(v.inp)@3 as inp_views, count(v.cls)@4 as cls_views, approx_percentile_cont(v.lcp,Float64(0.75))@5 as lcp_p75_ms, approx_percentile_cont(v.inp,Float64(0.75))@6 as inp_p75_ms, approx_percentile_cont(v.cls,Float64(0.75))@7 as cls_p75]\n  SortExec: TopK(fetch=10), expr=[approx_percentile_cont(v.lcp,Float64(0.75))@5 DESC NULLS LAST, count(Int64(1))@1 DESC, page@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Single, gby=[page@0 as page], aggr=[count(Int64(1)), count(v.lcp), count(v.inp), count(v.cls), approx_percentile_cont(v.lcp,Float64(0.75)), approx_percentile_cont(v.inp,Float64(0.75)), approx_percentile_cont(v.cls,Float64(0.75))]\n      HashJoinExec: mode=CollectLeft, join_type=Left, on=[(view_id@0, view_id@0)], projection=[page@1, lcp@3, inp@4, cls@5]\n        ProjectionExec: expr=[view_id@0 as view_id, last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@1 as page]\n          AggregateExec: mode=Final, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n            CoalescePartitionsExec\n              AggregateExec: mode=Partial, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n                UnionExec\n                  DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = view, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= view AND view <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (view)]\n                  LiveScribeExec: rum.events routes=1\n        ProjectionExec: expr=[view_id@0 as view_id, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@1 as lcp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as inp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@3 as cls]\n          AggregateExec: mode=Final, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n            CoalescePartitionsExec\n              AggregateExec: mode=Partial, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n                UnionExec\n                  DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital)]\n                  LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_resources",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: p75_ms DESC NULLS LAST, requests DESC NULLS FIRST, bifrost.rum.events.method ASC NULLS LAST, url ASC NULLS LAST, fetch=10\n  Projection: bifrost.rum.events.method, bifrost.rum.events.name AS url, count(Int64(1)) AS count(*) AS requests, count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)) AS count(*) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)) AS failures, Float64(100) * CAST(count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)) AS count(*) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)) AS Float64) / CAST(count(Int64(1)) AS count(*) AS Float64) AS failure_percent, approx_percentile_cont(bifrost.rum.events.duration_ms,Float64(0.75)) AS p75_ms\n    Aggregate: groupBy=[[bifrost.rum.events.method, bifrost.rum.events.name]], aggr=[[count(Int64(1)), count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)), approx_percentile_cont(bifrost.rum.events.duration_ms, Float64(0.75))]]\n      Projection: bifrost.rum.events.name, bifrost.rum.events.method, bifrost.rum.events.status_code, bifrost.rum.events.duration_ms, bifrost.rum.events.outcome\n        Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"resource\")\n          TableScan: bifrost.rum.events projection=[application_id, kind, ingested_at, name, method, status_code, duration_ms, outcome], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"resource\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "SortExec: TopK(fetch=10), expr=[p75_ms@5 DESC NULLS LAST, requests@2 DESC, method@0 ASC NULLS LAST, url@1 ASC NULLS LAST], preserve_partitioning=[false]\n  ProjectionExec: expr=[method@0 as method, name@1 as url, count(Int64(1))@2 as requests, count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500))@3 as failures, 100 * CAST(count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500))@3 AS Float64) / CAST(count(Int64(1))@2 AS Float64) as failure_percent, approx_percentile_cont(bifrost.rum.events.duration_ms,Float64(0.75))@4 as p75_ms]\n    AggregateExec: mode=Final, gby=[method@0 as method, name@1 as name], aggr=[count(Int64(1)), count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)), approx_percentile_cont(bifrost.rum.events.duration_ms,Float64(0.75))]\n      CoalescePartitionsExec\n        AggregateExec: mode=Partial, gby=[method@1 as method, name@0 as name], aggr=[count(Int64(1)), count(Int64(1)) FILTER (WHERE bifrost.rum.events.outcome != Utf8(\"ok\") OR bifrost.rum.events.status_code >= Int64(500)), approx_percentile_cont(bifrost.rum.events.duration_ms,Float64(0.75))]\n          UnionExec\n            DataSourceExec: file_groups={1 group}, projection=[name, method, status_code, duration_ms, outcome], file_type=parquet, predicate=ingested_at@2 >= 1795914703997000 AND ingested_at@2 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@1 = resource, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= resource AND resource <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (resource)]\n            LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_sampling",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Projection: min(bifrost.rum.events.sample_rate) AS min_sample_rate, max(bifrost.rum.events.sample_rate) AS max_sample_rate\n  Aggregate: groupBy=[[]], aggr=[[min(bifrost.rum.events.sample_rate), max(bifrost.rum.events.sample_rate)]]\n    Projection: bifrost.rum.events.sample_rate\n      Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\")\n        TableScan: bifrost.rum.events projection=[application_id, ingested_at, sample_rate], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[min(bifrost.rum.events.sample_rate)@0 as min_sample_rate, max(bifrost.rum.events.sample_rate)@1 as max_sample_rate]\n  AggregateExec: mode=Final, gby=[], aggr=[min(bifrost.rum.events.sample_rate), max(bifrost.rum.events.sample_rate)]\n    CoalescePartitionsExec\n      AggregateExec: mode=Partial, gby=[], aggr=[min(bifrost.rum.events.sample_rate), max(bifrost.rum.events.sample_rate)]\n        UnionExec\n          DataSourceExec: file_groups={1 group}, projection=[sample_rate], file_type=parquet, predicate=ingested_at@1 >= 1795914703997000 AND ingested_at@1 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916)]\n          LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_trend_LCP",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: bucket_vitals.at ASC NULLS LAST\n  Projection: bucket_vitals.at, count(Int64(1)) AS count(*) AS measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75)) AS p75\n    Aggregate: groupBy=[[bucket_vitals.at]], aggr=[[count(Int64(1)), approx_percentile_cont(bucket_vitals.value, Float64(0.75))]]\n      SubqueryAlias: bucket_vitals\n        Projection: date_bin($4,bifrost.rum.events.ingested_at,$1) AS at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS value\n          Aggregate: groupBy=[[date_bin(IntervalMonthDayNano(\"IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }\"), CAST(bifrost.rum.events.ingested_at AS Timestamp(ns, \"+00:00\")), TimestampNanosecond(1795914703997000000, Some(\"+00\"))) AS date_bin($4,bifrost.rum.events.ingested_at,$1), bifrost.rum.events.view_id]], aggr=[[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n            Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.ingested_at, bifrost.rum.events.value\n              Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"vital\") AND bifrost.rum.events.name = Utf8(\"LCP\")\n                TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name, value], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"vital\"), bifrost.rum.events.name = Utf8(\"LCP\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[at@0 as at, count(Int64(1))@1 as measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75))@2 as p75]\n  SortExec: expr=[at@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Single, gby=[at@0 as at], aggr=[count(Int64(1)), approx_percentile_cont(bucket_vitals.value,Float64(0.75))]\n      ProjectionExec: expr=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as value]\n        AggregateExec: mode=Final, gby=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@1 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n          CoalescePartitionsExec\n            AggregateExec: mode=Partial, gby=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, CAST(ingested_at@3 AS Timestamp(ns, \"+00:00\")), 1795914703997000000) as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n              UnionExec\n                DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, ingested_at, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital AND name@6 = LCP, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8 AND name_null_count@12 != row_count@2 AND name_min@10 <= LCP AND LCP <= name_max@11, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital), name in (LCP)]\n                LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_trend_INP",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: bucket_vitals.at ASC NULLS LAST\n  Projection: bucket_vitals.at, count(Int64(1)) AS count(*) AS measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75)) AS p75\n    Aggregate: groupBy=[[bucket_vitals.at]], aggr=[[count(Int64(1)), approx_percentile_cont(bucket_vitals.value, Float64(0.75))]]\n      SubqueryAlias: bucket_vitals\n        Projection: date_bin($4,bifrost.rum.events.ingested_at,$1) AS at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS value\n          Aggregate: groupBy=[[date_bin(IntervalMonthDayNano(\"IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }\"), CAST(bifrost.rum.events.ingested_at AS Timestamp(ns, \"+00:00\")), TimestampNanosecond(1795914703997000000, Some(\"+00\"))) AS date_bin($4,bifrost.rum.events.ingested_at,$1), bifrost.rum.events.view_id]], aggr=[[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n            Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.ingested_at, bifrost.rum.events.value\n              Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"vital\") AND bifrost.rum.events.name = Utf8(\"INP\")\n                TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name, value], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"vital\"), bifrost.rum.events.name = Utf8(\"INP\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[at@0 as at, count(Int64(1))@1 as measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75))@2 as p75]\n  SortExec: expr=[at@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Single, gby=[at@0 as at], aggr=[count(Int64(1)), approx_percentile_cont(bucket_vitals.value,Float64(0.75))]\n      ProjectionExec: expr=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as value]\n        AggregateExec: mode=Final, gby=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@1 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n          CoalescePartitionsExec\n            AggregateExec: mode=Partial, gby=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, CAST(ingested_at@3 AS Timestamp(ns, \"+00:00\")), 1795914703997000000) as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n              UnionExec\n                DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, ingested_at, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital AND name@6 = INP, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8 AND name_null_count@12 != row_count@2 AND name_min@10 <= INP AND INP <= name_max@11, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital), name in (INP)]\n                LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_trend_CLS",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: bucket_vitals.at ASC NULLS LAST\n  Projection: bucket_vitals.at, count(Int64(1)) AS count(*) AS measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75)) AS p75\n    Aggregate: groupBy=[[bucket_vitals.at]], aggr=[[count(Int64(1)), approx_percentile_cont(bucket_vitals.value, Float64(0.75))]]\n      SubqueryAlias: bucket_vitals\n        Projection: date_bin($4,bifrost.rum.events.ingested_at,$1) AS at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS value\n          Aggregate: groupBy=[[date_bin(IntervalMonthDayNano(\"IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }\"), CAST(bifrost.rum.events.ingested_at AS Timestamp(ns, \"+00:00\")), TimestampNanosecond(1795914703997000000, Some(\"+00\"))) AS date_bin($4,bifrost.rum.events.ingested_at,$1), bifrost.rum.events.view_id]], aggr=[[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]]\n            Projection: bifrost.rum.events.view_id, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.ingested_at, bifrost.rum.events.value\n              Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"vital\") AND bifrost.rum.events.name = Utf8(\"CLS\")\n                TableScan: bifrost.rum.events projection=[application_id, view_id, sequence, kind, client_time, ingested_at, name, value], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"vital\"), bifrost.rum.events.name = Utf8(\"CLS\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[at@0 as at, count(Int64(1))@1 as measured_views, approx_percentile_cont(bucket_vitals.value,Float64(0.75))@2 as p75]\n  SortExec: expr=[at@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Single, gby=[at@0 as at], aggr=[count(Int64(1)), approx_percentile_cont(bucket_vitals.value,Float64(0.75))]\n      ProjectionExec: expr=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as at, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as value]\n        AggregateExec: mode=Final, gby=[date_bin($4,bifrost.rum.events.ingested_at,$1)@0 as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@1 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n          CoalescePartitionsExec\n            AggregateExec: mode=Partial, gby=[date_bin(IntervalMonthDayNano { months: 0, days: 0, nanoseconds: 60000000000 }, CAST(ingested_at@3 AS Timestamp(ns, \"+00:00\")), 1795914703997000000) as date_bin($4,bifrost.rum.events.ingested_at,$1), view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]]\n              UnionExec\n                DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, ingested_at, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital AND name@6 = CLS, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8 AND name_null_count@12 != row_count@2 AND name_min@10 <= CLS AND CLS <= name_max@11, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital), name in (CLS)]\n                LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_sessions",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: last_seen DESC NULLS FIRST, bifrost.rum.events.session_id ASC NULLS LAST, fetch=51\n  Projection: bifrost.rum.events.session_id, min(bifrost.rum.events.client_time) AS first_seen, max(bifrost.rum.events.client_time) AS last_seen, last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS release, last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST] AS environment, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")) AS count(*) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")) AS views, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")) AS count(*) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")) AS errors, count(Int64(1)) AS count(*) AS events, min(bifrost.rum.events.sample_rate) AS sample_rate\n    Aggregate: groupBy=[[bifrost.rum.events.session_id]], aggr=[[min(bifrost.rum.events.client_time), max(bifrost.rum.events.client_time), last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")), count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")), count(Int64(1)), min(bifrost.rum.events.sample_rate)]]\n      Projection: bifrost.rum.events.session_id, bifrost.rum.events.sequence, bifrost.rum.events.kind, bifrost.rum.events.client_time, bifrost.rum.events.release, bifrost.rum.events.environment, bifrost.rum.events.sample_rate\n        Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\")\n          TableScan: bifrost.rum.events projection=[application_id, session_id, sequence, kind, client_time, ingested_at, release, environment, sample_rate], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[session_id@0 as session_id, min(bifrost.rum.events.client_time)@1 as first_seen, max(bifrost.rum.events.client_time)@2 as last_seen, last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@3 as release, last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@4 as environment, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\"))@5 as views, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\"))@6 as errors, count(Int64(1))@7 as events, min(bifrost.rum.events.sample_rate)@8 as sample_rate]\n  SortExec: TopK(fetch=51), expr=[max(bifrost.rum.events.client_time)@2 DESC, session_id@0 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Final, gby=[session_id@0 as session_id], aggr=[min(bifrost.rum.events.client_time), max(bifrost.rum.events.client_time), last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")), count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")), count(Int64(1)), min(bifrost.rum.events.sample_rate)]\n      CoalescePartitionsExec\n        AggregateExec: mode=Partial, gby=[session_id@0 as session_id], aggr=[min(bifrost.rum.events.client_time), max(bifrost.rum.events.client_time), last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")), count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")), count(Int64(1)), min(bifrost.rum.events.sample_rate)]\n          UnionExec\n            DataSourceExec: file_groups={1 group}, projection=[session_id, sequence, kind, client_time, release, environment, sample_rate], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916)]\n            LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_groups",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: occurrences DESC NULLS FIRST, last_seen DESC NULLS FIRST, bifrost.rum.events.error_type ASC NULLS LAST, bifrost.rum.events.message ASC NULLS LAST, fetch=51\n  Projection: bifrost.rum.events.error_type, bifrost.rum.events.message, count(Int64(1)) AS count(*) AS occurrences, approx_distinct(bifrost.rum.events.session_id) AS sessions_estimate, max(bifrost.rum.events.ingested_at) AS last_seen\n    Aggregate: groupBy=[[bifrost.rum.events.error_type, bifrost.rum.events.message]], aggr=[[count(Int64(1)), approx_distinct(bifrost.rum.events.session_id), max(bifrost.rum.events.ingested_at)]]\n      Projection: bifrost.rum.events.session_id, bifrost.rum.events.ingested_at, bifrost.rum.events.error_type, bifrost.rum.events.message\n        Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"error\")\n          TableScan: bifrost.rum.events projection=[application_id, session_id, kind, ingested_at, error_type, message], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"error\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "ProjectionExec: expr=[error_type@0 as error_type, message@1 as message, count(Int64(1))@2 as occurrences, approx_distinct(bifrost.rum.events.session_id)@3 as sessions_estimate, max(bifrost.rum.events.ingested_at)@4 as last_seen]\n  SortExec: TopK(fetch=51), expr=[count(Int64(1))@2 DESC, max(bifrost.rum.events.ingested_at)@4 DESC, error_type@0 ASC NULLS LAST, message@1 ASC NULLS LAST], preserve_partitioning=[false]\n    AggregateExec: mode=Final, gby=[error_type@0 as error_type, message@1 as message], aggr=[count(Int64(1)), approx_distinct(bifrost.rum.events.session_id), max(bifrost.rum.events.ingested_at)]\n      CoalescePartitionsExec\n        AggregateExec: mode=Partial, gby=[error_type@2 as error_type, message@3 as message], aggr=[count(Int64(1)), approx_distinct(bifrost.rum.events.session_id), max(bifrost.rum.events.ingested_at)]\n          UnionExec\n            DataSourceExec: file_groups={1 group}, projection=[session_id, ingested_at, error_type, message], file_type=parquet, predicate=ingested_at@3 >= 1795914703997000 AND ingested_at@3 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@2 = error, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= error AND error <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (error)]\n            LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_occurrences",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: bifrost.rum.events.ingested_at DESC NULLS FIRST, bifrost.rum.events.event_id ASC NULLS LAST, fetch=51\n  Projection: bifrost.rum.events.event_id, bifrost.rum.events.ingested_at, bifrost.rum.events.client_time, bifrost.rum.events.session_id, bifrost.rum.events.view_id, bifrost.rum.events.release, bifrost.rum.events.environment\n    Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.kind = Utf8(\"error\") AND bifrost.rum.events.error_type = Utf8(\"TypeError\") AND bifrost.rum.events.message = Utf8(\"shared error\")\n      TableScan: bifrost.rum.events projection=[application_id, event_id, session_id, view_id, kind, client_time, ingested_at, release, environment, error_type, message], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.kind = Utf8(\"error\"), bifrost.rum.events.error_type = Utf8(\"TypeError\"), bifrost.rum.events.message = Utf8(\"shared error\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "SortPreservingMergeExec: [ingested_at@1 DESC, event_id@0 ASC NULLS LAST], fetch=51\n  SortExec: TopK(fetch=51), expr=[ingested_at@1 DESC, event_id@0 ASC NULLS LAST], preserve_partitioning=[true]\n    UnionExec\n      DataSourceExec: file_groups={1 group}, projection=[event_id, ingested_at, client_time, session_id, view_id, release, environment], file_type=parquet, predicate=ingested_at@6 >= 1795914703997000 AND ingested_at@6 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@4 = error AND error_type@9 = TypeError AND message@10 = shared error AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= error AND error <= kind_max@8 AND error_type_null_count@12 != row_count@2 AND error_type_min@10 <= TypeError AND TypeError <= error_type_max@11 AND message_null_count@15 != row_count@2 AND message_min@13 <= shared error AND shared error <= message_max@14, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), error_type in (TypeError), kind in (error), message in (shared error)]\n      LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    },
+    {
+      "name": "explain_timeline",
+      "rows": [
+        {
+          "plan_type": "logical_plan",
+          "plan": "Sort: bifrost.rum.events.sequence ASC NULLS LAST, bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.event_id ASC NULLS LAST, fetch=51\n  Projection: bifrost.rum.events.event, bifrost.rum.events.release, bifrost.rum.events.environment, bifrost.rum.events.sample_rate, bifrost.rum.events.ingested_at, bifrost.rum.events.sequence, bifrost.rum.events.client_time, bifrost.rum.events.event_id\n    Filter: bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")) AND bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")) AND bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\") AND bifrost.rum.events.session_id = Utf8(\"01a224dc-8f71-7ff5-a429-d458c5c60151\")\n      TableScan: bifrost.rum.events projection=[application_id, event_id, session_id, sequence, client_time, ingested_at, release, environment, sample_rate, event], partial_filters=[bifrost.rum.events.ingested_at >= TimestampMicrosecond(1795914703997000, Some(\"+00:00\")), bifrost.rum.events.ingested_at < TimestampMicrosecond(1795915663997000, Some(\"+00:00\")), bifrost.rum.events.application_id = Utf8(\"01a224dc-8f6f-7422-956c-b79a294ff916\"), bifrost.rum.events.session_id = Utf8(\"01a224dc-8f71-7ff5-a429-d458c5c60151\")]"
+        },
+        {
+          "plan_type": "physical_plan",
+          "plan": "SortPreservingMergeExec: [sequence@5 ASC NULLS LAST, client_time@6 ASC NULLS LAST, event_id@7 ASC NULLS LAST], fetch=51\n  SortExec: TopK(fetch=51), expr=[sequence@5 ASC NULLS LAST, client_time@6 ASC NULLS LAST, event_id@7 ASC NULLS LAST], preserve_partitioning=[true]\n    UnionExec\n      DataSourceExec: file_groups={1 group}, projection=[event, release, environment, sample_rate, ingested_at, sequence, client_time, event_id], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND session_id@2 = 01a224dc-8f71-7ff5-a429-d458c5c60151 AND DynamicFilter [ empty ], dynamic_rg_pruning=eligible, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND session_id_null_count@9 != row_count@2 AND session_id_min@7 <= 01a224dc-8f71-7ff5-a429-d458c5c60151 AND 01a224dc-8f71-7ff5-a429-d458c5c60151 <= session_id_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), session_id in (01a224dc-8f71-7ff5-a429-d458c5c60151)]\n      LiveScribeExec: rum.events routes=1\n"
+        }
+      ]
+    }
+  ],
+  "analyze": [
+    {
+      "name": "tiles",
+      "ok": true,
+      "rows": [
+        {
+          "plan_type": "Plan with Metrics",
+          "plan": "ProjectionExec: expr=[name@0 as name, count(Int64(1))@1 as measured_views, approx_percentile_cont(latest_vitals.value,Float64(0.75))@2 as p75], metrics=[output_rows=3, elapsed_compute=2.54\u00b5s, output_bytes=73.0 B, output_batches=1, expr_0_eval_time=331ns, expr_1_eval_time=90ns, expr_2_eval_time=80ns]\n  SortExec: expr=[name@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=3, elapsed_compute=8.89\u00b5s, output_bytes=73.0 B, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0]\n    AggregateExec: mode=Single, gby=[name@0 as name], aggr=[count(Int64(1)), approx_percentile_cont(latest_vitals.value,Float64(0.75))], metrics=[output_rows=3, elapsed_compute=180.41\u00b5s, output_bytes=8.1 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=2.56\u00b5s, agg_expr_0_evaluate_time=781ns, agg_expr_0_merge_time=1ns, agg_expr_0_state_time=1ns, agg_expr_0_update_time=3.92\u00b5s, agg_expr_1_arguments_time=1.76\u00b5s, agg_expr_1_evaluate_time=21.79\u00b5s, agg_expr_1_merge_time=1ns, agg_expr_1_state_time=1ns, agg_expr_1_update_time=76.82\u00b5s, aggregate_arguments_time=6.63\u00b5s, aggregation_time=81.67\u00b5s, emitting_time=31.65\u00b5s, time_calculating_group_ids=40.59\u00b5s]\n      ProjectionExec: expr=[name@1 as name, last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as value], metrics=[output_rows=150, elapsed_compute=6.48\u00b5s, output_bytes=10.2 KB, output_batches=1, expr_0_eval_time=521ns, expr_1_eval_time=100ns]\n        AggregateExec: mode=Final, gby=[view_id@0 as view_id, name@1 as name], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=150, elapsed_compute=242.76\u00b5s, output_bytes=19.2 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=2.25\u00b5s, agg_expr_0_evaluate_time=8.12\u00b5s, agg_expr_0_merge_time=90.06\u00b5s, agg_expr_0_state_time=1ns, aggregate_arguments_time=6.16\u00b5s, aggregation_time=91.83\u00b5s, emitting_time=13.15\u00b5s, time_calculating_group_ids=97.33\u00b5s]\n          CoalescePartitionsExec, metrics=[output_rows=150, elapsed_compute=26.48\u00b5s, output_bytes=23.3 KB, output_batches=1]\n            AggregateExec: mode=Partial, gby=[view_id@0 as view_id, name@3 as name], aggr=[last_value(bifrost.rum.events.value) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=150, elapsed_compute=459.35\u00b5s, output_bytes=23.3 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, early_emit_count=0, skipped_aggregation_rows=0, agg_expr_0_arguments_time=5.58\u00b5s, agg_expr_0_convert_to_state_time=2ns, agg_expr_0_state_time=65.00\u00b5s, agg_expr_0_update_time=127.26\u00b5s, aggregate_arguments_time=11.01\u00b5s, aggregation_time=129.92\u00b5s, emitting_time=81.18\u00b5s, time_calculating_group_ids=160.41\u00b5s, reduction_factor=75% (150/200)]\n              UnionExec, metrics=[output_rows=200, elapsed_compute=152.10\u00b5s, output_bytes=201.2 KB, output_batches=1]\n                DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital)], metrics=[output_rows=0, elapsed_compute=1ns, output_bytes=0.0 B, output_batches=0, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=0, files_processed=0, time_elapsed_opening=1ns, time_elapsed_processing=3.62\u00b5s, time_elapsed_scanning_total=1ns, time_elapsed_scanning_until_data=1ns, output_rows_skew=0%]\n                LiveScribeExec: rum.events routes=1, metrics=[fragment_open_time=1.37ms, fragment_wait_time=417.69\u00b5s]\n"
+        }
+      ]
+    },
+    {
+      "name": "sessions",
+      "ok": true,
+      "rows": [
+        {
+          "plan_type": "Plan with Metrics",
+          "plan": "ProjectionExec: expr=[session_id@0 as session_id, min(bifrost.rum.events.client_time)@1 as first_seen, max(bifrost.rum.events.client_time)@2 as last_seen, last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@3 as release, last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@4 as environment, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\"))@5 as views, count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\"))@6 as errors, count(Int64(1))@7 as events, min(bifrost.rum.events.sample_rate)@8 as sample_rate], metrics=[output_rows=50, elapsed_compute=9.68\u00b5s, output_bytes=5.4 KB, output_batches=1, expr_0_eval_time=892ns, expr_1_eval_time=90ns, expr_2_eval_time=60ns, expr_3_eval_time=151ns, expr_4_eval_time=70ns, expr_5_eval_time=80ns, expr_6_eval_time=70ns, expr_7_eval_time=60ns, expr_8_eval_time=160ns]\n  SortExec: TopK(fetch=51), expr=[max(bifrost.rum.events.client_time)@2 DESC, session_id@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=50, elapsed_compute=197.71\u00b5s, output_bytes=5.4 KB, output_batches=1, row_replacements=50]\n    AggregateExec: mode=Final, gby=[session_id@0 as session_id], aggr=[min(bifrost.rum.events.client_time), max(bifrost.rum.events.client_time), last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")), count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")), count(Int64(1)), min(bifrost.rum.events.sample_rate)], metrics=[output_rows=50, elapsed_compute=245.44\u00b5s, output_bytes=11.7 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=3.75\u00b5s, agg_expr_0_evaluate_time=1.62\u00b5s, agg_expr_0_merge_time=5.72\u00b5s, agg_expr_0_state_time=1ns, agg_expr_1_arguments_time=321ns, agg_expr_1_evaluate_time=450ns, agg_expr_1_merge_time=2.00\u00b5s, agg_expr_1_state_time=1ns, agg_expr_2_arguments_time=581ns, agg_expr_2_evaluate_time=12.16\u00b5s, agg_expr_2_merge_time=64.39\u00b5s, agg_expr_2_state_time=1ns, agg_expr_3_arguments_time=441ns, agg_expr_3_evaluate_time=5.57\u00b5s, agg_expr_3_merge_time=32.44\u00b5s, agg_expr_3_state_time=1ns, agg_expr_4_arguments_time=591ns, agg_expr_4_evaluate_time=401ns, agg_expr_4_merge_time=3.00\u00b5s, agg_expr_4_state_time=1ns, agg_expr_5_arguments_time=181ns, agg_expr_5_evaluate_time=181ns, agg_expr_5_merge_time=571ns, agg_expr_5_state_time=1ns, agg_expr_6_arguments_time=180ns, agg_expr_6_evaluate_time=190ns, agg_expr_6_merge_time=511ns, agg_expr_6_state_time=1ns, agg_expr_7_arguments_time=170ns, agg_expr_7_evaluate_time=882ns, agg_expr_7_merge_time=3.73\u00b5s, agg_expr_7_state_time=1ns, aggregate_arguments_time=12.60\u00b5s, aggregation_time=114.81\u00b5s, emitting_time=27.64\u00b5s, time_calculating_group_ids=49.34\u00b5s]\n      CoalescePartitionsExec, metrics=[output_rows=50, elapsed_compute=32.80\u00b5s, output_bytes=13.8 KB, output_batches=1]\n        AggregateExec: mode=Partial, gby=[session_id@0 as session_id], aggr=[min(bifrost.rum.events.client_time), max(bifrost.rum.events.client_time), last_value(bifrost.rum.events.release) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.environment) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"view\")), count(Int64(1)) FILTER (WHERE bifrost.rum.events.kind = Utf8(\"error\")), count(Int64(1)), min(bifrost.rum.events.sample_rate)], metrics=[output_rows=50, elapsed_compute=631.93\u00b5s, output_bytes=13.8 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, early_emit_count=0, skipped_aggregation_rows=0, agg_expr_0_arguments_time=5.43\u00b5s, agg_expr_0_convert_to_state_time=2ns, agg_expr_0_state_time=2.79\u00b5s, agg_expr_0_update_time=13.31\u00b5s, agg_expr_1_arguments_time=482ns, agg_expr_1_convert_to_state_time=2ns, agg_expr_1_state_time=1.26\u00b5s, agg_expr_1_update_time=6.05\u00b5s, agg_expr_2_arguments_time=492ns, agg_expr_2_convert_to_state_time=2ns, agg_expr_2_state_time=54.78\u00b5s, agg_expr_2_update_time=103.32\u00b5s, agg_expr_3_arguments_time=352ns, agg_expr_3_convert_to_state_time=2ns, agg_expr_3_state_time=18.63\u00b5s, agg_expr_3_update_time=47.76\u00b5s, agg_expr_4_arguments_time=71.20\u00b5s, agg_expr_4_convert_to_state_time=2ns, agg_expr_4_state_time=642ns, agg_expr_4_update_time=4.74\u00b5s, agg_expr_5_arguments_time=50.88\u00b5s, agg_expr_5_convert_to_state_time=2ns, agg_expr_5_state_time=192ns, agg_expr_5_update_time=2.04\u00b5s, agg_expr_6_arguments_time=1.11\u00b5s, agg_expr_6_convert_to_state_time=2ns, agg_expr_6_state_time=181ns, agg_expr_6_update_time=2.45\u00b5s, agg_expr_7_arguments_time=302ns, agg_expr_7_convert_to_state_time=2ns, agg_expr_7_state_time=2.00\u00b5s, agg_expr_7_update_time=11.54\u00b5s, aggregate_arguments_time=138.19\u00b5s, aggregation_time=194.39\u00b5s, emitting_time=94.81\u00b5s, time_calculating_group_ids=128.00\u00b5s, reduction_factor=10.99% (50/455)]\n          UnionExec, metrics=[output_rows=455, elapsed_compute=128.57\u00b5s, output_bytes=224.2 KB, output_batches=1]\n            DataSourceExec: file_groups={1 group}, projection=[session_id, sequence, kind, client_time, release, environment, sample_rate], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916)], metrics=[output_rows=0, elapsed_compute=1ns, output_bytes=0.0 B, output_batches=0, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=0, files_processed=0, time_elapsed_opening=1ns, time_elapsed_processing=2.79\u00b5s, time_elapsed_scanning_total=1ns, time_elapsed_scanning_until_data=1ns, output_rows_skew=0%]\n            LiveScribeExec: rum.events routes=1, metrics=[fragment_open_time=1.43ms, fragment_wait_time=335.73\u00b5s]\n"
+        }
+      ]
+    },
+    {
+      "name": "pages",
+      "ok": true,
+      "rows": [
+        {
+          "plan_type": "Plan with Metrics",
+          "plan": "ProjectionExec: expr=[page@0 as page, count(Int64(1))@1 as views, count(v.lcp)@2 as lcp_views, count(v.inp)@3 as inp_views, count(v.cls)@4 as cls_views, approx_percentile_cont(v.lcp,Float64(0.75))@5 as lcp_p75_ms, approx_percentile_cont(v.inp,Float64(0.75))@6 as inp_p75_ms, approx_percentile_cont(v.cls,Float64(0.75))@7 as cls_p75], metrics=[output_rows=2, elapsed_compute=4.81\u00b5s, output_bytes=138.0 B, output_batches=1, expr_0_eval_time=381ns, expr_1_eval_time=120ns, expr_2_eval_time=60ns, expr_3_eval_time=60ns, expr_4_eval_time=60ns, expr_5_eval_time=70ns, expr_6_eval_time=60ns, expr_7_eval_time=60ns]\n  SortExec: TopK(fetch=10), expr=[approx_percentile_cont(v.lcp,Float64(0.75))@5 DESC NULLS LAST, count(Int64(1))@1 DESC, page@0 ASC NULLS LAST], preserve_partitioning=[false], metrics=[output_rows=2, elapsed_compute=129.59\u00b5s, output_bytes=138.0 B, output_batches=1, row_replacements=2]\n    AggregateExec: mode=Single, gby=[page@0 as page], aggr=[count(Int64(1)), count(v.lcp), count(v.inp), count(v.cls), approx_percentile_cont(v.lcp,Float64(0.75)), approx_percentile_cont(v.inp,Float64(0.75)), approx_percentile_cont(v.cls,Float64(0.75))], metrics=[output_rows=2, elapsed_compute=189.76\u00b5s, output_bytes=8.2 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=2.83\u00b5s, agg_expr_0_evaluate_time=751ns, agg_expr_0_merge_time=1ns, agg_expr_0_state_time=1ns, agg_expr_0_update_time=2.91\u00b5s, agg_expr_1_arguments_time=431ns, agg_expr_1_evaluate_time=300ns, agg_expr_1_merge_time=1ns, agg_expr_1_state_time=1ns, agg_expr_1_update_time=521ns, agg_expr_2_arguments_time=441ns, agg_expr_2_evaluate_time=330ns, agg_expr_2_merge_time=1ns, agg_expr_2_state_time=1ns, agg_expr_2_update_time=501ns, agg_expr_3_arguments_time=170ns, agg_expr_3_evaluate_time=191ns, agg_expr_3_merge_time=1ns, agg_expr_3_state_time=1ns, agg_expr_3_update_time=371ns, agg_expr_4_arguments_time=1.33\u00b5s, agg_expr_4_evaluate_time=21.01\u00b5s, agg_expr_4_merge_time=1ns, agg_expr_4_state_time=1ns, agg_expr_4_update_time=67.16\u00b5s, agg_expr_5_arguments_time=912ns, agg_expr_5_evaluate_time=1.70\u00b5s, agg_expr_5_merge_time=1ns, agg_expr_5_state_time=1ns, agg_expr_5_update_time=14.52\u00b5s, agg_expr_6_arguments_time=792ns, agg_expr_6_evaluate_time=1.84\u00b5s, agg_expr_6_merge_time=1ns, agg_expr_6_state_time=1ns, agg_expr_6_update_time=12.26\u00b5s, aggregate_arguments_time=10.76\u00b5s, aggregation_time=99.65\u00b5s, emitting_time=31.71\u00b5s, time_calculating_group_ids=20.45\u00b5s]\n      HashJoinExec: mode=CollectLeft, join_type=Left, on=[(view_id@0, view_id@0)], projection=[page@1, lcp@3, inp@4, cls@5], metrics=[output_rows=50, elapsed_compute=404.03\u00b5s, output_bytes=192.5 KB, output_batches=1, build_mem_used=9.9 KB, array_map_created_count=0, build_input_batches=1, build_input_rows=50, input_batches=2, input_rows=50, build_time=332.42\u00b5s, join_time=71.61\u00b5s, avg_fanout=100% (50/50), probe_hit_rate=100% (50/50)]\n        ProjectionExec: expr=[view_id@0 as view_id, last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@1 as page], metrics=[output_rows=50, elapsed_compute=6.50\u00b5s, output_bytes=8.8 KB, output_batches=1, expr_0_eval_time=551ns, expr_1_eval_time=71ns]\n          AggregateExec: mode=Final, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=50, elapsed_compute=127.19\u00b5s, output_bytes=8.8 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=1.88\u00b5s, agg_expr_0_evaluate_time=10.52\u00b5s, agg_expr_0_merge_time=50.94\u00b5s, agg_expr_0_state_time=1ns, aggregate_arguments_time=6.12\u00b5s, aggregation_time=52.51\u00b5s, emitting_time=14.39\u00b5s, time_calculating_group_ids=29.09\u00b5s]\n            CoalescePartitionsExec, metrics=[output_rows=50, elapsed_compute=36.94\u00b5s, output_bytes=9.9 KB, output_batches=1]\n              AggregateExec: mode=Partial, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.name) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=50, elapsed_compute=273.59\u00b5s, output_bytes=9.9 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, early_emit_count=0, skipped_aggregation_rows=0, agg_expr_0_arguments_time=5.25\u00b5s, agg_expr_0_convert_to_state_time=2ns, agg_expr_0_state_time=54.69\u00b5s, agg_expr_0_update_time=95.25\u00b5s, aggregate_arguments_time=9.04\u00b5s, aggregation_time=99.14\u00b5s, emitting_time=62.26\u00b5s, time_calculating_group_ids=48.80\u00b5s, reduction_factor=100% (50/50)]\n                UnionExec, metrics=[output_rows=50, elapsed_compute=79.32\u00b5s, output_bytes=130.5 KB, output_batches=1]\n                  DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = view, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= view AND view <= kind_max@8, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (view)], metrics=[output_rows=0, elapsed_compute=1ns, output_bytes=0.0 B, output_batches=0, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=0, files_processed=0, time_elapsed_opening=1ns, time_elapsed_processing=3.17\u00b5s, time_elapsed_scanning_total=1ns, time_elapsed_scanning_until_data=1ns, output_rows_skew=0%]\n                  LiveScribeExec: rum.events routes=1, metrics=[fragment_open_time=1.56ms, fragment_wait_time=430.47\u00b5s]\n        ProjectionExec: expr=[view_id@0 as view_id, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@1 as lcp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@2 as inp, last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]@3 as cls], metrics=[output_rows=50, elapsed_compute=3.24\u00b5s, output_bytes=9.6 KB, output_batches=1, expr_0_eval_time=271ns, expr_1_eval_time=80ns, expr_2_eval_time=51ns, expr_3_eval_time=60ns]\n          AggregateExec: mode=Final, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=50, elapsed_compute=174.81\u00b5s, output_bytes=9.6 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, agg_expr_0_arguments_time=1.29\u00b5s, agg_expr_0_evaluate_time=6.34\u00b5s, agg_expr_0_merge_time=43.69\u00b5s, agg_expr_0_state_time=1ns, agg_expr_1_arguments_time=410ns, agg_expr_1_evaluate_time=2.77\u00b5s, agg_expr_1_merge_time=30.94\u00b5s, agg_expr_1_state_time=1ns, agg_expr_2_arguments_time=320ns, agg_expr_2_evaluate_time=2.31\u00b5s, agg_expr_2_merge_time=27.44\u00b5s, agg_expr_2_state_time=1ns, aggregate_arguments_time=4.35\u00b5s, aggregation_time=103.65\u00b5s, emitting_time=15.33\u00b5s, time_calculating_group_ids=23.68\u00b5s]\n            CoalescePartitionsExec, metrics=[output_rows=50, elapsed_compute=21.75\u00b5s, output_bytes=12.8 KB, output_batches=1]\n              AggregateExec: mode=Partial, gby=[view_id@0 as view_id], aggr=[last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"LCP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"INP\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST], last_value(bifrost.rum.events.value) FILTER (WHERE bifrost.rum.events.name = Utf8(\"CLS\")) ORDER BY [bifrost.rum.events.client_time ASC NULLS LAST, bifrost.rum.events.sequence ASC NULLS LAST]], metrics=[output_rows=50, elapsed_compute=390.25\u00b5s, output_bytes=12.8 KB, output_batches=1, spill_count=0, spilled_bytes=0.0 B, spilled_rows=0, early_emit_count=0, skipped_aggregation_rows=0, agg_expr_0_arguments_time=39.92\u00b5s, agg_expr_0_convert_to_state_time=2ns, agg_expr_0_state_time=28.45\u00b5s, agg_expr_0_update_time=63.34\u00b5s, agg_expr_1_arguments_time=20.89\u00b5s, agg_expr_1_convert_to_state_time=2ns, agg_expr_1_state_time=13.61\u00b5s, agg_expr_1_update_time=27.82\u00b5s, agg_expr_2_arguments_time=19.89\u00b5s, agg_expr_2_convert_to_state_time=2ns, agg_expr_2_state_time=12.47\u00b5s, agg_expr_2_update_time=26.66\u00b5s, aggregate_arguments_time=86.06\u00b5s, aggregation_time=119.40\u00b5s, emitting_time=61.00\u00b5s, time_calculating_group_ids=78.31\u00b5s, reduction_factor=25% (50/200)]\n                UnionExec, metrics=[output_rows=200, elapsed_compute=55.50\u00b5s, output_bytes=201.2 KB, output_batches=1]\n                  DataSourceExec: file_groups={1 group}, projection=[view_id, sequence, client_time, name, value], file_type=parquet, predicate=ingested_at@5 >= 1795914703997000 AND ingested_at@5 < 1795915663997000 AND application_id@0 = 01a224dc-8f6f-7422-956c-b79a294ff916 AND kind@3 = vital AND DynamicFilter [ view_id@1 >= 01a224dc-8f71-704f-8087-4af56746af4d AND view_id@1 <= 01a224dc-8f73-7da9-bbff-a25e95ae8811 AND view_id@1 IN (SET) ([01a224dc-8f71-7553-ad55-ada3a1def2b9, 01a224dc-8f71-79b5-b717-2ae13ba47daf, 01a224dc-8f71-7e4c-b359-dea0cebdadf3, 01a224dc-8f71-76bd-883c-53aa71dcdda9, 01a224dc-8f71-74d7-8a8c-4674fbef52f5, 01a224dc-8f71-7822-a573-aa8617b8b2a4, 01a224dc-8f71-704f-8087-4af56746af4d, 01a224dc-8f71-7b16-bc22-7a4ef3575bb9, 01a224dc-8f71-71af-8f1d-02f1205f985e, 01a224dc-8f71-7902-ac20-2fc06386f02f, 01a224dc-8f71-78da-810e-14c05d7d51a6, 01a224dc-8f71-726c-9357-824dd838e283, 01a224dc-8f71-7fbe-a68c-59ce131f2f18, 01a224dc-8f71-7d69-b9c1-9355e327a885, 01a224dc-8f71-71ce-9aed-160fe3b89ab9, 01a224dc-8f71-7a54-a462-16a4e930a637, 01a224dc-8f72-7a16-aebf-ba5b2718b12a, 01a224dc-8f72-7217-ba9d-fe1093b9d2f5, 01a224dc-8f72-7198-a96c-e44fd2583431, 01a224dc-8f72-7ef6-8651-902161e5c197, 01a224dc-8f72-7429-8187-c65d6d3daacd, 01a224dc-8f72-7d18-b868-96d924d36f29, 01a224dc-8f72-7e2c-9662-49fb4af2f326, 01a224dc-8f72-7be0-a24d-0050addd5d67, 01a224dc-8f72-7dc7-84f7-da36657f587f, 01a224dc-8f72-78de-b209-d114744dd99d, 01a224dc-8f72-71a7-9b61-e2fd5efc0abb, 01a224dc-8f72-755b-88c9-76bfbd2702c0, 01a224dc-8f72-74f1-826b-4943e43f6370, 01a224dc-8f72-7b1e-9c39-c9dd23548e32, 01a224dc-8f72-7178-83bf-e4e322efe1b1, 01a224dc-8f72-7949-9fee-12ec15ca4f5c, 01a224dc-8f72-7986-90c8-96eaf0e88921, 01a224dc-8f72-77ef-8dc9-f2e27c2b3ce5, 01a224dc-8f72-7e43-8133-37640e3df7d2, 01a224dc-8f72-7c8d-8226-53d9ef68ba7b, 01a224dc-8f72-7253-8f43-f0540166ac1b, 01a224dc-8f72-70bb-8123-cc7eeee3cf6f, 01a224dc-8f72-71d7-9c58-ebf5e615fdd3, 01a224dc-8f72-7da3-8138-3a953d35d60f, 01a224dc-8f72-7651-b385-14252a20e5a2, 01a224dc-8f72-73c4-8869-7f251a9f91cc, 01a224dc-8f72-7483-b55b-a073cb2e0c92, 01a224dc-8f72-7cda-8dae-683cf8fbc617, 01a224dc-8f73-7967-b2b4-a438b2437685, 01a224dc-8f73-7084-b406-32b290d46b66, 01a224dc-8f73-76b6-a147-e2a4aebea95d, 01a224dc-8f73-7014-a889-232d3f8e7977, 01a224dc-8f73-78cc-8ac9-fafad8fbe1ed, 01a224dc-8f73-7da9-bbff-a25e95ae8811]) ], dynamic_rg_pruning=eligible, pruning_predicate=ingested_at_null_count@1 != row_count@2 AND ingested_at_max@0 >= 1795914703997000 AND ingested_at_null_count@1 != row_count@2 AND ingested_at_min@3 < 1795915663997000 AND application_id_null_count@6 != row_count@2 AND application_id_min@4 <= 01a224dc-8f6f-7422-956c-b79a294ff916 AND 01a224dc-8f6f-7422-956c-b79a294ff916 <= application_id_max@5 AND kind_null_count@9 != row_count@2 AND kind_min@7 <= vital AND vital <= kind_max@8 AND view_id_null_count@11 != row_count@2 AND view_id_max@10 >= 01a224dc-8f71-704f-8087-4af56746af4d AND view_id_null_count@11 != row_count@2 AND view_id_min@12 <= 01a224dc-8f73-7da9-bbff-a25e95ae8811, required_guarantees=[application_id in (01a224dc-8f6f-7422-956c-b79a294ff916), kind in (vital), view_id in (01a224dc-8f71-704f-8087-4af56746af4d, 01a224dc-8f71-71af-8f1d-02f1205f985e, 01a224dc-8f71-71ce-9aed-160fe3b89ab9, 01a224dc-8f71-726c-9357-824dd838e283, 01a224dc-8f71-74d7-8a8c-4674fbef52f5, 01a224dc-8f71-7553-ad55-ada3a1def2b9, 01a224dc-8f71-76bd-883c-53aa71dcdda9, 01a224dc-8f71-7822-a573-aa8617b8b2a4, 01a224dc-8f71-78da-810e-14c05d7d51a6, 01a224dc-8f71-7902-ac20-2fc06386f02f, 01a224dc-8f71-79b5-b717-2ae13ba47daf, 01a224dc-8f71-7a54-a462-16a4e930a637, 01a224dc-8f71-7b16-bc22-7a4ef3575bb9, 01a224dc-8f71-7d69-b9c1-9355e327a885, 01a224dc-8f71-7e4c-b359-dea0cebdadf3, 01a224dc-8f71-7fbe-a68c-59ce131f2f18, 01a224dc-8f72-70bb-8123-cc7eeee3cf6f, 01a224dc-8f72-7178-83bf-e4e322efe1b1, 01a224dc-8f72-7198-a96c-e44fd2583431, 01a224dc-8f72-71a7-9b61-e2fd5efc0abb, 01a224dc-8f72-71d7-9c58-ebf5e615fdd3, 01a224dc-8f72-7217-ba9d-fe1093b9d2f5, 01a224dc-8f72-7253-8f43-f0540166ac1b, 01a224dc-8f72-73c4-8869-7f251a9f91cc, 01a224dc-8f72-7429-8187-c65d6d3daacd, 01a224dc-8f72-7483-b55b-a073cb2e0c92, 01a224dc-8f72-74f1-826b-4943e43f6370, 01a224dc-8f72-755b-88c9-76bfbd2702c0, 01a224dc-8f72-7651-b385-14252a20e5a2, 01a224dc-8f72-77ef-8dc9-f2e27c2b3ce5, 01a224dc-8f72-78de-b209-d114744dd99d, 01a224dc-8f72-7949-9fee-12ec15ca4f5c, 01a224dc-8f72-7986-90c8-96eaf0e88921, 01a224dc-8f72-7a16-aebf-ba5b2718b12a, 01a224dc-8f72-7b1e-9c39-c9dd23548e32, 01a224dc-8f72-7be0-a24d-0050addd5d67, 01a224dc-8f72-7c8d-8226-53d9ef68ba7b, 01a224dc-8f72-7cda-8dae-683cf8fbc617, 01a224dc-8f72-7d18-b868-96d924d36f29, 01a224dc-8f72-7da3-8138-3a953d35d60f, 01a224dc-8f72-7dc7-84f7-da36657f587f, 01a224dc-8f72-7e2c-9662-49fb4af2f326, 01a224dc-8f72-7e43-8133-37640e3df7d2, 01a224dc-8f72-7ef6-8651-902161e5c197, 01a224dc-8f73-7014-a889-232d3f8e7977, 01a224dc-8f73-7084-b406-32b290d46b66, 01a224dc-8f73-76b6-a147-e2a4aebea95d, 01a224dc-8f73-78cc-8ac9-fafad8fbe1ed, 01a224dc-8f73-7967-b2b4-a438b2437685, 01a224dc-8f73-7da9-bbff-a25e95ae8811)], metrics=[output_rows=0, elapsed_compute=1ns, output_bytes=0.0 B, output_batches=0, batches_split=0, file_open_errors=0, file_scan_errors=0, files_opened=0, files_processed=0, time_elapsed_opening=1ns, time_elapsed_processing=1.44\u00b5s, time_elapsed_scanning_total=1ns, time_elapsed_scanning_until_data=1ns, output_rows_skew=0%]\n                  LiveScribeExec: rum.events routes=1, metrics=[fragment_open_time=1.42ms, fragment_wait_time=385.43\u00b5s]\n"
+        }
+      ]
+    }
+  ],
+  "postgres_retained_mapper_test": {
+    "test": "queries::rum::pg_tests::current_artifacts_probe_one_newest_row_per_identity",
+    "result": "PASS",
+    "seconds": 1.182
+  },
+  "limits": [
+    "Fixture event rows were served by LiveScribeExec; Parquet EXPLAIN ANALYZE reported files_opened=0. No measured published-file/Bloom skipping or large-data latency claim.",
+    "The new explorer DTOs/UI queries and automatic page StatementCapture budgets are not implemented.",
+    "This run does not prove Home/Verify/other Observe proposed SQL or future PR/Home selection schemas."
+  ]
+}

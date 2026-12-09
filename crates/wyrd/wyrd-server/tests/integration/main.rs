@@ -25,6 +25,8 @@ mod pg_experiment_tracking;
 // Inspects recovered WAL state through `replay_wal_directory`, which exists only
 // under `vala-bifrost-redux/test-support`; this crate's `test-support` feature
 // forwards it.
+/// Saved queries, charts and dashboards over the authenticated HTTP routes.
+mod pg_analytics;
 /// The GitHub installation token facility against the GitHub App mock.
 mod pg_github_connection;
 /// GitHub Check and review delivery of pull request executions.
@@ -46,6 +48,8 @@ mod pg_operator_delivery;
 /// Principal discovery and Role assignment over the authenticated HTTP routes.
 mod pg_principal_roles;
 mod pg_router_smoke;
+/// Browser RUM admission against tenant resource budgets.
+mod pg_rum_admission;
 mod pg_verification_routes;
 // Arms one-shot query faults, which exist only under `test-support`.
 #[cfg(feature = "test-support")]

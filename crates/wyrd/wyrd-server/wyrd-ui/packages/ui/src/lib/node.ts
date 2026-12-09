@@ -3,7 +3,7 @@
  * principal or forwarded browser session. Server-only; the client holds the credential.
  */
 import { Bifrost, Cards, GithubConnection, WyrdError, verify, type WyrdClient } from 'wyrd-ai';
-import { wyrdProblem, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
+import { wyrdProblem, type CardRead, type Executor, type Problem, type WireRequest, type WireResult } from './contract.js';
 
 /** A `/v1` response that refused the read, carrying its problem. */
 class Refused extends Error {
@@ -73,8 +73,15 @@ export function nodeExecutor(
 
   async function read(request: WireRequest, signal?: AbortSignal): Promise<unknown> {
     switch (request.op) {
-      case 'cards.get_by_ref':
-        return (await cards()).get(request.card_ref);
+      case 'cards.get_by_ref': {
+        // The exact read's response, whose registration time the SDK's Card envelope drops.
+        const { kind, name, version, uid } = request.card_ref;
+        const response = await get(`/cards/by-ref?${new URLSearchParams({ kind, name, version })}`);
+        if (!response.ok) throw new Refused(await refusal(response));
+        const read = (await response.json()) as CardRead;
+        if (uid && read.card.metadata.uid !== uid) throw new Refused(wyrdProblem('notFound', `${kind}/${name}@${version} is not the Card ${uid}`));
+        return read;
+      }
       case 'cards.list': {
         const { op: _, ...query } = request;
         return (await cards()).list(query, { signal });
@@ -83,7 +90,7 @@ export function nodeExecutor(
         return (await cards()).listArtifacts(request.card_ref);
       case 'bifrost.query': {
         // Cancelled while the query starts, the SDK closes its request and throws.
-        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, signal });
+        const stream = await (await bifrost()).stream(request.sql, request.params ?? [], { deadlineMs: request.deadline_ms, profile: request.profile, rowLimit: request.row_limit, signal });
         const abort = () => void stream.return();
         // Cancelled as the stream arrived: close it before reading anything.
         if (signal?.aborted) abort();
@@ -98,8 +105,12 @@ export function nodeExecutor(
           signal?.removeEventListener('abort', abort);
         }
       }
-      case 'bifrost.list_tables':
-        return { tables: (await (await bifrost()).listTables()).map(({ namespace, name, status }) => ({ namespace, name, status })) };
+      case 'bifrost.query_profile':
+        return (await bifrost()).profile(request.request_id);
+      case 'bifrost.list_tables': {
+        const { op: _, ...query } = request;
+        return { tables: (await (await bifrost()).listTables(query)).map(({ namespace, name, status }) => ({ namespace, name, status })) };
+      }
       case 'bifrost.describe_table': {
         // The SDK widens the version to a bigint; the wire keeps the JSON-safe decimal string.
         const { table_version, ...table } = await (await bifrost()).describeTable(request.namespace, request.name);
@@ -115,6 +126,20 @@ export function nodeExecutor(
         const response = await get(`/cards/by-uid/${request.kind}/${encodeURIComponent(request.card_uid)}`);
         if (!response.ok) throw new Refused(await refusal(response));
         return ((await response.json()) as { card: unknown }).card;
+      }
+      case 'cards.inventory':
+        return (await cards()).inventory();
+      case 'cards.lookup': {
+        const { op: _, ...lookup } = request;
+        return (await cards()).lookup(lookup);
+      }
+      case 'cards.related': {
+        const { op: _, ...related } = request;
+        return (await cards()).related(related);
+      }
+      case 'cards.repositories': {
+        const { op: _, ...query } = request;
+        return (await cards()).repositories(query);
       }
       case 'verification.get_execution_details':
         return (await execution(request.execution_id)).details();

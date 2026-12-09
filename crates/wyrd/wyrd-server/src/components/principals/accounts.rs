@@ -388,8 +388,8 @@ pub(crate) async fn current_user_profile(
 /// # Errors
 /// Returns a stable Wyrd error when the caller lacks User management and
 /// tenant administration, the username or password is outside policy, the
-/// username is taken, the Role names are empty, repeated or unknown, or a
-/// write fails.
+/// username is taken, the Role names are empty, repeated or unknown, the
+/// tenant holds its member limit, or a write fails.
 #[utoipa::path(
     post,
     path = "/principals/users",
@@ -404,6 +404,8 @@ pub(crate) async fn current_user_profile(
           WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),
         (status = 403, description = "User management and tenant administration required \
           (WYRD_PERMISSION_403_DENIED_RBAC)", body = WyrdProblem),
+        (status = 409, description = "The tenant holds its member limit \
+          (WYRD_AUTH_409_MEMBER_LIMIT_REACHED)", body = WyrdProblem),
         (status = 500, description = "A tenant store read or write failed \
           (WYRD_SPEC_500_INTERNAL)", body = WyrdProblem)
     ),

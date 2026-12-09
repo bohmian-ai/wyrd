@@ -446,16 +446,45 @@ impl LiveScribeExec {
     /// Returns the snapshot error when the predicate or an output reads
     /// execution state that is not yet populated, before any fragment exists.
     fn resolved(&self, partition: usize) -> DataFusionResult<(Self, Vec<LiveScribeRoute>)> {
-        let routes = LiveTableRoutes {
-            binding: self.routes.binding.clone(),
-            routes: self
-                .routes
+        self.resolved_over(
+            self.routes
                 .routes
                 .iter()
                 .skip(partition)
                 .step_by(self.properties.partitioning.partition_count())
                 .cloned()
                 .collect(),
+        )
+    }
+
+    /// Returns this leaf snapshotted now for one `route` of its partition,
+    /// or `None` when the current snapshot rules the route out.
+    ///
+    /// A partition calls it before opening each of its routes, so a `TopK`
+    /// threshold that rose while an earlier route streamed both skips a later
+    /// route it excludes and ships in that route's fragment.
+    ///
+    /// # Errors
+    ///
+    /// Returns the snapshot error of [`Self::resolved`].
+    fn resolved_for(&self, route: &LiveScribeRoute) -> DataFusionResult<Option<Self>> {
+        let (leaf, routes) = self.resolved_over(vec![route.clone()])?;
+        Ok((!routes.is_empty()).then_some(leaf))
+    }
+
+    /// Snapshots this leaf's predicate and absorbed outputs, and keeps the
+    /// `routes` the snapshot can match; see [`Self::resolved`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the snapshot error of [`Self::resolved`].
+    fn resolved_over(
+        &self,
+        routes: Vec<LiveScribeRoute>,
+    ) -> DataFusionResult<(Self, Vec<LiveScribeRoute>)> {
+        let routes = LiveTableRoutes {
+            binding: self.routes.binding.clone(),
+            routes,
             captures: Arc::clone(&self.routes.captures),
         };
         let mut leaf = self.clone();
@@ -779,37 +808,41 @@ impl ExecutionPlan for LiveScribeExec {
 /// above stay in the leader stage. A sibling whose stage is one task is
 /// elided back into the leader by the planner itself.
 ///
-/// The analytical planning session installs it through
-/// [`LiveUnionBoundary::install`], and Oracle plans every query through that
-/// session on a node with an analytical handle; the rule is a no-op for plans
-/// without a live leaf.
+/// `DataFusion` pushes a sort into a scan only through operators that
+/// declare how, and a union declares none, so the rule also pushes the
+/// leading key of a sort directly above such a union into each non-live
+/// sibling, where a Parquet scan orders its files by their statistics. The
+/// sort stays: the live leaf is unordered and sibling files may overlap, so
+/// the result is only ever the inexact pushdown that lets a `TopK` threshold
+/// skip older files.
+///
+/// The Oracle session template installs it through
+/// [`LiveUnionBoundary::install`], so every interactive and analytical
+/// planning session carries it; the rule is a no-op for plans without a live
+/// leaf.
 #[derive(Debug)]
 pub(super) struct LiveUnionBoundary;
 
 impl LiveUnionBoundary {
-    /// Appends the boundary to a session's physical optimizer rules, followed
-    /// by `DataFusion`'s sanity check.
+    /// Appends the boundary to a session's physical optimizer rules.
     ///
-    /// `DataFusion` runs its own sanity check before any appended rule, so
-    /// without the second check an ordering or distribution requirement this
-    /// rule broke would execute silently. With it, such a plan fails
-    /// planning instead. The check runs before distributed rewriting, which
+    /// `DataFusion`'s physical planner runs its sanity check on the final
+    /// plan, after every rule including this appended one, so an ordering or
+    /// distribution requirement this rule broke fails planning instead of
+    /// executing silently. The check runs before distributed rewriting, which
     /// happens later in the query planner.
     pub(super) fn install(
         builder: datafusion::execution::session_state::SessionStateBuilder,
     ) -> datafusion::execution::session_state::SessionStateBuilder {
-        builder
-            .with_physical_optimizer_rule(Arc::new(Self))
-            .with_physical_optimizer_rule(Arc::new(
-                datafusion::physical_optimizer::sanity_checker::SanityCheckPlan::new(),
-            ))
+        builder.with_physical_optimizer_rule(Arc::new(Self))
     }
 }
 
 impl datafusion::physical_optimizer::PhysicalOptimizerRule for LiveUnionBoundary {
     /// Wraps every non-live sibling of each union that holds a live leaf,
     /// preserving the sibling's output ordering, then moves a projection
-    /// left above such a union onto each of its inputs.
+    /// left above such a union onto each of its inputs, and pushes the
+    /// leading key of a sort above such a union into its non-live siblings.
     ///
     /// `DataFusion` moves a projection below a union only when it narrows
     /// the columns, so a projection computing a Variant path stays above
@@ -831,6 +864,52 @@ impl datafusion::physical_optimizer::PhysicalOptimizerRule for LiveUnionBoundary
             plan.exists(|node| Ok(node.downcast_ref::<LiveScribeExec>().is_some()))
         };
         plan.transform_up(|node| {
+            if let Some(sort) =
+                node.downcast_ref::<datafusion::physical_plan::sorts::sort::SortExec>()
+                && sort
+                    .input()
+                    .downcast_ref::<datafusion::physical_plan::union::UnionExec>()
+                    .is_some()
+                && holds_live(sort.input())?
+            {
+                // Only the leading key is pushed: `DataFusion` orders files by
+                // statistics only when every pushed key has them, and a
+                // tie-break such as a generation id has none, so the full key
+                // would leave files in listing order. The sort above the union
+                // still applies the full key.
+                let leading = &sort.expr()[..1];
+                let mut pushed = false;
+                let mut children = Vec::new();
+                for child in sort.input().children() {
+                    let child = Arc::clone(child);
+                    if holds_live(&child)? {
+                        children.push(child);
+                        continue;
+                    }
+                    children.push(match child.try_pushdown_sort(leading)? {
+                        datafusion::physical_plan::SortOrderPushdownResult::Exact { inner }
+                        | datafusion::physical_plan::SortOrderPushdownResult::Inexact { inner } => {
+                            pushed = true;
+                            inner
+                        }
+                        datafusion::physical_plan::SortOrderPushdownResult::Unsupported => child,
+                    });
+                }
+                if !pushed {
+                    return Ok(Transformed::no(node));
+                }
+                let recompute = || {
+                    datafusion::physical_plan::ReplaceChildrenOptions::new(
+                        datafusion::physical_plan::ChildrenPropertiesMode::Recompute,
+                    )
+                };
+                // The rebuilt sort keeps its `TopK` filter, the same
+                // expression the siblings' scans were given.
+                let union = Arc::clone(sort.input()).replace_children(children, recompute())?;
+                return Arc::clone(&node)
+                    .replace_children(vec![union], recompute())
+                    .map(Transformed::yes);
+            }
             if let Some(projection) =
                 node.downcast_ref::<datafusion::physical_plan::projection::ProjectionExec>()
                 && let Some(union) = projection
@@ -929,7 +1008,8 @@ struct LiveFragmentRead {
 
 impl LiveFragmentRead {
     /// Turns the read into a batch stream `DataFusion` polls incrementally,
-    /// reading this partition's routes one after another.
+    /// reading this partition's routes one after another, each under the
+    /// predicate snapshotted just before it opens.
     ///
     /// Cancellation, an elapsed deadline, any dispatch failure — including a
     /// lost capture, before or after a row — a malformed or out-of-order
@@ -949,6 +1029,11 @@ impl LiveFragmentRead {
             let (leaf, routes) = self.leaf.resolved(self.partition)?;
             let schema = leaf.schema();
             'routes: for route in &routes {
+                // Re-snapshotted per route, so a threshold raised while an
+                // earlier route streamed applies to this one.
+                let Some(leaf) = self.leaf.resolved_for(route)? else {
+                    continue 'routes;
+                };
                 let (fragment, candidate) = leaf
                     .fragment(route, grant.deadline.timestamp_millis())?;
                 let mut decoder = LiveFrameDecoder::new(
@@ -1325,7 +1410,7 @@ mod tests {
         use datafusion::physical_expr::expressions::Column;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
         use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-        use datafusion::physical_optimizer::sanity_checker::SanityCheckPlan;
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::physical_plan::sorts::sort::SortExec;
         use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
         use datafusion::physical_plan::union::UnionExec;
@@ -1376,8 +1461,7 @@ mod tests {
             Some(&ordering),
             "the published branch stays sorted"
         );
-        SanityCheckPlan::new()
-            .optimize(rewritten, &options)
+        check_plan_tree_sanity(&rewritten, &options.optimizer)
             .expect("the merge still receives sorted inputs");
     }
 
@@ -1385,8 +1469,8 @@ mod tests {
     ///
     /// Runs every rule from the boundary onward, as the planning session
     /// configures them, over a merge whose published branch is coalesced in
-    /// arrival order. The appended sanity check fails planning, where
-    /// `DataFusion`'s own check has already run.
+    /// arrival order, then the sanity check the physical planner runs on the
+    /// final plan. That check fails planning.
     ///
     /// # Panics
     /// Panics when a fixture cannot be built, the boundary is not installed,
@@ -1394,9 +1478,9 @@ mod tests {
     #[test]
     fn installed_chain_rejects_a_lost_ordering() {
         use datafusion::datasource::memory::MemorySourceConfig;
-        use datafusion::execution::session_state::SessionStateBuilder;
         use datafusion::physical_expr::expressions::Column;
         use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_optimizer::sanity_checker::check_plan_tree_sanity;
         use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
         use datafusion::physical_plan::sorts::sort::SortExec;
         use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
@@ -1433,31 +1517,26 @@ mod tests {
         let lost: Arc<dyn ExecutionPlan> = Arc::new(CoalescePartitionsExec::new(Arc::new(
             SortExec::new(ordering.clone(), published).with_preserve_partitioning(true),
         )));
-        let mut plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(SortPreservingMergeExec::new(
             ordering.clone(),
             UnionExec::try_new(vec![lost, Arc::new(SortExec::new(ordering.clone(), live))])
                 .expect("the union plans"),
         ));
 
-        let state =
-            LiveUnionBoundary::install(SessionStateBuilder::new().with_default_features()).build();
+        // Every Oracle session, interactive or analytical, starts from the template.
+        let state = crate::oracle::session::OracleSessionTemplate::shared()
+            .session(datafusion::execution::context::SessionConfig::new());
         let rules = state.physical_optimizers();
         let boundary = rules
             .iter()
             .position(|rule| rule.name() == "bifrost_live_union_boundary")
             .expect("the boundary is installed");
         let options = ConfigOptions::default();
-        let mut failure = None;
-        for rule in &rules[boundary..] {
-            match rule.optimize(plan, &options) {
-                Ok(next) => plan = next,
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-        let failure = failure.expect("the chain rejects the unordered merge input");
+        let failure = rules[boundary..]
+            .iter()
+            .try_fold(plan, |plan, rule| rule.optimize(plan, &options))
+            .and_then(|plan| check_plan_tree_sanity(&plan, &options.optimizer))
+            .expect_err("the chain rejects the unordered merge input");
         assert!(
             failure
                 .to_string()
@@ -1803,6 +1882,96 @@ mod tests {
                 .selected_by(&unrelated, &schema, FIXTURE_TIME_COLUMN)
                 .routes,
             routes.routes
+        );
+    }
+
+    /// A partition re-snapshots a dynamic threshold before each of its
+    /// routes: a `TopK` bound raised after the first route was dealt skips a
+    /// later route it excludes, and the next route's fragment carries it.
+    ///
+    /// # Panics
+    /// Panics when a fixture partition cannot be built, the threshold cannot
+    /// update, or a route is kept or skipped wrongly.
+    #[test]
+    fn later_routes_open_under_the_current_threshold() {
+        use super::super::exec::tests::FIXTURE_TIME_COLUMN;
+        use arrow::datatypes::TimeUnit;
+        use datafusion::physical_expr::expressions::{
+            BinaryExpr, Column, DynamicFilterPhysicalExpr, Literal,
+        };
+        use datafusion::scalar::ScalarValue;
+
+        const HOUR_MICROS: i64 = 3_600_000_000;
+        let first_hour = 1_787_493_600_000_000_i64;
+        let mut routes =
+            crate::oracle::exec::tests::one_live_route(wyrd_spec::DataTenantId::new_v7());
+        let mut later = routes.routes[0].clone();
+        later.time_partition = TimePartitionWire::new(
+            wyrd_spec::vala::api::TimeGranularityWire::Hour,
+            DateTime::from_timestamp_micros(first_hour + HOUR_MICROS).expect("instant"),
+        )
+        .expect("hour boundary");
+        routes.routes.push(later);
+        let zone: Option<Arc<str>> = Some("UTC".into());
+        let schema: SchemaRef = Arc::new(Schema::new(vec![Field::new(
+            FIXTURE_TIME_COLUMN,
+            DataType::Timestamp(TimeUnit::Microsecond, zone.clone()),
+            false,
+        )]));
+        let time: Arc<dyn PhysicalExpr> = Arc::new(Column::new(FIXTURE_TIME_COLUMN, 0));
+        let threshold = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&time)],
+            Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+        ));
+        let mut leaf = LiveScribeExec::new(
+            routes.clone(),
+            crate::catalog::TimeAxis::new(
+                FIXTURE_TIME_COLUMN,
+                crate::catalog::TimeGranularity::Hour,
+            ),
+            "f".repeat(64),
+            vec![FIXTURE_TIME_COLUMN.to_owned()],
+            Arc::clone(&schema),
+            1,
+        );
+        leaf.predicate = Some(Arc::clone(&threshold) as Arc<dyn PhysicalExpr>);
+
+        let (_, dealt) = leaf.resolved(0).expect("the open threshold resolves");
+        assert_eq!(
+            dealt, routes.routes,
+            "both routes are dealt to the partition"
+        );
+        assert!(
+            leaf.resolved_for(&dealt[0])
+                .expect("the first route resolves")
+                .is_some(),
+            "the first route opens under the open threshold"
+        );
+
+        threshold
+            .update(Arc::new(BinaryExpr::new(
+                time,
+                datafusion::logical_expr::Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::TimestampMicrosecond(
+                    Some(first_hour + HOUR_MICROS),
+                    zone,
+                ))),
+            )))
+            .expect("the threshold rises");
+        assert!(
+            leaf.resolved_for(&dealt[0])
+                .expect("the earlier route resolves")
+                .is_none(),
+            "the raised threshold skips the earlier hour"
+        );
+        let next = leaf
+            .resolved_for(&dealt[1])
+            .expect("the later route resolves")
+            .expect("the later hour still matches");
+        let shipped = format!("{:?}", next.predicate.expect("the snapshot ships"));
+        assert!(
+            shipped.contains(&(first_hour + HOUR_MICROS).to_string()),
+            "the later fragment carries the raised threshold: {shipped}"
         );
     }
 

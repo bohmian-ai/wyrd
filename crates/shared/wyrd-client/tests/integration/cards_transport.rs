@@ -215,6 +215,7 @@ async fn list_uses_typed_query_parameters_and_an_empty_get_body() {
             include_prerelease: false,
             limit: Some(20),
             cursor: Some("opaque-next".to_owned()),
+            order: None,
         })
         .await
         .expect("typed list succeeds");

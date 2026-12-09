@@ -181,8 +181,9 @@ lane instead; Bifrost-only pull requests run `verify:bifrost`.
 Performance is measured by opt-in benchmark experiments, never by a test lane,
 `gate`, or CI: `mise run benchmark:l1:<category>` and
 `mise run bench:l2:<engine>` for `bifrost`, `verification`, and `gateway`.
-`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: short
-smoke sweeps that check workflow and evidence integrity, never performance.
+`mise run test:benchmark:l1` is the harness lane for the L1 sweep path: one
+smoke-scale case per category must run VALID, keep its records, and clean up.
+It checks the workflow, never performance.
 `benchmarks/README.md` explains levels, verdicts, records, baselines, and
 how reviewed same-method references are qualified and promoted.
 
@@ -199,6 +200,21 @@ package it cannot place, takes `gate`, run as one job per `gate:*` shard, and
 the SDK platform jobs then run on macOS only because the shards cover Linux. Main pushes build only the affected
 release packages; releases build every package.
 `mise run check:ci-selection` pins every route.
+
+The selected `gate:typescript` and `gate:rust:journeys` lanes run in that
+order in one job on a RunsOn 8 CPU / 16 GiB x86_64 runner; every other job,
+including the image and SDK platform jobs, runs on GitHub-hosted runners. A
+complete gate is therefore seven parallel `ci` jobs, and nightly runs the same
+seven plus the isolated Postgres checks. Every job starts after selection with
+no warm-up job, restores one Rust cache (`test`, `clippy`, `napi`, a
+per-architecture `image-*`, or the RunsOn job's `journeys-typescript`), and lets
+Cargo build whatever is still missing. GitHub-hosted jobs use GitHub's cache
+and the RunsOn job uses RunsOn's S3 cache; equal keys on the two never share
+entries. One selected job per cache and backend saves it after success. Pull
+requests restore main's cache and save in their own scope; main updates the
+shared cache for future pull requests. CI
+sets no linker: Rust links with rustc's platform default, except the arm64
+image build, which `scripts/build.sh` links with lld.
 
 ### Checks and codegen
 
@@ -345,7 +361,8 @@ against this checklist:
   functions, exactly the six sanctioned test controls (`flush_bifrost`,
   `wait_for_baseline`, `make_binding_due`, `hold_publications`, and for
   contended process memory `occupy_hosted_memory` with
-  `wait_for_hosted_waiters`), and the server's credential
+  `wait_for_hosted_waiters`), the language hooks below, which back approved
+  journeys that no public API can drive, and the server's credential
   fixtures for principals that are not Service accounts. A Service or Agent
   runtime key comes from its family's Service account, created through the
   public `Principals` surface holding `workload`, and its client selects the
@@ -353,6 +370,25 @@ against this checklist:
   effect for a client built from the key after the assignment. No private or extension import,
   subprocess, raw HTTP, SQL against server tables, digest computation, YAML or
   JSON parsing of results, sleep, or polling loop.
+
+  Python and TypeScript (camelCase there: `projectUsage`,
+  `removeSettledExecutionRow`):
+  - `project_usage`: runs the usage projector, which otherwise runs every
+    minute, until every published summary is recorded, so a usage read
+    reports the rows just accepted.
+  - `remove_settled_execution_row`: deletes a settled execution's
+    scheduling row, standing in for terminal-state cleanup no production
+    owner performs yet, so inspection reads the execution from its retained
+    records alone.
+
+  TypeScript only:
+  - `backdateUsagePricing`: moves a tenant's pricing revision months
+    earlier, standing in for the months a revision waits before it applies.
+  - `withdrawPlatformPermission`: withdraws one platform resource from every
+    platform administrator's grant, so a live console session is refused
+    that capability on its next read.
+  - `bifrostReadDecisionCount`: counts a tenant's retained Bifrost read
+    decisions; a before/after pair measures the reads a page caused.
 - [ ] **Readable without repository archaeology.** The test body shows the
   user action and typed assertion directly. Support code uses domain names,
   stays close to the story, and does not force a reader through generic

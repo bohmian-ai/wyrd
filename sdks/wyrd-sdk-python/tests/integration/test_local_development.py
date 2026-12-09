@@ -1303,10 +1303,10 @@ def test_guided_manual_setup(language: str, tmp_path: Path) -> None:
     sql = (root / "examples/finance-release/stored-verdicts.sql").read_text()
     assert sql.splitlines()[-1] == prompt.split("```sql\n", 1)[1].split("```", 1)[0].strip()
     docs = root / "docs/src/content/docs/get-started"
-    quickstart = (docs / "quickstart.md").read_text()
+    quickstart = (docs / "quickstart.mdx").read_text()
     assert QUERY_VERDICTS in quickstart
     assert 'file="examples/finance-release/stored-verdicts.sql"' in quickstart
-    assert 'file="examples/setup-check/check.py"' in (docs / "setup.md").read_text()
+    assert 'file="examples/setup-check/check.py"' in (docs / "setup.mdx").read_text()
     with local_deployment() as (home, env), installed_local_cli(cli_path, home, env, ""):
         ran = subprocess.run(
             SETUP_CHECK_RUNNERS[language](root), cwd=reader, env=env, capture_output=True, text=True
@@ -1344,11 +1344,10 @@ def record_slow_requests(reader: Path, env: dict[str, str], runtime_key: str) ->
 
 DISPATCHES_RUNNERS = {
     "python": [sys.executable, "dispatches.py"],
-    # The Rust program reads no local file; it builds with the repository's toolchain.
+    # The Rust program reads no local file. test:local-dev:journey builds it before
+    # the test, so compiling it never delays the start past the recorded minute.
     "rust": [
-        *("mise", "-C", str(Path(__file__).resolve().parents[4]), "exec", "--"),
-        *("cargo", "run", "--locked", "-q", "-p", "wyrd-rust-examples"),
-        *("--bin", "failed_verification_dispatches"),
+        str(Path(__file__).resolve().parents[4] / "target/debug/failed_verification_dispatches")
     ],
     # Node resolves wyrd-ai and zod from the examples package beside the file.
     "typescript": [

@@ -126,6 +126,10 @@ pub enum StorageError {
         /// Safe diagnostic message.
         message: String,
     },
+    /// The object inventory had no reserved capacity for a mutation's
+    /// fact, so the mutation was refused before it ran; retryable.
+    #[error("object inventory capacity is full")]
+    InventoryFull,
     /// Platform-admin pool acquisition failed.
     #[error("platform admin pool failed")]
     AdminPool {
@@ -305,6 +309,7 @@ impl From<StorageError> for WyrdStorageError {
                 );
                 Self::BackendUnavailable { status: 503 }
             }
+            StorageError::InventoryFull => Self::BackendUnavailable { status: 503 },
             StorageError::Sql(error) => map_sql_error(error),
             StorageError::ConfigParse { var, source } => map_config_parse(var, &source),
             StorageError::InvalidUri(detail) => Self::InvalidUri { detail },

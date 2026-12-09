@@ -197,6 +197,15 @@ pub mod storage {
             remediation = "Inspect upload status; only pending uploads can be completed or aborted."
         )]
         UploadNotPending,
+        /// A standalone File deletion named a Card-owned upload.
+        #[error("upload belongs to a Card")]
+        #[wyrd_error(
+            code = "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+            status = 409,
+            title = "Card files are deleted with their Card",
+            remediation = "Delete the owning Card through its Card deletion operation; only standalone Files are deleted by upload id."
+        )]
+        UploadCardOwned,
         /// Backend encryption verification failed.
         #[error("encryption required but backend HEAD did not advertise SSE")]
         #[wyrd_error(
@@ -1000,6 +1009,20 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A new tenant member would exceed the tenant's member limit.
+    #[error("[WYRD_AUTH_409_MEMBER_LIMIT_REACHED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_AUTH_409_MEMBER_LIMIT_REACHED",
+        status = 409,
+        title = "Tenant member limit reached",
+        remediation = "Delete a member, or raise the tenant's member_limit through the tenant or platform policy route, then retry."
+    )]
+    MemberLimitReached {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// Tenant-admin get/delete targeted a row absent from the tenant.
     #[error("[WYRD_AUTH_404_ADMIN_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -1084,6 +1107,34 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A RUM application, batch, source artifact, or read range is malformed.
+    #[error("[WYRD_RUM_400_INVALID_REQUEST] {message}")]
+    #[wyrd_error(
+        code = "WYRD_RUM_400_INVALID_REQUEST",
+        status = 400,
+        title = "RUM request is invalid",
+        remediation = "Correct the field named in details.field; a batch must declare a release that is an exact version of the application's Service and one of its environments."
+    )]
+    RumInvalidRequest {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A RUM application, event, or source artifact does not exist in the tenant.
+    #[error("[WYRD_RUM_404_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_RUM_404_NOT_FOUND",
+        status = 404,
+        title = "RUM resource not found in tenant",
+        remediation = "List RUM applications or source artifacts to confirm the name exists in the current tenant."
+    )]
+    RumNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
     /// A named gateway credential or deployment does not exist in the tenant.
     #[error("[WYRD_GATEWAY_404_RESOURCE_NOT_FOUND] {message}")]
     #[wyrd_error(
@@ -1146,7 +1197,7 @@ pub enum WyrdError {
         code = "WYRD_GATEWAY_422_COST_UNBOUNDED",
         status = 422,
         title = "Gateway call cost cannot be bounded",
-        remediation = "A budget applies or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
+        remediation = "A rejecting budget covers the call or unknown cost is rejected, so the call needs active pricing for its model and a bounded request such as a maximum output token count."
     )]
     GatewayCostUnbounded {
         /// Human-readable error message.
@@ -1177,6 +1228,22 @@ pub enum WyrdError {
         remediation = "Wait for the next budget period, request a smaller bounded call, or ask a tenant administrator to raise the budget."
     )]
     GatewayBudgetExceeded {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// An exhausted tenant resource budget with an explicit `reject` refused
+    /// new covered work; `details.violations` lists every blocking budget as a
+    /// [`crate::tenant_policy::ResourceBudgetViolation`].
+    #[error("[WYRD_USAGE_429_BUDGET_EXCEEDED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        status = 429,
+        title = "Tenant resource budget exceeded",
+        remediation = "Wait for the ingress budget's next period, delete stored objects through their owners and wait for storage to be measured again, or ask an administrator to raise the budget named in details.violations."
+    )]
+    ResourceBudgetExceeded {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -1254,6 +1321,24 @@ pub enum WyrdError {
         remediation = "Retry with backoff. The credential is still valid; the server cannot confirm current grants until its database is reachable."
     )]
     AuthorizationUnavailable {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A platform telemetry source cannot answer now: the metrics backend
+    /// failed, timed out, or answered outside its bounds, the diagnostic trace
+    /// store is unavailable, or this replica's bounded concurrent reads are
+    /// all in use. `details.source` names `metrics` or `traces`. Never carries
+    /// the backend's address, credentials, or raw error.
+    #[error("[WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE] {message}")]
+    #[wyrd_error(
+        code = "WYRD_SERVER_503_PLATFORM_TELEMETRY_UNAVAILABLE",
+        status = 503,
+        title = "Platform telemetry unavailable",
+        remediation = "Retry with backoff. Check the named source's health on the telemetry status route; the other source keeps answering independently."
+    )]
+    PlatformTelemetryUnavailable {
         /// Human-readable error message.
         message: String,
         /// Structured detail payload.
@@ -4299,6 +4384,76 @@ pub enum WyrdError {
         /// Structured detail payload.
         details: serde_json::Value,
     },
+    /// A saved analytics asset or revision does not exist, or the caller may not read its definition.
+    #[error("[WYRD_ANALYTICS_404_ASSET_NOT_FOUND] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_404_ASSET_NOT_FOUND",
+        status = 404,
+        title = "Analytics asset not found",
+        remediation = "Check the asset id and revision; ask its maintainer or a tenant asset manager to share it if it should be visible."
+    )]
+    AnalyticsAssetNotFound {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A save named a base revision that is no longer the asset's current revision.
+    #[error("[WYRD_ANALYTICS_409_REVISION_CONFLICT] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_REVISION_CONFLICT",
+        status = 409,
+        title = "Analytics asset revision conflict",
+        remediation = "Nothing was saved. Read details.current_revision, merge your draft onto it, then save again with that base_revision, or save your draft as a copy."
+    )]
+    AnalyticsRevisionConflict {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// A saved query, chart, or dashboard definition is structurally invalid; nothing was executed or saved.
+    #[error("[WYRD_ANALYTICS_400_INVALID_DEFINITION] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_400_INVALID_DEFINITION",
+        status = 400,
+        title = "Invalid analytics definition",
+        remediation = "Fix the field named in details.field so the definition matches the published analytics schema, then retry."
+    )]
+    AnalyticsInvalidDefinition {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// Sharing or placing an asset would expose a referenced asset the recipient cannot read.
+    #[error("[WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_PRIVATE_DEPENDENCY",
+        status = 409,
+        title = "Analytics asset has a private dependency",
+        remediation = "Share each asset in details.dependencies with the same recipient first, or retry with include_dependencies when you manage them; nothing was granted."
+    )]
+    AnalyticsPrivateDependency {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
+    /// An archived asset cannot be newly placed, referenced, or edited.
+    #[error("[WYRD_ANALYTICS_409_ASSET_ARCHIVED] {message}")]
+    #[wyrd_error(
+        code = "WYRD_ANALYTICS_409_ASSET_ARCHIVED",
+        status = 409,
+        title = "Analytics asset is archived",
+        remediation = "Existing references keep working. Copy the archived revision to a new asset and reference the copy instead."
+    )]
+    AnalyticsAssetArchived {
+        /// Human-readable error message.
+        message: String,
+        /// Structured detail payload.
+        details: serde_json::Value,
+    },
 }
 
 impl WyrdError {
@@ -4384,6 +4539,7 @@ impl WyrdError {
             | Self::DelegationDepthExceededVerify { message, details }
             | Self::PrincipalNotFound { message, details }
             | Self::AdminConflict { message, details }
+            | Self::MemberLimitReached { message, details }
             | Self::AdminNotFound { message, details }
             | Self::HumanConnectionRequired { message, details }
             | Self::ConnectionConflict { message, details }
@@ -4391,17 +4547,21 @@ impl WyrdError {
             | Self::UnsupportedClientAuth { message, details }
             | Self::GatewayInvalidConfiguration { message, details }
             | Self::GatewayResourceNotFound { message, details }
+            | Self::RumInvalidRequest { message, details }
+            | Self::RumNotFound { message, details }
             | Self::GatewayResourceConflict { message, details }
             | Self::GatewayInvalidRequest { message, details }
             | Self::GatewayModelUnavailable { message, details }
             | Self::GatewayCostUnbounded { message, details }
             | Self::GatewayLimitExceeded { message, details }
             | Self::GatewayBudgetExceeded { message, details }
+            | Self::ResourceBudgetExceeded { message, details }
             | Self::GatewayCaptureStagingFull { message, details }
             | Self::GatewayUpstreamUnavailable { message, details }
             | Self::GatewayDeadlineExceeded { message, details }
             | Self::AuthVerifyUnavailable { message, details }
             | Self::AuthorizationUnavailable { message, details }
+            | Self::PlatformTelemetryUnavailable { message, details }
             | Self::DiscoveryUnavailable { message, details }
             | Self::MissingRequiredField { message, details }
             | Self::PermissionUnauthenticated { message, details }
@@ -4609,7 +4769,12 @@ impl WyrdError {
             | Self::ClientRowDeserialization { message, details }
             | Self::ClientQueueFull { message, details }
             | Self::ClientTransportDown { message, details }
-            | Self::ClientFlushTimeout { message, details } => {
+            | Self::ClientFlushTimeout { message, details }
+            | Self::AnalyticsAssetNotFound { message, details }
+            | Self::AnalyticsRevisionConflict { message, details }
+            | Self::AnalyticsInvalidDefinition { message, details }
+            | Self::AnalyticsPrivateDependency { message, details }
+            | Self::AnalyticsAssetArchived { message, details } => {
                 (Cow::Borrowed(message.as_str()), details.clone())
             }
             Self::Storage { error } => (
@@ -5432,6 +5597,10 @@ mod tests {
                 message: "authorization state unavailable".to_owned(),
                 details: serde_json::json!({}),
             },
+            WyrdError::PlatformTelemetryUnavailable {
+                message: "metrics backend unavailable".to_owned(),
+                details: serde_json::json!({ "source": "metrics" }),
+            },
             WyrdError::DiscoveryUnavailable {
                 message: "oidc discovery unavailable".to_owned(),
                 details: serde_json::json!({}),
@@ -5775,6 +5944,11 @@ mod error_storage_tests {
                     "Cannot complete or abort a terminal upload",
                 ),
                 (
+                    "WYRD_STORAGE_409_UPLOAD_CARD_OWNED",
+                    409,
+                    "Card files are deleted with their Card",
+                ),
+                (
                     "WYRD_STORAGE_409_ENCRYPTION_MISSING",
                     409,
                     "Server-side encryption verification failed",
@@ -5879,6 +6053,7 @@ mod error_storage_tests {
             },
             WyrdStorageError::UploadNotFound,
             WyrdStorageError::UploadNotPending,
+            WyrdStorageError::UploadCardOwned,
             WyrdStorageError::EncryptionMissing,
             WyrdStorageError::PreconditionFailed,
             WyrdStorageError::RangeNotSatisfiable,

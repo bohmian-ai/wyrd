@@ -21,7 +21,6 @@ use arrow::ipc::writer::StreamWriter;
 use arrow::json::writer::{JsonArray, WriterBuilder};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Datelike as _, Utc};
-use parquet::file::reader::{FileReader, SerializedFileReader};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -29,6 +28,7 @@ use vala_bifrost_redux::catalog::{TableRef, TableUid};
 use vala_bifrost_redux::contracts::{FrameAdmission, Scribe, ScribeError, ScribeIngressFrame};
 use vala_bifrost_redux::oracle::AuthorizedQueryContext;
 use vala_bifrost_redux::scribe::ScribeImpl;
+use vala_bifrost_redux::vortex::{SealedRun, VORTEX_EXTENSION};
 use wyrd_client::bifrost::TableConfig;
 use wyrd_client::{Bifrost, Principals};
 use wyrd_queue::variant::{EncodedVariant, WyrdJsonEncoderFactory};
@@ -861,12 +861,12 @@ impl<'a> ResultLayoutJourney<'a> {
     /// result table's own layout, in every published file of the two tables.
     ///
     /// Files are found under the cluster's storage root and classified by a
-    /// column, by leaf name or dotted path, only their table carries; each
-    /// table must have at least one.
+    /// top-level column only their table carries; each table must have at least
+    /// one.
     ///
     /// # Errors
-    /// Returns a filesystem or Parquet error, or names the first table with
-    /// no file or the first column chunk without a Bloom filter.
+    /// Returns a filesystem or Vortex error, or names the first table with
+    /// no file or the first declared column without a Bloom filter.
     fn assert_blooms(&self) -> Result<(), ServerJourneyError> {
         use vala_bifrost_redux::tables::DomainTable;
         use vala_bifrost_redux::tables::verification::{ExecutionOutputsTable, ResultsTable};
@@ -879,7 +879,7 @@ impl<'a> ResultLayoutJourney<'a> {
             ),
             (
                 "bifrost.verification.execution_outputs",
-                "output.metadata",
+                "output",
                 ExecutionOutputsTable::physical_layout().bloom_columns,
             ),
         ];
@@ -894,44 +894,36 @@ impl<'a> ResultLayoutJourney<'a> {
                 }
                 if path
                     .extension()
-                    .is_none_or(|extension| extension != "parquet")
+                    .is_none_or(|extension| extension != VORTEX_EXTENSION)
                 {
                     continue;
                 }
-                let reader = SerializedFileReader::new(std::fs::File::open(&path)?)?;
-                let metadata = reader.metadata();
-                let columns = metadata.file_metadata().schema_descr().columns().to_vec();
-                let has = |name: &str| {
-                    columns
-                        .iter()
-                        .any(|column| column.name() == name || column.path().string() == name)
-                };
+                let run = SealedRun::open_recovered(&path)?;
+                let schema = run.seal().schema();
+                let has = |name: &str| schema.field_with_name(name).is_ok();
                 let Some(index) = tables.iter().position(|(_, marker, _)| has(marker)) else {
                     continue;
                 };
                 found[index] += 1;
                 let (table, _, declared) = &tables[index];
-                for group in metadata.row_groups() {
-                    for name in declared {
-                        let chunk = group
-                            .columns()
-                            .iter()
-                            .find(|chunk| chunk.column_descr().name() == *name)
-                            .ok_or_else(|| format!("{table} file lacks column {name}"))?;
-                        if chunk.bloom_filter_offset().is_none() {
-                            return Err(format!(
-                                "{table} file {} has no Bloom filter on {name}",
-                                path.display()
-                            )
-                            .into());
-                        }
+                let blooms = vala_bifrost_redux::vortex::evidence::bloom_columns(run.footer());
+                for name in declared {
+                    schema
+                        .field_with_name(name)
+                        .map_err(|_| format!("{table} file lacks column {name}"))?;
+                    if !blooms.contains(name.as_str()) {
+                        return Err(format!(
+                            "{table} file {} has no Bloom filter on {name}",
+                            path.display()
+                        )
+                        .into());
                     }
                 }
             }
         }
         for ((table, _, _), count) in tables.iter().zip(found) {
             if count == 0 {
-                return Err(format!("no published Parquet file found for {table}").into());
+                return Err(format!("no published Vortex file found for {table}").into());
             }
         }
         Ok(())
@@ -1001,6 +993,8 @@ async fn query_texts(
             params: Vec::new(),
             sql,
             deadline_ms: Some(30_000),
+            profile: false,
+            row_limit: None,
         },
         |batch| {
             batches.push(batch);
@@ -1034,6 +1028,8 @@ async fn query_rows(
         params: Vec::new(),
         sql,
         deadline_ms: Some(30_000),
+        profile: false,
+        row_limit: None,
     })
     .await?;
     Ok(outcome.rows)
@@ -1171,14 +1167,16 @@ async fn typed_builtin_payloads_are_queryable() -> Result<(), ServerJourneyError
 
 /// Every built-in and a dynamic table share one attribution envelope.
 ///
-/// Each of the ten freshly provisioned built-ins describes, through the
-/// public HTTP route, exactly `subject_card_uid` then `run_id` as writer
-/// correlation inputs, its declared ledger layout as the resolved layout, and
-/// the six shared dimensions once each as nullable text, with no managed or
+/// Each freshly provisioned built-in describes, through the public HTTP
+/// route, exactly `subject_card_uid` then `run_id` as writer correlation
+/// inputs, its declared ledger layout as the resolved layout, and the six
+/// shared dimensions once each as nullable text, except
+/// `bifrost.system.usage_hourly`, which declares none, with no managed or
 /// retired `card_uid`/`owner_card_uid` name among its own fields. A dynamic
 /// table describes its two declared fields and the same correlation inputs,
-/// and no shared dimension. All eleven tables plan a read of the seven managed
-/// columns, and the dynamic table refuses a read of a shared dimension.
+/// and no shared dimension. Every table but the System-only
+/// `bifrost.system.query_profiles` plans a read of the managed columns, and
+/// the dynamic table refuses a read of a shared dimension.
 /// Rows written by three producers carry their own origin: a verification
 /// result names its binding owner as workload and its subject Card, written
 /// by the tenant SYSTEM principal; a gateway call stores its own request as
@@ -1248,6 +1246,11 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
             &description.physical_layout,
             &(table.physical_layout)(),
         )?;
+        let dimensions = if fqn == "bifrost.system.usage_hourly" {
+            Vec::new()
+        } else {
+            vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)]
+        };
         for dimension in SHARED_DIMENSIONS {
             let declared: Vec<_> = description
                 .user_fields
@@ -1255,11 +1258,7 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
                 .filter(|field| field.name == dimension)
                 .map(|field| (field.data_type.clone(), field.nullable))
                 .collect();
-            expect_eq(
-                &format!("{fqn} {dimension}"),
-                &declared,
-                &vec![(wyrd_spec::vala::api::DataTypeSpec::Utf8, true)],
-            )?;
+            expect_eq(&format!("{fqn} {dimension}"), &declared, &dimensions)?;
         }
         if let Some(field) = description.user_fields.iter().find(|field| {
             is_managed_column(&field.name) || ["card_uid", "owner_card_uid"].contains(&&*field.name)
@@ -1292,7 +1291,12 @@ async fn system_and_dynamic_tables_share_attribution() -> Result<(), ServerJourn
         .map(|column| column.field.name)
         .collect::<Vec<_>>()
         .join(", ");
-    for fqn in &fqns {
+    // Oracle refuses a direct query of executed query profiles to all but the
+    // System principal, so that table's envelope is only described.
+    for fqn in fqns
+        .iter()
+        .filter(|fqn| *fqn != "bifrost.system.query_profiles")
+    {
         journey
             .rows(format!("SELECT {managed} FROM {fqn} LIMIT 1"))
             .await
@@ -2868,6 +2872,8 @@ async fn query_json(
                 sql,
                 params: Vec::new(),
                 deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
             },
             |batch| {
                 batches.push(batch);
@@ -3536,6 +3542,8 @@ impl StatusJourney {
                 params: Vec::new(),
                 sql,
                 deadline_ms: Some(30_000),
+                profile: false,
+                row_limit: None,
             })
             .await?;
         let mut rows = Vec::new();
@@ -5245,7 +5253,7 @@ async fn listener_loss_disables_cache_before_reconnect() -> Result<(), ServerJou
     let listeners: Vec<i32> = sqlx::query_scalar(
         "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND query = $1",
     )
-    .bind(format!("LISTEN \"{CHANNEL}\""))
+    .bind(format!("LISTEN \"{CHANNEL}\";"))
     .fetch_all(&superuser)
     .await?;
     expect_eq("listener backends", &listeners.len(), &1)?;
@@ -7021,13 +7029,16 @@ struct StoredBlooms {
 }
 
 impl StoredBlooms {
-    /// Walk `root` and total the Bloom filters of every Parquet file, apart
-    /// for the audit log, whose writes follow reads rather than the writers.
+    /// Walk `root` and total the Bloom filters of the [`EXPLORED`] tables'
+    /// Vortex files, apart for the audit log, whose writes follow reads
+    /// rather than the writers. Every other table is skipped: background
+    /// owners such as the usage projector publish their own tables, with
+    /// their own Bloom declarations, while a round is measured.
     ///
     /// Returns the eight writer tables' total, then the audit log's.
     ///
     /// # Errors
-    /// Returns a filesystem or Parquet footer error.
+    /// Returns a filesystem or Vortex footer error.
     fn read(root: &std::path::Path) -> Result<(Self, Self), ServerJourneyError> {
         let (mut tables, mut audit) = (Self::default(), Self::default());
         let mut pending = vec![root.to_path_buf()];
@@ -7038,35 +7049,34 @@ impl StoredBlooms {
                     pending.push(path);
                     continue;
                 }
+                let shown = path.to_string_lossy();
                 if path
                     .extension()
-                    .is_none_or(|extension| extension != "parquet")
+                    .is_none_or(|extension| extension != VORTEX_EXTENSION)
+                    || !EXPLORED.iter().any(|explored| {
+                        let table = explored.table.trim_start_matches("bifrost.");
+                        shown.contains(&format!("/{}/", table.replace('.', "/")))
+                    })
                 {
                     continue;
                 }
-                let file = std::fs::File::open(&path)?;
-                let length = file.metadata()?.len();
-                let reader = SerializedFileReader::new(file)?;
-                let metadata = reader.metadata();
-                let stored = if metadata
-                    .file_metadata()
-                    .schema_descr()
-                    .columns()
-                    .iter()
-                    .any(|column| column.name() == "sub_principal_kind")
+                let length = std::fs::metadata(&path)?.len();
+                let run = SealedRun::open_recovered(&path)?;
+                let stored = if run
+                    .seal()
+                    .schema()
+                    .field_with_name("sub_principal_kind")
+                    .is_ok()
                 {
                     &mut audit
                 } else {
                     &mut tables
                 };
                 stored.file_bytes += length;
-                let bytes: i64 = metadata
-                    .row_groups()
-                    .iter()
-                    .flat_map(parquet::file::metadata::RowGroupMetaData::columns)
-                    .filter_map(parquet::file::metadata::ColumnChunkMetaData::bloom_filter_length)
-                    .map(i64::from)
-                    .sum();
+                let bytes = i64::try_from(vala_bifrost_redux::vortex::evidence::bloom_bytes(
+                    run.footer(),
+                ))
+                .unwrap_or(i64::MAX);
                 stored.filter_bytes += bytes;
                 if bytes > 0 {
                     stored.filtered += 1;
@@ -7760,7 +7770,9 @@ async fn exploration_filters_keep_exact_populations() -> Result<(), ServerJourne
     let partial = declared("with half the default blooms").await?;
     relayout(|_| 0).await?;
     let empty = declared("without blooms").await?;
-    if full.0.bare != 0
+    if full.0.filtered == 0
+        || full.0.bare != 0
+        || partial.0.filtered == 0
         || partial.0.bare != 0
         || partial.0.filter_bytes >= full.0.filter_bytes
         || empty.0.filtered != 0
@@ -8249,6 +8261,172 @@ async fn group_lookup_preserves_source_occurrences() -> Result<(), ServerJourney
         }
     }
     cluster.shutdown().await?;
+    Ok(())
+}
+
+/// Reading one execution costs the same PostgreSQL work whatever its session
+/// holds (REQ-034).
+///
+/// The Verify execution page reads a session execution through
+/// `GET /v1/verification/executions/{id}` once per selection, then pages its
+/// recorded members through one analytical read. The `support` Service
+/// enqueues one conversation of one turn and another of fifty; the
+/// production runtime judges the turns and hands each group off once. Read
+/// inside one caller span, the one-member execution is read twice and the
+/// fifty-member execution once: each lists exactly its own turns, and the
+/// later reads run no PostgreSQL statement the first did not, nor more of
+/// them, so the endpoint's own SQL never grows with the session's members.
+///
+/// # Errors
+/// Returns cluster, declaration, credential, route, runtime, or decoding
+/// errors.
+///
+/// # Panics
+/// Panics when a read fails, lists other members, or a later read runs a
+/// PostgreSQL statement the first did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the serialized Postgres-backed journey lane"]
+async fn an_execution_read_runs_the_same_postgres_statements_at_one_and_fifty_members()
+-> Result<(), ServerJourneyError> {
+    use tracing::Instrument as _;
+    use wyrd_client::verify::Execution;
+    use wyrd_spec::verification::execution::VerificationExecutionState;
+
+    let statements = wyrd_testing::StatementCapture::installed(&["ui.execution"]);
+    let started = Box::pin(WyrdTestServer::start_bound()).await?;
+    let server = &started;
+    let tenant = server.data_tenant_id();
+    for table in ["execution_inputs", "results"] {
+        server
+            .ensure_builtin_table_for_test(tenant, "verification", table)
+            .await?;
+    }
+    let seed = VerificationFixture::provision(server.state(), tenant).await?;
+    let bootstrap = server
+        .bootstrap_service("members-admin", &["admin"])
+        .await?;
+    let admin = native_client(
+        server,
+        bootstrap
+            .api_key()
+            .ok_or("the admin has an API key")?
+            .expose_secret(),
+    )?;
+    let receipt = Box::pin(
+        wyrd_client::cards::Cards::connect_with(&admin)
+            .await?
+            .declare_from_path(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../../fixtures/cards/verify_in_real_time/support.yaml"
+            )),
+    )
+    .await?;
+    let uid = |name: &str| {
+        receipt
+            .outcomes
+            .iter()
+            .find(|outcome| outcome.card_ref.name.as_str() == name)
+            .and_then(|outcome| outcome.card_ref.uid.clone())
+            .ok_or(format!("the receipt names {name}"))
+    };
+    let (agent, turn_check) = (uid("assistant-agent")?, uid("turn-check")?);
+    let root = receipt.root.uid.clone().ok_or("the Service has a UID")?;
+    let machine = server
+        .credential_registered_service(&receipt.root, &["editor"])
+        .await?;
+    let token = server
+        .exchange_api_key_for_workload(
+            machine.api_key().ok_or("the Service has an API key")?,
+            &root,
+        )
+        .await?;
+    let service = native_client(server, &token)?;
+    let mut turns: BTreeMap<&str, Vec<ExecutionId>> = BTreeMap::new();
+    for (group, count) in [("one", 1), ("fifty", 50)] {
+        for _ in 0..count {
+            let accepted: Value = service
+                .request_json(
+                    reqwest::Method::POST,
+                    "/v1/verification/enqueue",
+                    Some(&json!({
+                        "verifier_card_uid": turn_check,
+                        "card_uid": agent,
+                        "group_id": group,
+                        "inputs": {"turn": {"kind": "json", "value": {"answer": "a"}}},
+                    })),
+                )
+                .await?;
+            turns
+                .entry(group)
+                .or_default()
+                .push(await_queued(&seed, &accepted).await?);
+        }
+    }
+    settle_all(server, &seed, 51 + 2).await?;
+    let mut sessions = BTreeMap::new();
+    for execution in seed.executions().await? {
+        let state = Execution::connect_with(execution, &admin)
+            .await?
+            .status()
+            .await?;
+        if let (Some(group), Some(_)) = (state.group_id, state.group) {
+            sessions.insert(group.to_string(), execution);
+        }
+    }
+
+    let reader = server.bootstrap_user("members-reader", &["admin"]).await?;
+    let jwt = reader.jwt().ok_or("a user carries a token")?.to_owned();
+    let mut costs = Vec::new();
+    for group in ["one", "one", "fifty"] {
+        let execution = sessions
+            .get(group)
+            .ok_or(format!("the {group} session ran: {sessions:?}"))?;
+        let read = async {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(format!("/v1/verification/executions/{execution}"))
+                .body(axum::body::Body::empty())?;
+            let response = server.oneshot_authenticated(&jwt, request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 << 20).await?;
+            assert_eq!(status, axum::http::StatusCode::OK, "{bytes:?}");
+            Ok::<_, ServerJourneyError>(bytes)
+        };
+        statements.take();
+        let bytes = read.instrument(tracing::info_span!("ui.execution")).await?;
+        let executed = statements
+            .take()
+            .into_iter()
+            .map(|(_, sql)| sql)
+            .collect::<Vec<_>>();
+        let state: VerificationExecutionState = serde_json::from_slice(&bytes)?;
+        let listed: Vec<Vec<ExecutionId>> = state
+            .group
+            .ok_or("a session execution names its members")?
+            .sources
+            .into_values()
+            .map(|source| source.execution_ids)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![turns[group].clone(), turns[group].clone()],
+            "{group} lists exactly its own turns under both slots"
+        );
+        costs.push(executed);
+    }
+    assert!(!costs[0].is_empty(), "the first read loads its execution");
+    for cost in &costs[1..] {
+        assert!(
+            cost.len() <= costs[0].len() && cost.iter().all(|sql| costs[0].contains(sql)),
+            "the member count adds no PostgreSQL work: {costs:#?}"
+        );
+    }
+    assert_eq!(
+        costs[2].len(),
+        costs[1].len(),
+        "fifty members cost what one does: {costs:#?}"
+    );
+    started.shutdown().await?;
     Ok(())
 }
 

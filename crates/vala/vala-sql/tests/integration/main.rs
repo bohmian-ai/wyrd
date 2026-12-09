@@ -15,3 +15,5 @@ mod pg_oracle_membership;
 mod pg_schema_usage;
 mod pg_scribe_batch_commits;
 mod pg_stream_identity;
+mod pg_table_expiration;
+mod pg_usage_custody;

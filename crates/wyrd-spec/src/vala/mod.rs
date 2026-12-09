@@ -21,6 +21,7 @@ pub mod audit_detail;
 pub mod drift;
 /// Public Bifrost error catalog for HTTP, MCP, and Python SDK boundaries.
 pub mod error;
+pub mod expiration;
 pub mod ids;
 /// Log observation records (faithful OTel LogRecord).
 pub mod logs;
@@ -31,6 +32,7 @@ pub mod metrics;
 /// Observation forward contract — envelope, closed kind taxonomy, and record
 /// descriptor for the Vala ingest surface.
 pub mod observation;
+pub mod query_profile;
 pub mod trace;
 
 pub use audit_detail::{
@@ -43,5 +45,5 @@ pub use error::{BifrostError, PhysicalLayoutField, PhysicalLayoutViolation, Tabl
 pub use managed_columns::{
     ACT_PRINCIPAL_ID, DEPLOYMENT_ENVIRONMENT, RUN_ID, SERVICE_NAME, SERVICE_VERSION,
     SUB_PRINCIPAL_ID, SUBJECT_CARD_UID, SUBJECT_KIND, SUBJECT_NAME, SUBJECT_VERSION,
-    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID,
+    WORKLOAD_CARD_UID, WYRD_INGESTED_AT, WYRD_REQUEST_ID, WYRD_ROW_ID,
 };

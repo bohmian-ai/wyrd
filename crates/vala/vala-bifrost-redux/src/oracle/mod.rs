@@ -15,8 +15,11 @@ use std::time::{Duration, Instant};
 use arrow::datatypes::{Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Utc};
+#[cfg(test)]
 use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
-use datafusion::common::{ScalarValue, TableReference};
+use datafusion::common::ScalarValue;
+#[cfg(test)]
+use datafusion::common::TableReference;
 use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::SessionContext;
@@ -83,6 +86,7 @@ mod participant_cut;
 pub mod peer;
 pub mod planner;
 mod profile;
+pub use profile::QueryProfileRecorder;
 mod query_stream;
 mod running;
 pub(crate) mod spill;
@@ -110,6 +114,8 @@ pub fn query_lifecycle_observer_for_test() -> std::sync::Arc<query_stream::Query
 pub(crate) mod session;
 mod tail_discovery;
 pub mod telemetry;
+pub(crate) mod vortex_engine;
+pub(crate) mod vortex_scan;
 
 use telemetry::{
     OracleAdmissionOutcome, OracleAdmissionReason, OracleCancellationReason, query_class_label,
@@ -191,6 +197,16 @@ pub struct AuthorizedQueryContext {
     /// when absent, so forwarded peers record the same actor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executed_by: Option<wyrd_spec::auth::PrincipalId>,
+    /// The Service population every scan is restricted to, when the
+    /// read is Service-scoped.
+    ///
+    /// Restriction only: it narrows rows the principal may already read and
+    /// never widens table authority. The server resolves it from the
+    /// Service Card the caller may read; the signed forwarding envelope
+    /// carries it, so forwarded leaders restrict the same scans. Omitted from
+    /// the wire when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub population: Option<Box<wyrd_spec::analytics::ResolvedPopulation>>,
 }
 
 /// The subject a server-owned read is performed for; see
@@ -242,6 +258,7 @@ impl AuthorizedQueryContext {
             delegation_chain: Vec::new(),
             served_subject: None,
             executed_by: None,
+            population: None,
         })
     }
 
@@ -273,6 +290,18 @@ impl AuthorizedQueryContext {
     #[must_use]
     pub const fn executed_by(mut self, actor: Option<wyrd_spec::auth::PrincipalId>) -> Self {
         self.executed_by = actor;
+        self
+    }
+
+    /// Restricts every scan of this read to `population`, when present.
+    ///
+    /// See [`Self::population`].
+    #[must_use]
+    pub fn scoped_to(
+        mut self,
+        population: Option<wyrd_spec::analytics::ResolvedPopulation>,
+    ) -> Self {
+        self.population = population.map(Box::new);
         self
     }
 }
@@ -782,18 +811,7 @@ fn query_audit_event(
         operation.to_owned(),
         "bifrost.query".to_owned(),
         None,
-        context.served_subject.map_or_else(
-            || {
-                let verified = wyrd_runtime::delegated_attribution(
-                    &context.principal,
-                    &context.delegation_chain,
-                );
-                context
-                    .executed_by
-                    .map_or(verified, |actor| verified.executed_by(actor))
-            },
-            |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
-        ),
+        query_attribution(context),
         context
             .served_subject
             .map_or_else(|| context.principal.kind.tag(), |served| served.kind),
@@ -802,6 +820,22 @@ fn query_audit_event(
     )
     .with_credential_id(context.principal.credential_id)
     .with_detail(detail)
+}
+
+/// The subject and actor one query ran as: a served subject on behalf of
+/// the authenticated principal, otherwise the verified delegation chain,
+/// with the SYSTEM executor as actor when Wyrd performs the work.
+fn query_attribution(context: &AuthorizedQueryContext) -> wyrd_spec::auth::Attribution {
+    context.served_subject.map_or_else(
+        || {
+            let verified =
+                wyrd_runtime::delegated_attribution(&context.principal, &context.delegation_chain);
+            context
+                .executed_by
+                .map_or(verified, |actor| verified.executed_by(actor))
+        },
+        |served| wyrd_spec::auth::Attribution::new(served.id, context.principal.id),
+    )
 }
 
 /// Locked T1 projection of one immutable local Oracle read decision.
@@ -899,6 +933,8 @@ pub struct OracleBuildConfig {
     pub memory: OracleMemoryResources,
     /// Read/security audit collaborator.
     pub audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder for every requested execution profile.
+    pub profiles: QueryProfileRecorder,
     /// Reservation owner this node's Analytical graphs charge against.
     ///
     /// One registry per node, shared with the peer worker that holds each
@@ -1074,7 +1110,7 @@ struct CutExecution {
 /// retains a replaced snapshot for at least the maximum query deadline.
 pub struct PlannedSqlCut {
     /// The request's validated statement, planned afresh by every build.
-    statement: DfStatement,
+    statement: Arc<DfStatement>,
     /// Exact immutable table cuts.
     cuts: Vec<PinnedSealedTable>,
     /// Fraction of pinned sealed bytes in the local hot tier.
@@ -1186,6 +1222,12 @@ pub struct Oracle {
     fail_next_analytical_plan: std::sync::atomic::AtomicBool,
     /// Mandatory immutable read/security audit collaborator.
     audit: Arc<dyn OracleAudit>,
+    /// Query-history recorder every requested profile finishes through.
+    profiles: QueryProfileRecorder,
+    /// One-shot loss of the next profile recording, as an outbox loss
+    /// would lose it.
+    #[cfg(feature = "test-support")]
+    lose_next_profile_recording: Arc<std::sync::atomic::AtomicBool>,
     /// Optional distributed fragment owner assembled from server capabilities.
     fragment_dispatcher: Option<Arc<dispatcher::FragmentDispatcher>>,
     /// Distributed Analytical execution owners.
@@ -1459,6 +1501,14 @@ impl Oracle {
         }
     }
 
+    /// Loses the next requested profile's history recording while the query
+    /// and its terminal profile complete unchanged.
+    #[cfg(feature = "test-support")]
+    pub fn lose_next_profile_recording_for_test(&self) {
+        self.lose_next_profile_recording
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Arms one refusal of the pinned distributed physical build.
     ///
     /// The refusal is checked immediately before the second
@@ -1487,7 +1537,10 @@ impl Oracle {
     /// Returns [`BifrostError::Internal`] when the configured SQL floor is zero.
     pub fn new(config: OracleBuildConfig) -> Result<Self, BifrostError> {
         validate_oracle_config(config.config)?;
-        let planner = OraclePlanner::new(config.config);
+        #[cfg(feature = "test-support")]
+        let lose_next_profile_recording = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let planner = OraclePlanner::new(config.config)
+            .with_metadata_resources(config.memory.resources.metadata());
         OracleTelemetry::register();
         telemetry::install_query_span_propagation();
         let cluster = Arc::clone(&config.cluster);
@@ -1539,6 +1592,20 @@ impl Oracle {
             #[cfg(feature = "test-support")]
             fail_next_analytical_plan: std::sync::atomic::AtomicBool::new(false),
             audit: config.audit,
+            #[cfg(feature = "test-support")]
+            profiles: {
+                let recorder = config.profiles;
+                let lose = Arc::clone(&lose_next_profile_recording);
+                Arc::new(move |tenant, attribution, profile| {
+                    if !lose.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        recorder(tenant, attribution, profile);
+                    }
+                })
+            },
+            #[cfg(not(feature = "test-support"))]
+            profiles: config.profiles,
+            #[cfg(feature = "test-support")]
+            lose_next_profile_recording,
             fragment_dispatcher,
             analytical,
             shutdown,
@@ -1666,7 +1733,7 @@ impl Oracle {
         absolute_deadline_ms: i64,
     ) -> Result<OracleQueryStream, BifrostError> {
         let (roster, planned) = self
-            .prepare_query_attempt(&context, parsed, absolute_deadline_ms)
+            .prepare_query_attempt(&context, parsed, absolute_deadline_ms, request.profile)
             .await?;
         self.run_sql_query(context, request, roster, planned).await
     }
@@ -1738,7 +1805,7 @@ impl Oracle {
         let deadline_ms = self.capture_query_deadline(&request)?;
         let (request, parsed) = self.parse_query(&context, request, deadline_ms).await?;
         let (roster, prepared) = self
-            .prepare_query_attempt(&context, parsed, deadline_ms)
+            .prepare_query_attempt(&context, parsed, deadline_ms, request.profile)
             .await?;
         let deadline = instant_deadline(roster.deadline())?;
         let ClassifiedAttempt {
@@ -1815,6 +1882,9 @@ impl Oracle {
     /// class exists yet: the roster is finalized into a signed participant cut
     /// only once the physical root has been built.
     ///
+    /// The attempt's profile keeps a per-node snapshot of its executed root
+    /// only when `profiled`, the request's explicit opt-in.
+    ///
     /// # Errors
     ///
     /// Returns the same stable validation, readiness, catalog, membership, and
@@ -1822,8 +1892,11 @@ impl Oracle {
     async fn prepare_query_attempt(
         &self,
         context: &AuthorizedQueryContext,
-        ParsedQuery { statement, tables }: ParsedQuery,
+        ParsedQuery {
+            statement, tables, ..
+        }: ParsedQuery,
         absolute_deadline_ms: i64,
+        profiled: bool,
     ) -> Result<(OracleQueryAttemptRoster, PlannedSqlCut), BifrostError> {
         if !self.is_ready() {
             return Err(BifrostError::OracleRoleUnavailable);
@@ -1852,7 +1925,14 @@ impl Oracle {
                 (statement, &tables),
                 deadline,
                 &self.catalog,
-                Arc::new(profile::QueryProfile::new()),
+                Arc::new(
+                    profile::QueryProfile::requested(profiled.then(|| context.request_id.clone()))
+                        .recorded_by(
+                            Arc::clone(&self.profiles),
+                            context.data_tenant_id,
+                            query_attribution(context),
+                        ),
+                ),
             )
             .await?;
         #[cfg(feature = "test-support")]
@@ -1994,17 +2074,25 @@ impl Oracle {
         }
         let deadline = instant_deadline(roster.deadline())?;
         let mut query_telemetry = None;
-        self.run_sql_attempt(
-            SqlAttemptInput {
-                context: &context,
-                request: &request,
-                deadline,
-                roster,
-                prepared,
-            },
-            &mut query_telemetry,
-        )
-        .await
+        let profile = Arc::clone(&prepared.profile);
+        let started = self
+            .run_sql_attempt(
+                SqlAttemptInput {
+                    context: &context,
+                    request: &request,
+                    deadline,
+                    roster,
+                    prepared,
+                },
+                &mut query_telemetry,
+            )
+            .await;
+        // A run that ends before its stream opens has no terminal; its
+        // profile records whatever the attempt gathered.
+        if started.is_err() {
+            profile.finish_unopened();
+        }
+        started
     }
 
     /// Derives one candidate's immutable Analytical identity from the attempt.
@@ -2146,6 +2234,7 @@ impl Oracle {
                 .await?;
         };
         let query_class = exec::query_class_for_root(retained.root.as_ref());
+        planned.profile.classified(query_class);
         tracing::Span::current().record("query_class", query_class_label(query_class));
         let participant_cut = roster
             .finalize(query_class)
@@ -2820,15 +2909,24 @@ impl Oracle {
     /// Returns a mapped `DataFusion` error when local hot sources cannot be
     /// resolved or a provider cannot be constructed, and the stable
     /// registration error when a binding cannot be installed.
-    async fn register_cut_providers(
+    async fn build_cut_providers(
         &self,
-        session: &SessionContext,
         context: &AuthorizedQueryContext,
         cuts: &[PinnedSealedTable],
-    ) -> Result<Vec<Arc<OracleTableProvider>>, BifrostError> {
+        default_catalog: &str,
+        default_schema: &str,
+    ) -> Result<(Vec<Arc<OracleTableProvider>>, session::QueryCatalogList), BifrostError> {
         let mut registered = Vec::with_capacity(cuts.len());
+        let mut entries: Vec<(String, String, String, Arc<dyn TableProvider>)> =
+            Vec::with_capacity(cuts.len());
         for cut in cuts {
             let table_name = cut.binding.table_ref.fqn();
+            let schema_name = cut
+                .binding
+                .logical_namespace
+                .strip_prefix("bifrost.")
+                .filter(|name| !name.is_empty())
+                .ok_or(BifrostError::QueryExecutionFailed)?;
             let hot_files = self.local_hot_sources(cut)?;
             tracing::debug!(
                 target: "wyrd::oracle::planning",
@@ -2840,23 +2938,27 @@ impl Oracle {
             let provider = Arc::new(
                 OracleTableProvider::try_new(OracleTableInputs {
                     table: cut.iceberg_table.clone(),
+                    cached_snapshot: Some(Arc::clone(&cut.cached_snapshot)),
                     objects: Arc::clone(self.catalog.objects()),
                     hot_files,
                     context: context.clone(),
-                    table_name,
+                    table_name: table_name.clone(),
                     live: None,
                 })
                 .await
                 .map_err(|error| map_datafusion_error(&error))?,
             );
-            register_session_table(
-                session,
-                &cut.binding,
+            entries.push((
+                schema_name.to_owned(),
+                cut.binding.table_name.clone(),
+                table_name,
                 Arc::clone(&provider) as Arc<dyn TableProvider>,
-            )?;
+            ));
             registered.push(provider);
         }
-        Ok(registered)
+        let catalogs =
+            session::QueryCatalogList::from_tables(default_catalog, default_schema, entries);
+        Ok((registered, catalogs))
     }
 
     /// Resolves leader-local hot file locations for one pinned cut.
@@ -2907,9 +3009,10 @@ impl Oracle {
     /// so a later grant sizes only its memory ceiling. When this node composed
     /// the Analytical owners the build runs through the pinned distributed
     /// planner, which is what lets the root come back as a `DistributedExec`;
-    /// the class is then read from that root alone. That planner's session is
-    /// installed before the one logical optimizer pass, because its settings
-    /// decide how subqueries are lowered for the physical build.
+    /// the class is then read from that root alone. That planner's settings are
+    /// installed before the one logical optimizer pass, because they decide
+    /// how subqueries are lowered for the physical build; its worker set is
+    /// bound after live discovery, which may refreeze the roster.
     ///
     /// Nothing here admits, reserves, publishes, or reads a row. The planning
     /// session is dropped as soon as the root and its config are retained.
@@ -2934,6 +3037,97 @@ impl Oracle {
     ) -> Result<Option<RetainedPhysicalPlan>, BifrostError> {
         let cuts = planned.cuts.as_slice();
         let cap = self.admission.session_partitions(planned.local_ratio)?;
+        let explanation = Explanation::of(&planned.statement);
+        let physical_cache_key = if self.analytical.is_none()
+            && explanation.is_none()
+            && cuts.iter().all(|cut| cut.hot_files.is_empty())
+        {
+            Some(planner::PhysicalPlanCacheKey {
+                tenant_id: context.data_tenant_id,
+                sql: request.sql.clone(),
+                params: planner::CacheableQueryParam::from_slice(&request.params),
+                snapshots: cuts
+                    .iter()
+                    .map(|cut| {
+                        (
+                            cut.table_uid,
+                            cut.iceberg_table.metadata().current_schema_id(),
+                            cut.iceberg_table.metadata().current_snapshot_id(),
+                        )
+                    })
+                    .collect(),
+                verification_scope: planner::VerificationRowScope::for_query(context, cuts),
+                service_population: planner::ServicePopulationScope::for_context(context),
+                row_limit: request.row_limit,
+                partition_cap: cap,
+            })
+        } else {
+            None
+        };
+        let mut probed_live = None;
+        if let Some(ref phys_key) = physical_cache_key
+            && let Some(cached) = self.planner.get_physical_plan(phys_key)
+        {
+            let cached_scans =
+                sizing::OracleScans::from_listing_scopes(cached.template.listing_scopes.clone());
+            let listing = planned.profile.scribe_listing.timer();
+            let live = self
+                .discover_live_routes(roster, cuts, &cached_scans, deadline)
+                .await?;
+            listing.done();
+            if !live.stale.is_empty() {
+                for table in &live.stale {
+                    self.catalog.evict_cut(context.data_tenant_id, table);
+                }
+                tracing::debug!(
+                    tables = live.stale.len(),
+                    "Oracle discards a selection whose cut predates a Scribe's publication"
+                );
+                return Ok(None);
+            }
+            if live.tables.values().all(|routes| routes.routes.is_empty()) {
+                if cached.template.touches_gateway_payload
+                    && !context
+                        .principal
+                        .effective_permissions
+                        .contains(&Permission::gateway_payload_read())
+                {
+                    tracing::warn!(
+                        request_id = %context.request_id,
+                        "Oracle refused a cached query reaching gateway payload columns without payload-read authority"
+                    );
+                    return Err(BifrostError::QueryForbidden);
+                }
+                if let Ok(root) = restore_cached_physical_plan(
+                    &cached.template,
+                    self.catalog.objects(),
+                    context.data_tenant_id,
+                ) {
+                    let root = vortex_engine::fuse_vortex_plans(root);
+                    metrics::counter!("oracle_query_row_groups_sized_total")
+                        .increment(cached.template.sized_row_groups);
+                    #[cfg(feature = "test-support")]
+                    record_physical_build(&roster.fingerprint());
+                    let shape = crate::resources::OracleSessionShape::new(cap);
+                    let mut config = shape
+                        .session_config()
+                        .with_extension(Arc::new(OracleExecutionLock::new()));
+                    config.options_mut().execution.target_partitions =
+                        cached.template.target_partitions;
+                    return Ok(Some(RetainedPhysicalPlan {
+                        config,
+                        root,
+                        analyze: false,
+                        live_listing_lost: live.listing_lost,
+                    }));
+                }
+            }
+            // Live routes appeared or restore failed: evict the persisted-only
+            // entry so subsequent queries during active ingest do not repeat
+            // this probe, and carry this discovery into fresh planning.
+            self.planner.invalidate_physical_plan(phys_key);
+            probed_live = Some((cached.template.listing_scopes.clone(), live));
+        }
         let shape = crate::resources::OracleSessionShape::new(cap);
         // Installed empty before any planning happens. The lock owns no runtime
         // and no memory; it is the one place a planned leaf's concrete source,
@@ -2941,34 +3135,59 @@ impl Oracle {
         let config = shape
             .session_config()
             .with_extension(Arc::new(OracleExecutionLock::new()));
-        let planning = SessionContext::new_with_state(
-            session::OracleSessionTemplate::shared().session(config),
-        );
+        let default_catalog = config.options().catalog.default_catalog.clone();
+        let default_schema = config.options().catalog.default_schema.clone();
         let providers = planned.profile.provider_setup.timer();
-        let registered = self
-            .register_cut_providers(&planning, context, cuts)
+        let (registered, catalogs) = self
+            .build_cut_providers(context, cuts, &default_catalog, &default_schema)
             .await?;
+        let state = session::OracleSessionTemplate::shared()
+            .session_with_catalog(config, Arc::new(catalogs));
+        // One session plans the query from its logical plan to its physical
+        // root, so the logical optimizer runs once, under the settings of the
+        // planner that builds the root.
+        let planning = SessionContext::new_with_state(match self.analytical.as_ref() {
+            Some(handle) => handle.planning_state(state)?,
+            None => state,
+        });
         providers.done();
-        // The distributed planner's configuration governs how the optimizer
-        // lowers subqueries, so it is installed before the one logical pass.
-        let planning = match self.analytical.as_ref() {
-            Some(handle) => handle.planning_session(&planning, roster.oracles())?,
-            None => planning,
-        };
         let logical_planning = planned.profile.physical_planning.timer();
-        let logical = Self::before_deadline(
+        let (logical, logical_cacheable) = Self::before_deadline(
             deadline,
-            Self::plan_logical(&planning, context, &planned.statement, &request.params),
+            Self::plan_logical_cached(
+                &planning,
+                context,
+                &planned.statement,
+                &request.params,
+                request.row_limit,
+                Some(LogicalPlanCacheContext {
+                    planner: &self.planner,
+                    sql: &request.sql,
+                    cuts,
+                    registered: &registered,
+                    is_distributed: self.analytical.is_some(),
+                }),
+            ),
         )
         .await?
         .map_err(|OracleExecutionError::Public(error)| error)?;
         logical_planning.done();
+        if reaches_payload_columns(&logical)? {
+            planned.profile.record_payload_read();
+        }
         let scans = sizing::OracleScans::collect(&logical);
-        let listing = planned.profile.scribe_listing.timer();
-        let live = self
-            .discover_live_routes(roster, cuts, &scans, deadline)
-            .await?;
-        listing.done();
+        let live = if let Some((probed_scopes, live)) = probed_live
+            && scans.snapshot_listing_scopes(cuts) == probed_scopes
+        {
+            live
+        } else {
+            let listing = planned.profile.scribe_listing.timer();
+            let live = self
+                .discover_live_routes(roster, cuts, &scans, deadline)
+                .await?;
+            listing.done();
+            live
+        };
         if !live.stale.is_empty() {
             for table in &live.stale {
                 self.catalog.evict_cut(context.data_tenant_id, table);
@@ -3013,6 +3232,9 @@ impl Oracle {
         );
         #[cfg(feature = "test-support")]
         record_physical_build(&roster.fingerprint());
+        if let Some(handle) = self.analytical.as_ref() {
+            handle.bind_planning_workers(&planning, roster.oracles())?;
+        }
         #[cfg(feature = "test-support")]
         if self.take_analytical_plan_failure() {
             return Err(BifrostError::QueryExecutionFailed);
@@ -3020,11 +3242,34 @@ impl Oracle {
         let physical_planning = planned.profile.physical_planning.timer();
         // Planning reads manifests and Parquet footers, so it runs under the
         // query deadline like every other read.
-        let root = Self::before_deadline(deadline, Self::plan_physical(&planning, &logical))
+        let mut root = Self::before_deadline(deadline, Self::plan_physical(&planning, &logical))
             .await?
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
-        let explanation = Explanation::of(&planned.statement);
+        if logical_cacheable
+            && !scans.had_cold_sizing()
+            && let Some(phys_key) = physical_cache_key
+            && live.tables.values().all(|routes| routes.routes.is_empty())
+            && let Some(template) = prepare_cached_physical_plan(
+                &root,
+                scans.snapshot_listing_scopes(cuts),
+                target_partitions,
+                scanned.row_groups,
+                plan_reaches_gateway_payload(&logical),
+            )
+            && let Ok(restored) = restore_cached_physical_plan(
+                &template,
+                self.catalog.objects(),
+                context.data_tenant_id,
+            )
+        {
+            // Never execute `template.plan`: run the freshly restored instance
+            // so cached templates never retain mutable operator state or
+            // per-query memory reservations.
+            self.planner.put_physical_plan(phys_key, template);
+            root = restored;
+        }
+        root = vortex_engine::fuse_vortex_plans(root);
         Ok(Some(RetainedPhysicalPlan {
             config: planning.copied_config(),
             root: match explanation {
@@ -3258,6 +3503,10 @@ impl Oracle {
     /// lowers the same unbound statement against its fresh providers and
     /// parameter bindings.
     ///
+    /// `row_limit`, when set, becomes the plan's outermost `LIMIT` before
+    /// optimization, so the optimizer pushes it into a sort as a top-k and
+    /// folds it with any smaller authored limit; the result never exceeds it.
+    ///
     /// `params[i]` replaces placeholder `$(i + 1)` as a literal in the logical
     /// plan before optimization, so a bound value is data and never SQL text,
     /// and the optimizer's type coercion widens it to the compared column.
@@ -3274,19 +3523,131 @@ impl Oracle {
     /// returned, so a projection or filter reaching `bifrost.gateway.calls`
     /// payload content without payload-read authority never becomes
     /// executable. Before optimization, [`restrict_verification_rows`]
-    /// limits every managed verification scan to the reader's visible rows.
+    /// limits every managed verification scan to the reader's visible rows
+    /// and [`restrict_service_population`] limits every scan of a
+    /// Service-scoped read to that Service's population. A selected range
+    /// reaches the plan only through the statement's own bound predicates.
+    #[cfg(test)]
     async fn plan_logical(
         session: &SessionContext,
         context: &AuthorizedQueryContext,
         statement: &DfStatement,
         params: &[QueryParam],
+        row_limit: Option<u32>,
     ) -> Result<datafusion::logical_expr::LogicalPlan, OracleExecutionError> {
-        let plan = session
-            .state()
-            .statement_to_plan(explained_select(statement).clone())
+        Self::plan_logical_cached(session, context, statement, params, row_limit, None)
             .await
-            .map_err(|error| map_sql_planning_error(&error))?;
+            .map(|(plan, _)| plan)
+    }
+
+    /// Lowers `statement` to an optimized, authorized `LogicalPlan`, reusing a
+    /// cached post-optimization or pre-bind template from `OraclePlanner` when
+    /// `cache_ctx` is provided and rebinding every `TableScan::source` to the
+    /// current cut's providers.
+    ///
+    /// Returns `(plan, cacheable)`, where `cacheable` is `true` only when the
+    /// pre-optimization plan contained no volatile or stable scalar functions
+    /// (such as `now()` or `random()`) whose results depend on execution time
+    /// or call site.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OracleExecutionError`] when SQL lowering, parameter binding,
+    /// or logical optimization fails (mapped via `map_sql_planning_error`),
+    /// when managed-table row restrictions cannot be applied, or when
+    /// `authorize_payload_columns` rejects an unauthorized payload column.
+    async fn plan_logical_cached(
+        session: &SessionContext,
+        context: &AuthorizedQueryContext,
+        statement: &DfStatement,
+        params: &[QueryParam],
+        row_limit: Option<u32>,
+        cache_ctx: Option<LogicalPlanCacheContext<'_>>,
+    ) -> Result<(datafusion::logical_expr::LogicalPlan, bool), OracleExecutionError> {
+        let opt_key = cache_ctx
+            .as_ref()
+            .map(|ctx| planner::OptimizedLogicalPlanCacheKey {
+                tenant_id: context.data_tenant_id,
+                sql: ctx.sql.to_owned(),
+                params: planner::CacheableQueryParam::from_slice(params),
+                tables: ctx
+                    .cuts
+                    .iter()
+                    .map(|cut| {
+                        (
+                            cut.table_uid,
+                            cut.iceberg_table.metadata().current_schema_id(),
+                        )
+                    })
+                    .collect(),
+                verification_scope: planner::VerificationRowScope::for_query(context, ctx.cuts),
+                service_population: planner::ServicePopulationScope::for_context(context),
+                row_limit,
+                is_distributed: ctx.is_distributed,
+            });
+        if let (Some(ctx), Some(key)) = (&cache_ctx, &opt_key)
+            && let Some(template) = ctx.planner.get_optimized_logical_plan(key)
+            && let Some(rebound) =
+                rebind_logical_plan_sources(template.plan.clone(), ctx.registered)
+        {
+            authorize_payload_columns(context, &rebound)?;
+            return Ok((rebound, true));
+        }
+
+        let plan = if let Some(LogicalPlanCacheContext {
+            planner,
+            sql,
+            cuts,
+            registered,
+            ..
+        }) = &cache_ctx
+        {
+            let key: planner::LogicalPlanCacheKey = (
+                (*sql).to_owned(),
+                cuts.iter()
+                    .map(|cut| {
+                        (
+                            cut.table_uid,
+                            cut.iceberg_table.metadata().current_schema_id(),
+                        )
+                    })
+                    .collect(),
+            );
+            if let Some(template) = planner.get_logical_plan(&key)
+                && let Some(rebound) =
+                    rebind_logical_plan_sources(template.plan.clone(), registered)
+            {
+                rebound
+            } else {
+                let built = session
+                    .state()
+                    .statement_to_plan(explained_select(statement).clone())
+                    .await
+                    .map_err(|error| map_sql_planning_error(&error))?;
+                if let Some(template) = strip_logical_plan_sources(built.clone()) {
+                    planner.put_logical_plan(key, template);
+                }
+                built
+            }
+        } else {
+            session
+                .state()
+                .statement_to_plan(explained_select(statement).clone())
+                .await
+                .map_err(|error| map_sql_planning_error(&error))?
+        };
+        // Check volatility before logical optimization folds `now()` /
+        // `current_timestamp()` into timestamp literals.
+        let cacheable = logical_plan_is_cacheable(&plan);
         let plan = restrict_verification_rows(context, plan)?;
+        let plan = restrict_service_population(context, plan)?;
+        let plan = match row_limit {
+            Some(limit) => datafusion::logical_expr::LogicalPlanBuilder::from(plan)
+                .limit(0, Some(usize::try_from(limit).unwrap_or(usize::MAX)))
+                .and_then(datafusion::logical_expr::LogicalPlanBuilder::build)
+                .map_err(|error| map_sql_planning_error(&error))?,
+            None => plan,
+        };
         let frame = session
             .execute_logical_plan(plan)
             .await
@@ -3296,7 +3657,13 @@ impl Oracle {
             .into_optimized_plan()
             .map_err(|error| map_sql_planning_error(&error))?;
         authorize_payload_columns(context, &plan)?;
-        Ok(plan)
+        if cacheable
+            && let (Some(ctx), Some(key)) = (&cache_ctx, opt_key)
+            && let Some(stripped) = strip_logical_plan_sources(plan.clone())
+        {
+            ctx.planner.put_optimized_logical_plan(key, stripped);
+        }
+        Ok((plan, cacheable))
     }
 
     /// Builds the physical root of `logical`, a plan [`Self::plan_logical`]
@@ -3321,6 +3688,406 @@ impl Oracle {
             .create_physical_plan(logical, &state)
             .await
     }
+}
+
+/// Borrowed inputs for looking up and rebinding a cached pre-bind or
+/// post-optimization `LogicalPlan` template.
+struct LogicalPlanCacheContext<'a> {
+    /// Planner owning the bounded logical-plan template caches.
+    planner: &'a OraclePlanner,
+    /// Validated SQL text used as part of the cache key.
+    sql: &'a str,
+    /// Pinned table cuts supplying `(TableUid, current_schema_id)` keys.
+    cuts: &'a [PinnedSealedTable],
+    /// Current cut's `OracleTableProvider`s to rebind into `TableScan::source`.
+    registered: &'a [Arc<OracleTableProvider>],
+    /// Whether distributed planner settings were active for this session.
+    is_distributed: bool,
+}
+
+/// Returns whether `plan` (including subqueries) contains only immutable
+/// scalar functions, making its post-optimization form safe to cache across
+/// executions.
+///
+/// `Stable` functions such as `now()` / `current_timestamp()` and `Volatile`
+/// functions such as `random()` / `uuid()` depend on the execution timestamp
+/// or call site and must never be frozen into a cached plan.
+fn logical_plan_is_cacheable(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::logical_expr::{Expr, Volatility};
+
+    let mut cacheable = true;
+    let _ = plan.apply_with_subqueries(|node| {
+        let _ = node.apply_expressions(|expr| {
+            let _ = expr.apply(|sub| {
+                if let Expr::ScalarFunction(func) = sub
+                    && func.func.signature().volatility != Volatility::Immutable
+                {
+                    cacheable = false;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            });
+            Ok(if cacheable {
+                TreeNodeRecursion::Continue
+            } else {
+                TreeNodeRecursion::Stop
+            })
+        });
+        Ok(if cacheable {
+            TreeNodeRecursion::Continue
+        } else {
+            TreeNodeRecursion::Stop
+        })
+    });
+    cacheable
+}
+
+/// Returns whether any `TableScan` in `plan` (including subqueries) reads or
+/// filters a sensitive `bifrost.gateway.calls` payload column.
+fn plan_reaches_gateway_payload(plan: &datafusion::logical_expr::LogicalPlan) -> bool {
+    use crate::tables::{CallsTable, DomainTable};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::logical_expr::LogicalPlan;
+
+    let calls = format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME);
+    let payload = CallsTable::SENSITIVE_PAYLOAD_COLUMNS;
+    let mut reached = false;
+    let _ = plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::TableScan(scan) = node
+            && scan.table_name.to_string() == calls
+        {
+            reached = scan
+                .projected_schema
+                .fields()
+                .iter()
+                .any(|field| payload.contains(&field.name().as_str()))
+                || scan.filters.iter().any(|filter| {
+                    filter
+                        .column_refs()
+                        .iter()
+                        .any(|column| payload.contains(&column.name.as_str()))
+                });
+        }
+        Ok(if reached {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    });
+    reached
+}
+
+/// Returns whether `expr` contains any
+/// [`datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr`].
+fn physical_expr_has_dynamic_filter(
+    expr: &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+) -> bool {
+    use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+    use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+
+    let mut found = false;
+    let _ = expr.apply(|node| {
+        if (node.as_ref() as &dyn std::any::Any).is::<DynamicFilterPhysicalExpr>() {
+            found = true;
+            return Ok(TreeNodeRecursion::Stop);
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    found
+}
+
+/// Extracts pre-execution `(pruned_stats, pruned_bloom)` counts recorded on a
+/// `VortexSource` before `DataSourceExec` runs.
+fn extract_pre_pruned_metrics(
+    metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+) -> (usize, usize) {
+    use datafusion::physical_plan::metrics::MetricValue;
+
+    let mut pruned_stats = 0_usize;
+    let mut pruned_bloom = 0_usize;
+    for metric in metrics.clone_inner().iter() {
+        if let MetricValue::PruningMetrics {
+            name,
+            pruning_metrics,
+        } = metric.value()
+        {
+            if name == "row_groups_pruned_statistics" {
+                pruned_stats = pruned_stats.saturating_add(pruning_metrics.pruned());
+            } else if name == "row_groups_pruned_bloom_filter" {
+                pruned_bloom = pruned_bloom.saturating_add(pruning_metrics.pruned());
+            }
+        }
+    }
+    (pruned_stats, pruned_bloom)
+}
+
+/// Restores pre-execution pruning metrics onto a freshly decoded `VortexSource`.
+fn restore_pre_pruned_metrics(
+    source: &dyn datafusion::datasource::physical_plan::FileSource,
+    pruned_stats: usize,
+    pruned_bloom: usize,
+) {
+    use datafusion::physical_plan::metrics::{MetricBuilder, MetricValue, PruningMetrics};
+
+    if pruned_stats > 0 || pruned_bloom > 0 {
+        let stats_pm = PruningMetrics::new();
+        if pruned_stats > 0 {
+            stats_pm.add_pruned(pruned_stats);
+        }
+        if pruned_bloom > 0 {
+            stats_pm.add_matched(pruned_bloom);
+        }
+        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+            name: "row_groups_pruned_statistics".into(),
+            pruning_metrics: stats_pm,
+        });
+    }
+    if pruned_bloom > 0 {
+        let bloom_pm = PruningMetrics::new();
+        bloom_pm.add_pruned(pruned_bloom);
+        MetricBuilder::new(source.metrics()).build(MetricValue::PruningMetrics {
+            name: "row_groups_pruned_bloom_filter".into(),
+            pruning_metrics: bloom_pm,
+        });
+    }
+}
+
+/// Walks `plan` in post-order (matching `TreeNode::transform_up`), validating
+/// that no node prevents safe reset-and-reuse and encoding every `VortexSource`
+/// leaf for fresh per-execution decoding.
+fn collect_cacheable_vortex_leaves(
+    plan: &Arc<dyn ExecutionPlan>,
+    codec: &vortex_datafusion::VortexPhysicalCodec,
+    leaves: &mut Vec<planner::CachedVortexLeaf>,
+) -> bool {
+    for child in plan.children() {
+        if !collect_cacheable_vortex_leaves(child, codec, leaves) {
+            return false;
+        }
+    }
+    let any = plan.as_ref() as &dyn std::any::Any;
+    if any.is::<live::LiveScribeExec>()
+        || any.is::<datafusion_distributed::DistributedLeafExec>()
+        || any.is::<datafusion::physical_plan::recursive_query::RecursiveQueryExec>()
+    {
+        return false;
+    }
+    if let Some(filter) = any.downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+        && physical_expr_has_dynamic_filter(filter.predicate())
+    {
+        return false;
+    }
+    if let Some(exec) = any.downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+        && let Some(config) = (exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>(
+        )
+        && let Some(source) = (config.file_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<vortex_datafusion::VortexSource>()
+    {
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let Ok(encoded) = datafusion_proto::bytes::physical_plan_to_bytes_with_extension_codec(
+            Arc::clone(plan),
+            codec,
+        ) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(config.file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            encoded: encoded.to_vec(),
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+    }
+    true
+}
+
+/// Builds a snapshot-pinned [`planner::PhysicalPlanTemplate`] from `root` when
+/// every node in `root` can be safely reset and reused across executions.
+fn prepare_cached_physical_plan(
+    root: &Arc<dyn ExecutionPlan>,
+    listing_scopes: Vec<(String, crate::scan_sizing::ScanScope)>,
+    target_partitions: usize,
+    sized_row_groups: u64,
+    touches_gateway_payload: bool,
+) -> Option<planner::PhysicalPlanTemplate> {
+    let codec = vortex_scan::vortex_stage_codec();
+    let mut vortex_leaves = Vec::new();
+    if !collect_cacheable_vortex_leaves(root, &codec, &mut vortex_leaves) {
+        return None;
+    }
+    Some(planner::PhysicalPlanTemplate {
+        plan: Arc::clone(root),
+        vortex_leaves,
+        listing_scopes,
+        target_partitions,
+        sized_row_groups,
+        touches_gateway_payload,
+    })
+}
+
+/// Restores a fresh, isolated [`ExecutionPlan`] from `template` for one
+/// execution under `tenant`.
+///
+/// Every `VortexSource` leaf is decoded from its pre-encoded payload and bound
+/// to `storage` + `tenant`, giving each execution a fresh `ExecutionPlanMetricsSet`
+/// and reader factory; every other operator is reset via
+/// [`ExecutionPlan::reset_state`].
+///
+/// # Errors
+///
+/// Returns any `DataFusion` decode or reset error so the caller can fall back
+/// to fresh physical planning.
+fn restore_cached_physical_plan(
+    template: &planner::PhysicalPlanTemplate,
+    storage: &Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    use datafusion::common::tree_node::{Transformed, TreeNode as _};
+
+    let codec = vortex_scan::vortex_stage_codec();
+    let task_ctx = session::OracleSessionTemplate::shared().task_context();
+    let mut leaf_index = 0_usize;
+    let restored = Arc::clone(&template.plan)
+        .transform_up(|node| {
+            let is_vortex_leaf = (node.as_ref() as &dyn std::any::Any)
+                .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                .and_then(|exec| {
+                    (exec.data_source().as_ref() as &dyn std::any::Any)
+                        .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+                })
+                .and_then(|config| {
+                    (config.file_source().as_ref() as &dyn std::any::Any)
+                        .downcast_ref::<vortex_datafusion::VortexSource>()
+                })
+                .is_some();
+            if is_vortex_leaf {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let decoded =
+                    datafusion_proto::bytes::physical_plan_from_bytes_with_extension_codec(
+                        &leaf.encoded,
+                        task_ctx,
+                        &codec,
+                    )?;
+                let exec = (decoded.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::source::DataSourceExec>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "decoded cached Vortex leaf is not a DataSourceExec".to_owned(),
+                        )
+                    })?;
+                let config = (exec.data_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<datafusion::datasource::physical_plan::FileScanConfig>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "decoded cached Vortex leaf has no FileScanConfig".to_owned(),
+                        )
+                    })?;
+                let vortex = (config.file_source().as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<vortex_datafusion::VortexSource>()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "decoded cached Vortex leaf has no VortexSource".to_owned(),
+                        )
+                    })?;
+                let bound = vortex_scan::bind_warehouse_source_with_options(
+                    vortex,
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                let mut rebound_config = config.clone();
+                rebound_config.file_source = bound;
+                return Ok(Transformed::yes(
+                    datafusion::datasource::source::DataSourceExec::from_data_source(
+                        rebound_config,
+                    ),
+                ));
+            }
+            let reset = Arc::clone(&node).reset_state()?;
+            Ok(Transformed::yes(reset))
+        })?
+        .data;
+    if leaf_index != template.vortex_leaves.len() {
+        return Err(DataFusionError::Internal(
+            "cached physical plan left unconsumed Vortex leaves".to_owned(),
+        ));
+    }
+    Ok(restored)
+}
+
+/// Strips every `TableScan::source` from `plan`, replacing it with DataFusion's
+/// schema-only [`LogicalTableSource`](datafusion::logical_expr::LogicalTableSource)
+/// so caching the template never retains cut-scoped providers, live captures,
+/// or Scribe leases.
+fn strip_logical_plan_sources(
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Option<datafusion::logical_expr::LogicalPlan> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::logical_expr::{LogicalPlan, LogicalTableSource};
+
+    plan.transform_up_with_subqueries(|node| match node {
+        LogicalPlan::TableScan(mut scan) => {
+            let schema = scan.source.schema();
+            scan.source = Arc::new(LogicalTableSource::new(schema));
+            Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+        }
+        other => Ok(Transformed::no(other)),
+    })
+    .ok()
+    .map(|transformed| transformed.data)
+}
+
+/// Rebinds every `TableScan::source` in a cached pre-bind `LogicalPlan` to
+/// the current cut's `OracleTableProvider`s.
+///
+/// Returns `None` if any `TableScan` cannot be matched to `registered`, so the
+/// caller falls back to fresh `statement_to_plan`.
+fn rebind_logical_plan_sources(
+    plan: datafusion::logical_expr::LogicalPlan,
+    registered: &[Arc<OracleTableProvider>],
+) -> Option<datafusion::logical_expr::LogicalPlan> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::datasource::provider_as_source;
+    use datafusion::logical_expr::LogicalPlan;
+
+    let mut matched_all = true;
+    let transformed = plan
+        .transform_up_with_subqueries(|node| match node {
+            LogicalPlan::TableScan(mut scan) => {
+                let target = scan.table_name.to_string();
+                if let Some(provider) = registered
+                    .iter()
+                    .find(|provider| provider.table() == target)
+                {
+                    scan.source =
+                        provider_as_source(Arc::clone(provider) as Arc<dyn TableProvider>);
+                    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+                } else {
+                    matched_all = false;
+                    Ok(Transformed::no(LogicalPlan::TableScan(scan)))
+                }
+            }
+            other => Ok(Transformed::no(other)),
+        })
+        .ok()?;
+    matched_all.then_some(transformed.data)
 }
 
 /// Converts the request's typed bind values to DataFusion scalars, in order.
@@ -3428,6 +4195,7 @@ pub fn assignment_schema_fingerprint(schema: &Schema) -> String {
 ///
 /// Returns a stable planning failure when the logical namespace is malformed
 /// or `DataFusion` rejects a duplicate/incompatible schema or table.
+#[cfg(test)]
 fn register_session_table(
     session: &SessionContext,
     binding: &TenantTableBinding,
@@ -3510,6 +4278,7 @@ fn failed_terminal_on_path(
         // A failed stream never finished its Arrow IPC stream, so there is no
         // end-of-stream delta to report.
         arrow_ipc_eos: Vec::new(),
+        profile: None,
     }
 }
 
@@ -3891,10 +4660,17 @@ pub(super) fn resolved_table_scope(
 /// acceptance, and peer dispatch. One uncovered table denies the query
 /// outright: there is no partial plan and no silently narrowed result.
 ///
-/// A managed `bifrost.verification` table is covered instead by execution
+/// A managed `bifrost.verification` table, and the built-in
+/// `bifrost.github.pull_request_reviews`, is covered instead by execution
 /// read at any scope: [`restrict_verification_rows`] then keeps only the rows
 /// whose trusted parent that read reaches, so a table grant without it reads
-/// no row and execution read alone reads no other table.
+/// no row and execution read alone reads no other table, in `bifrost.github`
+/// or elsewhere.
+///
+/// `bifrost.system.query_profiles` is read only by the tenant's SYSTEM
+/// principal: history reopens through the server's profile read, which checks
+/// creator or history authority and the caller's current source permissions.
+/// Any other principal's query over it is refused, whatever its grants.
 ///
 /// # Errors
 ///
@@ -3909,8 +4685,19 @@ pub(super) fn authorize_resolved_tables(
         &wyrd_runtime::Action::Read,
     );
     for (binding, table_uid) in resolved {
+        if context.principal.kind != wyrd_runtime::PrincipalKind::System
+            && crate::tables::QueryProfilesTable::is(&binding.table_ref)
+        {
+            tracing::warn!(
+                request_id = %context.request_id,
+                table = %binding.table_ref,
+                "Oracle refused a direct query over executed query profiles"
+            );
+            return Err(BifrostError::QueryForbidden);
+        }
         if parent_reader
-            && binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+            && (binding.table_ref.namespace == crate::namespaces::BifrostNamespace::Verification
+                || crate::tables::PullRequestReviewsTable::is(&binding.table_ref))
         {
             continue;
         }
@@ -3931,14 +4718,38 @@ pub(super) fn authorize_resolved_tables(
     Ok(())
 }
 
-/// Limits every scan of a managed `bifrost.verification` table to the rows
-/// whose trusted parent the principal's execution read reaches; Card read at
-/// a scope compiles to execution read at the same scope.
+/// `exprs` joined by OR as a balanced tree, or `None` when there are none.
 ///
-/// Scribe stamps each verification row's `subject_kind`, `subject_name` and
+/// A reader's visible parents are one disjunct per Card grant. A left-deep
+/// chain nests one level per grant, and planning recurses through every
+/// level, so a principal with many grants could exhaust a worker's stack;
+/// pairing halves the depth each round, keeping it logarithmic.
+fn any_of(
+    mut exprs: Vec<datafusion::logical_expr::Expr>,
+) -> Option<datafusion::logical_expr::Expr> {
+    while exprs.len() > 1 {
+        let mut paired = Vec::with_capacity(exprs.len().div_ceil(2));
+        let mut items = exprs.into_iter();
+        while let Some(left) = items.next() {
+            paired.push(match items.next() {
+                Some(right) => left.or(right),
+                None => left,
+            });
+        }
+        exprs = paired;
+    }
+    exprs.pop()
+}
+
+/// Limits every scan of a managed `bifrost.verification` table, and of
+/// `bifrost.github.pull_request_reviews`, to the rows whose trusted parent
+/// the principal's execution read reaches; Card read at a scope compiles to
+/// execution read at the same scope.
+///
+/// Scribe stamps each such row's `subject_kind`, `subject_name` and
 /// `subject_card_uid` from the Card registry when the row is accepted, never
 /// from row labels: the subject Card, the Verifier of subjectless direct
-/// work, or the Repository of pull-request work. A row without all three has
+/// work, or the Repository of pull-request work and of a review generation. A row without all three has
 /// no provable parent and is read by nobody. Otherwise tenant-wide execution
 /// read keeps every row, a family grant every version's rows, an exact grant
 /// only its UID's, and no execution read none; a table grant alone never adds
@@ -3970,12 +4781,23 @@ pub(super) fn restrict_verification_rows(
         &wyrd_runtime::Resource::Executions,
         &wyrd_runtime::Action::Read,
     );
-    let managed = format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE);
+    let managed = [
+        format!("bifrost.{}.", crate::tables::ResultsTable::NAMESPACE),
+        format!(
+            "bifrost.{}.{}",
+            crate::tables::PullRequestReviewsTable::NAMESPACE,
+            crate::tables::PullRequestReviewsTable::NAME
+        ),
+    ];
     plan.transform_up_with_subqueries(|node| {
         let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
             return Ok(Transformed::no(node));
         };
-        if !scan.table_name.to_string().starts_with(&managed) {
+        let name = scan.table_name.to_string();
+        if !managed
+            .iter()
+            .any(|managed| name.starts_with(managed.as_str()))
+        {
             return Ok(Transformed::no(node));
         }
         let table = scan.table_name.clone();
@@ -3991,21 +4813,23 @@ pub(super) fn restrict_verification_rows(
                 .build()
                 .map(Transformed::yes);
         };
-        let visible = objects
-            .iter()
-            .map(|scope| {
-                let family = column(SUBJECT_KIND)
-                    .eq(lit(scope.kind().wire_name()))
-                    .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
-                match scope {
-                    wyrd_runtime::CardPermissionScope::Family { .. } => family,
-                    wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
-                        family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+        let visible = any_of(
+            objects
+                .iter()
+                .map(|scope| {
+                    let family = column(SUBJECT_KIND)
+                        .eq(lit(scope.kind().wire_name()))
+                        .and(column(SUBJECT_NAME).eq(lit(scope.name().as_str())));
+                    match scope {
+                        wyrd_runtime::CardPermissionScope::Family { .. } => family,
+                        wyrd_runtime::CardPermissionScope::Version { uid, .. } => {
+                            family.and(column(SUBJECT_CARD_UID).eq(lit(uid.as_str())))
+                        }
                     }
-                }
-            })
-            .reduce(Expr::or)
-            .map_or_else(|| lit(false), |visible| known.and(visible));
+                })
+                .collect(),
+        )
+        .map_or_else(|| lit(false), |visible| known.and(visible));
         let masked = scan
             .projected_schema
             .fields()
@@ -4039,6 +4863,102 @@ pub(super) fn restrict_verification_rows(
     .map_err(|error| map_datafusion_error(&error))
 }
 
+/// Limits every scan of a Service-scoped read to the selected Service's
+/// population, before joins and aggregation.
+///
+/// For one exact version, a row belongs when its `workload_card_uid` is the
+/// exact Service UID or its `subject_card_uid` is one of the Service's
+/// directly declared exact component UIDs; a scan applies whichever of the
+/// two its table carries, as one predicate. A row of another release whose
+/// subject is a component this release declares therefore belongs too. For a
+/// Service family, a row belongs when its `service_name` is the recorded
+/// name, whatever its version. A scan of a table without the population's
+/// column cannot be scoped, so the whole read is refused rather than
+/// returning unscoped rows. The filter sits directly on each scan, including
+/// scans inside views, joins and subqueries, and only narrows what table
+/// authority and [`restrict_verification_rows`] already admit. A read
+/// without a population is unchanged.
+///
+/// # Errors
+///
+/// Returns [`BifrostError::QueryPopulationUnsupported`] for a scan with no
+/// population column, and the mapped planning error when the plan cannot be
+/// rewritten.
+pub(super) fn restrict_service_population(
+    context: &AuthorizedQueryContext,
+    plan: datafusion::logical_expr::LogicalPlan,
+) -> Result<datafusion::logical_expr::LogicalPlan, BifrostError> {
+    use datafusion::common::tree_node::Transformed;
+    use datafusion::common::{Column, DataFusionError};
+    use datafusion::logical_expr::{Expr, LogicalPlanBuilder, lit};
+    use wyrd_spec::analytics::ResolvedPopulation;
+    use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+    let Some(population) = context.population.as_deref() else {
+        return Ok(plan);
+    };
+    let mut unsupported = false;
+    let restricted = plan.transform_up_with_subqueries(|node| {
+        let datafusion::logical_expr::LogicalPlan::TableScan(scan) = &node else {
+            return Ok(Transformed::no(node));
+        };
+        let schema = scan.source.schema();
+        let column = |name: &str| Expr::Column(Column::new(Some(scan.table_name.clone()), name));
+        let has = |name: &str| schema.field_with_name(name).is_ok();
+        let filter = match population {
+            ResolvedPopulation::Exact {
+                service_uid,
+                component_uids,
+                ..
+            } => {
+                if !has(WORKLOAD_CARD_UID) && !has(SUBJECT_CARD_UID) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service population column".to_owned(),
+                    ));
+                }
+                let workload = has(WORKLOAD_CARD_UID)
+                    .then(|| column(WORKLOAD_CARD_UID).eq(lit(service_uid.as_str())));
+                let subject = (has(SUBJECT_CARD_UID) && !component_uids.is_empty()).then(|| {
+                    column(SUBJECT_CARD_UID).in_list(
+                        component_uids.iter().map(|uid| lit(uid.as_str())).collect(),
+                        false,
+                    )
+                });
+                match (workload, subject) {
+                    (Some(workload), Some(subject)) => workload.or(subject),
+                    (Some(only), None) | (None, Some(only)) => only,
+                    (None, None) => lit(false),
+                }
+            }
+            ResolvedPopulation::Family { service_name } => {
+                if !has(SERVICE_NAME) {
+                    unsupported = true;
+                    return Err(DataFusionError::Plan(
+                        "scan has no Service name column".to_owned(),
+                    ));
+                }
+                column(SERVICE_NAME).eq(lit(service_name.as_str()))
+            }
+        };
+        LogicalPlanBuilder::from(node)
+            .filter(filter)?
+            .build()
+            .map(Transformed::yes)
+    });
+    match restricted {
+        Ok(transformed) => Ok(transformed.data),
+        Err(_) if unsupported => {
+            tracing::info!(
+                request_id = %context.request_id,
+                "Oracle refused a Service-scoped query over a table without a population column"
+            );
+            Err(BifrostError::QueryPopulationUnsupported)
+        }
+        Err(error) => Err(map_datafusion_error(&error)),
+    }
+}
+
 /// Refuses a plan reaching `bifrost.gateway.calls` payload content without the
 /// tenant-wide payload-read permission.
 ///
@@ -4058,10 +4978,6 @@ pub(super) fn authorize_payload_columns(
     context: &AuthorizedQueryContext,
     plan: &datafusion::logical_expr::LogicalPlan,
 ) -> Result<(), BifrostError> {
-    use crate::tables::{CallsTable, DomainTable};
-    use datafusion::common::tree_node::TreeNodeRecursion;
-    use datafusion::logical_expr::LogicalPlan;
-
     if context
         .principal
         .effective_permissions
@@ -4069,6 +4985,30 @@ pub(super) fn authorize_payload_columns(
     {
         return Ok(());
     }
+    if reaches_payload_columns(plan)? {
+        tracing::warn!(
+            request_id = %context.request_id,
+            "Oracle refused a query reaching gateway payload columns without payload-read authority"
+        );
+        return Err(BifrostError::QueryForbidden);
+    }
+    Ok(())
+}
+
+/// Whether an optimized logical plan, subqueries included, reaches
+/// `bifrost.gateway.calls` payload content: a scan whose pushed-down
+/// projection or any pushed-down filter names a payload column.
+///
+/// # Errors
+///
+/// Returns the mapped planning error when the plan cannot be traversed.
+pub(super) fn reaches_payload_columns(
+    plan: &datafusion::logical_expr::LogicalPlan,
+) -> Result<bool, BifrostError> {
+    use crate::tables::{CallsTable, DomainTable};
+    use datafusion::common::tree_node::TreeNodeRecursion;
+    use datafusion::logical_expr::LogicalPlan;
+
     let calls = format!("bifrost.{}.{}", CallsTable::NAMESPACE, CallsTable::NAME);
     let payload = CallsTable::SENSITIVE_PAYLOAD_COLUMNS;
     let mut reached = false;
@@ -4095,14 +5035,7 @@ pub(super) fn authorize_payload_columns(
         })
     })
     .map_err(|error| map_datafusion_error(&error))?;
-    if reached {
-        tracing::warn!(
-            request_id = %context.request_id,
-            "Oracle refused a query reaching gateway payload columns without payload-read authority"
-        );
-        return Err(BifrostError::QueryForbidden);
-    }
-    Ok(())
+    Ok(reached)
 }
 
 /// Digests the coordinator's scoped decision and the exact tables it approved.
@@ -4952,6 +5885,57 @@ mod tests {
         parse_select(sql).expect("test query validates").0
     }
 
+    /// A request's row limit bounds the executed root itself: an ordered
+    /// read becomes a top-k sort, a grouped read is limited, and a
+    /// smaller authored limit stays smaller. Without one the plan is unbounded.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a statement cannot be planned or its root does not carry
+    /// the expected bound.
+    #[tokio::test]
+    async fn row_limit_bounds_the_executed_root() {
+        let session = payload_session();
+        let context = payload_context(&[Permission::bifrost_query_read()]);
+        let root = |sql: &'static str, limit: Option<u32>| {
+            let (session, context) = (&session, &context);
+            async move {
+                let logical = Oracle::plan_logical(session, context, &statement(sql), &[], limit)
+                    .await
+                    .expect("plans");
+                let root = Oracle::plan_physical(session, &logical)
+                    .await
+                    .expect("physical root");
+                format!(
+                    "{}\n{}",
+                    logical.display_indent(),
+                    datafusion::physical_plan::displayable(root.as_ref()).indent(false)
+                )
+            }
+        };
+        let ordered =
+            "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number DESC";
+        let shown = root(ordered, Some(100)).await;
+        assert!(shown.contains("TopK(fetch=100)"), "{shown}");
+        let shown = root(ordered, None).await;
+        assert!(!shown.contains("fetch="), "{shown}");
+        let shown = root(
+            "SELECT severity_text, count(*) AS n FROM bifrost.logs.records GROUP BY severity_text",
+            Some(100),
+        )
+        .await;
+        assert!(shown.contains("Limit: skip=0, fetch=100"), "{shown}");
+        let shown = root(
+            "SELECT severity_text FROM bifrost.logs.records ORDER BY severity_number LIMIT 5",
+            Some(100),
+        )
+        .await;
+        assert!(
+            shown.contains("fetch=5") && !shown.contains("fetch=100"),
+            "{shown}"
+        );
+    }
+
     /// A planned query runs the logical optimizer once: building its physical
     /// root from the optimized, authorized plan applies no further logical
     /// optimizer pass, and the root still reads the query's table.
@@ -4997,6 +5981,7 @@ mod tests {
             &metadata,
             &statement("SELECT severity_text FROM bifrost.logs.records WHERE severity_number = $1"),
             &[QueryParam::Int(9)],
+            None,
         )
         .await
         .expect("plans");
@@ -5048,6 +6033,7 @@ mod tests {
                 &payload,
                 &parsed,
                 &[QueryParam::String(value.to_owned())],
+                None,
             )
             .await
             .expect("payload authority plans the statement");
@@ -5063,7 +6049,8 @@ mod tests {
                 &session,
                 &metadata,
                 &parsed,
-                &[QueryParam::String("first".to_owned())]
+                &[QueryParam::String("first".to_owned())],
+                None
             )
             .await,
             Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
@@ -5073,11 +6060,765 @@ mod tests {
                 &SessionContext::new(),
                 &payload,
                 &parsed,
-                &[QueryParam::String("first".to_owned())]
+                &[QueryParam::String("first".to_owned())],
+                None
             )
             .await
             .is_err(),
             "a session without the provider planned the statement"
+        );
+    }
+
+    /// Exercises the production `plan_logical_cached` miss -> hit path with
+    /// real `OracleTableProvider`s, verifying that:
+    /// 1. Caching the stripped template retains no reference to the first cut's
+    ///    provider or live routes once dropped.
+    /// 2. A confirmed cache hit rebinds every `TableScan` (including inside a
+    ///    subquery) to the current cut's provider.
+    /// 3. Changed parameter bindings and caller authorization scopes are
+    ///    applied fresh on the cache hit.
+    #[tokio::test]
+    async fn logical_plan_cache_hit_rebinds_source_authority_params_and_releases_old_provider() {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::datasource::source_as_provider;
+        use datafusion::logical_expr::LogicalPlan;
+        use std::collections::{BTreeSet, HashMap};
+
+        let oracle_resources = crate::resources::OracleResources::for_test();
+        let planner = OraclePlanner::new(OracleConfig::default())
+            .with_metadata_resources(oracle_resources.metadata());
+        let ctx_a = payload_context(&[Permission::bifrost_query_read()]);
+        let tenant = ctx_a.data_tenant_id;
+        let ctx_b = payload_context(&[
+            Permission::bifrost_query_read(),
+            Permission::gateway_payload_read(),
+        ]);
+        let table_uid = TableUid::from_bytes([7; 16]);
+        let table_name = "bifrost.traces.spans";
+        let sql = "SELECT status_code FROM bifrost.traces.spans \
+                   WHERE status_code = $1 \
+                     AND duration_ms IN (SELECT duration_ms FROM bifrost.traces.spans)";
+        let (parsed, _) = parse_select(sql).expect("subquery SQL validates");
+
+        let make_cut = |table: iceberg::table::Table| -> PinnedSealedTable {
+            let binding = TenantTableBinding::resolve((
+                tenant,
+                TableRef::new(crate::namespaces::BifrostNamespace::Traces, "spans"),
+            ))
+            .expect("binding");
+            PinnedSealedTable {
+                binding,
+                table_uid,
+                iceberg_table: table,
+                snapshot_id: Some(1),
+                snapshot_digest: "d1".to_owned(),
+                iceberg_file_paths: Arc::new(BTreeSet::new()),
+                iceberg_files: Arc::new(Vec::new()),
+                cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
+                hot_files: Vec::new(),
+                hot_manifest_digest: "h1".to_owned(),
+                estimated_bytes: 0,
+                publication_revisions: HashMap::new(),
+            }
+        };
+
+        let table_a = exec::tests::projection_fixture_table();
+        let schema_id = table_a.metadata().current_schema_id();
+        let cut_a = make_cut(table_a.clone());
+        let provider_a = Arc::new(
+            OracleTableProvider::try_new(exec::OracleTableInputs {
+                table: table_a,
+                cached_snapshot: None,
+                objects: exec::tests::fixture_objects(),
+                hot_files: Vec::new(),
+                context: ctx_a.clone(),
+                table_name: table_name.to_owned(),
+                live: Some(exec::tests::one_live_route(tenant)),
+            })
+            .await
+            .expect("provider A"),
+        );
+        let weak_provider_a = Arc::downgrade(&provider_a);
+
+        // 1. Cache miss with provider A and param "trace-a".
+        let session_a = SessionContext::new();
+        register_session_table(&session_a, &cut_a.binding, Arc::clone(&provider_a) as _)
+            .expect("register A");
+        let (plan_a, cacheable_a) = Oracle::plan_logical_cached(
+            &session_a,
+            &ctx_a,
+            &parsed,
+            &[QueryParam::String("STATUS_CODE_OK".to_owned())],
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql,
+                cuts: std::slice::from_ref(&cut_a),
+                registered: std::slice::from_ref(&provider_a),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("miss plans");
+        assert!(cacheable_a, "immutable query is cacheable");
+        assert!(
+            plan_a
+                .display_indent()
+                .to_string()
+                .contains("STATUS_CODE_OK")
+        );
+
+        // Confirm template is now cached, then drop everything from cut A.
+        let cache_key: planner::LogicalPlanCacheKey =
+            (sql.to_owned(), vec![(table_uid, schema_id)]);
+        assert!(
+            planner.get_logical_plan(&cache_key).is_some(),
+            "template must be cached after miss"
+        );
+        drop(plan_a);
+        drop(session_a);
+        drop(provider_a);
+        assert!(
+            weak_provider_a.upgrade().is_none(),
+            "cached template must not retain provider A or its Scribe live routes"
+        );
+
+        // 2. Confirmed cache hit with provider B, changed param "trace-b", and authority B.
+        let table_b = exec::tests::projection_fixture_table();
+        let cut_b = make_cut(table_b.clone());
+        let provider_b = Arc::new(
+            OracleTableProvider::try_new(exec::OracleTableInputs {
+                table: table_b,
+                cached_snapshot: None,
+                objects: exec::tests::fixture_objects(),
+                hot_files: Vec::new(),
+                context: ctx_b.clone(),
+                table_name: table_name.to_owned(),
+                live: Some(exec::tests::one_live_route(ctx_b.data_tenant_id)),
+            })
+            .await
+            .expect("provider B"),
+        );
+        let provider_b_dyn: Arc<dyn TableProvider> = Arc::clone(&provider_b) as _;
+        // Deliberately use an empty session so only the cache-hit rebind path can supply provider B.
+        let empty_session = SessionContext::new();
+        let (plan_b, _) = Oracle::plan_logical_cached(
+            &empty_session,
+            &ctx_b,
+            &parsed,
+            &[QueryParam::String("STATUS_CODE_ERROR".to_owned())],
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql,
+                cuts: std::slice::from_ref(&cut_b),
+                registered: std::slice::from_ref(&provider_b),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("cache hit must rebind provider B without session catalog lookup");
+        let shown_b = plan_b.display_indent().to_string();
+        assert!(
+            shown_b.contains("STATUS_CODE_ERROR"),
+            "new param missing: {shown_b}"
+        );
+        assert!(
+            !shown_b.contains("STATUS_CODE_OK"),
+            "old param leaked into cache hit: {shown_b}"
+        );
+
+        // Every TableScan (outer + subquery) must point to provider B.
+        let mut scan_count = 0_usize;
+        let _ = plan_b.apply_with_subqueries(|node| {
+            if let LogicalPlan::TableScan(scan) = node {
+                scan_count += 1;
+                let bound = source_as_provider(&scan.source).expect("bound TableProvider");
+                assert!(
+                    Arc::ptr_eq(&bound, &provider_b_dyn),
+                    "TableScan must be rebound to current cut provider B"
+                );
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        assert!(
+            scan_count >= 2,
+            "expected outer + subquery TableScans to be rebound, saw {scan_count}"
+        );
+    }
+
+    /// Post-optimization logical plan caching skips DataFusion's logical
+    /// optimizer on repeated `(tenant, sql, params, schema_id)` hits, isolates
+    /// tenants and parameters, and never caches volatile/stable functions such
+    /// as `now()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an optimized cache hit invokes the logical optimizer, leaks
+    /// across tenants, or caches a `now()` query.
+    #[tokio::test]
+    async fn optimized_logical_cache_skips_optimizer_isolates_tenants_and_bypasses_volatile() {
+        use datafusion::common::tree_node::Transformed;
+        use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+
+        /// Test optimizer rule that counts how many logical optimization passes ran.
+        #[derive(Debug)]
+        struct CountOptimizerPasses(Arc<AtomicU64>);
+        impl OptimizerRule for CountOptimizerPasses {
+            fn name(&self) -> &'static str {
+                "count_opt_cache_passes"
+            }
+
+            fn rewrite(
+                &self,
+                plan: datafusion::logical_expr::LogicalPlan,
+                _config: &dyn OptimizerConfig,
+            ) -> datafusion::error::Result<Transformed<datafusion::logical_expr::LogicalPlan>>
+            {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(Transformed::no(plan))
+            }
+        }
+
+        let oracle_resources = crate::resources::OracleResources::for_test();
+        let planner = OraclePlanner::new(OracleConfig::default())
+            .with_metadata_resources(oracle_resources.metadata());
+        let ctx_a = payload_context(&[Permission::bifrost_query_read()]);
+        let ctx_b = payload_context(&[Permission::bifrost_query_read()]);
+        let tenant_a = ctx_a.data_tenant_id;
+        let tenant_b = ctx_b.data_tenant_id;
+        assert_ne!(tenant_a, tenant_b, "fixture contexts use distinct tenants");
+        let table_uid_a = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
+        let table_uid_b = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
+        let table_ref = TableRef::new(crate::namespaces::BifrostNamespace::Traces, "spans");
+        let table_name = "bifrost.traces.spans";
+
+        let make_cut = |tenant: DataTenantId, table_uid: TableUid, table: iceberg::table::Table| {
+            let binding =
+                TenantTableBinding::resolve((tenant, table_ref.clone())).expect("binding");
+            PinnedSealedTable {
+                binding,
+                table_uid,
+                iceberg_table: table,
+                snapshot_id: Some(1),
+                snapshot_digest: "d1".to_owned(),
+                iceberg_file_paths: Arc::new(std::collections::BTreeSet::new()),
+                iceberg_files: Arc::new(Vec::new()),
+                cached_snapshot: Arc::new(crate::catalog::CachedPinnedSnapshot::empty_for_test()),
+                hot_files: Vec::new(),
+                hot_manifest_digest: "h1".to_owned(),
+                estimated_bytes: 0,
+                publication_revisions: std::collections::HashMap::new(),
+            }
+        };
+
+        let passes = Arc::new(AtomicU64::new(0));
+        let make_session = |cut: &PinnedSealedTable, provider: Arc<OracleTableProvider>| {
+            let state = datafusion::execution::SessionStateBuilder::new()
+                .with_default_features()
+                .with_optimizer_rule(Arc::new(CountOptimizerPasses(Arc::clone(&passes))))
+                .build();
+            let session = SessionContext::new_with_state(state);
+            register_session_table(&session, &cut.binding, provider as _).expect("register");
+            session
+        };
+
+        let sql = "SELECT status_code FROM bifrost.traces.spans WHERE status_code = $1";
+        let (parsed, _) = parse_select(sql).expect("valid select");
+        let params = [QueryParam::String("STATUS_CODE_OK".to_owned())];
+
+        let table_a = exec::tests::projection_fixture_table();
+        let cut_a = make_cut(tenant_a, table_uid_a, table_a.clone());
+        let provider_a = Arc::new(
+            OracleTableProvider::try_new(exec::OracleTableInputs {
+                table: table_a,
+                cached_snapshot: None,
+                objects: exec::tests::fixture_objects(),
+                hot_files: Vec::new(),
+                context: ctx_a.clone(),
+                table_name: table_name.to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider A"),
+        );
+
+        // 1. First query for tenant A: cache miss runs logical optimizer.
+        let session_a1 = make_session(&cut_a, Arc::clone(&provider_a));
+        let (_, cacheable) = Oracle::plan_logical_cached(
+            &session_a1,
+            &ctx_a,
+            &parsed,
+            &params,
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql,
+                cuts: std::slice::from_ref(&cut_a),
+                registered: std::slice::from_ref(&provider_a),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("miss plans");
+        assert!(cacheable);
+        let after_first = passes.load(Ordering::Relaxed);
+        assert!(after_first > 0, "miss must run the logical optimizer");
+
+        // 2. Second identical query for tenant A: hits optimized cache, 0 optimizer passes.
+        let session_a2 = make_session(&cut_a, Arc::clone(&provider_a));
+        let (plan_hit, hit_cacheable) = Oracle::plan_logical_cached(
+            &session_a2,
+            &ctx_a,
+            &parsed,
+            &params,
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql,
+                cuts: std::slice::from_ref(&cut_a),
+                registered: std::slice::from_ref(&provider_a),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("hit plans");
+        assert!(hit_cacheable);
+        assert_eq!(
+            passes.load(Ordering::Relaxed),
+            after_first,
+            "optimized logical cache hit must skip the logical optimizer"
+        );
+        assert!(
+            plan_hit
+                .display_indent()
+                .to_string()
+                .contains("STATUS_CODE_OK")
+        );
+
+        // 3. Different tenant B with identical SQL & params MUST miss the optimized cache.
+        let table_b = exec::tests::projection_fixture_table();
+        let cut_b = make_cut(tenant_b, table_uid_b, table_b.clone());
+        let provider_b = Arc::new(
+            OracleTableProvider::try_new(exec::OracleTableInputs {
+                table: table_b,
+                cached_snapshot: None,
+                objects: exec::tests::fixture_objects(),
+                hot_files: Vec::new(),
+                context: ctx_b.clone(),
+                table_name: table_name.to_owned(),
+                live: None,
+            })
+            .await
+            .expect("provider B"),
+        );
+        let session_b = make_session(&cut_b, Arc::clone(&provider_b));
+        Oracle::plan_logical_cached(
+            &session_b,
+            &ctx_b,
+            &parsed,
+            &params,
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql,
+                cuts: std::slice::from_ref(&cut_b),
+                registered: std::slice::from_ref(&provider_b),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("tenant B plans");
+        let after_tenant_b = passes.load(Ordering::Relaxed);
+        assert!(
+            after_tenant_b > after_first,
+            "different tenant must never hit tenant A's optimized logical cache"
+        );
+
+        // 4. Stable/volatile SQL (`now()`) must NOT enter the optimized logical cache.
+        let volatile_sql = "SELECT status_code, now() AS ts FROM bifrost.traces.spans";
+        let (volatile_parsed, _) = parse_select(volatile_sql).expect("valid volatile select");
+        let session_v1 = make_session(&cut_a, Arc::clone(&provider_a));
+        let (_, v_cacheable) = Oracle::plan_logical_cached(
+            &session_v1,
+            &ctx_a,
+            &volatile_parsed,
+            &[],
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql: volatile_sql,
+                cuts: std::slice::from_ref(&cut_a),
+                registered: std::slice::from_ref(&provider_a),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("volatile plans");
+        assert!(
+            !v_cacheable,
+            "now() query must be flagged non-cacheable before optimization folds it"
+        );
+        let after_v1 = passes.load(Ordering::Relaxed);
+        let session_v2 = make_session(&cut_a, Arc::clone(&provider_a));
+        Oracle::plan_logical_cached(
+            &session_v2,
+            &ctx_a,
+            &volatile_parsed,
+            &[],
+            None,
+            Some(LogicalPlanCacheContext {
+                planner: &planner,
+                sql: volatile_sql,
+                cuts: std::slice::from_ref(&cut_a),
+                registered: std::slice::from_ref(&provider_a),
+                is_distributed: false,
+            }),
+        )
+        .await
+        .expect("second volatile plans");
+        assert!(
+            passes.load(Ordering::Relaxed) > after_v1,
+            "volatile/stable query must never be served from the optimized logical cache"
+        );
+    }
+
+    /// Snapshot-pinned physical plan caching isolates tenants and snapshots,
+    /// charges the shared Oracle memory ledger, rejects dynamic-filter plans,
+    /// and restores isolated per-execution metrics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if tenant/snapshot isolation, ledger accounting, dynamic-filter
+    /// rejection, or metric isolation fails.
+    #[test]
+    fn physical_plan_cache_isolates_tenants_snapshots_and_rejects_dynamic_filters() {
+        use datafusion::physical_expr::expressions::DynamicFilterPhysicalExpr;
+        use datafusion::physical_plan::empty::EmptyExec;
+        use datafusion::physical_plan::filter::FilterExec;
+
+        let oracle_resources = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle_resources
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let idle = used();
+        let planner = OraclePlanner::new(OracleConfig::default())
+            .with_metadata_resources(oracle_resources.metadata());
+
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "id",
+            arrow::datatypes::DataType::Int64,
+            false,
+        )]));
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(Arc::clone(&schema)));
+        let objects = exec::tests::fixture_objects();
+
+        // 1. Dynamic-filter FilterExec must be rejected from physical caching.
+        let dynamic = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![],
+            datafusion::physical_expr::expressions::lit(true),
+        ));
+        let filtered: Arc<dyn ExecutionPlan> =
+            Arc::new(FilterExec::try_new(dynamic, Arc::clone(&empty)).expect("filter"));
+        assert!(
+            prepare_cached_physical_plan(&filtered, Vec::new(), 1, 0, false).is_none(),
+            "plan with DynamicFilterPhysicalExpr must not be cached"
+        );
+
+        // 2. Ordinary plan prepares, charges ledger, and isolates by tenant & snapshot.
+        let template = prepare_cached_physical_plan(&empty, Vec::new(), 2, 4, false)
+            .expect("ordinary plan is cacheable");
+        let tenant_a = DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant A");
+        let tenant_b = DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant B");
+        let table_uid = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
+
+        let key_a_s1 = planner::PhysicalPlanCacheKey {
+            tenant_id: tenant_a,
+            sql: "SELECT id FROM bifrost.traces.spans".to_owned(),
+            params: Vec::new(),
+            snapshots: vec![(table_uid, 0, Some(100))],
+            verification_scope: planner::VerificationRowScope::NotApplicable,
+            service_population: planner::ServicePopulationScope::None,
+            row_limit: None,
+            partition_cap: 8,
+        };
+        let key_b_s1 = planner::PhysicalPlanCacheKey {
+            tenant_id: tenant_b,
+            ..key_a_s1.clone()
+        };
+        let key_a_s2 = planner::PhysicalPlanCacheKey {
+            snapshots: vec![(table_uid, 0, Some(101))],
+            ..key_a_s1.clone()
+        };
+
+        planner.put_physical_plan(key_a_s1.clone(), template);
+        let after_put = used();
+        assert!(after_put > idle, "physical cache entry must charge ledger");
+        assert!(
+            planner.get_physical_plan(&key_b_s1).is_none(),
+            "different tenant must miss physical cache"
+        );
+        assert!(
+            planner.get_physical_plan(&key_a_s2).is_none(),
+            "new snapshot ID must miss physical cache"
+        );
+        let held = planner
+            .get_physical_plan(&key_a_s1)
+            .expect("same tenant + snapshot hits");
+        let restored = restore_cached_physical_plan(&held.template, &objects, tenant_a)
+            .expect("restored physical plan");
+        assert_eq!(restored.schema(), schema);
+
+        // Eviction retains charge until final borrower drops.
+        planner.invalidate_physical_plan_for_test(&key_a_s1);
+        assert_eq!(used(), after_put);
+        drop(held);
+        assert_eq!(used(), idle);
+    }
+
+    /// Executing restored instances of a cached `HashJoinExec` (`CollectLeft`)
+    /// never executes or mutates the cached template itself, and both normal
+    /// completion and early cancellation return query memory-pool reservations
+    /// to baseline while the cache entry stays populated.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the join returns unexpected rows, the cached template retains
+    /// execution metrics, or memory reservations leak after completion or
+    /// cancellation.
+    #[tokio::test]
+    async fn physical_plan_cache_never_executes_template_and_releases_join_reservations() {
+        use arrow::array::Int64Array;
+        use datafusion::common::JoinType;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::TaskContext;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool as _};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_expr::expressions::Column as PhysColumn;
+        use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+        use futures_util::StreamExt as _;
+
+        let oracle_resources = crate::resources::OracleResources::for_test();
+        let planner = OraclePlanner::new(OracleConfig::default())
+            .with_metadata_resources(oracle_resources.metadata());
+        let objects = exec::tests::fixture_objects();
+        let tenant = DataTenantId::new_v7();
+        let table_uid = TableUid::from_bytes(*uuid::Uuid::now_v7().as_bytes());
+
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "id",
+            arrow::datatypes::DataType::Int64,
+            false,
+        )]));
+        let ids: Vec<i64> = (0..1_024).collect();
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(ids))])
+                .expect("batch");
+        let left: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            MemorySourceConfig::try_new(&[vec![batch.clone()]], Arc::clone(&schema), None)
+                .expect("left source"),
+        );
+        let right: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(
+            MemorySourceConfig::try_new(&[vec![batch]], Arc::clone(&schema), None)
+                .expect("right source"),
+        );
+        let on: Vec<(
+            Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+        )> = vec![(
+            Arc::new(PhysColumn::new("id", 0)),
+            Arc::new(PhysColumn::new("id", 0)),
+        )];
+        let join: Arc<dyn ExecutionPlan> = Arc::new(
+            HashJoinExec::try_new(
+                left,
+                right,
+                on,
+                None,
+                &JoinType::Inner,
+                None,
+                PartitionMode::CollectLeft,
+                datafusion::common::NullEquality::NullEqualsNothing,
+                false,
+            )
+            .expect("hash join"),
+        );
+
+        let template = prepare_cached_physical_plan(&join, Vec::new(), 1, 0, false)
+            .expect("hash join is cacheable");
+        let initial_exec = restore_cached_physical_plan(&template, &objects, tenant)
+            .expect("restore initial execution instance");
+        let key = planner::PhysicalPlanCacheKey {
+            tenant_id: tenant,
+            sql:
+                "SELECT l.id FROM bifrost.traces.spans l JOIN bifrost.traces.spans r ON l.id = r.id"
+                    .to_owned(),
+            params: Vec::new(),
+            snapshots: vec![(table_uid, 0, Some(1))],
+            verification_scope: planner::VerificationRowScope::NotApplicable,
+            service_population: planner::ServicePopulationScope::None,
+            row_limit: None,
+            partition_cap: 1,
+        };
+        planner.put_physical_plan(key.clone(), template);
+
+        let pool = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+        let runtime = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(
+                    Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>
+                )
+                .build()
+                .expect("runtime"),
+        );
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+
+        // 1. Initial miss executes the restored copy (not the cached template) to completion.
+        let mut stream = initial_exec
+            .execute(0, Arc::clone(&task_ctx))
+            .expect("execute restored join");
+        let mut total_rows = 0_usize;
+        while let Some(batch) = stream.next().await {
+            total_rows += batch.expect("join batch").num_rows();
+        }
+        drop(stream);
+        drop(initial_exec);
+        assert_eq!(total_rows, 1_024, "join must emit all matching rows");
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "query memory pool reservations must return to 0 after completion while cache stays populated"
+        );
+
+        // The cached template itself was never executed and holds zero output rows.
+        let cached = planner
+            .get_physical_plan(&key)
+            .expect("template remains cached");
+        assert_eq!(
+            cached
+                .template
+                .plan
+                .metrics()
+                .and_then(|m| m.output_rows())
+                .unwrap_or(0),
+            0,
+            "cached physical template must remain clean and unexecuted"
+        );
+
+        // 2. Subsequent hit cancelled mid-stream also returns memory reservations to 0.
+        let hit_exec = restore_cached_physical_plan(&cached.template, &objects, tenant)
+            .expect("restore hit execution instance");
+        let mut hit_stream = hit_exec
+            .execute(0, Arc::clone(&task_ctx))
+            .expect("execute hit join");
+        let first = hit_stream.next().await;
+        assert!(first.is_some(), "hit stream yields at least one batch");
+        drop(hit_stream);
+        drop(hit_exec);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "query memory pool reservations must return to 0 after cancellation while cache stays populated"
+        );
+        assert!(
+            planner.get_physical_plan(&key).is_some(),
+            "cache entry remains populated after completion and cancellation"
+        );
+    }
+
+    /// A narrow projection over large Vortex files preserves its exact
+    /// `cache_writes == true` admission decision across physical plan caching
+    /// and restoration, rather than falling back to summing total file sizes;
+    /// conversely, `cache_writes == false` is also preserved verbatim.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the cached leaf or restored `VortexSource` alters the
+    /// original `cache_writes` decision.
+    #[test]
+    fn physical_plan_cache_preserves_narrow_projection_cache_writes_on_hit() {
+        use datafusion::datasource::listing::PartitionedFile;
+        use datafusion::datasource::physical_plan::{FileScanConfig, FileScanConfigBuilder};
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::object_store::ObjectStoreUrl;
+
+        let objects = exec::tests::fixture_objects();
+        let tenant = DataTenantId::new_v7();
+        let schema = Arc::new(Schema::new(vec![arrow::datatypes::Field::new(
+            "id",
+            arrow::datatypes::DataType::Int64,
+            false,
+        )]));
+
+        let build_vortex_exec = |cache_writes: bool, file_size: u64| -> Arc<dyn ExecutionPlan> {
+            let source = vortex_scan::vortex_source_with_options(
+                &exec::HotObjects::Warehouse(Arc::clone(&objects)),
+                tenant,
+                &schema,
+                cache_writes,
+                Some(1),
+            );
+            let config = FileScanConfigBuilder::new(ObjectStoreUrl::local_filesystem(), source)
+                .with_file(PartitionedFile::new("warehouse/huge.vortex", file_size))
+                .build();
+            DataSourceExec::from_data_source(config)
+        };
+
+        // 1. Narrow projection over a 10 GiB file with cache_writes == true.
+        let huge_file_bytes = 10_u64 * 1024 * 1024 * 1024;
+        let narrow_exec = build_vortex_exec(true, huge_file_bytes);
+        let template = prepare_cached_physical_plan(&narrow_exec, Vec::new(), 1, 0, false)
+            .expect("vortex scan is cacheable");
+        assert_eq!(template.vortex_leaves.len(), 1);
+        assert!(
+            template.vortex_leaves[0].cache_writes,
+            "narrow projection must preserve cache_writes == true despite huge total file size"
+        );
+        let restored =
+            restore_cached_physical_plan(&template, &objects, tenant).expect("restore vortex scan");
+        let restored_exec = (restored.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DataSourceExec>()
+            .expect("DataSourceExec");
+        let restored_config = (restored_exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FileScanConfig>()
+            .expect("FileScanConfig");
+        let restored_vortex = (restored_config.file_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<vortex_datafusion::VortexSource>()
+            .expect("VortexSource");
+        assert_eq!(
+            vortex_scan::source_cache_writes(restored_vortex),
+            Some(true),
+            "restored VortexSource must preserve cache_writes == true"
+        );
+
+        // 2. Wide scan over a small file with cache_writes == false also preserves false.
+        let wide_exec = build_vortex_exec(false, 4096);
+        let template_false = prepare_cached_physical_plan(&wide_exec, Vec::new(), 1, 0, false)
+            .expect("vortex scan is cacheable");
+        assert_eq!(template_false.vortex_leaves.len(), 1);
+        assert!(
+            !template_false.vortex_leaves[0].cache_writes,
+            "cache_writes == false must be preserved verbatim"
+        );
+        let restored_false = restore_cached_physical_plan(&template_false, &objects, tenant)
+            .expect("restore vortex scan");
+        let restored_exec = (restored_false.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<DataSourceExec>()
+            .expect("DataSourceExec");
+        let restored_config = (restored_exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FileScanConfig>()
+            .expect("FileScanConfig");
+        let restored_vortex = (restored_config.file_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<vortex_datafusion::VortexSource>()
+            .expect("VortexSource");
+        assert_eq!(
+            vortex_scan::source_cache_writes(restored_vortex),
+            Some(false),
+            "restored VortexSource must preserve cache_writes == false"
         );
     }
 
@@ -5100,6 +6841,7 @@ mod tests {
             &context,
             &statement(sql),
             &[QueryParam::String(hostile.to_owned())],
+            None,
         )
         .await
         {
@@ -5112,7 +6854,7 @@ mod tests {
             "bound text is not a literal: {shown}"
         );
         assert!(matches!(
-            Oracle::plan_logical(&session, &context, &statement(sql), &[]).await,
+            Oracle::plan_logical(&session, &context, &statement(sql), &[], None).await,
             Err(OracleExecutionError::Public(
                 BifrostError::QueryInvalidSql { .. }
             ))
@@ -5141,7 +6883,7 @@ mod tests {
             "SELECT * FROM bifrost.logs.records",
         ] {
             if let Err(error) =
-                Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await
+                Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await
             {
                 panic!("metadata read {sql} was refused: {error}");
             }
@@ -5155,12 +6897,13 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Oracle::plan_logical(&session, &metadata, &statement(sql), &[]).await,
+                    Oracle::plan_logical(&session, &metadata, &statement(sql), &[], None).await,
                     Err(OracleExecutionError::Public(BifrostError::QueryForbidden))
                 ),
                 "{sql} reached payload without authority"
             );
-            if let Err(error) = Oracle::plan_logical(&session, &payload, &statement(sql), &[]).await
+            if let Err(error) =
+                Oracle::plan_logical(&session, &payload, &statement(sql), &[], None).await
             {
                 panic!("payload authority was refused for {sql}: {error}");
             }
@@ -5195,8 +6938,8 @@ mod tests {
     }
 
     /// Proves execution read at any scope admits the managed verification
-    /// tables and no other table, while a table grant still admits only its
-    /// own table.
+    /// tables and the PR review generations and no other table, `bifrost.github`
+    /// included, while a table grant still admits only its own table.
     ///
     /// # Panics
     ///
@@ -5232,10 +6975,17 @@ mod tests {
         let logs = resolved(BifrostNamespace::Logs, "records");
         authorize_resolved_tables(&family, &results)
             .expect("execution read admits the verification table");
-        assert!(matches!(
-            authorize_resolved_tables(&family, &logs),
-            Err(BifrostError::QueryForbidden)
-        ));
+        authorize_resolved_tables(
+            &family,
+            &resolved(BifrostNamespace::Github, "pull_request_reviews"),
+        )
+        .expect("execution read admits the PR review generations");
+        for denied in [logs.clone(), resolved(BifrostNamespace::Github, "other")] {
+            assert!(matches!(
+                authorize_resolved_tables(&family, &denied),
+                Err(BifrostError::QueryForbidden)
+            ));
+        }
         let table = context(&[Permission::bifrost_query_read()]);
         authorize_resolved_tables(&table, &logs).expect("the query grant admits its table");
         authorize_resolved_tables(&table, &results)
@@ -5244,6 +6994,37 @@ mod tests {
             authorize_resolved_tables(&context(&[]), &results),
             Err(BifrostError::QueryForbidden)
         ));
+    }
+
+    /// Proves only the tenant SYSTEM principal reaches executed query
+    /// profiles: a tenant admin holding tenant-wide query read is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a non-SYSTEM principal is admitted or SYSTEM is refused.
+    #[test]
+    fn executed_query_profiles_admit_only_the_system_principal() {
+        use crate::namespaces::BifrostNamespace;
+        use wyrd_runtime::PrincipalKind;
+
+        let tenant = DataTenantId::new_v7();
+        let binding = TenantTableBinding::resolve((
+            tenant,
+            TableRef::new(BifrostNamespace::Audit, "query_profiles"),
+        ))
+        .expect("tenant table binding");
+        let profiles = vec![(binding, TableUid::from_bytes([7; 16]))];
+        let mut context = payload_context(&[Permission::bifrost_query_read()]);
+        context.principal.tenant_id = tenant;
+        context.data_tenant_id = tenant;
+        context.principal.kind = PrincipalKind::TenantAdmin;
+
+        assert!(matches!(
+            authorize_resolved_tables(&context, &profiles),
+            Err(BifrostError::QueryForbidden)
+        ));
+        context.principal.kind = PrincipalKind::System;
+        authorize_resolved_tables(&context, &profiles).expect("SYSTEM reads executed profiles");
     }
 
     /// A session whose `bifrost.verification.results` and `.evidence` hold
@@ -5284,6 +7065,7 @@ mod tests {
             &family,
             &statement("SELECT result_id FROM bifrost.verification.results"),
             &[],
+            None,
         )
         .await
         .expect("plan builds");
@@ -5417,7 +7199,7 @@ mod tests {
         let rows = |context: AuthorizedQueryContext, sql: &'static str| {
             let session = &session;
             async move {
-                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[])
+                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[], None)
                     .await
                     .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
                 let batches = session
@@ -5513,6 +7295,244 @@ mod tests {
             .await,
             vec!["o1", "p1"]
         );
+    }
+
+    /// Proves a Service-scoped read sees only the selected population in every
+    /// scan. Exact: `workload_card_uid` tables keep the selected Service's rows,
+    /// `subject_card_uid` tables keep its declared components' rows, a table
+    /// with both keeps either (another release's row whose subject is a
+    /// declared component included), through
+    /// CTEs, joins, subqueries and aggregation; an unscoped read sees every
+    /// row; and a scan with neither column is refused rather than unscoped.
+    /// Family: `service_name` tables keep every row of the recorded name,
+    /// and a scan without that column is refused.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a scoped read returns a row outside the population or an
+    /// unsupported scan is admitted.
+    #[tokio::test]
+    async fn service_scoped_reads_see_only_the_selected_population() {
+        use datafusion::arrow::array::{Array, AsArray, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Int64Type, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::catalog::{
+            CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider, SchemaProvider,
+        };
+        use wyrd_spec::analytics::ResolvedPopulation;
+        use wyrd_spec::ids::CardUid;
+        use wyrd_spec::vala::managed_columns::{SERVICE_NAME, SUBJECT_CARD_UID, WORKLOAD_CARD_UID};
+
+        const SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a1";
+        const OTHER_SERVICE: &str = "01927b4c-0000-7000-8000-0000000000a2";
+        const COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b1";
+        const OTHER_COMPONENT: &str = "01927b4c-0000-7000-8000-0000000000b2";
+        let provider = MemorySchemaProvider::new();
+        for (name, column, values) in [
+            (
+                "spans",
+                WORKLOAD_CARD_UID,
+                vec![SERVICE, OTHER_SERVICE, SERVICE],
+            ),
+            (
+                "events",
+                SUBJECT_CARD_UID,
+                vec![COMPONENT, OTHER_COMPONENT, COMPONENT],
+            ),
+            (
+                "named",
+                SERVICE_NAME,
+                vec!["checkout", "search", "checkout"],
+            ),
+            ("plain", "id_copy", vec!["x", "y", "z"]),
+        ] {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+                Field::new(column, DataType::Utf8, true),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec!["1", "2", "3"])),
+                    Arc::new(StringArray::from(values)),
+                ],
+            )
+            .expect("fixture batch builds");
+            let table = datafusion::datasource::MemTable::try_new(schema, vec![vec![batch]])
+                .expect("fixture table builds");
+            provider
+                .register_table(name.to_owned(), Arc::new(table))
+                .expect("table registers");
+        }
+        // A table carrying both columns: a row belongs by its workload or by a declared component subject.
+        let both = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(WORKLOAD_CARD_UID, DataType::Utf8, true),
+            Field::new(SUBJECT_CARD_UID, DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&both),
+            vec![
+                Arc::new(StringArray::from(vec!["1", "2", "3", "4"])),
+                Arc::new(StringArray::from(vec![
+                    Some(SERVICE),
+                    Some(OTHER_SERVICE),
+                    Some(OTHER_SERVICE),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    OTHER_COMPONENT,
+                    COMPONENT,
+                    OTHER_COMPONENT,
+                    COMPONENT,
+                ])),
+            ],
+        )
+        .expect("fixture batch builds");
+        provider
+            .register_table(
+                "records".to_owned(),
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(both, vec![vec![batch]])
+                        .expect("fixture table builds"),
+                ),
+            )
+            .expect("table registers");
+        let catalog = MemoryCatalogProvider::new();
+        catalog
+            .register_schema("bifrost", Arc::new(provider))
+            .expect("schema registers");
+        let session = SessionContext::new();
+        session.register_catalog("bifrost", Arc::new(catalog));
+
+        let population = ResolvedPopulation::Exact {
+            service: serde_json::from_value(serde_json::json!({
+                "kind": "Service", "name": "checkout", "version": "1.0.0"
+            }))
+            .expect("service reference"),
+            service_uid: CardUid::new(SERVICE).expect("uid"),
+            component_uids: vec![CardUid::new(COMPONENT).expect("uid")],
+        };
+        let scoped = || {
+            payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(population.clone()))
+        };
+        let rows = |context: AuthorizedQueryContext, sql: &'static str| {
+            let session = &session;
+            async move {
+                let plan = Oracle::plan_logical(session, &context, &statement(sql), &[], None)
+                    .await
+                    .unwrap_or_else(|error| panic!("{sql} plans: {error}"));
+                let batches = session
+                    .execute_logical_plan(plan)
+                    .await
+                    .expect("plan executes")
+                    .collect()
+                    .await
+                    .expect("plan collects");
+                let mut values = Vec::new();
+                for batch in &batches {
+                    let column = batch.column(0);
+                    for index in 0..column.len() {
+                        values.push(match column.as_string_opt::<i32>() {
+                            Some(text) => text.value(index).to_owned(),
+                            None => column.as_primitive::<Int64Type>().value(index).to_string(),
+                        });
+                    }
+                }
+                values.sort();
+                values
+            }
+        };
+
+        for (sql, expected) in [
+            ("SELECT id FROM bifrost.bifrost.spans", vec!["1", "3"]),
+            ("SELECT id FROM bifrost.bifrost.events", vec!["1", "3"]),
+            ("SELECT count(*) FROM bifrost.bifrost.spans", vec!["2"]),
+            (
+                "SELECT id FROM bifrost.bifrost.records",
+                vec!["1", "2", "4"],
+            ),
+            (
+                "SELECT id FROM bifrost.bifrost.spans WHERE workload_card_uid <> '01927b4c-0000-7000-8000-0000000000a1'",
+                vec![],
+            ),
+            (
+                "WITH recent AS (SELECT id FROM bifrost.bifrost.spans) SELECT id FROM recent",
+                vec!["1", "3"],
+            ),
+            (
+                "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.events e ON s.id = e.id",
+                vec!["1", "3"],
+            ),
+            (
+                "SELECT id FROM bifrost.bifrost.events WHERE id IN (SELECT id FROM bifrost.bifrost.spans)",
+                vec!["1", "3"],
+            ),
+        ] {
+            assert_eq!(rows(scoped(), sql).await, expected, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                payload_context(&[Permission::bifrost_query_read()]),
+                "SELECT id FROM bifrost.bifrost.spans"
+            )
+            .await,
+            vec!["1", "2", "3"],
+            "an unscoped read keeps every row"
+        );
+        for sql in [
+            "SELECT id FROM bifrost.bifrost.plain",
+            "SELECT s.id FROM bifrost.bifrost.spans s JOIN bifrost.bifrost.plain p ON s.id = p.id",
+        ] {
+            assert!(
+                matches!(
+                    Oracle::plan_logical(&session, &scoped(), &statement(sql), &[], None).await,
+                    Err(OracleExecutionError::Public(
+                        BifrostError::QueryPopulationUnsupported
+                    ))
+                ),
+                "{sql} must be refused, not unscoped"
+            );
+        }
+
+        // A Service family keeps every row recorded under its name, whatever
+        // the version, in every scan; edited SQL naming another Service
+        // still sees none of it, and a scan without the name is refused.
+        let family = || {
+            payload_context(&[Permission::bifrost_query_read()]).scoped_to(Some(
+                ResolvedPopulation::Family {
+                    service_name: "checkout".to_owned(),
+                },
+            ))
+        };
+        for (sql, expected) in [
+            ("SELECT id FROM bifrost.bifrost.named", vec!["1", "3"]),
+            (
+                "SELECT id FROM bifrost.bifrost.named WHERE service_name = 'search'",
+                vec![],
+            ),
+            (
+                "WITH n AS (SELECT id FROM bifrost.bifrost.named) SELECT id FROM n WHERE id IN (SELECT id FROM bifrost.bifrost.named)",
+                vec!["1", "3"],
+            ),
+            ("SELECT count(*) FROM bifrost.bifrost.named", vec!["2"]),
+        ] {
+            assert_eq!(rows(family(), sql).await, expected, "{sql}");
+        }
+        for sql in [
+            "SELECT id FROM bifrost.bifrost.spans",
+            "SELECT n.id FROM bifrost.bifrost.named n JOIN bifrost.bifrost.plain p ON n.id = p.id",
+        ] {
+            assert!(
+                matches!(
+                    Oracle::plan_logical(&session, &family(), &statement(sql), &[], None).await,
+                    Err(OracleExecutionError::Public(
+                        BifrostError::QueryPopulationUnsupported
+                    ))
+                ),
+                "{sql} must be refused, not unscoped"
+            );
+        }
     }
 
     /// Builds one Bifrost table scope for the supplied schema and UID.
@@ -6008,6 +8028,8 @@ mod tests {
                 sql: sql.to_owned(),
                 params: Vec::new(),
                 deadline_ms: None,
+                profile: false,
+                row_limit: None,
             };
             assert!(
                 planner

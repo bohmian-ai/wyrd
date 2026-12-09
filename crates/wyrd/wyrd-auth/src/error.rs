@@ -81,14 +81,26 @@ pub(crate) fn relying_party_error(error: RelyingPartyError) -> WyrdError {
 /// Every auth workflow that reads or writes the tenant auth tables answers a
 /// store outage the same way: a retryable `503` that names no table, query, or
 /// driver detail.
+///
+/// The one exception is the tenant member limit, which every User creation
+/// path refuses the same way: a `409` that names the limit.
 pub(crate) fn store_error(error: impl Into<SqlError>) -> WyrdError {
     let error = error.into();
+    if matches!(&error, SqlError::CheckViolation { constraint } if constraint == MEMBER_LIMIT) {
+        return WyrdError::MemberLimitReached {
+            message: "the tenant holds its member limit; no member can be added".to_owned(),
+            details: json!({}),
+        };
+    }
     tracing::warn!(error = %error, "auth store unavailable");
     WyrdError::AuthVerifyUnavailable {
         message: "auth backend unavailable".to_owned(),
         details: json!({ "retry_after_seconds": 1 }),
     }
 }
+
+/// Check constraint the User insert trigger raises at the tenant member limit.
+const MEMBER_LIMIT: &str = "auth_users_member_limit";
 
 /// Convert a token-verifier [`AuthError`] to the public [`WyrdError`] catalog.
 pub(crate) fn auth_error_to_wyrd(error: AuthError) -> WyrdError {
@@ -148,5 +160,26 @@ fn invalid_token(message: &str) -> WyrdError {
     WyrdError::InvalidToken {
         message: message.to_owned(),
         details: json!({}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wyrd_sql::SqlError;
+
+    use super::store_error;
+
+    /// Every User creation path answers the member limit with its 409, and
+    /// any other check violation with the fail-closed store outage.
+    #[test]
+    fn store_error_names_the_member_limit_and_hides_other_failures() {
+        let limit = store_error(SqlError::CheckViolation {
+            constraint: "auth_users_member_limit".to_owned(),
+        });
+        assert_eq!(limit.code(), "WYRD_AUTH_409_MEMBER_LIMIT_REACHED");
+        let other = store_error(SqlError::CheckViolation {
+            constraint: "auth_users_status_check".to_owned(),
+        });
+        assert_eq!(other.code(), "WYRD_AUTH_503_VERIFY_UNAVAILABLE");
     }
 }

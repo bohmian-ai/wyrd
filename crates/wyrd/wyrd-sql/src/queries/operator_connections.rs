@@ -23,11 +23,18 @@ use wyrd_spec::operator_connection::{
 
 use crate::TenantConn;
 
-/// Every column a connection read returns, as a literal for `concat!`.
+/// The redacted view's columns, as a literal for `concat!`.
+macro_rules! view_columns {
+    () => {
+        "connection_id, provider, name, config, status, created_at, updated_at"
+    };
+}
+
+/// Every column a stored-connection read returns: the view plus the sealed
+/// secret, as a literal for `concat!`.
 macro_rules! columns {
     () => {
-        "connection_id, provider, name, config, status, secret_ciphertext, secret_version, \
-         created_at, updated_at"
+        concat!(view_columns!(), ", secret_ciphertext, secret_version")
     };
 }
 
@@ -44,11 +51,20 @@ const INSERT_SQL: &str = concat!(
     columns!()
 );
 
-/// List the tenant's connections.
+/// The tenant's connections in (provider, name) order, resuming after the
+/// connection `$1` names and stopping after `$2` rows (all when `NULL`), on
+/// the tenant (provider, name) unique index. Connections are never deleted,
+/// so a resume key always resolves. Only the redacted view is selected:
+/// listing never reads a sealed secret.
 const LIST_SQL: &str = concat!(
     "SELECT ",
-    columns!(),
-    " FROM wyrd.operator_connections ORDER BY provider, name, connection_id"
+    view_columns!(),
+    " FROM wyrd.operator_connections
+      WHERE $1::uuid IS NULL OR (provider, name) > (
+                SELECT a.provider, a.name FROM wyrd.operator_connections a
+                 WHERE a.connection_id = $1)
+      ORDER BY provider, name
+      LIMIT $2"
 );
 
 /// Read one connection by identity.
@@ -162,17 +178,23 @@ pub async fn insert_connection(
     row.map(ConnectionRow::into_stored).transpose()
 }
 
-/// List the tenant's connections in name order.
+/// List the tenant's connections in (provider, name) order as redacted
+/// views, after the connection `after` names, up to `limit` rows or all of
+/// them when `None`. The sealed secret is never read.
 ///
 /// # Errors
 /// Returns the database error when the read fails, or a decode error.
 pub async fn list_connections(
     conn: &mut TenantConn<'_>,
-) -> Result<Vec<StoredConnection>, SqlxError> {
-    let rows: Vec<ConnectionRow> = sqlx::query_as(LIST_SQL)
+    after: Option<OperatorConnectionId>,
+    limit: Option<i64>,
+) -> Result<Vec<OperatorConnectionView>, SqlxError> {
+    let rows: Vec<ViewRow> = sqlx::query_as(LIST_SQL)
+        .bind(after.map(|id| id.as_uuid()))
+        .bind(limit)
         .fetch_all(&mut **conn.transaction())
         .await?;
-    rows.into_iter().map(ConnectionRow::into_stored).collect()
+    rows.into_iter().map(ViewRow::into_view).collect()
 }
 
 /// Read one connection by identity.
@@ -242,9 +264,9 @@ pub async fn update_connection(
     row.map(ConnectionRow::into_stored).transpose()
 }
 
-/// One `wyrd.operator_connections` row.
+/// The redacted columns of one `wyrd.operator_connections` row.
 #[derive(sqlx::FromRow)]
-struct ConnectionRow {
+struct ViewRow {
     /// Identity.
     connection_id: Uuid,
     /// Stored provider name.
@@ -255,23 +277,19 @@ struct ConnectionRow {
     config: Json<OperatorConnectionConfig>,
     /// Stored status name.
     status: String,
-    /// Secret envelope.
-    secret_ciphertext: Vec<u8>,
-    /// Secret version.
-    secret_version: i32,
     /// Creation time.
     created_at: DateTime<Utc>,
     /// Update time.
     updated_at: DateTime<Utc>,
 }
 
-impl ConnectionRow {
-    /// Decode the row into typed values.
+impl ViewRow {
+    /// Decode the row into the redacted view.
     ///
     /// # Errors
     /// Returns [`SqlxError::Decode`] for a malformed identity, name, status,
     /// or a provider that disagrees with the stored authority.
-    fn into_stored(self) -> Result<StoredConnection, SqlxError> {
+    fn into_view(self) -> Result<OperatorConnectionView, SqlxError> {
         let provider: OperatorProvider = stored(self.provider.parse())?;
         let Json(config) = self.config;
         if config.provider() != provider {
@@ -279,15 +297,37 @@ impl ConnectionRow {
                 "operator connection provider disagrees with its config".into(),
             ));
         }
+        Ok(OperatorConnectionView {
+            connection_id: stored(OperatorConnectionId::new(self.connection_id))?,
+            name: stored(ConnectionName::new(self.name))?,
+            config,
+            status: stored(self.status.parse())?,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        })
+    }
+}
+
+/// One full `wyrd.operator_connections` row: the view plus the sealed secret.
+#[derive(sqlx::FromRow)]
+struct ConnectionRow {
+    /// The redacted columns.
+    #[sqlx(flatten)]
+    view: ViewRow,
+    /// Secret envelope.
+    secret_ciphertext: Vec<u8>,
+    /// Secret version.
+    secret_version: i32,
+}
+
+impl ConnectionRow {
+    /// Decode the row into typed values.
+    ///
+    /// # Errors
+    /// Returns [`SqlxError::Decode`] when the view columns are malformed.
+    fn into_stored(self) -> Result<StoredConnection, SqlxError> {
         Ok(StoredConnection {
-            view: OperatorConnectionView {
-                connection_id: stored(OperatorConnectionId::new(self.connection_id))?,
-                name: stored(ConnectionName::new(self.name))?,
-                config,
-                status: stored(self.status.parse())?,
-                created_at: self.created_at,
-                updated_at: self.updated_at,
-            },
+            view: self.view.into_view()?,
             sealed: SealedSecret {
                 envelope: self.secret_ciphertext,
             },
@@ -302,4 +342,88 @@ where
     E: StdError + Send + Sync + 'static,
 {
     value.map_err(|error| SqlxError::Decode(Box::new(error)))
+}
+
+#[cfg(test)]
+mod pg_tests {
+    use serde_json::Value;
+    use sqlx::AssertSqlSafe;
+    use sqlx::types::{Json, Uuid};
+    use wyrd_dev_fixtures::pg::PgFixture;
+
+    use super::LIST_SQL;
+
+    /// The node types of `plan` and every relation it scans sequentially.
+    fn shape(plan: &Value) -> (Vec<Value>, Vec<Value>) {
+        let (mut types, mut scans) = (Vec::new(), Vec::new());
+        let mut nodes = vec![&plan[0]["Plan"]];
+        while let Some(node) = nodes.pop() {
+            types.push(node["Node Type"].clone());
+            if node["Node Type"] == "Seq Scan" {
+                scans.push(node["Relation Name"].clone());
+            }
+            nodes.extend(node["Plans"].as_array().into_iter().flatten());
+        }
+        (types, scans)
+    }
+
+    /// Under the tenant policy, with 20,000 analyzed connections of another
+    /// tenant and 300 of this one, a connection page, first or continued,
+    /// reads connections on the tenant (provider, name) key in order, and the
+    /// resume key by its primary key: no sequential scan and no sort.
+    ///
+    /// # Panics
+    /// Panics when the fixture cannot start, seeding or `EXPLAIN` fails, or a
+    /// plan scans or sorts the connections.
+    #[tokio::test]
+    async fn connection_pages_read_the_tenant_connections_in_key_order() {
+        let fixture = PgFixture::start().await.expect("fixture starts");
+        let neighbor = fixture
+            .seed_additional_tenant("operator-plan-neighbor")
+            .await
+            .expect("neighbor tenant");
+        let superuser = fixture.superuser_pool().expect("superuser pool");
+        let mut seed = superuser.acquire().await.expect("seed connection");
+        let mut resume = Uuid::nil();
+        for (tenant, count) in [
+            (neighbor.as_uuid(), 20_000),
+            (fixture.data_tenant_id().as_uuid(), 300),
+        ] {
+            let ids: Vec<Uuid> = sqlx::query_scalar(
+                "INSERT INTO wyrd.operator_connections
+                     (connection_id, data_tenant_id, provider, name, config, secret_ciphertext,
+                      secret_version, sub_principal_id, act_principal_id, updated_by,
+                      created_at, updated_at)
+                 SELECT gen_random_uuid(), $1, 'slack', format('ops-%s', g),
+                        '{\"provider\":\"slack\",\"workspace_id\":\"T1\"}', '\\x07', 1,
+                        gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), now(), now()
+                   FROM generate_series(1, $2) AS g
+                 RETURNING connection_id",
+            )
+            .bind(tenant)
+            .bind(count)
+            .fetch_all(&mut *seed)
+            .await
+            .expect("connections seed");
+            resume = ids[ids.len() / 2];
+        }
+        sqlx::query("ANALYZE wyrd.operator_connections")
+            .execute(&mut *seed)
+            .await
+            .expect("analyze");
+
+        let mut conn = fixture.tenant_conn().await.expect("tenant conn");
+        for after in [None, Some(resume)] {
+            let (Json(plan),): (Json<Value>,) =
+                sqlx::query_as(AssertSqlSafe(format!("EXPLAIN (FORMAT JSON) {LIST_SQL}")))
+                    .bind(after)
+                    .bind(101_i64)
+                    .fetch_one(&mut **conn.transaction())
+                    .await
+                    .expect("connection page explains");
+            let (types, scans) = shape(&plan);
+            assert!(scans.is_empty(), "{plan}");
+            assert!(!types.contains(&Value::from("Sort")), "{plan}");
+        }
+    }
 }

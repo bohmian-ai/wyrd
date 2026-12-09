@@ -16,9 +16,10 @@ deterministic and discoverable.
 - Stable names; typed inputs and outputs from `wyrd-spec`; stable codes from
   the `WyrdError` catalog; concise descriptions; examples where useful; tests
   for schema and behavior.
-- Read operations are always available; write operations require explicit
-  scopes. A write scope never bypasses the owning domain's authorization
-  check.
+- Not every capability ships MCP; its approved spec names its surfaces. Where
+  it does, read operations are always available; write operations require
+  explicit scopes. A write scope never bypasses the owning domain's
+  authorization check.
 - Choose surfaces from the journey, not endpoint parity. Public MCP
   advertises a fixed direct shortlist (`wyrd.guide`, `cards.list`,
   `cards.get`, `bifrost.list_tables`, `bifrost.describe_table`,

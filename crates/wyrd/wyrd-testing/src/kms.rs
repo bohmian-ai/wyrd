@@ -87,6 +87,29 @@ impl TransitFixture {
             .filter(|request| request.url.path().contains(&segment))
             .count()
     }
+
+    /// Number of `decrypt` requests whose associated data names `owner`, such
+    /// as a stored secret's connection id: how many times that one envelope
+    /// has been opened, whatever else the server decrypted meanwhile.
+    ///
+    /// # Panics
+    /// Panics when the mock server does not record requests.
+    pub async fn decrypts_naming(&self, owner: &str) -> usize {
+        let engine = base64::engine::general_purpose::STANDARD;
+        self.server
+            .received_requests()
+            .await
+            .expect("transit fixture records requests")
+            .iter()
+            .filter(|request| request.url.path().contains("/decrypt/"))
+            .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+            .filter_map(|body| engine.decode(body["associated_data"].as_str()?).ok())
+            .filter(|aad| {
+                aad.windows(owner.len())
+                    .any(|part| part == owner.as_bytes())
+            })
+            .count()
+    }
 }
 
 /// A `vault_transit` `[kms]` at `endpoint` sealing under `active` and

@@ -14,6 +14,7 @@ import type {
   ListCardsRequest,
   ListCardsResponse,
   QueryParam,
+  QueryProfileHistoryEntry,
   RegisteredCard,
   TableDescription,
   VerificationExecutionState
@@ -21,7 +22,17 @@ import type {
 
 import problems from './problems.json' with { type: 'json' };
 
-export type { ArtifactInventoryResponse, CardRef, CardSummary, GithubConnectionView, QueryColumn, QueryParam, RegisteredCard } from 'wyrd-ai';
+export type {
+  ArtifactInventoryResponse,
+  CardRef,
+  CardSummary,
+  GithubConnectionView,
+  QueryColumn,
+  QueryExecutionProfile,
+  QueryParam,
+  QueryProfileHistoryEntry,
+  RegisteredCard
+} from 'wyrd-ai';
 
 /** One file registration recorded for a Card version. */
 export type StoredArtifactEntry = ArtifactInventoryResponse['artifacts'][number];
@@ -60,8 +71,15 @@ export type WireRequest =
       readonly deadline_ms?: number;
       readonly max_rows?: number;
       readonly max_bytes?: number;
+      /** Most rows the server produces: the statement's outermost LIMIT, applied before it runs. */
+      readonly row_limit?: number;
+      /** Ask the server to snapshot and retain this execution's profile on its terminal. */
+      readonly profile?: boolean;
     }
-  | { readonly op: 'bifrost.list_tables' }
+  /** The retained profile of one earlier profiled query, by its request id. */
+  | { readonly op: 'bifrost.query_profile'; readonly request_id: string }
+  /** The readable tables: every one, or with any selection field one page in `namespace.name` byte order. */
+  | ({ readonly op: 'bifrost.list_tables' } & CardTypes.ListTablesQuery)
   | { readonly op: 'bifrost.describe_table'; readonly namespace: string; readonly name: string }
   | { readonly op: 'bifrost.validate_predicate'; readonly namespace: string; readonly name: string; readonly expression: string }
   | { readonly op: 'verification.get_execution'; readonly execution_id: string }
@@ -69,6 +87,14 @@ export type WireRequest =
   | { readonly op: 'github.get_connection' }
   /** One Card by kind and server-minted UID: the existing `cards/by-uid` read, for an execution that retains only its Verifier's UID. */
   | { readonly op: 'cards.get_by_uid'; readonly kind: CardRef['kind']; readonly card_uid: string }
+  /** The caller's readable Card versions counted per kind, and the newest registrations: the `cards/inventory` read. */
+  | { readonly op: 'cards.inventory' }
+  /** Many Cards by exact ref or UID in one registry statement: the `cards/lookup` read. */
+  | ({ readonly op: 'cards.lookup' } & CardTypes.CardLookupRequest)
+  /** One page of the Cards related to one exact Card, in one registry statement: the `cards/related` read. */
+  | ({ readonly op: 'cards.related' } & CardTypes.RelatedCardsRequest)
+  /** One page of Repository families with selection, access and bindings: the `cards/repositories` read. */
+  | ({ readonly op: 'cards.repositories' } & CardTypes.ListRepositoriesRequest)
   | { readonly op: 'verification.get_execution_details'; readonly execution_id: string }
   /** The reader's own assessment of one finding of the selected report and one page of other authors'. */
   | ({ readonly op: 'verification.get_finding_feedback'; readonly execution_id: string } & CardTypes.FindingFeedbackQuery)
@@ -115,18 +141,34 @@ export interface TableListing {
 /** A table description as JSON carries it: the exact table version stays the server's decimal string. */
 export type TableDescriptionWire = Omit<TableDescription, 'table_version'> & { readonly table_version: string };
 
+/**
+ * One exact Card as the server's exact read returns it: the envelope and its
+ * server-recorded registration and update times, which the envelope itself
+ * does not carry.
+ */
+export interface CardRead {
+  readonly card: RegisteredCard;
+  readonly created_at: string;
+  readonly updated_at: string;
+}
+
 /** The response each read produces, keyed by its operation. */
 export interface WireResponses {
-  'cards.get_by_ref': RegisteredCard;
+  'cards.get_by_ref': CardRead;
   'cards.list': ListCardsResponse;
   'cards.list_artifacts': ArtifactInventoryResponse;
   'bifrost.query': QueryResult;
+  'bifrost.query_profile': QueryProfileHistoryEntry;
   'bifrost.list_tables': TableListing;
   'bifrost.describe_table': TableDescriptionWire;
   'bifrost.validate_predicate': { readonly expression: string };
   'verification.get_execution': VerificationExecutionState;
   'github.get_connection': GithubConnectionView;
   'cards.get_by_uid': RegisteredCard;
+  'cards.inventory': CardTypes.CardInventoryResponse;
+  'cards.lookup': CardTypes.CardLookupResponse;
+  'cards.related': CardTypes.RelatedCardsResponse;
+  'cards.repositories': CardTypes.ListRepositoriesResponse;
   'verification.get_execution_details': CardTypes.VerificationDetails;
   'verification.get_finding_feedback': CardTypes.FindingFeedbackPage;
   'verification.list_invocations': CardTypes.InvocationPage;
@@ -192,4 +234,17 @@ export interface ActionProps {
   readonly actions?: Readonly<Record<string, ActionState>>;
   /** Receives each typed intent; absent, the component's actions are unavailable. */
   readonly onaction?: (intent: ActionIntent) => void;
+}
+
+/** The URL a routing host gives a navigation intent, or undefined where it routes none. */
+export type IntentLink = (intent: ActionIntent) => string | undefined;
+
+/**
+ * How a component renders one navigation: a real link where the host's
+ * `link` routes the intent, so the browser preloads it on hover, else a
+ * button that emits it to `onaction`.
+ */
+export function navigation(intent: ActionIntent, link: IntentLink | undefined, onaction: ActionProps['onaction'], disabled = false) {
+  const href = link?.(intent);
+  return href ? { tag: 'a', attrs: { href } } : { tag: 'button', attrs: { type: 'button', disabled: disabled || !onaction, onclick: () => onaction?.(intent) } };
 }

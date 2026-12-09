@@ -25,19 +25,25 @@
 //!    writer activates it only after Scribe acknowledges the record. The
 //!    delivery is answered only once every activation committed, so a
 //!    non-2xx answer leaves GitHub's delivery failed and redeliverable, and
-//!    a redelivery replays the same reserved executions.
+//!    a redelivery replays the same reserved executions. Once every
+//!    activation committed, the generation's rows of
+//!    `bifrost.github.pull_request_reviews`, one per execution, are staged
+//!    as first-wins frames that nothing waits for: PR history never holds
+//!    back admission, input records or activation.
 //!
 //! GitHub never redelivers a failed delivery itself.
 //! [`GithubConnections::recover_deliveries`] scans the App's own delivery
 //! log and asks GitHub to redeliver each recent delivery that never got a
 //! 2xx answer, so recovery always replays GitHub's original delivery.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Utc;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use vala_bifrost_redux::tables::github::{AdmissionDisposition, FrozenMember, PullRequestReview};
 use wyrd_runtime::Permission;
 use wyrd_spec::DataTenantId;
 use wyrd_spec::auth::{Attribution, CardPermissionScope};
@@ -51,15 +57,16 @@ use wyrd_spec::verification::VerificationExecutionStatus;
 use wyrd_spec::verification::execution::{PullRequestActivation, PullRequestRef};
 use wyrd_sql::queries::cards::{card_scopes, repository_family_name, selected_repository};
 use wyrd_sql::queries::verifier_executions::{
-    Admission, Admitted, PullRequestAdmission, PullRequestEnd, PullRequestExecution,
-    PullRequestGeneration, PullRequestKey, PullRequestTarget, VerifierExecutionQueue,
+    Admission, Admitted, PullRequestAdmission, PullRequestCause, PullRequestEnd,
+    PullRequestExecution, PullRequestGeneration, PullRequestKey, PullRequestPins,
+    PullRequestTarget, VerifierExecutionQueue,
 };
 
 use super::app::{GithubApp, PullRequestBody, unavailable};
 use super::service::{GithubConnections, InstallationAccess};
 use crate::audit;
 use crate::components::auth::Caller;
-use crate::scribe_outbox::{ScribeWrite, stage_cancelled};
+use crate::scribe_outbox::{ScribeTable, ScribeWrite, stage_cancelled};
 use crate::state::registry_db_error;
 use crate::verification::authority::{AuthorityRefusal, BackgroundAuthority};
 use crate::verification::results::{InputRecord, ResultPayloadBuilder, ResultRun};
@@ -80,8 +87,13 @@ fn review_resource(repository_id: &RepositoryId, number: u64) -> String {
 /// What asks for a PR observation to be decided.
 #[derive(Clone, Copy)]
 enum Admitting<'r> {
-    /// A provider delivery with this id.
-    Delivery(&'r str),
+    /// A provider delivery with this id, of an event that `cause`d it.
+    Delivery {
+        /// The delivery's id.
+        id: &'r str,
+        /// The delivered action.
+        cause: PullRequestCause,
+    },
     /// An explicit fresh-review request by `caller` under `key`.
     Request {
         /// The authenticated requester.
@@ -100,7 +112,7 @@ impl Admitting<'_> {
     /// Returns the refusal for a request.
     fn nothing<T>(self, reason: &str) -> Result<Option<T>, WyrdError> {
         match self {
-            Self::Delivery(_) => Ok(None),
+            Self::Delivery { .. } => Ok(None),
             Self::Request { .. } => Err(WyrdError::GithubPullRequestNotReviewable {
                 message: format!("the pull request cannot be reviewed now: {reason}"),
                 details: serde_json::json!({ "reason": reason }),
@@ -145,17 +157,21 @@ struct EditChanges {
 }
 
 impl PullRequestEvent {
-    /// Whether the event can change what the PR's current source is: open,
-    /// reopen, ready for review, a new head, a base change, draft
-    /// conversion, or close. Metadata-only edits, labels, assignments and
-    /// reviews cannot.
-    pub(crate) fn observable(&self) -> bool {
-        match self.action.as_str() {
-            "opened" | "reopened" | "ready_for_review" | "synchronize" | "converted_to_draft"
-            | "closed" => true,
-            "edited" => self.changes.base.is_some(),
-            _ => false,
-        }
+    /// The admission cause of an event that can change what the PR's
+    /// current source is: open, reopen, ready for review, a new head, a
+    /// base change, draft conversion, or close. `None` for metadata-only
+    /// edits, labels, assignments and reviews, which cannot.
+    pub(crate) fn cause(&self) -> Option<PullRequestCause> {
+        Some(match self.action.as_str() {
+            "opened" => PullRequestCause::Opened,
+            "reopened" => PullRequestCause::Reopened,
+            "ready_for_review" => PullRequestCause::ReadyForReview,
+            "synchronize" => PullRequestCause::Synchronize,
+            "converted_to_draft" => PullRequestCause::ConvertedToDraft,
+            "closed" => PullRequestCause::Closed,
+            "edited" if self.changes.base.is_some() => PullRequestCause::Edited,
+            _ => return None,
+        })
     }
 }
 
@@ -164,16 +180,16 @@ impl PullRequestEvent {
 enum Observed {
     /// An open, ready PR under review at this source.
     Source {
+        /// The PR's title.
+        title: String,
+        /// The base repository's `owner/name`.
+        full_name: String,
         /// Base branch and commit.
         base: PullRequestRef,
         /// Head branch and commit.
         head: PullRequestRef,
         /// Head repository; `None` once a fork is deleted.
         head_repository_id: Option<RepositoryId>,
-        /// Title, for display.
-        title: Option<String>,
-        /// Base repository `owner/name`, for display.
-        full_name: Option<String>,
     },
     /// A PR that ended or went back to draft.
     Ended(PullRequestEnd),
@@ -184,7 +200,8 @@ impl Observed {
     ///
     /// # Errors
     /// Returns [`WyrdError::GithubUnavailable`] when GitHub reported a
-    /// repository id Wyrd cannot hold.
+    /// repository id Wyrd cannot hold or an open PR without its base
+    /// repository's name.
     fn of(body: PullRequestBody) -> Result<Self, WyrdError> {
         if body.state != "open" {
             return Ok(Self::Ended(PullRequestEnd::Closed));
@@ -198,7 +215,14 @@ impl Observed {
             .map(|repo| RepositoryId::new(repo.id.to_string()))
             .transpose()
             .map_err(|_| unavailable("the pull request read"))?;
+        let full_name = body
+            .base
+            .repo
+            .and_then(|repo| repo.full_name)
+            .ok_or_else(|| unavailable("the pull request read"))?;
         Ok(Self::Source {
+            title: body.title,
+            full_name,
             base: PullRequestRef {
                 ref_name: body.base.ref_name,
                 sha: body.base.sha,
@@ -208,8 +232,6 @@ impl Observed {
                 sha: body.head.sha,
             },
             head_repository_id,
-            title: body.title,
-            full_name: body.base.repo.and_then(|repo| repo.full_name),
         })
     }
 }
@@ -263,9 +285,9 @@ impl GithubConnections<'_> {
         delivery_id: &str,
         event: &PullRequestEvent,
     ) -> Result<Vec<ExecutionId>, WyrdError> {
-        if !event.observable() {
+        let Some(cause) = event.cause() else {
             return Ok(Vec::new());
-        }
+        };
         let host = app.settings().host();
         let repository_id = RepositoryId::new(event.repository.id.to_string())
             .map_err(|_| unavailable("the pull request event"))?;
@@ -289,7 +311,16 @@ impl GithubConnections<'_> {
             Err(error) => return Err(error),
         };
         let admitted = self
-            .admit(app, tenant, key, access, Admitting::Delivery(delivery_id))
+            .admit(
+                app,
+                tenant,
+                key,
+                access,
+                Admitting::Delivery {
+                    id: delivery_id,
+                    cause,
+                },
+            )
             .await?;
         Ok(admitted
             .map(|(_, executions)| executions)
@@ -421,7 +452,7 @@ impl GithubConnections<'_> {
             }
             tracing::info!("the review request replays the generation its key admitted");
             let executions = self.hand_off(tenant, &generation).await?;
-            return Ok(Some((generation.activation.generation, executions)));
+            return Ok(Some((generation.pins.generation, executions)));
         }
         let observed_at = queue
             .observe_pull_request(&mut conn)
@@ -453,7 +484,7 @@ impl GithubConnections<'_> {
             conn.commit().await.map_err(registry_db_error)?;
             tracing::info!("a newer observation of the pull request already decided it");
             return match admitting {
-                Admitting::Delivery(_) => Ok(None),
+                Admitting::Delivery { .. } => Ok(None),
                 Admitting::Request { .. } => Err(WyrdError::ServiceUnavailable {
                     message: "a concurrent observation decided the pull request; retry the request"
                         .to_owned(),
@@ -490,39 +521,45 @@ impl GithubConnections<'_> {
                 return Ok(None);
             }
             Observed::Source {
+                title,
+                full_name,
                 base,
                 head,
                 head_repository_id,
-                title,
-                full_name,
             } => (base, head, head_repository_id, title, full_name),
         };
-        let (delivery_id, request_key, requester) = match admitting {
-            Admitting::Delivery(delivery_id) => (Some(delivery_id.to_owned()), None, None),
-            Admitting::Request { caller, key } => (None, Some(key.to_owned()), Some(caller)),
+        let (delivery_id, request_key, requester, cause) = match admitting {
+            Admitting::Delivery { id, cause } => (Some(id.to_owned()), None, None, cause),
+            Admitting::Request { caller, key } => (
+                None,
+                Some(key.to_owned()),
+                Some(caller),
+                PullRequestCause::FreshReview,
+            ),
         };
-        let source = PullRequestActivation {
-            host: key.host.to_owned(),
-            repository_id: key.repository_id.clone(),
-            number: key.number,
-            title,
-            full_name,
-            base,
-            head,
-            head_repository_id,
+        let pins = PullRequestPins {
+            source: PullRequestActivation {
+                host: key.host.to_owned(),
+                repository_id: key.repository_id.clone(),
+                number: key.number,
+                base,
+                head,
+                head_repository_id,
+            },
+            generation: Uuid::now_v7(),
             delivery_id,
             request_key,
-            generation: Uuid::now_v7(),
-            members: Vec::new(),
+            cause,
+            title,
+            full_name,
         };
         let mut fenced = Vec::new();
         let replay = requester.is_none()
-            && history
-                .current
-                .as_ref()
-                .is_some_and(|generation| !generation.deactivated && generation.reviews(&source));
+            && history.current.as_ref().is_some_and(|generation| {
+                !generation.deactivated && generation.reviews(&pins.source)
+            });
         if !replay {
-            let targets = match self.targets(&mut conn, key, requester).await? {
+            let targets = match self.targets(&mut conn, tenant, key, requester).await? {
                 Some(targets) => targets,
                 None if requester.is_some() => {
                     conn.commit().await.map_err(registry_db_error)?;
@@ -557,7 +594,7 @@ impl GithubConnections<'_> {
                 outcome: (reserved, superseded),
                 cancelled,
             } = queue
-                .reserve_pull_request(&mut conn, &source, observed_at, &targets)
+                .reserve_pull_request(&mut conn, &pins, observed_at, &targets)
                 .await
                 .map_err(registry_db_error)?;
             tracing::info!(
@@ -584,7 +621,7 @@ impl GithubConnections<'_> {
         match generation {
             Some(generation) => {
                 let executions = self.hand_off(tenant, &generation).await?;
-                Ok(Some((generation.activation.generation, executions)))
+                Ok(Some((generation.pins.generation, executions)))
             }
             None => Ok(None),
         }
@@ -623,15 +660,18 @@ impl GithubConnections<'_> {
     /// [`Self::may_request`] for every binding's Verifier, or nothing is
     /// admitted. The principal's current authority is then resolved once
     /// and `verifier:run` is decided, and audited, for each binding's
-    /// Verifier; a refusal becomes that binding's settled error.
+    /// Verifier; a refusal becomes that binding's settled error. `tenant`'s
+    /// Bifrost ingress budget is admitted once for the review, and an
+    /// exhausted rejecting budget is every binding's settled error.
     ///
     /// # Errors
     /// Returns the requester's permission denial,
-    /// [`WyrdError::ServiceUnavailable`] when the authority cannot be
-    /// decided now, or a registry error.
+    /// [`WyrdError::ServiceUnavailable`] when the authority or the tenant
+    /// policy cannot be decided now, or a registry error.
     async fn targets(
         &self,
         conn: &mut wyrd_sql::TenantConn<'_>,
+        tenant: DataTenantId,
         key: PullRequestKey<'_>,
         requester: Option<&Caller>,
     ) -> Result<Option<Vec<PullRequestTarget>>, WyrdError> {
@@ -679,6 +719,21 @@ impl GithubConnections<'_> {
                 });
             }
         };
+        // Each review's results are Bifrost rows; an exhausted rejecting
+        // ingress budget settles every binding refused, as a permission
+        // refusal does, and an unreadable policy leaves the review to retry.
+        let budget = match self
+            .state
+            .admit(
+                tenant,
+                &[wyrd_spec::tenant_policy::BudgetedResource::BifrostIngress],
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(error @ WyrdError::ResourceBudgetExceeded { .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
         let refused = |error: &WyrdError| VerificationError {
             code: error.code().to_owned(),
             message: error.to_string(),
@@ -705,6 +760,7 @@ impl GithubConnections<'_> {
                                         &format!("binding:{}", binding.binding_id),
                                     )
                                 })
+                                .and_then(|()| budget.clone())
                                 .map(|()| authority.clone())
                                 .map_err(|error| (authority.attribution(), refused(&error)))
                         }
@@ -720,8 +776,16 @@ impl GithubConnections<'_> {
     }
 
     /// Stage the input record of every still-reserved, refused or cancelled
-    /// execution of `generation` and wait until the queue writer activated
-    /// or durably retained each.
+    /// execution of `generation`, wait until the queue writer activated or
+    /// durably retained each, then stage the generation's review rows.
+    ///
+    /// The outbox hands a queued execution to its queue only once the whole
+    /// write holding its input record completes, so the review rows are
+    /// staged after every activation and never awaited: PR history can delay
+    /// or fail nothing the handoff waits for. A handoff that stops earlier
+    /// records no rows until a replay completes it; a replay offers
+    /// identical rows under the same batch identities, even when no input
+    /// remains to stage, and Scribe keeps each once.
     ///
     /// A cancelled member may have been superseded before its handoff was
     /// retained, so a replay of its generation, such as a retried review
@@ -759,6 +823,7 @@ impl GithubConnections<'_> {
             .map(|execution| execution.execution_id)
             .collect();
         if reserved.is_empty() {
+            self.record_review(tenant, generation);
             return Ok(executions);
         }
         let unavailable = || WyrdError::ServiceUnavailable {
@@ -794,7 +859,7 @@ impl GithubConnections<'_> {
                 generation.observed_at,
                 generation.observed_at,
             )
-            .inputs(InputRecord::PullRequest(&generation.activation))
+            .inputs(InputRecord::PullRequest(&generation.pins.source))
             .map_err(|error| WyrdError::internal(error.to_string()))?;
             let queued = submissions
                 .reserve(1)
@@ -837,7 +902,40 @@ impl GithubConnections<'_> {
         for admitted in replies {
             admitted.await.map_err(|_lost| unavailable())?;
         }
+        self.record_review(tenant, generation);
         Ok(executions)
+    }
+
+    /// Stage `generation`'s `bifrost.github.pull_request_reviews` rows, one
+    /// per admitted execution, without waiting for any.
+    ///
+    /// Each row is built from the generation's stored pins and frozen
+    /// references alone and staged as its own first-wins frame keyed by its
+    /// execution, so every replay offers identical rows and Scribe keeps
+    /// each once. Recording is best effort: an unencodable generation, a
+    /// full outbox or an unreachable Scribe loses the rows, which the outbox
+    /// counts, and never fails or delays admission.
+    fn record_review(&self, tenant: DataTenantId, generation: &PullRequestGeneration) {
+        let rows = match review_rows(generation) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(error = %error, "the pull request review rows were not recorded");
+                return;
+            }
+        };
+        let scribe = self.state.bifrost.scribe_outbox();
+        for (execution, row) in generation.executions.iter().zip(rows) {
+            scribe.stage(
+                tenant,
+                ScribeWrite::Fenced {
+                    table: ScribeTable::PullRequestReviews,
+                    batch: execution.execution_id.as_uuid(),
+                    row,
+                    attribution: execution.attribution,
+                    acked: Mutex::new(None),
+                },
+            );
+        }
     }
 
     /// Ask GitHub to redeliver every recent delivery of the App that never
@@ -915,6 +1013,53 @@ impl GithubConnections<'_> {
     }
 }
 
+/// The `bifrost.github.pull_request_reviews` rows of `generation`, one per
+/// execution in its order, built from its stored pins, frozen references and
+/// executions alone, so every replay builds identical rows.
+///
+/// # Errors
+/// Returns an internal error when a row does not fit the table.
+fn review_rows(
+    generation: &PullRequestGeneration,
+) -> Result<Vec<vala_bifrost_redux::tables::staged::StagedRow>, WyrdError> {
+    let source = &generation.pins.source;
+    let members = generation
+        .executions
+        .iter()
+        .map(|execution| FrozenMember {
+            execution_id: execution.execution_id.to_string(),
+            verifier: &execution.verifier,
+            disposition: if execution.refused {
+                AdmissionDisposition::Refused
+            } else {
+                AdmissionDisposition::Reserved
+            },
+            refusal: execution
+                .refusal
+                .as_ref()
+                .map(|error| (error.code.as_str(), error.message.as_str())),
+        })
+        .collect();
+    PullRequestReview {
+        host: &source.host,
+        repository_id: source.repository_id.as_str(),
+        pr_number: i64::try_from(source.number)
+            .map_err(|_| WyrdError::internal("a pull request number beyond i64"))?,
+        head_sha: &source.head.sha,
+        title: &generation.pins.title,
+        full_name: &generation.pins.full_name,
+        admission_cause: generation.pins.cause.as_str(),
+        generation: generation.pins.generation.to_string(),
+        observed_at_micros: generation.observed_at.timestamp_micros(),
+        repository: &generation.repository,
+        request_key: generation.pins.request_key.as_deref(),
+        delivery_id: generation.pins.delivery_id.as_deref(),
+        members,
+    }
+    .rows()
+    .map_err(|error| WyrdError::internal(format!("pull request review row: {error}")))
+}
+
 /// The refusal of a binding or review whose Verifier has no registered Card,
 /// so no exact scope can authorize running it.
 fn unregistered_verifier() -> WyrdError {
@@ -943,10 +1088,11 @@ mod tests {
     }
 
     /// Open, reopen, ready, new head, base change, draft conversion and
-    /// close are observed; metadata-only edits and other actions are not.
+    /// close are observed, each recording its own action as the cause;
+    /// metadata-only edits and other actions are not.
     ///
     /// # Panics
-    /// Panics when an action's eligibility differs.
+    /// Panics when an action's eligibility or cause differs.
     #[test]
     fn only_source_and_lifecycle_actions_are_observed() {
         for action in [
@@ -957,22 +1103,29 @@ mod tests {
             "converted_to_draft",
             "closed",
         ] {
-            assert!(
-                event(action, serde_json::json!({})).observable(),
-                "{action}"
+            assert_eq!(
+                event(action, serde_json::json!({}))
+                    .cause()
+                    .map(PullRequestCause::as_str),
+                Some(action)
             );
         }
-        assert!(
+        assert_eq!(
             event(
                 "edited",
                 serde_json::json!({"base": {"ref": {"from": "main"}}})
             )
-            .observable()
+            .cause(),
+            Some(PullRequestCause::Edited)
         );
-        assert!(!event("edited", serde_json::json!({"title": {"from": "old"}})).observable());
+        assert_eq!(
+            event("edited", serde_json::json!({"title": {"from": "old"}})).cause(),
+            None
+        );
         for action in ["labeled", "assigned", "review_requested", "locked"] {
-            assert!(
-                !event(action, serde_json::json!({})).observable(),
+            assert_eq!(
+                event(action, serde_json::json!({})).cause(),
+                None,
                 "{action}"
             );
         }
@@ -988,9 +1141,9 @@ mod tests {
     fn current_provider_state_decides_the_observation() {
         let body = |state: &str, draft: bool| -> PullRequestBody {
             serde_json::from_value(serde_json::json!({
-                "title": "Refund window",
                 "state": state,
                 "draft": draft,
+                "title": "Add a feature",
                 "base": {"ref": "main", "sha": "b", "repo": {"id": 1, "full_name": "acme/app"}},
                 "head": {"ref": "feature", "sha": "h", "repo": {"id": 9}},
             }))
@@ -1011,6 +1164,8 @@ mod tests {
         assert_eq!(
             Observed::of(body("open", false)).expect("classifies"),
             Observed::Source {
+                title: "Add a feature".to_owned(),
+                full_name: "acme/app".to_owned(),
                 base: PullRequestRef {
                     ref_name: "main".to_owned(),
                     sha: "b".to_owned()
@@ -1020,8 +1175,6 @@ mod tests {
                     sha: "h".to_owned()
                 },
                 head_repository_id: Some(RepositoryId::new("9").expect("valid")),
-                title: Some("Refund window".to_owned()),
-                full_name: Some("acme/app".to_owned()),
             }
         );
     }

@@ -34,7 +34,7 @@ use iceberg::io::StorageFactory;
 use crate::catalog::iceberg_storage::{BifrostIcebergStorage, BifrostIcebergStorageFactory};
 use crate::catalog::storage::{iceberg_catalog_properties, warehouse_uri};
 use crate::catalog::wire::{
-    described_fields_from_stored_schema, entry_from_row, layout_wire_from_row,
+    described_fields_from_stored_schema, entry_from_listing, entry_from_row, layout_wire_from_row,
     reject_reserved_field_names,
 };
 use crate::catalog::{TableAlteration, TableRef, TenantTableBinding};
@@ -56,7 +56,7 @@ fn digest_strings(values: impl IntoIterator<Item = String>) -> String {
 }
 
 /// Opaque 16-byte table identity stored in `vala.bifrost_tables`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TableUid([u8; 16]);
 
 impl TableUid {
@@ -144,9 +144,12 @@ pub struct PinnedSealedTable {
     /// Stable digest of the selected snapshot identity and live data-file set.
     pub snapshot_digest: String,
     /// Canonical live data-file identities in the pinned Iceberg snapshot.
-    pub iceberg_file_paths: BTreeSet<String>,
+    pub iceberg_file_paths: Arc<BTreeSet<String>>,
     /// Ordered immutable data-file work from the pinned Iceberg snapshot.
-    pub iceberg_files: Vec<PinnedIcebergFile>,
+    pub iceberg_files: Arc<Vec<PinnedIcebergFile>>,
+    /// Cached immutable snapshot file metadata and column bounds for
+    /// synchronous in-memory file pruning in Oracle.
+    pub(crate) cached_snapshot: Arc<CachedPinnedSnapshot>,
     /// Ordered tenant hot rows absent from the exact pinned snapshot manifest.
     pub hot_files: Vec<HotFileRow>,
     /// Stable digest of the ordered, post-subtraction hot manifest.
@@ -212,18 +215,166 @@ impl PinnedIcebergFile {
     }
 }
 
-/// Immutable Iceberg snapshot metadata collected before hot-manifest reconciliation.
-struct PinnedIcebergState {
+/// One cached immutable Iceberg data file from a pinned snapshot.
+#[derive(Debug, Clone)]
+pub(crate) struct CachedSnapshotDataFile {
+    /// Raw Iceberg data-file path (as stored in the manifest, passed to
+    /// `BifrostObjectStore::relativize` by Oracle scans).
+    pub(crate) data_file_path: String,
+    /// Exact object byte size.
+    pub(crate) file_size_in_bytes: u64,
+    /// Exact record count.
+    pub(crate) record_count: u64,
+    /// Typed column lower bounds keyed by Iceberg field ID.
+    pub(crate) lower_bounds: std::collections::HashMap<i32, iceberg::spec::Datum>,
+    /// Typed column upper bounds keyed by Iceberg field ID.
+    pub(crate) upper_bounds: std::collections::HashMap<i32, iceberg::spec::Datum>,
+    /// Null value counts keyed by Iceberg field ID.
+    pub(crate) null_value_counts: std::collections::HashMap<i32, u64>,
+    /// NaN value counts keyed by Iceberg field ID.
+    pub(crate) nan_value_counts: std::collections::HashMap<i32, u64>,
+}
+
+/// Byte ceiling for the node-wide validated snapshot cache.
+const SNAPSHOT_CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Immutable Iceberg snapshot metadata cached per
+/// `(tenant, table_uid, metadata_location, snapshot_id)`.
+#[derive(Debug)]
+pub(crate) struct CachedPinnedSnapshot {
     /// Current snapshot identity, when the table has committed data.
-    snapshot_id: Option<i64>,
+    pub(crate) snapshot_id: Option<i64>,
     /// Validated Forge publication operation recorded by the current snapshot.
-    forge_publication_operation_id: Option<Uuid>,
+    pub(crate) forge_publication_operation_id: Option<Uuid>,
     /// Canonical paths used to exclude hot-manifest overlap.
-    file_paths: BTreeSet<String>,
-    /// Exact immutable metadata keyed by canonical path.
-    files: BTreeMap<String, PinnedIcebergFile>,
+    pub(crate) file_paths: Arc<BTreeSet<String>>,
+    /// Ordered immutable file metadata for Oracle planning and estimation.
+    pub(crate) files: Arc<Vec<PinnedIcebergFile>>,
     /// Checked sum of immutable object bytes.
-    estimated_bytes: u64,
+    pub(crate) estimated_bytes: u64,
+    /// Stable SHA-256 digest of the snapshot id and canonical file paths.
+    pub(crate) snapshot_digest: String,
+    /// Live data files with column bounds for synchronous Oracle pruning.
+    pub(crate) data_files: Vec<CachedSnapshotDataFile>,
+    /// Whether any live data file in the snapshot carried encryption key metadata.
+    pub(crate) has_key_metadata: bool,
+    /// Whether any manifest in the snapshot carried delete files.
+    pub(crate) has_deletes: bool,
+    /// Shared process-ledger ownership held for the lifetime of this cached snapshot.
+    reservation: Option<crate::resources::MetadataReservation>,
+}
+
+impl CachedPinnedSnapshot {
+    /// Returns the retained bytes charged for this cached snapshot, or `0` when
+    /// uncached.
+    fn charged_bytes(&self) -> usize {
+        self.reservation
+            .as_ref()
+            .map_or(0, crate::resources::MetadataReservation::bytes)
+    }
+
+    /// Builds an empty uncached snapshot for focused tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn empty_for_test() -> Self {
+        Self {
+            snapshot_id: Some(1),
+            forge_publication_operation_id: None,
+            file_paths: Arc::new(BTreeSet::new()),
+            files: Arc::new(Vec::new()),
+            estimated_bytes: 0,
+            snapshot_digest: "test-digest".to_owned(),
+            data_files: Vec::new(),
+            has_key_metadata: false,
+            has_deletes: false,
+            reservation: None,
+        }
+    }
+
+    /// Estimates the retained heap bytes of this snapshot entry for ledger
+    /// admission and cache weighing.
+    fn estimate_retained_bytes(&self, key_location_bytes: usize) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(key_location_bytes)
+            .saturating_add(self.snapshot_digest.capacity());
+        for path in self.file_paths.iter() {
+            bytes = bytes.saturating_add(std::mem::size_of::<String>() + path.capacity());
+        }
+        for file in self.files.iter() {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<PinnedIcebergFile>() + file.file_path.capacity(),
+            );
+        }
+        for df in &self.data_files {
+            bytes = bytes.saturating_add(
+                std::mem::size_of::<CachedSnapshotDataFile>()
+                    + df.data_file_path.capacity()
+                    + df.lower_bounds.capacity().saturating_mul(64)
+                    + df.upper_bounds.capacity().saturating_mul(64)
+                    + df.null_value_counts.capacity().saturating_mul(16)
+                    + df.nan_value_counts.capacity().saturating_mul(16),
+            );
+        }
+        bytes.max(1)
+    }
+}
+
+/// Cache key for immutable pinned Iceberg snapshots.
+type SnapshotCacheKey = (DataTenantId, TableUid, String, Option<i64>);
+
+/// Ledger-admitted cache of immutable pinned Iceberg snapshots.
+///
+/// Each cached entry reserves its estimated retained bytes against the shared
+/// [`OracleMetadataResources`] root and keeps that [`MetadataReservation`] on
+/// the shared `Arc<CachedPinnedSnapshot>` so eviction never releases charges
+/// while a borrower still holds the snapshot. When no issuer is configured or
+/// admission refuses, the snapshot is returned uncached without failing the
+/// query.
+#[derive(Clone)]
+struct SnapshotCache {
+    /// Cached snapshots weighed by their charged retained bytes.
+    entries: mini_moka::sync::Cache<SnapshotCacheKey, Arc<CachedPinnedSnapshot>>,
+    /// Shared Oracle metadata-memory issuer; `None` disables caching.
+    resources: Option<crate::resources::OracleMetadataResources>,
+}
+
+impl SnapshotCache {
+    /// Builds an empty snapshot cache bounded by `limit_bytes` and charged to
+    /// `resources` when present.
+    fn new(limit_bytes: u64, resources: Option<crate::resources::OracleMetadataResources>) -> Self {
+        let entries = mini_moka::sync::Cache::builder()
+            .max_capacity(limit_bytes)
+            .weigher(|_, snapshot: &Arc<CachedPinnedSnapshot>| {
+                u32::try_from(snapshot.charged_bytes()).unwrap_or(u32::MAX)
+            })
+            .build();
+        Self { entries, resources }
+    }
+
+    /// Returns a cached snapshot for `key`, if present.
+    fn get(&self, key: &SnapshotCacheKey) -> Option<Arc<CachedPinnedSnapshot>> {
+        self.entries.get(key)
+    }
+
+    /// Reserves retained bytes and inserts `snapshot` under `key`, or returns
+    /// it uncached when no ledger issuer is configured or admission refuses.
+    fn insert(
+        &self,
+        key: SnapshotCacheKey,
+        mut snapshot: CachedPinnedSnapshot,
+    ) -> Arc<CachedPinnedSnapshot> {
+        let Some(resources) = &self.resources else {
+            return Arc::new(snapshot);
+        };
+        let bytes = snapshot.estimate_retained_bytes(key.2.len());
+        let Ok(reservation) = resources.try_reserve_metadata(bytes) else {
+            return Arc::new(snapshot);
+        };
+        snapshot.reservation = Some(reservation);
+        let shared = Arc::new(snapshot);
+        self.entries.insert(key, Arc::clone(&shared));
+        shared
+    }
 }
 
 /// One registration row's immutable facts, as the node caches them.
@@ -264,6 +415,10 @@ pub struct BifrostCatalog {
     /// returns the new location. Concurrent misses on one location each read
     /// it once; nothing waits on another query's read.
     metadata_cache: mini_moka::sync::Cache<String, TableMetadataRef>,
+    /// Node-wide validated snapshot file lists and digests, keyed by
+    /// `(tenant, table_uid, metadata_location, snapshot_id)` and charged to
+    /// the shared Oracle metadata-memory root.
+    snapshot_cache: SnapshotCache,
     /// Registrations and current definitions this node has already read, by
     /// tenant and table name, served and filled only while [`Self::watch_cuts`]
     /// is listening.
@@ -408,6 +563,17 @@ pub fn sealed_pin_count_for_test() -> usize {
 /// neither per-table nor unbounded reads.
 #[cfg(any(test, feature = "test-support"))]
 static TEST_CUT_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut metadata documents read from object storage, past the node's
+/// metadata cache, in serialized tests.
+#[cfg(any(test, feature = "test-support"))]
+static TEST_METADATA_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Resets and returns the cut metadata documents read from object storage.
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_metadata_reads_for_test() -> usize {
+    TEST_METADATA_READS.swap(0, std::sync::atomic::Ordering::SeqCst)
+}
 
 /// Metadata reads still to be failed as object-store `NotFound`.
 #[cfg(any(test, feature = "test-support"))]
@@ -676,28 +842,27 @@ impl BifrostCatalog {
             let missing = format!("{}.removed", acquired.metadata_location);
             TableMetadata::read_from(&self.file_io, &missing).await?;
         }
-        let metadata = if let Some(metadata) = self.metadata_cache.get(&acquired.metadata_location)
-        {
-            metadata
-        } else {
-            let metadata = Arc::new(
-                TableMetadata::read_from(&self.file_io, &acquired.metadata_location).await?,
-            );
-            self.metadata_cache
-                .insert(acquired.metadata_location.clone(), Arc::clone(&metadata));
-            metadata
-        };
+        let metadata = self.cut_metadata(&acquired.metadata_location).await?;
+        let metadata_location = acquired.metadata_location;
         let iceberg_table =
-            self.cached_table(&identifier, metadata, Some(acquired.metadata_location))?;
-        let pinned = self.pin_iceberg_snapshot(&iceberg_table, &binding).await?;
+            self.cached_table(&identifier, metadata, Some(metadata_location.clone()))?;
+        let snapshot_key: SnapshotCacheKey = (
+            binding.tenant,
+            table_uid,
+            metadata_location,
+            iceberg_table.metadata().current_snapshot_id(),
+        );
+        let pinned = if let Some(cached) = self.snapshot_cache.get(&snapshot_key) {
+            cached
+        } else {
+            let built = self.pin_iceberg_snapshot(&iceberg_table, &binding).await?;
+            self.snapshot_cache.insert(snapshot_key, built)
+        };
         let cut = HotFileCut::reconcile(
             acquired.hot_files,
             &pinned.file_paths,
             pinned.forge_publication_operation_id,
         );
-        let snapshot_id = pinned.snapshot_id;
-        let iceberg_file_paths = pinned.file_paths;
-        let iceberg_files = pinned.files;
         if cut.ambiguous_publication {
             return Err(BifrostCatalogError::AmbiguousPublication);
         }
@@ -709,12 +874,6 @@ impl BifrostCatalog {
             "reason" => "snapshot_overlap"
         )
         .increment(cut.represented as u64);
-        let snapshot_digest = digest_strings(
-            snapshot_id
-                .map(|id| id.to_string())
-                .into_iter()
-                .chain(iceberg_file_paths.iter().cloned()),
-        );
         let hot_manifest_digest = digest_strings(hot_files.iter().map(|row| {
             format!(
                 "{}:{}:{}:{}",
@@ -725,15 +884,36 @@ impl BifrostCatalog {
             binding,
             table_uid,
             iceberg_table,
-            snapshot_id,
-            snapshot_digest,
-            iceberg_file_paths,
-            iceberg_files: iceberg_files.into_values().collect(),
+            snapshot_id: pinned.snapshot_id,
+            snapshot_digest: pinned.snapshot_digest.clone(),
+            iceberg_file_paths: Arc::clone(&pinned.file_paths),
+            iceberg_files: Arc::clone(&pinned.files),
+            cached_snapshot: pinned,
             hot_files,
             hot_manifest_digest,
             estimated_bytes,
             publication_revisions,
         })
+    }
+
+    /// The metadata document a cut names at `location`, from the node's
+    /// metadata cache when this location was already parsed, else read once
+    /// and cached; a location names one immutable document.
+    ///
+    /// # Errors
+    /// Returns [`BifrostCatalogError::Iceberg`] when the document cannot be
+    /// read; a missing document reports
+    /// [`BifrostCatalogError::is_missing_object`].
+    async fn cut_metadata(&self, location: &str) -> Result<TableMetadataRef, BifrostCatalogError> {
+        if let Some(metadata) = self.metadata_cache.get(&location.to_owned()) {
+            return Ok(metadata);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        TEST_METADATA_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let metadata = Arc::new(TableMetadata::read_from(&self.file_io, location).await?);
+        self.metadata_cache
+            .insert(location.to_owned(), Arc::clone(&metadata));
+        Ok(metadata)
     }
 
     /// Builds one immutable read table over this catalog's storage and the
@@ -806,18 +986,27 @@ impl BifrostCatalog {
         &self,
         iceberg_table: &Table,
         binding: &TenantTableBinding,
-    ) -> Result<PinnedIcebergState, BifrostCatalogError> {
+    ) -> Result<CachedPinnedSnapshot, BifrostCatalogError> {
         let snapshot_id = iceberg_table.metadata().current_snapshot_id();
         let mut file_paths = BTreeSet::new();
         let mut files = BTreeMap::new();
+        let mut data_files = Vec::new();
         let mut estimated_bytes = 0_u64;
+        let mut has_key_metadata = false;
+        let mut has_deletes = false;
         let Some(snapshot) = iceberg_table.metadata().current_snapshot() else {
-            return Ok(PinnedIcebergState {
+            let snapshot_digest = digest_strings(snapshot_id.map(|id| id.to_string()));
+            return Ok(CachedPinnedSnapshot {
                 snapshot_id,
                 forge_publication_operation_id: None,
-                file_paths,
-                files,
+                file_paths: Arc::new(file_paths),
+                files: Arc::new(Vec::new()),
                 estimated_bytes,
+                snapshot_digest,
+                data_files,
+                has_key_metadata,
+                has_deletes,
+                reservation: None,
             });
         };
         let forge_publication_operation_id = snapshot
@@ -832,13 +1021,16 @@ impl BifrostCatalog {
                 })
             })
             .transpose()?;
-        // Read through the table's shared cache so the `plan_files` that
-        // follows reuses these decoded manifests instead of decoding again.
+        // Read through the table's shared cache so any fallback `plan_files`
+        // reuses these decoded manifests instead of decoding again.
         let cache = iceberg_table.object_cache();
         let manifests = cache
             .get_manifest_list(snapshot, &iceberg_table.metadata_ref())
             .await?;
         for manifest_file in manifests.entries() {
+            if manifest_file.content == iceberg::spec::ManifestContentType::Deletes {
+                has_deletes = true;
+            }
             let manifest = cache.get_manifest(manifest_file).await?;
             // The time column is the source of the manifest's own one time
             // partition field, resolved once per manifest, so a file is read
@@ -846,12 +1038,22 @@ impl BifrostCatalog {
             let time_field_id =
                 crate::catalog::TimeAxis::iceberg_field_id(manifest.metadata().partition_spec());
             for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
-                let path = entry.data_file().file_path().to_owned();
+                let df = entry.data_file();
+                if df.key_metadata().is_some() {
+                    has_key_metadata = true;
+                }
+                if df.content_type() != iceberg::spec::DataContentType::Data {
+                    has_deletes = true;
+                    continue;
+                }
+                let path = df.file_path().to_owned();
                 let canonical = path
                     .strip_prefix(iceberg_table.metadata().location())
                     .and_then(|suffix| suffix.strip_prefix('/'))
-                    .map(|suffix| format!("{}/{suffix}", binding.object_prefix))
-                    .unwrap_or(path);
+                    .map_or_else(
+                        || path.clone(),
+                        |suffix| format!("{}/{suffix}", binding.object_prefix),
+                    );
                 if binding.validate_object_path(&canonical).is_none() {
                     return Err(BifrostCatalogError::MetadataMismatch(
                         "pinned snapshot contains a path outside the tenant/table binding"
@@ -859,17 +1061,14 @@ impl BifrostCatalog {
                     ));
                 }
                 estimated_bytes = estimated_bytes
-                    .checked_add(entry.data_file().file_size_in_bytes())
+                    .checked_add(df.file_size_in_bytes())
                     .ok_or_else(|| {
                         BifrostCatalogError::MetadataMismatch(
                             "sealed byte estimate overflow".to_owned(),
                         )
                     })?;
-                let pinned = PinnedIcebergFile::from_manifest_entry(
-                    canonical.clone(),
-                    entry.data_file(),
-                    time_field_id,
-                );
+                let pinned =
+                    PinnedIcebergFile::from_manifest_entry(canonical.clone(), df, time_field_id);
                 if files
                     .insert(canonical.clone(), pinned.clone())
                     .is_some_and(|existing| existing != pinned)
@@ -879,14 +1078,34 @@ impl BifrostCatalog {
                     ));
                 }
                 file_paths.insert(canonical);
+                data_files.push(CachedSnapshotDataFile {
+                    data_file_path: path,
+                    file_size_in_bytes: df.file_size_in_bytes(),
+                    record_count: df.record_count(),
+                    lower_bounds: df.lower_bounds().clone(),
+                    upper_bounds: df.upper_bounds().clone(),
+                    null_value_counts: df.null_value_counts().clone(),
+                    nan_value_counts: df.nan_value_counts().clone(),
+                });
             }
         }
-        Ok(PinnedIcebergState {
+        let snapshot_digest = digest_strings(
+            snapshot_id
+                .map(|id| id.to_string())
+                .into_iter()
+                .chain(file_paths.iter().cloned()),
+        );
+        Ok(CachedPinnedSnapshot {
             snapshot_id,
             forge_publication_operation_id,
-            file_paths,
-            files,
+            file_paths: Arc::new(file_paths),
+            files: Arc::new(files.into_values().collect()),
             estimated_bytes,
+            snapshot_digest,
+            data_files,
+            has_key_metadata,
+            has_deletes,
+            reservation: None,
         })
     }
 
@@ -939,6 +1158,10 @@ impl BifrostCatalog {
             storage_properties.clone(),
         )
         .await?;
+        let snapshot_cache = SnapshotCache::new(
+            SNAPSHOT_CACHE_MAX_BYTES,
+            storage.metadata_resources().cloned(),
+        );
         Ok(Self {
             catalog: Arc::new(catalog),
             postgres,
@@ -947,6 +1170,7 @@ impl BifrostCatalog {
             warehouse,
             manifest_cache: Arc::new(std::sync::OnceLock::new()),
             metadata_cache: mini_moka::sync::Cache::new(METADATA_CACHE_ENTRIES),
+            snapshot_cache,
             current: Arc::default(),
             cut_cache: Arc::default(),
             default_target_file_size_bytes: crate::forge::compact::DEFAULT_TARGET_FILE_SIZE_BYTES,
@@ -1809,27 +2033,26 @@ impl BifrostCatalog {
     /// fingerprint are derived from it, and the follower re-derives the same
     /// schema after resolution, so a caller that guesses either one is rejected.
     ///
+    /// It is the Arrow form of the current definition's Iceberg schema, the
+    /// same conversion the scan provider applies, so it answers from this
+    /// node's cached registration and definition and issues no statement
+    /// while both are warm. A caller holding a newer fingerprint evicts the
+    /// definition with [`Self::evict_current_definition`] and asks again.
+    ///
     /// # Errors
-    /// Returns a catalog error when the tenant does not own the registration or
-    /// the physical provider cannot be built.
+    /// Returns [`BifrostCatalogError::TableNotFound`] when the tenant does not
+    /// own the registration, and a catalog error when the current definition
+    /// cannot be loaded or its schema has no Arrow form.
     pub async fn assignment_schema(
         &self,
         table: &TableRef,
         tenant: DataTenantId,
     ) -> Result<SchemaRef, BifrostCatalogError> {
-        // Schema only: the provider is built from the loaded metadata document
-        // and dropped here, so this path opens no snapshot object.
-        let fqn = table.fqn();
-        let Some(_row) = self.lookup_table_row(&fqn, tenant).await? else {
-            return Err(BifrostCatalogError::TableNotFound(fqn));
-        };
-        let binding = TenantTableBinding::resolve((tenant, table.clone()))
-            .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
-        let iceberg_table = self.catalog.load_table(&binding.table_ident()).await?;
-        let provider = IcebergStaticTableProvider::try_new_from_table(iceberg_table)
-            .await
-            .map_err(provider_error)?;
-        Ok(datafusion::datasource::TableProvider::schema(&provider))
+        self.registration(table, tenant).await?;
+        let definition = self.current_definition(table, tenant).await?;
+        let schema: SchemaRef =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&definition.schema)?);
+        Ok(crate::oracle::exec::promote_utf8_to_view(&schema))
     }
 
     /// List registrations visible under the exact tenant RLS bind.
@@ -1850,6 +2073,38 @@ impl BifrostCatalog {
         rows.iter()
             .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
             .map(entry_from_row)
+            .collect()
+    }
+
+    /// List one bounded page of registrations under the exact tenant RLS
+    /// bind, in byte order of their FQN: those starting with `prefix` and
+    /// sorting after `after`, at most `limit`, in one statement.
+    ///
+    /// A registration whose namespace is no longer a [`BifrostNamespace`] is
+    /// left out, as [`Self::list_tables`] leaves it out, so a page may hold
+    /// fewer than `limit` entries.
+    ///
+    /// # Errors
+    /// Returns a catalog error when SQL or row projection fails.
+    pub async fn list_table_page(
+        &self,
+        tenant: DataTenantId,
+        prefix: &str,
+        after: &str,
+        limit: u32,
+    ) -> Result<Vec<BifrostTableEntry>, BifrostCatalogError> {
+        let mut conn = self.postgres.tenant_conn(tenant).await?;
+        let rows = vala_sql::queries::olap_catalog::list_table_page(
+            &mut conn,
+            prefix,
+            after,
+            i64::from(limit),
+        )
+        .await?;
+        conn.commit().await?;
+        rows.iter()
+            .filter(|row| BifrostNamespace::split_fqn(&row.fqn).is_some())
+            .map(entry_from_listing)
             .collect()
     }
 
@@ -2071,8 +2326,9 @@ fn describe_metadata(
     Ok(BifrostTableDescription {
         entry: entry_from_row(row)?,
         table_version: definition.table_version,
-        user_fields: described.user_fields,
-        correlation_fields: described.correlation_fields,
+        user_fields: described.user,
+        correlation_fields: described.correlation,
+        envelope_fields: described.envelope,
         canonical_physical_fingerprint: builtin
             .and_then(|definition| (definition.canonical_physical_fingerprint)())
             .map(crate::tables::CanonicalPhysicalFingerprint::to_hex),
@@ -2471,6 +2727,94 @@ mod tests {
     use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
     use crate::forge::{COMPACTION_TYPE_PROPERTY, ForgeCompactionType, ForgeTableSettings};
     use wyrd_spec::vala::api::CompactionTypeWire;
+
+    /// Snapshot cache entries charge retained bytes on the shared Oracle
+    /// ledger, continue uncached on admission refusal, and keep charges alive
+    /// across eviction until the final borrower drops.
+    #[test]
+    fn snapshot_cache_charges_ledger_handles_refusal_and_retains_until_drop() {
+        use mini_moka::sync::ConcurrentCacheExt as _;
+        use std::collections::{BTreeSet, HashMap};
+        use std::sync::Arc;
+
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
+        };
+        let cap = oracle
+            .snapshot()
+            .expect("snapshot")
+            .plan
+            .managed_memory_bytes;
+        let idle = used();
+        let cache =
+            super::SnapshotCache::new(super::SNAPSHOT_CACHE_MAX_BYTES, Some(oracle.metadata()));
+
+        let tenant = wyrd_spec::DataTenantId::new(uuid::Uuid::now_v7()).expect("tenant");
+        let table_uid = crate::catalog::TableUid::new_v7();
+        let key = (
+            tenant,
+            table_uid,
+            "s3://bucket/v1.metadata.json".to_owned(),
+            Some(1),
+        );
+        let make_snapshot = || super::CachedPinnedSnapshot {
+            snapshot_id: Some(1),
+            forge_publication_operation_id: None,
+            file_paths: Arc::new(BTreeSet::from(["t/a.parquet".to_owned()])),
+            files: Arc::new(Vec::new()),
+            estimated_bytes: 1024,
+            snapshot_digest: "digest-1".to_owned(),
+            data_files: vec![super::CachedSnapshotDataFile {
+                data_file_path: "s3://bucket/t/a.parquet".to_owned(),
+                file_size_in_bytes: 1024,
+                record_count: 10,
+                lower_bounds: HashMap::new(),
+                upper_bounds: HashMap::new(),
+                null_value_counts: HashMap::from([(1, 0)]),
+                nan_value_counts: HashMap::new(),
+            }],
+            has_key_metadata: false,
+            has_deletes: false,
+            reservation: None,
+        };
+
+        let held = cache.insert(key.clone(), make_snapshot());
+        let after_insert = used();
+        assert!(
+            after_insert > idle,
+            "nonempty snapshot entry must charge the shared ledger"
+        );
+        assert!(cache.get(&key).is_some(), "snapshot must be cached");
+
+        cache.entries.invalidate(&key);
+        cache.entries.sync();
+        assert_eq!(
+            used(),
+            after_insert,
+            "eviction must not release charge while borrower holds Arc"
+        );
+        drop(held);
+        assert_eq!(used(), idle, "final owner drop releases snapshot charge");
+
+        // Refusal returns valid snapshot uncached.
+        let fill = oracle
+            .metadata()
+            .try_reserve_metadata(cap.saturating_sub(idle))
+            .expect("exhaust ledger room");
+        let uncached = cache.insert(key.clone(), make_snapshot());
+        assert_eq!(uncached.snapshot_id, Some(1));
+        assert!(
+            cache.get(&key).is_none(),
+            "refused snapshot must not enter cache"
+        );
+        drop(uncached);
+        drop(fill);
+        assert_eq!(used(), idle);
+    }
 
     /// A declared compaction type is written under Forge's own property in
     /// the hyphenated spelling Forge parses back to the same type, every wire

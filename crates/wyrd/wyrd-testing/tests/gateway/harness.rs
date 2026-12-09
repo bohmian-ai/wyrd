@@ -95,6 +95,8 @@ pub(crate) struct Journey {
     /// Durable API keys of the admin, caller, and reader, in that order,
     /// re-exchanged for fresh access tokens when the server restarts.
     api_keys: [SecretString; 3],
+    /// Price catalog source the server fetches, kept across restarts.
+    catalog: Option<Url>,
 }
 
 impl Journey {
@@ -116,8 +118,17 @@ impl Journey {
     /// # Panics
     /// Panics when startup, role seeding, bootstrap, or token exchange fails.
     pub(crate) async fn start_on(kms: Option<KmsConfig>) -> Self {
+        Self::start_priced(kms, None).await
+    }
+
+    /// Boots like [`Self::start_on`], fetching the price catalog from
+    /// `catalog` when one is given, as restarts do too.
+    ///
+    /// # Panics
+    /// Panics when startup, role seeding, bootstrap, or token exchange fails.
+    pub(crate) async fn start_priced(kms: Option<KmsConfig>, catalog: Option<Url>) -> Self {
         let upstream = MockServer::start().await;
-        let mut builder = Self::builder(&upstream);
+        let mut builder = Self::builder(&upstream, catalog.as_ref());
         if let Some(kms) = kms {
             builder = builder.with_kms_for_test(kms);
         }
@@ -141,7 +152,7 @@ impl Journey {
             api_key(&server, "native_caller", &[INVOKER_ROLE]).await,
             api_key(&server, "native_reader", &[]).await,
         ];
-        Self::connect(server, upstream, api_keys).await
+        Self::connect(server, upstream, api_keys, catalog).await
     }
 
     /// Restarts the server over the same Postgres and storage, as a process
@@ -151,24 +162,11 @@ impl Journey {
     /// # Panics
     /// Panics when shutdown, restart, or token exchange fails.
     pub(crate) async fn restart(self) -> Self {
-        let server = Box::pin(self.server.restart_bound(Self::builder(&self.upstream)))
-            .await
-            .expect("test server restarts");
-        Self::connect(server, self.upstream, self.api_keys).await
-    }
-
-    /// Restarts like [`Self::restart`] with `kms` as the restarted
-    /// process's `[kms]`, as a redeploy that points it at another wrapping
-    /// endpoint does.
-    ///
-    /// # Panics
-    /// Panics when shutdown, restart, or token exchange fails.
-    pub(crate) async fn restart_on(self, kms: KmsConfig) -> Self {
-        let builder = Self::builder(&self.upstream).with_kms_for_test(kms);
+        let builder = Self::builder(&self.upstream, self.catalog.as_ref());
         let server = Box::pin(self.server.restart_bound(builder))
             .await
             .expect("test server restarts");
-        Self::connect(server, self.upstream, self.api_keys).await
+        Self::connect(server, self.upstream, self.api_keys, self.catalog).await
     }
 
     /// Invalidation notifications the server's snapshot cache has received.
@@ -194,13 +192,18 @@ impl Journey {
         }
     }
 
-    /// Server builder whose built-in adapters target `upstream`.
+    /// Server builder whose built-in adapters target `upstream` and which
+    /// fetches prices from `catalog` when given.
     ///
     /// # Panics
     /// Panics when the mock URL does not parse.
-    fn builder(upstream: &MockServer) -> WyrdTestServerBuilder {
+    fn builder(upstream: &MockServer, catalog: Option<&Url>) -> WyrdTestServerBuilder {
         let root = Url::parse(&upstream.uri()).expect("mock url");
-        WyrdTestServer::builder().with_gateway_provider_root_for_test(root)
+        let builder = WyrdTestServer::builder().with_gateway_provider_root_for_test(root);
+        match catalog {
+            Some(catalog) => builder.with_gateway_price_catalog_for_test(catalog.clone()),
+            None => builder,
+        }
     }
 
     /// Assembles a journey over a started `server`, exchanging each API key
@@ -212,6 +215,7 @@ impl Journey {
         server: WyrdTestServer,
         upstream: MockServer,
         api_keys: [SecretString; 3],
+        catalog: Option<Url>,
     ) -> Self {
         let base = server.base_url().expect("bound url").to_owned();
         let admin = exchange(&server, &api_keys[0]).await;
@@ -226,6 +230,7 @@ impl Journey {
             caller,
             reader,
             api_keys,
+            catalog,
         }
     }
 
@@ -532,11 +537,12 @@ impl Journey {
     }
 
     /// Drains the call tasks, then reads the `attempt_count` and settled
-    /// `usage` of the tenant's first `expected` captured calls, oldest first,
-    /// `usage` null when unknown.
+    /// `usage` of the tenant's first `expected` answered (not refused)
+    /// captured calls, oldest first, `usage` null when unknown.
     ///
     /// A call's usage is recorded only on its captured row, so the journey
-    /// stores a `metadata` capture policy before its calls.
+    /// stores a `metadata` capture policy before its calls. Refused calls are
+    /// captured too; [`Self::refused_calls`] reads them.
     ///
     /// # Panics
     /// Panics when the tasks do not drain, the rows do not land, or a row
@@ -547,7 +553,8 @@ impl Journey {
         for batch in self
             .captured(
                 &self.api_keys[0],
-                "SELECT attempt_count, usage FROM bifrost.gateway.calls ORDER BY started_at",
+                "SELECT attempt_count, usage FROM bifrost.gateway.calls \
+                 WHERE NOT refused ORDER BY started_at",
                 expected,
             )
             .await
@@ -566,8 +573,8 @@ impl Journey {
             .collect()
     }
 
-    /// The settled `usage` of the tenant's first `expected` captured calls,
-    /// oldest first; see [`Self::settled_calls`].
+    /// The settled `usage` of the tenant's first `expected` answered
+    /// captured calls, oldest first; see [`Self::settled_calls`].
     ///
     /// # Panics
     /// Panics as [`Self::settled_calls`] does.
@@ -577,6 +584,28 @@ impl Journey {
             .into_iter()
             .map(|(_, usage)| usage)
             .collect()
+    }
+
+    /// Drains the call tasks, then reads the refused calls the tenant of
+    /// `inspector` captured, oldest first, once `expected` have landed: each
+    /// row's `error_code`, `attempt_count` and, when recorded, `usage` and
+    /// `cost`, so a caller can assert a refusal dispatched and cost nothing.
+    ///
+    /// # Panics
+    /// Panics when the tasks do not drain or the rows do not land.
+    pub(crate) async fn refused_calls(
+        &self,
+        inspector: &SecretString,
+        expected: usize,
+    ) -> Vec<Value> {
+        self.drain_calls().await;
+        self.captured_json(
+            inspector,
+            "SELECT error_code, attempt_count, usage, cost FROM bifrost.gateway.calls \
+             WHERE refused ORDER BY started_at",
+            expected,
+        )
+        .await
     }
 
     /// Stores the `metadata` capture policy, which records every later call's

@@ -660,6 +660,7 @@ mod pg_tests {
                 filter: None,
                 include_prerelease: false,
                 limit: None,
+                order: None,
                 cursor: None,
             })
             .await?;

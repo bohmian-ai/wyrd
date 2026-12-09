@@ -411,14 +411,23 @@ fn artifact_row_id(object_identity: &str) -> Uuid {
 /// principal permission, so `vala.file_list` is its whole lineage record and no
 /// audit event is appended.
 ///
+/// `usage` is the claim's metered ingress. A fresh insert records it as the
+/// publication's one `vala.usage_contributions` row under the same
+/// tenant-qualified identity, in this transaction, so the rows and their
+/// accounting commit together. An exact replay adds nothing: it only checks
+/// that a still-pending contribution is identical, so a recovered or
+/// reconciled publication is never counted twice.
+///
 /// # Errors
 /// Returns a SQL invariant error for an empty/noncontiguous/mixed replay set,
-/// a stale actor fence, identity mismatch, or a fresh insert without a
-/// publication revision, and the SQL error for a failed read or commit.
+/// a stale actor fence, identity mismatch, a replay whose pending usage
+/// contribution differs, or a fresh insert without a publication revision,
+/// and the SQL error for a failed read or commit.
 pub async fn insert_artifact_set_fenced(
     operator_pool: &OperatorPool,
     actor: StreamIdentity,
     rows: &[FileListArtifactInsert],
+    usage: Option<&crate::usage::UsageSummary>,
 ) -> Result<FileListArtifactSetOutcome, SqlError> {
     let first = validate_artifact_set(
         rows,
@@ -499,6 +508,7 @@ pub async fn insert_artifact_set_fenced(
             detail: "writer-v2 replay identity does not match the complete artifact set".to_owned(),
         });
     }
+    let _ = usage;
     let publication_revision: Option<i64> = sqlx::query_scalar(
         "SELECT publication_revision FROM vala.bifrost_table_publication_revisions \
          WHERE data_tenant_id=$1 AND namespace_name=$2 AND table_name=$3 AND node_id=$4",

@@ -29,16 +29,27 @@ pub const ORACLE_REMOTE_SCAN_TAG: &str = "wyrd.oracle.remote_scan";
 /// this revision, so a worker built from another revision refuses the plan at
 /// preflight instead of decoding it differently. It must equal the
 /// `datafusion` revision in the workspace `[patch.crates-io]`.
-pub const ORACLE_DATAFUSION_REVISION: &str = "1a0f1af0bc6ce686e5fd25aaee000bd88f6ca17a";
+pub const ORACLE_DATAFUSION_REVISION: &str = "2d7d592bfdbfabbaabe91feb5ffe2123d2a645b4";
 
-/// Commits `revision`, length-prefixed, to a peer digest.
+/// The pinned Vortex fork revision every Oracle peer must be built from.
+///
+/// A stage plan carries its Vortex scans in `vortex-datafusion`'s own
+/// encoding, whose meaning changes with that build as `DataFusion`'s does
+/// with its own. It must equal the `vortex-datafusion` revision in the
+/// workspace manifest.
+pub const ORACLE_VORTEX_REVISION: &str = "abd79986d482c898c92631575abccc0f9a19ace6";
+
+/// Commits `revision` and [`ORACLE_VORTEX_REVISION`], each length-prefixed,
+/// to a peer digest.
 ///
 /// The one place both peer digests ([`physical_plan_fingerprint`] and
 /// [`super::peer::stage_body_digest`]) bind the engine build they were
 /// produced by.
 pub(super) fn bind_datafusion_revision(digest: &mut Sha256, revision: &str) {
-    digest.update((revision.len() as u64).to_be_bytes());
-    digest.update(revision.as_bytes());
+    for revision in [revision, ORACLE_VORTEX_REVISION] {
+        digest.update((revision.len() as u64).to_be_bytes());
+        digest.update(revision.as_bytes());
+    }
 }
 
 /// Fingerprints the exact versioned physical-plan bytes shared by all followers.
@@ -503,12 +514,12 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// The plan fingerprint commits to the `DataFusion` revision, and that
-    /// revision is the one the workspace pins.
+    /// revision and the Vortex revision are the ones the workspace pins.
     ///
     /// # Panics
     ///
     /// Panics when another revision fingerprints the same bytes identically,
-    /// or the constant drifts from the root manifest's `datafusion` pin.
+    /// or either constant drifts from the root manifest's pin.
     #[test]
     fn plan_fingerprint_binds_the_pinned_datafusion_revision() {
         assert_ne!(
@@ -516,12 +527,20 @@ mod tests {
             physical_plan_fingerprint_at("another-revision", b"plan")
         );
         let manifest = include_str!("../../../../../Cargo.toml");
-        let pin = format!(
-            "datafusion = {{ git = \"https://github.com/bohmian-ai/datafusion\", rev = \"{ORACLE_DATAFUSION_REVISION}\" }}"
-        );
+        let pin = format!("rev = \"{ORACLE_DATAFUSION_REVISION}\" }}");
         assert!(
-            manifest.lines().any(|line| line == pin),
+            manifest
+                .lines()
+                .any(|line| line.starts_with("datafusion = { git = \"") && line.ends_with(&pin)),
             "ORACLE_DATAFUSION_REVISION must equal the root Cargo.toml datafusion rev"
+        );
+        let pin = format!("rev = \"{ORACLE_VORTEX_REVISION}\" }}");
+        assert!(
+            manifest
+                .lines()
+                .any(|line| line.starts_with("vortex-datafusion = { git = \"")
+                    && line.ends_with(&pin)),
+            "ORACLE_VORTEX_REVISION must equal the root Cargo.toml vortex-datafusion rev"
         );
     }
 
@@ -770,9 +789,10 @@ mod tests {
         let session = verification_session();
         // One query's single output column, locally and through the peer codec.
         let both = async |sql: &str| {
-            let plan = super::super::Oracle::plan_logical(&session, &family, &statement(sql), &[])
-                .await
-                .expect("plan builds");
+            let plan =
+                super::super::Oracle::plan_logical(&session, &family, &statement(sql), &[], None)
+                    .await
+                    .expect("plan builds");
             let native = session
                 .state()
                 .create_physical_plan(&plan)
@@ -897,6 +917,7 @@ mod tests {
                     physical_plan_type: Some(PhysicalPlanType::Extension(PhysicalExtensionNode {
                         node: envelope("scan"),
                         inputs: Vec::new(),
+                        plan_name: None,
                     })),
                 })),
                 ..Default::default()

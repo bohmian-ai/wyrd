@@ -28,3 +28,21 @@ pub struct BifrostTableRow {
     /// Actor that registered the table.
     pub act_principal_id: Uuid,
 }
+
+/// The compact listing columns of one `vala.bifrost_tables` row: what a
+/// table entry names, without its layout or attribution.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BifrostTableListingRow {
+    /// Opaque 16-byte table identifier.
+    pub table_uid: Vec<u8>,
+    /// Fully-qualified table name, unique per tenant.
+    pub fqn: String,
+    /// 32-byte schema fingerprint.
+    pub fingerprint: Vec<u8>,
+    /// Lifecycle status: `active`, `deprecated`, or `quarantined`.
+    pub status: String,
+    /// Wall-clock registration time.
+    pub registered_at: chrono::DateTime<chrono::Utc>,
+    /// Wall-clock last-update time.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}

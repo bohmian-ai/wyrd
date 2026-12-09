@@ -364,7 +364,7 @@ mod pg_tests {
             }
             if case == "type mismatch" {
                 assert!(
-                    detail.contains("Cannot coerce arithmetic expression Utf8 + Int64"),
+                    detail.contains("Cannot coerce arithmetic expression Utf8View + Int64"),
                     "{case} carries the planner's detail: {refusal}"
                 );
             }

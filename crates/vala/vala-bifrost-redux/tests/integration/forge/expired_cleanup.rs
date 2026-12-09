@@ -515,14 +515,15 @@ async fn assert_cross_table_plan_is_refused(
 /// paused the candidate's durable gates hold while a racing reader waits on
 /// the exclusive authority and commits its cut only after the delete. The
 /// drain succeeds with every candidate deleted once and an empty prepared
-/// frontier.
+/// frontier, and the shared recorded store records exactly one deletion of
+/// each candidate for the tenant.
 ///
 /// # Panics
 ///
 /// Panics when the cleanup task is not claimable, a second claim is
 /// admitted, the racing reader commits before the delete, the drain fails,
-/// or the final cursor, delete count, or object absence differ from one
-/// deletion per candidate.
+/// or the final cursor, delete count, object absence, or recorded deletions
+/// differ from one deletion per candidate.
 #[tokio::test]
 async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competing_forge_claims() {
     let _telemetry = ForgeTelemetryCheckpoint::install();
@@ -533,6 +534,7 @@ async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competin
         payload,
     } = Box::pin(drained_expiration("cleanup_gates")).await;
     let deletes_before = table.store.deletes();
+    let recorded = table.fixture.record_objects();
     assert_cross_table_plan_is_refused(&table, &worker, cleanup_id, &payload).await;
 
     let Some(claim) = worker
@@ -612,6 +614,14 @@ async fn candidate_preparation_releases_sql_and_blocks_active_reads_and_competin
             "every prepared candidate is gone"
         );
     }
+    // Bifrost internal Parquet and metadata files are operational storage
+    // summed from Iceberg/catalog metadata by the hourly storage reconciler,
+    // never recorded in `bifrost.storage.objects`.
+    assert!(
+        recorded.facts().is_empty(),
+        "Bifrost cleanup deletions are not recorded in the standalone object inventory: {:?}",
+        recorded.facts()
+    );
 
     // Cleanup evaluates no principal permission, so the task's own evidence is
     // its lineage: every candidate advanced the cursor exactly once and none

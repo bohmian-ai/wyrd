@@ -10,15 +10,13 @@ import {
   failed,
   wyrdProblem,
   type CardRef,
-  type CardSummary,
   type Executor,
   type GithubConnectionView,
   type Loaded,
   type Problem,
-  type RegisteredCard,
-  type WireRequest
+  type RegisteredCard
 } from './contract.js';
-import { compareVersions, listVersions, type CardVersions } from './cards.js';
+import { readVersions, type VersionPage } from './cards.js';
 import { fmtYaml } from './format.js';
 import type { GithubIntegrationInput, RepositoryDeclareInput, RepositoryIndexInput, RepositoryPolicyInput } from './schemas.js';
 import { runsWhen } from './verifier.js';
@@ -30,7 +28,7 @@ interface Context {
 type Read<T> = Extract<Loaded<T>, { state: 'populated' | 'denied' | 'error' }>;
 
 /** Whether the tenant's connection reaches a repository, and when not, why; `unreachable` when the reason cannot be read. */
-export type RepositoryAccess = 'granted' | 'removed' | 'lost' | 'none' | 'unreachable';
+export type RepositoryAccess = 'granted' | 'removed' | 'lost' | 'none' | 'unreachable' | 'unavailable';
 /** Whether pull requests start verification: no Card, no selected version, no access, no binding, or ready. */
 export type RepositoryReadiness = 'ready' | 'inactive' | 'none' | 'unselected' | 'undeclared';
 
@@ -45,7 +43,8 @@ export const ACCESS_WORDS: Readonly<Record<RepositoryAccess, FactWord>> = {
   removed: { glyph: '✕', tone: 'danger', word: 'Removed' },
   lost: { glyph: '✕', tone: 'danger', word: 'Lost' },
   none: { glyph: '○', tone: 'muted', word: 'No connection' },
-  unreachable: { glyph: '✕', tone: 'danger', word: 'No access' }
+  unreachable: { glyph: '✕', tone: 'danger', word: 'No access' },
+  unavailable: { glyph: '○', tone: 'muted', word: 'Unavailable' }
 };
 export const READINESS_WORDS: Readonly<Record<RepositoryReadiness, FactWord>> = {
   ready: { glyph: '●', tone: 'ok', word: 'Ready' },
@@ -56,14 +55,15 @@ export const READINESS_WORDS: Readonly<Record<RepositoryReadiness, FactWord>> = 
 };
 
 /** One sentence saying why access reads as it does. */
-export function accessWhy(access: RepositoryAccess, fullName: string | undefined, installation?: number | null): string {
+export function accessWhy(access: RepositoryAccess, fullName: string | undefined): string {
   const name = fullName ?? 'This repository';
   return {
-    granted: `${installation ? `Installation ${installation}` : 'The GitHub installation'} can read ${fullName ?? 'this repository'}.`,
+    granted: `The GitHub installation can read ${fullName ?? 'this repository'}.`,
     removed: `${name} is no longer selected for the installation on GitHub.`,
     lost: 'The GitHub installation is suspended or removed.',
     none: 'GitHub is not connected for this tenant.',
-    unreachable: "This tenant's GitHub connection does not reach the repository."
+    unreachable: "This tenant's GitHub connection does not reach the repository.",
+    unavailable: 'Repository access is unavailable.'
   }[access];
 }
 
@@ -91,7 +91,7 @@ function readinessOf(access: RepositoryAccess, selected: string | undefined, bin
   return bindings === 0 ? 'none' : 'ready';
 }
 
-/** One repository: a Repository Card family, a reachable GitHub repository with no Card, or a Card whose read was refused. */
+/** One repository: a Repository Card family, or a reachable GitHub repository with no Card. */
 export interface RepositoryRow {
   readonly repositoryId?: string;
   readonly fullName?: string;
@@ -99,23 +99,21 @@ export interface RepositoryRow {
   readonly card?: { readonly name: string; readonly versions: number; readonly selected?: string; readonly opens: string };
   /** Bindings of the selected version. */
   readonly bindings: number;
-  readonly access?: RepositoryAccess;
-  readonly readiness?: RepositoryReadiness;
-  /** Why this Card could not be read; its access and readiness are then unknown. */
-  readonly problem?: Problem;
+  readonly access: RepositoryAccess;
+  readonly readiness: RepositoryReadiness;
 }
 
-/** The joined rows of one tenant. */
+/** The Repository rows the GitHub page joins to its connection. */
 export interface RepositoryJoin {
   readonly rows: readonly RepositoryRow[];
   /** Why the rows may be incomplete; repositories without a Card are then not claimed. */
   readonly partial?: string;
 }
 
-const LIST_PAGE = 100;
-const LIST_PAGES = 5;
-/** The most Repository Card families one join reads. */
-const FAMILY_READS = 50;
+/** Rows per Repositories index page. */
+const INDEX_PAGE = 50;
+/** Rows the GitHub page joins: the most one listing page returns. */
+const REACHABLE_PAGE = 200;
 
 const repositoryOf = (card: RegisteredCard) => (card.status as { repository?: CardTypes.RepositoryStatus } | undefined)?.repository;
 const specOf = (card: RegisteredCard) => card.spec as CardTypes.RepositorySpec;
@@ -125,99 +123,55 @@ async function readConnection(context: Context): Promise<Read<GithubConnectionVi
   return connection.ok ? { state: 'populated', data: connection.value } : failed(connection.problem);
 }
 
-/**
- * Every Repository Card family with its selected policy, then each reachable
- * GitHub repository no Card names. A refused listing is the result; a refused
- * Card keeps its row.
- */
-// ponytail: reads at most 500 versions and 50 families, two Card reads each; past that the rows say they are partial. A server-side join replaces this if tenants outgrow it.
-async function joinRepositories(pending: Read<GithubConnectionView> | Promise<Read<GithubConnectionView>>, context: Context): Promise<Read<RepositoryJoin>> {
-  const listed: CardSummary[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < LIST_PAGES; page += 1) {
-    context.signal?.throwIfAborted();
-    const request: Extract<WireRequest, { op: 'cards.list' }> = { op: 'cards.list', kind: 'Repository', include_prerelease: true, limit: LIST_PAGE, cursor };
-    const [answer] = await context.executor.run([request], context.signal);
-    if (!answer.ok) return failed(answer.problem);
-    listed.push(...answer.value.items);
-    cursor = answer.value.next_cursor;
-    if (cursor === null) break;
-  }
-  const families = new Map<string, string[]>();
-  for (const each of listed) families.set(each.name, [...(families.get(each.name) ?? []), each.version]);
-  const names = [...families.keys()].sort().slice(0, FAMILY_READS);
-  const ref = (name: string, version: string): CardRef => ({ kind: 'Repository', name, version });
-  const newest = names.map((name) => families.get(name)!.sort(compareVersions)[0]);
-  const read = (refs: readonly CardRef[]) => (refs.length ? context.executor.run(refs.map((card_ref) => ({ op: 'cards.get_by_ref', card_ref }) as const), context.signal) : Promise.resolve([]));
-  const first = await read(names.map((name, index) => ref(name, newest[index])));
-  // The selected version is read too when it is not the newest one.
-  const wanted = first.flatMap((answer, index) => {
-    const selected = answer.ok ? repositoryOf(answer.value)?.selected_version : undefined;
-    return selected && selected !== newest[index] ? [{ index, ref: ref(names[index], selected) }] : [];
-  });
-  const second = await read(wanted.map((each) => each.ref));
-  const connection = await pending;
-  const rows = names.map((name, index): RepositoryRow => {
-    const opens = wanted.find((each) => each.index === index);
-    const answer = opens ? second[wanted.indexOf(opens)] : first[index];
-    const card = { name, versions: families.get(name)!.length, opens: opens?.ref.version ?? newest[index] };
-    if (!answer.ok) return { card, bindings: 0, problem: answer.problem };
-    const status = repositoryOf(answer.value);
-    const selected = status?.selected_version ?? undefined;
-    const bindings = selected === undefined ? 0 : (specOf(answer.value).verified_by?.length ?? 0);
-    const access = accessOf(status?.full_name, connection);
-    return {
-      repositoryId: specOf(answer.value).repository_id ?? undefined,
-      ...(status?.full_name ? { fullName: status.full_name } : {}),
-      card: { ...card, ...(selected ? { selected } : {}) },
-      bindings,
-      access,
-      readiness: readinessOf(access, selected, bindings)
-    };
-  });
-  const partial =
-    cursor !== null || families.size > names.length
-      ? `Showing the first ${names.length} Repository Cards.`
-      : rows.some((row) => row.problem)
-        ? 'A Repository Card could not be read, so GitHub repositories without a Card are not listed.'
-        : undefined;
-  const known = new Set(rows.map((row) => row.repositoryId));
-  const undeclared =
-    partial || connection.state !== 'populated'
-      ? []
-      : connection.data.repositories
-          .filter((each) => !known.has(each.repository_id))
-          .map((each): RepositoryRow => ({ repositoryId: each.repository_id, fullName: each.full_name, bindings: 0, access: 'granted', readiness: 'undeclared' }))
-          .sort((a, b) => a.fullName!.localeCompare(b.fullName!));
-  return { state: 'populated', data: { rows: [...rows, ...undeclared], ...(partial ? { partial } : {}) } };
+async function readRepositories(query: CardTypes.ListRepositoriesRequest, context: Context): Promise<Read<CardTypes.ListRepositoriesResponse>> {
+  const [page] = await context.executor.run([{ op: 'cards.repositories', ...query }], context.signal);
+  return page.ok ? { state: 'populated', data: page.value } : failed(page.problem);
+}
+
+/** One server listing row; access comes from the row's `full_name`, and the connection only says why it is missing. */
+function rowOf(entry: CardTypes.RepositoryEntry, connection: Read<GithubConnectionView>): RepositoryRow {
+  const ids = { ...(entry.repository_id ? { repositoryId: entry.repository_id } : {}), ...(entry.full_name ? { fullName: entry.full_name } : {}) };
+  if (!entry.name) return { ...ids, bindings: 0, access: 'granted', readiness: 'undeclared' };
+  const card = { name: entry.name, versions: entry.versions, opens: entry.opens ?? '', ...(entry.selected_version ? { selected: entry.selected_version } : {}) };
+  return { ...ids, card, bindings: entry.bindings, access: accessOf(entry.full_name, connection), readiness: entry.readiness };
+}
+
+/** The connection and one Repository listing page, read at once in one executor batch. */
+async function listRepositories(
+  query: CardTypes.ListRepositoriesRequest,
+  context: Context
+): Promise<{ readonly connection: Read<GithubConnectionView>; readonly page: Read<CardTypes.ListRepositoriesResponse> }> {
+  const [connection, page] = await context.executor.run([{ op: 'github.get_connection' }, { op: 'cards.repositories', ...query }], context.signal);
+  return {
+    connection: connection.ok ? { state: 'populated', data: connection.value as GithubConnectionView } : failed(connection.problem),
+    page: page.ok ? { state: 'populated', data: page.value as CardTypes.ListRepositoriesResponse } : failed(page.problem)
+  };
 }
 
 /** Props of `RepositoryIndex`. */
 export interface RepositoryIndexProps {
   readonly input: RepositoryIndexInput;
   readonly result: Loaded<{
-    /** The rows the search and Show choice keep, of `total` joined. */
+    /** This page of the rows the search and Show choice keep, of `total` across pages. */
     readonly rows: readonly RepositoryRow[];
     readonly total: number;
-    readonly partial?: string;
+    /** The cursor of the next page, absent on the last. */
+    readonly next?: string;
     /** The connection read on its own: a refusal never hides the Cards. */
     readonly connection: Read<GithubConnectionView>;
   }>;
 }
 
-/** Load the Repositories index: the bounded join, narrowed by the search text and the Show choice. */
+/** Load one Repositories index page: the server's joined listing, narrowed there by the search text and Show choice, beside the connection. */
 export async function loadRepositoryIndex(input: RepositoryIndexInput, context: Context): Promise<RepositoryIndexProps> {
-  // The Card listing does not depend on the connection, so both start at once.
-  const connection = readConnection(context);
-  // A refused listing returns before the connection is awaited; its abort must not go unhandled.
-  connection.catch(() => undefined);
-  const join = await joinRepositories(connection, context);
-  if (join.state !== 'populated') return { input, result: join };
-  const term = input.query?.trim().toLowerCase();
-  const shows = (row: RepositoryRow) =>
-    input.show === undefined || input.show === 'all' || (input.show === 'inactive' ? ['inactive', 'none', 'unselected'].includes(row.readiness ?? '') : row.readiness === input.show);
-  const rows = join.data.rows.filter((row) => shows(row) && (!term || `${row.card?.name ?? ''} ${row.fullName ?? ''}`.toLowerCase().includes(term)));
-  return { input, result: { state: 'populated', data: { rows, total: join.data.rows.length, ...(join.data.partial ? { partial: join.data.partial } : {}), connection: await connection } } };
+  const query = input.query?.trim();
+  const { connection, page } = await listRepositories(
+    { ...(query ? { query } : {}), ...(input.show ? { show: input.show } : {}), limit: INDEX_PAGE, ...(input.cursor ? { cursor: input.cursor } : {}) },
+    context
+  );
+  if (page.state !== 'populated') return { input, result: page };
+  const rows = page.data.items.map((entry) => rowOf(entry, connection));
+  return { input, result: { state: 'populated', data: { rows, total: page.data.total, ...(page.data.next_cursor ? { next: page.data.next_cursor } : {}), connection } } };
 }
 
 /** One declared binding of the viewed version. */
@@ -237,17 +191,18 @@ export interface RepositoryPolicyProps {
   readonly input: RepositoryPolicyInput;
   readonly result: Loaded<{
     readonly card: RegisteredCard;
-    readonly versions: Read<CardVersions>;
+    /** Once the version chooser is open, its page of the family's versions, highest first. */
+    readonly versions?: Read<VersionPage>;
     /** Whether the viewed version is the family's selected policy, and which version is. */
     readonly selected: boolean;
     readonly selectedVersion?: string;
     readonly fullName?: string;
-    readonly installation?: number | null;
+    /** Granted when the Card's status names the repository, else unavailable: this page does not say why. */
     readonly access: RepositoryAccess;
-    /** Readiness of the selected policy; absent when that version could not be read. */
+    /** Readiness of the selected policy; absent when the Card carries no Repository status. */
     readonly readiness?: RepositoryReadiness;
-    /** Bindings of the selected policy. */
-    readonly selectedBindings: number;
+    /** Bindings of the selected policy; absent when the Card carries no Repository status. */
+    readonly selectedBindings?: number;
     readonly bindings: readonly RepositoryBinding[];
     /** The shown declaration text: the returned Card as YAML, or its `wyrd.toml` projection. */
     readonly declaration: string;
@@ -276,27 +231,24 @@ function projectToml(card: RegisteredCard): string {
 
 /**
  * Load one exact Repository Card version: its bindings, whether it is the
- * selected policy, and access. A refused Card issues no further read; a
- * version that is not selected reads the selected one for readiness only.
+ * selected policy, and access, all from the one exact Card read and its
+ * server-derived `status.repository`; no connection is read. A refused Card
+ * issues no further read; only an open version chooser reads one page of the
+ * family's versions.
  */
 export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context: Context): Promise<RepositoryPolicyProps> {
   const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: input.cardRef }], context.signal);
   if (!read.ok) return { input, result: failed(read.problem) };
-  const card = read.value;
+  const { card } = read.value;
   if (card.kind !== 'Repository')
     return { input, result: { state: 'error', problem: wyrdProblem('validation', `${input.cardRef.name}@${input.cardRef.version} is a ${card.kind} Card, not a Repository`) } };
   const status = repositoryOf(card);
   const selectedVersion = status?.selected_version ?? undefined;
   const selected = status?.selected === true;
-  const [versions, connection, [other]] = await Promise.all([
-    listVersions(card, context),
-    readConnection(context),
-    selectedVersion && !selected ? context.executor.run([{ op: 'cards.get_by_ref', card_ref: { ...input.cardRef, version: selectedVersion } }], context.signal) : Promise.resolve([undefined])
-  ]);
-  const access = accessOf(status?.full_name, connection);
-  const policy = selected ? card : other?.ok ? other.value : undefined;
-  const selectedBindings = policy ? (specOf(policy).verified_by?.length ?? 0) : 0;
-  const readiness = selectedVersion === undefined ? 'unselected' : policy ? readinessOf(access, selectedVersion, selectedBindings) : undefined;
+  const versions = input.chooser ? await readVersions({ kind: 'Repository', name: card.metadata.name }, input.chooser.cursor, context) : undefined;
+  const access = status?.full_name ? 'granted' : 'unavailable';
+  const selectedBindings = status?.selected_bindings ?? undefined;
+  const readiness = status ? readinessOf(access, selectedVersion, selectedBindings ?? 0) : undefined;
   const state = !selected ? 'not selected' : access === 'granted' ? 'active' : 'inactive · no access';
   const bindings = (specOf(card).verified_by ?? []).map((binding): RepositoryBinding => {
     const ref = exact(binding.verifier);
@@ -308,14 +260,13 @@ export async function loadRepositoryPolicy(input: RepositoryPolicyInput, context
       state: 'populated',
       data: {
         card,
-        versions,
+        ...(versions ? { versions } : {}),
         selected,
         ...(selectedVersion ? { selectedVersion } : {}),
         ...(status?.full_name ? { fullName: status.full_name } : {}),
-        ...(connection.state === 'populated' ? { installation: connection.data.installation_id } : {}),
         access,
         ...(readiness ? { readiness } : {}),
-        selectedBindings,
+        ...(selectedBindings === undefined ? {} : { selectedBindings }),
         bindings,
         declaration: input.declaration === 'toml' ? projectToml(card) : fmtYaml(card)
       }
@@ -330,24 +281,25 @@ export interface RepositoryDeclareProps {
 }
 
 /**
- * Load one reachable GitHub repository that has no Repository Card. An id the
- * connection does not reach, or one a Card already names, is not found and
- * names no repository; a refused connection issues no Card read.
+ * Load one reachable GitHub repository that has no Repository Card: the
+ * connection, then the listing's row for that id. An id the connection does
+ * not reach, or one a Card already names, is not found and names no
+ * repository; a refused connection is the result and reads no Card.
  */
 export async function loadRepositoryDeclare(input: RepositoryDeclareInput, context: Context): Promise<RepositoryDeclareProps> {
   const connection = await readConnection(context);
   if (connection.state !== 'populated') return { input, result: connection };
-  const join = await joinRepositories(connection, context);
-  if (join.state !== 'populated') return { input, result: join };
-  const row = join.data.rows.find((each) => !each.card && each.repositoryId === input.repositoryId);
-  if (!row?.fullName) return { input, result: { state: 'error', problem: wyrdProblem('notFound', 'No reachable GitHub repository without a Repository Card has this id') } };
+  const page = await readRepositories({ repository_id: input.repositoryId, show: 'undeclared', limit: 1 }, context);
+  if (page.state !== 'populated') return { input, result: page };
+  const row = page.data.items.find((each) => !each.name && each.repository_id === input.repositoryId);
+  if (!row?.full_name) return { input, result: { state: 'error', problem: wyrdProblem('notFound', 'No reachable GitHub repository without a Repository Card has this id') } };
   return {
     input,
     result: {
       state: 'populated',
       data: {
         repositoryId: input.repositoryId,
-        fullName: row.fullName,
+        fullName: row.full_name,
         host: connection.data.host,
         toml: toml(['# wyrd.toml at the repository root. provider, host and repository_id', '# are inferred from origin and verified by the server.'], ['"./review/pr-review.yaml"'])
       }
@@ -365,10 +317,39 @@ export interface GithubIntegrationProps {
   }>;
 }
 
-/** Load the tenant's GitHub connection, then the Cards its repositories are joined to. A refused or unconfigured connection issues no Card read. */
+/** Load the tenant's GitHub connection, then one listing page of the Repository rows its repositories are joined to. A refused or unconfigured connection is the result and reads no Card. */
 export async function loadGithubIntegration(input: GithubIntegrationInput, context: Context): Promise<GithubIntegrationProps> {
   const connection = await readConnection(context);
   if (connection.state !== 'populated') return { input, result: connection };
-  const join = await joinRepositories(connection, context);
-  return { input, result: { state: 'populated', data: { connection: connection.data, cards: join } } };
+  const page = await readRepositories({ reachable: true, limit: REACHABLE_PAGE }, context);
+  const cards: Read<RepositoryJoin> =
+    page.state === 'populated'
+      ? {
+          state: 'populated',
+          data: { rows: page.data.items.map((entry) => rowOf(entry, connection)), ...(page.data.next_cursor ? { partial: `Showing the first ${REACHABLE_PAGE} repositories.` } : {}) }
+        }
+      : page;
+  return { input, result: { state: 'populated', data: { connection: connection.data, cards } } };
+}
+
+/**
+ * The provider identity of the Repository Card family `name`: its configured
+ * host and stable repository id, read from one registered version. A family
+ * keeps one repository, so any readable version names it. Two registry reads;
+ * a host resolves an old name-only pull request link once, never per row.
+ *
+ * # Errors
+ *
+ * The refusal of either read, or not found when no version is readable or a
+ * version carries no provider identity.
+ */
+export async function resolveRepository(name: string, context: Context): Promise<{ readonly host: string; readonly repository_id: string } | Problem> {
+  const [listed] = await context.executor.run([{ op: 'cards.list', kind: 'Repository', name, include_prerelease: true, limit: 1 }], context.signal);
+  if (!listed.ok) return listed.problem;
+  const [version] = listed.value.items;
+  if (!version) return wyrdProblem('notFound', `No readable Repository Card is named ${name}.`);
+  const [read] = await context.executor.run([{ op: 'cards.get_by_ref', card_ref: { kind: 'Repository', name, version: version.version } }], context.signal);
+  if (!read.ok) return read.problem;
+  const { host, repository_id } = specOf(read.value.card);
+  return host && repository_id ? { host, repository_id } : wyrdProblem('notFound', `Repository ${name}@${version.version} names no provider repository.`);
 }

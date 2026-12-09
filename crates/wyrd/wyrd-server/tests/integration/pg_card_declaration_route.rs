@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow::array::AsArray as _;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, Response, StatusCode, header};
 use base64::Engine;
@@ -12,6 +13,9 @@ use serde_json::{Value, json};
 use sha2::Digest;
 use tokio::time::sleep;
 use uuid::Uuid;
+use vala_bifrost_redux::namespaces::BifrostNamespace;
+use vala_bifrost_redux::tables::DomainTable as _;
+use vala_bifrost_redux::tables::storage::ObjectsTable;
 use wyrd_client::auth::AuthMiddleware;
 use wyrd_client::bifrost::BifrostOptions;
 use wyrd_client::cards::{CardSelector, Cards, ListCardsRequest};
@@ -21,24 +25,23 @@ use wyrd_client::transport::config::{GrpcConfig, HttpConfig};
 use wyrd_client::transport::credential::ResolvedCredential;
 use wyrd_client::{Bifrost, WyrdClient};
 use wyrd_loader::{build_declaration_input, load};
-use wyrd_server::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
+use wyrd_server::components::storage::inventory::ObjectInventory;
 use wyrd_server::verification::authority::BackgroundAuthority;
-use wyrd_spec::auth::{Attribution, TokenAudience};
+use wyrd_spec::auth::{Sha256Hex, TokenAudience};
 use wyrd_spec::envelope::{CardKind, Spec};
 use wyrd_spec::ids::{CardName, CardUid, DataTenantId};
 use wyrd_spec::reference::{CardRef, InlineableRef};
-use wyrd_spec::registry::{CardLifecycleStatus, DeclarationOutcomeKind};
-use wyrd_spec::storage::UploadId;
+use wyrd_spec::registry::{CardLifecycleStatus, CardListOrder, DeclarationOutcomeKind};
+use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId};
 use wyrd_sql::queries::cards::{get_card_by_uid, lock_version_line};
 use wyrd_sql::queries::verification::{InactivityTimeout, binding_activity};
 use wyrd_sql::queries::verifier_executions::{
     ScheduleOutcome, ScheduleSkip, VerifierExecutionQueue,
 };
 use wyrd_storage::settings::{BackendConfig, StorageSettings};
+use wyrd_storage::tenant_path;
 use wyrd_testing::github::GithubAppMock;
-use wyrd_testing::{Bootstrap, WyrdTestServer};
+use wyrd_testing::{Bootstrap, StatementCapture, WyrdTestServer};
 
 /// An assertion Verifier spec over one `json` slot.
 ///
@@ -539,6 +542,7 @@ async fn client_declaration_saga_returns_active_receipt() {
             include_prerelease: false,
             limit: None,
             cursor: None,
+            order: None,
         })
         .await
         .expect("public Cards list reads the registered card");
@@ -584,6 +588,120 @@ async fn client_declaration_saga_returns_active_receipt() {
     .expect("artifact manifest loads");
     assert_eq!(manifest_status, "verified");
     conn.commit().await.expect("assertion transaction commits");
+
+    server.shutdown().await.expect("test server shuts down");
+}
+
+/// A Card family's versions list highest SemVer precedence first through
+/// the public client and HTTP query: multi-digit numbers and numeric
+/// prerelease identifiers in precedence order, pages continuing from their
+/// cursor, a registration cursor refused, and version order without a
+/// family name refused.
+///
+/// # Panics
+/// Panics when the server cannot start, seeding fails or a listing answers
+/// otherwise.
+#[tokio::test(flavor = "current_thread")]
+async fn family_versions_list_by_semver_precedence_through_the_public_client() {
+    let server = WyrdTestServer::builder()
+        .start_bound()
+        .await
+        .expect("bound test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("registry-version-reader", &["editor"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    for version in [
+        "1.0.0",
+        "1.10.0",
+        "1.2.0",
+        "1.10.0-rc.1",
+        "1.10.0-rc.10",
+        "1.10.0-rc.2",
+    ] {
+        sqlx::query(
+            "INSERT INTO wyrd.cards \
+                (card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status, \
+                 sub_principal_id, act_principal_id) \
+             VALUES ($1, $2, 'Prompt', 'versions', $3, '{}', 'h', 'active', $1, $1)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(server.data_tenant_id().as_uuid())
+        .bind(version)
+        .execute(&pool)
+        .await
+        .expect("version row inserts");
+    }
+    let cards = Cards::connect_with(&registry_client(
+        server.base_url().expect("bound server has a base URL"),
+        &jwt,
+    ))
+    .await
+    .expect("handle connects");
+    let listed = |name: Option<&str>, order, cursor| ListCardsRequest {
+        kind: Some(CardKind::Prompt),
+        name: name.map(|name| CardName::new(name).expect("test name is valid")),
+        version_range: None,
+        status: None,
+        filter: None,
+        include_prerelease: true,
+        limit: Some(4),
+        cursor,
+        order,
+    };
+    let versions = |response: &wyrd_spec::registry::ListCardsResponse| -> Vec<String> {
+        response
+            .items
+            .iter()
+            .map(|item| item.version.to_string())
+            .collect()
+    };
+
+    let descending = Some(CardListOrder::VersionDesc);
+    let first = cards
+        .list(listed(Some("versions"), descending, None))
+        .await
+        .expect("the first version page lists");
+    assert_eq!(
+        versions(&first),
+        ["1.10.0", "1.10.0-rc.10", "1.10.0-rc.2", "1.10.0-rc.1"]
+    );
+    let second = cards
+        .list(listed(Some("versions"), descending, first.next_cursor))
+        .await
+        .expect("the next version page lists");
+    assert_eq!(versions(&second), ["1.2.0", "1.0.0"]);
+    assert_eq!(second.next_cursor, None);
+
+    let registration = cards
+        .list(listed(Some("versions"), None, None))
+        .await
+        .expect("the registration page lists");
+    assert_eq!(
+        versions(&registration),
+        ["1.0.0", "1.10.0", "1.2.0", "1.10.0-rc.1"]
+    );
+    let refused = cards
+        .list(listed(
+            Some("versions"),
+            descending,
+            registration.next_cursor,
+        ))
+        .await
+        .expect_err("a registration cursor cannot continue version order");
+    assert_eq!(refused.code(), "WYRD_REGISTRY_400_INVALID_CARD_SPEC");
+    let refused = cards
+        .list(listed(None, descending, None))
+        .await
+        .expect_err("version order lists one named family");
+    assert_eq!(refused.code(), "WYRD_SPEC_400_VALIDATION");
 
     server.shutdown().await.expect("test server shuts down");
 }
@@ -2998,11 +3116,14 @@ async fn declaration_replay_remints_incomplete_upload_plan() {
 /// The production reconciler retries a missing artifact and activates the Card
 /// after the object becomes available; the client's upload completion,
 /// arriving after that activation already completed the upload, still
-/// succeeds.
+/// succeeds. Both completions record the upload's intake under the
+/// declaring user who started it, so they are the same row: the inventory
+/// keeps exactly one, attributed to that user and not to the reconciler.
 ///
 /// # Panics
-/// Panics when registration, the object write, reconciliation, or the late
-/// completion fails.
+/// Panics when registration, the object write, reconciliation, the late
+/// completion or the inventory read fails, or the inventory holds another
+/// row or attribution.
 #[tokio::test(flavor = "current_thread")]
 async fn card_reconciler_recovers_after_storage_retry() {
     let storage_root = tempfile::tempdir().expect("storage root creates");
@@ -3019,7 +3140,7 @@ async fn card_reconciler_recovers_after_storage_retry() {
         .start_bound()
         .await
         .expect("bound test server starts");
-    let Bootstrap::User { jwt, .. } = server
+    let Bootstrap::User { id: writer, jwt } = server
         .bootstrap_user("registry-reconciler-recovery", &["editor"])
         .await
         .expect("writer bootstraps")
@@ -3093,6 +3214,26 @@ async fn card_reconciler_recovers_after_storage_retry() {
             let status = response.status();
             let body = response_json(response).await;
             assert_eq!(status, StatusCode::OK, "{body}");
+            server
+                .flush_bifrost()
+                .await
+                .expect("inventory rows publish");
+            let rows = server
+                .retained_records(
+                    server.data_tenant_id(),
+                    format!(
+                        "SELECT CAST(sub_principal_id AS VARCHAR), CAST(act_principal_id AS VARCHAR) \
+                         FROM bifrost.storage.objects WHERE intake_id = '{upload_id}'"
+                    ),
+                )
+                .await
+                .expect("the inventory reads");
+            let writer = Some(writer.to_string());
+            assert_eq!(
+                rows,
+                vec![vec![writer.clone(), writer]],
+                "one intake row, the declarer's"
+            );
             server.shutdown().await.expect("test server shuts down");
             return;
         }
@@ -3660,12 +3801,9 @@ async fn card_reads_list_latest_and_delete_are_tenant_safe() {
     assert_eq!(by_ref.status(), StatusCode::OK);
     let prompt_body = response_json(by_ref).await;
     assert_eq!(prompt_body["card"]["metadata"]["name"], "composite-prompt");
-    assert!(
-        !prompt_body["card"]["relationships"]["inbound"]
-            .as_array()
-            .expect("inbound relationships are an array")
-            .is_empty()
-    );
+    // The Prompt's read names what it references; the Cards using it are
+    // `cards.related`, never part of the read.
+    assert_eq!(prompt_body["card"]["relationships"], json!({}));
 
     let latest = server
         .oneshot_authenticated(
@@ -6004,6 +6142,178 @@ async fn flat_card_http_contract() {
     server.shutdown().await.expect("test server shuts down");
 }
 
+#[tokio::test(flavor = "current_thread")]
+/// A Card read costs the same statements however many Cards reference it.
+///
+/// A Prompt referenced by one declared Agent is read by reference and by
+/// UID; 1000 more referencing Agents are then seeded and the reads repeat.
+/// Each route, at each size, captures exactly its pinned budget of
+/// statements and Card data SELECTs, so a lost capture or one extra read
+/// fails. Both reads issue the identical statements, none of them a read of
+/// the Cards referencing the Prompt, and return the identical Card with its
+/// outbound relationships only.
+///
+/// # Panics
+/// Panics when the server, bootstrap, declaration, seeding, or a read fails,
+/// a route misses its statement budget, or the statements or Card differ
+/// between 1 and 1001 referencing Agents.
+async fn card_read_statements_do_not_grow_with_referencing_cards() {
+    // Each route captures six statements: five Card data SELECTs (the row,
+    // its manifest, its bindings, its drift baseline and its Repository
+    // status) and the transaction's COMMIT; the capture records no BEGIN.
+    const BY_REF_BUDGET: (usize, usize) = (6, 5);
+    const BY_UID_BUDGET: (usize, usize) = (6, 5);
+    let capture = StatementCapture::installed(&["get_card_by_ref_http", "get_card_http"]);
+    let server = WyrdTestServer::start_in_process()
+        .await
+        .expect("test server starts");
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("fan-in-writer", &["editor"])
+        .await
+        .expect("writer bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let declared = server
+        .oneshot_authenticated(
+            &jwt,
+            prompt_declaration_request("fan-in-prompt", "fan-in-prompt"),
+        )
+        .await
+        .expect("prompt declaration responds");
+    assert_eq!(declared.status(), StatusCode::CREATED);
+    let prompt_uid = response_json(declared).await["outcomes"][0]["card_ref"]["uid"]
+        .as_str()
+        .expect("prompt uid")
+        .parse::<Uuid>()
+        .expect("prompt uid parses");
+    let agent = server
+        .oneshot_authenticated(
+            &jwt,
+            request_with_body(
+                "fan-in-agent",
+                json!({
+                    "submissions": [{
+                        "apiVersion": "wyrd/v1",
+                        "kind": "Agent",
+                        "metadata": {"name": "fan-in-agent", "version": "1.0.0"},
+                        "spec": {
+                            "prompt": {"kind": "Prompt", "name": "fan-in-prompt", "version": "1.0.0"},
+                            "execution_route": {"kind": "native"}
+                        },
+                        "artifacts": []
+                    }]
+                }),
+            ),
+        )
+        .await
+        .expect("agent declaration responds");
+    assert_eq!(agent.status(), StatusCode::CREATED);
+    let uris = [
+        "/v1/cards/by-ref?kind=Prompt&name=fan-in-prompt&version=1.0.0".to_owned(),
+        format!("/v1/cards/by-uid/Prompt/{prompt_uid}"),
+    ];
+    // Each route's captured statements, kept apart: every statement in its
+    // handler span, then the Card data SELECTs among them, which exclude the
+    // transaction and tenant-binding overhead every tenant connection adds.
+    let read = || async {
+        capture.take();
+        let mut cards = Vec::new();
+        let mut statements = Vec::new();
+        for uri in &uris {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(Body::empty())
+                .expect("read request builds");
+            let response = server
+                .oneshot_authenticated(&jwt, request)
+                .await
+                .expect("read responds");
+            assert_eq!(response.status(), StatusCode::OK, "{uri}");
+            cards.push(response_json(response).await["card"].clone());
+            statements.push(
+                capture
+                    .take()
+                    .into_iter()
+                    .map(|(_, sql)| sql)
+                    .collect::<Vec<String>>(),
+            );
+        }
+        (cards, statements)
+    };
+    let budget = |statements: &[String]| {
+        let reads = statements
+            .iter()
+            .filter(|sql| {
+                let sql = sql.trim_start().to_ascii_uppercase();
+                (sql.starts_with("SELECT") || sql.starts_with("WITH")) && sql.contains("WYRD.")
+            })
+            .count();
+        (statements.len(), reads)
+    };
+    let (one_cards, one_statements) = read().await;
+
+    let agents: Vec<Uuid> = (0..1000).map(|_| Uuid::now_v7()).collect();
+    let pool = server
+        .pg_fixture()
+        .superuser_pool()
+        .expect("superuser pool opens");
+    let mut seed = pool.begin().await.expect("seed transaction");
+    sqlx::query(
+        "INSERT INTO wyrd.cards \
+            (card_uid, data_tenant_id, kind, name, version, spec, spec_hash, status, sub_principal_id, act_principal_id) \
+         SELECT uid, $2, 'Agent', 'fan-in-agent-' || ordinal, '1.0.0', '{}'::jsonb, 'h', 'active', uid, uid \
+         FROM UNNEST($1::uuid[]) WITH ORDINALITY AS seeded(uid, ordinal)",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .execute(&mut *seed)
+    .await
+    .expect("referencing Agents seed");
+    sqlx::query(
+        "INSERT INTO wyrd.card_relationships \
+            (card_uid, data_tenant_id, target_kind, target_name, target_version, target_uid, \
+             source_kind, source_name, source_version) \
+         SELECT card_uid, $2, 'Prompt', 'fan-in-prompt', '1.0.0', $3, kind, name, version \
+         FROM wyrd.cards WHERE card_uid = ANY($1::uuid[])",
+    )
+    .bind(&agents)
+    .bind(server.data_tenant_id().as_uuid())
+    .bind(prompt_uid)
+    .execute(&mut *seed)
+    .await
+    .expect("referencing edges seed");
+    seed.commit().await.expect("seed commits");
+    let (many_cards, many_statements) = read().await;
+
+    // (captured statements, Card data SELECTs) per route, at 1 and at 1001
+    // referencing Agents.
+    for (route, expected) in [("by-ref", BY_REF_BUDGET), ("by-UID", BY_UID_BUDGET)] {
+        let index = usize::from(route == "by-UID");
+        for statements in [&one_statements[index], &many_statements[index]] {
+            assert_eq!(budget(statements), expected, "{route}: {statements:#?}");
+        }
+    }
+    assert_eq!(one_statements, many_statements);
+    assert!(
+        !one_statements
+            .iter()
+            .flatten()
+            .any(|sql| sql.contains("card_relationships") && sql.contains("target_uid =")),
+        "{one_statements:#?}"
+    );
+    assert_eq!(one_cards, many_cards);
+    for card in &many_cards {
+        assert_eq!(card["metadata"]["uid"], json!(prompt_uid.to_string()));
+        let relationships = card["relationships"].as_object().expect("relationships");
+        assert!(!relationships.contains_key("inbound"), "{card}");
+        assert!(!relationships.contains_key("inbound_refs"), "{card}");
+    }
+
+    server.shutdown().await.expect("test server shuts down");
+}
+
 /// A declared single-artifact Prompt on a bound server over local storage.
 struct ArtifactPrompt {
     /// The bound server the Prompt was declared on.
@@ -6111,7 +6421,7 @@ async fn completed_upload(server: &WyrdTestServer, card_uid: &CardUid) -> (Uuid,
 ///
 /// # Panics
 /// Panics when the request does not respond or its body is not JSON.
-async fn send_json(
+pub(crate) async fn send_json(
     server: &WyrdTestServer,
     jwt: &str,
     request: Request<Body>,
@@ -6251,69 +6561,819 @@ async fn completed_objects_use_one_inventory() {
         .expect("test server shuts down");
 }
 
-#[tokio::test(flavor = "current_thread")]
-/// Completion replays stay one logical file, and deletion outlives them.
-///
-/// Declaration already records the file twice, at transfer completion and
-/// at the reconstructed completion that activates the Card; re-completing
-/// the upload still leaves one listed file. Deleting the Card removes its
-/// bytes through existing cleanup. A later completion is refused because
-/// the object is gone, and an old completion fact that lands after the
-/// deletion still cannot resurrect the file.
+/// Records the pod's published usage, then returns the tenant's usage report
+/// over the last day, read over HTTP as `jwt` once no published summary
+/// awaits recording.
 ///
 /// # Panics
-/// Panics when setup, a replay, the delete, or an inventory read fails, or
-/// when a replay duplicates the file, the bytes survive deletion, or the
-/// late completion revives the file.
+/// Panics when a flush, the read, or its body fails, or summaries still
+/// await recording after the bound.
+async fn recorded_usage(server: &WyrdTestServer, jwt: &str) -> Value {
+    let now = Utc::now();
+    let uri = format!(
+        "/v1/usage?from={}&to={}&granularity=hour",
+        (now - chrono::TimeDelta::days(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+        (now + chrono::TimeDelta::hours(1)).format("%Y-%m-%dT%H:%M:%SZ"),
+    );
+    for _ in 0..40 {
+        server
+            .project_usage()
+            .await
+            .expect("usage records and reconciles");
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(&uri)
+            .body(Body::empty())
+            .expect("usage request builds");
+        let (status, body) = send_json(server, jwt, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body["freshness"]["pending_summaries"] == 0 {
+            return body;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("published usage summaries were never recorded");
+}
+
+/// `tenant`'s standalone stored bytes now, summed over every non-Bifrost
+/// origin; Bifrost files are excluded because background publication keeps
+/// adding them.
+///
+/// # Panics
+/// Panics when the inventory cannot be read.
+pub(crate) async fn standalone_now(inventory: &ObjectInventory<'_>, tenant: DataTenantId) -> u64 {
+    inventory
+        .stored_bytes(tenant, Utc::now())
+        .await
+        .expect("stored bytes read")
+        .into_iter()
+        .filter(|(origin, _)| !origin.is_bifrost())
+        .map(|(_, bytes)| bytes)
+        .sum()
+}
+
+/// The durable completion instant of upload `upload_id`, which every replay
+/// of its completion fact carries as `recorded_at`.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails, or the upload
+/// is not completed.
+async fn upload_completed_at(server: &WyrdTestServer, upload_id: Uuid) -> DateTime<Utc> {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let completed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT completed_at FROM wyrd.storage_multipart_uploads WHERE id = $1")
+            .bind(upload_id)
+            .fetch_one(&mut **conn.transaction())
+            .await
+            .expect("upload row reads");
+    conn.commit().await.expect("assertion transaction commits");
+    completed_at.expect("the upload is completed")
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// Each physical object is stored once by its latest recorded state, and
+/// standalone object content never becomes Bifrost ingress.
+///
+/// Declaration records the Card file twice, at transfer completion and at
+/// the reconstructed completion that activates the Card, and re-completing
+/// the upload still leaves one listed file; the file and its envelope are
+/// stored once each. A standalone File upload adds exactly its bytes to
+/// current standalone storage and nothing to accepted ingress, which has no
+/// object-content category; this artifact-only tenant accepts no typed ingress
+/// at all, only managed bookkeeping, while physical storage holds its content.
+/// An object bound to no Card counts once whatever
+/// its replays until a deletion names its path. The aggregates' selected
+/// plans each read the inventory through one scan. An object completed 120
+/// days ago, published in its own old day partition, still counts in current
+/// standalone storage, which is the same whichever month the Usage report
+/// selects. Deleting the Card removes its bytes through existing cleanup; a
+/// later completion is refused because the object is gone, and a replay of
+/// the earlier completion that lands after the deletion keeps its recorded
+/// instant, revives nothing, and leaves the Card's storage freed.
+///
+/// # Panics
+/// Panics when setup, a replay, an upload, the delete, or an inventory read
+/// fails, or when a replay duplicates an object, the File's bytes reach
+/// ingress, the old object is missing, or bytes survive deletion.
 async fn deleted_objects_survive_completion_replay() {
     let prompt = declare_artifact_prompt("inventory-replay").await;
     let server = &prompt.server;
+    let tenant = server.data_tenant_id();
     let (upload_id, storage_path) = completed_upload(server, &prompt.card_uid).await;
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    let completed_at = upload_completed_at(server, upload_id).await;
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let facts = server
+        .retained_records(
+            tenant,
+            format!(
+                "SELECT CAST(count(*) AS VARCHAR), \
+                 CAST(sum(CASE WHEN CAST(recorded_at AS BIGINT) = {} THEN 1 ELSE 0 END) AS VARCHAR) \
+                 FROM bifrost.storage.objects WHERE intake_id = '{}'",
+                completed_at.timestamp_micros(),
+                UploadId::from_uuid(upload_id),
+            ),
+        )
+        .await
+        .expect("the inventory reads");
+    let [row] = facts.as_slice() else {
+        panic!("one count row: {facts:?}");
+    };
+    let count = |at: usize| -> u64 {
+        row[at]
+            .as_deref()
+            .and_then(|value| value.parse().ok())
+            .expect("a count")
+    };
+    assert!(
+        count(0) >= 1 && count(1) == count(0),
+        "a re-completion records no fact with a new instant: {facts:?}"
+    );
     let listed = prompt
         .cards
         .list_artifacts(CardSelector::uid(CardKind::Prompt, prompt.card_uid.clone()))
         .await
         .expect("artifacts list after replay");
     assert_eq!(listed.artifacts.len(), 1);
+    let inventory = ObjectInventory::new(server.state());
+    let (_, envelope_size) = inventory
+        .card_objects(tenant, &prompt.card_uid)
+        .await
+        .expect("inventory reads")
+        .envelope
+        .expect("envelope is recorded");
+    let card_bytes = u64::try_from(envelope_size).expect("size fits")
+        + u64::try_from(prompt.artifact.len()).expect("size fits");
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        card_bytes,
+        "the thrice-recorded file and its envelope are each stored once"
+    );
 
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user("usage-reader", &["admin"])
+        .await
+        .expect("reader bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    let file = vec![7_u8; 256 * 1024];
+    crate::pg_verification_routes::upload_file(server, &jwt, &file).await;
+    let usage = recorded_usage(server, &jwt).await;
+    let file_bytes = u64::try_from(file.len()).expect("size fits");
+    assert_eq!(
+        usage["storage"]["standalone_bytes"].as_u64(),
+        Some(card_bytes + file_bytes),
+        "the File is current standalone storage at its length: {usage}"
+    );
+    assert!(
+        usage["total_bytes"].as_u64().expect("total bytes") < file_bytes,
+        "the File's bytes are not accepted ingress: {usage}"
+    );
+    assert!(
+        usage["totals"]
+            .as_array()
+            .expect("totals list")
+            .iter()
+            .all(|total| total["source"] != "object_content"),
+        "no ingress category counts object content: {usage}"
+    );
+    assert!(
+        usage["totals"]
+            .as_array()
+            .expect("totals list")
+            .iter()
+            .filter(|total| total["source"] != "other_managed")
+            .all(|total| total["bytes"] == 0 && total["rows"] == 0),
+        "an artifact-only tenant accepts no typed ingress; only its managed \
+         bookkeeping counts: {usage}"
+    );
+    assert!(
+        usage["storage"]["stored_bytes"].as_u64() >= Some(card_bytes + file_bytes),
+        "physical storage holds the standalone content and Bifrost's own files: {usage}"
+    );
+
+    let file_path = || {
+        tenant_path::evidence(
+            tenant,
+            &Sha256Hex::new(&"ab".repeat(32)).expect("a canonical digest"),
+            &UploadId::from_uuid(Uuid::now_v7()),
+        )
+    };
+    let unowned = file_path();
+    {
+        let full = prompt.storage_root.path().join(unowned.full.as_str());
+        std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+        std::fs::write(&full, vec![b'u'; 11]).expect("writes unowned standalone object");
+    }
+    for _ in 0..2 {
+        server
+            .record_object_for_test(
+                &unowned,
+                ObjectState::Completed,
+                11,
+                ObjectDetail {
+                    intake_id: Some("unowned-intake".to_owned()),
+                    recorded_at: Some(completed_at),
+                    ..ObjectDetail::default()
+                },
+            )
+            .await
+            .expect("an unowned object records twice");
+    }
+    let before_old = card_bytes + file_bytes + 11;
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        before_old,
+        "an object bound to no Card counts once, whatever its replays"
+    );
+    let plans = inventory
+        .explain_storage(
+            tenant,
+            completed_at - chrono::TimeDelta::days(30),
+            Utc::now(),
+        )
+        .await
+        .expect("the aggregates explain");
+    for plans in plans {
+        let plan = |kind: &str| {
+            plans
+                .iter()
+                .flat_map(|batch| {
+                    let column = |name: &str| {
+                        batch
+                            .column_by_name(name)
+                            .and_then(|column| column.as_string_opt::<i32>())
+                            .expect("an EXPLAIN text column")
+                            .clone()
+                    };
+                    let (kinds, texts) = (column("plan_type"), column("plan"));
+                    (0..batch.num_rows())
+                        .filter(|&row| kinds.value(row) == kind)
+                        .map(|row| texts.value(row).to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<String>()
+        };
+        let (logical, physical) = (plan("logical_plan"), plan("physical_plan"));
+        assert_eq!(
+            logical
+                .matches("TableScan: bifrost.storage.objects")
+                .count(),
+            1,
+            "an aggregate reads the inventory once: {logical}"
+        );
+        assert_eq!(
+            (
+                physical.matches("UnionExec").count(),
+                physical.matches("LiveScribeExec: storage.objects").count(),
+                physical.matches("DataSourceExec").count(),
+            ),
+            (1, 1, 1),
+            "the one scan is the provider's published files plus its live rows: {physical}"
+        );
+    }
+    let old = Utc::now() - chrono::TimeDelta::days(120);
+    let old_path = file_path();
+    {
+        let full = prompt.storage_root.path().join(old_path.full.as_str());
+        std::fs::create_dir_all(full.parent().expect("parent dir")).expect("creates parent dir");
+        std::fs::write(&full, vec![b'o'; 29]).expect("writes old standalone object");
+    }
+    server
+        .record_object_for_test(
+            &old_path,
+            ObjectState::Completed,
+            29,
+            ObjectDetail {
+                intake_id: Some("archived-intake".to_owned()),
+                recorded_at: Some(old),
+                ..ObjectDetail::default()
+            },
+        )
+        .await
+        .expect("an old completion records");
+    server
+        .project_usage()
+        .await
+        .expect("inventory rows publish and storage reconciles");
+    let old_day = old
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists")
+        .and_utc();
+    let old_partition_rows: u64 = server
+        .published_hot_files_for_test(
+            tenant,
+            BifrostNamespace::Storage.as_str(),
+            ObjectsTable::NAME,
+        )
+        .await
+        .expect("published inventory files are inspectable")
+        .iter()
+        .filter(|file| file.promotion_record.partition.time.start_utc() == old_day)
+        .map(|file| file.row_count)
+        .sum();
+    assert_eq!(
+        old_partition_rows, 1,
+        "the old completion is published in its own day's partition, months back"
+    );
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        before_old + 29,
+        "an object completed months ago is still stored now"
+    );
+    let mut reported = Vec::new();
+    for (from, to) in [
+        (
+            old - chrono::TimeDelta::days(15),
+            old + chrono::TimeDelta::days(15),
+        ),
+        (
+            Utc::now() - chrono::TimeDelta::days(15),
+            Utc::now() + chrono::TimeDelta::hours(1),
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/v1/usage?from={}&to={}&granularity=day",
+                from.format("%Y-%m-%dT%H:%M:%SZ"),
+                to.format("%Y-%m-%dT%H:%M:%SZ"),
+            ))
+            .body(Body::empty())
+            .expect("usage request builds");
+        let (status, body) = send_json(server, &jwt, request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        reported.push(body["storage"]["standalone_bytes"].as_u64());
+    }
+    assert_eq!(
+        reported,
+        [Some(before_old + 29); 2],
+        "current storage holds the old object whichever month is selected"
+    );
+    server
+        .record_object_for_test(&unowned, ObjectState::Deleted, 0, ObjectDetail::default())
+        .await
+        .expect("the path deletion records");
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        before_old + 29 - 11,
+        "a deletion naming one path removes only that path"
+    );
+
+    let viewer = user_jwt(server, "inventory-replay-viewer", &["viewer"]).await;
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/v1/cards/by-uid/Prompt/{}", prompt.card_uid))
+        .body(Body::empty())
+        .expect("delete request builds");
+    let (status, body) = send_json(server, &viewer, request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    assert_eq!(
+        card_status(server, &prompt.card_uid).await,
+        "active",
+        "a refused deletion leaves the Card registered"
+    );
+    assert!(
+        prompt.storage_root.path().join(&storage_path).exists(),
+        "a refused deletion leaves the Card's file"
+    );
     prompt
         .cards
         .delete(CardSelector::uid(CardKind::Prompt, prompt.card_uid.clone()))
         .await
         .expect("Card deletes");
+    assert_eq!(card_status(server, &prompt.card_uid).await, "deleted");
+    assert_eq!(
+        reconciliation_state(server, &prompt.card_uid).await,
+        ("idle".to_owned(), 0),
+        "the Card's cleanup finished with its deletion"
+    );
     assert!(!prompt.storage_root.path().join(&storage_path).exists());
     let (status, body) = send_json(server, &prompt.jwt, complete_request(upload_id)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["code"], "WYRD_STORAGE_404_OBJECT_NOT_FOUND");
-    let stale = ObjectFact {
-        storage_path,
-        upload_id: Some(UploadId::from_uuid(upload_id).to_string()),
-        backend: server.state().storage.backend().to_string(),
-        sha256: Some(
-            base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(prompt.artifact)),
-        ),
-        size_bytes: i64::try_from(prompt.artifact.len()).expect("artifact size fits"),
-        content_type: Some("text/plain".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardFile,
-        card_uid: Some(prompt.card_uid.clone()),
-        relative_path: Some("prompt.txt".to_owned()),
-        state: ObjectState::Completed,
-    };
-    ObjectInventory::new(server.state())
-        .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
+    let stale = tenant_path::validate(&storage_path, tenant).expect("the Card file path validates");
+    server
+        .record_object_for_test(
+            &stale,
+            ObjectState::Completed,
+            u64::try_from(prompt.artifact.len()).expect("artifact size fits"),
+            ObjectDetail {
+                upload_id: Some(UploadId::from_uuid(upload_id).to_string()),
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(sha2::Sha256::digest(prompt.artifact)),
+                ),
+                content_type: Some("text/plain".to_owned()),
+                recorded_at: Some(completed_at),
+                ..ObjectDetail::default()
+            },
+        )
         .await
         .expect("a completion acknowledged after deletion still records");
-
-    let objects = ObjectInventory::new(server.state())
-        .card_objects(server.data_tenant_id(), &prompt.card_uid)
+    let objects = inventory
+        .card_objects(tenant, &prompt.card_uid)
         .await
         .expect("inventory reads");
     assert!(objects.deleted);
     assert!(objects.files.is_empty());
     assert_eq!(objects.envelope, None);
+    assert_eq!(
+        standalone_now(&inventory, tenant).await,
+        before_old + 29 - 11 - card_bytes,
+        "a deleted Card's objects are no longer stored, even after a late completion"
+    );
+
+    prompt
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// The registry status of `card_uid`, tombstones included.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails.
+async fn card_status(server: &WyrdTestServer, card_uid: &CardUid) -> String {
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let status: String = sqlx::query_scalar("SELECT status FROM wyrd.cards WHERE card_uid = $1")
+        .bind(card_uid.as_uuid())
+        .fetch_one(&mut **conn.transaction())
+        .await
+        .expect("card state reads");
+    conn.commit().await.expect("assertion transaction commits");
+    status
+}
+
+/// DELETE standalone File `upload_id` as `jwt`, returning the status and
+/// the problem body, `Null` for an empty success.
+///
+/// # Panics
+/// Panics when the request does not respond or a non-empty body is not JSON.
+pub(crate) async fn delete_standalone_file(
+    server: &WyrdTestServer,
+    jwt: &str,
+    upload_id: &str,
+) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(format!("/v1/storage/files/{upload_id}"))
+        .body(Body::empty())
+        .expect("deletion request builds");
+    let response = server
+        .oneshot_authenticated(jwt, request)
+        .await
+        .expect("request responds");
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("response body reads");
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).expect("problem body is JSON")
+    };
+    (status, body)
+}
+
+/// Sign in a user of the server's tenant holding `roles`.
+///
+/// # Panics
+/// Panics when the bootstrap fails or returns a non-user principal.
+pub(crate) async fn user_jwt(server: &WyrdTestServer, name: &str, roles: &[&str]) -> String {
+    let Bootstrap::User { jwt, .. } = server
+        .bootstrap_user(name, roles)
+        .await
+        .expect("user bootstraps")
+    else {
+        panic!("user bootstrap returned a non-user principal");
+    };
+    jwt
+}
+
+/// Whether the tenant still holds the upload row of `upload_id`.
+///
+/// # Panics
+/// Panics when the tenant connection, query, or commit fails.
+async fn upload_row_exists(server: &WyrdTestServer, upload_id: &str) -> bool {
+    let id = upload_id
+        .parse::<UploadId>()
+        .and_then(|id| id.as_uuid())
+        .expect("an upload id");
+    let mut conn = server
+        .tenant_conn_for(server.data_tenant_id())
+        .await
+        .expect("tenant connection opens");
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM wyrd.storage_multipart_uploads WHERE id = $1)",
+    )
+    .bind(id)
+    .fetch_one(&mut **conn.transaction())
+    .await
+    .expect("upload row reads");
+    conn.commit().await.expect("assertion transaction commits");
+    exists
+}
+
+/// Waits until the inventory no longer serves `bytes` as a File, which
+/// follows the confirmed deletion's fact becoming visible.
+///
+/// # Panics
+/// Panics when an inventory read fails or the File is still served.
+pub(crate) async fn wait_file_unserved(server: &WyrdTestServer, bytes: &[u8]) {
+    let inventory = ObjectInventory::new(server.state());
+    let size = u64::try_from(bytes.len()).expect("size fits");
+    for _ in 0..40 {
+        server
+            .flush_bifrost()
+            .await
+            .expect("inventory rows publish");
+        let served = inventory
+            .file_object(server.data_tenant_id(), &Sha256Hex::digest(bytes), size)
+            .await
+            .expect("inventory reads");
+        if served.is_none() {
+            return;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("a deleted File is still served from the inventory");
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// Only a grant naming `storage:delete` deletes a standalone File, and only
+/// the caller's own completed File bound to no Card.
+///
+/// A built-in admin holding only the wildcard and a `verifier:run` holder
+/// are refused and the File survives. An admin also granted
+/// `storage:delete` is refused a Card's file (409) and another tenant's File
+/// (404), both left intact, then deletes the File: its bytes, upload row and
+/// inventory entry are gone and a repeat answers 404. A deletion whose
+/// object was already removed by an earlier attempt finishes on retry.
+///
+/// # Panics
+/// Panics when setup or a request fails, or when a refused deletion changes
+/// anything or an accepted one leaves the File behind.
+async fn explicit_storage_delete_removes_only_standalone_files() {
+    let prompt = declare_artifact_prompt("file-delete").await;
+    let server = &prompt.server;
+    let root = prompt.storage_root.path();
+    let document: &[u8] = b"{\"answer\": 1}";
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, document).await;
+    let upload_id = stored
+        .rsplit('/')
+        .next()
+        .expect("the path ends in its upload")
+        .to_owned();
+    assert!(root.join(&stored).exists());
+
+    server
+        .seed_role(
+            "file_runner",
+            &[wyrd_runtime::Permission::verifier_run_any()],
+        )
+        .await
+        .expect("runner role seeds");
+    server
+        .seed_role(
+            "file_deleter",
+            &[wyrd_runtime::Permission::storage_delete()],
+        )
+        .await
+        .expect("deleter role seeds");
+    let runner = user_jwt(server, "file-runner", &["file_runner"]).await;
+    let wildcard = user_jwt(server, "file-wildcard", &["admin"]).await;
+    let deleter = user_jwt(server, "file-deleter", &["admin", "file_deleter"]).await;
+    for jwt in [&runner, &wildcard] {
+        let (status, body) = delete_standalone_file(server, jwt, &upload_id).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["code"], "WYRD_PERMISSION_403_DENIED_RBAC");
+    }
+    assert!(
+        root.join(&stored).exists(),
+        "a refused deletion leaves the File"
+    );
+
+    let (card_upload, card_path) = completed_upload(server, &prompt.card_uid).await;
+    let (status, body) = delete_standalone_file(
+        server,
+        &deleter,
+        &UploadId::from_uuid(card_upload).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_409_UPLOAD_CARD_OWNED");
+    assert!(
+        root.join(&card_path).exists(),
+        "a Card file is deleted with its Card"
+    );
+
+    let other = server
+        .seed_tenant("file-delete-other")
+        .await
+        .expect("tenant seeds");
+    let foreign = server
+        .bootstrap_service_in_tenant(other, "file-delete-foreign", &["editor"])
+        .await
+        .expect("foreign editor bootstraps");
+    let foreign_jwt = server
+        .exchange_api_key(foreign.api_key().expect("foreign editor has an API key"))
+        .await
+        .expect("rootless exchange succeeds");
+    let foreign_stored =
+        crate::pg_verification_routes::upload_file(server, &foreign_jwt, document).await;
+    let foreign_upload = foreign_stored.rsplit('/').next().expect("an upload id");
+    let (status, body) = delete_standalone_file(server, &deleter, foreign_upload).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "WYRD_STORAGE_404_UPLOAD_NOT_FOUND");
+    assert!(
+        root.join(&foreign_stored).exists(),
+        "another tenant's File survives"
+    );
+
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!root.join(&stored).exists(), "the File's bytes are deleted");
+    assert!(!upload_row_exists(server, &upload_id).await);
+    wait_file_unserved(server, document).await;
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    let retried: &[u8] = b"{\"answer\": 2}";
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, retried).await;
+    let upload_id = stored.rsplit('/').next().expect("an upload id").to_owned();
+    server
+        .state()
+        .storage
+        .delete_object(
+            &tenant_path::validate_evidence(&stored, server.data_tenant_id())
+                .expect("the File path validates"),
+        )
+        .await
+        .expect("an earlier attempt deletes the object");
+    assert!(upload_row_exists(server, &upload_id).await);
+    let (status, body) = delete_standalone_file(server, &deleter, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!upload_row_exists(server, &upload_id).await);
+    wait_file_unserved(server, retried).await;
+
+    prompt
+        .server
+        .shutdown()
+        .await
+        .expect("test server shuts down");
+}
+
+/// Plans `bytes` as a new File as `jwt` until its admission is `admitted`,
+/// returning the last answer; a refusal must be the capacity budget's.
+///
+/// # Panics
+/// Panics when a plan answers anything else, or admission never changes.
+pub(crate) async fn plan_until(
+    server: &WyrdTestServer,
+    jwt: &str,
+    bytes: &[u8],
+    admitted: bool,
+) -> Value {
+    for _ in 0..120 {
+        let (status, body) = crate::pg_verification_routes::plan_file(server, jwt, bytes).await;
+        match status {
+            StatusCode::OK if admitted => return body,
+            StatusCode::TOO_MANY_REQUESTS if !admitted => return body,
+            StatusCode::OK | StatusCode::TOO_MANY_REQUESTS => {}
+            _ => panic!("a File plan answers {status}: {body}"),
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    panic!("File admission never became {admitted}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+/// A capacity rejection the background refresh measured from the object
+/// inventory clears only after an explicit deletion is visible and measured.
+///
+/// The tenant stores a Card file, its envelope and a File; a `reject`
+/// object-storage budget at exactly those bytes refuses a new File once the
+/// running refresh measures them, and nothing expires the Card or the File
+/// while the tenant is over capacity. Deleting the File through its owning
+/// operation frees its bytes, and the next measurement admits new Files.
+///
+/// # Panics
+/// Panics when setup or a request fails, when the refusal does not name the
+/// measured bytes, when a stored object disappears without its deletion, or
+/// when admission does not recover after it.
+async fn measured_capacity_refusal_clears_after_explicit_deletion() {
+    let prompt = declare_artifact_prompt("capacity-recovery").await;
+    let server = &prompt.server;
+    let tenant = server.data_tenant_id();
+    let root = prompt.storage_root.path();
+    let file = vec![3_u8; 4096];
+    let stored = crate::pg_verification_routes::upload_file(server, &prompt.jwt, &file).await;
+    let upload_id = stored.rsplit('/').next().expect("an upload id").to_owned();
+    let (_, card_path) = completed_upload(server, &prompt.card_uid).await;
+    server
+        .flush_bifrost()
+        .await
+        .expect("inventory rows publish");
+    let used = standalone_now(&ObjectInventory::new(server.state()), tenant).await;
+
+    server
+        .seed_role(
+            "capacity_deleter",
+            &[wyrd_runtime::Permission::storage_delete()],
+        )
+        .await
+        .expect("deleter role seeds");
+    let admin = user_jwt(server, "capacity-admin", &["admin", "capacity_deleter"]).await;
+    let request = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/tenant/policy")
+        .body(Body::empty())
+        .expect("policy request builds");
+    let (status, policy) = send_json(server, &admin, request).await;
+    assert_eq!(status, StatusCode::OK, "{policy}");
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/tenant/policy/resources")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "expected_revision": policy["revision"],
+                "resources": { "object_storage": { "bytes": used, "on_exhaustion": "reject" } },
+            })
+            .to_string(),
+        ))
+        .expect("policy write builds");
+    let (status, body) = send_json(server, &admin, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let now = chrono::Utc::now();
+        let hour =
+            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
+        wyrd_server::components::storage::reconciler::StorageReconciler::new(
+            server.state().clone(),
+            server.operator_pool(),
+        )
+        .reconcile_tenant(tenant, hour, now)
+        .await
+        .expect("storage reconciler refreshes summary before admission check");
+    }
+
+    let refused = plan_until(server, &prompt.jwt, b"next File", false).await;
+    assert_eq!(
+        refused["code"], "WYRD_USAGE_429_BUDGET_EXCEEDED",
+        "{refused}"
+    );
+    let violation = &refused["details"]["violations"][0];
+    assert_eq!(
+        (
+            violation["resource"].as_str(),
+            violation["used_bytes"].as_u64(),
+            violation["limit_bytes"].as_u64()
+        ),
+        (Some("object_storage"), Some(used), Some(used)),
+        "the refusal names the measured inventory bytes: {refused}"
+    );
+    assert!(
+        root.join(&stored).exists() && root.join(&card_path).exists(),
+        "nothing expires the tenant's File or Card file over capacity"
+    );
+
+    let (status, body) = delete_standalone_file(server, &admin, &upload_id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(!root.join(&stored).exists());
+    wait_file_unserved(server, &file).await;
+    {
+        let now = chrono::Utc::now();
+        let hour =
+            chrono::DurationRound::duration_trunc(now, chrono::TimeDelta::hours(1)).unwrap_or(now);
+        wyrd_server::components::storage::reconciler::StorageReconciler::new(
+            server.state().clone(),
+            server.operator_pool(),
+        )
+        .reconcile_tenant(tenant, hour, now)
+        .await
+        .expect("storage reconciler refreshes summary after deletion");
+    }
+    plan_until(server, &prompt.jwt, b"next File", true).await;
+    assert!(
+        root.join(&card_path).exists(),
+        "the Card file outlives the recovery"
+    );
 
     prompt
         .server
@@ -6372,16 +7432,12 @@ async fn card_reads_use_the_inventory_and_its_reads_are_scoped() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let (_, storage_path) = completed_upload(server, &prompt.card_uid).await;
-    ObjectInventory::new(server.state())
-        .record(
-            server.data_tenant_id(),
-            Attribution::unresolved(),
-            &[ObjectFact::deleted(
-                &prompt.card_uid,
-                storage_path,
-                "local".to_owned(),
-            )],
-        )
+    let validated = wyrd_storage::tenant_path::validate(&storage_path, server.data_tenant_id())
+        .expect("completed upload path is valid");
+    server
+        .state()
+        .storage
+        .delete_object(&validated)
         .await
         .expect("the deletion records");
     let (status, body) = send_json(
@@ -6649,21 +7705,22 @@ async fn compensation_records_inventory_deletion() {
     assert_eq!(finished.0, "failed");
     assert_eq!(finished.2, "idle");
 
-    let stale = ObjectFact {
-        storage_path: path_a,
-        upload_id: Some(UploadId::from_uuid(upload_a).to_string()),
-        backend: server.state().storage.backend().to_string(),
-        sha256: Some(base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"a"))),
-        size_bytes: 1,
-        content_type: Some("text/plain".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardFile,
-        card_uid: Some(card_uid.clone()),
-        relative_path: Some("a.txt".to_owned()),
-        state: ObjectState::Completed,
-    };
-    ObjectInventory::new(server.state())
-        .record(server.data_tenant_id(), Attribution::unresolved(), &[stale])
+    let stale = tenant_path::validate(&path_a, server.data_tenant_id())
+        .expect("the Card file path validates");
+    server
+        .record_object_for_test(
+            &stale,
+            ObjectState::Completed,
+            1,
+            ObjectDetail {
+                upload_id: Some(UploadId::from_uuid(upload_a).to_string()),
+                sha256: Some(
+                    base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(b"a")),
+                ),
+                content_type: Some("text/plain".to_owned()),
+                ..ObjectDetail::default()
+            },
+        )
         .await
         .expect("a replayed completion records");
     let objects = ObjectInventory::new(server.state())

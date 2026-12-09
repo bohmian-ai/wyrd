@@ -119,6 +119,9 @@ pub(crate) fn build_query_runtime(
         _ => DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
     };
     RuntimeEnvBuilder::new()
+        .with_object_store_registry(
+            super::session::OracleSessionTemplate::shared().object_store_registry(),
+        )
         .with_memory_pool(memory_pool)
         .with_disk_manager_builder(disk_manager)
         .build()

@@ -147,11 +147,11 @@ pub struct GithubPullRequestReviewRequest {
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GithubPullRequestReviewResponse {
-    /// The admission every member shares, as each execution's
-    /// `pull_request.generation` records it.
+    /// The admission every member shares, as its
+    /// `bifrost.github.pull_request_reviews` rows record it.
     pub generation: uuid::Uuid,
-    /// Every member execution in binding order, as each execution's
-    /// `pull_request.members` records it.
+    /// Every member execution in binding order, each recorded as its own
+    /// `bifrost.github.pull_request_reviews` row.
     pub executions: Vec<ExecutionId>,
 }
 

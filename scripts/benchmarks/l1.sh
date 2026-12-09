@@ -44,7 +44,7 @@ for argument in "$@"; do
           printf "%s\t%s\t%s\n", selector, family[i], status[i]
         }
       }
-    ' crates/wyrd/wyrd-testing/src/bin/capacity/cases.tsv
+    ' crates/wyrd/wyrd-capacity/src/bin/capacity/cases.tsv
   fi
 done
 
@@ -52,4 +52,4 @@ mise run bench:build
 if [[ $category == verification ]]; then
   mise run bench:build:sdks
 fi
-exec target/profiling/release/capacity l1 "$category" "$@"
+exec target/profiling/dist/capacity l1 "$category" "$@"

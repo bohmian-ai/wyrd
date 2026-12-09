@@ -101,6 +101,9 @@ pub struct BifrostBuildInputs {
     pub data_root: BifrostDataRoot,
     /// Process shutdown signal injected into every selected owner.
     pub shutdown: CancellationToken,
+    /// The process tenant policy cache, whose budget admission Gate asks
+    /// before accepting each new public write.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// Focused production-control overrides consumed only by the shared test composer.
     #[cfg(feature = "test-support")]
     pub test_controls: Option<BifrostTestControls>,
@@ -808,6 +811,18 @@ impl Scribe {
         &self.ingest
     }
 
+    /// Returns this Scribe pod's node UUID.
+    #[must_use]
+    pub fn node_id(&self) -> uuid::Uuid {
+        self.ingest.node_id_uuid()
+    }
+
+    /// Borrows the underlying [`ScribeImpl`] for background watermark reads.
+    #[must_use]
+    pub const fn scribe_impl(&self) -> &Arc<ScribeImpl> {
+        &self.ingest
+    }
+
     /// Reports whether the injected process shutdown token reached Scribe lifecycle work.
     #[cfg(feature = "test-support")]
     #[must_use]
@@ -914,6 +929,13 @@ impl Scribe {
     #[must_use]
     pub fn scribe(&self) -> &Arc<ScribeImpl> {
         &self.ingest
+    }
+
+    /// Borrows the Bifrost Iceberg catalog owned by this Scribe runtime.
+    #[cfg(feature = "bench")]
+    #[must_use]
+    pub(crate) fn catalog(&self) -> &Arc<BifrostCatalog> {
+        &self.catalog
     }
 
     /// Borrows the request-local governed Scribe fragment follower.
@@ -1355,6 +1377,9 @@ pub struct QueryStreamFaultController {
     stall: Arc<std::sync::Mutex<Option<Arc<QueryStreamStall>>>>,
     /// Observer retained for the one armed passive probe capture.
     capture: Arc<std::sync::Mutex<Option<Arc<QueryStreamProbeCapture>>>>,
+    /// Replaces the configured query-history visibility window, whose
+    /// one-day granularity no journey can wait out.
+    profile_retention: Arc<std::sync::Mutex<Option<Duration>>>,
 }
 
 #[cfg(feature = "test-support")]
@@ -1388,6 +1413,23 @@ impl QueryStreamFaultController {
         }
         self.set_next(QueryStreamFault::CaptureProbe);
         capture
+    }
+
+    /// Bounds query-history visibility to `retention` instead of the
+    /// configured whole days.
+    pub fn set_profile_retention(&self, retention: Duration) {
+        if let Ok(mut current) = self.profile_retention.lock() {
+            *current = Some(retention);
+        }
+    }
+
+    /// The visibility window [`Self::set_profile_retention`] set, if any.
+    #[must_use]
+    pub fn profile_retention(&self) -> Option<Duration> {
+        self.profile_retention
+            .lock()
+            .ok()
+            .and_then(|current| *current)
     }
 
     /// Claim and clear the one-shot fault atomically.
@@ -1652,6 +1694,15 @@ pub(crate) struct BifrostComposition {
 }
 
 impl Bifrost {
+    /// Drops every cached range/segment entry on this node's Bifrost storage so
+    /// a test read barrier observes a real object-store ranged read.
+    #[cfg(feature = "test-support")]
+    pub fn clear_data_cache_for_test(&self) {
+        if let Some(storage) = &self.storage {
+            storage.clear_data_cache_for_test();
+        }
+    }
+
     /// Assembles the complete immutable process composition before publication.
     pub(crate) fn assembled(composition: BifrostComposition) -> Arc<Self> {
         let BifrostComposition {
@@ -1814,6 +1865,26 @@ impl Bifrost {
         self.tenant_spans
             .as_ref()
             .map(|sink| Arc::clone(sink) as Arc<dyn wyrd_telemetry::TenantSpanSink>)
+    }
+
+    /// Start staging this server's platform diagnostics through `writer`.
+    ///
+    /// Boot calls this once, after the outbox exists, when self-collection is
+    /// enabled; the unit-test shell has no span sink and ignores it.
+    pub(crate) fn attach_diagnostics(
+        &self,
+        writer: crate::components::platform::telemetry::DiagnosticWriter,
+    ) {
+        if let Some(sink) = &self.tenant_spans {
+            sink.attach_diagnostics(writer);
+        }
+    }
+
+    /// This server's platform diagnostic writer, when it self-collects.
+    pub(crate) fn diagnostics(
+        &self,
+    ) -> Option<&crate::components::platform::telemetry::DiagnosticWriter> {
+        self.tenant_spans.as_ref()?.diagnostics()
     }
 
     /// Borrows the one public Gate.
@@ -2066,11 +2137,27 @@ impl Bifrost {
     ) -> Result<BifrostShutdownReport, wyrd_spec::vala::error::BifrostError> {
         self.begin_shutdown();
         match self.drain_selected_owners(deadline).await {
-            Ok(report) => Ok(report),
+            Ok(report) => {
+                self.release_inventory();
+                Ok(report)
+            }
             Err(error) => {
                 self.abort_selected_owners();
                 Err(error)
             }
+        }
+    }
+
+    /// Releases the storage owner's object recorder from the Scribe outbox.
+    ///
+    /// The outbox's local sink reaches this storage owner through the Scribe
+    /// catalog, so a still-bound recorder would keep the owner alive after
+    /// its last role. A released recorder refuses every later object
+    /// mutation, so an abort that has not yet stopped a role loses no
+    /// inventory fact silently: that role's mutation fails instead.
+    fn release_inventory(&self) {
+        if let Some(storage) = &self.storage {
+            storage.recorder().release();
         }
     }
 
@@ -2154,6 +2241,7 @@ impl Bifrost {
         if let Some(poller) = &self.membership_poller {
             poller.abort();
         }
+        self.release_inventory();
     }
 }
 
@@ -2207,6 +2295,8 @@ pub struct ServerSettings {
     pub role: ServerTarget,
     /// Request-shaping limits for the router middleware stack.
     pub limits: LimitsConfig,
+    /// How long an executed query profile stays reopenable from history.
+    pub query_profile_retention: std::time::Duration,
 }
 
 impl ServerSettings {
@@ -2273,6 +2363,21 @@ impl Deref for AppState {
     }
 }
 
+/// Binds `storage`'s and `bifrost`'s object recorders to `outbox`, the one
+/// stage every confirmed object effect is recorded through; a recorder
+/// already bound keeps its binding.
+pub(crate) fn bind_object_inventory(
+    storage: &StorageHandle,
+    bifrost: Option<&vala_bifrost_redux::storage::BifrostStorage>,
+    outbox: &Arc<ScribeOutbox>,
+) {
+    let stage: Arc<dyn wyrd_runtime::objects::ObjectStage> = Arc::new(Arc::clone(outbox));
+    storage.recorder().bind(Arc::clone(&stage));
+    if let Some(bifrost) = bifrost {
+        bifrost.recorder().bind(stage);
+    }
+}
+
 /// The complete owners [`AppState`] shares.
 pub struct AppStateInner {
     /// Values the server runs under: profile, role, and HTTP limits.
@@ -2289,6 +2394,9 @@ pub struct AppStateInner {
     pub auth: ServerAuth,
     /// The governed gateway: configuration, engine, caches, and call tasks.
     pub gateway: Gateway,
+    /// Per-process cache of tenant resource policies and their budget
+    /// measurements; admission owners ask it for budget decisions.
+    pub tenant_policies: Arc<crate::components::tenant_policy::TenantPolicies>,
     /// The process resource plan every owner composes from: the one memory
     /// ledger and the workload manager that admits and shares work.
     pub resources: wyrd_runtime::resources::ProcessResources,
@@ -2298,6 +2406,8 @@ pub struct AppStateInner {
     pub mcp: Mcp,
     /// Outbound connections to the external MCP servers tenants registered.
     pub external_mcp: crate::mcp::external::ExternalMcp,
+    /// Platform fleet metrics and server diagnostic reads.
+    pub platform_telemetry: crate::components::platform::telemetry::PlatformTelemetry,
     /// The deployment's GitHub App; `None` when not configured, which makes
     /// only the GitHub integration unavailable.
     pub github: Option<Arc<crate::components::github::GithubApp>>,
@@ -2313,8 +2423,17 @@ pub struct AppStateInner {
 impl AppState {
     /// Share `inner`, the complete owner graph [`AppState::start`] or a
     /// test-tier fixture assembled.
+    ///
+    /// Binds the standalone and Bifrost storage recorders to the process
+    /// Scribe outbox, so every confirmed object effect is recorded; a
+    /// recorder boot already bound keeps its binding.
     #[must_use]
     pub(crate) fn assembled(inner: AppStateInner) -> Self {
+        bind_object_inventory(
+            &inner.storage,
+            inner.bifrost.bifrost_storage().map(AsRef::as_ref),
+            inner.bifrost.scribe_outbox(),
+        );
         Self(Arc::new(inner))
     }
 
@@ -2367,6 +2486,25 @@ impl AppState {
     #[must_use]
     pub fn bifrost_ingest(&self) -> Option<&Arc<Scribe>> {
         self.bifrost.scribe()
+    }
+
+    /// Admits new work using `resources` for `tenant` against its resource
+    /// budgets through the process tenant policy cache; see
+    /// [`crate::components::tenant_policy::TenantPolicies::admit`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `WYRD_USAGE_429_BUDGET_EXCEEDED` listing every exhausted
+    /// explicit `reject` budget, and the retryable `ServiceUnavailable` when
+    /// the policy cannot be read.
+    pub(crate) async fn admit(
+        &self,
+        tenant: DataTenantId,
+        resources: &[wyrd_spec::tenant_policy::BudgetedResource],
+    ) -> Result<(), WyrdError> {
+        self.tenant_policies
+            .admit(self.postgres.operator_pool().as_ref(), tenant, resources)
+            .await
     }
 
     /// Get a tenant-scoped Postgres connection for registry operations.

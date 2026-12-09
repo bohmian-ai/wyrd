@@ -1083,6 +1083,8 @@ impl OtlpJourney {
                 params: Vec::new(),
                 sql: sql.to_owned(),
                 deadline_ms: Some(120_000),
+                profile: false,
+                row_limit: None,
             })
             .await
             .unwrap_or_else(|error| panic!("public query `{sql}` starts: {error}"));
@@ -1123,6 +1125,8 @@ impl OtlpJourney {
                 params: Vec::new(),
                 sql: sql.to_owned(),
                 deadline_ms: Some(120_000),
+                profile: false,
+                row_limit: None,
             })
             .await
         {

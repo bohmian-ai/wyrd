@@ -12,8 +12,10 @@ into runtime objects.
 """
 
 from .._wyrd.cards import (
+    CardInventory,
     CardKind,
     CardList,
+    CardLookupItem,
     CardRef,
     Cards,
     CardSummary,
@@ -27,6 +29,9 @@ from .._wyrd.cards import (
     ModelSaveArgs,
     PromptCardRegistry,
     PullSummary,
+    RelatedCards,
+    RepositoryEntry,
+    RepositoryList,
     VersionBump,
 )
 from .._wyrd.cards.agent import AgentCard
@@ -48,6 +53,11 @@ __all__ = [
     "PromptCardRegistry",
     "CardSummary",
     "CardList",
+    "CardInventory",
+    "CardLookupItem",
+    "RelatedCards",
+    "RepositoryEntry",
+    "RepositoryList",
     "DeclarationOutcome",
     "DeclarationReceipt",
     "PullSummary",

@@ -27,7 +27,7 @@ tokio::task_local! {
     static PRODUCER: Box<dyn Fn(&str) -> Option<TraceContext>>;
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "internal"))]
 tokio::task_local! {
     /// The closed benchmark case and phase a benchmark driver classifies
     /// this task's requests with.
@@ -59,7 +59,7 @@ pub async fn with_caller_trace<F: Future>(context: Option<TraceContext>, future:
 /// phases it serves at the same time and a late completion stays in the
 /// phase that admitted it. Requests a background producer sends on another
 /// task are not classified.
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "internal"))]
 pub async fn with_benchmark_labels<F: Future>(
     case: &'static str,
     phase: &'static str,
@@ -130,7 +130,7 @@ pub(crate) fn headers() -> Vec<(&'static str, String)> {
         }
         headers
     });
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "internal"))]
     let headers = {
         let mut headers = headers;
         headers.extend(benchmark_headers());
@@ -142,7 +142,7 @@ pub(crate) fn headers() -> Vec<(&'static str, String)> {
 /// The case and phase headers scoped by [`with_benchmark_labels`] on this
 /// task, for a benchmark driver that sends a request outside a Wyrd client;
 /// none outside a scope.
-#[cfg(feature = "test-support")]
+#[cfg(any(feature = "test-support", feature = "internal"))]
 #[must_use]
 pub fn benchmark_headers() -> Vec<(&'static str, String)> {
     BENCHMARK
@@ -160,7 +160,7 @@ pub fn benchmark_headers() -> Vec<(&'static str, String)> {
 /// or without `test-support`. A benchmark driver classifies its own
 /// observations of calls it sends outside a Wyrd client with it.
 pub fn benchmark_cohort() -> wyrd_benchmark::Cohort {
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "internal"))]
     if let Ok(cohort) =
         BENCHMARK.try_with(|(case, phase)| wyrd_benchmark::Cohort::of(Some(case), Some(phase)))
     {
@@ -205,7 +205,7 @@ mod tests {
     /// # Panics
     ///
     /// Panics when the scoped headers differ or leak outside the scope.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(feature = "test-support", feature = "internal"))]
     #[tokio::test]
     async fn scoped_benchmark_labels_are_sent() {
         let sent =

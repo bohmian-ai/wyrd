@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
@@ -32,18 +33,21 @@ use wyrd_spec::graph::{
 };
 use wyrd_spec::ids::IdempotencyKey;
 use wyrd_spec::ids::{CardName, CardUid, RepositoryId, SlotName};
+
+use crate::components::storage::inventory::ObjectInventory;
 use wyrd_spec::metadata::{Annotations, Labels};
 use wyrd_spec::reference::{CardRef, CardRefIdentity, InlineableRef, scope_child_card_refs};
 use wyrd_spec::registry::{
-    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome, CardLifecycleStatus,
-    CardSubmission, CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId,
-    DeclarationOutcomeKind, DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse,
-    DeleteCardResponse, GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
+    ArtifactInventoryResponse, ArtifactManifestEntry, CardDeclarationOutcome,
+    CardInventoryResponse, CardKindCount, CardLifecycleStatus, CardListOrder, CardSubmission,
+    CardSummary, CardUploadEntry, CardUploadPlan, DeclarationOperationId, DeclarationOutcomeKind,
+    DeclarationReplaySeed, DeclareCardRequest, DeclareCardResponse, DeleteCardResponse,
+    GetCardResponse, ListCardsRequest, ListCardsResponse, ListVersionsResponse,
     RelativeArtifactPath, StoredArtifactEntry, canonical_artifact_manifest_hash,
     validate_artifact_manifest,
 };
 use wyrd_spec::request_id::RequestId;
-use wyrd_spec::storage::{UploadId, UploadInitRequest, UploadPlan};
+use wyrd_spec::storage::{ObjectDetail, ObjectState, UploadId, UploadInitRequest, UploadPlan};
 use wyrd_spec::vala::api::RegisterTableRequest;
 use wyrd_spec::verification::{GroupEndSettings, GroupSource};
 use wyrd_spec::{DataTenantId, ProviderRequest};
@@ -51,13 +55,13 @@ use wyrd_sql::CardStatus;
 use wyrd_sql::TenantConn;
 use wyrd_sql::queries::cards::{
     CardArtifactManifestRow, CardDeclarationOperationRow, CardDeleteState,
-    CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, NewCardRow,
-    NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
+    CardManifestCompletionRow, CardQuery, CardReconcileClaim, ListCursor, ListOrder, ListPosition,
+    NewCardRow, NewDeclarationOperation, RECONCILE_KIND_BLOB, RECONCILE_KIND_CLEANUP,
     RECONCILE_KIND_FINALIZATION, RepositorySelection, Resolution, SubmittedCardIdentity,
-    activate_card, commit_declaration_operation, declaration_request_hash, fail_card,
-    find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
+    activate_card, card_inventory, commit_declaration_operation, declaration_request_hash,
+    fail_card, find_card_by_ref, get_card_by_uid as sql_get_card_by_uid,
     get_card_for_reconciliation as sql_get_card_for_reconciliation, get_latest_card_by_range,
-    hold_pending_member, inbound_relationships, insert_artifact_manifest_rows, insert_card_row,
+    hold_pending_member, insert_artifact_manifest_rows, insert_card_row,
     insert_declaration_operation, list_versions, lock_card_reconciliation_lease,
     lock_card_repository_selections, lock_pending_card_for_activation, lock_version_line,
     lookup_existing_operation, lookup_expired_operation, manifest_completion_rows,
@@ -74,10 +78,10 @@ use wyrd_sql::queries::storage::multipart_uploads;
 use wyrd_sql::queries::verification::{
     BindingActivation, FrozenTarget, NewBinding, owner_binding_ids, project_bindings,
 };
-use wyrd_sql::row_types::cards::{CardRow, ParsedCardRow};
-use wyrd_storage::StorageError;
+use wyrd_sql::row_types::cards::{CardSummaryRow, ParsedCardRow};
 use wyrd_storage::service::{reconcile_upload, upload_abort, upload_init};
 use wyrd_storage::tenant_path;
+use wyrd_storage::{ObjectAcks, StorageError};
 use wyrd_types::json_schema_to_fieldspec;
 
 use crate::audit;
@@ -92,23 +96,37 @@ use crate::components::cards::resolve::{
 };
 use crate::components::cards::routes::authorize_card_at;
 use crate::components::github::service::GithubConnections;
-use crate::components::storage::inventory::{
-    ObjectFact, ObjectInventory, ObjectOrigin, ObjectState,
-};
 use crate::components::storage::routes::storage_caller;
 use crate::state::{AppState, registry_db_error};
 
 const DEFAULT_LIST_LIMIT: u32 = 50;
 
+/// The decoded `ListCardsRequest.cursor`: the last row a page showed, in the
+/// key of the order that listed it. A registration cursor keeps its original
+/// `{created_at, card_uid}` shape; a version cursor carries the private
+/// precedence bytes instead.
 #[derive(Debug, Deserialize, Serialize)]
-struct CardListCursor {
-    created_at: DateTime<Utc>,
-    card_uid: CardUid,
+#[serde(untagged)]
+enum CardListCursor {
+    /// A `version_desc` position.
+    Version {
+        /// URL-safe base64 of the row's `version_precedence`.
+        precedence: String,
+        /// The row's Card UID.
+        card_uid: CardUid,
+    },
+    /// A `registration_asc` position.
+    Registration {
+        /// The row's registration time.
+        created_at: DateTime<Utc>,
+        /// The row's Card UID.
+        card_uid: CardUid,
+    },
 }
 
 /// Load a fully hydrated Card by its tenant-scoped UID.
 ///
-/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// Reads the row, owned verification binding IDs, and repository status in one
 /// tenant transaction, then the Card's completed files from the object
 /// inventory, and hydrates the immutable blob.
 ///
@@ -122,28 +140,18 @@ pub async fn get_card_by_uid(
 ) -> Result<GetCardResponse, WyrdError> {
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = sql_get_card_by_uid(&mut conn, card_uid).await?;
-    let inbound = inbound_relationships(&mut conn, card_uid).await?;
     let verification = verification_status(&mut conn, card_uid).await?;
     let repository = repository_status(&mut conn, card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(state, caller, card_uid).await?;
-    hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await
+    hydrate_card(state, caller, row, &files, verification, repository).await
 }
 
 /// Load a fully hydrated Card by its exact tenant-scoped reference, with
 /// the completed files its hydration verified, so a reader of its files
 /// needs no second read.
 ///
-/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// Reads the row, owned verification binding IDs, and repository status in one
 /// tenant transaction, then the Card's completed files from the object
 /// inventory, and hydrates the immutable blob.
 ///
@@ -163,21 +171,11 @@ pub async fn get_card_objects_by_ref(
         &card_ref.version,
     )
     .await?;
-    let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(state, caller, &row.card_uid).await?;
-    let response = hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await?;
+    let response = hydrate_card(state, caller, row, &files, verification, repository).await?;
     Ok((response, files))
 }
 
@@ -215,7 +213,7 @@ pub async fn get_card_spec_by_ref(
 
 /// Resolve and load the newest stable Active Card in one identity line.
 ///
-/// Reads the row, inbound edges, and owned verification binding IDs in one
+/// Reads the row, owned verification binding IDs, and repository status in one
 /// tenant transaction, then the Card's completed files from the object
 /// inventory, and hydrates the immutable blob.
 ///
@@ -231,21 +229,11 @@ pub async fn get_latest_card(
     let range = VersionRange::default();
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let row = get_latest_card_by_range(&mut conn, kind, &name, &range).await?;
-    let inbound = inbound_relationships(&mut conn, &row.card_uid).await?;
     let verification = verification_status(&mut conn, &row.card_uid).await?;
     let repository = repository_status(&mut conn, &row.card_uid).await?;
     conn.commit().await.map_err(registry_db_error)?;
     let files = card_files(state, caller, &row.card_uid).await?;
-    hydrate_card(
-        state,
-        caller,
-        row,
-        inbound,
-        &files,
-        verification,
-        repository,
-    )
-    .await
+    hydrate_card(state, caller, row, &files, verification, repository).await
 }
 
 /// List versions in one card identity line, excluding deleted rows and,
@@ -284,7 +272,9 @@ pub async fn list_card_versions(
 /// # Errors
 /// Returns `WYRD_REGISTRY_400_LIST_LIMIT_OUT_OF_RANGE` for a negative or
 /// oversized limit, `WYRD_REGISTRY_400_INVALID_CARD_SPEC` for an undecodable
-/// cursor, `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for an invalid version
+/// cursor or one another order issued, `WYRD_SPEC_400_VALIDATION` for
+/// `version_desc` without a kind and name,
+/// `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for an invalid version
 /// range, the query errors of an invalid metadata filter or cursor mismatch,
 /// registry unavailability when the connection, read, or commit fails, and
 /// the decode errors of [`summary_from_row`].
@@ -318,6 +308,10 @@ pub async fn list_cards(
         filter: request.filter,
         include_prerelease: request.include_prerelease,
         visible,
+        order: match request.order.unwrap_or_default() {
+            CardListOrder::RegistrationAsc => ListOrder::Registration,
+            CardListOrder::VersionDesc => ListOrder::VersionDesc,
+        },
     };
     let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
     let page = query_cards(&mut conn, &query, cursor).await?;
@@ -329,6 +323,43 @@ pub async fn list_cards(
         .collect::<Result<Vec<_>, _>>()?;
     let next_cursor = page.next.as_ref().map(encode_list_cursor).transpose()?;
     Ok(ListCardsResponse { items, next_cursor })
+}
+
+/// The newest registrations a Card inventory answer carries.
+const INVENTORY_RECENT: u32 = 5;
+
+/// Count the caller's readable Card versions per kind and return the newest
+/// registrations, in one tenant transaction.
+///
+/// `visible` limits a scoped reader exactly as [`list_cards`] does, so the
+/// counts and the newest versions never include a Card the list would hide.
+///
+/// # Errors
+/// Returns registry unavailability when the connection, read, or commit
+/// fails, and the decode errors of [`summary_from_row`] or of a stored kind.
+pub async fn card_inventory_for(
+    state: &AppState,
+    caller: &Caller,
+    visible: Option<Vec<CardPermissionScope>>,
+) -> Result<CardInventoryResponse, WyrdError> {
+    let mut conn = state.registry_tenant_conn(caller.data_tenant_id).await?;
+    let inventory = card_inventory(&mut conn, visible, INVENTORY_RECENT).await?;
+    conn.commit().await.map_err(registry_db_error)?;
+    let counts = inventory
+        .counts
+        .into_iter()
+        .map(|(kind, count)| {
+            CardKind::from_wire_name(&kind)
+                .map(|kind| CardKindCount { kind, count })
+                .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let recent = inventory
+        .recent
+        .iter()
+        .map(summary_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(CardInventoryResponse { counts, recent })
 }
 
 /// Return the server-authoritative artifact inventory for one Card, which
@@ -469,8 +500,8 @@ async fn card_files(
 /// Rebuild the served Card from its immutable blob and live registry state.
 ///
 /// Reads the blob at the registry's retained pointer, verifies it against the
-/// registry row and completed files, then overlays server-derived state: inbound
-/// relationships and `status`, whose `verification.binding_ids` lists the
+/// registry row and completed files, then overlays server-derived `status`,
+/// whose `verification.binding_ids` lists the
 /// owner's projected bindings and is omitted when the Card owns none, and
 /// whose `prompt` carries a Prompt Card's compiled variables and whose
 /// `repository` is a Repository's selection view.
@@ -483,7 +514,6 @@ async fn hydrate_card(
     state: &AppState,
     caller: &Caller,
     row: wyrd_sql::row_types::cards::ParsedCardRow,
-    inbound: Vec<CardRef>,
     files: &CardFiles,
     verification: Option<VerificationStatus>,
     repository: Option<RepositoryStatus>,
@@ -521,14 +551,6 @@ async fn hydrate_card(
         ));
     }
     verify_card_read_integrity(&row, &card, files)?;
-    card.relationships.inbound = inbound.iter().map(ToString::to_string).collect();
-    card.relationships.inbound_refs = inbound
-        .into_iter()
-        .map(|card_ref| wyrd_spec::envelope::CardRelationship {
-            card_ref,
-            alias: None,
-        })
-        .collect();
     let prompt = match &card.spec {
         Spec::Prompt(spec) => Some(spec.status()),
         _ => None,
@@ -658,20 +680,22 @@ fn verify_card_hashes(
 /// Project one stored registry row onto its metadata-only list summary.
 ///
 /// The summary carries the flat `kind`/`name`/`version` identity, its UID,
-/// hashes, lifecycle, and timestamps; it never reads the Card blob.
+/// hashes, lifecycle, and timestamps, plus a Service's `spec.description`
+/// from the row's own spec column; it never reads the Card blob.
 ///
 /// # Errors
 /// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when the stored status, kind,
 /// or name no longer decodes, `WYRD_REGISTRY_400_INVALID_VERSION_BLOCK` for a
 /// stored version that no longer parses, and the Card UID error for an invalid
 /// stored UID.
-fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
+pub(crate) fn summary_from_row(row: &CardSummaryRow) -> Result<CardSummary, WyrdError> {
     let status = CardStatus::from_db_str(&row.status)
         .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?;
+    let kind = CardKind::from_wire_name(&row.kind)
+        .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))?;
     Ok(CardSummary {
         card_uid: CardUid::from_uuid(row.card_uid).map_err(WyrdError::from_card_uid_error)?,
-        kind: CardKind::from_wire_name(&row.kind)
-            .ok_or_else(|| WyrdError::registry_invalid_card_spec("stored Card kind is invalid"))?,
+        kind,
         name: CardName::new(row.name.clone())
             .map_err(|error| WyrdError::registry_invalid_card_spec(error.to_string()))?,
         version: row
@@ -680,6 +704,7 @@ fn summary_from_row(row: &CardRow) -> Result<CardSummary, WyrdError> {
             .map_err(|error| WyrdError::registry_invalid_version_block(error.to_string()))?,
         spec_hash: row.spec_hash.clone(),
         artifact_hash: row.artifact_hash.clone(),
+        description: row.description.clone(),
         status: lifecycle_status(status),
         created_at: row.created_at,
         updated_at: row.updated_at,
@@ -697,37 +722,65 @@ fn sql_status(status: CardLifecycleStatus) -> CardStatus {
     }
 }
 
+/// Decode a `ListCardsRequest.cursor` into the position it continues after.
+///
+/// # Errors
+/// Returns `WYRD_REGISTRY_400_INVALID_CARD_SPEC` when the cursor is not
+/// base64, not a cursor payload, or carries undecodable precedence bytes.
 fn decode_list_cursor(value: Option<&str>, limit: u32) -> Result<ListCursor, WyrdError> {
     let Some(value) = value else {
-        return Ok(ListCursor {
-            after_created_at: None,
-            after_uid: None,
-            limit,
-        });
+        return Ok(ListCursor { after: None, limit });
     };
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let bytes = URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor is not valid base64"))?;
     let token: CardListCursor = serde_json::from_slice(&bytes)
         .map_err(|_| WyrdError::registry_invalid_card_spec("cursor payload is invalid"))?;
+    let after = match token {
+        CardListCursor::Registration {
+            created_at,
+            card_uid,
+        } => ListPosition::Registration {
+            created_at,
+            uid: card_uid,
+        },
+        CardListCursor::Version {
+            precedence,
+            card_uid,
+        } => ListPosition::Version {
+            precedence: URL_SAFE_NO_PAD
+                .decode(precedence)
+                .map_err(|_| WyrdError::registry_invalid_card_spec("cursor payload is invalid"))?,
+            uid: card_uid,
+        },
+    };
     Ok(ListCursor {
-        after_created_at: Some(token.created_at),
-        after_uid: Some(token.card_uid),
+        after: Some(after),
         limit,
     })
 }
 
+/// Encode the next-page position of a list page as its opaque cursor.
+///
+/// # Errors
+/// Returns an internal error when the page carries no position or the
+/// cursor cannot serialize.
 fn encode_list_cursor(cursor: &ListCursor) -> Result<String, WyrdError> {
-    let (Some(created_at), Some(card_uid)) = (cursor.after_created_at, cursor.after_uid.clone())
-    else {
-        return Err(WyrdError::internal("next card cursor is incomplete"));
+    let token = match cursor.after.clone() {
+        Some(ListPosition::Registration { created_at, uid }) => CardListCursor::Registration {
+            created_at,
+            card_uid: uid,
+        },
+        Some(ListPosition::Version { precedence, uid }) => CardListCursor::Version {
+            precedence: URL_SAFE_NO_PAD.encode(precedence),
+            card_uid: uid,
+        },
+        None => return Err(WyrdError::internal("next card cursor is incomplete")),
     };
-    let bytes = serde_json::to_vec(&CardListCursor {
-        created_at,
-        card_uid,
-    })
-    .map_err(|error| WyrdError::internal(format!("card cursor serialization failed: {error}")))?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
+    let bytes = serde_json::to_vec(&token).map_err(|error| {
+        WyrdError::internal(format!("card cursor serialization failed: {error}"))
+    })?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Deterministic request plan produced before the write transaction opens.
@@ -772,6 +825,14 @@ pub async fn declare_card(
         if let Some(replayed) = replay(state, caller, idempotency_key, &request_hash).await? {
             replayed
         } else {
+            // A new declaration stores Card envelopes and attached files:
+            // standalone objects, never Bifrost ingress.
+            state
+                .admit(
+                    caller.data_tenant_id,
+                    &[wyrd_spec::tenant_policy::BudgetedResource::ObjectStorage],
+                )
+                .await?;
             resolve_repositories(state, caller, &mut request).await?;
             validate_request(&request)?;
             let tables = declared_tables(&request.submissions)?;
@@ -2307,6 +2368,7 @@ fn validate_request(request: &DeclareCardRequest) -> Result<(), WyrdError> {
         match &spec {
             Spec::Verifier(verifier) => verifier.validate()?,
             Spec::Artifact(artifact) => artifact.validate()?,
+            Spec::Service(service) => service.validate_charts()?,
             _ => {}
         }
         validate_artifact_manifest(&submission.artifacts)?;
@@ -2832,8 +2894,13 @@ async fn complete_card_inner(
         )
         .await;
     }
-    if let Err(error) =
-        verify_card_manifests(state, caller, card_uid, &completion_state.manifests).await
+    if let Err(error) = verify_card_manifests(
+        state,
+        caller,
+        &completion_state.card,
+        &completion_state.manifests,
+    )
+    .await
     {
         if schedule_failures {
             schedule_client_reconciliation(
@@ -3069,20 +3136,23 @@ fn validate_card_completion_status(
     Ok(())
 }
 
-/// Verify every manifest against the server-owned storage state, complete
-/// each upload through the shared storage completion owner, and record every
-/// file in the object inventory before activation.
+/// Verify every manifest against the server-owned storage state and
+/// complete each upload through the shared storage completion owner, which
+/// records every file in the object inventory under `card`'s creation
+/// attribution, the principals that started its uploads, as the completion
+/// route records them; activation waits for those acknowledgements.
 ///
 /// # Errors
 /// Returns the manifest verification and storage completion failures, and
-/// the inventory's retryable write failure.
+/// the inventory's retryable acknowledgement failure.
 async fn verify_card_manifests(
     state: &AppState,
     caller: &Caller,
-    card_uid: &CardUid,
+    card: &ParsedCardRow,
     manifests: &[CardManifestCompletionRow],
 ) -> Result<(), WyrdError> {
-    let mut facts = Vec::with_capacity(manifests.len());
+    let card_uid = &card.card_uid;
+    let mut acks = ObjectAcks::default();
     for manifest in manifests {
         verify_manifest_storage(state, caller, card_uid, manifest).await?;
         let Some(upload_id) = manifest.upload_id else {
@@ -3090,32 +3160,20 @@ async fn verify_card_manifests(
         };
         // ponytail: completion re-heads each object verify_manifest_storage
         // already headed; fold the checks together if Card fan-out grows.
-        let stored = reconcile_upload(
+        // Activation may be the upload's first completion, so it records the
+        // same intake the completion route does; whichever lands second is
+        // absorbed by the intake's Scribe fence.
+        let (_, completed) = reconcile_upload(
             &state.storage,
             state.postgres.wyrd(),
             &storage_caller(caller),
             UploadId::from_uuid(upload_id),
+            card.attribution,
         )
-        .await?
-        .stored;
-        facts.push(ObjectFact {
-            storage_path: stored.storage_path,
-            upload_id: Some(upload_id.to_string()),
-            backend: state.storage.backend().to_string(),
-            sha256: Some(stored.sha256),
-            size_bytes: i64::try_from(stored.size_bytes)
-                .map_err(|_| WyrdError::internal("stored artifact size overflows"))?,
-            content_type: stored.content_type,
-            sse_marker: stored.sse_marker,
-            origin: ObjectOrigin::CardFile,
-            card_uid: Some(card_uid.clone()),
-            relative_path: Some(manifest.relative_path.clone()),
-            state: ObjectState::Completed,
-        });
+        .await?;
+        acks.extend(completed);
     }
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &facts)
-        .await
+    acks.wait(state.settings.limits.timeout / 2).await
 }
 
 /// Ensure the immutable Card blob exists before activation.
@@ -3267,24 +3325,41 @@ fn card_blob_path(caller: &Caller, card: &ParsedCardRow) -> String {
 }
 
 /// Record the existing lifecycle's deletion of every object of `card` in the
-/// object inventory, which no later completion replay undoes.
+/// object inventory, at its envelope path through the shared storage
+/// recorder, which no later completion replay undoes.
+///
+/// It is recorded after cleanup confirmed every object gone, and waits for
+/// its acknowledgement, so the Card's deletion survives a lost per-object
+/// fact.
 ///
 /// # Errors
-/// Returns the inventory's retryable write failure; the caller's cleanup
-/// reconciliation retries it.
+/// Returns the inventory's retryable capacity or acknowledgement failure;
+/// the caller's cleanup reconciliation retries it.
 async fn record_card_deletion(
     state: &AppState,
     caller: &Caller,
     card: &ParsedCardRow,
 ) -> Result<(), WyrdError> {
-    let deleted = ObjectFact::deleted(
-        &card.card_uid,
-        card_blob_path(caller, card),
-        state.storage.backend().to_string(),
-    );
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &[deleted])
-        .await
+    let path = tenant_path::validate(&card_blob_path(caller, card), caller.data_tenant_id)
+        .map_err(|error| {
+            WyrdError::internal(format!("card blob path failed validation: {error}"))
+        })?;
+    let mut acks = ObjectAcks::default();
+    if let Some(pending) = state
+        .storage
+        .reserve_fact(&path)
+        .map_err(map_storage_error)?
+    {
+        acks.push(pending.confirm(
+            ObjectState::Deleted,
+            0,
+            ObjectDetail {
+                attribution: Some(caller.attribution()),
+                ..ObjectDetail::default()
+            },
+        ));
+    }
+    acks.wait(state.settings.limits.timeout / 2).await
 }
 
 /// Remove the deterministic blob written before a declaration failure.
@@ -3480,8 +3555,8 @@ async fn verify_manifest_storage(
 
 /// Normalize a Card into the immutable definition stored in its blob.
 ///
-/// Relationships are derived from the already-bound spec, and live status plus
-/// inbound edges are deliberately excluded from this content-addressed value.
+/// Relationships are derived from the already-bound spec, and live status is
+/// deliberately excluded from this content-addressed value.
 fn immutable_card_projection(mut card: Card) -> Card {
     card.relationships = relationships_from_spec(&card.spec);
     card.status = None;
@@ -3495,18 +3570,19 @@ fn immutable_card_blob_bytes(card: Card) -> Result<Vec<u8>, WyrdError> {
 
 /// Persist the immutable resolved Card envelope and return its stable URI.
 ///
-/// Writes the deterministic envelope bytes, then records the envelope in
-/// `bifrost.storage.objects` and returns only after that row is
-/// acknowledged. A failed write records the blob failure on the Card row.
-/// An unacknowledged record leaves the bytes written but no URI returned;
-/// rewriting the same deterministic path and recording again is safe.
+/// Writes the deterministic envelope bytes, whose confirmed write the shared
+/// storage boundary records in `bifrost.storage.objects`, and returns only
+/// after that row is acknowledged. A failed write records the blob failure
+/// on the Card row. An unacknowledged record leaves the bytes written but no
+/// URI returned; rewriting the same deterministic path records again.
 ///
 /// # Errors
 /// Returns an internal error when the blob path, stored spec hash, or size is
 /// invalid or the envelope cannot be serialized, the registry errors of
 /// recording a blob failure, the mapped storage error when the write fails,
-/// and `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the envelope's
-/// inventory row is not acknowledged in time.
+/// including the retryable refusal of a full inventory, and
+/// `WYRD_VALA_503_BIFROST_WRITER_UNAVAILABLE` when the envelope's inventory
+/// row is not acknowledged in time.
 async fn write_card_blob(
     state: &AppState,
     caller: &Caller,
@@ -3541,39 +3617,35 @@ async fn write_card_blob(
         status: None,
     };
     let bytes = immutable_card_blob_bytes(envelope)?;
-    let envelope = ObjectFact {
-        storage_path: blob_path.clone(),
-        upload_id: None,
-        backend: state.storage.backend().to_string(),
-        sha256: None,
-        size_bytes: i64::try_from(bytes.len())
-            .map_err(|_| WyrdError::internal("card blob size overflows"))?,
+    let detail = ObjectDetail {
+        attribution: Some(caller.attribution()),
         content_type: Some("application/json".to_owned()),
-        sse_marker: None,
-        origin: ObjectOrigin::CardEnvelope,
-        card_uid: Some(card.card_uid.clone()),
-        relative_path: None,
-        state: ObjectState::Completed,
+        ..ObjectDetail::default()
     };
-    if let Err(error) = state.storage.put_object(&validated, bytes).await {
-        let mut conn = state
-            .postgres
-            .tenant_conn(caller.data_tenant_id)
-            .await
-            .map_err(registry_db_error)?;
-        tracing::warn!(
-            card_uid = %card.card_uid,
-            blob_path = %blob_path,
-            %error,
-            "immutable card blob write failed"
-        );
-        record_blob_failure(&mut conn, &card.card_uid).await?;
-        conn.commit().await.map_err(registry_db_error)?;
-        return Err(map_storage_error(error));
-    }
-    ObjectInventory::new(state)
-        .record(caller.data_tenant_id, caller.attribution(), &[envelope])
-        .await?;
+    let acks = match state
+        .storage
+        .put_object_acked(&validated, bytes, detail)
+        .await
+    {
+        Ok(acks) => acks,
+        Err(error) => {
+            let mut conn = state
+                .postgres
+                .tenant_conn(caller.data_tenant_id)
+                .await
+                .map_err(registry_db_error)?;
+            tracing::warn!(
+                card_uid = %card.card_uid,
+                blob_path = %blob_path,
+                %error,
+                "immutable card blob write failed"
+            );
+            record_blob_failure(&mut conn, &card.card_uid).await?;
+            conn.commit().await.map_err(registry_db_error)?;
+            return Err(map_storage_error(error));
+        }
+    };
+    acks.wait(state.settings.limits.timeout / 2).await?;
     Ok(format!("wyrd://{blob_path}"))
 }
 
@@ -3805,19 +3877,19 @@ mod tests {
         }
     }
 
-    /// Keep blob bytes stable while mutable status and inbound edges change.
+    /// Keep blob bytes stable while mutable status changes.
     ///
     /// # Panics
     /// Panics when the fixture Card does not decode, a blob fails to
     /// serialize, or the two blobs differ.
     #[test]
-    fn immutable_blob_projection_is_deterministic_and_excludes_live_edges() {
+    fn immutable_blob_projection_is_deterministic_and_excludes_live_status() {
         let mut card: wyrd_spec::envelope::Card = serde_json::from_value(serde_json::json!({
             "apiVersion": "wyrd/v1",
             "kind": "Prompt",
             "metadata": { "name": "blob", "version": "1.0.0" },
             "spec": { "provider": "openai", "model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}] },
-            "relationships": { "outbound": [], "inbound": ["live-edge"] },
+            "relationships": { "outbound": [] },
             "status": { "phase": "pending" }
         }))
         .expect("test_setup: blob card fixture is valid");
@@ -3831,7 +3903,6 @@ mod tests {
             prompt: None,
             repository: None,
         });
-        card.relationships.inbound = vec!["different-live-edge".to_owned()];
         let second = immutable_card_blob_bytes(card).expect("blob serializes");
 
         assert_eq!(first, second);
@@ -3900,12 +3971,13 @@ mod tests {
 #[cfg(test)]
 mod pg_tests {
     use uuid::Uuid;
-    use wyrd_spec::envelope::Card;
-    use wyrd_spec::ids::CardUid;
+    use wyrd_spec::auth::CardPermissionScope;
+    use wyrd_spec::envelope::{Card, CardKind};
+    use wyrd_spec::ids::{CardName, CardUid};
     use wyrd_spec::registry::DeclarationOperationId;
     use wyrd_sql::queries::cards::{
         NewCardRow, NewDeclarationOperation, insert_card_row, insert_declaration_operation,
-        record_repository_selection,
+        record_repository_selection, soft_delete_card_with_kind,
     };
     use wyrd_sql::row_types::cards::CardStatus;
 
@@ -3932,7 +4004,7 @@ mod pg_tests {
             "kind": "Repository",
             "metadata": { "name": name, "version": version },
             "spec": { "provider": "github", "host": "github.com", "repository_id": "42", "verified_by": [] },
-            "relationships": { "outbound": [], "inbound": [] }
+            "relationships": { "outbound": [] }
         }))
         .expect("repository fixture deserializes");
         let operation_id = DeclarationOperationId::new(Uuid::now_v7());
@@ -4001,6 +4073,148 @@ mod pg_tests {
                     "WYRD_REGISTRY_409_REPOSITORY_SELECTION_CONFLICT"
                 );
             }
+        });
+    }
+
+    /// Insert `kind` `name@version` as an Active Card in its own committed
+    /// declaration, and return its UID.
+    ///
+    /// # Panics
+    /// Panics when the fixture does not deserialize or a write fails.
+    async fn registered(
+        state: &AppState,
+        caller: &Caller,
+        kind: &str,
+        name: &str,
+        version: &str,
+    ) -> CardUid {
+        let spec = if kind == "Repository" {
+            serde_json::json!({ "provider": "github", "host": "github.com", "repository_id": "42", "verified_by": [] })
+        } else {
+            serde_json::json!({})
+        };
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "apiVersion": "wyrd/v1",
+            "kind": kind,
+            "metadata": { "name": name, "version": version },
+            "spec": spec,
+            "relationships": { "outbound": [] }
+        }))
+        .expect("card fixture deserializes");
+        let key = format!("{name}@{version}");
+        let operation_id = DeclarationOperationId::new(Uuid::now_v7());
+        let mut conn = state
+            .registry_tenant_conn(caller.data_tenant_id)
+            .await
+            .expect("tenant connection opens");
+        insert_declaration_operation(
+            &mut conn,
+            NewDeclarationOperation {
+                operation_id,
+                attribution: caller.attribution(),
+                idempotency_key: &key,
+                request_hash: &key,
+            },
+        )
+        .await
+        .expect("operation inserts");
+        let card_uid = insert_card_row(
+            &mut conn,
+            NewCardRow {
+                card: &card,
+                card_uid: CardUid::from_uuid(Uuid::now_v7()).expect("UUIDv7"),
+                attribution: caller.attribution(),
+                operation_id,
+                status: CardStatus::Active,
+                spec_hash: &key,
+                artifact_hash: None,
+                reconcile_delay: std::time::Duration::ZERO,
+            },
+        )
+        .await
+        .expect("card inserts")
+        .card_uid;
+        conn.commit().await.expect("declaration commits");
+        card_uid
+    }
+
+    /// A scoped reader's inventory counts exactly the versions its grants
+    /// reach, prereleases included and deleted versions absent, and lists
+    /// the newest of them first.
+    ///
+    /// # Panics
+    /// Panics when a write fails or the inventory differs.
+    #[test]
+    fn the_card_inventory_counts_and_orders_only_readable_versions() {
+        wyrd_runtime::runtime().block_on(async {
+            let state = test_state().await;
+            let caller = test_caller([]);
+            let id = Uuid::now_v7().simple();
+            let (repo, service, exact) = (
+                format!("inv-repo-{id}"),
+                format!("inv-svc-{id}"),
+                format!("inv-exact-{id}"),
+            );
+            let repo_uids = [
+                registered(&state, &caller, "Repository", &repo, "1.0.0").await,
+                registered(&state, &caller, "Repository", &repo, "1.1.0").await,
+                registered(&state, &caller, "Repository", &repo, "2.0.0-rc.1").await,
+            ];
+            let kept = registered(&state, &caller, "Service", &service, "1.0.0").await;
+            let deleted = registered(&state, &caller, "Service", &service, "1.1.0").await;
+            registered(&state, &caller, "Service", &exact, "1.0.0").await;
+            let granted = registered(&state, &caller, "Service", &exact, "2.0.0").await;
+            let mut conn = state
+                .registry_tenant_conn(caller.data_tenant_id)
+                .await
+                .expect("tenant connection opens");
+            soft_delete_card_with_kind(&mut conn, &deleted, CardKind::Service)
+                .await
+                .expect("the version deletes");
+            conn.commit().await.expect("the delete commits");
+            let family = |kind, name: &str| CardPermissionScope::Family {
+                kind,
+                name: CardName::new(name.to_owned()).expect("valid name"),
+            };
+            let visible = vec![
+                family(CardKind::Repository, &repo),
+                family(CardKind::Service, &service),
+                CardPermissionScope::version(
+                    CardKind::Service,
+                    CardName::new(exact.clone()).expect("valid name"),
+                    granted.clone(),
+                ),
+            ];
+
+            let inventory = super::card_inventory_for(&state, &caller, Some(visible))
+                .await
+                .expect("the inventory reads");
+
+            let counts: Vec<_> = inventory
+                .counts
+                .into_iter()
+                .map(|count| (count.kind, count.count))
+                .collect();
+            assert_eq!(counts, [(CardKind::Service, 2), (CardKind::Repository, 3)]);
+            let recent: Vec<_> = inventory
+                .recent
+                .iter()
+                .map(|card| card.card_uid.clone())
+                .collect();
+            assert_eq!(
+                recent,
+                [
+                    granted,
+                    kept,
+                    repo_uids[2].clone(),
+                    repo_uids[1].clone(),
+                    repo_uids[0].clone()
+                ]
+            );
+            let none = super::card_inventory_for(&state, &caller, Some(Vec::new()))
+                .await
+                .expect("an empty grant reads");
+            assert!(none.counts.is_empty() && none.recent.is_empty());
         });
     }
 }

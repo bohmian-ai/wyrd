@@ -34,6 +34,8 @@ mod distributed;
 mod mcp;
 mod peer_cluster;
 mod peer_network;
+mod profile;
 mod published;
+mod sorted_limit;
 mod support;
 mod tracking;

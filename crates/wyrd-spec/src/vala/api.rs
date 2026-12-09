@@ -75,6 +75,64 @@ pub enum TableStatus {
     Quarantined,
 }
 
+/// Most table entries one listing page returns.
+pub const MAX_TABLE_PAGE: u32 = 500;
+
+/// Optional page selection of the list-tables read.
+///
+/// With every field omitted the read lists every visible table. With any
+/// field set it returns one page in byte order of the fully qualified name
+/// `<namespace>.<name>`: at most `limit` entries (default and maximum
+/// [`MAX_TABLE_PAGE`]) whose name starts with `prefix` and sorts after
+/// `after`. A caller pages by passing the last name it received as `after`;
+/// asking for one entry more than it shows tells it whether another page
+/// exists. Matching is a case-sensitive name prefix, such as
+/// `bifrost.traces.` for one namespace or `bifrost.traces.sp` for its tables
+/// starting `sp`; there is no substring match.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::IntoParams, utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ListTablesQuery {
+    /// Only tables whose fully qualified name starts with this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    /// Only tables whose fully qualified name sorts after this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// Most entries to return, in `1..=MAX_TABLE_PAGE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 500))]
+    #[cfg_attr(feature = "server", param(minimum = 1, maximum = 500))]
+    pub limit: Option<u32>,
+}
+
+impl ListTablesQuery {
+    /// The page this selection reads, or `None` for the whole listing.
+    ///
+    /// # Errors
+    /// Returns `WYRD_SPEC_400_VALIDATION` naming `limit` when it is outside
+    /// `1..=MAX_TABLE_PAGE`.
+    pub fn page(&self) -> Result<Option<(&str, &str, u32)>, crate::error::WyrdError> {
+        if self
+            .limit
+            .is_some_and(|limit| !(1..=MAX_TABLE_PAGE).contains(&limit))
+        {
+            return Err(crate::error::WyrdError::Validation {
+                message: format!("limit must be between 1 and {MAX_TABLE_PAGE}"),
+                details: serde_json::json!({ "field": "limit" }),
+            });
+        }
+        if self.prefix.is_none() && self.after.is_none() && self.limit.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.prefix.as_deref().unwrap_or_default(),
+            self.after.as_deref().unwrap_or_default(),
+            self.limit.unwrap_or(MAX_TABLE_PAGE),
+        )))
+    }
+}
+
 /// Lightweight table listing entry — one row of the list-tables response.
 ///
 /// Schema-free by design (review M-04): the stored schema is carried only by the
@@ -126,6 +184,16 @@ pub struct BifrostTableDescription {
     /// pair and a null `subject_card_uid`. A supplied UID is stored only once the server has
     /// confirmed the writer may correlate to that Card.
     pub correlation_fields: Vec<FieldSpec>,
+    /// Every managed envelope column the server appends to the table, in
+    /// stored order, each with the field id its physical column holds.
+    ///
+    /// Exactly `workload_card_uid`, `subject_card_uid`, `run_id`,
+    /// `sub_principal_id`, `act_principal_id`, `wyrd_request_id`,
+    /// `wyrd_ingested_at` and `wyrd_row_id`. Every one is readable in SQL, and
+    /// no writer declares one; the two writer-supplied correlation inputs appear
+    /// here as stored columns as well as in `correlation_fields` as write
+    /// inputs.
+    pub envelope_fields: Vec<FieldSpec>,
     /// Lower-case 64-character hex of the complete canonical physical
     /// fingerprint, present only for a canonical `OTel` signal built-in.
     ///
@@ -520,7 +588,7 @@ pub struct PhysicalLayoutWire {
     /// Ordered partition fields; at most three may be declared.
     #[serde(default)]
     pub partition_by: Vec<PartitionFieldWire>,
-    /// Ordered sort keys; at most four may be declared.
+    /// Ordered sort keys; at most five may be declared.
     #[serde(default)]
     pub sort_keys: Vec<SortKeyWire>,
     /// Bloom-filtered columns; at most sixteen may be declared.
@@ -811,6 +879,28 @@ pub struct BifrostQueryRequest {
     #[schemars(range(min = 1, max = 4_294_967_295_u32))]
     #[cfg_attr(feature = "server", schema(minimum = 1, maximum = 4_294_967_295_u32))]
     pub deadline_ms: Option<i64>,
+    /// Whether Oracle snapshots this execution's operator graph and metrics
+    /// into the terminal's [`QueryTerminalFrame::profile`] and retains it as
+    /// query history.
+    ///
+    /// Off unless requested; omitted on the wire when false, so a request
+    /// that does not profile keeps its original shape.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub profile: bool,
+    /// Most rows the result may hold, valid in `1..=u32::MAX`.
+    ///
+    /// Oracle places it as the outermost `LIMIT` of the statement's plan
+    /// before optimization, so the server never produces more rows than
+    /// this, ordering is kept, and a smaller authored `LIMIT` stays smaller.
+    /// The executed plan, and so a requested profile, shows the limit. It is
+    /// the caller's chosen bound, not a truncation signal: a result of
+    /// exactly this many rows may have had more. An `EXPLAIN` applies it to
+    /// the explained statement. Omitted on the wire when unset, so a request
+    /// without one keeps its original shape and semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1))]
+    #[cfg_attr(feature = "server", schema(minimum = 1))]
+    pub row_limit: Option<u32>,
 }
 
 impl BifrostQueryRequest {
@@ -818,8 +908,8 @@ impl BifrostQueryRequest {
     ///
     /// # Errors
     /// Returns [`QueryContractError`] when SQL is empty, a bind value is a
-    /// non-finite float, or the deadline is outside `1..=u32::MAX`
-    /// milliseconds.
+    /// non-finite float, the deadline is outside `1..=u32::MAX`
+    /// milliseconds, or the row limit is zero.
     pub fn validate(&self) -> Result<(), QueryContractError> {
         if self.sql.trim().is_empty() {
             return Err(QueryContractError::Empty { field: "sql" });
@@ -837,6 +927,11 @@ impl BifrostQueryRequest {
         {
             return Err(QueryContractError::InvalidTerminal {
                 reason: "deadline_ms must be between 1 and 4294967295",
+            });
+        }
+        if self.row_limit == Some(0) {
+            return Err(QueryContractError::InvalidTerminal {
+                reason: "row_limit must be between 1 and 4294967295",
             });
         }
         Ok(())
@@ -1174,6 +1269,13 @@ pub struct QueryTerminalFrame {
     /// EOS was received, so carrying the delta here is what makes an empty
     /// successful result (`Schema` then `Terminal`) unambiguous on the wire.
     pub arrow_ipc_eos: Vec<u8>,
+    /// The executed profile of this query, present only when the request set
+    /// [`BifrostQueryRequest::profile`].
+    ///
+    /// Snapshotted from the plan that ran, at this terminal, whatever the
+    /// outcome; its coverage states what evidence is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Box<crate::vala::query_profile::QueryExecutionProfile>>,
 }
 
 impl QueryTerminalFrame {
@@ -1323,6 +1425,7 @@ mod query_terminal_tests {
             source_completion: sources(live),
             error: failed.then(execution_failed),
             arrow_ipc_eos: if failed { Vec::new() } else { EOS.to_vec() },
+            profile: None,
         }
     }
 
@@ -1428,6 +1531,8 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: " ".into(),
             deadline_ms: Some(0),
+            profile: false,
+            row_limit: None,
         };
         assert!(invalid.validate().is_err());
     }
@@ -1444,6 +1549,8 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: "SELECT 1".into(),
             deadline_ms: Some(deadline_ms),
+            profile: false,
+            row_limit: None,
         };
         let max = i64::from(u32::MAX);
         for valid in [1, max] {
@@ -1487,6 +1594,8 @@ mod query_terminal_tests {
             params: Vec::new(),
             sql: sql.into(),
             deadline_ms,
+            profile: false,
+            row_limit: None,
         };
         let refusal = |request: BifrostQueryRequest| {
             crate::error::WyrdError::from(request.validate().expect_err("request is refused"))
@@ -2352,6 +2461,7 @@ mod tests {
             source_completion: sources,
             error: None,
             arrow_ipc_eos: EOS.to_vec(),
+            profile: None,
         };
 
         // Empty success is the case the previous byteless terminal could not
@@ -2439,8 +2549,10 @@ mod tests {
         request_properties.sort_unstable();
         assert_eq!(
             request_properties,
-            ["deadline_ms", "params", "sql"],
-            "the request must not accept a source, freshness, path, class, worker, or plan selector"
+            ["deadline_ms", "params", "profile", "row_limit", "sql"],
+            "the request must not accept a source, freshness, path, class, worker, or plan selector; \
+             `profile` only asks for the executed profile of the same run and `row_limit` only \
+             bounds the rows it produces"
         );
 
         let path = serde_json::to_value(schemars::schema_for!(QueryClass))
@@ -2483,6 +2595,7 @@ mod tests {
             ],
             error: None,
             arrow_ipc_eos: vec![0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0],
+            profile: None,
         };
         terminal
             .validate()
@@ -3030,7 +3143,7 @@ mod bifrost_wire_tests {
     }
 
     /// A table entry and its full description survive a JSON round trip,
-    /// including correlation fields, field-id metadata, managed candidates,
+    /// including correlation and envelope fields, field-id metadata, managed candidates,
     /// physical layout, and the compaction target and type.
     ///
     /// # Panics
@@ -3078,6 +3191,15 @@ mod bifrost_wire_tests {
                     )]),
                 },
             ],
+            envelope_fields: vec![FieldSpec {
+                name: "wyrd_ingested_at".to_string(),
+                data_type: DataTypeSpec::Timestamp {
+                    unit: TimeUnit::Microsecond,
+                    tz: Some("+00:00".to_string()),
+                },
+                nullable: false,
+                metadata: BTreeMap::from([(PARQUET_FIELD_ID_KEY.to_string(), "1006".to_string())]),
+            }],
             canonical_physical_fingerprint: None,
             physical_layout: PhysicalLayoutWire {
                 time_column: Some("wyrd_ingested_at".to_string()),

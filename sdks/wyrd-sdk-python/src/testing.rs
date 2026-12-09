@@ -743,6 +743,22 @@ impl WyrdTestServer {
         }
     }
 
+    /// Publish every accepted row and record its usage, so a following
+    /// usage read reports it.
+    ///
+    /// Runs the production usage projector, which the pod otherwise runs
+    /// every minute, until every published summary is recorded.
+    ///
+    /// # Errors
+    /// Raises a Wyrd Python error when the context manager is inactive, the
+    /// rows cannot publish, or a summary is still unrecorded after the
+    /// harness bound.
+    fn project_usage(&self, py: Python<'_>) -> WyrdPyResult<()> {
+        let server = self.started()?;
+        py.detach(|| wyrd_runtime::runtime().block_on(server.project_usage()))
+            .map_err(py_error)
+    }
+
     /// Bring a binding's schedule cursor to database time, so the
     /// verification runtime schedules its next occurrence now.
     ///

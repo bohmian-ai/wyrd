@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::metrics::ForgeActiveTask;
+use chrono::{DateTime, Utc};
 use iceberg::spec::TableMetadata;
 use iceberg::table::Table;
 use serde_json::{Map, Value};
@@ -23,7 +24,9 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use vala_sql::queries::forge_tasks::{ForgeClaimLimits, ForgeTasks};
-use vala_sql::queries::oracle_reader_authority::ExclusiveTableAuthority;
+use vala_sql::queries::oracle_reader_authority::{
+    BifrostTableMaintenanceAuthority, CutTableRef, ExclusiveTableAuthority,
+};
 use vala_sql::row_types::forge_operations::ForgeOperationFamily;
 use vala_sql::row_types::forge_operations::{ForgeClaimTable, ForgeExpirationAuthority};
 use vala_sql::row_types::forge_tasks::{
@@ -650,6 +653,9 @@ enum ForgeTerminal {
     },
     /// A committed manifest rewrite's audited success.
     ManifestRewritten,
+    /// A partition expiry's success, which also announces the table's cut
+    /// change so warm readers drop the removed files.
+    PartitionsExpired,
     /// A bounded orphan pass: checkpoint its frontier, then release for retry.
     OrphanPassBounded {
         /// Registered table the cleanup authority is bound to.
@@ -1310,8 +1316,9 @@ impl ForgeWorkerCompletionObserver {
     ///
     /// Identical to [`Self::hold_after_next_attempt_for_test`] except that
     /// attempts of tasks planned for any other table return without tripping
-    /// the barrier. The task's table comes from the `Planned` lifecycle event
-    /// this observer already recorded, so the worker path is unchanged.
+    /// the barrier. The table is the attempt's own durable task table, so an
+    /// attempt of a task another observer planned, such as a successor's
+    /// retry, is held too.
     #[cfg(feature = "test-support")]
     pub fn hold_after_next_table_attempt_for_test(&self, tenant: DataTenantId, table: &str) {
         self.arm_attempt_hold(Some((tenant, table.to_owned())));
@@ -1683,7 +1690,7 @@ impl ForgeWorkerCompletionObserver {
     /// When the barrier carries a table filter, an attempt whose task was not
     /// planned for that tenant table leaves the barrier armed and returns.
     #[cfg(feature = "test-support")]
-    async fn pause_after_attempt_for_test(&self, task_id: Uuid) {
+    async fn pause_after_attempt_for_test(&self, tenant: DataTenantId, table: &str) {
         if !self.pause_after_next_attempt.load(Ordering::Acquire) {
             return;
         }
@@ -1692,14 +1699,8 @@ impl ForgeWorkerCompletionObserver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if let Some((tenant, table)) = filter
-            && !self.lifecycle_events().iter().any(|event| {
-                matches!(
-                    event,
-                    ForgeLifecycleEvent::Planned { task_id: planned, tenant: planned_tenant, table: planned_table, .. }
-                        if *planned == task_id && *planned_tenant == tenant && *planned_table == table
-                )
-            })
+        if let Some((held_tenant, held_table)) = filter
+            && (held_tenant != tenant || held_table != table)
         {
             return;
         }
@@ -2237,6 +2238,8 @@ impl ForgeWorker {
         #[cfg(feature = "test-support")]
         let (task_id, strategy) = (claim.task_id, claim.strategy.clone());
         #[cfg(feature = "test-support")]
+        let (tenant, table) = (claim.data_tenant_id, claim.table_ref.table.clone());
+        #[cfg(feature = "test-support")]
         if let Some(observer) = &self.completion_observer {
             observer.record_lifecycle(ForgeLifecycleEvent::Claimed {
                 task_id,
@@ -2250,7 +2253,7 @@ impl ForgeWorker {
         // pushes the composed server future past rustc's layout-query budget.
         let result = Box::pin(self.execute_claim(claim, shutdown)).await;
         #[cfg(feature = "test-support")]
-        self.observe_settled_claim(task_id, &strategy, &result)
+        self.observe_settled_claim(task_id, (tenant, &table), &strategy, &result)
             .await;
         result?;
         Ok(true)
@@ -2669,14 +2672,18 @@ impl ForgeWorker {
             return Ok(None);
         }
         #[cfg(feature = "test-support")]
-        let strategy = claim.strategy.clone();
+        let (strategy, tenant, table) = (
+            claim.strategy.clone(),
+            claim.data_tenant_id,
+            claim.table_ref.table.clone(),
+        );
         let open = Self::open_claim_episode(claim, started, active);
         match self.begin_claim_episode(open, shutdown, pool).await {
             // The attempt's plans are on the queue; it settles when they drain.
             ClaimStep::Admitted => {}
             ClaimStep::Closed(result) => {
                 #[cfg(feature = "test-support")]
-                self.observe_settled_claim(task_id, &strategy, &result)
+                self.observe_settled_claim(task_id, (tenant, &table), &strategy, &result)
                     .await;
                 result?;
             }
@@ -3212,9 +3219,14 @@ impl ForgeWorker {
     ) -> Result<(), ForgeError> {
         #[cfg(feature = "test-support")]
         let (task_id, strategy) = (state.open.claim.task_id, state.open.claim.strategy.clone());
+        #[cfg(feature = "test-support")]
+        let (tenant, table) = (
+            state.open.claim.data_tenant_id,
+            state.open.claim.table_ref.table.clone(),
+        );
         let result = self.finish_admitted_attempt(state, shutdown).await;
         #[cfg(feature = "test-support")]
-        self.observe_settled_claim(task_id, &strategy, &result)
+        self.observe_settled_claim(task_id, (tenant, &table), &strategy, &result)
             .await;
         result.map(drop)
     }
@@ -3231,10 +3243,11 @@ impl ForgeWorker {
     async fn observe_settled_claim(
         &self,
         task_id: Uuid,
+        (tenant, table): (DataTenantId, &str),
         strategy: &ForgeClaimStrategy,
         result: &Result<bool, ForgeError>,
     ) {
-        self.pause_after_attempt_for_test(task_id).await;
+        self.pause_after_attempt_for_test(tenant, table).await;
         if matches!(result, Ok(true)) {
             self.record_completion(task_id, strategy);
         }
@@ -3304,13 +3317,15 @@ impl ForgeWorker {
         shutdown: &CancellationToken,
     ) -> Result<bool, ForgeError> {
         #[cfg(feature = "test-support")]
-        let (task_id, strategy) = (
+        let (task_id, strategy, tenant, table) = (
             prepared.task.task_id,
             ForgeClaimStrategy::Known(prepared.task.strategy),
+            prepared.task.data_tenant_id,
+            prepared.task.table_ref.table.clone(),
         );
         let result = self.reconcile_prepared(prepared, shutdown).await;
         #[cfg(feature = "test-support")]
-        self.pause_after_attempt_for_test(task_id).await;
+        self.pause_after_attempt_for_test(tenant, &table).await;
         if let Err(error @ ForgeError::CleanupRetained { .. }) = &result {
             // The candidate stays prepared under its exact identity. Reporting
             // no reconciliation lets the slot loop pace its next replay instead
@@ -3367,9 +3382,9 @@ impl ForgeWorker {
     /// Publish the passive publication-evidence event for one admitted rewrite.
     /// Apply the observer's one-shot passive returned-attempt barrier to `task_id`.
     #[cfg(feature = "test-support")]
-    async fn pause_after_attempt_for_test(&self, task_id: Uuid) {
+    async fn pause_after_attempt_for_test(&self, tenant: DataTenantId, table: &str) {
         if let Some(observer) = &self.completion_observer {
-            observer.pause_after_attempt_for_test(task_id).await;
+            observer.pause_after_attempt_for_test(tenant, table).await;
         }
     }
 
@@ -3774,8 +3789,13 @@ impl ForgeWorker {
         // Observed exactly like a claimed attempt, so a scenario waits on one
         // seam whichever route ran the task.
         #[cfg(feature = "test-support")]
-        self.observe_settled_claim(task_id, &ForgeClaimStrategy::Known(task.strategy), &result)
-            .await;
+        self.observe_settled_claim(
+            task_id,
+            (task.data_tenant_id, &task.table_ref.table),
+            &ForgeClaimStrategy::Known(task.strategy),
+            &result,
+        )
+        .await;
         result
     }
 
@@ -4645,6 +4665,10 @@ impl ForgeWorker {
                 super::gc::MANIFEST_REWRITE_PARAMETER_KIND,
                 ForgeExecutionStage::ManifestRewrite,
             ),
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => (
+                super::expiration::PARTITION_EXPIRY_PARAMETER_KIND,
+                ForgeExecutionStage::PartitionExpiry,
+            ),
             ForgeClaimStrategy::Known(
                 ForgeTaskStrategy::ExpiredCleanup | ForgeTaskStrategy::OrphanCleanup,
             )
@@ -4682,6 +4706,11 @@ impl ForgeWorker {
                     && parameters.len()
                         == 1 + usize::from(compaction_type.is_some())
                             + usize::from(dispatch.is_some())
+            }
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => {
+                parameters.get("kind").and_then(Value::as_str) == Some(expected_kind)
+                    && Self::partition_expiry_cutoff(parameters).is_some()
+                    && parameters.len() == 2
             }
             _ => {
                 parameters.get("kind").and_then(Value::as_str) == Some(expected_kind)
@@ -5460,6 +5489,29 @@ impl ForgeWorker {
                 .await?;
                 Ok(ForgeTaskResult::Succeeded)
             }
+            ForgeTerminal::PartitionsExpired => {
+                let mut terminal = lease
+                    .begin_fenced(&self.forge.core.vala, claim.data_tenant_id)
+                    .await?;
+                self.tasks
+                    .terminal_success(
+                        &mut terminal,
+                        running_success,
+                        &claim.table_ref,
+                        TaskProgressEffect::Progressed,
+                    )
+                    .await
+                    .map_err(ForgeError::Sql)?;
+                BifrostTableMaintenanceAuthority::new(&mut terminal)
+                    .announce_cut_change(CutTableRef {
+                        namespace_name: &claim.table_ref.namespace,
+                        table_name: &claim.table_ref.table,
+                    })
+                    .await
+                    .map_err(ForgeError::Sql)?;
+                terminal.commit().await?;
+                Ok(ForgeTaskResult::Succeeded)
+            }
             ForgeTerminal::OrphanPassBounded { table, frontier } => {
                 if let Some(frontier) = frontier.as_deref() {
                     self.tasks
@@ -5502,8 +5554,8 @@ impl ForgeWorker {
     /// Reports whether a strategy stays valid when the table has moved past
     /// its planning base.
     ///
-    /// Maintenance, manifest rewrite, and expired cleanup are defined against
-    /// the table's own history rather than against one exact input set, so an intervening
+    /// Maintenance, manifest rewrite, partition expiry, and expired cleanup
+    /// are defined against the table's own history rather than against one exact input set, so an intervening
     /// writer does not supersede them: refusing them on base drift would make
     /// them unrunnable on any table that is still being written to.
     fn tolerates_base_drift(strategy: &ForgeClaimStrategy) -> bool {
@@ -5514,6 +5566,7 @@ impl ForgeWorker {
                     | ForgeTaskStrategy::ExpiredCleanup
                     | ForgeTaskStrategy::OrphanCleanup
                     | ForgeTaskStrategy::ManifestRewrite
+                    | ForgeTaskStrategy::PartitionExpiry
             )
         )
     }
@@ -5741,6 +5794,10 @@ impl ForgeWorker {
                 self.dispatch_manifest_rewrite(claim, binding, lease, stop)
                     .await
             }
+            ForgeClaimStrategy::Known(ForgeTaskStrategy::PartitionExpiry) => {
+                self.dispatch_partition_expiry(claim, binding, lease, stop)
+                    .await
+            }
             _ => Err(ForgeError::Invariant {
                 detail: "unsupported task passed pre-effect validation".to_owned(),
             }),
@@ -5793,12 +5850,20 @@ impl ForgeWorker {
         let rewrite = self
             .forge
             .managed_rewrite(binding, claim.task_id, attempt, stop)?;
+        let worker_max_parallelism = usize::try_from(self.config.max_task_parallelism)
+            .unwrap_or(usize::MAX)
+            .max(1);
         let super::managed::ForgePlannedAttempt {
             table,
             evidence,
             plans,
             policy,
-        } = rewrite.plan(Self::claim_compaction_type(claim)).await?;
+        } = rewrite
+            .plan_with_max_parallelism(
+                Self::claim_compaction_type(claim),
+                Some(worker_max_parallelism),
+            )
+            .await?;
         if plans.is_empty() {
             // Planning that selects nothing means the table is already
             // compact, not that this attempt failed: reporting a failure would
@@ -7768,6 +7833,60 @@ impl ForgeWorker {
         ))
     }
 
+    /// Reads a partition-expiry plan's planned cutoff from its parameters.
+    fn partition_expiry_cutoff(parameters: &Map<String, Value>) -> Option<DateTime<Utc>> {
+        parameters
+            .get(super::expiration::PARTITION_EXPIRY_CUTOFF_PARAMETER)
+            .and_then(Value::as_i64)
+            .and_then(DateTime::from_timestamp_millis)
+    }
+
+    /// Commits one claimed partition expiry and decides its success from Running.
+    ///
+    /// The plan's inputs are the data files the leader selected and its
+    /// parameters the planned cutoff. The commit revalidates both against the
+    /// reloaded table and the policy in force now, so it removes only files
+    /// still live and still expired, possibly none. `lease` fences the single
+    /// catalog submission, so an attempt that lost its claim while preparing
+    /// submits nothing. Removal adds no file and leaves no output to
+    /// reconcile, so a commit whose acceptance or settlement is unknown needs
+    /// no recovery: a retry or the next pass selects from the changed head and
+    /// finds nothing left to remove.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ForgeError::Shutdown`] when `stop` is cancelled before the
+    /// commit, [`ForgeError::FenceLost`] when the claim lapsed, an invariant
+    /// error for a plan without a cutoff, and the policy-read, catalog and
+    /// reconciliation failures of the commit.
+    async fn dispatch_partition_expiry(
+        &self,
+        claim: &ForgeTaskClaim,
+        binding: &TenantTableBinding,
+        lease: &mut ForgeLease,
+        stop: &CancellationToken,
+    ) -> Result<ForgeDispatchResult, ForgeError> {
+        if stop.is_cancelled() {
+            return Err(ForgeError::Shutdown);
+        }
+        let cutoff = claim
+            .plan
+            .parameters
+            .as_object()
+            .and_then(Self::partition_expiry_cutoff)
+            .ok_or_else(|| ForgeError::Invariant {
+                detail: "partition expiry plan carries no cutoff".to_owned(),
+            })?;
+        let removed = self
+            .forge
+            .commit_partition_expiry(binding, &claim.plan.inputs, cutoff, lease, stop)
+            .await?;
+        tracing::info!(task_id = %claim.task_id, removed, "Forge partition expiry committed");
+        Ok(ForgeDispatchResult::Terminal(
+            ForgeTerminal::PartitionsExpired,
+        ))
+    }
+
     /// Runs one claimed expired-cleanup task to its drained frontier.
     ///
     /// The immutable payload is the whole work: it names the succeeded
@@ -9413,6 +9532,8 @@ pub(super) enum ForgeExecutionStage {
     OrphanGc,
     /// Merge fragmented data manifests without changing table data.
     ManifestRewrite,
+    /// Remove whole expired time-partition files from the live snapshot.
+    PartitionExpiry,
 }
 
 /// Reports the exact volume one accepted small-file rewrite moved.

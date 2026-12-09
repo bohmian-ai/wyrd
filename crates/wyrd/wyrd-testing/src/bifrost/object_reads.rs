@@ -3,8 +3,9 @@
 //! Oracle's `DataFusion` scans read Parquet footers and pages through ranged
 //! gets, and a scan answered from the byte-range cache first confirms its
 //! object with a head. Journeys that must hold a query at its first object
-//! read, or prove a pruned object was never opened, observe those reads here
-//! instead of through a production seam.
+//! read, prove a pruned object was never opened, or count the heads and
+//! listings a read issues, observe those reads here instead of through a
+//! production seam.
 
 use std::fmt;
 use std::ops::Range;
@@ -23,14 +24,18 @@ use object_store::{
 /// Delegating store that counts ranged reads and can stall the next one.
 ///
 /// Every operation runs against the wrapped production store unchanged; only
-/// ranged gets are counted, and at most one armed stall holds the next ranged
-/// get or head until the journey releases it.
+/// ranged gets, heads and listings are counted, and at most one armed stall
+/// holds the next ranged get or head until the journey releases it.
 #[derive(Debug)]
 pub struct ObjectReadProbe {
     /// The production store every call delegates to.
     inner: Arc<dyn ObjectStore>,
     /// Ranged gets observed since construction.
     ranged_reads: AtomicUsize,
+    /// Heads observed since construction.
+    heads: AtomicUsize,
+    /// Listings of every form observed since construction.
+    listings: AtomicUsize,
     /// The stall the next ranged get takes, when one is armed.
     armed: Mutex<Option<Arc<ReadStall>>>,
 }
@@ -42,6 +47,8 @@ impl ObjectReadProbe {
         Arc::new(Self {
             inner,
             ranged_reads: AtomicUsize::new(0),
+            heads: AtomicUsize::new(0),
+            listings: AtomicUsize::new(0),
             armed: Mutex::new(None),
         })
     }
@@ -50,6 +57,18 @@ impl ObjectReadProbe {
     #[must_use]
     pub fn ranged_reads(&self) -> usize {
         self.ranged_reads.load(Ordering::Acquire)
+    }
+
+    /// Returns the heads observed since construction.
+    #[must_use]
+    pub fn heads(&self) -> usize {
+        self.heads.load(Ordering::Acquire)
+    }
+
+    /// Returns the listings of every form observed since construction.
+    #[must_use]
+    pub fn listings(&self) -> usize {
+        self.listings.load(Ordering::Acquire)
     }
 
     /// Arms a fresh stall the next ranged get takes, replacing any unused one.
@@ -134,6 +153,7 @@ impl ObjectStore for ObjectReadProbe {
         if options.range.is_some() {
             self.observe_ranged_read().await;
         } else if options.head {
+            self.heads.fetch_add(1, Ordering::AcqRel);
             self.hold_armed().await;
         }
         self.inner.get_opts(location, options).await
@@ -156,25 +176,29 @@ impl ObjectStore for ObjectReadProbe {
         self.inner.delete_stream(locations)
     }
 
-    /// Delegates a listing unchanged.
+    /// Delegates a listing unchanged, counting it.
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.listings.fetch_add(1, Ordering::AcqRel);
         self.inner.list(prefix)
     }
 
-    /// Delegates an offset listing unchanged, keeping the store's ordering.
+    /// Delegates an offset listing unchanged, keeping the store's ordering,
+    /// and counts it.
     fn list_with_offset(
         &self,
         prefix: Option<&Path>,
         offset: &Path,
     ) -> BoxStream<'static, Result<ObjectMeta>> {
+        self.listings.fetch_add(1, Ordering::AcqRel);
         self.inner.list_with_offset(prefix, offset)
     }
 
-    /// Delegates a delimited listing unchanged.
+    /// Delegates a delimited listing unchanged, counting it.
     ///
     /// # Errors
     /// Returns the wrapped store's error.
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {
+        self.listings.fetch_add(1, Ordering::AcqRel);
         self.inner.list_with_delimiter(prefix).await
     }
 

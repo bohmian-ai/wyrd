@@ -14,7 +14,7 @@ use arrow::record_batch::RecordBatch;
 use object_store::ObjectStoreExt as _;
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
-use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass, QueryTerminalOutcome, QueryWarning};
 use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta};
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
 
@@ -36,8 +36,10 @@ const GENERIC_DECODE_SPANS_METRIC: &str = "generic_decode_spans";
 /// diagnostics capture.
 const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
 
-/// Stable public error code returned when a running query is cancelled.
-const CANCELLED_QUERY_CODE: &str = "WYRD_VALA_500_QUERY_EXECUTION_FAILED";
+/// Stable public error code returned when a running query is cancelled or
+/// fails on a post-output stale/missing persisted object
+/// (`BifrostError::QueryExecutionFailed`).
+const QUERY_EXECUTION_FAILED_CODE: &str = "WYRD_VALA_500_QUERY_EXECUTION_FAILED";
 
 /// Schema for scalar aggregate journeys: non-null `id`, nullable `val`, and
 /// high-entropy `unused_payload_head` / `unused_payload_tail` padding columns
@@ -420,7 +422,12 @@ async fn prove_peer_cluster_remote_fold_once() -> Result<(), JourneyError> {
 
     remote_before.expect_advanced(&cluster, "prepared scalar peer cluster")?;
 
-    wait_for_spans(telemetry, &cp, &["bifrost.oracle.stream"]).await?;
+    wait_for_spans(
+        telemetry,
+        &cp,
+        &["bifrost.gate.query.stream", "bifrost.oracle.stream"],
+    )
+    .await?;
     let delta = telemetry.delta_since(&cp)?;
     assert_eq!(
         metric_value(
@@ -432,11 +439,69 @@ async fn prove_peer_cluster_remote_fold_once() -> Result<(), JourneyError> {
         1.0,
         "distributed query must emit one settled leader QueryProfile"
     );
+
+    // Assert the remote workers' contribution specifically on the leader pod's
+    // single settled `bifrost.oracle.stream` trace record (matched to the
+    // leader's `bifrost.gate.query.stream` `trace_id`), rather than relying on
+    // a process-wide metric sum across all pods.
+    let gate_streams: Vec<_> = delta
+        .spans
+        .iter()
+        .filter(|span| span.name == "bifrost.gate.query.stream")
+        .collect();
+    let [gate_stream] = gate_streams.as_slice() else {
+        return Err(format!(
+            "expected one leader bifrost.gate.query.stream span, saw {gate_streams:?}"
+        )
+        .into());
+    };
+    let oracle_streams: Vec<_> = delta
+        .spans
+        .iter()
+        .filter(|span| span.name == "bifrost.oracle.stream")
+        .collect();
+    let [oracle_stream] = oracle_streams.as_slice() else {
+        return Err(format!(
+            "expected one leader bifrost.oracle.stream span, saw {oracle_streams:?}"
+        )
+        .into());
+    };
+    assert_eq!(
+        oracle_stream.trace_id, gate_stream.trace_id,
+        "leader bifrost.oracle.stream span must share trace_id with the leader gate stream"
+    );
+    let leader_prepared_tiles = oracle_stream
+        .attributes
+        .get(PREPARED_TILES_CONSUMED_METRIC)
+        .and_then(|value| value.parse::<u64>().ok());
+    let leader_generic_spans = oracle_stream
+        .attributes
+        .get(GENERIC_DECODE_SPANS_METRIC)
+        .and_then(|value| value.parse::<u64>().ok());
+    assert_eq!(
+        leader_prepared_tiles,
+        Some(2),
+        "two single-tile remote objects must fold into the leader's settled bifrost.oracle.stream \
+         record with {PREPARED_TILES_CONSUMED_METRIC} == 2, got {leader_prepared_tiles:?} \
+         (attrs={:?})",
+        oracle_stream.attributes
+    );
+    assert_eq!(
+        leader_generic_spans,
+        Some(0),
+        "fully eligible remote scalar aggregate must record {GENERIC_DECODE_SPANS_METRIC} == 0 \
+         on the leader's settled bifrost.oracle.stream record, got {leader_generic_spans:?} \
+         (attrs={:?})",
+        oracle_stream.attributes
+    );
+    // Also verify the process-wide profile counter matches 2.0 (proving workers
+    // did not emit a duplicate profile counter outside the leader's fold).
     let prepared_tiles = profile_count_metric(&delta, PREPARED_TILES_CONSUMED_METRIC);
     let generic_spans = profile_count_metric(&delta, GENERIC_DECODE_SPANS_METRIC);
     assert_eq!(
         prepared_tiles, 2.0,
-        "two single-tile remote objects must fold into leader {PREPARED_TILES_CONSUMED_METRIC} == 2.0 exactly once, got {prepared_tiles}"
+        "two single-tile remote objects must emit {PREPARED_TILES_CONSUMED_METRIC} == 2.0 \
+         exactly once without worker double-counting, got {prepared_tiles}"
     );
     assert_eq!(
         generic_spans, 0.0,
@@ -449,17 +514,25 @@ async fn prove_peer_cluster_remote_fold_once() -> Result<(), JourneyError> {
 
 /// Tier-1 Acceptance 3.2 cancellation journey:
 ///
-/// Holds a real prepared scalar query read in flight at the object-store
-/// boundary, cancels it via the production `query.cancel` owner, asserts the
-/// stable cancelled error terminal, verifies retained ownership/charge while
-/// borrowed and full settlement afterwards, and verifies prepared activation on
-/// the same fixture so fallback cannot pass the case.
+/// Runs a two-branch `UNION ALL` of prepared scalar aggregates (`t1` cached in
+/// `ImmutableFileCache`, `t2` stalled on its object-store data read). Consumes
+/// `t1`'s known first batch while `t2` is stalled in flight so prepared
+/// execution is synchronously active on the stalled execution itself, verifies
+/// retained active ownership and governed memory charge (`active_queries >= 1`
+/// and `reserved_memory_bytes > 0`) during the stall, cancels via the
+/// production `query.cancel` owner, asserts the stable cancelled error terminal
+/// and clean EOF, verifies full settlement (`active_queries == 0` and
+/// `reserved_memory_bytes == 0`), and asserts prepared activation
+/// (`prepared_tiles_consumed > 0` and `generic_decode_spans == 0`) on the
+/// cancelled execution's own settled `QueryProfile` without running a second
+/// query.
 ///
 /// # Panics
 ///
-/// Panics if the read does not stall in flight, cancellation does not produce
-/// the stable terminal, resources fail to settle, or prepared activation is
-/// absent.
+/// Panics if the read does not stall in flight, retained ownership/charge is
+/// absent while stalled, cancellation does not produce the stable terminal,
+/// resources fail to settle, or prepared activation is absent on the cancelled
+/// execution itself.
 #[tokio::test]
 #[ignore = "requires the serialized Postgres-backed Oracle journey lane"]
 async fn prepared_scalar_in_flight_cancellation_retains_charge_and_settles() {
@@ -480,45 +553,101 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
     .await?;
     let server = cluster.server(0).ok_or("missing mixed server")?;
     let tenant = cluster.data_tenant_id();
-    let table = unique_table("prepared_scalar_cancel");
-    let fqn = format!("bifrost.bifrost.{table}");
-    register_scalar_table(server, tenant, &table).await?;
+    let t1 = unique_table("prepared_scalar_cancel_a");
+    let t2 = unique_table("prepared_scalar_cancel_b");
+    let fqn1 = format!("bifrost.bifrost.{t1}");
+    let fqn2 = format!("bifrost.bifrost.{t2}");
+    register_scalar_table(server, tenant, &t1).await?;
+    register_scalar_table(server, tenant, &t2).await?;
     let rw = writer(server, "prepared-scalar-cancel-writer").await?;
 
-    // Write enough rows with wide `unused_payload` so the persisted Vortex file
-    // exceeds the 64 KiB footer window and `val` requires a data range read.
-    let rows: Vec<Vec<u8>> = (0..512_i64)
+    // t1: small known fixture (values 2, 6, NULL) -> (2, 8, 4.0, 2, 6).
+    rw.write(
+        &fqn1,
+        &scalar_schema(),
+        vec![
+            scalar_row(1, Some(2)),
+            scalar_row(2, Some(6)),
+            scalar_row(3, None),
+        ],
+    )
+    .await?;
+    server.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &t1, 1).await?;
+
+    // t2: > 64 KiB file so `val` requires a data range read after footer cache.
+    let t2_rows: Vec<Vec<u8>> = (0..512_i64)
         .map(|id| scalar_row(id, if id % 10 == 0 { None } else { Some(id * 2) }))
         .collect();
-    rw.write(&fqn, &scalar_schema(), rows).await?;
+    rw.write(&fqn2, &scalar_schema(), t2_rows).await?;
     server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
+    compact_sealed_batch(&cluster, tenant, &t2, 1).await?;
     cluster.refresh_oracle_snapshots().await?;
 
-    // Warm up footer so planning succeeds without storage I/O, then clear the
-    // data cache so the subsequent scalar aggregate over `val` is guaranteed
-    // to issue an in-flight data range read after admission.
-    let _ = run_scalar_query(rw.client(), &format!("SELECT id FROM {fqn}")).await?;
+    // Warm `t2`'s footer so planning succeeds without storage I/O, clear the
+    // data cache so `t2.val` must read from object storage, then warm `t1`
+    // completely so `t1` emits its prepared scalar batch from cache while `t2`
+    // stalls in flight on the same execution.
+    let _ = run_scalar_query(rw.client(), &format!("SELECT id FROM {fqn2}")).await?;
     server
         .state()
         .bifrost_storage()
         .ok_or("missing bifrost storage")?
         .clear_data_cache_for_test();
+    let _ = run_scalar_query(
+        rw.client(),
+        &format!("SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM {fqn1}"),
+    )
+    .await?;
+
+    let telemetry = cluster.telemetry();
+    let cp = telemetry.checkpoint()?;
+    let barrier = server.object_reads_for_test().arm_stall();
 
     let sql = format!(
-        "SELECT COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
-         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn}"
+        "SELECT 1 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn1} \
+         UNION ALL \
+         SELECT 2 AS branch, COUNT(val) AS cnt, SUM(val) AS total, AVG(val) AS avg_val, \
+         MIN(val) AS min_val, MAX(val) AS max_val FROM {fqn2}"
     );
-    let barrier = server.object_reads_for_test().arm_stall();
-    let in_flight = tokio::spawn({
-        let client = rw.client().clone();
-        let sql = sql.clone();
-        async move { run_scalar_query(&client, &sql).await }
-    });
+    let mut stream = wyrd_client::Bifrost::query_only(rw.client())
+        .query(&BifrostQueryRequest {
+            params: Vec::new(),
+            sql,
+            deadline_ms: Some(30_000),
+        })
+        .await?;
 
-    tokio::time::timeout(Duration::from_secs(30), barrier.wait_until_reached())
-        .await
-        .map_err(|_| "scalar query never reached its in-flight data read")?;
+    // Wait for `t2`'s data read to pause in flight AND consume `t1`'s first
+    // batch so prepared execution is synchronously active on this execution
+    // before cancellation.
+    let (stall_res, first_batch_res) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(30), barrier.wait_until_reached()),
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                match stream.next_batch().await? {
+                    Some(batch) if batch.num_rows() == 0 => {}
+                    other => return Ok::<_, wyrd_client::bifrost::BifrostClientError>(other),
+                }
+            }
+        }),
+    );
+    stall_res.map_err(|_| "scalar query never reached its in-flight data read")?;
+    let first_batch = first_batch_res
+        .map_err(|_| "client timed out waiting for t1 first batch before cancel")??
+        .ok_or("stream ended before producing t1 first batch")?;
+    let branch = first_batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .ok_or("branch must be Int64")?
+        .value(0);
+    assert_eq!(branch, 1, "first batch must come from cached branch 1");
+    let (cnt, total, avg, min_v, max_v) =
+        extract_scalar_agg_tuple(std::slice::from_ref(&first_batch), 1)?;
+    assert_eq!((cnt, total, min_v, max_v), (2, 8, 2, 6));
+    assert!((avg - 4.0).abs() < 1e-9, "branch 1 avg={avg} expected 4.0");
 
     // Locate the running query via the production running-query list.
     let query = wyrd_client::Bifrost::query_only(rw.client());
@@ -534,7 +663,8 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
     .await
     .map_err(|_| "expected the stalled scalar query to be listed as running")??;
 
-    // While in flight, verify active query ownership is retained.
+    // While stalled in flight, observe retained active query ownership AND
+    // governed memory charge on this stalled execution itself.
     let engine = server
         .state()
         .bifrost_query()
@@ -545,32 +675,39 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
         live_inspection.active_queries >= 1,
         "in-flight query must retain active_queries >= 1, got {live_inspection:?}"
     );
+    assert!(
+        live_inspection.reserved_memory_bytes > 0,
+        "in-flight prepared scalar query must retain governed reserved_memory_bytes > 0 while stalled, got {live_inspection:?}"
+    );
 
     // Cancel via production owner and release the stalled read.
     query.cancel(&held.request_id).await?;
     barrier.release();
 
-    let ended = tokio::time::timeout(Duration::from_secs(30), in_flight)
-        .await
-        .map_err(|_| "cancelled scalar query must terminate, not hang")??;
-    match ended {
-        Err(err) => {
-            let Some(client_err) = err.downcast_ref::<wyrd_client::bifrost::BifrostClientError>()
-            else {
-                return Err(format!("unexpected non-client cancellation error: {err}").into());
-            };
-            assert_eq!(
-                sdk_code(client_err),
-                CANCELLED_QUERY_CODE,
-                "cancelled query must end with stable cancelled error code, got {client_err}"
-            );
+    // Drain the cancelled stream to completion: assert the stable cancelled
+    // error code and clean EOF with no extra rows or second terminal.
+    let mut extra_rows = 0_usize;
+    let mut error_codes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match stream.next_batch().await {
+                Ok(Some(batch)) => extra_rows += batch.num_rows(),
+                Ok(None) => break,
+                Err(err) => error_codes.push(sdk_code(&err).to_owned()),
+            }
         }
-        Ok(ok) => {
-            return Err(
-                format!("cancelled scalar query returned rows instead of error: {ok:?}").into(),
-            );
-        }
-    }
+    })
+    .await
+    .map_err(|_| "cancelled scalar query must terminate, not hang")?;
+    assert_eq!(
+        extra_rows, 0,
+        "cancelled query must not emit rows after cancellation"
+    );
+    assert_eq!(
+        error_codes,
+        vec![QUERY_EXECUTION_FAILED_CODE.to_owned()],
+        "cancelled query must end with exactly one stable cancelled error terminal ({QUERY_EXECUTION_FAILED_CODE}) and then drain to None"
+    );
 
     // Settlement must release all active queries and governed memory.
     wait_inspection(server, |inspection| {
@@ -583,23 +720,29 @@ async fn prove_in_flight_cancellation() -> Result<(), JourneyError> {
         "settled cancelled query must leave running list empty, saw {running:?}"
     );
 
-    // Confirm prepared scalar activation on the same fixture so a fallback
-    // engine cannot pass this journey.
-    let telemetry = cluster.telemetry();
-    let cp = telemetry.checkpoint()?;
-    let (_class, batches) = run_scalar_query(rw.client(), &sql).await?;
-    assert_eq!(batches.len(), 1);
+    // Assert prepared scalar activation directly on the cancelled execution's
+    // own settled QueryProfile (never a separate successful execution).
     wait_for_spans(telemetry, &cp, &["bifrost.oracle.stream"]).await?;
     let delta = telemetry.delta_since(&cp)?;
+    assert_eq!(
+        metric_value(
+            &delta,
+            "oracle_query_profiles_total",
+            BifrostMetricKind::Counter,
+            &[],
+        ),
+        1.0,
+        "cancelled execution must emit one settled QueryProfile"
+    );
     let prepared_tiles = profile_count_metric(&delta, PREPARED_TILES_CONSUMED_METRIC);
     let generic_spans = profile_count_metric(&delta, GENERIC_DECODE_SPANS_METRIC);
     assert!(
         prepared_tiles > 0.0,
-        "prepared scalar path must activate on this fixture ({PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles})"
+        "cancelled execution itself must have activated the prepared scalar path ({PREPARED_TILES_CONSUMED_METRIC} > 0, got {prepared_tiles})"
     );
     assert_eq!(
         generic_spans, 0.0,
-        "eligible fixture must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
+        "cancelled eligible execution must report {GENERIC_DECODE_SPANS_METRIC} == 0, got {generic_spans}"
     );
 
     cluster.shutdown().await?;
@@ -733,7 +876,7 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match stream.next_batch().await? {
-                    Some(batch) if batch.num_rows() == 0 => continue,
+                    Some(batch) if batch.num_rows() == 0 => {}
                     other => return Ok::<_, wyrd_client::bifrost::BifrostClientError>(other),
                 }
             }
@@ -770,18 +913,20 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
     }
     stall.release();
 
-    // Next poll must return the typed error terminal with no extra/duplicate rows.
+    // Drain the stream to completion: assert the exact typed stale/missing-object
+    // error code (BifrostError::QueryExecutionFailed) and continue polling after
+    // the error until Ok(None) to prove no duplicate/subsequent rows or second
+    // terminal follow.
     let mut extra_rows = 0_usize;
-    let mut error_count = 0_usize;
+    let mut error_codes = Vec::new();
     loop {
         match stream.next_batch().await {
             Ok(Some(batch)) => {
                 extra_rows += batch.num_rows();
             }
             Ok(None) => break,
-            Err(_err) => {
-                error_count += 1;
-                break;
+            Err(err) => {
+                error_codes.push(sdk_code(&err).to_owned());
             }
         }
     }
@@ -790,8 +935,22 @@ async fn prove_post_output_streaming_failure() -> Result<(), JourneyError> {
         "post-output failure must not emit subsequent or duplicate rows"
     );
     assert_eq!(
-        error_count, 1,
-        "post-output failure must surface exactly one typed error terminal"
+        error_codes,
+        vec![QUERY_EXECUTION_FAILED_CODE.to_owned()],
+        "post-output failure must surface exactly one typed error terminal ({QUERY_EXECUTION_FAILED_CODE}) and then drain to None"
+    );
+    let terminal = stream
+        .terminal()
+        .ok_or("failed stream must retain its terminal metadata")?;
+    assert_eq!(
+        terminal.outcome,
+        QueryTerminalOutcome::Failed,
+        "post-output failure terminal must have Failed outcome"
+    );
+    assert!(
+        !terminal.warnings.contains(&QueryWarning::StaleCutReplanned),
+        "post-output failure must not carry a StaleCutReplanned warning, got {:?}",
+        terminal.warnings
     );
 
     // Wait for settlement and verify: one execution (no restart), replacement

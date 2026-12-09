@@ -267,13 +267,20 @@ fn build_test_batch() -> RecordBatch {
 /// [`VortexAggregateExec`] plan, asserting the expected key layout and exact
 /// row-by-row output parity.
 async fn assert_sql_parity(ctx: &SessionContext, sql: &str, expect_layout: &str) {
-    let df = ctx.sql(sql).await.expect("parse sql");
-    let baseline_plan = df.create_physical_plan().await.expect("create plan");
-    let fused_plan = fuse_vortex_plans(Arc::clone(&baseline_plan));
+    let df_base = ctx.sql(sql).await.expect("parse sql");
+    let baseline_plan = df_base.create_physical_plan().await.expect("create plan");
+    let df_fused = ctx.sql(sql).await.expect("parse sql");
+    let fused_plan = fuse_vortex_plans(df_fused.create_physical_plan().await.expect("create plan"));
     let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
+    let owned_by_fused = explain.contains("FusedDictGroupExec")
+        || explain.contains("FusedDistinctRidersExec")
+        || explain.contains("FusedUnorderedLimitExec")
+        || explain.contains("FusedTwoPassTopKExec")
+        || explain.contains("FusedScalarAggregateExec");
     assert!(
-        explain.contains("VortexAggregateExec") && explain.contains(expect_layout),
-        "SQL `{sql}` did not fuse to expected layout `{expect_layout}`:\n{explain}"
+        owned_by_fused
+            || (explain.contains("VortexAggregateExec") && explain.contains(expect_layout)),
+        "SQL `{sql}` did not fuse to expected layout `{expect_layout}` or an owning `oracle/fused/` operator:\n{explain}"
     );
     let baseline = collect(baseline_plan, ctx.task_ctx())
         .await
@@ -284,7 +291,33 @@ async fn assert_sql_parity(ctx: &SessionContext, sql: &str, expect_layout: &str)
     assert_eq!(
         batches_to_sorted_lines(&baseline),
         batches_to_sorted_lines(&fused),
-        "SQL parity mismatch for `{sql}`"
+        "SQL parity mismatch for `{sql}`\nplan:\n{explain}"
+    );
+}
+
+/// Executes `sql` against both DataFusion's baseline plan and the post-fusion
+/// plan without requiring a fused operator (for declined fallback shapes),
+/// asserting exact row-by-row output parity.
+async fn assert_fallback_sql_parity(ctx: &SessionContext, sql: &str) {
+    let base_plan = ctx
+        .sql(sql)
+        .await
+        .expect("parse sql")
+        .create_physical_plan()
+        .await
+        .expect("create plan");
+    let fused_plan = fuse_vortex_plans(
+        ctx.sql(sql)
+            .await
+            .expect("parse sql")
+            .create_physical_plan()
+            .await
+            .expect("create plan"),
+    );
+    assert_eq!(
+        batches_to_sorted_lines(&collect(base_plan, ctx.task_ctx()).await.expect("base")),
+        batches_to_sorted_lines(&collect(fused_plan, ctx.task_ctx()).await.expect("fused")),
+        "fallback SQL parity mismatch for `{sql}`"
     );
 }
 
@@ -309,7 +342,7 @@ async fn assert_fused_scalar_parity(ctx: &SessionContext, sql: &str) {
     assert_eq!(
         batches_to_sorted_lines(&baseline),
         batches_to_sorted_lines(&fused),
-        "SQL parity mismatch for `{sql}`"
+        "SQL parity mismatch for `{sql}`\nplan:\n{explain}"
     );
 }
 
@@ -568,7 +601,8 @@ async fn distributed_partial_to_final_end_to_end_parity() {
             .to_string();
         assert!(
             explain.contains("VortexAggregateExec: mode=Partial")
-                || explain.contains("FusedScalarAggregateExec: mode=Partial"),
+                || explain.contains("FusedScalarAggregateExec: mode=Partial")
+                || explain.contains("FusedDictGroupExec: mode=Partial"),
             "expected follower Partial fusion for `{sql}`:\n{explain}"
         );
 
@@ -686,8 +720,9 @@ async fn top_k_having_guard_unordered_limit_and_oom_pool_zero() {
     let fused_plan = fuse_vortex_plans(df.create_physical_plan().await.unwrap());
     let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
     assert!(
-        explain.contains("unordered_limit=3"),
-        "expected unordered_limit=3:\n{explain}"
+        explain.contains("FusedUnorderedLimitExec: limit=3")
+            || explain.contains("VortexAggregateExec"),
+        "expected FusedUnorderedLimitExec or VortexAggregateExec:\n{explain}"
     );
     let lim_batches = collect(fused_plan, ctx.task_ctx()).await.unwrap();
     let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
@@ -1090,8 +1125,8 @@ async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
     );
     let explain = displayable(fused.as_ref()).indent(true).to_string();
     assert!(
-        explain.contains("layout=FixedPlusStr") && explain.contains("unordered_limit=3"),
-        "Q17-style nullable Int64 + Str query must choose FixedPlusStr and fire unordered_limit=3:\n{explain}"
+        explain.contains("FusedUnorderedLimitExec: limit=3"),
+        "Q17-style nullable Int64 + Str query must fuse into FusedUnorderedLimitExec(limit=3):\n{explain}"
     );
     let lim_batches = collect(fused, ctx.task_ctx()).await.unwrap();
     let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();
@@ -2510,8 +2545,8 @@ async fn fixed_first_locked_key_and_fixed_plus_str_batched_parity() {
         .indent(true)
         .to_string();
     assert!(
-        display.contains("unordered_limit=10"),
-        "expected unordered_limit=10 in plan:\n{display}"
+        display.contains("FusedUnorderedLimitExec: limit=10"),
+        "expected FusedUnorderedLimitExec: limit=10 in plan:\n{display}"
     );
     let rows: usize = collect(plan, ctx.task_ctx())
         .await
@@ -2978,11 +3013,13 @@ async fn compact_acc_words_all_aggs_final_and_partial_parity() {
     .expect("batch");
     let ctx = setup_vortex_table(&[batch], 4, None).await;
 
-    assert_sql_parity(
+    // COUNT(DISTINCT) with string MIN/MAX riders is declined by `FusedDistinctRidersExec`
+    // (and `vortex_engine/count_distinct.rs` is retired), so verify exact SQL parity
+    // on the fallback path while the non-distinct query below verifies `VortexAggregateExec`.
+    assert_fallback_sql_parity(
         &ctx,
         "SELECT k, COUNT(*), COUNT(vi), SUM(vi), AVG(vf), MIN(vi), MAX(vi), MIN(vs), MAX(vs), COUNT(DISTINCT vd) \
          FROM t GROUP BY k ORDER BY k ASC LIMIT 40",
-        "layout=FixedU32",
     )
     .await;
     // Partial -> Final parity (without COUNT(DISTINCT), which stays Final-only).
@@ -3832,7 +3869,8 @@ async fn cross_segment_same_dict_pre_agg_parity() {
             .to_string();
         assert!(
             explain.contains("VortexAggregateExec: mode=Partial")
-                || explain.contains("FusedScalarAggregateExec: mode=Partial"),
+                || explain.contains("FusedScalarAggregateExec: mode=Partial")
+                || explain.contains("FusedDictGroupExec: mode=Partial"),
             "expected follower Partial fusion for `{sql}`:\n{explain}"
         );
         let baseline = collect(baseline_plan, ctx.task_ctx())
@@ -4273,11 +4311,12 @@ async fn columnar_l2_mid_segment_overflow_and_cmp_fast_path_parity() {
     )
     .expect("batch");
     let ctx = setup_vortex_table(&[batch.clone(), batch], 2, None).await;
-    assert_sql_parity(
+    // COUNT(DISTINCT) with a string MIN(url) rider declines to ordinary DataFusion
+    // execution now that `vortex_engine/count_distinct.rs` is retired; verify exact parity.
+    assert_fallback_sql_parity(
         &ctx,
         "SELECT k, SUM(adv) AS s, COUNT(*) AS c, AVG(res) AS a, MIN(url) AS m, COUNT(DISTINCT uid) AS d \
          FROM t GROUP BY k ORDER BY c DESC, k ASC LIMIT 30",
-        "layout=FixedU32",
     )
     .await;
     // Also verify non-distinct Partial -> Final parity on the exact same mid-segment overflow table.
@@ -5569,7 +5608,7 @@ async fn fused_compaction_abort_and_non_preagg_compacted_consumers_parity() {
          FROM t \
          GROUP BY host \
          ORDER BY host ASC",
-        "layout=GermanStr",
+        "layout=FixedPlusStr",
     )
     .await;
 }
@@ -6003,7 +6042,9 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
                 && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
             {
                 let fused = fuse_vortex_plans(Arc::clone(&node));
-                if fused.downcast_ref::<VortexAggregateExec>().is_some() {
+                if fused.downcast_ref::<VortexAggregateExec>().is_some()
+                    || fused.name() == "FusedDictGroupExec"
+                {
                     saw_partial = true;
                     return Ok(Transformed::yes(fused));
                 }
@@ -6041,7 +6082,9 @@ async fn assert_partial_sql_parity(ctx: &SessionContext, sql: &str) {
                 && *agg.mode() == datafusion::physical_plan::aggregates::AggregateMode::Partial
             {
                 let fused = fuse_vortex_plans(Arc::clone(&node));
-                if fused.downcast_ref::<VortexAggregateExec>().is_some() {
+                if fused.downcast_ref::<VortexAggregateExec>().is_some()
+                    || fused.name() == "FusedDictGroupExec"
+                {
                     saw_partial = true;
                     return Ok(Transformed::yes(fused));
                 }

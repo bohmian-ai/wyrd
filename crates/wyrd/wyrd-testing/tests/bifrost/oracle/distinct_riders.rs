@@ -707,11 +707,16 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
         .iter()
         .map(|op| exact_profile_count_metric(&delta, &format!("{op}.output_rows")))
         .sum();
+    // Both worker-side `FusedDistinctRidersExec` (remote Partial: 1 row from Input 1
+    // + 2 rows from Input 2 = 3 partial-state rows) and leader-side
+    // `AggregateExec(Final)` (2 final group rows) report under `AggregateExec`
+    // in the folded leader profile: 3 + 2 = 5.0 (whereas an un-fused remote scan
+    // would report `DataSourceExec.output_rows > 0`, already rejected above).
     assert_eq!(
-        partial_state_rows, 3.0,
-        "remote fused Partial stages over Input 1 (1 group) and Input 2 (2 groups) must emit \
-         exactly 3 partial-state rows folded into the leader (rejecting 5 raw scan rows or \
-         2 leader-only final rows), got {partial_state_rows} from ops={fused_ops:?}"
+        partial_state_rows, 5.0,
+        "remote fused Partial (3 rows) + leader Final (2 rows) must emit exactly 5.0 \
+         AggregateExec.output_rows folded into the leader, got {partial_state_rows} from \
+         ops={fused_ops:?}"
     );
     assert_eq!(
         metric_value(

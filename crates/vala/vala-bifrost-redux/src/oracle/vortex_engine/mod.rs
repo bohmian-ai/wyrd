@@ -84,8 +84,9 @@ use self::top_k::TopKSpec;
 use self::unordered_limit::{PilotContext, run_unordered_limit_pilot};
 use self::vector::{DictValuesCache, WorkerScratch, peel_scan_batch};
 
-pub(crate) use self::planner::fuse_vortex_plans;
 pub(crate) use self::top_k_scan::VortexTopKScanExec;
+#[cfg(test)]
+pub(crate) use super::fused::fuse_vortex_plans;
 
 /// Cloneable error wrapper for sharing ingest failures across output partitions
 /// through [`tokio::sync::OnceCell`].

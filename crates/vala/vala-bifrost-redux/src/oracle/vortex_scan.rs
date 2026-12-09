@@ -177,6 +177,11 @@ pub(super) fn bind_plan_attempt_context(
         bind_source_attempt_context(vortex_src, cancel.clone(), memory_pool.clone());
     }
     if let Some(agg) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::fused::FusedScalarAggregateExec>()
+    {
+        bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+    }
+    if let Some(agg) =
         (plan as &dyn std::any::Any).downcast_ref::<super::vortex_engine::VortexAggregateExec>()
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());

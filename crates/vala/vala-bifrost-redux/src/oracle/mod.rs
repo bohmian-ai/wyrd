@@ -63,6 +63,7 @@ pub(crate) mod bindings;
 pub mod codec;
 pub mod dispatcher;
 pub(crate) mod exec;
+pub(crate) mod fused;
 
 /// Test-only observation of the column closure each Iceberg physical scan is
 /// built with.
@@ -395,7 +396,9 @@ impl OracleTelemetry {
             query_class = query_class_label(query_class),
             outcome = tracing::field::Empty,
             rows_scanned = tracing::field::Empty,
-            bytes_scanned = tracing::field::Empty
+            bytes_scanned = tracing::field::Empty,
+            prepared_tiles_consumed = tracing::field::Empty,
+            generic_decode_spans = tracing::field::Empty
         );
         let source_span = tracing::info_span!(
             parent: &span,
@@ -3005,7 +3008,7 @@ impl Oracle {
             .await?
             .map_err(|error| map_query_planning_error(&error))?;
         physical_planning.done();
-        root = vortex_engine::fuse_vortex_plans(root);
+        root = fused::fuse_vortex_plans(root);
         if template_eligible(roster)
             && logical_cacheable
             && !scans.had_cold_sizing()
@@ -3646,6 +3649,26 @@ fn collect_cacheable_vortex_leaves(
     {
         return false;
     }
+    if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         let source = agg.vortex_source();
         if source
@@ -3760,6 +3783,22 @@ fn restore_cached_physical_plan(
     let restored = Arc::clone(&template.plan)
         .transform_up(|node| {
             let any = node.as_ref() as &dyn std::any::Any;
+            if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
             if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
                 let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
                     DataFusionError::Internal(
@@ -5462,6 +5501,9 @@ fn is_single_batch_plan(plan: &dyn ExecutionPlan) -> bool {
     }
     if let Some(agg) = any.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() {
         return agg.group_expr().is_empty();
+    }
+    if any.is::<fused::FusedScalarAggregateExec>() {
+        return true;
     }
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         return agg.is_scalar_aggregate();

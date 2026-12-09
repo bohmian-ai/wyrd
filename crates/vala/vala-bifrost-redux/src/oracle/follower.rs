@@ -1020,7 +1020,7 @@ where
         codec
             .require_complete_consumption()
             .map_err(|error| PhysicalPlanFollowerError::PostResolutionDecode(error.to_string()))?;
-        let plan = super::vortex_engine::fuse_vortex_plans(plan);
+        let plan = super::fused::fuse_vortex_plans(plan);
         Ok(plan)
     }
 

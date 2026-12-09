@@ -461,6 +461,9 @@ impl OracleQueryScanStats {
         {
             Self::record_file_scan_config(config, local_metrics, stats);
         }
+        if let Some(fused) = plan.downcast_ref::<super::fused::FusedScalarAggregateExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
         if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
@@ -1216,8 +1219,9 @@ impl WorkerPlanRewriteHandler for TenantWarehouseReads {
         &self,
         event: WorkerPlanRewriteEvent,
     ) -> DataFusionResult<WorkerPlanRewriteEventResponse> {
-        self.bind(event.plan)
-            .map(WorkerPlanRewriteEventResponse::new)
+        let bound = self.bind(event.plan)?;
+        let fused = super::fused::fuse_vortex_plans(bound);
+        Ok(WorkerPlanRewriteEventResponse::new(fused))
     }
 }
 

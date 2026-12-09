@@ -89,6 +89,12 @@ export function HardwareView({ context, experiment, executor, refresh }: Hardwar
   );
 }
 
+/** A series' latest recorded value as drawn, or `none`. */
+function latest(series: HardwareSeries, scale: number): string {
+  const value = series.points.findLast((p) => p.value !== null)?.value;
+  return value == null ? 'none' : (value * scale).toFixed(2);
+}
+
 function HardwareCharts({ page, startedAt, recording }: { page: QueryResult; startedAt: string; recording: CardTypes.HardwareRecording }) {
   const shaped = hardwareSeries(page.rows, recording);
   if (!shaped.series.length)
@@ -135,7 +141,7 @@ function HardwareCharts({ page, startedAt, recording }: { page: QueryResult; sta
                 series={series.map((s) => ({ label: s.name, points: s.points.map((p) => [+((p.at - start) / 60_000).toFixed(4), p.value === null ? null : p.value * scale] as const) }))}
                 xLabel="Minutes since run start"
                 yLabel={unit}
-                label={`${title}, ${scope} scope, ${unit}. ${series.map((s) => `${s.name}: latest ${s.points.findLast((p) => p.value !== null)?.value ?? 'none'}`).join('; ')}`}
+                label={`${title}, ${scope} scope, ${unit}. ${series.map((s) => `${s.name}: latest ${latest(s, scale)}`).join('; ')}`}
                 zero
                 height={230}
                 dp={2}

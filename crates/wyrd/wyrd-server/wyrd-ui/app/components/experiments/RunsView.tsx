@@ -202,9 +202,11 @@ export function RunsView(props: RunsViewProps) {
             </p>
           )}
           <nav className="foot pager" aria-label="Run pages">
-            <MoveLink nav={props} patch={{ cursor: undefined }} className="btn btn-sm" aria-disabled={!state.cursor || undefined} data-testid="runs-first">
-              First page
-            </MoveLink>
+            {state.cursor && (
+              <MoveLink nav={props} patch={{ cursor: undefined }} className="btn btn-sm" data-testid="runs-first">
+                First page
+              </MoveLink>
+            )}
             {page.data.next_cursor ? (
               <MoveLink nav={props} patch={{ cursor: page.data.next_cursor }} className="btn btn-sm" data-testid="runs-next">
                 Next page

@@ -571,7 +571,13 @@ impl OracleTelemetry {
             generic_decode_spans = tracing::field::Empty,
             code_domain_rows = tracing::field::Empty,
             deferred_materializations = tracing::field::Empty,
-            full_string_fallback_rows = tracing::field::Empty
+            full_string_fallback_rows = tracing::field::Empty,
+            fused_distinct_rider_rows = tracing::field::Empty,
+            two_pass_admitted_keys = tracing::field::Empty,
+            two_pass_eliminated_rows = tracing::field::Empty,
+            two_pass_declined = tracing::field::Empty,
+            topk_payload_rows_gathered = tracing::field::Empty,
+            unordered_limit_locked_groups = tracing::field::Empty
         );
         let source_span = tracing::info_span!(
             parent: &span,
@@ -3862,6 +3868,86 @@ fn collect_cacheable_vortex_leaves(
         });
         return true;
     }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
+    if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
+        let source = topk.phase1_vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(topk.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         let source = agg.vortex_source();
         if source
@@ -4007,6 +4093,77 @@ fn restore_cached_physical_plan(
                 );
                 restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
                 return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(agg) = any.downcast_ref::<fused::FusedTwoPassTopKExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(agg) = any.downcast_ref::<fused::FusedUnorderedLimitExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(topk) = any.downcast_ref::<fused::VortexTopKScanExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let rebound = topk.rebind_vortex_sources(|src| {
+                    let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                        src,
+                        storage,
+                        tenant,
+                        leaf.cache_writes,
+                    );
+                    restore_pre_pruned_metrics(
+                        bound.as_ref(),
+                        leaf.pruned_stats,
+                        leaf.pruned_bloom,
+                    );
+                    bound
+                });
+                return Ok(Transformed::yes(rebound));
             }
             if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
                 let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
@@ -5711,8 +5868,14 @@ fn is_single_batch_plan(plan: &dyn ExecutionPlan) -> bool {
     if let Some(agg) = any.downcast_ref::<datafusion::physical_plan::aggregates::AggregateExec>() {
         return agg.group_expr().is_empty();
     }
-    if any.is::<fused::FusedScalarAggregateExec>() {
+    if any.is::<fused::FusedScalarAggregateExec>()
+        || any.is::<fused::FusedTwoPassTopKExec>()
+        || any.is::<fused::FusedUnorderedLimitExec>()
+    {
         return true;
+    }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDistinctRidersExec>() {
+        return agg.is_scalar_aggregate();
     }
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         return agg.is_scalar_aggregate();

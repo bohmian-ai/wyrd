@@ -35,22 +35,19 @@ use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
 use datafusion::physical_plan::filter::FilterExec;
-use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use datafusion::physical_plan::{Distribution, ExecutionPlan, Partitioning};
 use datafusion::scalar::ScalarValue;
 use vortex_datafusion::VortexSource;
 
 use super::agg_state::{AggKind, AggregateOutputMode, ScatterSpec};
-use super::count_distinct::DistinctValKind;
 use super::dict_eval::ComputedColSpec;
 use super::having::extract_having_predicates;
 use super::key_layout::{KeyLayout, is_str_or_bin_type};
 use super::top_k::{TopKSortCol, TopKSpec};
-use super::{VortexAggregateExec, VortexAggregateSpec, VortexTopKScanExec};
+use super::{VortexAggregateExec, VortexAggregateSpec};
 
 /// Rewrites eligible Vortex-backed aggregation subtrees in `plan` into
 /// [`VortexAggregateExec`] (both local `Final` and distributed follower `Partial`).
@@ -105,40 +102,16 @@ fn rewrite_plan(
     }
 }
 
-/// Attempts to fuse a single physical plan root (`ProjectionExec`,
-/// `SortPreservingMergeExec`, `SortExec`, `GlobalLimitExec`, `LocalLimitExec`,
-/// `CoalescePartitionsExec(fetch=K)`, or `AggregateExec`).
+/// Attempts to fuse a single physical plan root (`SortExec`, `FilterExec`, or
+/// `AggregateExec`) for shapes not yet retired to `oracle/fused/`.
+///
+/// Ordered row Top-K (`VortexTopKScanExec`), `COUNT(DISTINCT)` with riders,
+/// restricted two-pass grouped Top-K, and unordered grouped `LIMIT` are owned
+/// exclusively by `oracle/fused/` (REQ-008: no selectable duplicates).
 fn try_fuse_node(
     node: &Arc<dyn ExecutionPlan>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    // 0a. ProjectionExec(simple Column projections) directly above
-    //     SortPreservingMergeExec(fetch = Some(K)) or SortExec(fetch = Some(K))
-    //     over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
-    //     for wide projections (`output_col_count > sort_col_count + 1`), fold
-    //     the output projection into VortexTopKScanExec so Phase 2 ONLY
-    //     materializes the projected output columns. Narrow projections stay on
-    //     DataFusion's vectorized `SortExec(fetch = K)`.
-    if !parent_requires_hash
-        && let Some(proj) = node.downcast_ref::<ProjectionExec>()
-        && let Some(out_col_indices) = extract_simple_column_projection(proj)
-        && let Some(top_k_scan) =
-            try_fuse_top_k_scan(proj.input(), Some((proj.schema(), out_col_indices)))
-    {
-        return Some(top_k_scan);
-    }
-
-    // 0b. SortPreservingMergeExec(fetch = Some(K)) over SortExec(fetch = Some(K2))
-    //     over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
-    //     replace the multi-partition Top-K sort + merge directly with one
-    //     2-phase late-materialization VortexTopKScanExec.
-    if !parent_requires_hash
-        && node.downcast_ref::<SortPreservingMergeExec>().is_some()
-        && let Some(top_k_scan) = try_fuse_top_k_scan(node, None)
-    {
-        return Some(top_k_scan);
-    }
-
     // 1. SortExec(fetch = Some(K)) over optional CoalescePartitionsExec / ProjectionExec
     //    and optional pushable HAVING FilterExec directly above AggregateExec.
     if let Some(sort) = node.downcast_ref::<SortExec>()
@@ -151,7 +124,7 @@ fn try_fuse_node(
         let agg_needs_hash = parent_requires_hash && !had_coalesce && sort.preserve_partitioning();
         if let Some(agg) = peeled.downcast_ref::<AggregateExec>()
             && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
-            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, None, agg_needs_hash)
+            && let Some(fused) = try_fuse_aggregate(agg, Some(spec), None, agg_needs_hash)
         {
             let child = rewrap_pass_through(fused, &wrappers)?;
             let new_sort = SortExec::new(sort.expr().clone(), child)
@@ -167,13 +140,8 @@ fn try_fuse_node(
             let inner_needs_hash = agg_needs_hash && !inner_had_coalesce;
             if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
                 && let Some(spec) = extract_top_k_spec_through_wrappers(sort, limit, &wrappers)
-                && let Some(fused) = try_fuse_aggregate(
-                    agg,
-                    Some(spec),
-                    None,
-                    Some(filter.predicate()),
-                    inner_needs_hash,
-                )
+                && let Some(fused) =
+                    try_fuse_aggregate(agg, Some(spec), Some(filter.predicate()), inner_needs_hash)
             {
                 let mut child = fused;
                 if inner_had_coalesce {
@@ -186,62 +154,9 @@ fn try_fuse_node(
                 return Some(Arc::new(new_sort));
             }
         }
-        // SortExec(fetch = K) over optional CoalescePartitionsExec over DataSourceExec(VortexSource):
-        // fuse into 2-phase late-materialization VortexTopKScanExec.
-        if !parent_requires_hash && let Some(top_k_scan) = try_fuse_top_k_scan(node, None) {
-            return Some(top_k_scan);
-        }
     }
 
-    // 2. Unordered GlobalLimitExec(skip = 0, fetch = Some(K)) over optional
-    //    CoalescePartitionsExec / LocalLimitExec / ProjectionExec above AggregateExec.
-    if let Some(glim) = node.downcast_ref::<GlobalLimitExec>()
-        && glim.skip() == 0
-        && let Some(limit) = glim.fetch()
-    {
-        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(glim.input(), limit);
-        if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), None, false)
-        {
-            let child = rewrap_limit_wrappers(fused, &wrappers)?;
-            return Some(Arc::new(GlobalLimitExec::new(child, 0, Some(limit))));
-        }
-    }
-
-    // 3. Unordered LocalLimitExec(fetch = K) over optional Coalesce/Projection above AggregateExec.
-    if let Some(llim) = node.downcast_ref::<LocalLimitExec>() {
-        let limit = llim.fetch();
-        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(llim.input(), limit);
-        let had_coalesce = wrappers
-            .iter()
-            .any(|w| matches!(w, LimitWrapper::Coalesce(_)));
-        let agg_needs_hash = parent_requires_hash && !had_coalesce;
-        if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) =
-                try_fuse_aggregate(agg, None, Some(eff_limit), None, agg_needs_hash)
-        {
-            let child = rewrap_limit_wrappers(fused, &wrappers)?;
-            return Some(Arc::new(LocalLimitExec::new(child, limit)));
-        }
-    }
-
-    // 3b. CoalescePartitionsExec(fetch = Some(K)) folded from GlobalLimitExec by LimitPushdown
-    //     (may sit above LocalLimitExec(fetch=K) and/or ProjectionExec above AggregateExec).
-    if let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>()
-        && let Some(limit) = coalesce.fetch()
-    {
-        let (agg_node, wrappers, eff_limit) = peel_limit_wrappers(coalesce.input(), limit);
-        if let Some(agg) = agg_node.downcast_ref::<AggregateExec>()
-            && let Some(fused) = try_fuse_aggregate(agg, None, Some(eff_limit), None, false)
-        {
-            let child = rewrap_limit_wrappers(fused, &wrappers)?;
-            return Some(Arc::new(
-                CoalescePartitionsExec::new(child).with_fetch(Some(limit)),
-            ));
-        }
-    }
-
-    // 3c. Standalone pushable HAVING FilterExec directly above AggregateExec.
+    // 2. Standalone pushable HAVING FilterExec directly above AggregateExec.
     if let Some(filter) = node.downcast_ref::<FilterExec>()
         && filter.projection().is_none()
     {
@@ -249,7 +164,7 @@ fn try_fuse_node(
         let inner_needs_hash = parent_requires_hash && !inner_had_coalesce;
         if let Some(agg) = inner_node.downcast_ref::<AggregateExec>()
             && let Some(fused) =
-                try_fuse_aggregate(agg, None, None, Some(filter.predicate()), inner_needs_hash)
+                try_fuse_aggregate(agg, None, Some(filter.predicate()), inner_needs_hash)
         {
             return if inner_had_coalesce {
                 Some(Arc::new(CoalescePartitionsExec::new(fused)))
@@ -259,122 +174,15 @@ fn try_fuse_node(
         }
     }
 
-    // 4. Standalone AggregateExec (Final, Single, 2-level SingleDistinctToGroupBy, or follower Partial).
-    //    If DataFusion's LimitPushdown pushed `fetch = Some(K)` directly onto `AggregateExec`,
-    //    honor it as an unordered `LIMIT K` semi-join + `LocalLimitExec(K)` cap.
-    if let Some(agg) = node.downcast_ref::<AggregateExec>() {
-        return try_fuse_aggregate(agg, None, agg.fetch(), None, parent_requires_hash);
+    // 3. Standalone AggregateExec (Final, Single, or follower Partial) without
+    //    `fetch` (unordered grouped LIMIT is owned by `oracle/fused/`).
+    if let Some(agg) = node.downcast_ref::<AggregateExec>()
+        && agg.fetch().is_none()
+    {
+        return try_fuse_aggregate(agg, None, None, parent_requires_hash);
     }
 
     None
-}
-
-/// Extracts simple column-index projections from `proj` when every projected
-/// expression is a direct [`Column`] reference.
-fn extract_simple_column_projection(proj: &ProjectionExec) -> Option<Vec<usize>> {
-    let mut indices = Vec::with_capacity(proj.expr().len());
-    for proj_expr in proj.expr() {
-        let col = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        indices.push(col.index());
-    }
-    (!indices.is_empty()).then_some(indices)
-}
-
-/// Attempts to fuse `SortPreservingMergeExec(fetch=K) -> [ProjectionExec] -> SortExec`
-/// or `SortExec(fetch=K)` over optional `CoalescePartitionsExec` over
-/// `DataSourceExec(VortexSource)` into [`VortexTopKScanExec`], optionally
-/// folding an outer simple-column `ProjectionExec` into Phase 2.
-///
-/// Only fuses wide projections (`output_col_count > sort_col_count + 1`) where
-/// skipping non-sort payload columns in Phase 1 outweighs `row_index()` + Phase 2
-/// overhead; narrow projections stay on DataFusion's vectorized `SortExec(fetch=K)`.
-fn try_fuse_top_k_scan(
-    node: &Arc<dyn ExecutionPlan>,
-    output_projection: Option<(SchemaRef, Vec<usize>)>,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    let (sort_exprs, limit, scan_input, scan_schema, composed_projection) = if let Some(spm) =
-        node.downcast_ref::<SortPreservingMergeExec>()
-    {
-        let spm_limit = spm.fetch()?;
-        let (spm_child, inner_proj_map) =
-            if let Some(inner_proj) = spm.input().downcast_ref::<ProjectionExec>() {
-                let map = extract_simple_column_projection(inner_proj)?;
-                (inner_proj.input(), Some(map))
-            } else {
-                (spm.input(), None)
-            };
-        let sort = spm_child.downcast_ref::<SortExec>()?;
-        if sort.fetch().is_some_and(|l| l < spm_limit) || spm.expr().len() != sort.expr().len() {
-            return None;
-        }
-        for (spm_se, sort_se) in spm.expr().iter().zip(sort.expr().iter()) {
-            if spm_se.options != sort_se.options {
-                return None;
-            }
-            let spm_col = (spm_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let sort_col = (sort_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let mapped_idx = match &inner_proj_map {
-                Some(map) => *map.get(spm_col.index())?,
-                None => spm_col.index(),
-            };
-            if mapped_idx != sort_col.index() {
-                return None;
-            }
-        }
-        let composed = match (output_projection, inner_proj_map) {
-            (Some((out_schema, outer_map)), Some(inner_map)) => {
-                let mut composed_indices = Vec::with_capacity(outer_map.len());
-                for idx in outer_map {
-                    composed_indices.push(*inner_map.get(idx)?);
-                }
-                Some((out_schema, composed_indices))
-            }
-            (Some((out_schema, outer_map)), None) => Some((out_schema, outer_map)),
-            (None, Some(inner_map)) => Some((spm.schema(), inner_map)),
-            (None, None) => None,
-        };
-        (
-            sort.expr().clone(),
-            spm_limit,
-            sort.input(),
-            sort.schema(),
-            composed,
-        )
-    } else {
-        let sort = node.downcast_ref::<SortExec>()?;
-        let limit = sort.fetch()?;
-        (
-            sort.expr().clone(),
-            limit,
-            sort.input(),
-            sort.schema(),
-            output_projection,
-        )
-    };
-
-    // Two-phase late materialization only wins when the output carries wide
-    // non-sort payload columns (`output_col_count > sort_col_count + 1`);
-    // narrow 1- or 2-column queries stay on DataFusion's vectorized `SortExec(fetch=K)`.
-    let output_col_count = composed_projection
-        .as_ref()
-        .map_or_else(|| scan_schema.fields().len(), |(s, _)| s.fields().len());
-    if output_col_count <= sort_exprs.len() + 1 {
-        return None;
-    }
-
-    let (scan_node, _) = peel_optional_coalesce(scan_input);
-    let ds = scan_node.downcast_ref::<DataSourceExec>()?;
-    let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
-    let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
-    let top_k_scan = VortexTopKScanExec::try_new(
-        sort_exprs,
-        limit,
-        fsc.clone(),
-        vs.clone(),
-        scan_schema,
-        composed_projection,
-    )?;
-    Some(Arc::new(top_k_scan))
 }
 
 /// Pass-through wrappers allowed between `SortExec(fetch=K)` and `AggregateExec`
@@ -425,60 +233,6 @@ fn rewrap_pass_through(
         child = match w {
             PassThroughWrapper::Coalesce => Arc::new(CoalescePartitionsExec::new(child)),
             PassThroughWrapper::Projection(p) => {
-                Arc::new(ProjectionExec::try_new(p.expr().to_vec(), child).ok()?)
-            }
-        };
-    }
-    Some(child)
-}
-
-/// Wrappers allowed between an unordered `LIMIT K` operator and `AggregateExec`.
-enum LimitWrapper<'a> {
-    Coalesce(Option<usize>),
-    LocalLimit(usize),
-    Projection(&'a ProjectionExec),
-}
-
-/// Peels `CoalescePartitionsExec`, `LocalLimitExec`, and `ProjectionExec` below
-/// an unordered `LIMIT` operator (never crossing `SortExec` or `FilterExec`),
-/// tracking the tightest `fetch` bound.
-fn peel_limit_wrappers(
-    mut plan: &Arc<dyn ExecutionPlan>,
-    mut limit: usize,
-) -> (&Arc<dyn ExecutionPlan>, Vec<LimitWrapper<'_>>, usize) {
-    let mut wrappers = Vec::new();
-    loop {
-        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>() {
-            if let Some(f) = c.fetch() {
-                limit = limit.min(f);
-            }
-            wrappers.push(LimitWrapper::Coalesce(c.fetch()));
-            plan = c.input();
-        } else if let Some(l) = plan.downcast_ref::<LocalLimitExec>() {
-            limit = limit.min(l.fetch());
-            wrappers.push(LimitWrapper::LocalLimit(l.fetch()));
-            plan = l.input();
-        } else if let Some(p) = plan.downcast_ref::<ProjectionExec>() {
-            wrappers.push(LimitWrapper::Projection(p));
-            plan = p.input();
-        } else {
-            return (plan, wrappers, limit);
-        }
-    }
-}
-
-/// Re-wraps `child` with the peeled unordered-limit wrappers in reverse order.
-fn rewrap_limit_wrappers(
-    mut child: Arc<dyn ExecutionPlan>,
-    wrappers: &[LimitWrapper<'_>],
-) -> Option<Arc<dyn ExecutionPlan>> {
-    for w in wrappers.iter().rev() {
-        child = match w {
-            LimitWrapper::Coalesce(f) => {
-                Arc::new(CoalescePartitionsExec::new(child).with_fetch(*f))
-            }
-            LimitWrapper::LocalLimit(k) => Arc::new(LocalLimitExec::new(child, *k)),
-            LimitWrapper::Projection(p) => {
                 Arc::new(ProjectionExec::try_new(p.expr().to_vec(), child).ok()?)
             }
         };
@@ -938,45 +692,21 @@ fn resolve_agg_col_ref(agg: &mut AggKind, col_ref: Option<ColRef>, builder: &Col
     }
 }
 
-/// Matches a 1-phase or 2-phase `AggregateExec` (or 2-level `SingleDistinctToGroupBy`
-/// or standalone follower `Partial`) over a Vortex leaf.
+/// Matches a 1-phase or 2-phase non-distinct `AggregateExec` (or standalone
+/// follower `Partial`) over a Vortex leaf.
 fn try_fuse_aggregate(
     outer: &AggregateExec,
     top_k: Option<TopKSpec>,
-    unordered_limit: Option<usize>,
     having_expr: Option<&Arc<dyn PhysicalExpr>>,
     parent_requires_hash: bool,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    let allow_outer_fetch = top_k.is_none() && having_expr.is_none();
-    if has_unsupported_agg_clauses(outer, allow_outer_fetch) {
+    if has_unsupported_agg_clauses(outer, false) {
         return None;
     }
-    let outer_fetch = outer.fetch();
-    let merged_limit = match (unordered_limit, outer_fetch) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
     // Preserve DataFusion Hash partitioning contract when an upstream operator
     // (such as HashJoinExec) relies on HashPartitioned output from this aggregate.
     if parent_requires_hash && matches!(outer.properties().partitioning, Partitioning::Hash(_, _)) {
         return None;
-    }
-
-    // Check for 2-level nested `SingleDistinctToGroupBy` first.
-    if outer_fetch.is_none()
-        && matches!(
-            outer.mode(),
-            AggregateMode::Final
-                | AggregateMode::FinalPartitioned
-                | AggregateMode::Single
-                | AggregateMode::SinglePartitioned
-        )
-        && let Some(fused) =
-            try_fuse_single_distinct_to_group_by(outer, top_k.clone(), merged_limit, having_expr)
-    {
-        return Some(fused);
     }
 
     // Determine output mode and locate the bottom AggregateExec (Partial or Single).
@@ -995,8 +725,8 @@ fn try_fuse_aggregate(
             (AggregateOutputMode::Final, outer)
         }
         AggregateMode::Partial => {
-            // Distributed follower Partial mode: no TopK, HAVING, or unordered_limit pushdown.
-            if top_k.is_some() || merged_limit.is_some() || having_expr.is_some() {
+            // Distributed follower Partial mode: no TopK or HAVING pushdown.
+            if top_k.is_some() || having_expr.is_some() {
                 return None;
             }
             (AggregateOutputMode::Partial, outer)
@@ -1004,10 +734,10 @@ fn try_fuse_aggregate(
         AggregateMode::PartialReduce => return None,
     };
 
-    // Zero-group-key non-distinct scalar aggregates are owned exclusively by
-    // `oracle::fused::FusedScalarAggregateExec` (no selectable duplicate).
+    // Zero-group-key scalar aggregates and all COUNT(DISTINCT) aggregates are
+    // owned exclusively by `oracle/fused/` (no selectable duplicates per REQ-008).
     if bottom_agg.group_expr().expr().is_empty()
-        && !bottom_agg.aggr_expr().iter().any(|a| a.is_distinct())
+        || bottom_agg.aggr_expr().iter().any(|a| a.is_distinct())
     {
         return None;
     }
@@ -1086,206 +816,6 @@ fn try_fuse_aggregate(
     };
     let mut layout = KeyLayout::choose(&key_cols);
     let effective_top_k = sanitize_top_k(&layout, top_k);
-    let has_distinct = aggs.iter().any(AggKind::is_count_distinct);
-    let effective_limit = match merged_limit {
-        Some(k)
-            if !matches!(layout, KeyLayout::Empty | KeyLayout::RowBytes(_))
-                && !has_distinct
-                && having.is_empty() =>
-        {
-            Some(k)
-        }
-        _ => None,
-    };
-    // If `outer` itself carried `fetch = Some(k)`, we must preserve that row cap.
-    if outer_fetch.is_some() && effective_limit.is_none() {
-        return None;
-    }
-
-    let output_partitions = match layout {
-        KeyLayout::Empty => 1,
-        _ if effective_limit.is_some() => 1,
-        _ => outer.properties().partitioning.partition_count().max(1),
-    };
-
-    let scatter_spec = if effective_limit.is_none() {
-        ScatterSpec::build_with_inline(&aggs, &agg_bounds, &key_cols, &mut layout)
-    } else {
-        ScatterSpec::build(&aggs)
-    };
-    let exec: Arc<dyn ExecutionPlan> =
-        Arc::new(VortexAggregateExec::from_spec(VortexAggregateSpec {
-            file_scan_config: leaf.file_scan_config,
-            vortex_source: leaf.vortex_source,
-            needed_scan_cols: builder.needed_scan_cols,
-            computed_cols: builder.computed_cols,
-            layout,
-            aggs,
-            scatter_spec,
-            output_mode,
-            having,
-            top_k: effective_top_k,
-            unordered_limit: effective_limit,
-            output_partitions,
-            output_schema: outer.schema(),
-        }));
-    if let Some(k) = outer_fetch {
-        Some(Arc::new(LocalLimitExec::new(exec, k)))
-    } else {
-        Some(exec)
-    }
-}
-
-/// Matches DataFusion's 2-level `SingleDistinctToGroupBy` plan shape:
-/// `OuterAgg(Final/Single, GROUP BY g..., COUNT(d))` over
-/// `InnerAgg(Final/Single/Partial, GROUP BY g..., d, aggs=[])` over `VortexSource`.
-fn try_fuse_single_distinct_to_group_by(
-    outer: &AggregateExec,
-    top_k: Option<TopKSpec>,
-    unordered_limit: Option<usize>,
-    having_expr: Option<&Arc<dyn PhysicalExpr>>,
-) -> Option<Arc<dyn ExecutionPlan>> {
-    // Locate the bottom of the outer aggregate stage.
-    let outer_bottom = match outer.mode() {
-        AggregateMode::Final | AggregateMode::FinalPartitioned => {
-            let child = peel_exchange(outer.input());
-            let partial = child.downcast_ref::<AggregateExec>()?;
-            if *partial.mode() != AggregateMode::Partial
-                || has_unsupported_agg_clauses(partial, false)
-            {
-                return None;
-            }
-            partial
-        }
-        AggregateMode::Single | AggregateMode::SinglePartitioned => outer,
-        _ => return None,
-    };
-
-    // Directly below `outer_bottom` must be the inner grouping AggregateExec.
-    let inner_top = peel_exchange(outer_bottom.input()).downcast_ref::<AggregateExec>()?;
-    if has_unsupported_agg_clauses(inner_top, false) {
-        return None;
-    }
-    let inner_bottom = match inner_top.mode() {
-        AggregateMode::Final | AggregateMode::FinalPartitioned => {
-            let c = peel_exchange(inner_top.input());
-            let p = c.downcast_ref::<AggregateExec>()?;
-            if *p.mode() != AggregateMode::Partial || has_unsupported_agg_clauses(p, false) {
-                return None;
-            }
-            p
-        }
-        AggregateMode::Single | AggregateMode::SinglePartitioned => inner_top,
-        _ => return None,
-    };
-
-    let outer_group_len = outer_bottom.group_expr().expr().len();
-    let inner_group_len = inner_bottom.group_expr().expr().len();
-    if inner_group_len != outer_group_len + 1 || outer_bottom.aggr_expr().is_empty() {
-        return None;
-    }
-
-    // Verify outer group columns reference inner group columns `0..outer_group_len` in order.
-    for (i, (expr, _)) in outer_bottom.group_expr().expr().iter().enumerate() {
-        let c = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        if c.index() != i {
-            return None;
-        }
-    }
-
-    let leaf = match_vortex_leaf(inner_bottom.input())?;
-    let mut builder = ColBuilder::new();
-
-    // Map outer group keys through inner_bottom.group_expr().
-    let mut pending_keys: Vec<(ColRef, FieldRef)> = Vec::with_capacity(outer_group_len);
-    for (i, (expr, name)) in inner_bottom.group_expr().expr()[..outer_group_len]
-        .iter()
-        .enumerate()
-    {
-        let out_name = &outer_bottom.group_expr().expr()[i].1;
-        let effective_name = if out_name.is_empty() {
-            name.as_str()
-        } else {
-            out_name.as_str()
-        };
-        let (col_ref, field) = builder.intern_expr(expr, &leaf, Some(effective_name))?;
-        pending_keys.push((col_ref, field));
-    }
-
-    // Map the distinct column (last inner group key).
-    let (distinct_expr, _) = &inner_bottom.group_expr().expr()[outer_group_len];
-    let (distinct_col_ref, distinct_field) = builder.intern_expr(distinct_expr, &leaf, None)?;
-    let distinct_type = distinct_field.data_type().clone();
-    DistinctValKind::from_data_type(&distinct_type)?;
-
-    // Match each outer aggregate: either `count(inner_group[outer_group_len])` -> CountDistinct,
-    // or a side aggregate referencing one of `inner_bottom.aggr_expr()`.
-    let mut pending_aggs: Vec<(AggKind, Option<ColRef>)> =
-        Vec::with_capacity(outer_bottom.aggr_expr().len());
-    let mut saw_distinct = false;
-    for outer_aggr in outer_bottom.aggr_expr() {
-        if outer_aggr.is_distinct() || !outer_aggr.order_bys().is_empty() {
-            return None;
-        }
-        let exprs = outer_aggr.expressions();
-        let arg = exprs.first()?;
-        let col = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-        if outer_aggr.fun().name() == "count" && col.index() == outer_group_len {
-            saw_distinct = true;
-            pending_aggs.push((
-                AggKind::CountDistinct {
-                    proj_col: 0,
-                    input_type: distinct_type.clone(),
-                },
-                Some(distinct_col_ref),
-            ));
-        } else if col.index() >= inner_group_len {
-            let inner_agg_idx = col.index() - inner_group_len;
-            let inner_aggr = inner_bottom.aggr_expr().get(inner_agg_idx)?;
-            let (kind, col_ref) =
-                match_aggr_expr(inner_aggr, &leaf, &mut builder, AggregateOutputMode::Final)?;
-            match (outer_aggr.fun().name(), &kind) {
-                ("sum", AggKind::Sum { .. } | AggKind::CountStar | AggKind::Count { .. })
-                | ("min", AggKind::Min { .. } | AggKind::MinBytes { .. })
-                | ("max", AggKind::Max { .. } | AggKind::MaxBytes { .. }) => {
-                    pending_aggs.push((kind, col_ref));
-                }
-                _ => return None,
-            }
-        } else {
-            return None;
-        }
-    }
-    if !saw_distinct {
-        return None;
-    }
-    let key_cols: Vec<(usize, FieldRef)> = pending_keys
-        .into_iter()
-        .map(|(cr, f)| (builder.resolve(cr), f))
-        .collect();
-    let mut aggs = Vec::with_capacity(pending_aggs.len());
-    let mut agg_bounds = Vec::with_capacity(pending_aggs.len());
-    for (mut kind, col_ref) in pending_aggs {
-        let bounds = match col_ref {
-            Some(ColRef::Scan(p)) => scan_col_exact_i64_bounds(
-                &leaf.file_scan_config,
-                &leaf.raw_schema,
-                leaf.scan_stats.as_deref(),
-                builder.needed_scan_cols[p],
-            ),
-            _ => None,
-        };
-        resolve_agg_col_ref(&mut kind, col_ref, &builder);
-        aggs.push(kind);
-        agg_bounds.push(bounds);
-    }
-    let having = match having_expr {
-        Some(pred) => extract_having_predicates(pred, key_cols.len(), &aggs)?,
-        None => Vec::new(),
-    };
-    let mut layout = KeyLayout::choose(&key_cols);
-    let effective_top_k = sanitize_top_k(&layout, top_k);
-    let _ = unordered_limit;
 
     let output_partitions = match layout {
         KeyLayout::Empty => 1,
@@ -1302,7 +832,7 @@ fn try_fuse_single_distinct_to_group_by(
             layout,
             aggs,
             scatter_spec,
-            output_mode: AggregateOutputMode::Final,
+            output_mode,
             having,
             top_k: effective_top_k,
             unordered_limit: None,
@@ -1318,29 +848,13 @@ fn match_aggr_expr(
     aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
     leaf: &MatchedLeaf,
     builder: &mut ColBuilder,
-    mode: AggregateOutputMode,
+    _mode: AggregateOutputMode,
 ) -> Option<(AggKind, Option<ColRef>)> {
-    if !aggr.order_bys().is_empty() {
+    if !aggr.order_bys().is_empty() || aggr.is_distinct() {
         return None;
     }
     let name = aggr.fun().name();
     let args = aggr.expressions();
-
-    if aggr.is_distinct() {
-        if mode == AggregateOutputMode::Partial || name != "count" || args.len() != 1 {
-            return None;
-        }
-        let (col_ref, field) = builder.intern_expr(&args[0], leaf, None)?;
-        let dt = field.data_type().clone();
-        DistinctValKind::from_data_type(&dt)?;
-        return Some((
-            AggKind::CountDistinct {
-                proj_col: 0,
-                input_type: dt,
-            },
-            Some(col_ref),
-        ));
-    }
 
     match name {
         "count" => {

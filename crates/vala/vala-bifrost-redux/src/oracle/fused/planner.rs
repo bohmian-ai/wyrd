@@ -1,46 +1,75 @@
 //! Top-down physical plan matcher for `oracle/fused/`.
 //!
-//! [`fuse_vortex_plans`] fuses eligible zero-group-key scalar
-//! `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` aggregates over Vortex scans into
-//! [`FusedScalarAggregateExec`] (across `Single`, `Partial`, and `Final`
-//! modes), then delegates unreplaced shapes (grouped, dictionary, distinct,
-//! Top-K, and unordered limit) to `oracle::vortex_engine::planner::fuse_vortex_plans`
-//! until Journeys 3.3–3.6 retire them.
+//! [`fuse_vortex_plans`] fuses eligible Vortex-backed physical subtrees into
+//! `oracle/fused/` operators across Journeys 3.2–3.6:
+//! - Journey 3.2: zero-group-key scalar `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` into
+//!   [`FusedScalarAggregateExec`].
+//! - Journey 3.3: single-column string / dictionary-derived grouped aggregates
+//!   into [`FusedDictGroupExec`].
+//! - Journey 3.4: exact `COUNT(DISTINCT)` with ordinary aggregate riders into
+//!   [`FusedDistinctRidersExec`] (both single-stage `is_distinct()` and
+//!   DataFusion's 2-stage `SingleDistinctToGroupBy` lowering).
+//! - Journey 3.5: restricted two-pass grouped Top-K (`ORDER BY COUNT(*) DESC
+//!   [, scalar ASC|DESC] LIMIT K [OFFSET O]`) into [`FusedTwoPassTopKExec`],
+//!   or [`TwoPassDeclinedMarkerExec`] when declined under work diagnostics.
+//! - Journey 3.6: ordered row Top-K with late payload gather into
+//!   [`VortexTopKScanExec`] and unordered grouped `LIMIT K` into
+//!   [`FusedUnorderedLimitExec`].
+//!
+//! Any remaining unreplaced shapes delegate to
+//! `oracle::vortex_engine::planner::fuse_vortex_plans`.
 
 use std::any::Any;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, FieldRef, SchemaRef};
 use datafusion::common::tree_node::{Transformed, TreeNode as _, TreeNodeRecursion};
+use datafusion::config::ConfigOptions;
 use datafusion::datasource::physical_plan::FileScanConfig;
-use datafusion::datasource::source::DataSourceExec;
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::datasource::source::{DataSource as _, DataSourceExec};
 use datafusion::physical_expr::expressions::{CastExpr, Column, Literal};
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr};
 use datafusion::physical_expr_common::physical_expr::is_volatile;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::aggregates::{AggregateExec, AggregateMode};
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::execution_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::PushedDown;
+use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
 use vortex_datafusion::VortexSource;
 
+use super::admission::{
+    DomainCoverage, ExpressionFallibility, HavingClause, PrimaryOrderKind, ScalarKeyMembership,
+    SecondaryScalarOrder, TwoPassAdmissionSpec, TwoPassEligibilityInput,
+};
 use super::aggregate_exec::FusedScalarAggregateExec;
 use super::dictionary::countwalk::DictGroupAggKind;
+use super::distinct::{DistinctColSpec, DistinctValKind, FusedDistinctSpec, RiderColSpec};
+use super::distinct_exec::{FusedDistinctRidersExec, FusedDistinctRidersSpec};
 use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
 use super::keys::is_supported_group_key_type;
+use super::merge::RiderKind;
 use super::spec::{AggregateOutputMode, FusedScalarSpec, ScalarAggKind};
+use super::top_k_scan::VortexTopKScanExec;
+use super::two_pass_exec::{
+    FusedTwoPassTopKExec, FusedTwoPassTopKSpec, TwoPassDeclinedMarkerExec, TwoPassOutputCol,
+    is_supported_two_pass_key_type,
+};
+use super::unordered_limit_exec::{FusedUnorderedLimitExec, FusedUnorderedLimitSpec};
+use super::work_diagnostics_enabled;
 
-/// Rewrites eligible Vortex-backed physical subtrees in `plan`.
-///
-/// Zero-group-key scalar `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` subtrees are fused
-/// into [`FusedScalarAggregateExec`]. Any remaining unreplaced shapes (grouped,
-/// dictionary, `COUNT(DISTINCT)`, Top-K, unordered limit) are delegated to
-/// `oracle::vortex_engine::planner::fuse_vortex_plans`.
+/// Rewrites eligible Vortex-backed physical subtrees in `plan` into
+/// `oracle/fused/` operators across Journeys 3.2–3.6, delegating any remaining
+/// unreplaced shapes to `oracle::vortex_engine::planner::fuse_vortex_plans`.
 #[must_use]
 pub(crate) fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    let scalar_fused = rewrite_scalar_plans(plan, false);
-    crate::oracle::vortex_engine::planner::fuse_vortex_plans(scalar_fused)
+    let fused = rewrite_fused_plans(plan, false);
+    crate::oracle::vortex_engine::planner::fuse_vortex_plans(fused)
 }
 
 /// Rewrites eligible Vortex-backed physical subtrees on a distributed Oracle
@@ -49,25 +78,45 @@ pub(crate) fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn Executi
 /// serialized stage plan.
 #[must_use]
 pub(crate) fn fuse_worker_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    rewrite_scalar_plans(plan, true)
+    rewrite_fused_plans(plan, true)
 }
 
-/// Recursively walks `node` top-down, replacing every eligible zero-group-key
-/// scalar `AggregateExec` subtree with [`FusedScalarAggregateExec`] and every
-/// eligible single-column string / dictionary-derived grouped `AggregateExec`
-/// subtree with [`FusedDictGroupExec`].
-fn rewrite_scalar_plans(
+/// Recursively walks `node` top-down, replacing every eligible Vortex-backed
+/// subtree with its `oracle/fused/` operator.
+fn rewrite_fused_plans(
     node: Arc<dyn ExecutionPlan>,
     preserve_metric_topology: bool,
 ) -> Arc<dyn ExecutionPlan> {
+    if !preserve_metric_topology {
+        // Journey 3.5: restricted two-pass grouped Top-K (or explicit decline marker).
+        if let Some(rewritten) = try_fuse_two_pass_top_k(&node) {
+            return rewritten;
+        }
+        // Journey 3.6a: ordered row Top-K with late payload gather.
+        if let Some(rewritten) = try_fuse_ordered_top_k_scan(&node) {
+            return rewritten;
+        }
+        // Journey 3.6b: unordered grouped LIMIT K completion.
+        if let Some(rewritten) = try_fuse_unordered_grouped_limit(&node) {
+            return rewritten;
+        }
+    }
+
     if let Some(agg) = node.downcast_ref::<AggregateExec>() {
+        // Journey 3.2: zero-group-key scalar aggregates.
         if let Some(fused) = try_fuse_scalar_aggregate(agg, preserve_metric_topology) {
             return fused;
         }
+        // Journey 3.3: single-column string / dictionary-derived grouped aggregates.
         if let Some(fused) = try_fuse_dict_group_aggregate(agg, preserve_metric_topology) {
             return fused;
         }
+        // Journey 3.4: exact COUNT(DISTINCT) with ordinary aggregate riders.
+        if let Some(fused) = try_fuse_distinct_riders_aggregate(agg, preserve_metric_topology) {
+            return fused;
+        }
     }
+
     let children = node.children();
     if children.is_empty() {
         return node;
@@ -75,7 +124,7 @@ fn rewrite_scalar_plans(
     let mut changed = false;
     let mut new_children = Vec::with_capacity(children.len());
     for child in children {
-        let rewritten = rewrite_scalar_plans(Arc::clone(child), preserve_metric_topology);
+        let rewritten = rewrite_fused_plans(Arc::clone(child), preserve_metric_topology);
         if !Arc::ptr_eq(&rewritten, child) {
             changed = true;
         }
@@ -93,11 +142,14 @@ fn rewrite_scalar_plans(
     }
 }
 
-/// Peels pass-through `CoalescePartitionsExec` and `RepartitionExec` exchange
-/// nodes between `Final`/`Partial` aggregate stages or above a Vortex leaf.
+/// Peels pass-through `CoalescePartitionsExec` (without fetch) and
+/// `RepartitionExec` exchange nodes between `Final`/`Partial` aggregate stages
+/// or above a Vortex leaf.
 fn peel_exchange(mut plan: &Arc<dyn ExecutionPlan>) -> &Arc<dyn ExecutionPlan> {
     loop {
-        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>() {
+        if let Some(c) = plan.downcast_ref::<CoalescePartitionsExec>()
+            && c.fetch().is_none()
+        {
             plan = c.input();
         } else if let Some(r) = plan.downcast_ref::<RepartitionExec>() {
             plan = r.input();
@@ -134,8 +186,8 @@ enum LeafCol {
     Expr(Arc<dyn PhysicalExpr>),
 }
 
-/// Matched `DataSourceExec(VortexSource)` leaf with optional `ProjectionExec`
-/// chain composed onto the raw scan schema.
+/// Matched `DataSourceExec(VortexSource)` leaf with optional `ProjectionExec`,
+/// `FilterExec`, and exchange layers composed onto the raw scan schema.
 struct MatchedLeaf {
     file_scan_config: FileScanConfig,
     vortex_source: Arc<VortexSource>,
@@ -174,7 +226,7 @@ fn compose_expr_onto_raw(
 }
 
 /// Matches a `DataSourceExec(VortexSource)` leaf beneath optional
-/// `ProjectionExec` and exchange layers.
+/// `ProjectionExec`, pushable `FilterExec`, and exchange layers.
 fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
     let plan = peel_exchange(plan);
     if let Some(proj) = plan.downcast_ref::<ProjectionExec>() {
@@ -195,6 +247,40 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
             cols,
         });
     }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let inner = match_vortex_leaf(filter.input())?;
+        let composed_pred = compose_expr_onto_raw(filter.predicate(), &inner)?;
+        let prop = inner
+            .file_scan_config
+            .try_pushdown_filters(vec![composed_pred], &ConfigOptions::default())
+            .ok()?;
+        if !prop.filters.iter().all(|p| matches!(p, PushedDown::Yes)) {
+            return None;
+        }
+        let updated_ds = prop.updated_node?;
+        let updated_fsc = updated_ds.downcast_ref::<FileScanConfig>()?.clone();
+        let updated_vs = Arc::new(
+            updated_fsc
+                .file_source()
+                .downcast_ref::<VortexSource>()?
+                .clone(),
+        );
+        let cols = if let Some(proj_indices) = filter.projection() {
+            let mut out = Vec::with_capacity(proj_indices.len());
+            for &idx in proj_indices.iter() {
+                out.push(inner.cols.get(idx)?.clone());
+            }
+            out
+        } else {
+            inner.cols
+        };
+        return Some(MatchedLeaf {
+            file_scan_config: updated_fsc,
+            vortex_source: updated_vs,
+            raw_schema: inner.raw_schema,
+            cols,
+        });
+    }
     let ds = plan.downcast_ref::<DataSourceExec>()?;
     let fsc = ds.data_source().downcast_ref::<FileScanConfig>()?;
     let vs = fsc.file_source().downcast_ref::<VortexSource>()?;
@@ -206,6 +292,32 @@ fn match_vortex_leaf(plan: &Arc<dyn ExecutionPlan>) -> Option<MatchedLeaf> {
         raw_schema: schema,
         cols,
     })
+}
+
+/// Extracts simple column-index projections from `proj` when every projected
+/// expression is a direct [`Column`] reference.
+fn extract_simple_column_projection(proj: &ProjectionExec) -> Option<Vec<usize>> {
+    let mut indices = Vec::with_capacity(proj.expr().len());
+    for proj_expr in proj.expr() {
+        let col = (proj_expr.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        indices.push(col.index());
+    }
+    (!indices.is_empty()).then_some(indices)
+}
+
+/// Composes an outer simple column map `outer_map` through an optional inner
+/// map `inner_map`.
+fn compose_col_maps(outer_map: &[usize], inner_map: Option<&[usize]>) -> Option<Vec<usize>> {
+    match inner_map {
+        Some(inner) => {
+            let mut out = Vec::with_capacity(outer_map.len());
+            for &idx in outer_map {
+                out.push(*inner.get(idx)?);
+            }
+            Some(out)
+        }
+        None => Some(outer_map.to_vec()),
+    }
 }
 
 /// Attempts to fuse a zero-group-key scalar `AggregateExec` (`Single`,
@@ -439,6 +551,1090 @@ fn try_fuse_dict_group_aggregate(
         exec
     };
     Some(Arc::new(exec))
+}
+
+// ---------------------------------------------------------------------------
+// Journey 3.4: Exact COUNT(DISTINCT) with ordinary aggregate riders
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `agg` carries clauses unsupported by
+/// [`FusedDistinctRidersExec`] (`FILTER`, `LIMIT`/`fetch`, `GROUPING SETS`,
+/// `> 1` group column, or `ORDER BY` inside aggregates).
+fn has_unsupported_distinct_clauses(agg: &AggregateExec) -> bool {
+    agg.fetch().is_some()
+        || agg.group_expr().expr().len() > 1
+        || agg.group_expr().groups().len() > 1
+        || agg.filter_expr().iter().any(Option::is_some)
+        || agg.aggr_expr().iter().any(|a| !a.order_bys().is_empty())
+}
+
+/// Returns `true` when `dt` is a supported group key type for
+/// [`FusedDistinctRidersExec`].
+fn is_supported_distinct_group_key_type(dt: &DataType) -> bool {
+    let logical = match dt {
+        DataType::Dictionary(_, val_dt) => val_dt.as_ref(),
+        other => other,
+    };
+    matches!(
+        logical,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt64
+    )
+}
+
+/// Matches a single non-distinct aggregate expression into a [`RiderColSpec`].
+fn match_distinct_rider_aggr(
+    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+    leaf: &MatchedLeaf,
+) -> Option<RiderColSpec> {
+    if aggr.is_distinct() || !aggr.order_bys().is_empty() {
+        return None;
+    }
+    let name = aggr.fun().name();
+    let args = aggr.expressions();
+    match name {
+        "count" => {
+            if args.is_empty() {
+                return Some(RiderColSpec {
+                    col_idx: None,
+                    kind: RiderKind::CountStar,
+                });
+            }
+            if args.len() == 1 {
+                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
+                    return (!lit.value().is_null()).then_some(RiderColSpec {
+                        col_idx: None,
+                        kind: RiderKind::CountStar,
+                    });
+                }
+                let composed = compose_expr_onto_raw(&args[0], leaf)?;
+                let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+                return Some(RiderColSpec {
+                    col_idx: Some(col.index()),
+                    kind: RiderKind::Count { input_type: dt },
+                });
+            }
+            None
+        }
+        "sum" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let output_type = aggr.field().data_type().clone();
+            if !matches!(
+                output_type,
+                DataType::Int64 | DataType::UInt64 | DataType::Float64
+            ) {
+                return None;
+            }
+            let composed = compose_expr_onto_raw(&args[0], leaf)?;
+            let unwrapped = unwrap_lossless_numeric_expr(&composed, &leaf.raw_schema, &output_type);
+            let col = (unwrapped.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let input_type = leaf.raw_schema.field(col.index()).data_type().clone();
+            if !is_numeric_agg_input(&input_type) {
+                return None;
+            }
+            Some(RiderColSpec {
+                col_idx: Some(col.index()),
+                kind: RiderKind::Sum {
+                    input_type,
+                    output_type,
+                },
+            })
+        }
+        "avg" => {
+            if args.len() != 1 || *aggr.field().data_type() != DataType::Float64 {
+                return None;
+            }
+            let composed = compose_expr_onto_raw(&args[0], leaf)?;
+            let unwrapped =
+                unwrap_lossless_numeric_expr(&composed, &leaf.raw_schema, &DataType::Float64);
+            let col = (unwrapped.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let input_type = leaf.raw_schema.field(col.index()).data_type().clone();
+            if !is_numeric_agg_input(&input_type) {
+                return None;
+            }
+            Some(RiderColSpec {
+                col_idx: Some(col.index()),
+                kind: RiderKind::Avg { input_type },
+            })
+        }
+        "min" | "max" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let composed = compose_expr_onto_raw(&args[0], leaf)?;
+            let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+            if !is_minmax_numeric_type(&dt) {
+                return None;
+            }
+            let kind = if name == "min" {
+                RiderKind::Min { data_type: dt }
+            } else {
+                RiderKind::Max { data_type: dt }
+            };
+            Some(RiderColSpec {
+                col_idx: Some(col.index()),
+                kind,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Builds and validates [`FusedDistinctRidersExec`] from matched distincts,
+/// riders, and their original aggregate output positions.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal planner helper constructing FusedDistinctRidersExec from matched components"
+)]
+fn build_fused_distinct_exec(
+    leaf: MatchedLeaf,
+    group_col: Option<(usize, DataType)>,
+    distincts: Vec<DistinctColSpec>,
+    riders: Vec<RiderColSpec>,
+    aggr_slots: &[(bool, usize)],
+    output_mode: AggregateOutputMode,
+    out_schema: SchemaRef,
+    metric_topology_child: Option<Arc<dyn ExecutionPlan>>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if distincts.is_empty() {
+        return None;
+    }
+
+    // Compute exact column offsets inside `emit_merged_batch` output:
+    // `[group_key?, distinct_0..D, rider_0..R (Avg emits 2 cols in Partial)]`.
+    let group_offset = usize::from(group_col.is_some());
+    let num_distincts = distincts.len();
+    let mut rider_col_starts = Vec::with_capacity(riders.len());
+    let mut cursor = group_offset + num_distincts;
+    for r in &riders {
+        rider_col_starts.push(cursor);
+        let width = match (&r.kind, output_mode.is_partial()) {
+            (RiderKind::Avg { .. }, true) => 2,
+            _ => 1,
+        };
+        cursor += width;
+    }
+
+    let mut output_col_remap = Vec::with_capacity(cursor);
+    let mut expected_types = Vec::with_capacity(cursor);
+    if let Some((_, ref gdt)) = group_col {
+        let logical = match gdt {
+            DataType::Dictionary(_, val_dt) => val_dt.as_ref().clone(),
+            other => other.clone(),
+        };
+        output_col_remap.push(0);
+        expected_types.push(logical);
+    }
+    for &(is_distinct, idx) in aggr_slots {
+        if is_distinct {
+            output_col_remap.push(group_offset + idx);
+            if output_mode.is_partial() {
+                let item_dt = match &distincts[idx].data_type {
+                    DataType::Dictionary(_, val_dt) => val_dt.as_ref().clone(),
+                    other => other.clone(),
+                };
+                expected_types.push(DataType::List(Arc::new(arrow::datatypes::Field::new(
+                    "item", item_dt, true,
+                ))));
+            } else {
+                expected_types.push(DataType::Int64);
+            }
+        } else {
+            let start = rider_col_starts[idx];
+            match &riders[idx].kind {
+                RiderKind::CountStar | RiderKind::Count { .. } => {
+                    output_col_remap.push(start);
+                    expected_types.push(DataType::Int64);
+                }
+                RiderKind::Sum { output_type, .. } => {
+                    output_col_remap.push(start);
+                    expected_types.push(output_type.clone());
+                }
+                RiderKind::Avg { .. } => {
+                    if output_mode.is_partial() {
+                        output_col_remap.push(start);
+                        output_col_remap.push(start + 1);
+                        expected_types.push(DataType::UInt64);
+                        expected_types.push(DataType::Float64);
+                    } else {
+                        output_col_remap.push(start);
+                        expected_types.push(DataType::Float64);
+                    }
+                }
+                RiderKind::Min { data_type }
+                | RiderKind::Max { data_type }
+                | RiderKind::MinBytes { data_type }
+                | RiderKind::MaxBytes { data_type } => {
+                    output_col_remap.push(start);
+                    expected_types.push(data_type.clone());
+                }
+            }
+        }
+    }
+
+    if expected_types.len() != out_schema.fields().len() {
+        return None;
+    }
+    for (exp, actual) in expected_types.iter().zip(out_schema.fields()) {
+        if exp != actual.data_type() {
+            // In Partial mode, DataFusion's List field name/nullability may differ
+            // slightly from `Field::new("item", ..)`; check inner item DataType.
+            let list_match = match (exp, actual.data_type()) {
+                (DataType::List(e_f), DataType::List(a_f)) => e_f.data_type() == a_f.data_type(),
+                _ => false,
+            };
+            if !list_match {
+                return None;
+            }
+        }
+    }
+
+    let has_filter = leaf.vortex_source.predicate().is_some();
+    let exec = FusedDistinctRidersExec::from_spec(FusedDistinctRidersSpec {
+        file_scan_config: leaf.file_scan_config,
+        vortex_source: leaf.vortex_source,
+        raw_schema: leaf.raw_schema,
+        distinct_spec: FusedDistinctSpec {
+            group_col,
+            distincts,
+            riders,
+            output_mode,
+        },
+        output_col_remap,
+        output_schema: out_schema,
+        has_filter,
+    });
+    let exec = match metric_topology_child {
+        Some(child) => exec.with_metric_topology_child(child),
+        None => exec,
+    };
+    Some(Arc::new(exec))
+}
+
+/// Attempts to fuse an exact `COUNT(DISTINCT)` + ordinary rider `AggregateExec`
+/// (both single-stage `is_distinct()` and 2-stage `SingleDistinctToGroupBy`
+/// lowering, in `Single`, `Partial`, and `Final` modes) into
+/// [`FusedDistinctRidersExec`].
+fn try_fuse_distinct_riders_aggregate(
+    outer: &AggregateExec,
+    preserve_metric_topology: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if has_unsupported_distinct_clauses(outer) {
+        return None;
+    }
+
+    // 1. Try 2-level `SingleDistinctToGroupBy` lowering first (only when not Partial).
+    if !matches!(
+        outer.mode(),
+        AggregateMode::Partial | AggregateMode::PartialReduce
+    ) && let Some(fused) = try_fuse_single_distinct_to_group_by(outer, preserve_metric_topology)
+    {
+        return Some(fused);
+    }
+
+    // 2. Single-level `AggregateExec` carrying `aggr.is_distinct() == true`.
+    let (output_mode, bottom_agg) = match outer.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial
+                || has_unsupported_distinct_clauses(partial)
+            {
+                return None;
+            }
+            (AggregateOutputMode::Final, partial)
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => {
+            (AggregateOutputMode::Single, outer)
+        }
+        AggregateMode::Partial => (AggregateOutputMode::Partial, outer),
+        AggregateMode::PartialReduce => return None,
+    };
+
+    if !bottom_agg.aggr_expr().iter().any(|a| a.is_distinct()) {
+        return None;
+    }
+
+    let leaf = match_vortex_leaf(bottom_agg.input())?;
+
+    let group_col = if let Some((g_expr, _)) = bottom_agg.group_expr().expr().first() {
+        let composed = compose_expr_onto_raw(g_expr, &leaf)?;
+        let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+        if !is_supported_distinct_group_key_type(&dt) {
+            return None;
+        }
+        Some((col.index(), dt))
+    } else {
+        None
+    };
+
+    let mut distincts = Vec::new();
+    let mut riders = Vec::new();
+    let mut aggr_slots = Vec::with_capacity(bottom_agg.aggr_expr().len());
+
+    for aggr_expr in bottom_agg.aggr_expr() {
+        if aggr_expr.is_distinct() {
+            // Only `COUNT(DISTINCT col)` is supported; decline `SUM(DISTINCT v)` etc.
+            if aggr_expr.fun().name() != "count" || aggr_expr.expressions().len() != 1 {
+                return None;
+            }
+            let composed = compose_expr_onto_raw(&aggr_expr.expressions()[0], &leaf)?;
+            let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+            let val_kind = DistinctValKind::from_data_type(&dt)?;
+            let d_idx = distincts.len();
+            distincts.push(DistinctColSpec {
+                col_idx: col.index(),
+                data_type: dt,
+                val_kind,
+            });
+            aggr_slots.push((true, d_idx));
+        } else {
+            let rider = match_distinct_rider_aggr(aggr_expr, &leaf)?;
+            let r_idx = riders.len();
+            riders.push(rider);
+            aggr_slots.push((false, r_idx));
+        }
+    }
+
+    let topology_child = preserve_metric_topology.then(|| Arc::clone(outer.input()));
+    build_fused_distinct_exec(
+        leaf,
+        group_col,
+        distincts,
+        riders,
+        &aggr_slots,
+        output_mode,
+        outer.schema(),
+        topology_child,
+    )
+}
+
+/// Matches DataFusion's 2-level `SingleDistinctToGroupBy` plan shape:
+/// `OuterAgg(Final/Single, GROUP BY g?, COUNT(d), riders...)` over
+/// `InnerAgg(Final/Single, GROUP BY g?, d, inner_riders...)` over `VortexSource`.
+fn try_fuse_single_distinct_to_group_by(
+    outer: &AggregateExec,
+    preserve_metric_topology: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let (output_mode, outer_bottom) = match outer.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial
+                || has_unsupported_distinct_clauses(partial)
+            {
+                return None;
+            }
+            (AggregateOutputMode::Final, partial)
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => {
+            (AggregateOutputMode::Single, outer)
+        }
+        _ => return None,
+    };
+
+    let inner_top = peel_exchange(outer_bottom.input()).downcast_ref::<AggregateExec>()?;
+    if inner_top.fetch().is_some()
+        || inner_top.group_expr().groups().len() > 1
+        || inner_top.filter_expr().iter().any(Option::is_some)
+        || inner_top
+            .aggr_expr()
+            .iter()
+            .any(|a| a.is_distinct() || !a.order_bys().is_empty())
+    {
+        return None;
+    }
+    let inner_bottom = match inner_top.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let c = peel_exchange(inner_top.input());
+            let p = c.downcast_ref::<AggregateExec>()?;
+            if *p.mode() != AggregateMode::Partial
+                || p.fetch().is_some()
+                || p.group_expr().groups().len() > 1
+                || p.filter_expr().iter().any(Option::is_some)
+            {
+                return None;
+            }
+            p
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => inner_top,
+        _ => return None,
+    };
+
+    let outer_group_len = outer_bottom.group_expr().expr().len();
+    let inner_group_len = inner_bottom.group_expr().expr().len();
+    if outer_group_len > 1
+        || inner_group_len != outer_group_len + 1
+        || outer_bottom.aggr_expr().is_empty()
+    {
+        return None;
+    }
+
+    // Verify outer group column (if present) references inner group column 0.
+    for (i, (expr, _)) in outer_bottom.group_expr().expr().iter().enumerate() {
+        let c = (expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        if c.index() != i {
+            return None;
+        }
+    }
+
+    let leaf = match_vortex_leaf(inner_bottom.input())?;
+
+    let group_col = if outer_group_len == 1 {
+        let (g_expr, _) = &inner_bottom.group_expr().expr()[0];
+        let composed = compose_expr_onto_raw(g_expr, &leaf)?;
+        let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+        if !is_supported_distinct_group_key_type(&dt) {
+            return None;
+        }
+        Some((col.index(), dt))
+    } else {
+        None
+    };
+
+    // Map distinct column (last inner group key).
+    let (distinct_expr, _) = &inner_bottom.group_expr().expr()[outer_group_len];
+    let composed_distinct = compose_expr_onto_raw(distinct_expr, &leaf)?;
+    let distinct_col = (composed_distinct.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+    let distinct_dt = leaf
+        .raw_schema
+        .field(distinct_col.index())
+        .data_type()
+        .clone();
+    let distinct_val_kind = DistinctValKind::from_data_type(&distinct_dt)?;
+
+    let mut distincts = Vec::new();
+    let mut riders = Vec::new();
+    let mut aggr_slots = Vec::with_capacity(outer_bottom.aggr_expr().len());
+
+    for outer_aggr in outer_bottom.aggr_expr() {
+        if outer_aggr.is_distinct() || !outer_aggr.order_bys().is_empty() {
+            return None;
+        }
+        let exprs = outer_aggr.expressions();
+        let arg = exprs.first()?;
+        let col = (arg.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        if outer_aggr.fun().name() == "count" && col.index() == outer_group_len {
+            let d_idx = distincts.len();
+            distincts.push(DistinctColSpec {
+                col_idx: distinct_col.index(),
+                data_type: distinct_dt.clone(),
+                val_kind: distinct_val_kind,
+            });
+            aggr_slots.push((true, d_idx));
+        } else if col.index() >= inner_group_len {
+            let inner_agg_idx = col.index() - inner_group_len;
+            let inner_aggr = inner_bottom.aggr_expr().get(inner_agg_idx)?;
+            let rider = match_distinct_rider_aggr(inner_aggr, &leaf)?;
+            match (outer_aggr.fun().name(), &rider.kind) {
+                ("sum", RiderKind::Sum { .. } | RiderKind::CountStar | RiderKind::Count { .. })
+                | ("min", RiderKind::Min { .. })
+                | ("max", RiderKind::Max { .. }) => {
+                    let r_idx = riders.len();
+                    riders.push(rider);
+                    aggr_slots.push((false, r_idx));
+                }
+                _ => return None,
+            }
+        } else {
+            return None;
+        }
+    }
+
+    let topology_child = preserve_metric_topology.then(|| Arc::clone(outer.input()));
+    build_fused_distinct_exec(
+        leaf,
+        group_col,
+        distincts,
+        riders,
+        &aggr_slots,
+        output_mode,
+        outer.schema(),
+        topology_child,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Journey 3.5: Restricted two-pass grouped Top-K
+// ---------------------------------------------------------------------------
+
+/// Decomposed Top-K root (`GlobalLimitExec`, `ProjectionExec`,
+/// `SortPreservingMergeExec`, or `SortExec`).
+struct MatchedTopKSortRoot<'a> {
+    /// SQL `OFFSET`.
+    skip: usize,
+    /// SQL `LIMIT`.
+    fetch: usize,
+    /// Sort expressions on `sort_input`'s schema.
+    sort_exprs: LexOrdering,
+    /// Plan directly below `SortExec`.
+    sort_input: &'a Arc<dyn ExecutionPlan>,
+    /// Optional composed simple-column projection above `SortExec`.
+    outer_proj_map: Option<Vec<usize>>,
+    /// Exact output schema of the matched root node.
+    out_schema: SchemaRef,
+}
+
+/// Extracts [`MatchedTopKSortRoot`] from a Top-K root (`GlobalLimitExec`,
+/// `ProjectionExec`, `SortPreservingMergeExec`, or `SortExec`).
+fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSortRoot<'_>> {
+    let out_schema = node.schema();
+    let mut cur = node;
+    let mut outer_proj: Option<Vec<usize>> = None;
+    let mut global_limit: Option<(usize, usize)> = None;
+
+    // Peel optional `ProjectionExec` and `GlobalLimitExec` in either order.
+    for _ in 0..2 {
+        if outer_proj.is_none()
+            && let Some(proj) = cur.downcast_ref::<ProjectionExec>()
+        {
+            outer_proj = Some(extract_simple_column_projection(proj)?);
+            cur = proj.input();
+        } else if global_limit.is_none()
+            && let Some(glim) = cur.downcast_ref::<GlobalLimitExec>()
+        {
+            let fetch = glim.fetch()?;
+            global_limit = Some((glim.skip(), fetch));
+            cur = glim.input();
+        } else {
+            break;
+        }
+    }
+
+    // Match `SortPreservingMergeExec` -> `[ProjectionExec]` -> `SortExec` or direct `SortExec`.
+    let (sort_exprs, sort_fetch, sort_input, inner_proj) = if let Some(spm) =
+        cur.downcast_ref::<SortPreservingMergeExec>()
+    {
+        let (spm_child, inner_map) = if let Some(p) = spm.input().downcast_ref::<ProjectionExec>() {
+            (p.input(), Some(extract_simple_column_projection(p)?))
+        } else {
+            (spm.input(), None)
+        };
+        let sort = spm_child.downcast_ref::<SortExec>()?;
+        if spm.expr().len() != sort.expr().len() {
+            return None;
+        }
+        for (spm_se, sort_se) in spm.expr().iter().zip(sort.expr().iter()) {
+            if spm_se.options != sort_se.options {
+                return None;
+            }
+            let spm_col = (spm_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let sort_col = (sort_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            let mapped = match &inner_map {
+                Some(m) => *m.get(spm_col.index())?,
+                None => spm_col.index(),
+            };
+            if mapped != sort_col.index() {
+                return None;
+            }
+        }
+        let effective_fetch = match (spm.fetch(), sort.fetch()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        (
+            sort.expr().clone(),
+            effective_fetch,
+            sort.input(),
+            inner_map,
+        )
+    } else {
+        let sort = cur.downcast_ref::<SortExec>()?;
+        (sort.expr().clone(), sort.fetch(), sort.input(), None)
+    };
+
+    let (skip, fetch) = match (global_limit, sort_fetch) {
+        (Some((g_skip, g_fetch)), Some(s_fetch)) => {
+            if s_fetch < g_skip.saturating_add(g_fetch) {
+                return None;
+            }
+            (g_skip, g_fetch)
+        }
+        (Some((g_skip, g_fetch)), None) => (g_skip, g_fetch),
+        (None, Some(s_fetch)) => (0, s_fetch),
+        (None, None) => return None,
+    };
+
+    let combined_proj = match (outer_proj, inner_proj) {
+        (Some(o), Some(i)) => compose_col_maps(&o, Some(&i)),
+        (Some(o), None) => Some(o),
+        (None, Some(i)) => Some(i),
+        (None, None) => None,
+    };
+
+    Some(MatchedTopKSortRoot {
+        skip,
+        fetch,
+        sort_exprs,
+        sort_input,
+        outer_proj_map: combined_proj,
+        out_schema,
+    })
+}
+
+/// Attempts to fuse an eligible multi-column grouped Top-K subtree into
+/// [`FusedTwoPassTopKExec`], or wraps a declined grouped Top-K subtree in
+/// [`TwoPassDeclinedMarkerExec`] when work diagnostics are enabled.
+fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    // Only consider Top-K roots (`GlobalLimitExec`, `ProjectionExec`,
+    // `SortPreservingMergeExec`, `SortExec`) — never wrap non-Top-K nodes.
+    let MatchedTopKSortRoot {
+        skip,
+        fetch,
+        sort_exprs,
+        sort_input,
+        outer_proj_map,
+        out_schema,
+    } = match_top_k_sort_root(node)?;
+
+    // Peel optional CoalescePartitionsExec / ProjectionExec / FilterExec (HAVING)
+    // between SortExec and AggregateExec.
+    let mut cur = peel_exchange(sort_input);
+    let mut between_proj: Option<Vec<usize>> = None;
+    if let Some(proj) = cur.downcast_ref::<ProjectionExec>() {
+        between_proj = Some(extract_simple_column_projection(proj)?);
+        cur = peel_exchange(proj.input());
+    }
+    let has_having = if let Some(filter) = cur.downcast_ref::<FilterExec>() {
+        cur = peel_exchange(filter.input());
+        true
+    } else {
+        false
+    };
+    let outer_agg = cur.downcast_ref::<AggregateExec>()?;
+
+    // Only grouped multi-column aggregates (`group_len >= 2`) belong to
+    // Journey 3.5 two-pass grouped Top-K.
+    let group_len = outer_agg.group_expr().expr().len();
+    if group_len < 2 {
+        return None;
+    }
+
+    // Verify this aggregate sits over a Vortex leaf so we never intercept
+    // non-Vortex or distributed plans.
+    let (output_mode, bottom_agg) = match outer_agg.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer_agg.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial {
+                return None;
+            }
+            (AggregateOutputMode::Final, partial)
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => {
+            (AggregateOutputMode::Single, outer_agg)
+        }
+        AggregateMode::Partial => (AggregateOutputMode::Partial, outer_agg),
+        AggregateMode::PartialReduce => return None,
+    };
+
+    let leaf = match_vortex_leaf(bottom_agg.input())?;
+
+    // Helper closure for returning a declined marker when work diagnostics are
+    // enabled, or falling through untouched otherwise.
+    let decline = || -> Option<Arc<dyn ExecutionPlan>> {
+        if work_diagnostics_enabled() {
+            Some(Arc::new(TwoPassDeclinedMarkerExec::new(Arc::clone(node))))
+        } else {
+            None
+        }
+    };
+
+    // Check basic aggregate shape: no FILTER, no DISTINCT, no GROUPING SETS,
+    // single COUNT(*) aggregate.
+    let is_single_count_star = bottom_agg.group_expr().groups().len() <= 1
+        && bottom_agg.filter_expr().iter().all(Option::is_none)
+        && bottom_agg.aggr_expr().len() == 1
+        && !bottom_agg.aggr_expr()[0].is_distinct()
+        && bottom_agg.aggr_expr()[0].order_bys().is_empty()
+        && is_count_star_aggr(&bottom_agg.aggr_expr()[0]);
+
+    if !is_single_count_star {
+        return decline();
+    }
+
+    // Resolve sort expressions back to `outer_agg` output column indices
+    // (`0..group_len` = group keys, `group_len` = COUNT(*)).
+    let map_sort_col_to_agg = |se: &PhysicalSortExpr| -> Option<usize> {
+        let col = (se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let idx = col.index();
+        match &between_proj {
+            Some(m) => m.get(idx).copied(),
+            None => Some(idx),
+        }
+    };
+
+    let primary_se = sort_exprs.first();
+    let primary_agg_col = map_sort_col_to_agg(primary_se);
+    let primary_order = if primary_agg_col == Some(group_len) && primary_se.options.descending {
+        PrimaryOrderKind::CountStarDesc
+    } else {
+        PrimaryOrderKind::Other
+    };
+
+    // Identify pass-1 scalar key position and secondary tie-break order.
+    let (scalar_group_pos, secondary_scalar_order) = match sort_exprs.len() {
+        1 => (0_usize, Some(SecondaryScalarOrder::Unspecified)),
+        2 => {
+            let sec_se = &sort_exprs[1];
+            match map_sort_col_to_agg(sec_se) {
+                Some(pos) if pos < group_len => {
+                    let order = if sec_se.options.descending {
+                        SecondaryScalarOrder::Desc {
+                            nulls_first: sec_se.options.nulls_first,
+                        }
+                    } else {
+                        SecondaryScalarOrder::Asc {
+                            nulls_first: sec_se.options.nulls_first,
+                        }
+                    };
+                    (pos, Some(order))
+                }
+                _ => (0_usize, None),
+            }
+        }
+        _ => (0_usize, None),
+    };
+
+    let total_selected_files: usize = leaf
+        .file_scan_config
+        .file_groups
+        .iter()
+        .map(|g| g.files().len())
+        .sum();
+    let total_selected_partitions = leaf.file_scan_config.file_groups.len().max(1);
+
+    let eligibility = TwoPassEligibilityInput {
+        output_mode,
+        domain_coverage: if output_mode.is_partial() {
+            DomainCoverage::Incomplete
+        } else {
+            DomainCoverage::Complete
+        },
+        total_selected_files,
+        total_selected_partitions,
+        scalar_key_membership: ScalarKeyMembership::InFinalGroupKey,
+        primary_order,
+        secondary_scalar_order,
+        having_clause: if has_having {
+            HavingClause::Present
+        } else {
+            HavingClause::Absent
+        },
+        expression_fallibility: ExpressionFallibility::Infallible,
+        limit: fetch,
+        offset: skip,
+    };
+
+    let Ok(admission_spec) = TwoPassAdmissionSpec::try_new(eligibility) else {
+        return decline();
+    };
+
+    // Resolve all group columns directly to raw scan columns of supported types.
+    let mut group_scan_cols = Vec::with_capacity(group_len);
+    for (g_expr, _) in bottom_agg.group_expr().expr() {
+        let Some(composed) = compose_expr_onto_raw(g_expr, &leaf) else {
+            return decline();
+        };
+        let Some(col) = (composed.as_ref() as &dyn Any).downcast_ref::<Column>() else {
+            return decline();
+        };
+        let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+        if !is_supported_two_pass_key_type(&dt) {
+            return decline();
+        }
+        group_scan_cols.push((col.index(), dt));
+    }
+
+    // Build output column mapping from `outer_agg` through `between_proj` and `outer_proj_map`.
+    let agg_col_count = group_len + 1;
+    let after_between: Vec<usize> = match &between_proj {
+        Some(m) => m.clone(),
+        None => (0..agg_col_count).collect(),
+    };
+    let final_agg_indices: Vec<usize> = match &outer_proj_map {
+        Some(m) => {
+            let Some(composed) = compose_col_maps(m, Some(&after_between)) else {
+                return decline();
+            };
+            composed
+        }
+        None => after_between,
+    };
+    if final_agg_indices.len() != out_schema.fields().len() {
+        return decline();
+    }
+    let mut output_col_map = Vec::with_capacity(final_agg_indices.len());
+    for (out_idx, &agg_idx) in final_agg_indices.iter().enumerate() {
+        match agg_idx.cmp(&group_len) {
+            std::cmp::Ordering::Equal => {
+                if *out_schema.field(out_idx).data_type() != DataType::Int64 {
+                    return decline();
+                }
+                output_col_map.push(TwoPassOutputCol::CountStar);
+            }
+            std::cmp::Ordering::Less => {
+                output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
+            }
+            std::cmp::Ordering::Greater => return decline(),
+        }
+    }
+
+    // Remap output ordering onto `out_schema` for leading sort columns present in output.
+    let mut remapped_sort = Vec::with_capacity(sort_exprs.len());
+    for se in &sort_exprs {
+        if let Some(agg_col) = map_sort_col_to_agg(se)
+            && let Some(out_pos) = final_agg_indices.iter().position(|&c| c == agg_col)
+        {
+            remapped_sort.push(PhysicalSortExpr::new(
+                Arc::new(Column::new(out_schema.field(out_pos).name(), out_pos)),
+                se.options,
+            ));
+        } else {
+            break;
+        }
+    }
+    let output_ordering = LexOrdering::new(remapped_sort);
+
+    let has_filter = leaf.vortex_source.predicate().is_some();
+    Some(Arc::new(FusedTwoPassTopKExec::from_spec(
+        FusedTwoPassTopKSpec {
+            file_scan_config: leaf.file_scan_config,
+            vortex_source: leaf.vortex_source,
+            raw_schema: leaf.raw_schema,
+            group_scan_cols,
+            scalar_group_pos,
+            admission_spec,
+            output_col_map,
+            output_schema: out_schema,
+            output_ordering,
+            has_filter,
+        },
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// Journey 3.6a: Ordered row Top-K with late payload gather
+// ---------------------------------------------------------------------------
+
+/// Attempts to fuse an ordered row Top-K subtree (`[GlobalLimitExec]`,
+/// `[ProjectionExec]`, `SortPreservingMergeExec`, `SortExec`) over a Vortex
+/// leaf into [`VortexTopKScanExec`].
+fn try_fuse_ordered_top_k_scan(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn ExecutionPlan>> {
+    let MatchedTopKSortRoot {
+        skip,
+        fetch,
+        sort_exprs,
+        sort_input,
+        outer_proj_map,
+        out_schema,
+    } = match_top_k_sort_root(node)?;
+
+    let leaf = match_vortex_leaf(sort_input)?;
+
+    // Compose every sort expression onto `leaf.raw_schema` (must be a direct raw scan column).
+    let mut raw_sort_exprs = Vec::with_capacity(sort_exprs.len());
+    for se in &sort_exprs {
+        let composed = compose_expr_onto_raw(&se.expr, &leaf)?;
+        let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let raw_idx = col.index();
+        let field = leaf.raw_schema.field(raw_idx);
+        raw_sort_exprs.push(PhysicalSortExpr::new(
+            Arc::new(Column::new(field.name(), raw_idx)),
+            se.options,
+        ));
+    }
+    let raw_lex_ordering = LexOrdering::new(raw_sort_exprs)?;
+
+    // Resolve output columns through `outer_proj_map` and `leaf.cols` onto raw scan indices.
+    let sort_out_indices: Vec<usize> = match outer_proj_map {
+        Some(m) => m,
+        None => (0..leaf.cols.len()).collect(),
+    };
+    let mut raw_out_indices = Vec::with_capacity(sort_out_indices.len());
+    for idx in sort_out_indices {
+        match leaf.cols.get(idx)? {
+            LeafCol::Scan(raw_idx) => raw_out_indices.push(*raw_idx),
+            LeafCol::Expr(_) => return None,
+        }
+    }
+
+    let exec = VortexTopKScanExec::try_new(
+        raw_lex_ordering,
+        skip,
+        fetch,
+        leaf.file_scan_config,
+        (*leaf.vortex_source).clone(),
+        leaf.raw_schema,
+        Some((out_schema, raw_out_indices)),
+    )?;
+    Some(Arc::new(exec))
+}
+
+// ---------------------------------------------------------------------------
+// Journey 3.6b: Unordered grouped LIMIT K completion
+// ---------------------------------------------------------------------------
+
+/// Attempts to fuse an unordered grouped `LIMIT K` subtree
+/// (`GlobalLimitExec(skip=0, fetch=Some(K))`, `LocalLimitExec(K)`,
+/// `CoalescePartitionsExec(fetch=Some(K))`, or `AggregateExec(fetch=Some(K))`)
+/// over a Vortex leaf into [`FusedUnorderedLimitExec`].
+fn try_fuse_unordered_grouped_limit(
+    node: &Arc<dyn ExecutionPlan>,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    let out_schema = node.schema();
+    let (limit, mut cur) = if let Some(glim) = node.downcast_ref::<GlobalLimitExec>() {
+        if glim.skip() != 0 {
+            return None;
+        }
+        (glim.fetch()?, glim.input())
+    } else if let Some(llim) = node.downcast_ref::<LocalLimitExec>() {
+        (llim.fetch(), llim.input())
+    } else if let Some(coalesce) = node.downcast_ref::<CoalescePartitionsExec>() {
+        (coalesce.fetch()?, coalesce.input())
+    } else {
+        let agg = node.downcast_ref::<AggregateExec>()?;
+        (agg.fetch()?, node)
+    };
+
+    // Peel optional CoalescePartitionsExec / LocalLimitExec / ProjectionExec above AggregateExec.
+    let mut proj_map: Option<Vec<usize>> = None;
+    let mut effective_limit = limit;
+    loop {
+        if let Some(c) = cur.downcast_ref::<CoalescePartitionsExec>() {
+            if let Some(f) = c.fetch() {
+                effective_limit = effective_limit.min(f);
+            }
+            cur = c.input();
+        } else if let Some(l) = cur.downcast_ref::<LocalLimitExec>() {
+            effective_limit = effective_limit.min(l.fetch());
+            cur = l.input();
+        } else if let Some(p) = cur.downcast_ref::<ProjectionExec>() {
+            let map = extract_simple_column_projection(p)?;
+            proj_map = match proj_map {
+                Some(outer) => compose_col_maps(&outer, Some(&map)),
+                None => Some(map),
+            };
+            cur = p.input();
+        } else {
+            break;
+        }
+    }
+
+    let outer_agg = cur.downcast_ref::<AggregateExec>()?;
+    if let Some(agg_fetch) = outer_agg.fetch() {
+        effective_limit = effective_limit.min(agg_fetch);
+    }
+
+    let bottom_agg = match outer_agg.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer_agg.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial {
+                return None;
+            }
+            partial
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => outer_agg,
+        AggregateMode::Partial | AggregateMode::PartialReduce => return None,
+    };
+
+    let group_len = bottom_agg.group_expr().expr().len();
+    if group_len == 0
+        || bottom_agg.group_expr().groups().len() > 1
+        || bottom_agg.filter_expr().iter().any(Option::is_some)
+        || bottom_agg.aggr_expr().len() != 1
+        || bottom_agg.aggr_expr()[0].is_distinct()
+        || !bottom_agg.aggr_expr()[0].order_bys().is_empty()
+        || !is_count_star_aggr(&bottom_agg.aggr_expr()[0])
+    {
+        return None;
+    }
+
+    let leaf = match_vortex_leaf(bottom_agg.input())?;
+
+    let mut group_scan_cols = Vec::with_capacity(group_len);
+    for (g_expr, _) in bottom_agg.group_expr().expr() {
+        let composed = compose_expr_onto_raw(g_expr, &leaf)?;
+        let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+        let dt = leaf.raw_schema.field(col.index()).data_type().clone();
+        if !is_supported_two_pass_key_type(&dt) {
+            return None;
+        }
+        group_scan_cols.push((col.index(), dt));
+    }
+
+    let agg_indices: Vec<usize> = match proj_map {
+        Some(m) => m,
+        None => (0..=group_len).collect(),
+    };
+    if agg_indices.len() != out_schema.fields().len() {
+        return None;
+    }
+    let mut output_col_map = Vec::with_capacity(agg_indices.len());
+    for (out_idx, &agg_idx) in agg_indices.iter().enumerate() {
+        match agg_idx.cmp(&group_len) {
+            std::cmp::Ordering::Equal => {
+                if *out_schema.field(out_idx).data_type() != DataType::Int64 {
+                    return None;
+                }
+                output_col_map.push(TwoPassOutputCol::CountStar);
+            }
+            std::cmp::Ordering::Less => {
+                output_col_map.push(TwoPassOutputCol::GroupCol(agg_idx));
+            }
+            std::cmp::Ordering::Greater => return None,
+        }
+    }
+
+    let has_filter = leaf.vortex_source.predicate().is_some();
+    Some(Arc::new(FusedUnorderedLimitExec::from_spec(
+        FusedUnorderedLimitSpec {
+            file_scan_config: leaf.file_scan_config,
+            vortex_source: leaf.vortex_source,
+            raw_schema: leaf.raw_schema,
+            group_scan_cols,
+            limit: effective_limit,
+            output_col_map,
+            output_schema: out_schema,
+            has_filter,
+        },
+    )))
+}
+
+/// Returns `true` when `aggr` is `COUNT(*)` (or `COUNT(<non-null literal>)`).
+fn is_count_star_aggr(
+    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+) -> bool {
+    if aggr.fun().name() != "count" {
+        return false;
+    }
+    let args = aggr.expressions();
+    if args.is_empty() {
+        return true;
+    }
+    if args.len() == 1
+        && let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>()
+    {
+        return !lit.value().is_null();
+    }
+    false
 }
 
 /// Converts one DataFusion [`AggregateFunctionExpr`] into a

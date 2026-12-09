@@ -467,6 +467,18 @@ impl OracleQueryScanStats {
         if let Some(fused) = plan.downcast_ref::<super::fused::FusedDictGroupExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
+        if let Some(fused) = plan.downcast_ref::<super::fused::FusedDistinctRidersExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
+        if let Some(fused) = plan.downcast_ref::<super::fused::FusedTwoPassTopKExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
+        if let Some(fused) = plan.downcast_ref::<super::fused::FusedUnorderedLimitExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
+        if let Some(top_k) = plan.downcast_ref::<super::fused::VortexTopKScanExec>() {
+            Self::record_file_scan_config(top_k.file_scan_config(), local_metrics, stats);
+        }
         if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
@@ -1337,7 +1349,7 @@ pub(super) fn hot_file_scan(
         schema,
         time_column,
         options,
-        (max_partitions, None),
+        (max_partitions, None, None),
     )
 }
 
@@ -1360,7 +1372,11 @@ fn hot_file_scan_with_statistics(
     schema: &SchemaRef,
     time_column: Option<&str>,
     options: &Arc<ConfigOptions>,
-    (max_partitions, exact_statistics): (Option<usize>, Option<Statistics>),
+    (max_partitions, exact_statistics, cached_snapshot): (
+        Option<usize>,
+        Option<Statistics>,
+        Option<&crate::catalog::CachedPinnedSnapshot>,
+    ),
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     #[cfg(feature = "test-support")]
     iceberg_projection_probe::record(Some(
@@ -1374,6 +1390,15 @@ fn hot_file_scan_with_statistics(
         .into_iter()
         .map(|file| {
             let statistics = file.statistics(schema, time_column);
+            let sort_evidence = cached_snapshot
+                .and_then(|snap| snap.sort_order_for_file(&file.location))
+                .map(|order| {
+                    Arc::new(
+                        super::fused::top_k_scan::PartSortEvidence::from_iceberg_sort_order(
+                            order, None,
+                        ),
+                    )
+                });
             let path = match objects {
                 HotObjects::Warehouse(store) => store
                     .relativize(&file.location)
@@ -1387,6 +1412,9 @@ fn hot_file_scan_with_statistics(
             }
             if let HotObjects::Staged(Some(lease)) = objects {
                 partitioned = partitioned.with_extension(Arc::clone(lease));
+            }
+            if let Some(evidence) = sort_evidence {
+                partitioned = partitioned.with_extension(evidence);
             }
             Ok(partitioned)
         })
@@ -2967,7 +2995,11 @@ impl OracleTableProvider {
             required_schema,
             Some(self.time_axis.column()),
             options,
-            (max_partitions, exact_statistics),
+            (
+                max_partitions,
+                exact_statistics,
+                self.cached_snapshot.as_deref(),
+            ),
         )
     }
 }

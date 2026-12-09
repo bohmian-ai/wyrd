@@ -859,6 +859,87 @@ pub(crate) struct MergedGroup<K: MergeGroupKey> {
     pub(crate) riders: Vec<RiderState>,
 }
 
+impl<K: MergeGroupKey> MergedGroup<K> {
+    /// Estimates heap bytes retained by this merged group (including
+    /// deduplicated partial distinct scalars and variable-length byte riders).
+    #[must_use]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let distinct_val_bytes: usize = self
+            .distinct_values
+            .iter()
+            .map(|vals| {
+                vals.capacity()
+                    .saturating_mul(size_of::<DistinctScalar>())
+                    .saturating_add(
+                        vals.iter()
+                            .map(DistinctScalar::extra_heap_bytes)
+                            .sum::<usize>(),
+                    )
+            })
+            .sum();
+        let rider_extra: usize = self.riders.iter().map(RiderState::extra_heap_bytes).sum();
+        size_of::<Self>()
+            .saturating_add(
+                self.distinct_counts
+                    .capacity()
+                    .saturating_mul(size_of::<u64>()),
+            )
+            .saturating_add(
+                self.distinct_values
+                    .capacity()
+                    .saturating_mul(size_of::<Vec<DistinctScalar>>()),
+            )
+            .saturating_add(distinct_val_bytes)
+            .saturating_add(
+                self.riders
+                    .capacity()
+                    .saturating_mul(size_of::<RiderState>()),
+            )
+            .saturating_add(rider_extra)
+    }
+}
+
+/// Estimates total heap bytes retained by a slice of [`MergedGroup`]s.
+#[must_use]
+pub(crate) fn merged_groups_bytes<K: MergeGroupKey>(groups: &[MergedGroup<K>]) -> usize {
+    groups.iter().map(MergedGroup::allocated_bytes).sum()
+}
+
+/// Merged partition output paired with its live [`TrackedReservation`],
+/// ensuring returned groups remain governed by the query memory pool until
+/// consumed or dropped.
+pub(crate) struct MergedPartition<K: MergeGroupKey> {
+    /// Merged groups produced for this partition.
+    pub(crate) groups: Vec<MergedGroup<K>>,
+    /// Live query-pool reservation covering [`Self::groups`] until drop.
+    reservation: TrackedReservation,
+}
+
+impl<K: MergeGroupKey> std::fmt::Debug for MergedPartition<K> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergedPartition")
+            .field("groups_len", &self.groups.len())
+            .field("reserved_bytes", &self.reservation.reserved_bytes())
+            .finish()
+    }
+}
+
+impl<K: MergeGroupKey> MergedPartition<K> {
+    /// Splits this merged partition into its groups and live reservation so
+    /// callers can retain memory governance through final output emission.
+    #[must_use]
+    pub(crate) fn into_parts(self) -> (Vec<MergedGroup<K>>, TrackedReservation) {
+        (self.groups, self.reservation)
+    }
+
+    /// Returns bytes currently reserved for this partition's live groups.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn reserved_bytes(&self) -> usize {
+        self.reservation.reserved_bytes()
+    }
+}
+
 /// Shared immutable context for merging one radix partition.
 pub(crate) struct PartitionMergeContext<'a> {
     /// Ordinary rider aggregate kinds.
@@ -889,7 +970,7 @@ pub(crate) fn merge_partition<K: MergeGroupKey>(
     rider_chunks: Vec<RiderChunk<K>>,
     distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
     ctx: &PartitionMergeContext<'_>,
-) -> DataFusionResult<Vec<MergedGroup<K>>> {
+) -> DataFusionResult<MergedPartition<K>> {
     merge_partition_with_threshold(rider_chunks, distinct_chunks, ctx, MERGE_DIRECT_THRESHOLD)
 }
 
@@ -905,23 +986,31 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
     distinct_chunks: Vec<(usize, DistinctPartitionChunks<K>)>,
     ctx: &PartitionMergeContext<'_>,
     direct_threshold: usize,
-) -> DataFusionResult<Vec<MergedGroup<K>>> {
+) -> DataFusionResult<MergedPartition<K>> {
     let total_rows: usize = rider_chunks.iter().map(RiderChunk::len).sum();
     let total_pairs: usize = distinct_chunks.iter().map(|(_, c)| c.total_pairs()).sum();
+    let mut tracked = TrackedReservation::new("FusedDistinct::merge_partition", ctx.memory_pool);
     if total_rows == 0 && total_pairs == 0 {
-        return Ok(Vec::new());
+        return Ok(MergedPartition {
+            groups: Vec::new(),
+            reservation: tracked,
+        });
     }
 
-    let mut tracked = TrackedReservation::new("FusedDistinct::merge_partition", ctx.memory_pool);
     let collect_values = ctx.mode.is_partial();
 
     if total_rows <= direct_threshold {
-        let mut table = MergeTable::with_capacity(
-            total_rows.min(16_384),
-            ctx.rider_kinds,
+        let init_cap = total_rows.min(16_384);
+        let est_bytes = MergeTable::<K>::estimate_capacity_bytes(
+            init_cap,
+            ctx.rider_kinds.len(),
             ctx.num_distincts,
             collect_values,
         );
+        tracked.sync_exact(est_bytes)?;
+
+        let mut table =
+            MergeTable::with_capacity(init_cap, ctx.rider_kinds, ctx.num_distincts, collect_values);
         let mut prev_alloc = table.allocated_bytes();
         tracked.sync_exact(prev_alloc)?;
 
@@ -937,8 +1026,11 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         apply_distinct_chunks(&mut table, distinct_chunks, ctx, &mut tracked, 0)?;
         let out = table.drain_groups();
         drop(table);
-        tracked.sync_exact(0)?;
-        return Ok(out);
+        tracked.sync_exact(merged_groups_bytes(&out))?;
+        return Ok(MergedPartition {
+            groups: out,
+            reservation: tracked,
+        });
     }
 
     // High-cardinality path: scatter rider rows and co-routed distinct pairs
@@ -975,6 +1067,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
 
     let mut table = MergeTable::new(ctx.rider_kinds, ctx.num_distincts, collect_values);
     let mut all_groups = Vec::new();
+    let mut all_groups_bytes = 0usize;
     for bucket in buckets.drain(..) {
         let bucket_bytes = bucket.allocated_bytes();
         if bucket.is_empty() {
@@ -983,13 +1076,14 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         }
         table.clear();
         let mut prev_alloc = table.allocated_bytes();
-        tracked.sync(remaining_bucket_bytes.saturating_add(prev_alloc))?;
+        let base_bytes = remaining_bucket_bytes.saturating_add(all_groups_bytes);
+        tracked.sync(base_bytes.saturating_add(prev_alloc))?;
 
         table.merge_rider_chunk(
             &bucket.riders,
             ctx,
             &mut tracked,
-            remaining_bucket_bytes,
+            base_bytes,
             &mut prev_alloc,
         )?;
         let bucket_distincts: Vec<(usize, DistinctPartitionChunks<K>)> = bucket
@@ -997,20 +1091,23 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             .into_iter()
             .map(|(agg_idx, chunks, _)| (agg_idx, chunks))
             .collect();
-        apply_distinct_chunks(
-            &mut table,
-            bucket_distincts,
-            ctx,
-            &mut tracked,
-            remaining_bucket_bytes,
-        )?;
-        all_groups.extend(table.drain_groups());
+        apply_distinct_chunks(&mut table, bucket_distincts, ctx, &mut tracked, base_bytes)?;
+        let drained = table.drain_groups();
+        all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));
+        all_groups.extend(drained);
         remaining_bucket_bytes = remaining_bucket_bytes.saturating_sub(bucket_bytes);
-        tracked.sync(remaining_bucket_bytes.saturating_add(table.allocated_bytes()))?;
+        tracked.sync(
+            remaining_bucket_bytes
+                .saturating_add(all_groups_bytes)
+                .saturating_add(table.allocated_bytes()),
+        )?;
     }
     drop(table);
-    tracked.sync_exact(0)?;
-    Ok(all_groups)
+    tracked.sync_exact(merged_groups_bytes(&all_groups))?;
+    Ok(MergedPartition {
+        groups: all_groups,
+        reservation: tracked,
+    })
 }
 
 /// Deduplicates each distinct aggregate's chunks and records either exact counts

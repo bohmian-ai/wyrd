@@ -38,15 +38,6 @@ pub(crate) struct RadixBucket<K: MergeGroupKey> {
 }
 
 impl<K: MergeGroupKey> RadixBucket<K> {
-    /// Creates an empty [`RadixBucket`] sized for `num_riders` rider aggregates.
-    #[must_use]
-    pub(crate) const fn new(num_riders: usize) -> Self {
-        Self {
-            riders: RiderChunk::new(num_riders),
-            distinct: Vec::new(),
-        }
-    }
-
     /// Returns `true` when this bucket holds neither rider rows nor distinct pairs.
     #[inline]
     #[must_use]
@@ -196,6 +187,15 @@ pub(crate) fn scatter_partition_into_buckets<K: MergeGroupKey>(
     } else {
         0
     };
+    let est_bucket_bytes = spec
+        .num_buckets
+        .saturating_mul(per_bucket_cap)
+        .saturating_mul(
+            size_of::<K>()
+                .saturating_add(num_riders.saturating_mul(size_of::<super::RiderState>())),
+        );
+    accounting.sync_with(est_bucket_bytes)?;
+
     let mut buckets: Vec<RadixBucket<K>> = (0..spec.num_buckets)
         .map(|_| RadixBucket {
             riders: RiderChunk::with_capacity(per_bucket_cap, num_riders),
@@ -376,7 +376,13 @@ mod tests {
         for (rc, dc) in rider_parts.into_iter().zip(dist_parts) {
             let merged = merge_partition_with_threshold(rc, dc, &ctx, 1)
                 .expect("forced radix scatter merge succeeds");
-            for g in merged {
+            if !merged.groups.is_empty() {
+                assert!(
+                    merged.reserved_bytes() > 0 && pool.reserved() >= merged.reserved_bytes(),
+                    "live merged groups must retain their memory reservation until dropped"
+                );
+            }
+            for g in &merged.groups {
                 let FusedGroupKey::Str(Some(s)) = g.key else {
                     panic!("expected non-null string group key");
                 };
@@ -397,6 +403,12 @@ mod tests {
                 };
                 by_group.insert(name, (g.distinct_counts[0], sum, cnt, avg));
             }
+            drop(merged);
+            assert_eq!(
+                pool.reserved(),
+                0,
+                "dropping MergedPartition releases reservation"
+            );
         }
 
         assert_eq!(by_group.get("a"), Some(&(2, 100, 4, 25.0)));

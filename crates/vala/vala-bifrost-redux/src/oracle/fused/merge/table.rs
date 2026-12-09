@@ -61,6 +61,44 @@ impl<K: MergeGroupKey> MergeTable<K> {
         }
     }
 
+    /// Estimates heap bytes required by [`Self::with_capacity`] so callers can
+    /// reserve memory against the query pool before allocating.
+    #[must_use]
+    pub(crate) fn estimate_capacity_bytes(
+        cap: usize,
+        num_riders: usize,
+        num_distincts: usize,
+        collect_distinct_values: bool,
+    ) -> usize {
+        // Approximate FlatTagTable control+slot overhead (~8 bytes/slot) plus
+        // dense key, hash, rider, and distinct vectors.
+        let table_est = cap.saturating_mul(8);
+        let key_bytes = cap.saturating_mul(size_of::<K>());
+        let hash_bytes = if K::STORES_HASH {
+            cap.saturating_mul(size_of::<u64>())
+        } else {
+            0
+        };
+        let rider_bytes = cap
+            .saturating_mul(num_riders)
+            .saturating_mul(size_of::<RiderState>());
+        let distinct_count_bytes = cap
+            .saturating_mul(num_distincts)
+            .saturating_mul(size_of::<u64>());
+        let distinct_val_bytes = if collect_distinct_values {
+            cap.saturating_mul(num_distincts)
+                .saturating_mul(size_of::<Vec<DistinctScalar>>())
+        } else {
+            0
+        };
+        table_est
+            .saturating_add(key_bytes)
+            .saturating_add(hash_bytes)
+            .saturating_add(rider_bytes)
+            .saturating_add(distinct_count_bytes)
+            .saturating_add(distinct_val_bytes)
+    }
+
     /// Creates a [`MergeTable`] pre-allocated for `cap` groups.
     #[must_use]
     pub(crate) fn with_capacity(

@@ -71,9 +71,11 @@ const HITS_TABLE: &str = "bifrost.datasets.hits";
 const INGEST_BATCH_ROWS: usize = 65_536;
 
 /// Target maximum decoded Arrow in-memory bytes per `Bifrost::bulk_load` IPC
-/// frame so even skewed 105-column ClickBench batches stay well below the
-/// server's 128 MiB `max_decoded_frame_bytes` cap.
-const MAX_BULK_BATCH_BYTES: usize = 32 * 1024 * 1024;
+/// frame (half of the server's 128 MiB `max_decoded_frame_bytes` cap) so
+/// standard 65,536-row ClickBench batches (~45–60 MiB) stream without
+/// triggering a 105-column `compact_batch_slice` copy, while skewed batches
+/// still stay well below the server limit.
+const MAX_BULK_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Target maximum Arrow in-memory bytes per `--tuned` `write_batch` RPC so
 /// wide 105-column ClickBench batches stay well below gRPC `max_message_bytes`
@@ -1511,6 +1513,40 @@ fn sort_hits_partition(schema: &SchemaRef, batches: &[RecordBatch]) -> Result<Re
         .map_err(|error| format!("build sorted partition RecordBatch: {error}"))
 }
 
+/// Computes the ordered Parquet file prefetch depth for bulk loading from a
+/// positive CPU count, scaling proportionally (`cpus / 2`, minimum `4`) with
+/// no arbitrary upper cap and bounded by `total_files`.
+const fn bulk_prefetch_concurrency_for_cpus(cpus: usize, total_files: usize) -> usize {
+    let half = cpus / 2;
+    let desired = if half < 4 { 4 } else { half };
+    let max_files = if total_files == 0 { 1 } else { total_files };
+    if desired < max_files {
+        desired
+    } else {
+        max_files
+    }
+}
+
+/// Resolves the ordered Parquet file prefetch depth for `Bifrost::bulk_load`,
+/// honoring `WYRD_CPU_LIMIT` when set (unless `WYRD_USE_NATIVE_RESOURCES=1`)
+/// and otherwise scaling from [`std::thread::available_parallelism`].
+fn bulk_prefetch_concurrency(total_files: usize) -> usize {
+    let use_native = std::env::var("WYRD_USE_NATIVE_RESOURCES")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let env_cpus = if use_native {
+        None
+    } else {
+        std::env::var("WYRD_CPU_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+    };
+    let cpus = env_cpus.unwrap_or_else(|| {
+        std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get)
+    });
+    bulk_prefetch_concurrency_for_cpus(cpus, total_files)
+}
+
 /// Reads and streams ClickBench Parquet partition files strictly sequentially
 /// (file `i` finishes completely before file `i + 1` emits any batch) into
 /// `batch_tx`, preserving deterministic locality for local BtrBlocks dictionary
@@ -1535,9 +1571,10 @@ fn stream_bulk_partitions_sequential(
     let total_files = files.len();
     let mut total_rows: u64 = 0;
 
-    // Prefetch up to 4 Parquet files concurrently while preserving exact file
-    // order (hits_0, hits_1, ..., hits_{N-1}) on the outgoing bulk-load stream.
-    let prefetch = 4_usize.min(total_files.max(1));
+    // Prefetch Parquet files concurrently in proportion to configured CPU while
+    // preserving exact file order (hits_0, hits_1, ..., hits_{N-1}) on the
+    // outgoing bulk-load stream.
+    let prefetch = bulk_prefetch_concurrency(total_files);
     let mut in_flight: std::collections::VecDeque<PrefetchReader> =
         std::collections::VecDeque::with_capacity(prefetch);
 
@@ -4118,5 +4155,20 @@ mod tests {
             emitted, expected,
             "bulk partitions must emit strictly file-by-file in order"
         );
+    }
+
+    /// Verifies that [`bulk_prefetch_concurrency_for_cpus`] scales
+    /// proportionally with configured CPU count without an arbitrary upper cap
+    /// while respecting the minimum floor of 4 and `total_files` bound.
+    #[test]
+    fn bulk_prefetch_concurrency_scales_proportionally_with_cpu() {
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(4, 100), 4);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(8, 100), 4);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(16, 100), 8);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 100), 16);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(64, 100), 32);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 3), 3);
+        assert_eq!(bulk_prefetch_concurrency_for_cpus(32, 0), 1);
+        assert_eq!(MAX_BULK_BATCH_BYTES, 64 * 1024 * 1024);
     }
 }

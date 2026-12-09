@@ -29,11 +29,6 @@ const ARROW_STREAM_CONTENT_TYPE: &str = "application/vnd.apache.arrow.stream";
 /// Lowercase header name for the caller's idempotency identifier.
 const HEADER_IDEMPOTENCY_KEY: &str = "idempotency-key";
 
-/// Maximum number of Arrow [`RecordBatch`] frames encoded concurrently in the
-/// blocking worker pool, bounding in-flight batch memory while keeping LZ4
-/// compression ahead of network I/O.
-const MAX_IPC_ENCODE_CONCURRENCY: usize = 8;
-
 /// Options for one [`crate::bifrost::Bifrost::bulk_load`] request.
 ///
 /// Defaults to an auto-generated UUIDv7 `bulk_op_id`, no pinned
@@ -101,13 +96,26 @@ impl BulkLoadOptions {
     }
 }
 
-/// Computes the bounded concurrency for pipelined Arrow IPC batch encoding,
-/// scaled from [`std::thread::available_parallelism`] and clamped to
-/// `1..=MAX_IPC_ENCODE_CONCURRENCY`.
+/// Computes the concurrency for pipelined Arrow IPC batch encoding from an
+/// available CPU count without an arbitrary upper cap.
+///
+/// Uses half of `available_cpus` (minimum `2` on multi-core hosts, `1` on
+/// single-core hosts so encoding stays sequential) to keep LZ4 compression
+/// ahead of network I/O while scaling proportionally with host parallelism.
+const fn ipc_encode_concurrency_for_cpus(available_cpus: usize) -> usize {
+    if available_cpus <= 1 {
+        1
+    } else {
+        let half = available_cpus / 2;
+        if half < 2 { 2 } else { half }
+    }
+}
+
+/// Computes the concurrency for pipelined Arrow IPC batch encoding from
+/// [`std::thread::available_parallelism`].
 fn ipc_encode_concurrency() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, NonZeroUsize::get)
-        .clamp(1, MAX_IPC_ENCODE_CONCURRENCY)
+    let cpus = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    ipc_encode_concurrency_for_cpus(cpus)
 }
 
 /// Returns `true` when `schema` contains any [`DataType::Dictionary`] column,
@@ -157,8 +165,13 @@ fn data_type_contains_dictionary(data_type: &DataType) -> bool {
 /// Callers must only use this pool for schemas without [`DataType::Dictionary`]
 /// fields.
 struct BatchEncoderPool {
+    /// Arrow schema shared by every lazily initialized pooled [`StreamWriter`].
     schema: SchemaRef,
+    /// Arrow IPC write options (including compression codec) applied to each
+    /// pooled [`StreamWriter`].
     ipc_options: IpcWriteOptions,
+    /// Idle [`StreamWriter`] instances retained across batches so their
+    /// internal FlatBuffer and compression scratch buffers are reused.
     writers: Mutex<Vec<StreamWriter<Vec<u8>>>>,
 }
 
@@ -417,7 +430,10 @@ mod tests {
     use wyrd_spec::vala::api::{BifrostTableName, BulkLoadReceipt};
     use wyrd_spec::vala::ids::TableVersion;
 
-    use super::{BulkLoadOptions, encode_ipc_stream, schema_contains_dictionary};
+    use super::{
+        BulkLoadOptions, encode_ipc_stream, ipc_encode_concurrency_for_cpus,
+        schema_contains_dictionary,
+    };
     use crate::WyrdClient;
     use crate::bifrost::Bifrost;
     use crate::config::{ClientConfig, TokenCacheMode};
@@ -831,5 +847,19 @@ mod tests {
 
         let decoded = decode_ipc_chunks_via_stream_decoder(&chunks);
         assert_eq!(decoded, vec![batch_a, batch_b]);
+    }
+
+    /// Parallel IPC encoding concurrency scales proportionally with available
+    /// CPU count without an arbitrary upper cap, while keeping single-core
+    /// hosts sequential.
+    #[test]
+    fn ipc_encode_concurrency_scales_proportionally_without_fixed_cap() {
+        assert_eq!(ipc_encode_concurrency_for_cpus(0), 1);
+        assert_eq!(ipc_encode_concurrency_for_cpus(1), 1);
+        assert_eq!(ipc_encode_concurrency_for_cpus(2), 2);
+        assert_eq!(ipc_encode_concurrency_for_cpus(4), 2);
+        assert_eq!(ipc_encode_concurrency_for_cpus(16), 8);
+        assert_eq!(ipc_encode_concurrency_for_cpus(32), 16);
+        assert_eq!(ipc_encode_concurrency_for_cpus(64), 32);
     }
 }

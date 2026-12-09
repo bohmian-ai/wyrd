@@ -9,7 +9,7 @@
 //! directly to object storage (zero `SpillWriteSink` disk I/O), rolling files
 //! sequentially at `target_file_size_bytes * 7 / 8`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -772,6 +772,60 @@ const TINY_WRAPAROUND_FALLBACK_THRESHOLD: usize = 8;
 /// without per-batch monotonicity inspection.
 const UNSORTED_FALLBACK_THRESHOLD: usize = 2;
 
+/// Sliding-window upper-bound tracker for the maximum decoded Arrow byte size
+/// of any contiguous `SPILL_BLOCK_ROWS`-row chunk read back from a provisional
+/// Vortex file during overlap repair.
+///
+/// Tracks consecutive streamed batches whose interior row count stays strictly
+/// below [`SPILL_BLOCK_ROWS`]; every `SPILL_BLOCK_ROWS`-row scan chunk can
+/// intersect at most the batches currently in the window, so `max_bytes` is a
+/// sound decoded upper bound regardless of Vortex compression ratio or
+/// variable-length column skew.
+#[derive(Default)]
+struct ChunkDecodedBoundTracker {
+    /// Active sliding window of `(row_count, decoded_bytes)` entries.
+    window: VecDeque<(usize, usize)>,
+    /// Total rows currently in `window`.
+    window_rows: usize,
+    /// Total decoded bytes currently in `window`.
+    window_bytes: usize,
+    /// Maximum `window_bytes` observed across all streamed batches.
+    max_bytes: usize,
+}
+
+impl ChunkDecodedBoundTracker {
+    /// Records one non-empty streamed batch of `rows` rows and `decoded_bytes`
+    /// decoded Arrow bytes.
+    fn record(&mut self, rows: usize, decoded_bytes: usize) {
+        let bytes = decoded_bytes.max(1);
+        self.window.push_back((rows, bytes));
+        self.window_rows = self.window_rows.saturating_add(rows);
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        while self.window.len() >= 3 {
+            let front_rows = self.window.front().map_or(0, |&(r, _)| r);
+            let back_rows = self.window.back().map_or(0, |&(r, _)| r);
+            let interior_rows = self
+                .window_rows
+                .saturating_sub(front_rows)
+                .saturating_sub(back_rows);
+            if interior_rows < SPILL_BLOCK_ROWS {
+                break;
+            }
+            if let Some((evicted_rows, evicted_bytes)) = self.window.pop_front() {
+                self.window_rows = self.window_rows.saturating_sub(evicted_rows);
+                self.window_bytes = self.window_bytes.saturating_sub(evicted_bytes);
+            }
+        }
+        self.max_bytes = self.max_bytes.max(self.window_bytes);
+    }
+
+    /// Returns the recorded decoded byte upper bound for any
+    /// `SPILL_BLOCK_ROWS`-row chunk in this provisional file.
+    const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
 /// Completed provisional Vortex file staged in object storage with its
 /// verified `[min_key, max_key]` key bounds.
 struct StagedVortexFile {
@@ -790,6 +844,9 @@ struct StagedVortexFile {
     min_key: ReservedKey,
     /// Maximum sort key in this file, retaining its memory reservation.
     max_key: ReservedKey,
+    /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
+    /// chunk read back from this file during overlap repair.
+    max_chunk_decoded_bytes: usize,
 }
 
 /// In-flight background provisional Vortex sealer handle paired with its
@@ -801,6 +858,9 @@ struct StagedSealerHandle {
     min_key: ReservedKey,
     /// Maximum sort key of all rows sent to this sealer.
     max_key: ReservedKey,
+    /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
+    /// chunk read back from this file during overlap repair.
+    max_chunk_decoded_bytes: usize,
 }
 
 /// Active monotonic streaming Vortex sealer for one sorted partition.
@@ -818,6 +878,8 @@ struct ActiveSortedSealer {
     rows: u64,
     /// Total uncompressed bytes sent to this sealer so far.
     uncompressed_bytes: u64,
+    /// Sliding-window upper bound on decoded `SPILL_BLOCK_ROWS`-row chunks.
+    chunk_decoded_bound: ChunkDecodedBoundTracker,
 }
 
 /// Per-partition streaming-Vortex and fallback external-sort coordinator for
@@ -1098,6 +1160,7 @@ impl BulkWriterState {
                     file_size,
                     min_key: staged_handle.min_key,
                     max_key: staged_handle.max_key,
+                    max_chunk_decoded_bytes: staged_handle.max_chunk_decoded_bytes,
                 });
             }
         }
@@ -1124,6 +1187,7 @@ impl BulkWriterState {
                 sealer: StreamingSealer { tx, handle, .. },
                 min_key,
                 max_key,
+                chunk_decoded_bound,
                 ..
             } = active;
             drop(tx);
@@ -1131,6 +1195,7 @@ impl BulkWriterState {
                 handle,
                 min_key,
                 max_key,
+                max_chunk_decoded_bytes: chunk_decoded_bound.max_bytes(),
             });
             self.drain_staged_sealing_handles(self.sealer_limit)?;
         }
@@ -1178,48 +1243,104 @@ impl BulkWriterState {
                 Err(error) => return Err(error),
             }
         };
-        let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
+        // Register the spawned worker in `state.active_sealer` immediately so
+        // any subsequent fallible step (channel send or rollover-key clone)
+        // cannot detach the background sealer thread from drop-time settlement.
+        let slice_rows_usize = slice.batch.num_rows();
+        let slice_rows = u64::try_from(slice_rows_usize).unwrap_or(u64::MAX);
+        let decoded_bytes = batch_buffer_bytes(&slice.batch)
+            .max(slice.batch.get_array_memory_size())
+            .max(1);
         let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
-        sealer.queued_bytes.fetch_add(slice_bytes, Ordering::AcqRel);
-        if sealer.tx.send(slice).is_err() {
-            sealer.queued_bytes.fetch_sub(slice_bytes, Ordering::AcqRel);
-            let _ = sealer
-                .handle
-                .join()
-                .map_err(|_| BulkIngestError::Internal {
-                    detail: "bulk sorted Vortex sealer thread panicked".to_owned(),
-                })??;
+        {
+            let state = self
+                .sorted_partitions
+                .get_mut(partition)
+                .expect("sorted partition state exists");
+            state.active_sealer = Some(ActiveSortedSealer {
+                sealer,
+                min_key,
+                max_key,
+                pending_roll_boundary: None,
+                rows: 0,
+                uncompressed_bytes: 0,
+                chunk_decoded_bound: ChunkDecodedBoundTracker::default(),
+            });
+        }
+
+        let send_outcome = {
+            let state = self
+                .sorted_partitions
+                .get_mut(partition)
+                .expect("sorted partition state exists");
+            let active = state
+                .active_sealer
+                .as_mut()
+                .expect("active sorted sealer was just inserted");
+            active
+                .sealer
+                .queued_bytes
+                .fetch_add(slice_bytes, Ordering::AcqRel);
+            if active.sealer.tx.send(slice).is_err() {
+                active
+                    .sealer
+                    .queued_bytes
+                    .fetch_sub(slice_bytes, Ordering::AcqRel);
+                None
+            } else {
+                active.rows = slice_rows;
+                active.uncompressed_bytes = slice_bytes;
+                active
+                    .chunk_decoded_bound
+                    .record(slice_rows_usize, decoded_bytes);
+                let est = active.sealer.estimated_bytes.load(Ordering::Acquire);
+                let effective = if est > 0 {
+                    est
+                } else {
+                    active.sealer.queued_bytes.load(Ordering::Acquire)
+                };
+                Some(effective >= self.params.roll_target_bytes)
+            }
+        };
+        let Some(should_roll) = send_outcome else {
+            if let Some(failed) = self
+                .sorted_partitions
+                .get_mut(partition)
+                .and_then(|state| state.active_sealer.take())
+            {
+                let _ = failed
+                    .sealer
+                    .handle
+                    .join()
+                    .map_err(|_| BulkIngestError::Internal {
+                        detail: "bulk sorted Vortex sealer thread panicked".to_owned(),
+                    })??;
+            }
             return Err(BulkIngestError::Internal {
                 detail: format!(
                     "bulk sorted Vortex sealer closed unexpectedly for {}",
                     self.params.table_fqn
                 ),
             });
+        };
+        if should_roll {
+            let boundary = self
+                .sorted_partitions
+                .get(partition)
+                .and_then(|state| state.active_sealer.as_ref())
+                .expect("active sorted sealer exists")
+                .max_key
+                .try_clone(&self.params.memory_pool, "bifrost-bulk-rollover-keys")?;
+            let state = self
+                .sorted_partitions
+                .get_mut(partition)
+                .expect("sorted partition state exists");
+            state
+                .active_sealer
+                .as_mut()
+                .expect("active sorted sealer exists")
+                .pending_roll_boundary = Some(boundary);
         }
-        let est = sealer.estimated_bytes.load(Ordering::Acquire);
-        let effective = if est > 0 {
-            est
-        } else {
-            sealer.queued_bytes.load(Ordering::Acquire)
-        };
-        let should_roll = effective >= self.params.roll_target_bytes;
-        let pending_roll_boundary = if should_roll {
-            Some(max_key.try_clone(&self.params.memory_pool, "bifrost-bulk-rollover-keys")?)
-        } else {
-            None
-        };
-        let state = self
-            .sorted_partitions
-            .get_mut(partition)
-            .expect("sorted partition state exists");
-        state.active_sealer = Some(ActiveSortedSealer {
-            sealer,
-            min_key,
-            max_key,
-            pending_roll_boundary,
-            rows: slice_rows,
-            uncompressed_bytes: slice_bytes,
-        });
         Ok(())
     }
 
@@ -1239,7 +1360,11 @@ impl BulkWriterState {
         if self.params.cancel.is_cancelled() {
             return Err(BulkIngestError::ShuttingDown);
         }
-        let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
+        let slice_rows_usize = slice.batch.num_rows();
+        let slice_rows = u64::try_from(slice_rows_usize).unwrap_or(u64::MAX);
+        let decoded_bytes = batch_buffer_bytes(&slice.batch)
+            .max(slice.batch.get_array_memory_size())
+            .max(1);
         let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let send_outcome = {
             let state = self
@@ -1264,6 +1389,9 @@ impl BulkWriterState {
                 active.max_key = last_key;
                 active.rows = active.rows.saturating_add(slice_rows);
                 active.uncompressed_bytes = active.uncompressed_bytes.saturating_add(slice_bytes);
+                active
+                    .chunk_decoded_bound
+                    .record(slice_rows_usize, decoded_bytes);
                 let est = active.sealer.estimated_bytes.load(Ordering::Acquire);
                 let effective = if est > 0 {
                     est
@@ -1734,16 +1862,6 @@ impl BulkWriterState {
                 SortedPiece::Vortex(staged) => {
                     let staged = *staged;
                     replaced_keys.push(staged.object_key.clone());
-                    let record_count = staged.data_file.record_count().max(1);
-                    let rows_per_block = (SPILL_BLOCK_ROWS as u64).min(record_count);
-                    let est_uncompressed = staged.file_size.saturating_mul(4).max(4096);
-                    let estimated_block_bytes = usize::try_from(
-                        est_uncompressed
-                            .saturating_mul(rows_per_block)
-                            .div_ceil(record_count)
-                            .max(4096),
-                    )
-                    .unwrap_or(usize::MAX);
                     overlap_inputs.push(OverlapMergeInput::Vortex(VortexMergeInput {
                         objects: Arc::clone(&self.params.objects),
                         runtime: self.params.runtime.clone(),
@@ -1751,7 +1869,7 @@ impl BulkWriterState {
                         file_size: staged.file_size,
                         min_key: staged.min_key,
                         max_key: staged.max_key,
-                        estimated_block_bytes,
+                        max_chunk_decoded_bytes: staged.max_chunk_decoded_bytes.max(1),
                     }));
                 }
                 SortedPiece::Spill(run) => {
@@ -1790,11 +1908,19 @@ impl BulkWriterState {
 
         if !replaced_keys.is_empty() {
             let objects = Arc::clone(&self.params.objects);
-            let keys_to_delete = replaced_keys.clone();
-            self.params
+            let (confirmed_deleted, first_error) = self
+                .params
                 .runtime
-                .block_on(cleanup_uncommitted_objects(objects, keys_to_delete));
-            self.remove_deleted_uploaded_keys(&replaced_keys);
+                .block_on(delete_replaced_provisional_objects(objects, replaced_keys));
+            self.remove_deleted_uploaded_keys(&confirmed_deleted);
+            if let Some((failed_key, error)) = first_error {
+                return Err(BulkIngestError::Internal {
+                    detail: format!(
+                        "failed to delete replaced provisional Vortex object {failed_key} for {}: {error}",
+                        self.params.table_fqn
+                    ),
+                });
+            }
         }
         Ok(())
     }
@@ -2557,6 +2683,41 @@ fn relativize_uri(warehouse_prefix: &str, uri: &str) -> Result<String, BulkInges
             detail: format!("bulk object URI {uri} is outside warehouse {trimmed}"),
         })?;
     Ok(relative.to_owned())
+}
+
+/// Deletes every replaced provisional Vortex object in `keys` after overlap
+/// repair has settled its replacement files.
+///
+/// Returns `(confirmed_deleted, first_error)`. Only keys whose deletion
+/// succeeded or returned [`object_store::Error::NotFound`] are included in
+/// `confirmed_deleted`; any key whose deletion failed is omitted so callers
+/// retain it in `uploaded_keys` for abort-path cleanup and fail publication
+/// rather than leaving dead provisional objects behind.
+async fn delete_replaced_provisional_objects(
+    objects: Arc<dyn ObjectStore>,
+    keys: Vec<String>,
+) -> (Vec<String>, Option<(String, object_store::Error)>) {
+    let mut confirmed_deleted = Vec::with_capacity(keys.len());
+    let mut first_error = None;
+    for key in keys {
+        let path = object_store::path::Path::from(key.as_str());
+        match objects.delete(&path).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                confirmed_deleted.push(key);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    object_key = %key,
+                    error = %error,
+                    "failed to delete replaced provisional Vortex object after overlap repair"
+                );
+                if first_error.is_none() {
+                    first_error = Some((key, error));
+                }
+            }
+        }
+    }
+    (confirmed_deleted, first_error)
 }
 
 /// Deletes every object key in `keys` from `objects`, logging warnings on
@@ -4591,5 +4752,512 @@ mod tests {
                 "{label}: pool.reserved() must return to 0 after error/cancel cleanup"
             );
         }
+    }
+
+    /// When cloning `pending_roll_boundary` fails after spawning a sorted
+    /// sealer, the spawned worker remains registered in `active_sealer` and is
+    /// cancelled and joined on drop rather than detaching to race cleanup.
+    #[test]
+    fn open_sorted_sealer_key_clone_failure_retains_handle_for_settlement() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        );
+        let definition = sorted_test_table_definition();
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let pool = crate::resources::bounded_memory_pool(64 << 20);
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.sealer_settle_test".to_owned(),
+            table_location: format!("{warehouse}/tables/sealer_settle_test"),
+            warehouse_prefix: warehouse,
+            definition: Arc::clone(&definition),
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::new(Mutex::new(Vec::new())),
+            cancel: CancellationToken::new(),
+            effective_cpu: 2,
+        };
+
+        let mut writer = BulkWriterState::new(params);
+        let partition = PhysicalPartition::time_only(
+            crate::catalog::TimePartition::from_iceberg_transform_value(
+                crate::catalog::TimeGranularity::Day,
+                19_675,
+            )
+            .expect("day partition"),
+        );
+        let spec = SortKeySpec::try_new(
+            "bifrost.datasets.sealer_settle_test",
+            &user_schema,
+            definition.layout.sort_keys(),
+        )
+        .expect("sort spec");
+        writer.sorted_partitions.insert(
+            partition.clone(),
+            SortedPartitionState {
+                spec: spec.clone_for_worker().expect("clone spec"),
+                schema: Arc::clone(&user_schema),
+                active_sealer: None,
+                staged_files: Vec::new(),
+                sort_buffer: None,
+                tiny_wraparound_count: 0,
+                unsorted_batch_count: 0,
+                force_sort_buffer: false,
+            },
+        );
+
+        let long_payload = "x".repeat(4096);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&user_schema),
+            vec![
+                Arc::new(arrow::array::Int64Array::from(vec![1_i64, 2_i64])),
+                Arc::new(arrow::array::StringArray::from(vec![
+                    long_payload.as_str(),
+                    long_payload.as_str(),
+                ])),
+            ],
+        )
+        .expect("build batch");
+        let slice = ReservedBatch::try_new(batch, &pool, "test-slice").expect("reserve slice");
+        let (min_key, max_key) = match spec
+            .inspect_batch_order_reserved(&slice.batch, &pool)
+            .expect("inspect order")
+            .expect("non-empty batch")
+        {
+            BatchOrder::Monotonic {
+                first_key,
+                last_key,
+            } => (first_key, last_key),
+            BatchOrder::SingleWraparound { .. } | BatchOrder::Unsorted => {
+                panic!("expected monotonic batch")
+            }
+        };
+
+        // Measure the exact reservation taken by `RemoteObjectSink::open_with_pool`
+        // so we leave enough room for `spawn_streaming_sealer` to open and start
+        // its background worker while forcing `max_key.try_clone` to fail with
+        // `CapacityExceeded`.
+        let before_probe = pool.reserved();
+        let probe_sink = RemoteObjectSink::open_with_pool(
+            Arc::clone(&store),
+            rt.handle().clone(),
+            "probe-sink-reservation",
+            &pool,
+        )
+        .expect("open probe sink");
+        let sink_bytes = pool.reserved().saturating_sub(before_probe);
+        drop(probe_sink);
+
+        let remaining = (64_usize << 20)
+            .saturating_sub(pool.reserved())
+            .saturating_sub(sink_bytes);
+        let exhaust = reserve_pool_bytes(&pool, "test-exhaust", remaining).expect("exhaust pool");
+
+        let err = writer
+            .open_sorted_sealer_with_batch(&partition, slice, min_key, max_key)
+            .expect_err("rollover key clone must fail on exhausted pool");
+        assert!(
+            matches!(err, BulkIngestError::CapacityExceeded { .. }),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert!(
+            writer
+                .sorted_partitions
+                .get(&partition)
+                .expect("partition state")
+                .active_sealer
+                .is_some(),
+            "spawned sealer handle must stay registered in active_sealer for drop-time settlement"
+        );
+
+        drop(exhaust);
+        drop(writer);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all reservations must release to 0 after writer drop settles the worker"
+        );
+    }
+
+    /// Overlap repair pre-reserves the trustworthy `max_chunk_decoded_bytes`
+    /// decode+cast bound before decoding any Vortex chunk, refusing with
+    /// `CapacityExceeded` on a constrained pool even when the compressed
+    /// Vortex file size is tiny.
+    #[test]
+    fn vortex_overlap_repair_refuses_pre_decode_on_constrained_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        );
+        let definition = sorted_test_table_definition();
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let stage_pool = crate::resources::bounded_memory_pool(64 << 20);
+        let uploaded_keys = Arc::new(Mutex::new(Vec::new()));
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.vortex_pre_decode_bound".to_owned(),
+            table_location: format!("{warehouse}/tables/vortex_pre_decode_bound"),
+            warehouse_prefix: warehouse,
+            definition: Arc::clone(&definition),
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&stage_pool),
+            uploaded_keys: Arc::clone(&uploaded_keys),
+            cancel: CancellationToken::new(),
+            effective_cpu: 2,
+        };
+
+        // Stage two overlapping provisional Vortex files with highly
+        // compressible repeated 1 KiB strings (~1 MiB uncompressed each,
+        // tiny compressed Vortex file size).
+        let mut writer = BulkWriterState::new(params);
+        let repeated = "A".repeat(1024);
+        for range in [0_i64..1024, 512_i64..1536] {
+            let keys: Vec<i64> = range.collect();
+            let payloads: Vec<&str> = vec![repeated.as_str(); keys.len()];
+            let batch = RecordBatch::try_new(
+                Arc::clone(&user_schema),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("build compressible batch");
+            let reserved =
+                ReservedBatch::try_new(batch, &stage_pool, "stage-batch").expect("reserve batch");
+            writer.write_batch(reserved).expect("stage monotonic batch");
+        }
+
+        let partition = writer
+            .sorted_partitions
+            .keys()
+            .next()
+            .expect("sorted partition present")
+            .clone();
+        writer
+            .retire_sorted_sealer(&partition)
+            .expect("retire active sealer");
+        writer
+            .drain_staged_sealing_handles(0)
+            .expect("drain staged sealers");
+
+        let state = writer
+            .sorted_partitions
+            .remove(&partition)
+            .expect("sorted partition state");
+        assert_eq!(state.staged_files.len(), 2);
+        let max_file_size = state
+            .staged_files
+            .iter()
+            .map(|f| f.file_size)
+            .max()
+            .expect("staged files non-empty");
+        let min_decoded_bound = state
+            .staged_files
+            .iter()
+            .map(|f| f.max_chunk_decoded_bytes)
+            .min()
+            .expect("staged files non-empty");
+        assert!(
+            min_decoded_bound > usize::try_from(max_file_size).unwrap_or(0) * 8,
+            "expected highly compressible file (file_size={max_file_size}, max_chunk_decoded_bytes={min_decoded_bound})"
+        );
+
+        // Constrain the repair memory pool so `file_size * 4` + reader init
+        // would have fit, while the real `max_chunk_decoded_bytes * 2`
+        // pre-decode workspace reservation must refuse before decoding.
+        let tight_pool_limit = min_decoded_bound + (512 << 10);
+        let tight_pool = crate::resources::bounded_memory_pool(tight_pool_limit);
+        let inputs: Vec<OverlapMergeInput> = state
+            .staged_files
+            .into_iter()
+            .map(|staged| {
+                OverlapMergeInput::Vortex(VortexMergeInput {
+                    objects: Arc::clone(&store),
+                    runtime: rt.handle().clone(),
+                    object_key: staged.object_key,
+                    file_size: staged.file_size,
+                    min_key: staged.min_key,
+                    max_key: staged.max_key,
+                    max_chunk_decoded_bytes: staged.max_chunk_decoded_bytes,
+                })
+            })
+            .collect();
+
+        let err = merge_overlap_inputs(
+            inputs,
+            &state.spec,
+            &state.schema,
+            &tight_pool,
+            // Pass a generous residency ceiling so `VortexRunCursor::advance`
+            // itself exercises the pre-decode reservation check.
+            tight_pool_limit * 16,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .expect_err("pre-decode reservation must refuse on constrained pool");
+        assert!(
+            matches!(err, BulkIngestError::CapacityExceeded { .. }),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "tight pool reservations must unwind cleanly on refusal"
+        );
+    }
+
+    /// When deleting a replaced provisional Vortex object fails after overlap
+    /// repair, `repair_overlapping_component` fails the bulk load and retains
+    /// the unconfirmed object key in `uploaded_keys` so abort cleanup can retry
+    /// deletion rather than publishing with dead provisional objects left over.
+    #[test]
+    fn repair_overlapping_component_delete_failure_fails_load_and_preserves_key_for_cleanup() {
+        use std::fmt;
+        use std::ops::Range;
+
+        use async_trait::async_trait;
+        use bytes::Bytes;
+        use futures_util::stream::BoxStream;
+        use object_store::{
+            CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+            ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+            path::Path as ObjPath,
+        };
+
+        /// Object store wrapper that injects a deletion error for any key
+        /// containing `fail_delete_needle`.
+        struct FailDeleteStore {
+            /// Inner local filesystem store.
+            inner: Arc<dyn ObjectStore>,
+            /// Key substring whose `delete` calls fail.
+            fail_delete_needle: String,
+        }
+
+        impl fmt::Debug for FailDeleteStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct("FailDeleteStore").finish()
+            }
+        }
+
+        impl fmt::Display for FailDeleteStore {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("FailDeleteStore")
+            }
+        }
+
+        #[async_trait]
+        impl ObjectStore for FailDeleteStore {
+            async fn put_opts(
+                &self,
+                location: &ObjPath,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> object_store::Result<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &ObjPath,
+                opts: PutMultipartOptions,
+            ) -> object_store::Result<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &ObjPath,
+                options: GetOptions,
+            ) -> object_store::Result<GetResult> {
+                self.inner.get_opts(location, options).await
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &ObjPath,
+                ranges: &[Range<u64>],
+            ) -> object_store::Result<Vec<Bytes>> {
+                self.inner.get_ranges(location, ranges).await
+            }
+
+            fn delete_stream(
+                &self,
+                locations: BoxStream<'static, object_store::Result<ObjPath>>,
+            ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+                use futures_util::StreamExt as _;
+                let inner = Arc::clone(&self.inner);
+                let needle = self.fail_delete_needle.clone();
+                locations
+                    .then(move |loc| {
+                        let inner = Arc::clone(&inner);
+                        let needle = needle.clone();
+                        async move {
+                            let path = loc?;
+                            if path.as_ref().contains(&needle) {
+                                return Err(object_store::Error::Generic {
+                                    store: "fail-delete",
+                                    source: "injected provisional delete failure".into(),
+                                });
+                            }
+                            inner.delete(&path).await?;
+                            Ok(path)
+                        }
+                    })
+                    .boxed()
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&ObjPath>,
+            ) -> object_store::Result<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &ObjPath,
+                to: &ObjPath,
+                options: CopyOptions,
+            ) -> object_store::Result<()> {
+                self.inner.copy_opts(from, to, options).await
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base_store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        );
+        let fault_store: Arc<dyn ObjectStore> = Arc::new(FailDeleteStore {
+            inner: Arc::clone(&base_store),
+            fail_delete_needle: "/00000-".to_owned(),
+        });
+        let definition = sorted_test_table_definition();
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let pool = crate::resources::bounded_memory_pool(64 << 20);
+        let uploaded_keys = Arc::new(Mutex::new(Vec::new()));
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.repair_delete_fail".to_owned(),
+            table_location: format!("{warehouse}/tables/repair_delete_fail"),
+            warehouse_prefix: warehouse,
+            definition: Arc::clone(&definition),
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&fault_store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&pool),
+            uploaded_keys: Arc::clone(&uploaded_keys),
+            cancel: CancellationToken::new(),
+            effective_cpu: 2,
+        };
+
+        let make_batch = |keys: &[i64]| -> ReservedBatch {
+            let payloads: Vec<String> = keys.iter().map(|k| format!("v-{k:04}")).collect();
+            let batch = RecordBatch::try_new(
+                Arc::clone(&user_schema),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(keys.to_vec())),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("build batch");
+            ReservedBatch::try_new(batch, &pool, "test-delete-fail").expect("reserve")
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        // Overlapping provisional files: 00000 (`[100..200)`) and 00001 (`[150..250)`).
+        tx.blocking_send(make_batch(&(100..200).collect::<Vec<_>>()))
+            .expect("send b0");
+        tx.blocking_send(make_batch(&(150..250).collect::<Vec<_>>()))
+            .expect("send b1");
+        drop(tx);
+
+        let err = run_bulk_writer(rx, params)
+            .expect_err("provisional delete failure must fail bulk load");
+        assert!(
+            matches!(err, BulkIngestError::Internal { ref detail } if detail.contains("failed to delete replaced provisional Vortex object")),
+            "expected provisional delete Internal error, got {err:?}"
+        );
+
+        let retained_keys = uploaded_keys.lock().expect("uploaded keys").clone();
+        assert!(
+            retained_keys.iter().any(|k| k.contains("/00000-")),
+            "unconfirmed provisional key /00000- must stay in uploaded_keys for cleanup, got {retained_keys:?}"
+        );
+        assert!(
+            !retained_keys.iter().any(|k| k.contains("/00001-")),
+            "confirmed-deleted provisional key /00001- should be removed from uploaded_keys, got {retained_keys:?}"
+        );
+
+        // Retry cleanup against the underlying healthy store and confirm 0 objects remain.
+        rt.block_on(cleanup_uncommitted_objects(
+            Arc::clone(&base_store),
+            retained_keys,
+        ));
+        let remaining = list_all_object_keys(&rt, &base_store);
+        assert!(
+            remaining.is_empty(),
+            "abort cleanup must remove all retained provisional and replacement objects, found {remaining:?}"
+        );
+        assert_eq!(pool.reserved(), 0);
     }
 }

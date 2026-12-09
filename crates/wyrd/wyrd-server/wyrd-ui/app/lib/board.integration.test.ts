@@ -510,6 +510,69 @@ test('05: Home and Account documents read the selected session and the profile o
   }
 }, timeout);
 
+/** An access token for `tenant`'s admin API key, from the server's token exchange. */
+async function adminToken(tenant: Tenant): Promise<string> {
+  const response = await fetch(`${fixture.server}/auth/token`, {
+    method: 'POST',
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange', subject_token: tenant.adminKey, subject_token_type: 'urn:wyrd:oauth:token-type:api_key' }),
+  });
+  return ((await response.json()) as { access_token: string }).access_token;
+}
+
+test('05: the next request after an authority change reflects the current authority', async () => {
+  const { context } = await humanInA();
+  const people = `/t/${A.key}/settings/people`;
+  try {
+    // A viewer may not list the workspace's people.
+    expect((await documentOf(context, people)).html).toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    const token = await adminToken(A);
+    const auth = { 'x-wyrd-access-token': `Bearer ${token}` };
+    const listed = (await (await fetch(`${fixture.server}/v1/principals?limit=50`, { headers: auth })).json()) as { principals: { principal_id: string; name?: string | null }[] };
+    const human = listed.principals.find((principal) => principal.name === `${A.service}-human`);
+    expect(human, JSON.stringify(listed)).toBeTruthy();
+    const granted = await fetch(`${fixture.server}/v1/access/bindings`, {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json', 'idempotency-key': crypto.randomUUID() },
+      body: JSON.stringify({ subject: { principal: { id: human!.principal_id, kind: 'user' } }, role: 'admin', scope: 'all' }),
+    });
+    expect(granted.status).toBeLessThan(300);
+    // The same session's next request may.
+    const after = await documentOf(context, people);
+    expect(after.html).not.toContain('WYRD_PERMISSION_403_DENIED_RBAC');
+    expect(after.html).toContain(`${A.service}-human`);
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+test('05: Gateway Overview pages its models through the models resource alone', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  const gatewayReads: string[] = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.origin === fixture.origin && (url.pathname.endsWith('.data') || url.pathname.includes('/settings/gateway'))) gatewayReads.push(url.pathname + url.search);
+  });
+  try {
+    await open(board, `/t/${A.key}/settings/gateway`);
+    const main = () => page.locator('main').innerText();
+    await eventually(main).toContain('m00');
+    expect(await main()).not.toContain('m50');
+    gatewayReads.length = 0;
+    const mark = proxy.seen.length;
+    await page.getByRole('link', { name: 'Next models' }).click();
+    await eventually(main).toContain('m50');
+    await board.idle();
+    expect(await main()).not.toContain('m00');
+    expect(gatewayReads.map((path) => path.split('?')[0])).toEqual([`/t/${A.key}/settings/gateway/models.data`]);
+    const upstream = proxy.seen.slice(mark);
+    expect(upstream.filter((entry) => !entry.path.startsWith('/v1/query')).map((entry) => `${entry.method} ${entry.path}`)).toEqual([`GET /auth/browser/session?tenant=${A.key}`]);
+    for (const entry of upstream.filter((each) => each.path.startsWith('/v1/query'))) expect(entry.sql).toContain("requested_model['model']");
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
 test('09: Older then Newer returns to the first page, and a population or sort change starts over', async () => {
   const board = await signedIn();
   const { page, context } = board;

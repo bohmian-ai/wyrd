@@ -891,7 +891,8 @@ async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
 /// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
 /// `ERROR` past the first, and `records` direct verifications of its
 /// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
-/// failing every third, a local password User `<service>-human` holding
+/// failing every third, up to 51 refused Gateway calls each naming its own
+/// model, a local password User `<service>-human` holding
 /// `viewer`, and one saved Dashboard over its logs whose
 /// authored panel order (trend, total, errors) differs from its saved visual
 /// order (total and errors above trend). Returns the tenant's admin key, the
@@ -957,6 +958,25 @@ async fn seed_board(
         }),
     )
     .await;
+    // Each refused Gateway call still records its requested model, so 51
+    // models give Gateway Overview's 50-row model table a second page.
+    for index in 0..seed.records.min(51) {
+        let answer = reqwest::Client::new()
+            .post(format!("{server}/v1/chat/completions"))
+            .bearer_auth(&token)
+            .json(
+                &json!({ "model": format!("board/m{index:02}"), "max_completion_tokens": 16,
+                "messages": [{ "role": "user", "content": "hi" }] }),
+            )
+            .send()
+            .await
+            .expect("gateway answers");
+        assert_eq!(
+            answer.status(),
+            reqwest::StatusCode::NOT_FOUND,
+            "an undeployed model is refused"
+        );
+    }
     let prompt = |version: &str| {
         json!({ "apiVersion": "wyrd/v1", "kind": "Prompt",
             "metadata": { "name": format!("{}-prompt", seed.service), "version": version },

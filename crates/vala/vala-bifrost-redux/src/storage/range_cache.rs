@@ -1365,6 +1365,42 @@ impl CachedDecodedVarBinView {
         }
     }
 
+    /// Estimates the newly allocated Arrow buffer bytes required by
+    /// [`Self::to_arrow_array`] for `expected_dt` (excluding shared [`FlatDict`]
+    /// payload/offsets already charged at [`ImmutableFileCache`]).
+    ///
+    /// - Zero-copy `Utf8`/`Binary` over a `FlatDict` whose offsets fit `i32`
+    ///   allocates `0` new bytes.
+    /// - `Utf8View`/`BinaryView` over a `FlatDict` delegates to Vortex
+    ///   `varbin_to_canonical`, allocating one 16-byte `BinaryView` descriptor
+    ///   per dictionary entry (`len * 16`) while borrowing the underlying
+    ///   string payload.
+    /// - Other target types require an Arrow cast allocating the full output.
+    #[must_use]
+    pub(crate) fn arrow_allocation_bytes(&self, expected_dt: &DataType) -> usize {
+        match &self.backing {
+            DecodedDictBacking::Flat { flat, .. } => {
+                let f = flat.flat();
+                if matches!(expected_dt, DataType::Utf8 | DataType::Binary)
+                    && i32::try_from(f.offsets.last().copied().unwrap_or(0)).is_ok()
+                {
+                    0
+                } else if matches!(expected_dt, DataType::Utf8View | DataType::BinaryView) {
+                    f.len().saturating_mul(std::mem::size_of::<u128>())
+                } else {
+                    f.retained_bytes()
+                }
+            }
+            DecodedDictBacking::VarBinView(arr) => {
+                if matches!(expected_dt, DataType::Utf8View | DataType::BinaryView) {
+                    0
+                } else {
+                    usize::try_from(arr.nbytes()).unwrap_or(0)
+                }
+            }
+        }
+    }
+
     /// Exports this dictionary to an Arrow array matching `expected_dt`, sharing
     /// [`FlatDict`] offsets/bytes zero-copy when `expected_dt` is `Utf8` or
     /// `Binary` (`did_cast = false` when zero-copy over charged `FlatDict`).

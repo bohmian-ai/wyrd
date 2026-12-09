@@ -1096,10 +1096,12 @@ impl AsyncFileReader for TenantParquetReader {
 ///
 /// A distributed stage reaches a worker as protobuf, which carries the scan
 /// but never its reads, so the decoded scan would read without the proof;
-/// [`Self::bind`] restores the reads the leader composed through upstream's
-/// [`WorkerPlanRewriteHandler`] seam: [`super::vortex_scan::vortex_source`]'s
-/// for a Vortex scan, this tenant's Parquet reader factory for a Parquet
-/// scan. A file is therefore proved identically wherever its scan runs.
+/// [`Self::bind`] restores the Vortex warehouse reads the leader composed
+/// through upstream's [`WorkerPlanRewriteHandler`] seam via
+/// [`super::vortex_scan::bind_warehouse_source`] and binds the follower
+/// attempt's cancellation token and governed memory pool. Non-Vortex or
+/// non-warehouse file scans are rejected closed, so every distributed stage
+/// file is proved identically wherever its scan runs.
 #[derive(Debug)]
 pub(crate) struct TenantWarehouseReads {
     /// The node's warehouse store and footer cache.

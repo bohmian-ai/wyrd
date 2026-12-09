@@ -2199,7 +2199,14 @@ impl Oracle {
             audit.permission_digest,
             audit.deadline,
         );
-        audit_and_bind_with(self.audit.as_ref(), audit, retained, cut_deadline, live, profile)
+        audit_and_bind_with(
+            self.audit.as_ref(),
+            audit,
+            retained,
+            cut_deadline,
+            live,
+            profile,
+        )
     }
 
     /// Runs one complete SQL attempt from one build to a settled query stream.

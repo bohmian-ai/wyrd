@@ -528,6 +528,9 @@ impl Drop for OnPairFlightGuard<'_> {
 /// loop so at most one peer can become the next evaluator — never splitting
 /// flights or duplicating entries/reservations.
 pub(crate) struct SharedDictEvalRegistry {
+    /// Query execution memory pool used to pre-charge newly allocated Arrow
+    /// dictionary input descriptors (such as `Utf8View` `BinaryView` buffers).
+    pool: Arc<dyn MemoryPool>,
     /// Optional node-wide LRU cache of immutable unpacked [`CompressedOnPairDict`]s.
     onpair_cache: Option<Arc<DecodedOnPairCache>>,
     /// Mutex-protected entry table, in-flight set, retained sources, and reservation.
@@ -557,6 +560,7 @@ impl SharedDictEvalRegistry {
         let reservation =
             MemoryConsumer::new("VortexAggregateExec[shared_dict_eval]").register(pool);
         Self {
+            pool: Arc::clone(pool),
             onpair_cache,
             inner: Mutex::new(DictEvalRegistryState {
                 entries: Vec::new(),
@@ -588,6 +592,14 @@ impl SharedDictEvalRegistry {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+    }
+
+    /// Creates an empty [`MemoryReservation`] against this query's execution
+    /// pool for pre-allocating newly materialized Arrow dictionary inputs
+    /// (such as `Utf8View` `BinaryView` descriptors).
+    #[must_use]
+    fn new_decoded_input_reservation(&self) -> MemoryReservation {
+        MemoryConsumer::new("VortexAggregateExec[dict_eval_arrow_input]").register(&self.pool)
     }
 
     /// Returns the bytes currently reserved by this registry.
@@ -869,6 +881,9 @@ struct CachedDecodedInput {
     array: ArrayRef,
     /// Estimated heap bytes retained by [`Self::array`].
     allocated_bytes: usize,
+    /// Live query-pool reservation backing [`Self::allocated_bytes`] while
+    /// this decoded Arrow input remains cached.
+    _reservation: Option<MemoryReservation>,
 }
 
 /// Per-worker lightweight L1 MRU cache of [`SharedDictEvalRegistry`] handles
@@ -931,10 +946,23 @@ impl DictEvalCache {
     /// Looks up or decodes `source_values` to an Arrow `ArrayRef` matching
     /// `expected_field`, sharing decoded `VarBinViewArray`s through `shared_dicts`
     /// so `OnPair` string dictionaries are never decompressed twice.
+    ///
+    /// Newly allocated backing bytes — including `BinaryView` descriptor arrays
+    /// (`len * 16`) materialized when projecting a charged `FlatDict` to
+    /// `Utf8View`/`BinaryView` — are reserved against `shared_eval`'s query
+    /// `MemoryPool` **before** materialization and kept charged while retained.
+    /// Repeated lookups for the same `(source_values, expected_dt)` reuse the
+    /// cached entry and share its single reservation.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DataFusionError`] if pre-allocation memory admission fails
+    /// or Arrow conversion/casting fails.
     fn get_or_decode_arrow_input(
         &mut self,
         source_values: &VortexArrayRef,
         expected_field: &arrow::datatypes::Field,
+        shared_eval: &SharedDictEvalRegistry,
         shared_dicts: Option<&SharedBorrowedDictRegistry>,
         ctx: &mut ExecutionCtx,
     ) -> DataFusionResult<ArrayRef> {
@@ -949,44 +977,66 @@ impl DictEvalCache {
             return Ok(Arc::clone(&self.decoded_inputs[0].array));
         }
 
-        let (arrow_vals, did_cast) = if is_str_or_bin_type(expected_dt)
-            && let Some(registry) = shared_dicts
-        {
-            let (_, vbv) = registry.get_or_decode_varbinview(source_values, ctx)?;
-            let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
-            (arr, did_cast_inner)
-        } else if let Some(retained) =
-            crate::storage::file_cache::extract_retained_flat_dict(source_values)
-        {
-            let vbv = crate::storage::CachedDecodedVarBinView::from_retained_flat_dict(retained);
-            let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
-            (arr, did_cast_inner)
-        } else {
-            let arr = source_values
-                .clone()
-                .execute_arrow(Some(expected_field), ctx)
-                .map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let (arr, did_cast_inner) = if arr.data_type() == expected_dt {
-                (arr, false)
+        let reservation = shared_eval.new_decoded_input_reservation();
+        let (arrow_vals, did_cast, descriptor_bytes, backed_by_shared_dict) =
+            if is_str_or_bin_type(expected_dt)
+                && let Some(registry) = shared_dicts
+            {
+                let (_, vbv) = registry.get_or_decode_varbinview(source_values, ctx)?;
+                let pre_alloc = vbv.arrow_allocation_bytes(expected_dt);
+                if pre_alloc > 0 {
+                    reservation.try_grow(pre_alloc)?;
+                }
+                let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
+                (arr, did_cast_inner, pre_alloc, true)
+            } else if let Some(retained) =
+                crate::storage::file_cache::extract_retained_flat_dict(source_values)
+            {
+                let is_charged = retained.is_charged();
+                let vbv =
+                    crate::storage::CachedDecodedVarBinView::from_retained_flat_dict(retained);
+                let pre_alloc = vbv.arrow_allocation_bytes(expected_dt);
+                if pre_alloc > 0 {
+                    reservation.try_grow(pre_alloc)?;
+                }
+                let (arr, did_cast_inner) = vbv.to_arrow_array(expected_dt, expected_field, ctx)?;
+                (arr, did_cast_inner, pre_alloc, is_charged)
             } else {
-                (
-                    arrow::compute::cast(&arr, expected_dt)
-                        .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
-                    true,
-                )
+                let pre_alloc = usize::try_from(source_values.nbytes()).unwrap_or(0);
+                if pre_alloc > 0 {
+                    reservation.try_grow(pre_alloc)?;
+                }
+                let arr = source_values
+                    .clone()
+                    .execute_arrow(Some(expected_field), ctx)
+                    .map_err(|e| DataFusionError::External(Box::new(e)))?;
+                let (arr, did_cast_inner) = if arr.data_type() == expected_dt {
+                    (arr, false)
+                } else {
+                    (
+                        arrow::compute::cast(&arr, expected_dt)
+                            .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?,
+                        true,
+                    )
+                };
+                (arr, did_cast_inner, 0, false)
             };
-            (arr, did_cast_inner)
-        };
-        let backed_by_shared_dict = (is_str_or_bin_type(expected_dt) && shared_dicts.is_some())
-            || crate::storage::file_cache::extract_retained_flat_dict(source_values)
-                .is_some_and(|r| r.is_charged());
-        // Avoid double-charging zero-copy Arrow views backed by buffers already
-        // accounted in `SharedBorrowedDictRegistry` or `ImmutableFileCache`.
+        // Avoid double-charging zero-copy Arrow string/offset buffers already
+        // accounted in `SharedBorrowedDictRegistry` or `ImmutableFileCache`,
+        // while keeping newly allocated `BinaryView` descriptor buffers (and
+        // any cast buffers) charged for their full cached lifetime.
         let allocated_bytes = if backed_by_shared_dict && !did_cast {
-            0
+            descriptor_bytes
         } else {
             arrow_vals.get_array_memory_size()
         };
+        let current_reserved = reservation.size();
+        if allocated_bytes > current_reserved {
+            reservation.try_grow(allocated_bytes - current_reserved)?;
+        } else if allocated_bytes < current_reserved {
+            reservation.shrink(current_reserved - allocated_bytes);
+        }
+        let held_reservation = (allocated_bytes > 0).then_some(reservation);
         if self.decoded_inputs.len() >= 16 {
             self.decoded_inputs.pop();
         }
@@ -997,6 +1047,7 @@ impl DictEvalCache {
                 data_type: expected_dt.clone(),
                 array: Arc::clone(&arrow_vals),
                 allocated_bytes,
+                _reservation: held_reservation,
             },
         );
         Ok(arrow_vals)
@@ -1436,7 +1487,8 @@ fn try_eval_on_dict_values(
     // 3. Generic DataFusion PhysicalExpr evaluation over 1-column Arrow batch of `values`,
     // reusing the cached decoded Arrow input array across multiple expressions on the same dict.
     let expected_field = spec.input_schema.field(0);
-    let arrow_vals = cache.get_or_decode_arrow_input(values, expected_field, shared_dicts, ctx)?;
+    let arrow_vals =
+        cache.get_or_decode_arrow_input(values, expected_field, shared_eval, shared_dicts, ctx)?;
     let dict_batch = RecordBatch::try_new(Arc::clone(&spec.input_schema), vec![arrow_vals])
         .map_err(|e| DataFusionError::ArrowError(Box::new(e), None))?;
 

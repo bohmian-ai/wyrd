@@ -180,6 +180,19 @@ test('loaded Runs are reused across tabs: summaries need no read, a record is re
   expect(cache.run('a')).toBeUndefined();
 });
 
+test('a newer summary updates a loaded running record and keeps its Cards and hardware state', () => {
+  const cache = new RunCache();
+  const cards = [{ card: EXPERIMENT, role: 'input' }];
+  const hardware = { enabled: true, limitations: [] };
+  cache.remember([{ ...record('a'), status: 'running', description: 'old', cards, hardware } as unknown as CardTypes.RunRecord]);
+  const metrics = [{ name: 'loss', step: 9, value: 0.1, timestamp: '2026-12-01T00:09:00Z' }];
+  cache.remember([{ ...summary('a', { lr: { type: 'float', value: 0.1 } }), status: 'finished', ended_at: '2026-12-01T00:10:00Z', metrics } as unknown as CardTypes.RunSummary]);
+  const updated = cache.record('a');
+  expect(updated).toMatchObject({ status: 'finished', ended_at: '2026-12-01T00:10:00Z', metrics, parameters: { lr: { type: 'float', value: 0.1 } }, cards, hardware });
+  expect(updated).not.toHaveProperty('description');
+  expect(cache.run('a')).toBe(updated);
+});
+
 test('hardware series keep recorded points in time order with their scope and unit, and a limitation is a gap, never zero', () => {
   const rows = [
     ['network.bytes_recv', 2048, '2026-12-01T00:00:20+00:00', 2, 0],

@@ -221,17 +221,28 @@ function isRecord(run: KnownRun): run is CardTypes.RunRecord {
  * The Runs the workspace has loaded, so switching tabs reuses a Run's identity
  * and recorded values instead of reading them again. A full record is read
  * only for tabs that need it (Hardware, Lineage) and kept beside its summary;
- * a refresh remembers the newer copy. `retain` keeps only the Runs on screen.
+ * a refresh remembers the newer copy, and a newer summary updates the record. `retain` keeps only the Runs on screen.
  */
 export class RunCache {
   readonly #summaries = new Map<string, CardTypes.RunSummary>();
   readonly #records = new Map<string, CardTypes.RunRecord>();
 
-  /** Remember each Run's latest copy. */
+  /**
+   * Remember each Run's latest copy. A newer summary of a Run whose record is
+   * loaded replaces every summary field of that record (status, end time,
+   * metrics, parameters, labels, ...) and keeps only the record's Cards and
+   * hardware state, so the selected Run never shows an older status than the
+   * listing beside it.
+   */
   remember(runs: readonly KnownRun[]): void {
     for (const run of runs) {
-      if (isRecord(run)) this.#records.set(run.run_id, run);
-      else this.#summaries.set(run.run_id, run);
+      if (isRecord(run)) {
+        this.#records.set(run.run_id, run);
+        continue;
+      }
+      this.#summaries.set(run.run_id, run);
+      const record = this.#records.get(run.run_id);
+      if (record) this.#records.set(run.run_id, { ...run, cards: record.cards, hardware: record.hardware });
     }
   }
 

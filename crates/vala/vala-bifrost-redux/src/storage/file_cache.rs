@@ -722,6 +722,26 @@ impl<V> CacheOutcome<V> {
     }
 }
 
+/// Outcome of a pre-allocation cache lookup or admission that returns
+/// [`Self::Refused`] **before** invoking `build` when namespace admission is
+/// denied.
+///
+/// Consumers with an execution `MemoryPool` (such as Layer-1 segment unwrap
+/// and front-coded dictionary expansion) reserve execution memory on
+/// [`Self::Refused`] prior to running any codec or expansion allocation.
+#[derive(Debug)]
+pub enum CacheAdmissionOutcome<V> {
+    /// Served from cache (hit or newly admitted under namespace reservation).
+    Cached(Arc<ChargedEntry<V>>),
+    /// Built after pre-allocation admission, then refused during post-build
+    /// size reconciliation; caller must account `V` against its execution pool.
+    Uncached(V),
+    /// Namespace budget or shared metadata pool refused pre-allocation
+    /// admission **before** `build` ran; caller must obtain execution admission
+    /// before running any allocation.
+    Refused,
+}
+
 /// Counters tracking cache hits, misses, coalesced single-flight waits,
 /// evictions, and pool refusals.
 #[derive(Debug, Default)]
@@ -1535,24 +1555,22 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
     }
 
     /// Looks up `key` or coalesces concurrent misses onto a single leader with
-    /// optional cancellation support.
-    ///
-    /// `estimated_bytes` is reserved against both `in_flight_bytes` and the
-    /// shared `MemoryPool` **before** `build` is invoked, then reconciled
-    /// against `value.retained_bytes()` on insert.
+    /// optional cancellation support, returning
+    /// [`CacheAdmissionOutcome::Refused`] **before** invoking `build` when
+    /// namespace pre-allocation admission fails.
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    fn get_or_try_insert_cancellable<E>(
+    fn try_get_or_insert_cancellable<E>(
         &self,
         key: K,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<V, E>,
-    ) -> Result<CacheOutcome<V>, CacheAdmissionError<E>> {
+    ) -> Result<CacheAdmissionOutcome<V>, CacheAdmissionError<E>> {
         let idx = self.shard_index(&key);
         let mut guard = loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -1566,7 +1584,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                     let entry = Arc::clone(existing);
                     state.touch(&key);
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(CacheOutcome::Cached(entry));
+                    return Ok(CacheAdmissionOutcome::Cached(entry));
                 }
                 if let Some(slot) = state.in_flight.get(&key) {
                     Some(Arc::clone(slot))
@@ -1590,7 +1608,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 }
                 match slot.wait_sync(cancel) {
                     SingleFlightWaitOutcome::Cached(entry) => {
-                        return Ok(CacheOutcome::Cached(entry));
+                        return Ok(CacheAdmissionOutcome::Cached(entry));
                     }
                     SingleFlightWaitOutcome::Aborted => {
                         // Leader aborted or fell back uncached: loop to re-check or lead.
@@ -1609,8 +1627,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
         else {
             self.stats.refusals.fetch_add(1, Ordering::Relaxed);
             drop(guard);
-            let value = build().map_err(CacheAdmissionError::Build)?;
-            return Ok(CacheOutcome::Uncached(value));
+            return Ok(CacheAdmissionOutcome::Refused);
         };
 
         #[cfg(test)]
@@ -1618,25 +1635,68 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             hook.pause_leader_sync();
         }
         let value = build().map_err(CacheAdmissionError::Build)?;
-        Ok(self.commit_entry(idx, key, charge, reservation, value, guard))
+        match self.commit_entry(idx, key, charge, reservation, value, guard) {
+            CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
+            CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
+        }
     }
 
-    /// Async counterpart to [`Self::get_or_try_insert_cancellable`] that uses
-    /// [`tokio::sync::Notify`] + `tokio::select!` so waiters never block a
-    /// worker thread and wake immediately on cancellation or leader completion.
+    /// Looks up `key` or coalesces concurrent misses onto a single leader with
+    /// optional cancellation support.
+    ///
+    /// `estimated_bytes` is reserved against both `in_flight_bytes` and the
+    /// shared `MemoryPool` **before** `build` is invoked, then reconciled
+    /// against `value.retained_bytes()` on insert. On pre-allocation refusal,
+    /// invokes `build` directly and returns [`CacheOutcome::Uncached`].
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    async fn get_or_try_insert_async<E, Fut>(
+    fn get_or_try_insert_cancellable<E>(
+        &self,
+        key: K,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<V, E>,
+    ) -> Result<CacheOutcome<V>, CacheAdmissionError<E>> {
+        let mut build_opt = Some(build);
+        match self.try_get_or_insert_cancellable(key, estimated_bytes, cancel, || {
+            let f = build_opt
+                .take()
+                .expect("build closure invoked at most once");
+            f()
+        })? {
+            CacheAdmissionOutcome::Cached(entry) => Ok(CacheOutcome::Cached(entry)),
+            CacheAdmissionOutcome::Uncached(val) => Ok(CacheOutcome::Uncached(val)),
+            CacheAdmissionOutcome::Refused => {
+                let f = build_opt
+                    .take()
+                    .expect("build closure unused on pre-allocation refusal");
+                let value = f().map_err(CacheAdmissionError::Build)?;
+                Ok(CacheOutcome::Uncached(value))
+            }
+        }
+    }
+
+    /// Async counterpart to [`Self::try_get_or_insert_cancellable`] that uses
+    /// [`tokio::sync::Notify`] + `tokio::select!` so waiters never block a
+    /// worker thread and returns [`CacheAdmissionOutcome::Refused`] **before**
+    /// invoking `build` when namespace admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
+    /// waiting on a leader or before running `build`, or
+    /// [`CacheAdmissionError::Build`] if `build` fails.
+    async fn try_get_or_insert_async<E, Fut>(
         &self,
         key: K,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Fut,
-    ) -> Result<CacheOutcome<V>, CacheAdmissionError<E>>
+    ) -> Result<CacheAdmissionOutcome<V>, CacheAdmissionError<E>>
     where
         Fut: Future<Output = Result<V, E>>,
     {
@@ -1653,7 +1713,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                     let entry = Arc::clone(existing);
                     state.touch(&key);
                     self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(CacheOutcome::Cached(entry));
+                    return Ok(CacheAdmissionOutcome::Cached(entry));
                 }
                 if let Some(slot) = state.in_flight.get(&key) {
                     Some(Arc::clone(slot))
@@ -1677,7 +1737,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
                 }
                 match slot.wait_async(cancel).await {
                     SingleFlightWaitOutcome::Cached(entry) => {
-                        return Ok(CacheOutcome::Cached(entry));
+                        return Ok(CacheAdmissionOutcome::Cached(entry));
                     }
                     SingleFlightWaitOutcome::Aborted => {}
                     SingleFlightWaitOutcome::Cancelled => {
@@ -1694,8 +1754,7 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
         else {
             self.stats.refusals.fetch_add(1, Ordering::Relaxed);
             drop(guard);
-            let value = build().await.map_err(CacheAdmissionError::Build)?;
-            return Ok(CacheOutcome::Uncached(value));
+            return Ok(CacheAdmissionOutcome::Refused);
         };
 
         #[cfg(test)]
@@ -1703,7 +1762,51 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
             hook.pause_leader_async().await;
         }
         let value = build().await.map_err(CacheAdmissionError::Build)?;
-        Ok(self.commit_entry(idx, key, charge, reservation, value, guard))
+        match self.commit_entry(idx, key, charge, reservation, value, guard) {
+            CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
+            CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
+        }
+    }
+
+    /// Async counterpart to [`Self::get_or_try_insert_cancellable`] that uses
+    /// [`tokio::sync::Notify`] + `tokio::select!` so waiters never block a
+    /// worker thread and wake immediately on cancellation or leader completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
+    /// waiting on a leader or before running `build`, or
+    /// [`CacheAdmissionError::Build`] if `build` fails.
+    async fn get_or_try_insert_async<E, Fut>(
+        &self,
+        key: K,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheOutcome<V>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<V, E>>,
+    {
+        let mut build_opt = Some(build);
+        match self
+            .try_get_or_insert_async(key, estimated_bytes, cancel, || {
+                let f = build_opt
+                    .take()
+                    .expect("build closure invoked at most once");
+                f()
+            })
+            .await?
+        {
+            CacheAdmissionOutcome::Cached(entry) => Ok(CacheOutcome::Cached(entry)),
+            CacheAdmissionOutcome::Uncached(val) => Ok(CacheOutcome::Uncached(val)),
+            CacheAdmissionOutcome::Refused => {
+                let f = build_opt
+                    .take()
+                    .expect("build closure unused on pre-allocation refusal");
+                let value = f().await.map_err(CacheAdmissionError::Build)?;
+                Ok(CacheOutcome::Uncached(value))
+            }
+        }
     }
 
     /// Convenience non-cancellable synchronous lookup/admission wrapper.
@@ -1904,6 +2007,52 @@ impl ImmutableFileCache {
         )
     }
 
+    /// Cancellation-aware synchronous lookup/admission for a Layer-1 unwrapped
+    /// segment that returns [`CacheAdmissionOutcome::Refused`] **before**
+    /// invoking `build` when namespace pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub fn try_get_or_insert_unwrapped_segment_cancellable<E>(
+        &self,
+        key: UnwrappedSegmentKey,
+        estimated_bytes: usize,
+        cancel: &CancellationToken,
+        build: impl FnOnce() -> Result<UnwrappedSegment, E>,
+    ) -> Result<CacheAdmissionOutcome<UnwrappedSegment>, CacheAdmissionError<E>> {
+        self.unwrapped_segments.try_get_or_insert_cancellable(
+            key,
+            estimated_bytes,
+            Some(cancel),
+            build,
+        )
+    }
+
+    /// Cancellation-aware async lookup/admission for a Layer-1 unwrapped
+    /// segment that returns [`CacheAdmissionOutcome::Refused`] **before**
+    /// invoking `build` when namespace pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub async fn try_get_or_insert_unwrapped_segment_async<E, Fut>(
+        &self,
+        key: UnwrappedSegmentKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<UnwrappedSegment>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<UnwrappedSegment, E>>,
+    {
+        self.unwrapped_segments
+            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
+            .await
+    }
+
     /// Cancellation-aware async lookup/admission for a Layer-1 unwrapped
     /// segment.
     ///
@@ -2026,6 +2175,48 @@ impl ImmutableFileCache {
     ) -> Result<CacheOutcome<FlatDict>, CacheAdmissionError<E>> {
         self.flat_dicts
             .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
+    }
+
+    /// Cancellation-aware synchronous lookup/admission for a contiguous
+    /// [`FlatDict`] that returns [`CacheAdmissionOutcome::Refused`] **before**
+    /// invoking `build` when namespace pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub fn try_get_or_insert_flat_dict_cancellable<E>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Result<FlatDict, E>,
+    ) -> Result<CacheAdmissionOutcome<FlatDict>, CacheAdmissionError<E>> {
+        self.flat_dicts
+            .try_get_or_insert_cancellable(key, estimated_bytes, cancel, build)
+    }
+
+    /// Cancellation-aware async lookup/admission for a contiguous [`FlatDict`]
+    /// that returns [`CacheAdmissionOutcome::Refused`] **before** invoking
+    /// `build` when namespace pre-allocation admission is denied.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub async fn try_get_or_insert_flat_dict_async<E, Fut>(
+        &self,
+        key: FlatDictKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<FlatDict>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<FlatDict, E>>,
+    {
+        self.flat_dicts
+            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
+            .await
     }
 
     /// Async single-flight lookup or admission for a contiguous [`FlatDict`],

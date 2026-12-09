@@ -144,7 +144,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
     /// rider, and distinct storage vectors.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let rider_extra: usize = self.riders.iter().map(RiderState::extra_heap_bytes).sum();
         let distinct_val_bytes: usize = self
             .distinct_values
             .iter()
@@ -167,7 +166,6 @@ impl<K: MergeGroupKey> MergeTable<K> {
                     .capacity()
                     .saturating_mul(size_of::<RiderState>()),
             )
-            .saturating_add(rider_extra)
             .saturating_add(
                 self.distinct_counts
                     .capacity()

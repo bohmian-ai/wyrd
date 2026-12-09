@@ -329,6 +329,8 @@ pub(crate) struct DistinctWorkerStream<K: MergeGroupKey, V: DistinctValue> {
     completed_parts: [Vec<Vec<(K, V)>>; DISTINCT_PARTITIONS],
     /// Active fixed-capacity block per distinct partition.
     active_parts: [Vec<(K, V)>; DISTINCT_PARTITIONS],
+    /// Running total of heap bytes in `completed_parts` for `O(1)` accounting.
+    completed_bytes: usize,
 }
 
 impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
@@ -340,6 +342,7 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             last: None,
             completed_parts: std::array::from_fn(|_| Vec::new()),
             active_parts: std::array::from_fn(|_| Vec::new()),
+            completed_bytes: 0,
         }
     }
 
@@ -352,6 +355,9 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
             let fresh = Vec::with_capacity(DISTINCT_BLOCK_CAP.max(pairs.len()));
             let prev = std::mem::replace(active, fresh);
             if !prev.is_empty() {
+                self.completed_bytes = self
+                    .completed_bytes
+                    .saturating_add(prev.capacity().saturating_mul(size_of::<(K, V)>()));
                 self.completed_parts[part_idx].push(prev);
             }
         }
@@ -359,21 +365,15 @@ impl<K: MergeGroupKey, V: DistinctValue> DistinctWorkerStream<K, V> {
     }
 
     /// Returns total heap bytes reserved across all `DISTINCT_PARTITIONS`
-    /// partition block lists.
+    /// partition block lists in `O(DISTINCT_PARTITIONS)`.
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let completed: usize = self
-            .completed_parts
-            .iter()
-            .flat_map(|blocks| blocks.iter())
-            .map(|b| b.capacity().saturating_mul(size_of::<(K, V)>()))
-            .sum();
         let active: usize = self
             .active_parts
             .iter()
             .map(|b| b.capacity().saturating_mul(size_of::<(K, V)>()))
             .sum();
-        completed.saturating_add(active)
+        self.completed_bytes.saturating_add(active)
     }
 
     /// Finalizes all partitions and returns their block lists for merge handoff.

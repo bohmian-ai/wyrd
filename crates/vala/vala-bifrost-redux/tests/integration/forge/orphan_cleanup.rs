@@ -928,6 +928,8 @@ fn orphan_gc_detail(
         candidate_paths: Vec::new(),
         deleted_paths: Vec::new(),
         skipped_paths: Vec::new(),
+        candidate_class: None,
+        age_cutoff_ms: None,
     })
 }
 
@@ -1603,14 +1605,12 @@ async fn hung_orphan_delete_surrenders_table_authority_at_the_lease_bound() {
     batch.store.release_delete();
 }
 
-/// Proves S9 (OC-1–OC-6) end to end against real PostgreSQL and Forge:
+/// Proves S9 (OC-1–OC-5) end to end against real PostgreSQL and Forge:
 /// - Canonical bulk crash residue survives before the 24-hour bulk grace floor
 ///   even when `orphan_gc_ttl` is lowered to 1 second;
-/// - `enable_bulk_orphan_gc = false` keeps bulk candidates inactive for rolling
-///   upgrades/rollbacks (OC-6);
-/// - After the 24-hour grace floor with `enable_bulk_orphan_gc = true`, Forge
-///   reclaims the unreferenced canonical bulk file while preserving malformed
-///   lookalikes (OC-4, OC-5);
+/// - After the 24-hour grace floor on normal Forge scheduling, Forge reclaims
+///   the unreferenced canonical bulk file while preserving malformed lookalikes
+///   (OC-4, OC-5);
 /// - Holding `ExclusiveTableAuthority` (`FOR NO KEY UPDATE`) serializes against
 ///   `publish_snapshot` (`FOR SHARE`), and a bulk deadline that expires while
 ///   waiting on the lock is rejected by fresh post-wait `statement_timestamp()`
@@ -1653,7 +1653,6 @@ async fn s9_bulk_orphan_cleanup_grace_floor_and_sql_publication_deadline_fence()
         .advance(ChronoDuration::hours(12))
         .expect("advance 12h");
     fixture.config.orphan_gc_ttl = Duration::from_secs(1);
-    fixture.config.enable_bulk_orphan_gc = true;
     let object_store = CountingObjectStore::new(&fixture.storage);
     let sup_enabled = SupervisedPromotion::start(
         &fixture,
@@ -1676,35 +1675,12 @@ async fn s9_bulk_orphan_cleanup_grace_floor_and_sql_publication_deadline_fence()
         "malformed bulk path must survive"
     );
 
-    // 2. Age canonical bulk object past 24h (to +25h total), but with `enable_bulk_orphan_gc = false`
-    //    (OC-6 rollout/rollback guard): canonical bulk file must still survive.
+    // 2. Age canonical bulk object past 24h (to +25h+1s): canonical bulk orphan
+    //    is reclaimed on normal Forge scheduling while malformed lookalike survives.
     set_object_mtime(&fixture, &canonical_bulk, aged_bulk_mtime);
     control
-        .advance(ChronoDuration::hours(13))
-        .expect("advance 13h");
-    fixture.config.enable_bulk_orphan_gc = false;
-    let sup_disabled = SupervisedPromotion::start(
-        &fixture,
-        fixture.catalog.iceberg_catalog(),
-        Arc::clone(&object_store) as Arc<dyn ForgeObjectStore>,
-        clock.clone(),
-    );
-    let forge_disabled = sup_disabled.forge();
-    sup_disabled.shutdown().await;
-    forge_disabled
-        .run_orphan_gc_for_test(&fixture.binding)
-        .await
-        .expect("disabled bulk orphan GC pass runs");
-    assert!(
-        object_exists(&fixture, &canonical_bulk).await,
-        "aged bulk file must survive when enable_bulk_orphan_gc is false (OC-6)"
-    );
-
-    // 3. With `enable_bulk_orphan_gc = true` at +25h+1s: canonical bulk orphan is
-    //    reclaimed while malformed bulk lookalike survives.
-    control
-        .advance(ChronoDuration::seconds(1))
-        .expect("advance 1s");
+        .advance(ChronoDuration::hours(13) + ChronoDuration::seconds(1))
+        .expect("advance 13h+1s");
     forge_enabled
         .run_orphan_gc_for_test(&fixture.binding)
         .await
@@ -2070,7 +2046,6 @@ async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
 #[tokio::test]
 async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
     let mut promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_elig").await;
-    promoted.fixture.config.enable_bulk_orphan_gc = true;
     let store = CountingObjectStore::new(&promoted.fixture.storage);
     let catalog = PromotionCatalogSeam::new(
         promoted.fixture.catalog.iceberg_catalog(),
@@ -2266,12 +2241,8 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
 
     let stats_before_between = store.stats();
     store.fail_next_stats(1);
-    let interrupted_task_id = seed_ready_orphan_task_at(
-        &promoted.fixture,
-        original_cutoff_ms,
-        bulk_prefix.clone(),
-    )
-    .await;
+    let interrupted_task_id =
+        seed_ready_orphan_task_at(&promoted.fixture, original_cutoff_ms, bulk_prefix.clone()).await;
     let prep_wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     let between_prep_op_id = loop {
         let rows: Vec<(Uuid, String, serde_json::Value)> = sqlx::query_as(
@@ -2349,9 +2320,7 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
         ));
     }
     if !object_exists(&promoted.fixture, &interrupted_between_bulk).await {
-        failures.push(
-            "ordinary Forge sweep deleted interrupted bulk preparation key".to_owned(),
-        );
+        failures.push("ordinary Forge sweep deleted interrupted bulk preparation key".to_owned());
     }
 
     // 3. Move the object mtime between `original_cutoff_ms` (-25h) and
@@ -2692,8 +2661,7 @@ async fn r3_bulk_publication_gc_lock_order_preserves_winner() {
         PublishSnapshotOutcome, PublishSnapshotParams, bulk_admission_window, publish_snapshot,
     };
 
-    let mut fixture = PromotionIntegrationFixture::start("r3_lock_order").await;
-    fixture.config.enable_bulk_orphan_gc = true;
+    let fixture = PromotionIntegrationFixture::start("r3_lock_order").await;
     let store = CountingObjectStore::new(&fixture.storage);
     let (clock, clock_control) = manual_clock();
     let sup = SupervisedPromotion::start(

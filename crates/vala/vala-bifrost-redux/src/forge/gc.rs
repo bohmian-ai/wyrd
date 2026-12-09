@@ -594,25 +594,23 @@ impl Forge {
         executor
             .execute_accepted(Uuid::now_v7(), &task, stop)
             .await?;
-        if self.bulk_orphan_gc_active() {
-            let bulk_scan_prefix = catalog_path_to_object_key(
-                &location,
-                &binding,
-                &self.core.warehouse,
-                &crate::catalog::layout::bulk_data_root(&location),
-            )?;
-            let bulk_ttl = self
-                .core
-                .config
-                .orphan_gc_ttl
-                .max(super::orphan_gc::BULK_ORPHAN_GC_GRACE_FLOOR);
-            let pg_now = self.postgres_statement_timestamp(key.tenant).await?;
-            let bulk_task =
-                orphan_cleanup_task(key, base_snapshot_id, bulk_scan_prefix, pg_now, bulk_ttl)?;
-            executor
-                .execute_accepted(Uuid::now_v7(), &bulk_task, stop)
-                .await?;
-        }
+        let bulk_scan_prefix = catalog_path_to_object_key(
+            &location,
+            &binding,
+            &self.core.warehouse,
+            &crate::catalog::layout::bulk_data_root(&location),
+        )?;
+        let bulk_ttl = self
+            .core
+            .config
+            .orphan_gc_ttl
+            .max(super::orphan_gc::BULK_ORPHAN_GC_GRACE_FLOOR);
+        let pg_now = self.postgres_statement_timestamp(key.tenant).await?;
+        let bulk_task =
+            orphan_cleanup_task(key, base_snapshot_id, bulk_scan_prefix, pg_now, bulk_ttl)?;
+        executor
+            .execute_accepted(Uuid::now_v7(), &bulk_task, stop)
+            .await?;
         Ok(())
     }
 }

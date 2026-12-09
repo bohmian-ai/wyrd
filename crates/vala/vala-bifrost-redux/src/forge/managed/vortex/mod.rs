@@ -136,6 +136,7 @@ async fn rewrite_vortex_plan_inner(
         params.table.file_io(),
         &params.plan.file_group.data_files,
         &physical_schema,
+        params.context,
     )
     .await?;
 

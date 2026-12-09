@@ -2497,37 +2497,63 @@ mod tests {
         use crate::catalog::TableDefinition;
         use crate::catalog::layout::PhysicalLayout;
 
+        /// Recorded memory pool operation for verifying admission order and
+        /// retained reservation lifetimes.
         #[derive(Debug, Clone)]
         struct PoolOp {
+            /// Memory consumer label that issued the operation.
             consumer: String,
+            /// Signed byte delta (`> 0` grow, `< 0` shrink).
             delta: isize,
+            /// Whether the operation succeeded.
             ok: bool,
         }
 
+        /// Instrumentation wrapper around a bounded [`MemoryPool`] that records
+        /// every grow/shrink event, tracks peak reservation, and supports
+        /// tightening the admission limit on the same pool instance without
+        /// dropping live reservations.
         #[derive(Debug)]
         struct RecordingPool {
+            /// Underlying bounded memory pool.
             inner: Arc<dyn MemoryPool>,
+            /// Dynamic admission ceiling enforced before delegating `try_grow`.
+            limit: AtomicUsize,
+            /// Recorded reservation operations in chronological order.
             ops: Mutex<Vec<PoolOp>>,
+            /// High-water mark of reserved bytes observed on this pool.
             peak: AtomicUsize,
         }
 
         impl RecordingPool {
+            /// Creates a [`RecordingPool`] backed by a bounded pool with `limit`
+            /// bytes of capacity.
             fn new(limit: usize) -> Arc<Self> {
                 Arc::new(Self {
                     inner: bounded_memory_pool(limit),
+                    limit: AtomicUsize::new(limit),
                     ops: Mutex::new(Vec::new()),
                     peak: AtomicUsize::new(0),
                 })
             }
 
+            /// Adjusts the admission ceiling enforced by future `try_grow` calls
+            /// on this same pool while keeping all existing reservations live.
+            fn set_limit(&self, new_limit: usize) {
+                self.limit.store(new_limit, AtomicOrdering::Release);
+            }
+
+            /// Returns a cloned snapshot of all recorded pool operations.
             fn snapshot_ops(&self) -> Vec<PoolOp> {
                 self.ops.lock().expect("ops lock").clone()
             }
 
+            /// Drains and returns all recorded pool operations so far.
             fn take_ops(&self) -> Vec<PoolOp> {
                 std::mem::take(&mut *self.ops.lock().expect("ops lock"))
             }
 
+            /// Returns the peak reserved byte count observed on this pool.
             fn peak(&self) -> usize {
                 self.peak.load(AtomicOrdering::Acquire)
             }
@@ -2577,7 +2603,17 @@ mod tests {
                 reservation: &MemoryReservation,
                 additional: usize,
             ) -> datafusion::error::Result<()> {
-                let res = self.inner.try_grow(reservation, additional);
+                let cap = self.limit.load(AtomicOrdering::Acquire);
+                let current = self.inner.reserved();
+                let res = if current.saturating_add(additional) > cap {
+                    Err(datafusion::error::DataFusionError::ResourcesExhausted(
+                        format!(
+                            "recording pool limit {cap} exceeded (reserved={current}, additional={additional})"
+                        ),
+                    ))
+                } else {
+                    self.inner.try_grow(reservation, additional)
+                };
                 let after = self.inner.reserved();
                 if res.is_ok() {
                     self.peak.fetch_max(after, AtomicOrdering::AcqRel);
@@ -2739,6 +2775,190 @@ mod tests {
             ));
         }
 
+        // Case 1f: Multiple actual spills with long Utf8 sort keys must retain
+        // charges for all copied block keys AND separately allocated run
+        // endpoint aliases after source inputs drop before merge, refuse a
+        // distinct input that fits only if those retained charges are omitted,
+        // and return all charges to 0 on cleanup.
+        let long_key_batch = |prefix: &str, rows: usize, key_len: usize| -> RecordBatch {
+            let keys: Vec<String> = (0..rows)
+                .map(|i| format!("{prefix}-{i:04}-{}", "k".repeat(key_len)))
+                .collect();
+            let payloads: Vec<String> = (0..rows).map(|i| format!("p-{i:04}")).collect();
+            RecordBatch::try_new(
+                Arc::clone(&skew_schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(keys)),
+                    Arc::new(arrow::array::StringArray::from(payloads)),
+                ],
+            )
+            .expect("long key batch builds")
+        };
+        let multi_rec = RecordingPool::new(8 << 20);
+        let multi_pool: Arc<dyn MemoryPool> = multi_rec.clone();
+        let multi_spec =
+            SortKeySpec::try_new("test.skew", &skew_schema, &skew_sort_keys).expect("spec");
+        let mut multi_buf = PartitionSortBuffer::new(
+            multi_spec,
+            Arc::clone(&skew_schema),
+            Arc::clone(&multi_pool),
+            1 << 20,
+        );
+        for run_idx in 0..3_usize {
+            let src = long_key_batch(&format!("run{run_idx}"), 2, 64 * 1024);
+            let rb = ReservedBatch::try_new(src, &multi_pool, "multi-spill-src")
+                .expect("reserve multi spill input");
+            multi_buf.push(rb).expect("push multi spill input");
+            multi_buf
+                .spill_buffered_run()
+                .expect("multi spill run succeeds");
+        }
+        assert_eq!(multi_buf.spilled_runs.len(), 3);
+        let (expected_endpoint_bytes, expected_block_key_bytes): (usize, usize) =
+            multi_buf.spilled_runs.iter().fold((0, 0), |(ep, blk), run| {
+                let run_ep = run.min_key.as_ref().len() + run.max_key.as_ref().len();
+                let run_blk: usize = run
+                    .blocks
+                    .iter()
+                    .map(|b| b.min_key.as_ref().len() + b.max_key.as_ref().len())
+                    .sum();
+                (ep + run_ep, blk + run_blk)
+            });
+        let expected_retained_run_keys = expected_endpoint_bytes + expected_block_key_bytes;
+        assert!(expected_endpoint_bytes > 0 && expected_block_key_bytes > 0);
+        let reserved_with_live_runs = multi_pool.reserved();
+        if reserved_with_live_runs < expected_retained_run_keys {
+            failures.push(format!(
+                "Case 1f-retained: live spilled runs must retain >= {expected_retained_run_keys} bytes \
+                 (blocks={expected_block_key_bytes} + endpoint_aliases={expected_endpoint_bytes}) \
+                 after source inputs drop, got {reserved_with_live_runs}"
+            ));
+        }
+        // Distinct input whose key conversion fits ONLY if the retained run-key
+        // charges are omitted, and must fail with typed CapacityExceeded before
+        // conversion/allocation when those charges are accounted.
+        let distinct_batch = long_key_batch("distinct", 6, 64 * 1024);
+        let distinct_key_est = multi_buf.spec.estimate_converted_keys_bytes(&distinct_batch);
+        let tightened_multi_limit = distinct_key_est + expected_retained_run_keys / 2;
+        multi_rec.set_limit(tightened_multi_limit);
+        let _ = multi_rec.take_ops();
+        let distinct_res = multi_buf
+            .spec
+            .inspect_batch_order_reserved(&distinct_batch, &multi_pool);
+        match distinct_res {
+            Err(BulkIngestError::CapacityExceeded { .. }) => {
+                let refused = multi_rec
+                    .snapshot_ops()
+                    .iter()
+                    .any(|op| op.consumer == "bifrost-bulk-inspect-keys" && !op.ok);
+                if !refused {
+                    failures.push(
+                        "Case 1f-refuse: distinct input did not record pre-conversion pool refusal"
+                            .to_owned(),
+                    );
+                }
+            }
+            other => {
+                failures.push(format!(
+                    "Case 1f-refuse: distinct input (est={distinct_key_est}, limit={tightened_multi_limit}, \
+                     expected_retained={expected_retained_run_keys}) expected CapacityExceeded, got {:?}",
+                    other.map(|_| "Ok(..)")
+                ));
+            }
+        }
+        drop(multi_buf);
+        if multi_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 1f-cleanup: multi_pool.reserved() = {} after dropping spilled runs",
+                multi_pool.reserved()
+            ));
+        }
+
+        // Case 1g: Spill writer must admit its retained LZ4 encoder context
+        // (~512 KiB) BEFORE the first compressed block, keep that charge alive
+        // after a block's scratch and input batch drop while the writer is still
+        // open, refuse admission on a constrained pool that fits only the former
+        // one-block scratch allowance, and return all charges to 0 on cleanup.
+        let enc_spec =
+            SortKeySpec::try_new("test.skew", &skew_schema, &skew_sort_keys).expect("spec");
+        let enc_rec = RecordingPool::new(8 << 20);
+        let enc_pool: Arc<dyn MemoryPool> = enc_rec.clone();
+        let mut reserved_before_first_block = 0_usize;
+        let mut reserved_after_block_and_input_drop = 0_usize;
+        let enc_run = write_block_indexed_run(
+            &enc_spec,
+            &skew_schema,
+            &enc_pool,
+            |write_block| {
+                reserved_before_first_block = enc_pool.reserved();
+                let small_input = ReservedBatch::try_new(
+                    long_key_batch("enc", 2, 128),
+                    &enc_pool,
+                    "enc-small-input",
+                )
+                .expect("reserve small input");
+                let est = batch_buffer_bytes(&small_input.batch);
+                write_block(small_input.batch.clone(), est)?;
+                drop(small_input);
+                reserved_after_block_and_input_drop = enc_pool.reserved();
+                Ok(())
+            },
+        )
+        .expect("encoder observation spill succeeds");
+        if reserved_before_first_block < 512 * 1024 {
+            failures.push(format!(
+                "Case 1g-before: spill writer reserved only {reserved_before_first_block} bytes before \
+                 first compressed block (expected >= 524288 for retained LZ4 encoder context)"
+            ));
+        }
+        if reserved_after_block_and_input_drop < 512 * 1024 {
+            failures.push(format!(
+                "Case 1g-retained: spill writer retained only {reserved_after_block_and_input_drop} bytes \
+                 after block scratch and input dropped while writer remained open (expected >= 524288)"
+            ));
+        }
+        drop(enc_run);
+        if enc_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 1g-cleanup: enc_pool.reserved() = {} after spill writer cleanup",
+                enc_pool.reserved()
+            ));
+        }
+        // Constrained pool (128 KiB) fits the former one-block scratch allowance
+        // for a tiny block (~2 KiB + 4 KiB writer init) but must refuse admission
+        // of the retained LZ4 encoder context before the producer runs.
+        let constrained_enc_pool = bounded_memory_pool(128 * 1024);
+        let mut constrained_producer_ran = false;
+        let constrained_enc_err = write_block_indexed_run(
+            &enc_spec,
+            &skew_schema,
+            &constrained_enc_pool,
+            |write_block| {
+                constrained_producer_ran = true;
+                let tiny = long_key_batch("tiny", 2, 64);
+                let est = batch_buffer_bytes(&tiny);
+                write_block(tiny, est)
+            },
+        );
+        if !matches!(constrained_enc_err, Err(BulkIngestError::CapacityExceeded { .. })) {
+            failures.push(format!(
+                "Case 1g-constrained: 128 KiB pool expected CapacityExceeded admitting retained LZ4 encoder context, got {:?}",
+                constrained_enc_err.map(|_| "Ok(..)")
+            ));
+        }
+        if constrained_producer_ran {
+            failures.push(
+                "Case 1g-constrained: producer callback ran despite insufficient retained encoder capacity"
+                    .to_owned(),
+            );
+        }
+        if constrained_enc_pool.reserved() != 0 {
+            failures.push(format!(
+                "Case 1g-constrained: constrained_enc_pool.reserved() = {} after refusal",
+                constrained_enc_pool.reserved()
+            ));
+        }
+
         // Case 2: Direct sorted rollover with skewed string sort keys must
         // reserve converted keys in memory_pool before converting them.
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2812,17 +3032,37 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         let (roll_tx, roll_rx) = mpsc::channel(4);
-        let rb_r1 = ReservedBatch::try_new(make_skew_batch("a", 4), &roll_pool, "roll-1")
-            .expect("reserve roll-1");
+        // Granule 1 establishes a long-key rollover boundary (`64 KiB` Utf8),
+        // Granule 2 continues that equal-key run so the copied boundary must
+        // survive with its charge across the granule, and Granule 3 advances
+        // past the boundary to trigger the real file roll.
+        let shared_roll_key = format!("a-0000-{}", "k".repeat(64 * 1024));
+        let next_roll_key = format!("b-0001-{}", "k".repeat(64 * 1024));
+        let rb_r1 = ReservedBatch::try_new(
+            RecordBatch::try_new(
+                Arc::clone(&skew_schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(vec![
+                        shared_roll_key.clone(),
+                        shared_roll_key.clone(),
+                    ])),
+                    Arc::new(arrow::array::StringArray::from(vec!["p1", "p2"])),
+                ],
+            )
+            .expect("roll-1"),
+            &roll_pool,
+            "roll-1",
+        )
+        .expect("reserve roll-1");
         let rb_r2 = ReservedBatch::try_new(
             RecordBatch::try_new(
                 Arc::clone(&skew_schema),
                 vec![
                     Arc::new(arrow::array::StringArray::from(vec![
-                        format!("a-0000-{}", "k".repeat(32 * 1024)),
-                        format!("b-0001-{}", "k".repeat(32 * 1024)),
+                        shared_roll_key.clone(),
+                        shared_roll_key,
                     ])),
-                    Arc::new(arrow::array::StringArray::from(vec!["p1", "p2"])),
+                    Arc::new(arrow::array::StringArray::from(vec!["p3", "p4"])),
                 ],
             )
             .expect("roll-2"),
@@ -2830,8 +3070,22 @@ mod tests {
             "roll-2",
         )
         .expect("reserve roll-2");
+        let rb_r3 = ReservedBatch::try_new(
+            RecordBatch::try_new(
+                Arc::clone(&skew_schema),
+                vec![
+                    Arc::new(arrow::array::StringArray::from(vec![next_roll_key])),
+                    Arc::new(arrow::array::StringArray::from(vec!["p5"])),
+                ],
+            )
+            .expect("roll-3"),
+            &roll_pool,
+            "roll-3",
+        )
+        .expect("reserve roll-3");
         roll_tx.blocking_send(rb_r1).expect("send roll-1");
         roll_tx.blocking_send(rb_r2).expect("send roll-2");
+        roll_tx.blocking_send(rb_r3).expect("send roll-3");
         drop(roll_tx);
 
         run_bulk_writer(roll_rx, roll_params).expect("rollover bulk write succeeds");
@@ -2845,35 +3099,80 @@ mod tests {
                     .to_owned(),
             );
         }
+        // Observe that the copied rollover boundary stayed charged on the same
+        // pool across Granule 1 -> Granule 2 (equal-key continuation) -> Granule 3
+        // (strictly greater key), rather than dropping to 0 after every
+        // `last_key` / `first_row_strictly_greater_than` call. With 3 granules
+        // where Granule 2 continues Granule 1's key, the rollover-key balance
+        // may return to 0 at most twice (when Granule 3 retires Granule 1's
+        // boundary and when `write_direct_sorted_batches` finishes).
+        let mut rollover_balance = 0_isize;
+        let mut rollover_zero_crossings = 0_usize;
+        for op in &roll_ops {
+            if op.consumer == "bifrost-bulk-rollover-keys" && op.ok {
+                let prev = rollover_balance;
+                rollover_balance += op.delta;
+                if prev > 0 && rollover_balance == 0 {
+                    rollover_zero_crossings += 1;
+                }
+            }
+        }
+        if rollover_zero_crossings > 2 {
+            failures.push(format!(
+                "Case 2a-retained: direct ordered rollover boundary dropped its charge to 0 \
+                 between granules ({rollover_zero_crossings} zero-crossings across 3 granules, expected <= 2)"
+            ));
+        }
         if roll_pool.reserved() != 0 {
             failures.push(format!(
                 "Case 2b: roll_pool.reserved() = {} after rollover completion",
                 roll_pool.reserved()
             ));
         }
-        // Tight rollover key-conversion refusal before `Rows` allocation:
+        // Same-pool rollover boundary retention & refusal: extract the copied
+        // boundary key on `same_roll_pool`, assert it survives with its charge
+        // after the source batch drops, then tighten `same_roll_pool`'s limit so
+        // the next granule's `first_row_strictly_greater_than` fits ONLY if the
+        // retained boundary charge is ignored.
+        let same_roll_rec = RecordingPool::new(8 << 20);
+        let same_roll_pool: Arc<dyn MemoryPool> = same_roll_rec.clone();
         let roll_spec =
             SortKeySpec::try_new("test.skew", &skew_schema, &skew_sort_keys).expect("spec");
-        let tight_roll_batch = make_skew_batch("a", 8);
+        let granule_1 = long_key_batch("a", 2, 64 * 1024);
         let boundary_row = roll_spec
-            .last_key(&make_skew_batch("a", 1), &roll_pool)
+            .last_key(&granule_1, &same_roll_pool)
             .expect("boundary")
             .expect("non-empty");
-        let tiny_roll_pool = bounded_memory_pool(1024);
+        drop(granule_1);
+        let boundary_len = boundary_row.as_ref().len();
+        assert!(boundary_len >= 64 * 1024);
+        let reserved_for_boundary = same_roll_pool.reserved();
+        if reserved_for_boundary < boundary_len {
+            failures.push(format!(
+                "Case 2c-retained: copied rollover boundary must retain >= {boundary_len} bytes \
+                 on the same pool after source drops, got {reserved_for_boundary}"
+            ));
+        }
+        let next_granule = long_key_batch("b", 1, 64 * 1024);
+        let next_granule_key_est = roll_spec.estimate_converted_keys_bytes(&next_granule);
+        let same_roll_limit = next_granule_key_est + boundary_len / 2;
+        same_roll_rec.set_limit(same_roll_limit);
         let roll_refusal = roll_spec.first_row_strictly_greater_than(
-            &tight_roll_batch,
+            &next_granule,
             &boundary_row,
-            &tiny_roll_pool,
+            &same_roll_pool,
         );
         if !matches!(roll_refusal, Err(BulkIngestError::CapacityExceeded { .. })) {
             failures.push(format!(
-                "Case 2c: tight rollover first_row_strictly_greater_than expected CapacityExceeded, got {roll_refusal:?}"
+                "Case 2c-refuse: same-pool rollover next granule (est={next_granule_key_est}, \
+                 boundary={boundary_len}, limit={same_roll_limit}) expected CapacityExceeded, got {roll_refusal:?}"
             ));
         }
-        if tiny_roll_pool.reserved() != 0 {
+        drop(boundary_row);
+        if same_roll_pool.reserved() != 0 {
             failures.push(format!(
-                "Case 2c: tiny_roll_pool.reserved() = {} after refusal",
-                tiny_roll_pool.reserved()
+                "Case 2c-cleanup: same_roll_pool.reserved() = {} after boundary drop",
+                same_roll_pool.reserved()
             ));
         }
 

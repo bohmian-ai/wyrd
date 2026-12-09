@@ -2084,6 +2084,7 @@ mod tests {
 
         use async_trait::async_trait;
         use bytes::Bytes;
+        use futures_util::StreamExt as _;
         use futures_util::stream::BoxStream;
         use object_store::{
             CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
@@ -2092,26 +2093,54 @@ mod tests {
         };
         use tokio::sync::watch;
 
+        /// Fault-injection behavior applied to one multipart upload ordinal in
+        /// [`GatedStore`].
         #[derive(Clone, Copy)]
         enum WorkerAction {
+            /// Complete immediately without waiting on the test gate so a
+            /// sibling actually lands a durable object before another fails.
+            SucceedImmediately,
+            /// Pause until the test gate opens, then complete normally.
             Succeed,
+            /// Pause until cancellation is signalled, then return an upload error.
             WaitForCancel,
+            /// Pause until the test gate opens, then return an upload error.
             Fail,
+            /// Pause until the test gate opens, then panic inside the worker.
             Panic,
         }
 
+        /// Shared synchronization and observation state for [`GatedStore`].
         struct GatedState {
+            /// Underlying local object store backing real multipart uploads and
+            /// downstream deletions.
             inner: Arc<dyn ObjectStore>,
+            /// Ordinal substring to fault-injection action mapping.
             action_by_ordinal: Mutex<Vec<(String, WorkerAction)>>,
+            /// Gate released by the test after workers enter `complete()`.
             gate: CancellationToken,
+            /// Count of workers that have entered `MultipartUpload::complete()`.
             entered: watch::Sender<usize>,
+            /// Count of workers whose multipart upload has finished `Ok`.
+            completed: watch::Sender<usize>,
+            /// Object keys whose multipart upload actually finished `Ok`.
+            completed_keys: Mutex<Vec<String>>,
+            /// Number of multipart upload guards currently open.
             active_uploads: AtomicUsize,
+            /// Number of active uploads observed when `delete_stream` ran.
             cleanup_saw_active: AtomicUsize,
+            /// Total `delete_stream` invocations observed by cleanup.
             cleanup_calls: AtomicUsize,
+            /// Object keys observed by `delete_stream` during cleanup.
+            deleted_keys: Mutex<Vec<String>>,
+            /// Shared bulk-load cancellation token.
             cancel: CancellationToken,
         }
 
+        /// Test [`ObjectStore`] wrapper that pauses multipart uploads, tracks
+        /// live upload guards, and records downstream cleanup deletions.
         struct GatedStore {
+            /// Shared observation and fault-injection state.
             state: Arc<GatedState>,
         }
 
@@ -2127,10 +2156,18 @@ mod tests {
             }
         }
 
+        /// Guarded multipart upload handle that decrements
+        /// [`GatedState::active_uploads`] on drop.
         struct GatedUpload {
+            /// Inner local-store multipart upload.
             inner: Box<dyn MultipartUpload>,
+            /// Shared store state.
             state: Arc<GatedState>,
+            /// Relative object key for this upload.
+            location: String,
+            /// Fault-injection action assigned to this upload ordinal.
             action: WorkerAction,
+            /// Whether `active_uploads` was incremented for this handle.
             counted_active: bool,
         }
 
@@ -2159,13 +2196,34 @@ mod tests {
                 // now committing the multipart upload.
                 self.state.entered.send_modify(|count| *count += 1);
                 match self.action {
+                    WorkerAction::SucceedImmediately => {
+                        let res = self.inner.complete().await;
+                        if res.is_ok() {
+                            self.state
+                                .completed_keys
+                                .lock()
+                                .expect("completed_keys lock")
+                                .push(self.location.clone());
+                            self.state.completed.send_modify(|count| *count += 1);
+                        }
+                        res
+                    }
                     WorkerAction::Succeed => {
                         let _ = tokio::time::timeout(
                             std::time::Duration::from_secs(2),
                             self.state.gate.cancelled(),
                         )
                         .await;
-                        self.inner.complete().await
+                        let res = self.inner.complete().await;
+                        if res.is_ok() {
+                            self.state
+                                .completed_keys
+                                .lock()
+                                .expect("completed_keys lock")
+                                .push(self.location.clone());
+                            self.state.completed.send_modify(|count| *count += 1);
+                        }
+                        res
                     }
                     WorkerAction::WaitForCancel => {
                         let _ = tokio::time::timeout(
@@ -2222,8 +2280,8 @@ mod tests {
                 opts: PutMultipartOptions,
             ) -> object_store::Result<Box<dyn MultipartUpload>> {
                 let inner = self.state.inner.put_multipart_opts(location, opts).await?;
+                let loc = location.to_string();
                 let action = {
-                    let loc = location.to_string();
                     let rules = self.state.action_by_ordinal.lock().expect("action lock");
                     rules
                         .iter()
@@ -2234,6 +2292,7 @@ mod tests {
                 Ok(Box::new(GatedUpload {
                     inner,
                     state: Arc::clone(&self.state),
+                    location: loc,
                     action,
                     counted_active: true,
                 }))
@@ -2258,7 +2317,19 @@ mod tests {
                         .fetch_add(active, Ordering::AcqRel);
                 }
                 self.state.cleanup_calls.fetch_add(1, Ordering::AcqRel);
-                self.state.inner.delete_stream(locations)
+                let state = Arc::clone(&self.state);
+                let tracked = locations
+                    .inspect(move |item| {
+                        if let Ok(path) = item {
+                            state
+                                .deleted_keys
+                                .lock()
+                                .expect("deleted_keys lock")
+                                .push(path.to_string());
+                        }
+                    })
+                    .boxed();
+                self.state.inner.delete_stream(tracked)
             }
 
             fn list(
@@ -2324,9 +2395,12 @@ mod tests {
                 action_by_ordinal: Mutex::new(vec![("/00000-".to_owned(), action)]),
                 gate: CancellationToken::new(),
                 entered: watch::channel(0).0,
+                completed: watch::channel(0).0,
+                completed_keys: Mutex::new(Vec::new()),
                 active_uploads: AtomicUsize::new(0),
                 cleanup_saw_active: AtomicUsize::new(0),
                 cleanup_calls: AtomicUsize::new(0),
+                deleted_keys: Mutex::new(Vec::new()),
                 cancel: cancel.clone(),
             });
             let gated_store: Arc<dyn ObjectStore> = Arc::new(GatedStore {
@@ -2400,7 +2474,10 @@ mod tests {
 
             match action {
                 WorkerAction::WaitForCancel => cancel.cancel(),
-                WorkerAction::Succeed | WorkerAction::Fail | WorkerAction::Panic => {
+                WorkerAction::SucceedImmediately
+                | WorkerAction::Succeed
+                | WorkerAction::Fail
+                | WorkerAction::Panic => {
                     state.gate.cancel();
                 }
             }
@@ -2420,7 +2497,13 @@ mod tests {
             }
             if !expect_ok {
                 let keys = std::mem::take(&mut *uploaded_keys.lock().expect("keys"));
+                if keys.is_empty() {
+                    failures.push(format!("{name}: expected non-empty uploaded_keys for cleanup"));
+                }
                 rt.block_on(cleanup_uncommitted_objects(gated_store, keys));
+                if state.cleanup_calls.load(Ordering::Acquire) == 0 {
+                    failures.push(format!("{name}: expected at least one cleanup call"));
+                }
                 if state.cleanup_saw_active.load(Ordering::Acquire) != 0 {
                     failures.push(format!(
                         "{name}: cleanup observed {} still-active worker upload(s)",
@@ -2437,12 +2520,14 @@ mod tests {
         }
 
         // Part 2: Parallel merge sealer siblings (`MergeWorkerGuard` +
-        // `spawn_parallel_merge_sealer`). When Worker 0 is paused awaiting
-        // cancellation and Worker 1 errors or panics, Worker 1 must wake/cancel
-        // Worker 0 and both must settle before returning or running cleanup.
-        for (name, sibling_action) in [
-            ("merge-sibling-error", WorkerAction::Fail),
-            ("merge-sibling-panic", WorkerAction::Panic),
+        // `spawn_parallel_merge_sealer`). Sibling 0 actually finishes an upload
+        // before Sibling 2 fails, panics, or cancels while Sibling 1 is paused
+        // in `complete()`. All active worker guards must settle before the
+        // downstream cleanup hook deletes Sibling 0's already-uploaded object.
+        for (name, sibling_action, trigger_cancel) in [
+            ("merge-sibling-cancel", WorkerAction::WaitForCancel, true),
+            ("merge-sibling-error", WorkerAction::Fail, false),
+            ("merge-sibling-panic", WorkerAction::Panic, false),
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
             let base_store: Arc<dyn ObjectStore> = Arc::new(
@@ -2454,14 +2539,18 @@ mod tests {
             let state = Arc::new(GatedState {
                 inner: Arc::clone(&base_store),
                 action_by_ordinal: Mutex::new(vec![
-                    ("/00000-".to_owned(), WorkerAction::WaitForCancel),
-                    ("/00001-".to_owned(), sibling_action),
+                    ("/00000-".to_owned(), WorkerAction::SucceedImmediately),
+                    ("/00001-".to_owned(), WorkerAction::WaitForCancel),
+                    ("/00002-".to_owned(), sibling_action),
                 ]),
                 gate: CancellationToken::new(),
                 entered: watch::channel(0).0,
+                completed: watch::channel(0).0,
+                completed_keys: Mutex::new(Vec::new()),
                 active_uploads: AtomicUsize::new(0),
                 cleanup_saw_active: AtomicUsize::new(0),
                 cleanup_calls: AtomicUsize::new(0),
+                deleted_keys: Mutex::new(Vec::new()),
                 cancel: cancel.clone(),
             });
             let gated_store: Arc<dyn ObjectStore> = Arc::new(GatedStore {
@@ -2557,18 +2646,28 @@ mod tests {
                 .partition(0)
                 .expect("partition 0");
 
-            // Two disjoint shards [..500) and [500..) so both workers run concurrently.
-            let boundary = spec
-                .last_key(&make_stamped_batch(&[500], 16), &pool)
-                .expect("boundary")
+            // Three disjoint shards `[..300)`, `[300..650)`, and `[650..)` so
+            // Sibling 0 actually finishes an upload while Siblings 1 and 2 run
+            // concurrently and pause in `complete()`.
+            let boundary_1 = spec
+                .last_key(&make_stamped_batch(&[300], 16), &pool)
+                .expect("boundary 1")
+                .expect("non-empty");
+            let boundary_2 = spec
+                .last_key(&make_stamped_batch(&[650], 16), &pool)
+                .expect("boundary 2")
                 .expect("non-empty");
             let shards = vec![
                 KeyRangeShard {
                     lo: None,
-                    hi: Some(boundary.clone()),
+                    hi: Some(boundary_1.clone()),
                 },
                 KeyRangeShard {
-                    lo: Some(boundary),
+                    lo: Some(boundary_1),
+                    hi: Some(boundary_2.clone()),
+                },
+                KeyRangeShard {
+                    lo: Some(boundary_2),
                     hi: None,
                 },
             ];
@@ -2589,21 +2688,52 @@ mod tests {
                 guard.push(handle);
             }
 
-            // Wait until both merge workers have accepted work and paused in `complete()`.
+            // Wait until Sibling 0 has actually finished uploading AND all
+            // three siblings have entered `complete()`.
             let mut entered_rx = state.entered.subscribe();
+            let mut completed_rx = state.completed.subscribe();
             rt.block_on(async {
                 let _ = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
-                    entered_rx.wait_for(|&count| count >= 2),
+                    completed_rx.wait_for(|&count| count >= 1),
+                )
+                .await;
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    entered_rx.wait_for(|&count| count >= 3),
                 )
                 .await;
             });
 
-            if *state.entered.borrow() < 2 {
+            if *state.completed.borrow() < 1 {
                 failures.push(format!(
-                    "{name}: expected 2 merge workers in complete(), saw {}",
+                    "{name}: expected Sibling 0 to finish upload before sibling failure, completed={}",
+                    *state.completed.borrow()
+                ));
+            }
+            if *state.entered.borrow() < 3 {
+                failures.push(format!(
+                    "{name}: expected 3 merge workers in complete(), saw {}",
                     *state.entered.borrow()
                 ));
+            }
+            let finished_key = state
+                .completed_keys
+                .lock()
+                .expect("completed_keys lock")
+                .first()
+                .cloned();
+            if let Some(ref key) = finished_key {
+                let head_ok = rt
+                    .block_on(base_store.head(&ObjPath::from(key.as_str())))
+                    .is_ok();
+                if !head_ok {
+                    failures.push(format!(
+                        "{name}: completed sibling key {key} did not exist in object store before cleanup"
+                    ));
+                }
+            } else {
+                failures.push(format!("{name}: no completed sibling key recorded"));
             }
             if pool.reserved() == 0 {
                 failures.push(format!(
@@ -2611,8 +2741,13 @@ mod tests {
                 ));
             }
 
-            // Trigger Worker 1 to fail/panic while Worker 0 is waiting on cancel!
-            state.gate.cancel();
+            // Trigger Sibling 2 to cancel/fail/panic while Sibling 1 is waiting
+            // on cancel and Sibling 0's object is already uploaded.
+            if trigger_cancel {
+                cancel.cancel();
+            } else {
+                state.gate.cancel();
+            }
 
             let start = std::time::Instant::now();
             let mut join_err = None;
@@ -2622,13 +2757,16 @@ mod tests {
                     break;
                 }
             }
+            // Drop the guard so any remaining active sibling workers settle
+            // before downstream cleanup runs.
+            drop(guard);
             let elapsed = start.elapsed();
             if join_err.is_none() {
-                failures.push(format!("{name}: expected merge worker error/panic"));
+                failures.push(format!("{name}: expected merge worker cancel/error/panic"));
             }
             if elapsed >= std::time::Duration::from_millis(1500) {
                 failures.push(format!(
-                    "{name}: sibling failure took {elapsed:?} to settle Worker 0 (did not cancel promptly)"
+                    "{name}: sibling failure took {elapsed:?} to settle Sibling 1 (did not cancel promptly)"
                 ));
             }
             if state.active_uploads.load(Ordering::Acquire) != 0 {
@@ -2639,12 +2777,35 @@ mod tests {
             }
             let keys = std::mem::take(&mut *uploaded_keys.lock().expect("keys"));
             rt.block_on(cleanup_uncommitted_objects(gated_store, keys));
+            if state.cleanup_calls.load(Ordering::Acquire) == 0 {
+                failures.push(format!("{name}: expected at least one cleanup call"));
+            }
             if state.cleanup_saw_active.load(Ordering::Acquire) != 0 {
                 failures.push(format!(
                     "{name}: cleanup saw {} active uploads",
                     state.cleanup_saw_active.load(Ordering::Acquire)
                 ));
             }
+            if let Some(ref key) = finished_key {
+                let saw_finished_key = state
+                    .deleted_keys
+                    .lock()
+                    .expect("deleted_keys lock")
+                    .iter()
+                    .any(|deleted| deleted == key);
+                if !saw_finished_key {
+                    failures.push(format!(
+                        "{name}: downstream cleanup hook did not observe completed sibling key {key}"
+                    ));
+                }
+                let post_cleanup_head = rt.block_on(base_store.head(&ObjPath::from(key.as_str())));
+                if !matches!(post_cleanup_head, Err(object_store::Error::NotFound { .. })) {
+                    failures.push(format!(
+                        "{name}: completed sibling key {key} still present after cleanup: {post_cleanup_head:?}"
+                    ));
+                }
+            }
+            drop(runs);
             if pool.reserved() != 0 {
                 failures.push(format!(
                     "{name}: pool.reserved() = {} after cleanup",

@@ -49,10 +49,17 @@ fn ordered_limit_schema() -> SchemaRef {
     ]))
 }
 
-/// Encodes one deterministic JSON row for [`ordered_limit_schema`].
-fn ordered_limit_row(key: Option<&str>, secondary: Option<i64>, id: i64, keep: bool) -> Vec<u8> {
+/// Encodes one deterministic JSON row for [`ordered_limit_schema`] at an
+/// explicit `event_time` timestamp (controlling its hourly partition).
+fn ordered_limit_row_at(
+    event_time: &str,
+    key: Option<&str>,
+    secondary: Option<i64>,
+    id: i64,
+    keep: bool,
+) -> Vec<u8> {
     serde_json::json!({
-        "event_time": "2026-10-06T00:00:01Z",
+        "event_time": event_time,
         "key": key,
         "secondary": secondary,
         "id": id,
@@ -60,6 +67,12 @@ fn ordered_limit_row(key: Option<&str>, secondary: Option<i64>, id: i64, keep: b
     })
     .to_string()
     .into_bytes()
+}
+
+/// Encodes one deterministic JSON row for [`ordered_limit_schema`] in the
+/// default `"2026-10-06T00:00:01Z"` hour partition.
+fn ordered_limit_row(key: Option<&str>, secondary: Option<i64>, id: i64, keep: bool) -> Vec<u8> {
+    ordered_limit_row_at("2026-10-06T00:00:01Z", key, secondary, id, keep)
 }
 
 /// Registers one tenant-owned table with [`ordered_limit_schema`] and leading
@@ -411,11 +424,26 @@ async fn prove_ordered_topk_single_file_multi_span() -> Result<(), JourneyError>
         rows.push(ordered_limit_row(Some("c"), Some(1 + i), 30_000 + i, true));
     }
 
-    for chunk in rows.chunks(2_000) {
+    // Flush two Scribe batches into the same hour partition so Forge's
+    // `SmallFiles` policy rewrites them through `VortexFormatWriterFactory`
+    // (`two_layer_compact: true`) into one sorted multi-span Vortex file with a
+    // real sorted front-coded `DictLayout` on `key`.
+    let mid = rows.len() / 2;
+    for chunk in rows[..mid].chunks(2_000) {
         rw.write(&fqn, &schema, chunk.to_vec()).await?;
     }
     server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
+    for chunk in rows[mid..].chunks(2_000) {
+        rw.write(&fqn, &schema, chunk.to_vec()).await?;
+    }
+    server.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &table, 2).await?;
+    await_rewrite(
+        &cluster,
+        server,
+        &[(BifrostNamespace::Bifrost, table.as_str())],
+    )
+    .await?;
 
     // Inspect the actual persisted compacted Vortex file's DictLayout on `key`
     // before executing the query (reading via Iceberg FileIO so Oracle caches
@@ -650,31 +678,76 @@ async fn prove_peer_cluster_follower_ordered_topk_and_unordered_limit() -> Resul
     let topk_fqn = format!("bifrost.bifrost.{topk_table}");
     register_sorted_ordered_limit_table(ingest, tenant, &topk_table).await?;
 
+    // Part 1 (hour 00): flush 2 Scribe batches so Forge rewrites them into one
+    // sorted two-layer compacted Vortex file with DictLayout ["a", "c", "d"].
     let mut part1 = vec![
-        ordered_limit_row(Some("a"), Some(0), 99, false),
-        ordered_limit_row(Some("a"), Some(4), 40, true),
-        ordered_limit_row(Some("a"), Some(3), 30, true),
+        ordered_limit_row_at("2026-10-06T00:00:01Z", Some("a"), Some(0), 99, false),
+        ordered_limit_row_at("2026-10-06T00:00:01Z", Some("a"), Some(4), 40, true),
+        ordered_limit_row_at("2026-10-06T00:00:01Z", Some("a"), Some(3), 30, true),
     ];
     for i in 0..200_i64 {
-        part1.push(ordered_limit_row(Some("c"), Some(1 + i), 10_000 + i, true));
-        part1.push(ordered_limit_row(Some("d"), Some(1 + i), 20_000 + i, true));
+        part1.push(ordered_limit_row_at(
+            "2026-10-06T00:00:01Z",
+            Some("c"),
+            Some(1 + i),
+            10_000 + i,
+            true,
+        ));
+        part1.push(ordered_limit_row_at(
+            "2026-10-06T00:00:01Z",
+            Some("d"),
+            Some(1 + i),
+            20_000 + i,
+            true,
+        ));
     }
-    rw.write(&topk_fqn, &schema, part1).await?;
+    let part1_mid = part1.len() / 2;
+    rw.write(&topk_fqn, &schema, part1[..part1_mid].to_vec())
+        .await?;
     ingest.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &topk_table, 1).await?;
+    rw.write(&topk_fqn, &schema, part1[part1_mid..].to_vec())
+        .await?;
+    ingest.flush_bifrost().await?;
 
+    // Part 2 (hour 01): distinct hour partition with 2 Scribe batches so Forge
+    // rewrites them into a second sorted two-layer compacted Vortex file with
+    // DictLayout ["a", "b", "e"] without merging across partitions.
     let mut part2 = vec![
-        ordered_limit_row(Some("a"), Some(1), 11, true),
-        ordered_limit_row(Some("a"), Some(2), 20, true),
-        ordered_limit_row(Some("b"), Some(1), 10, true),
+        ordered_limit_row_at("2026-10-06T01:00:01Z", Some("a"), Some(1), 11, true),
+        ordered_limit_row_at("2026-10-06T01:00:01Z", Some("a"), Some(2), 20, true),
+        ordered_limit_row_at("2026-10-06T01:00:01Z", Some("b"), Some(1), 10, true),
     ];
     for i in 0..200_i64 {
-        part2.push(ordered_limit_row(Some("b"), Some(2 + i), 30_000 + i, true));
-        part2.push(ordered_limit_row(Some("e"), Some(1 + i), 40_000 + i, true));
+        part2.push(ordered_limit_row_at(
+            "2026-10-06T01:00:01Z",
+            Some("b"),
+            Some(2 + i),
+            30_000 + i,
+            true,
+        ));
+        part2.push(ordered_limit_row_at(
+            "2026-10-06T01:00:01Z",
+            Some("e"),
+            Some(1 + i),
+            40_000 + i,
+            true,
+        ));
     }
-    rw.write(&topk_fqn, &schema, part2).await?;
+    let part2_mid = part2.len() / 2;
+    rw.write(&topk_fqn, &schema, part2[..part2_mid].to_vec())
+        .await?;
     ingest.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &topk_table, 2).await?;
+    rw.write(&topk_fqn, &schema, part2[part2_mid..].to_vec())
+        .await?;
+    ingest.flush_bifrost().await?;
+
+    compact_sealed_batch(&cluster, tenant, &topk_table, 4).await?;
+    await_rewrite(
+        &cluster,
+        ingest,
+        &[(BifrostNamespace::Bifrost, topk_table.as_str())],
+    )
+    .await?;
 
     let dicts = inspect_promoted_vortex_dicts(ingest, tenant, &topk_table, "key").await?;
     assert_eq!(
@@ -798,8 +871,8 @@ async fn prove_peer_cluster_follower_ordered_topk_and_unordered_limit() -> Resul
         &limit_fqn,
         &schema,
         vec![
-            ordered_limit_row(Some("g1"), Some(1), 1, true),
-            ordered_limit_row(Some("g2"), Some(1), 2, true),
+            ordered_limit_row_at("2026-10-06T00:00:01Z", Some("g1"), Some(1), 1, true),
+            ordered_limit_row_at("2026-10-06T00:00:01Z", Some("g2"), Some(1), 2, true),
         ],
     )
     .await?;
@@ -810,10 +883,10 @@ async fn prove_peer_cluster_follower_ordered_topk_and_unordered_limit() -> Resul
         &limit_fqn,
         &schema,
         vec![
-            ordered_limit_row(Some("g1"), Some(2), 3, true),
-            ordered_limit_row(Some("g1"), Some(3), 4, true),
-            ordered_limit_row(Some("g2"), Some(2), 5, true),
-            ordered_limit_row(Some("g2"), Some(3), 6, true),
+            ordered_limit_row_at("2026-10-06T01:00:01Z", Some("g1"), Some(2), 3, true),
+            ordered_limit_row_at("2026-10-06T01:00:01Z", Some("g1"), Some(3), 4, true),
+            ordered_limit_row_at("2026-10-06T01:00:01Z", Some("g2"), Some(2), 5, true),
+            ordered_limit_row_at("2026-10-06T01:00:01Z", Some("g2"), Some(3), 6, true),
         ],
     )
     .await?;

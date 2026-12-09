@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
 
 use arrow::array::{Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
@@ -27,27 +26,37 @@ use crate::support::*;
 const FUSED_DISTINCT_RIDER_ROWS_METRIC: &str = "fused_distinct_rider_rows";
 
 /// Schema for Journey 3.4 distinct + ordinary rider fixtures: non-null group
-/// key `g`, nullable distinct key `k`, and non-null rider value `v`.
+/// key `g`, nullable distinct key `k`, non-null rider value `v`, and non-null
+/// `event_time` for hourly partitioning.
 fn distinct_rider_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+    timed_schema(&Schema::new(vec![
         Field::new("g", DataType::Utf8, false),
         Field::new("k", DataType::Utf8, true),
         Field::new("v", DataType::Int64, false),
     ]))
 }
 
-/// Encodes one deterministic row for [`distinct_rider_schema`].
-fn distinct_rider_row(g: &str, k: Option<&str>, v: i64) -> Vec<u8> {
+/// Encodes one deterministic row for [`distinct_rider_schema`] at an explicit
+/// `event_time` timestamp (controlling its hourly partition).
+fn distinct_rider_row_at(event_time: &str, g: &str, k: Option<&str>, v: i64) -> Vec<u8> {
     serde_json::json!({
         "g": g,
         "k": k,
         "v": v,
+        "event_time": event_time,
     })
     .to_string()
     .into_bytes()
 }
 
-/// Registers one tenant-owned table with [`distinct_rider_schema`].
+/// Encodes one deterministic row for [`distinct_rider_schema`] in the default
+/// `"2026-10-06T00:00:01Z"` hour partition.
+fn distinct_rider_row(g: &str, k: Option<&str>, v: i64) -> Vec<u8> {
+    distinct_rider_row_at("2026-10-06T00:00:01Z", g, k, v)
+}
+
+/// Registers one tenant-owned hourly-partitioned table with
+/// [`distinct_rider_schema`].
 ///
 /// # Errors
 ///
@@ -62,7 +71,7 @@ async fn register_distinct_rider_table(
         .iter()
         .map(|field| field.as_ref().clone())
         .collect();
-    register_table_with(server, tenant, table, fields).await
+    register(server, tenant, table, fields, Some(timed_layout())).await
 }
 
 /// Walks `root` and returns the set of relative `.vortex` data-object paths
@@ -539,13 +548,13 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
     register_distinct_rider_table(ingest, cluster.tenant(), &table).await?;
     let rw = writer_for_tenant(ingest, cluster.tenant(), "distinct-riders-peer-writer").await?;
 
-    // Input 1: separate flushed object distributed to a remote worker.
+    // Input 1 (hour 00): separate flushed object distributed to a remote worker.
     rw.write(
         &fqn,
         &distinct_rider_schema(),
         vec![
-            distinct_rider_row("a", Some("x"), 10),
-            distinct_rider_row("a", Some("x"), 20),
+            distinct_rider_row_at("2026-10-06T00:00:01Z", "a", Some("x"), 10),
+            distinct_rider_row_at("2026-10-06T00:00:01Z", "a", Some("x"), 20),
         ],
     )
     .await?;
@@ -562,14 +571,15 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
         .ok_or("missing Input 1 Vortex object")?
         .clone();
 
-    // Input 2: second flushed object distributed across remote workers.
+    // Input 2 (hour 01): distinct hourly partition so the two persisted inputs
+    // distribute across the two remote followers rather than coalescing on one.
     rw.write(
         &fqn,
         &distinct_rider_schema(),
         vec![
-            distinct_rider_row("a", Some("y"), 30),
-            distinct_rider_row("a", None, 40),
-            distinct_rider_row("b", None, 5),
+            distinct_rider_row_at("2026-10-06T01:00:01Z", "a", Some("y"), 30),
+            distinct_rider_row_at("2026-10-06T01:00:01Z", "a", None, 40),
+            distinct_rider_row_at("2026-10-06T01:00:01Z", "b", None, 5),
         ],
     )
     .await?;

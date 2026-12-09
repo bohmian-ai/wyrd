@@ -20,11 +20,121 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::metrics::MetricValue;
 
 use crate::profile::{ProfileFamily, ProfileValue};
 
 /// Prefix naming the Oracle's own steps among the operator events.
 const ORACLE_EVENT: &str = "Oracle";
+
+/// Pinned work-diagnostic counter name for `<=1,024`-value prepared tiles
+/// consumed by `oracle/fused/` scalar execution.
+pub(crate) const PREPARED_TILES_CONSUMED_METRIC: &str = "prepared_tiles_consumed";
+
+/// Pinned work-diagnostic counter name for fallback/generic decoded spans on
+/// unsupported encodings or old editions.
+pub(crate) const GENERIC_DECODE_SPANS_METRIC: &str = "generic_decode_spans";
+
+/// Process-launch environment variable that opts into Oracle query work
+/// diagnostics capture.
+const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
+
+/// Process-launch opt-in cache for `WYRD_ORACLE_WORK_DIAGNOSTICS=1`.
+///
+/// Read once per process so hot-path [`QueryProfile::new_if_enabled`] checks
+/// never lock or scan the process environment or allocate an `OsString`.
+static WORK_DIAGNOSTICS_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os(WORK_DIAGNOSTICS_ENV).is_some_and(|value| value == "1"));
+
+/// Returns `true` only when explicit process-launch opt-in
+/// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) is set.
+///
+/// Installing an ordinary `metrics` recorder enables [`QueryProfile`] but
+/// never enables work-diagnostic counter allocation, folding, or emission.
+#[inline]
+#[must_use]
+pub(crate) fn work_diagnostics_enabled() -> bool {
+    *WORK_DIAGNOSTICS_ENABLED
+}
+
+/// Returns `true` when `name` is one of the opt-in REQ-011 query work
+/// diagnostic counter names.
+#[inline]
+fn is_work_diagnostic_metric(name: &str) -> bool {
+    name == PREPARED_TILES_CONSUMED_METRIC || name == GENERIC_DECODE_SPANS_METRIC
+}
+
+/// Returns `true` when an operator-qualified profile event key
+/// (`<operator>.<metric>`) belongs to an opt-in query work diagnostic counter.
+#[inline]
+fn is_work_diagnostic_event(event: &str) -> bool {
+    event
+        .rsplit_once('.')
+        .is_some_and(|(_, metric)| is_work_diagnostic_metric(metric))
+}
+
+/// Reads the active W3C trace identifier from the current span, preferring a
+/// continued caller trace when present.
+fn current_trace_id() -> Option<String> {
+    wyrd_telemetry::continued_context()
+        .or_else(wyrd_telemetry::current_context)
+        .map(|context| context.trace_id)
+}
+
+/// Opt-in per-query work-diagnostic accumulators and trace identity.
+///
+/// Allocated behind `Option<Box<WorkDiagnostics>>` on [`QueryProfile`] only
+/// when [`work_diagnostics_enabled`] is `true`, so disabled execution
+/// allocates no work-diagnostic counter state or trace strings.
+#[derive(Debug)]
+struct WorkDiagnostics {
+    /// Caller or span trace identifier captured for leader profile joins.
+    trace_id: Option<String>,
+    /// Total `prepared_tiles_consumed` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    prepared_tiles_consumed: AtomicU64,
+    /// Total `generic_decode_spans` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    generic_decode_spans: AtomicU64,
+}
+
+impl WorkDiagnostics {
+    /// Allocates fresh zero-initialized work-diagnostic accumulators and
+    /// captures the current request's trace identity when present.
+    fn new() -> Self {
+        Self {
+            trace_id: current_trace_id(),
+            prepared_tiles_consumed: AtomicU64::new(0),
+            generic_decode_spans: AtomicU64::new(0),
+        }
+    }
+
+    /// Adds one executed-plan `prepared_tiles_consumed` count.
+    #[inline]
+    fn add_prepared_tiles(&self, amount: u64) {
+        self.prepared_tiles_consumed
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `generic_decode_spans` count.
+    #[inline]
+    fn add_generic_decode_spans(&self, amount: u64) {
+        self.generic_decode_spans
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Returns the folded `prepared_tiles_consumed` total.
+    #[inline]
+    fn prepared_tiles(&self) -> u64 {
+        self.prepared_tiles_consumed.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `generic_decode_spans` total.
+    #[inline]
+    fn generic_spans(&self) -> u64 {
+        self.generic_decode_spans.load(Ordering::Relaxed)
+    }
+}
 
 /// Zero-allocation atomic nanosecond accumulator for one Oracle step.
 #[derive(Debug)]
@@ -157,6 +267,10 @@ pub(crate) struct QueryProfile {
     /// Operator metrics folded from the executed root when its owner released
     /// it.
     operators: Mutex<BTreeMap<String, ProfileValue>>,
+    /// Opt-in work-diagnostic state; `None` whenever
+    /// [`work_diagnostics_enabled`] is `false` so disabled execution allocates
+    /// no counter state or trace strings.
+    work_diagnostics: Option<Box<WorkDiagnostics>>,
 }
 
 /// Returns `true` when a non-noop `metrics` recorder is active on this thread
@@ -185,21 +299,27 @@ static DISABLED_QUERY_PROFILE: LazyLock<Arc<QueryProfile>> =
     LazyLock::new(|| Arc::new(QueryProfile::with_enabled(false)));
 
 impl QueryProfile {
-    /// Creates a fresh profile, gated on whether `DEBUG` tracing or a
-    /// global `metrics` recorder is active.
+    /// Creates a fresh profile, gated on whether `DEBUG` tracing, a global
+    /// `metrics` recorder, or explicit work diagnostics
+    /// (`WYRD_ORACLE_WORK_DIAGNOSTICS=1`) is active.
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        let enabled = tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
-        Self::with_enabled(enabled)
+        let work_diag = work_diagnostics_enabled();
+        let enabled =
+            work_diag || tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
+        Self::with_options(enabled, work_diag)
     }
 
     /// Allocates a new [`QueryProfile`] only when profiling is enabled
-    /// (`DEBUG` tracing or a non-noop `metrics` recorder); returns `None` when
-    /// disabled so warm queries pay zero heap allocation.
+    /// (`DEBUG` tracing, a non-noop `metrics` recorder, or explicit
+    /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1`); returns `None` when disabled so warm
+    /// queries pay zero heap allocation.
     #[must_use]
     pub(crate) fn new_if_enabled() -> Option<Arc<Self>> {
-        let enabled = tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
-        enabled.then(|| Arc::new(Self::with_enabled(true)))
+        let work_diag = work_diagnostics_enabled();
+        let enabled =
+            work_diag || tracing::enabled!(tracing::Level::DEBUG) || metrics_recorder_installed();
+        enabled.then(|| Arc::new(Self::with_options(true, work_diag)))
     }
 
     /// Returns a cheap clone of the process-wide disabled [`QueryProfile`],
@@ -217,8 +337,9 @@ impl QueryProfile {
         self.enabled
     }
 
-    /// Creates a profile with explicit `enabled` state (used by unit tests
-    /// that inspect [`Self::events`] directly).
+    /// Creates a profile with explicit `enabled` state and work diagnostics
+    /// disabled (used by [`DISABLED_QUERY_PROFILE`] and unit tests that
+    /// inspect [`Self::events`] directly).
     const fn with_enabled(enabled: bool) -> Self {
         Self {
             enabled,
@@ -232,7 +353,18 @@ impl QueryProfile {
             audit_bind: StepTime::new(enabled),
             selection_retries: StepCount::new(),
             operators: Mutex::new(BTreeMap::new()),
+            work_diagnostics: None,
         }
+    }
+
+    /// Creates a profile with explicit `enabled` and `work_diag` states,
+    /// allocating [`WorkDiagnostics`] only when both are `true`.
+    fn with_options(enabled: bool, work_diag: bool) -> Self {
+        let mut profile = Self::with_enabled(enabled);
+        if enabled && work_diag {
+            profile.work_diagnostics = Some(Box::new(WorkDiagnostics::new()));
+        }
+        profile
     }
 
     /// Folds the executed root's operator metrics into this profile.
@@ -244,7 +376,11 @@ impl QueryProfile {
             .operators
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::fold_plan(root, &mut operators);
+        let work_diag = self.work_diagnostics.as_deref();
+        Self::fold_plan(root, &mut operators, work_diag);
+        if work_diag.is_none() {
+            operators.retain(|event, _| !is_work_diagnostic_event(event));
+        }
     }
 
     /// Collects every event: the Oracle's steps, then each operator's metrics.
@@ -280,21 +416,68 @@ impl QueryProfile {
     }
 
     /// Folds one operator's metrics and then its children's.
-    fn fold_plan(plan: &dyn ExecutionPlan, events: &mut BTreeMap<String, ProfileValue>) {
+    ///
+    /// When `work_diagnostics` is `Some`, also sums opt-in
+    /// `prepared_tiles_consumed` and `generic_decode_spans` counts across the
+    /// executed plan tree (including remote stages folded once on the leader).
+    /// When `work_diagnostics` is `None`, omits work-diagnostic metric keys so
+    /// installing an ordinary `metrics` recorder alone never emits them.
+    fn fold_plan(
+        plan: &dyn ExecutionPlan,
+        events: &mut BTreeMap<String, ProfileValue>,
+        work_diagnostics: Option<&WorkDiagnostics>,
+    ) {
         if let Some(metrics) = plan.metrics() {
             ProfileValue::fold(plan.name(), &metrics, events);
+            if let Some(diag) = work_diagnostics {
+                for metric in metrics.iter() {
+                    if let MetricValue::Count { name, count } = metric.value() {
+                        let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
+                        if name.as_ref() == PREPARED_TILES_CONSUMED_METRIC {
+                            diag.add_prepared_tiles(amount);
+                        } else if name.as_ref() == GENERIC_DECODE_SPANS_METRIC {
+                            diag.add_generic_decode_spans(amount);
+                        }
+                    }
+                }
+            }
         }
         for child in plan.children() {
-            Self::fold_plan(child.as_ref(), events);
+            Self::fold_plan(child.as_ref(), events, work_diagnostics);
         }
     }
 }
 
 impl Drop for QueryProfile {
     /// Emits the profile once as [`ProfileFamily::ORACLE_QUERY`] when enabled.
+    ///
+    /// When opt-in work diagnostics are active, also records the folded
+    /// `prepared_tiles_consumed` and `generic_decode_spans` totals on the
+    /// active leader `bifrost.oracle.stream` span and emits one structured
+    /// `INFO` work-diagnostics record keyed by `trace_id`.
     fn drop(&mut self) {
         if !self.enabled {
             return;
+        }
+        if let Some(diag) = self.work_diagnostics.as_deref() {
+            let prepared_tiles = diag.prepared_tiles();
+            let generic_spans = diag.generic_spans();
+            let span = tracing::Span::current();
+            span.record(PREPARED_TILES_CONSUMED_METRIC, prepared_tiles);
+            span.record(GENERIC_DECODE_SPANS_METRIC, generic_spans);
+            let trace_id = diag
+                .trace_id
+                .as_deref()
+                .map(str::to_owned)
+                .or_else(current_trace_id)
+                .unwrap_or_default();
+            tracing::info!(
+                target: "vala_bifrost_redux::oracle::profile",
+                trace_id = %trace_id,
+                prepared_tiles_consumed = prepared_tiles,
+                generic_decode_spans = generic_spans,
+                "Oracle query work diagnostics"
+            );
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
             ProfileFamily::ORACLE_QUERY.emit(&self.events());
@@ -600,6 +783,220 @@ mod tests {
         assert!(
             emitted.contains_key("oracle_query_profile_count_total[event=FilterExec.output_rows]"),
             "folded operator metric missing from enabled emission: {emitted:?}"
+        );
+    }
+
+    /// Minimal `ExecutionPlan` emitting synthetic `prepared_tiles_consumed`,
+    /// `generic_decode_spans`, and `output_rows` counters for unit testing
+    /// [`QueryProfile::fold_root`] across multi-node trees.
+    #[derive(Debug)]
+    struct SyntheticWorkPlan {
+        /// Plan schema (unused at runtime; this plan is never executed).
+        schema: Arc<Schema>,
+        /// Pre-computed plan properties.
+        properties: Arc<datafusion::physical_plan::PlanProperties>,
+        /// Metrics reported by [`ExecutionPlan::metrics`].
+        metrics: datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+        /// Child plans folded recursively.
+        children: Vec<Arc<dyn ExecutionPlan>>,
+    }
+
+    impl SyntheticWorkPlan {
+        /// Builds a synthetic plan node with the given work-diagnostic counts
+        /// and optional children.
+        fn new(
+            prepared_tiles: usize,
+            generic_spans: usize,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Arc<Self> {
+            use datafusion::physical_expr::EquivalenceProperties;
+            use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+            use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+            use datafusion::physical_plan::{Partitioning, PlanProperties};
+
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            let metrics = ExecutionPlanMetricsSet::new();
+            let tiles =
+                MetricBuilder::new(&metrics).counter(super::PREPARED_TILES_CONSUMED_METRIC, 0);
+            tiles.add(prepared_tiles);
+            let generic =
+                MetricBuilder::new(&metrics).counter(super::GENERIC_DECODE_SPANS_METRIC, 0);
+            generic.add(generic_spans);
+            let rows = MetricBuilder::new(&metrics).output_rows(0);
+            rows.add(1);
+            Arc::new(Self {
+                schema,
+                properties,
+                metrics,
+                children,
+            })
+        }
+    }
+
+    impl datafusion::physical_plan::DisplayAs for SyntheticWorkPlan {
+        fn fmt_as(
+            &self,
+            _t: datafusion::physical_plan::DisplayFormatType,
+            f: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            f.write_str("SyntheticWorkPlan")
+        }
+    }
+
+    impl ExecutionPlan for SyntheticWorkPlan {
+        fn name(&self) -> &'static str {
+            "SyntheticWorkPlan"
+        }
+
+        fn properties(&self) -> &Arc<datafusion::physical_plan::PlanProperties> {
+            &self.properties
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            self.children.iter().collect()
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+            Ok(Arc::new(Self {
+                schema: Arc::clone(&self.schema),
+                properties: Arc::clone(&self.properties),
+                metrics: self.metrics.clone(),
+                children,
+            }))
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(
+                &Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::error::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+
+        fn execute(
+            &self,
+            _partition: usize,
+            _context: Arc<TaskContext>,
+        ) -> datafusion::error::Result<datafusion::physical_plan::SendableRecordBatchStream>
+        {
+            Err(datafusion::error::DataFusionError::NotImplemented(
+                "SyntheticWorkPlan is a metrics-only test fixture".to_owned(),
+            ))
+        }
+
+        fn metrics(&self) -> Option<datafusion::physical_plan::metrics::MetricsSet> {
+            Some(self.metrics.clone_inner())
+        }
+    }
+
+    /// Installing an ordinary `metrics` recorder without
+    /// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` allocates no work-diagnostic state and
+    /// suppresses `prepared_tiles_consumed` and `generic_decode_spans` counters
+    /// while still emitting normal `QueryProfile` metrics.
+    ///
+    /// # Panics
+    ///
+    /// Panics if work-diagnostic state is allocated or any work-diagnostic
+    /// counter is emitted when work diagnostics are disabled.
+    #[test]
+    fn ordinary_metrics_recorder_does_not_enable_work_diagnostics() {
+        assert!(
+            !super::work_diagnostics_enabled(),
+            "unit test expects WYRD_ORACLE_WORK_DIAGNOSTICS != 1"
+        );
+        let plan = SyntheticWorkPlan::new(3, 2, Vec::new());
+        let (recorder, counts) = RecordingMetrics::new();
+        metrics::with_local_recorder(&recorder, || {
+            let profile = QueryProfile::new_if_enabled()
+                .expect("ordinary metrics recorder enables QueryProfile");
+            assert!(
+                profile.work_diagnostics.is_none(),
+                "ordinary metrics recorder must not allocate WorkDiagnostics"
+            );
+            profile.fold_root(plan.as_ref());
+            drop(profile);
+        });
+
+        let emitted = counts.lock().expect("counts lock");
+        assert_eq!(emitted.get("oracle_query_profiles_total").copied(), Some(1));
+        assert_eq!(
+            emitted
+                .get("oracle_query_profile_count_total[event=SyntheticWorkPlan.output_rows]")
+                .copied(),
+            Some(1),
+            "ordinary operator metrics must still emit: {emitted:?}"
+        );
+        assert!(
+            !emitted.keys().any(|k| {
+                k.contains(super::PREPARED_TILES_CONSUMED_METRIC)
+                    || k.contains(super::GENERIC_DECODE_SPANS_METRIC)
+            }),
+            "work-diagnostic counters must not emit without explicit opt-in: {emitted:?}"
+        );
+    }
+
+    /// Enabled work diagnostics fold `prepared_tiles_consumed` and
+    /// `generic_decode_spans` across a multi-node tree once without
+    /// double-counting, emit them as profile counters, and record them on the
+    /// active leader span.
+    ///
+    /// # Panics
+    ///
+    /// Panics if folded totals or emitted counters disagree with the plan tree.
+    #[test]
+    fn enabled_work_diagnostics_folds_tree_once_and_emits_counts() {
+        let leaf_a: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(2, 0, Vec::new());
+        let leaf_b: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(5, 1, Vec::new());
+        let root = SyntheticWorkPlan::new(0, 0, vec![leaf_a, leaf_b]);
+
+        let (recorder, counts) = RecordingMetrics::new();
+        metrics::with_local_recorder(&recorder, || {
+            let span = tracing::info_span!(
+                "bifrost.oracle.stream",
+                prepared_tiles_consumed = tracing::field::Empty,
+                generic_decode_spans = tracing::field::Empty,
+            );
+            let _entered = span.enter();
+            let profile = QueryProfile::with_options(true, true);
+            profile.fold_root(root.as_ref());
+            let diag = profile
+                .work_diagnostics
+                .as_deref()
+                .expect("work diagnostics allocated when enabled");
+            assert_eq!(diag.prepared_tiles(), 7);
+            assert_eq!(diag.generic_spans(), 1);
+            drop(profile);
+        });
+
+        let emitted = counts.lock().expect("counts lock");
+        assert_eq!(emitted.get("oracle_query_profiles_total").copied(), Some(1));
+        assert_eq!(
+            emitted
+                .get("oracle_query_profile_count_total[event=SyntheticWorkPlan.prepared_tiles_consumed]")
+                .copied(),
+            Some(7),
+            "prepared_tiles_consumed must be summed across children once: {emitted:?}"
+        );
+        assert_eq!(
+            emitted
+                .get(
+                    "oracle_query_profile_count_total[event=SyntheticWorkPlan.generic_decode_spans]"
+                )
+                .copied(),
+            Some(1),
+            "generic_decode_spans must be summed across children once: {emitted:?}"
         );
     }
 }

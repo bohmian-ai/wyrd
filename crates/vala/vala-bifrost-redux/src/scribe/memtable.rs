@@ -1908,28 +1908,43 @@ impl LiveCapture {
         }
         let mut publication_revision = 0;
         let staged = if let Some(registry) = registry {
-            let served = memory
-                .iter()
-                .filter_map(|source| source.generation.map(|g| (source.seal_key.clone(), g)))
-                .collect();
+            static EMPTY_SERVED: std::sync::LazyLock<
+                std::collections::HashSet<(SealKey, crate::scribe::hot_source::GenerationOrdinal)>,
+            > = std::sync::LazyLock::new(std::collections::HashSet::new);
+            let owned_served;
+            let served = if memory.is_empty() {
+                &*EMPTY_SERVED
+            } else {
+                owned_served = memory
+                    .iter()
+                    .filter_map(|source| source.generation.map(|g| (source.seal_key.clone(), g)))
+                    .collect();
+                &owned_served
+            };
             let Some(capture) =
                 registry
-                    .capture_staged(tenant, table, &served)
+                    .capture_staged(tenant, table, served)
                     .map_err(|error| ScribeError::Internal {
                         detail: format!("capture the staged members of a live-tail read: {error}"),
                     })?
             else {
                 return Ok(None);
             };
-            memory.retain(|source| {
-                source.generation.is_none_or(|generation| {
-                    !capture
-                        .superseded
-                        .contains(&(source.seal_key.clone(), generation))
-                })
-            });
+            if !memory.is_empty() && !capture.superseded.is_empty() {
+                memory.retain(|source| {
+                    source.generation.is_none_or(|generation| {
+                        !capture
+                            .superseded
+                            .contains(&(source.seal_key.clone(), generation))
+                    })
+                });
+            }
             publication_revision = capture.publication_revision;
-            Some(Arc::new(capture.lease))
+            if capture.lease.sources().is_empty() {
+                None
+            } else {
+                Some(Arc::new(capture.lease))
+            }
         } else {
             None
         };

@@ -1023,6 +1023,16 @@ struct RetainedPhysicalPlan {
     live_listing_lost: bool,
 }
 
+/// Source of per-table live-listing scopes passed into live-route discovery.
+#[derive(Clone, Copy)]
+enum LiveListingScopes<'a> {
+    /// Live scopes derived from the current attempt's optimized logical plan.
+    Planned(&'a sizing::OracleScans),
+    /// Precomputed `(table_fqn, scope)` pairs borrowed directly from a cached
+    /// physical plan template without cloning.
+    Cached(&'a [(String, crate::scan_sizing::ScanScope)]),
+}
+
 /// Every pinned table's discovered live routes, taken before physical planning.
 #[derive(Debug, Default)]
 struct LiveDiscovery {
@@ -2750,27 +2760,34 @@ impl Oracle {
                 && explanation.is_none()
                 && cuts.iter().all(|cut| cut.hot_files.is_empty())
         };
-        let build_physical_cache_key = || planner::PhysicalPlanCacheKey {
-            tenant_id: context.data_tenant_id,
-            sql: request.sql.clone(),
-            params: planner::CacheableQueryParam::from_slice(&request.params),
-            snapshots: cuts
-                .iter()
-                .map(|cut| {
-                    (
-                        cut.table_uid,
-                        cut.iceberg_table.metadata().current_schema_id(),
-                        cut.iceberg_table.metadata().current_snapshot_id(),
-                    )
-                })
-                .collect(),
-            verification_scope: planner::VerificationRowScope::for_query(context, cuts),
-            partition_cap: cap,
+        let build_physical_key_parts = || {
+            (
+                planner::CacheableQueryParam::from_slice(&request.params),
+                cuts.iter()
+                    .map(|cut| {
+                        (
+                            cut.table_uid,
+                            cut.iceberg_table.metadata().current_schema_id(),
+                            cut.iceberg_table.metadata().current_snapshot_id(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                planner::VerificationRowScope::for_query(context, cuts),
+            )
         };
-        let physical_cache_key = template_eligible(roster).then(build_physical_cache_key);
+        let physical_key_parts = template_eligible(roster).then(build_physical_key_parts);
         let mut probed_live = None;
-        if let Some(ref phys_key) = physical_cache_key
-            && let Some(cached) = self.planner.get_physical_plan(phys_key)
+        if let Some((ref params, ref snapshots, ref verification_scope)) = physical_key_parts
+            && let Some(cached) =
+                self.planner
+                    .get_physical_plan_ref(&planner::PhysicalPlanCacheKeyRef {
+                        tenant_id: context.data_tenant_id,
+                        sql: &request.sql,
+                        params,
+                        snapshots,
+                        verification_scope,
+                        partition_cap: cap,
+                    })
         {
             // Every statement selects its own sources: a template hit still
             // captures each frozen Scribe, so rows acknowledged since the
@@ -2778,12 +2795,14 @@ impl Oracle {
             let live = if self.tail_discovery.is_none() {
                 LiveDiscovery::default()
             } else {
-                let cached_scans = sizing::OracleScans::from_listing_scopes(
-                    cached.template.listing_scopes.clone(),
-                );
                 let listing = planned.profile.scribe_listing.timer();
                 let live = self
-                    .discover_live_routes(roster, cuts, &cached_scans, deadline)
+                    .discover_live_routes(
+                        roster,
+                        cuts,
+                        LiveListingScopes::Cached(&cached.template.listing_scopes),
+                        deadline,
+                    )
                     .await?;
                 listing.done();
                 live
@@ -2852,7 +2871,15 @@ impl Oracle {
             // entry so subsequent queries during active ingest do not repeat
             // this probe; carry the discovery and deadline into fresh planning.
             if still_eligible || !no_live_routes {
-                self.planner.invalidate_physical_plan(phys_key);
+                self.planner
+                    .invalidate_physical_plan_ref(&planner::PhysicalPlanCacheKeyRef {
+                        tenant_id: context.data_tenant_id,
+                        sql: &request.sql,
+                        params,
+                        snapshots,
+                        verification_scope,
+                        partition_cap: cap,
+                    });
             }
             probed_live = Some((cached.template.listing_scopes.clone(), live));
         }
@@ -2913,7 +2940,7 @@ impl Oracle {
         } else {
             let listing = planned.profile.scribe_listing.timer();
             let live = self
-                .discover_live_routes(roster, cuts, &scans, deadline)
+                .discover_live_routes(roster, cuts, LiveListingScopes::Planned(&scans), deadline)
                 .await?;
             listing.done();
             live
@@ -2997,7 +3024,16 @@ impl Oracle {
             // Never execute `template.plan`: run the freshly restored instance
             // so cached templates never retain mutable operator state or
             // per-query memory reservations.
-            let phys_key = physical_cache_key.unwrap_or_else(build_physical_cache_key);
+            let (params, snapshots, verification_scope) =
+                physical_key_parts.unwrap_or_else(build_physical_key_parts);
+            let phys_key = planner::PhysicalPlanCacheKey {
+                tenant_id: context.data_tenant_id,
+                sql: request.sql.clone(),
+                params,
+                snapshots,
+                verification_scope,
+                partition_cap: cap,
+            };
             self.planner.put_physical_plan(phys_key, template);
             root = restored;
         }
@@ -3060,7 +3096,7 @@ impl Oracle {
         &self,
         roster: &mut OracleQueryAttemptRoster,
         cuts: &[PinnedSealedTable],
-        scans: &sizing::OracleScans,
+        scopes: LiveListingScopes<'_>,
         deadline: Instant,
     ) -> Result<LiveDiscovery, BifrostError> {
         let (Some(discovery), Some(_)) = (
@@ -3070,20 +3106,20 @@ impl Oracle {
             return Ok(LiveDiscovery::default());
         };
         if let Some(discovered) = self
-            .list_live_routes(discovery, roster, (cuts, scans), deadline, false)
+            .list_live_routes(discovery, roster, (cuts, scopes), deadline, false)
             .await?
         {
             return Ok(discovered);
         }
         tracing::info!("Oracle restarts live discovery once on a refrozen Scribe roster");
         *roster = self.refreeze_roster(roster).await?;
-        self.list_live_routes(discovery, roster, (cuts, scans), deadline, true)
+        self.list_live_routes(discovery, roster, (cuts, scopes), deadline, true)
             .await?
             .ok_or(BifrostError::QueryExecutionFailed)
     }
 
     /// Lists every pinned table once against one frozen roster, each under
-    /// its scope in `scans`.
+    /// its scope in `scopes`.
     ///
     /// Returns `Ok(None)` when a Scribe answered with a stale identity and
     /// `stale_is_loss` is false, which asks the caller to refreeze and restart;
@@ -3097,18 +3133,36 @@ impl Oracle {
         &self,
         discovery: &Arc<dyn TailStreamDiscovery>,
         roster: &OracleQueryAttemptRoster,
-        (cuts, scans): (&[PinnedSealedTable], &sizing::OracleScans),
+        (cuts, scopes): (&[PinnedSealedTable], LiveListingScopes<'_>),
         deadline: Instant,
         stale_is_loss: bool,
     ) -> Result<Option<LiveDiscovery>, BifrostError> {
         let mut discovered = LiveDiscovery::default();
         for cut in cuts {
             let binding = tail_discovery::wire_binding(cut)?;
-            let scope = scans.listing_scope(&cut.binding.table_ref.fqn());
+            let default_scope;
+            let owned_scope;
+            let scope: &crate::scan_sizing::ScanScope = match scopes {
+                LiveListingScopes::Planned(scans) => {
+                    owned_scope = scans.listing_scope(&cut.binding.table_ref.fqn());
+                    &owned_scope
+                }
+                LiveListingScopes::Cached(cached_scopes) => {
+                    let table_fqn = cut.binding.table_ref.fqn();
+                    if let Some((_, scope)) =
+                        cached_scopes.iter().find(|(fqn, _)| fqn == &table_fqn)
+                    {
+                        scope
+                    } else {
+                        default_scope = crate::scan_sizing::ScanScope::default();
+                        &default_scope
+                    }
+                }
+            };
             let discovered_tail = match discovery
                 .discover(
                     &binding,
-                    &scope,
+                    scope,
                     roster.scribes(),
                     roster.attempt_id().as_uuid(),
                     deadline,
@@ -4624,6 +4678,16 @@ pub(super) fn authorize_payload_columns(
     Ok(())
 }
 
+/// Returns `true` when `value` contains only plain ASCII non-whitespace,
+/// non-control characters that serialize verbatim inside a JSON string without
+/// escaping or whitespace-splitting changes.
+fn is_plain_json_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'!'..=b'~') && byte != b'"' && byte != b'\\')
+}
+
 /// Digests the coordinator's scoped decision and the exact tables it approved.
 ///
 /// The digest binds the object axis, not just the operation: a peer that
@@ -4639,6 +4703,44 @@ pub(super) fn scoped_permission_digest(
     permission: &Permission,
     scopes: &[PermissionScope],
 ) -> Result<QueryAuditDigest, BifrostError> {
+    // Fast path for the canonical single-table (or unscoped)
+    // `bifrost_query:read` decision: streams the exact whitespace-normalized
+    // JSON bytes directly into SHA-256 without `serde_json` or intermediate
+    // heap strings, producing a digest byte-identical to the general path
+    // below.
+    if *permission == Permission::bifrost_query_read() {
+        const BIFROST_QUERY_READ_JSON: &[u8] =
+            br#"{"resource":"bifrost_query","action":"read","scope":"all"}"#;
+        match scopes {
+            [] => {
+                let digest = format!(
+                    "sha256:{}",
+                    hex::encode(Sha256::digest(BIFROST_QUERY_READ_JSON))
+                );
+                return QueryAuditDigest::new(digest)
+                    .map_err(|_| BifrostError::QueryExecutionFailed);
+            }
+            [PermissionScope::Bifrost(wyrd_runtime::BifrostPermissionScope::Table(table))]
+                if is_plain_json_token(&table.catalog) && is_plain_json_token(&table.schema) =>
+            {
+                let mut hasher = Sha256::new();
+                hasher.update(BIFROST_QUERY_READ_JSON);
+                hasher.update(br#" {"bifrost":{"table":{"catalog":""#);
+                hasher.update(table.catalog.as_bytes());
+                hasher.update(br#"","schema":""#);
+                hasher.update(table.schema.as_bytes());
+                hasher.update(br#"","table_uid":""#);
+                let mut uuid_buf = [0_u8; uuid::fmt::Hyphenated::LENGTH];
+                let uuid_str = table.table_uid.hyphenated().encode_lower(&mut uuid_buf);
+                hasher.update(uuid_str.as_bytes());
+                hasher.update(br#""}}}"#);
+                let digest = format!("sha256:{}", hex::encode(hasher.finalize()));
+                return QueryAuditDigest::new(digest)
+                    .map_err(|_| BifrostError::QueryExecutionFailed);
+            }
+            _ => {}
+        }
+    }
     let mut rendered = scopes
         .iter()
         .map(|scope| serde_json::to_string(scope).map_err(|_| BifrostError::QueryExecutionFailed))
@@ -9108,5 +9210,72 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(rows, 12);
         assert_eq!(bytes, 72);
+    }
+
+    /// Proves that `scoped_permission_digest`'s direct SHA-256 fast path
+    /// produces byte-identical digests to the canonical `serde_json` +
+    /// whitespace-normalized reference across empty, single-table, multi-table,
+    /// schema, and alternate-permission inputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any digest differs by even one byte from the `serde_json`
+    /// reference implementation.
+    #[test]
+    fn scoped_permission_digest_matches_serde_json_reference() {
+        let reference = |permission: &Permission, scopes: &[PermissionScope]| -> QueryAuditDigest {
+            let mut rendered = scopes
+                .iter()
+                .map(|scope| serde_json::to_string(scope).expect("scope json"))
+                .collect::<Vec<_>>();
+            rendered.sort_unstable();
+            let permission_json = serde_json::to_string(permission).expect("permission json");
+            audit_digest(&format!("{permission_json}\n{}", rendered.join("\n")))
+                .expect("reference digest")
+        };
+
+        let table_a = PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
+            catalog: "bifrost".to_owned(),
+            schema: "events".to_owned(),
+            table_uid: uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0001),
+        }));
+        let table_b = PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
+            catalog: "bifrost".to_owned(),
+            schema: "gateway".to_owned(),
+            table_uid: uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0002),
+        }));
+        let schema_scope = PermissionScope::Bifrost(BifrostPermissionScope::Schema(
+            wyrd_runtime::BifrostSchemaScope {
+                catalog: "bifrost".to_owned(),
+                schema: "logs".to_owned(),
+            },
+        ));
+        let escaped_table =
+            PermissionScope::Bifrost(BifrostPermissionScope::Table(BifrostTableScope {
+                catalog: "bi\"frost".to_owned(),
+                schema: "with space".to_owned(),
+                table_uid: uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0003),
+            }));
+
+        let read = Permission::bifrost_query_read();
+        let payload = Permission::gateway_payload_read();
+        let cases: Vec<(&Permission, Vec<PermissionScope>)> = vec![
+            (&read, vec![]),
+            (&read, vec![table_a.clone()]),
+            (&read, vec![table_b.clone(), table_a.clone()]),
+            (&read, vec![schema_scope]),
+            (&read, vec![escaped_table]),
+            (&payload, vec![table_a]),
+        ];
+
+        for (permission, scopes) in cases {
+            let actual =
+                scoped_permission_digest(permission, &scopes).expect("scoped permission digest");
+            let expected = reference(permission, &scopes);
+            assert_eq!(
+                actual, expected,
+                "digest mismatch for permission={permission:?} scopes={scopes:?}"
+            );
+        }
     }
 }

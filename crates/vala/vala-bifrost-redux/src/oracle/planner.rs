@@ -177,13 +177,45 @@ pub(super) struct OptimizedLogicalPlanCacheKey {
     pub(super) is_distributed: bool,
 }
 
+/// Canonical borrowed key fields shared by [`PhysicalPlanCacheKey`] and
+/// [`PhysicalPlanCacheKeyRef`] for `Eq` and `Hash`.
+type PhysicalPlanKeyParts<'a> = (
+    DataTenantId,
+    &'a str,
+    &'a [CacheableQueryParam],
+    &'a [(TableUid, i32, Option<i64>)],
+    &'a VerificationRowScope,
+    usize,
+);
+
+/// Borrowed lookup view of [`PhysicalPlanCacheKey`] so cache hits and
+/// invalidations avoid cloning `sql` and owned key collections.
+pub(super) trait PhysicalPlanCacheKeyLookup {
+    /// Returns the canonical fields used for equality and hashing.
+    fn key_parts(&self) -> PhysicalPlanKeyParts<'_>;
+}
+
+impl PartialEq for dyn PhysicalPlanCacheKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PhysicalPlanCacheKeyLookup + '_ {}
+
+impl std::hash::Hash for dyn PhysicalPlanCacheKeyLookup + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
 /// Cache key for local, persisted-only, snapshot-pinned physical plans.
 ///
 /// Keyed by authenticated tenant, SQL text, bound parameter values, pinned
 /// `(TableUid, current_schema_id, current_snapshot_id)` tuples, verification
 /// row-visibility scope, and the pod's partition cap. Any snapshot advance,
 /// schema evolution, parameter change, or tenant difference misses the cache.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PhysicalPlanCacheKey {
     /// Authenticated tenant isolating every cache lookup.
     pub(super) tenant_id: DataTenantId,
@@ -197,6 +229,62 @@ pub(super) struct PhysicalPlanCacheKey {
     pub(super) verification_scope: VerificationRowScope,
     /// Pod-level partition cap derived from CPU and locality ratio.
     pub(super) partition_cap: usize,
+}
+
+impl PhysicalPlanCacheKeyLookup for PhysicalPlanCacheKey {
+    fn key_parts(&self) -> PhysicalPlanKeyParts<'_> {
+        (
+            self.tenant_id,
+            &self.sql,
+            &self.params,
+            &self.snapshots,
+            &self.verification_scope,
+            self.partition_cap,
+        )
+    }
+}
+
+impl std::hash::Hash for PhysicalPlanCacheKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PhysicalPlanCacheKeyLookup + 'a> for Arc<PhysicalPlanCacheKey> {
+    fn borrow(&self) -> &(dyn PhysicalPlanCacheKeyLookup + 'a) {
+        self.as_ref()
+    }
+}
+
+/// Borrowed lookup key for [`OraclePlanner::get_physical_plan_ref`] and
+/// [`OraclePlanner::invalidate_physical_plan_ref`], avoiding cloning `sql` on
+/// cache hits.
+pub(super) struct PhysicalPlanCacheKeyRef<'a> {
+    /// Authenticated tenant isolating every cache lookup.
+    pub(super) tenant_id: DataTenantId,
+    /// Borrowed validated SQL text.
+    pub(super) sql: &'a str,
+    /// Bound parameter values in positional order.
+    pub(super) params: &'a [CacheableQueryParam],
+    /// Pinned table identities, schema revisions, and Iceberg snapshot IDs.
+    pub(super) snapshots: &'a [(TableUid, i32, Option<i64>)],
+    /// Canonical verification row-visibility scope for the caller.
+    pub(super) verification_scope: &'a VerificationRowScope,
+    /// Pod-level partition cap derived from CPU and locality ratio.
+    pub(super) partition_cap: usize,
+}
+
+impl PhysicalPlanCacheKeyLookup for PhysicalPlanCacheKeyRef<'_> {
+    fn key_parts(&self) -> PhysicalPlanKeyParts<'_> {
+        (
+            self.tenant_id,
+            self.sql,
+            self.params,
+            self.snapshots,
+            self.verification_scope,
+            self.partition_cap,
+        )
+    }
 }
 
 /// Per-leaf binding metadata preserved alongside a cached physical plan so
@@ -711,12 +799,24 @@ impl OraclePlanner {
 
     /// Returns a cached snapshot-pinned physical plan template for `key`, if
     /// present.
+    #[cfg(test)]
     #[must_use]
     pub(super) fn get_physical_plan(
         &self,
         key: &PhysicalPlanCacheKey,
     ) -> Option<Arc<ChargedPhysicalPlan>> {
         self.physical_cache.get(key)
+    }
+
+    /// Returns a cached snapshot-pinned physical plan template for a borrowed
+    /// `key`, avoiding cloning `sql` on cache hits.
+    #[must_use]
+    pub(super) fn get_physical_plan_ref(
+        &self,
+        key: &PhysicalPlanCacheKeyRef<'_>,
+    ) -> Option<Arc<ChargedPhysicalPlan>> {
+        self.physical_cache
+            .get(key as &dyn PhysicalPlanCacheKeyLookup)
     }
 
     /// Reserves retained bytes on the shared ledger and stores a
@@ -748,10 +848,12 @@ impl OraclePlanner {
         );
     }
 
-    /// Evicts `key` from the physical plan cache when live routes or restore
-    /// failure invalidate a persisted-only template.
-    pub(super) fn invalidate_physical_plan(&self, key: &PhysicalPlanCacheKey) {
-        self.physical_cache.invalidate(key);
+    /// Evicts `key` from the physical plan cache using a borrowed lookup key
+    /// when live routes or restore failure invalidate a persisted-only
+    /// template.
+    pub(super) fn invalidate_physical_plan_ref(&self, key: &PhysicalPlanCacheKeyRef<'_>) {
+        self.physical_cache
+            .invalidate(key as &dyn PhysicalPlanCacheKeyLookup);
     }
 
     /// Evicts `key` from the physical plan cache and flushes pending eviction
@@ -908,7 +1010,10 @@ impl OraclePlanner {
         loop {
             let read = profile.cut_read.timer();
             let cut = if reread {
-                catalog.read_cut(tenant, tables).await
+                catalog
+                    .read_cut(tenant, tables)
+                    .await
+                    .map(|cuts| cuts.into_iter().map(Arc::new).collect())
             } else {
                 catalog
                     .read_cut_cached_for_bindings(tenant, tables, &bindings, not_before)

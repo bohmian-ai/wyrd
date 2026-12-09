@@ -45,6 +45,11 @@ use crate::storage::BifrostStorage;
 use crate::tables::{BuiltinTableDefinition, builtin_table};
 use iceberg_datafusion::IcebergStaticTableProvider;
 
+/// Precomputed SHA-256 hex digest of an empty hot-file manifest, identical to
+/// `digest_strings(std::iter::empty())`.
+const EMPTY_HOT_MANIFEST_DIGEST: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
 /// Hashes an ordered metadata identity projection for immutable cut auditing.
 fn digest_strings(values: impl IntoIterator<Item = String>) -> String {
     let mut digest = Sha256::new();
@@ -260,6 +265,10 @@ pub(crate) struct CachedPinnedSnapshot {
     pub(crate) has_key_metadata: bool,
     /// Whether any manifest in the snapshot carried delete files.
     pub(crate) has_deletes: bool,
+    /// Cached immutable Iceberg read table bound to this snapshot's metadata
+    /// and the node-wide manifest cache, avoiding per-query `Table::builder()`
+    /// reconstruction on snapshot cache hits. `None` only in unit-test fixtures.
+    pub(crate) iceberg_table: Option<Table>,
     /// Shared process-ledger ownership held for the lifetime of this cached snapshot.
     reservation: Option<crate::resources::MetadataReservation>,
 }
@@ -287,6 +296,7 @@ impl CachedPinnedSnapshot {
             data_files: Vec::new(),
             has_key_metadata: false,
             has_deletes: false,
+            iceberg_table: None,
             reservation: None,
         }
     }
@@ -705,11 +715,12 @@ impl BifrostCatalog {
             .collect::<Result<Vec<_>, _>>()?;
         self.read_cut_cached_for_bindings(tenant, tables, &bindings, not_before)
             .await
+            .map(|cuts| cuts.into_iter().map(Arc::unwrap_or_clone).collect())
     }
 
     /// Like [`Self::read_cut_cached`], reusing already-resolved
-    /// [`TenantTableBinding`]s so the caller resolves each table once per
-    /// attempt.
+    /// [`TenantTableBinding`]s and returning shared `Arc<TableCut>` handles so
+    /// cache hits avoid deep-cloning `TableCut`.
     ///
     /// # Errors
     /// Returns the errors of [`Self::read_cut`]; a cache hit cannot fail.
@@ -719,7 +730,7 @@ impl BifrostCatalog {
         tables: &[TableRef],
         bindings: &[TenantTableBinding],
         not_before: Option<std::time::Instant>,
-    ) -> Result<Vec<TableCut>, BifrostCatalogError> {
+    ) -> Result<Vec<Arc<TableCut>>, BifrostCatalogError> {
         let refs = bindings
             .iter()
             .map(|binding| CutTableRef {
@@ -731,7 +742,12 @@ impl BifrostCatalog {
             return Ok(cut);
         }
         let generation = self.cut_cache.fill_generation();
-        let cut = self.read_cut(tenant, tables).await?;
+        let cut: Vec<Arc<TableCut>> = self
+            .read_cut(tenant, tables)
+            .await?
+            .into_iter()
+            .map(Arc::new)
+            .collect();
         self.cut_cache
             .insert(generation, std::time::Instant::now(), &cut);
         Ok(cut)
@@ -821,19 +837,20 @@ impl BifrostCatalog {
     ) -> Result<PinnedSealedTable, BifrostCatalogError> {
         let binding = TenantTableBinding::resolve((tenant, table.clone()))
             .map_err(|error| BifrostCatalogError::InvalidBinding(error.to_string()))?;
-        self.materialize_cut_for_binding(binding, acquired).await
+        self.materialize_cut_for_binding(binding, Arc::new(acquired))
+            .await
     }
 
     /// Like [`Self::materialize_cut`], reusing an already-resolved
-    /// [`TenantTableBinding`] so the caller resolves each table once per
-    /// attempt.
+    /// [`TenantTableBinding`] and shared [`TableCut`] so the caller resolves
+    /// each table once per attempt without deep-cloning cached cuts.
     ///
     /// # Errors
     /// Same conditions as [`Self::materialize_cut`].
     pub(crate) async fn materialize_cut_for_binding(
         &self,
         binding: TenantTableBinding,
-        acquired: TableCut,
+        acquired: Arc<TableCut>,
     ) -> Result<PinnedSealedTable, BifrostCatalogError> {
         #[cfg(any(test, feature = "test-support"))]
         TEST_SEALED_PIN_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -847,8 +864,7 @@ impl BifrostCatalog {
             ));
         }
         let table_uid = TableUid::from_bytes(acquired.identity.table_uid);
-        let publication_revisions = acquired.publication_revisions;
-        let identifier = binding.table_ident();
+        let publication_revisions = acquired.publication_revisions.clone();
         // A fault reads a document that does not exist, through the same
         // `FileIO`, so the reacquisition sees the production error shape.
         #[cfg(any(test, feature = "test-support"))]
@@ -874,23 +890,42 @@ impl BifrostCatalog {
                 .insert(acquired.metadata_location.clone(), Arc::clone(&metadata));
             metadata
         };
-        let metadata_location = acquired.metadata_location;
-        let iceberg_table =
-            self.cached_table(&identifier, metadata, Some(metadata_location.clone()))?;
         let snapshot_key: SnapshotCacheKey = (
             binding.tenant,
             table_uid,
-            metadata_location,
-            iceberg_table.metadata().current_snapshot_id(),
+            acquired.metadata_location.clone(),
+            metadata.current_snapshot_id(),
         );
-        let pinned = if let Some(cached) = self.snapshot_cache.get(&snapshot_key) {
-            cached
+        let (iceberg_table, pinned) = if let Some(cached) = self.snapshot_cache.get(&snapshot_key) {
+            let table = if let Some(table) = cached.iceberg_table.clone() {
+                table
+            } else {
+                let identifier = binding.table_ident();
+                self.cached_table(
+                    &identifier,
+                    metadata,
+                    Some(acquired.metadata_location.clone()),
+                )?
+            };
+            (table, cached)
         } else {
+            let identifier = binding.table_ident();
+            let iceberg_table = self.cached_table(
+                &identifier,
+                metadata,
+                Some(acquired.metadata_location.clone()),
+            )?;
             let built = self.pin_iceberg_snapshot(&iceberg_table, &binding).await?;
-            self.snapshot_cache.insert(snapshot_key, built)
+            let pinned = self.snapshot_cache.insert(snapshot_key, built);
+            (iceberg_table, pinned)
+        };
+        let hot_candidates = if acquired.hot_files.is_empty() {
+            Vec::new()
+        } else {
+            acquired.hot_files.clone()
         };
         let cut = HotFileCut::reconcile(
-            acquired.hot_files,
+            hot_candidates,
             &pinned.file_paths,
             pinned.forge_publication_operation_id,
         );
@@ -905,12 +940,16 @@ impl BifrostCatalog {
             "reason" => "snapshot_overlap"
         )
         .increment(cut.represented as u64);
-        let hot_manifest_digest = digest_strings(hot_files.iter().map(|row| {
-            format!(
-                "{}:{}:{}:{}",
-                row.file_path, row.file_size, row.wal_lsn_min, row.wal_lsn_max
-            )
-        }));
+        let hot_manifest_digest = if hot_files.is_empty() {
+            EMPTY_HOT_MANIFEST_DIGEST.to_owned()
+        } else {
+            digest_strings(hot_files.iter().map(|row| {
+                format!(
+                    "{}:{}:{}:{}",
+                    row.file_path, row.file_size, row.wal_lsn_min, row.wal_lsn_max
+                )
+            }))
+        };
         Ok(PinnedSealedTable {
             binding,
             table_uid,
@@ -1017,6 +1056,7 @@ impl BifrostCatalog {
                 data_files,
                 has_key_metadata,
                 has_deletes,
+                iceberg_table: Some(iceberg_table.clone()),
                 reservation: None,
             });
         };
@@ -1116,6 +1156,7 @@ impl BifrostCatalog {
             data_files,
             has_key_metadata,
             has_deletes,
+            iceberg_table: Some(iceberg_table.clone()),
             reservation: None,
         })
     }
@@ -2838,6 +2879,7 @@ mod tests {
             }],
             has_key_metadata: false,
             has_deletes: false,
+            iceberg_table: None,
             reservation: None,
         };
 

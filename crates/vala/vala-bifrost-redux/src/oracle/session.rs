@@ -186,6 +186,14 @@ impl OracleSessionTemplate {
         &SHARED
     }
 
+    /// Returns the shared template's session identifier so execution-only task
+    /// contexts carry the same identifier as cloned sessions without cloning
+    /// the template `SessionState`.
+    #[must_use]
+    pub(crate) fn session_id(&self) -> &str {
+        self.template.session_id()
+    }
+
     /// Returns the shared read-only `ObjectStoreRegistry` so per-query
     /// `RuntimeEnv`s reuse it instead of allocating a fresh `DashMap`.
     #[must_use]

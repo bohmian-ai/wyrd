@@ -746,6 +746,20 @@ async fn next_query_stream_event(
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
         return QueryStreamEvent::Failed(BifrostError::QueryTimeout);
     };
+    // Poll once non-blockingly with the current task context before arming
+    // `tokio::time::sleep` on the timer wheel so an already-ready batch or
+    // already-exhausted single-batch stream finishes with zero timer setup.
+    let immediate = std::future::poll_fn(|cx| {
+        use futures_util::Stream as _;
+        std::task::Poll::Ready(match Pin::new(&mut *batches).poll_next(cx) {
+            std::task::Poll::Ready(value) => Some(value),
+            std::task::Poll::Pending => None,
+        })
+    })
+    .await;
+    if let Some(value) = immediate {
+        return QueryStreamEvent::Batch(value);
+    }
     tokio::select! {
         () = cancellation.cancelled() => {
             QueryStreamEvent::Failed(BifrostError::QueryExecutionFailed)

@@ -40,11 +40,20 @@ use wyrd_client::bifrost::{
     Bifrost, BifrostOptions, BulkLoadOptions, CollectedQueryLimits, TableConfig,
 };
 use wyrd_client::config::ClientConfig;
+use wyrd_client::transport::trace::with_caller_trace;
 use wyrd_client::{GlobalConfig, WyrdClient};
 use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     BifrostQueryRequest, BifrostTableName, NullOrderWire, PhysicalLayoutWire, SortDirectionWire,
     SortKeyWire,
+};
+
+#[path = "work_diagnostics.rs"]
+mod work_diagnostics;
+
+use work_diagnostics::{
+    ORACLE_WORK_DIAGNOSTICS_ENV, WorkDiagnosticsCollector, WorkDiagnosticsReport,
+    generate_trace_context, render_work_diagnostics_markdown, write_work_diagnostics_json,
 };
 
 /// Base URL of ClickBench's official 100-file partitioned Parquet dataset.
@@ -645,7 +654,7 @@ impl ClickBenchRunner {
         let bifrost = Bifrost::query_only(&client);
 
         let profiles_dir = out_dir.join("profiles");
-        let (timings, profile_note) = self
+        let (timings, profile_note, work_collector) = self
             .execute_queries(&server, &bifrost, &profiles_dir)
             .await?;
 
@@ -665,6 +674,22 @@ impl ClickBenchRunner {
         if let Err(error) = server.stop(&server_log).await {
             eprintln!("[clickbench] warning: server stop returned error: {error}");
         }
+
+        let (work_diagnostics, work_diagnostics_path) = if let Some(mut collector) = work_collector
+        {
+            if server_log.exists()
+                && let Err(error) = collector.ingest_log_file(&server_log)
+            {
+                eprintln!(
+                    "[clickbench] warning: failed to read server log for work diagnostics: {error}"
+                );
+            }
+            let report = collector.finalize();
+            let path = write_work_diagnostics_json(&profiles_dir, &report)?;
+            (Some(report), Some(path))
+        } else {
+            (None, None)
+        };
 
         let mut verification_passed = false;
         if self.config.verify {
@@ -692,7 +717,10 @@ impl ClickBenchRunner {
             failures: &failures,
         };
         let result_json = build_result_json(&ctx);
-        let summary_md = render_summary_markdown(&ctx);
+        let summary_md = match work_diagnostics.as_ref() {
+            Some(report) => render_summary_markdown_with_diagnostics(&ctx, Some(report)),
+            None => render_summary_markdown(&ctx),
+        };
 
         let json_path = out_dir.join("result.json");
         let md_path = out_dir.join("summary.md");
@@ -709,6 +737,9 @@ impl ClickBenchRunner {
         println!();
         println!("result:  {}", json_path.display());
         println!("summary: {}", md_path.display());
+        if let Some(path) = work_diagnostics_path {
+            println!("work:    {}", path.display());
+        }
 
         if failures.is_empty() { Ok(0) } else { Ok(2) }
     }
@@ -1021,7 +1052,14 @@ impl ClickBenchRunner {
         server: &LocalServer,
         bifrost: &Bifrost,
         profiles_dir: &Path,
-    ) -> Result<(Vec<QueryTiming>, ProfileNote), String> {
+    ) -> Result<
+        (
+            Vec<QueryTiming>,
+            ProfileNote,
+            Option<WorkDiagnosticsCollector>,
+        ),
+        String,
+    > {
         let all_queries = bundled_queries()?;
         let selected: Vec<usize> = match &self.config.queries {
             Some(ids) => ids.clone(),
@@ -1064,6 +1102,11 @@ impl ClickBenchRunner {
         let mut heap_profiler = HeapProfiler::start(heap_url, heap_enabled, profiles_dir).await;
 
         let mut timings = Vec::with_capacity(selected.len());
+        let mut work_collector = self
+            .config
+            .profile
+            .is_some_and(ProfileMode::cpu)
+            .then(WorkDiagnosticsCollector::new);
         let limits = query_limits();
 
         for query_id in selected {
@@ -1080,9 +1123,20 @@ impl ClickBenchRunner {
                     params: Vec::new(),
                     deadline_ms: Some(QUERY_DEADLINE_MS),
                 };
+                let trace_ctx = work_collector.as_ref().map(|_| generate_trace_context());
                 let started = Instant::now();
-                match bifrost.collect_bounded(&request, limits).await {
+                let query_result = match trace_ctx.clone() {
+                    Some(ctx) => {
+                        with_caller_trace(Some(ctx), bifrost.collect_bounded(&request, limits))
+                            .await
+                    }
+                    None => bifrost.collect_bounded(&request, limits).await,
+                };
+                match query_result {
                     Ok(collected) => {
+                        if let (Some(collector), Some(ctx)) = (work_collector.as_mut(), trace_ctx) {
+                            collector.register_repetition(query_id, run_idx, ctx.trace_id);
+                        }
                         let elapsed = started.elapsed().as_secs_f64();
                         let row_count: usize =
                             collected.batches.iter().map(RecordBatch::num_rows).sum();
@@ -1120,6 +1174,13 @@ impl ClickBenchRunner {
                         run_secs.push(Some(elapsed));
                     }
                     Err(error) => {
+                        if let Some(collector) = work_collector.as_mut() {
+                            collector.register_not_applicable(
+                                query_id,
+                                run_idx,
+                                format!("query failed: {error}"),
+                            );
+                        }
                         if first_error.is_none() {
                             first_error = Some(error.to_string());
                         }
@@ -1165,7 +1226,7 @@ impl ClickBenchRunner {
         profile_note.absorb(cpu_profiler.finish());
         heap_profiler.finish(&mut profile_note);
 
-        Ok((timings, profile_note))
+        Ok((timings, profile_note, work_collector))
     }
 
     /// Cross-checks executed query results against local DataFusion reading the
@@ -2181,6 +2242,10 @@ fn measure_published_storage(storage_dir: &Path) -> Result<PublishedStorageMetri
 /// `Balanced` compression preset and Parquet to `LZ4_RAW`, and
 /// `WYRD_METRICS_BENCHMARK_SNAPSHOT=1` is enabled for Forge compaction metrics
 /// (or when `--profile heap` / `--profile both` requests `/benchmark/heap`).
+/// Under CPU diagnostic profiling (`--profile cpu` or `--profile both`),
+/// `WYRD_ORACLE_WORK_DIAGNOSTICS=1` is enabled so settled Oracle `QueryProfile`
+/// records emit per-query work counters without enabling capture on normal or
+/// heap-only runs.
 fn clickbench_server_env(
     tuned: bool,
     profile: Option<ProfileMode>,
@@ -2192,6 +2257,9 @@ fn clickbench_server_env(
     }
     if tuned || profile.is_some_and(ProfileMode::heap) {
         env.push(("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"));
+    }
+    if profile.is_some_and(ProfileMode::cpu) {
+        env.push((ORACLE_WORK_DIAGNOSTICS_ENV, "1"));
     }
     env
 }
@@ -3339,6 +3407,15 @@ fn effective_server_pod_budget(host: &Host) -> (usize, u64) {
 
 /// Renders the human-readable Markdown summary table (`summary.md`).
 fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
+    render_summary_markdown_with_diagnostics(ctx, None)
+}
+
+/// Renders the human-readable Markdown summary table (`summary.md`), including
+/// a `Work Diagnostics` section when CPU diagnostic profiling is active.
+fn render_summary_markdown_with_diagnostics(
+    ctx: &ReportContext<'_>,
+    work_diagnostics: Option<&WorkDiagnosticsReport>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# ClickBench — Wyrd Bifrost\n");
     let _ = writeln!(
@@ -3475,6 +3552,9 @@ fn render_summary_markdown(ctx: &ReportContext<'_>) -> String {
         for note in &ctx.profile_note.notes {
             let _ = writeln!(out, "- {note}");
         }
+    }
+    if ctx.config.profile.is_some_and(ProfileMode::cpu) {
+        out.push_str(&render_work_diagnostics_markdown(work_diagnostics));
     }
     out
 }
@@ -4089,19 +4169,26 @@ mod tests {
     #[test]
     fn clickbench_server_env_omits_benchmark_snapshot_on_normal_runs() {
         assert!(clickbench_server_env(false, None).is_empty());
-        assert!(clickbench_server_env(false, Some(ProfileMode::Cpu)).is_empty());
+        assert_eq!(
+            clickbench_server_env(false, Some(ProfileMode::Cpu)),
+            vec![(ORACLE_WORK_DIAGNOSTICS_ENV, "1")]
+        );
         assert_eq!(
             clickbench_server_env(false, Some(ProfileMode::Heap)),
             vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
         );
         assert_eq!(
             clickbench_server_env(false, Some(ProfileMode::Both)),
-            vec![("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")]
+            vec![
+                ("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1"),
+                (ORACLE_WORK_DIAGNOSTICS_ENV, "1"),
+            ]
         );
         let tuned_env = clickbench_server_env(true, None);
         assert!(tuned_env.contains(&("WYRD_METRICS_BENCHMARK_SNAPSHOT", "1")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_PARQUET_COMPRESSION", "lz4_raw")));
         assert!(tuned_env.contains(&("WYRD_BIFROST_VORTEX_COMPRESSION", "balanced")));
+        assert!(!tuned_env.contains(&(ORACLE_WORK_DIAGNOSTICS_ENV, "1")));
     }
 
     /// Verifies that [`stream_bulk_partitions_sequential`] emits batches

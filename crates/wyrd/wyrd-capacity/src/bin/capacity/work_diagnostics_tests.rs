@@ -274,3 +274,188 @@ fn work_diagnostics_summary_shows_work_section_only_on_cpu_profile() {
         "CPU diagnostic summary must include a Work Diagnostics section; got:\n{cpu_md}"
     );
 }
+
+/// Verifies that two identical SQL repetitions under distinct trace IDs with
+/// distinct known work counts are correlated strictly by `trace_id` (never
+/// arrival order) even when the first repetition's settled profile arrives
+/// AFTER the second repetition's profile and after response delivery.
+#[test]
+fn work_diagnostics_joins_delayed_out_of_order_profiles_by_trace_id() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkDiagnosticsCollector, generate_trace_context,
+        write_work_diagnostics_json,
+    };
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    // Same ClickBench query (Q00), two repetitions with distinct trace IDs.
+    let trace_run_0 = generate_trace_context();
+    let trace_run_1 = generate_trace_context();
+    collector.register_repetition(0, 0, trace_run_0.trace_id.clone());
+    collector.register_repetition(0, 1, trace_run_1.trace_id.clone());
+    assert_ne!(
+        trace_run_0.trace_id, trace_run_1.trace_id,
+        "each repetition must receive a unique trace_id"
+    );
+
+    // Simulate server.log where run 1 settles FIRST (7 prepared tiles, 0 generic spans)
+    // and run 0 settles AFTER run 1 and after response delivery (2 prepared tiles, 1 generic span).
+    let log_lines = [
+        "2026-12-09T18:56:51.000001Z  INFO wyrd_server: unrelated startup line".to_owned(),
+        format!(
+            "2026-12-09T18:56:51.100000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=7 generic_decode_spans=0",
+            trace_run_1.trace_id
+        ),
+        format!(
+            "2026-12-09T18:56:51.250000Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={} prepared_tiles_consumed=2 generic_decode_spans=1",
+            trace_run_0.trace_id
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+
+    assert_eq!(report.unmatched_profile_records, 0);
+    assert_eq!(report.repetitions.len(), 2);
+
+    let rep0 = &report.repetitions[0];
+    assert_eq!(rep0.query_id, 0);
+    assert_eq!(rep0.run_idx, 0);
+    assert_eq!(
+        rep0.trace_id.as_deref(),
+        Some(trace_run_0.trace_id.as_str())
+    );
+    assert_eq!(rep0.status, EvidenceStatus::Complete);
+    assert_eq!(rep0.counts.prepared_tiles_consumed, Some(2));
+    assert_eq!(rep0.counts.generic_decode_spans, Some(1));
+
+    let rep1 = &report.repetitions[1];
+    assert_eq!(rep1.query_id, 0);
+    assert_eq!(rep1.run_idx, 1);
+    assert_eq!(
+        rep1.trace_id.as_deref(),
+        Some(trace_run_1.trace_id.as_str())
+    );
+    assert_eq!(rep1.status, EvidenceStatus::Complete);
+    assert_eq!(rep1.counts.prepared_tiles_consumed, Some(7));
+    assert_eq!(rep1.counts.generic_decode_spans, Some(0));
+
+    // Verify work_diagnostics.json persistence beside CPU profile artifacts.
+    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
+    let json_path =
+        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
+    assert_eq!(json_path, dir.path().join("work_diagnostics.json"));
+    let parsed: super::work_diagnostics::WorkDiagnosticsReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
+            .expect("parse work_diagnostics.json");
+    assert_eq!(parsed, report);
+}
+
+/// Verifies that missing/unmatched trace IDs, missing remote worker
+/// contributions, and non-applicable repetitions produce explicit
+/// `Unavailable`, `Partial`, and `NotApplicable` statuses with `None` counts
+/// rather than coercing missing evidence to `0`.
+#[test]
+fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_coercion() {
+    use super::render_summary_markdown_with_diagnostics;
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let trace_complete = "0123456789abcdef0123456789abcdef".to_owned();
+    let trace_partial_remote = "fedcba9876543210fedcba9876543210".to_owned();
+    let trace_missing = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+    let trace_unmatched = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+
+    collector.register_repetition(0, 0, trace_complete.clone());
+    collector.register_repetition(0, 1, trace_partial_remote.clone());
+    collector.register_repetition(0, 2, trace_missing.clone());
+    collector.register_not_applicable(1, 0, "query skipped before execution");
+
+    let log_lines = [
+        // Complete record in ProfileFamily profile="..." format.
+        format!(
+            "2026-12-09T18:56:51.010Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_complete} profile=\"Oracle.cut_read=100ns FusedScanExec.prepared_tiles_consumed=5 FusedScanExec.generic_decode_spans=0\""
+        ),
+        // Partial record: remote worker contribution missing (JSON format).
+        format!(
+            "{{\"message\":\"Oracle query work diagnostics\",\"fields\":{{\"trace_id\":\"{trace_partial_remote}\",\"prepared_tiles_consumed\":3,\"remote_contribution_missing\":true}}}}"
+        ),
+        // Unmatched trace ID: must NOT be assigned to trace_missing by arrival order.
+        format!(
+            "2026-12-09T18:56:51.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unmatched} prepared_tiles_consumed=99 generic_decode_spans=4"
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+
+    assert_eq!(report.unmatched_profile_records, 1);
+    assert_eq!(report.repetitions.len(), 4);
+
+    // 0: Complete
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[0].counts.prepared_tiles_consumed,
+        Some(5)
+    );
+    assert_eq!(report.repetitions[0].counts.generic_decode_spans, Some(0));
+
+    // 1: Partial (remote contribution missing, generic_decode_spans stays None — never 0)
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Partial);
+    assert_eq!(
+        report.repetitions[1].counts.prepared_tiles_consumed,
+        Some(3)
+    );
+    assert_eq!(report.repetitions[1].counts.generic_decode_spans, None);
+
+    // 2: Unavailable (trace_missing never matched; unmatched record does not leak into it)
+    assert_eq!(report.repetitions[2].status, EvidenceStatus::Unavailable);
+    assert_eq!(report.repetitions[2].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[2].counts.generic_decode_spans, None);
+
+    // 3: NotApplicable
+    assert_eq!(report.repetitions[3].status, EvidenceStatus::NotApplicable);
+    assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
+
+    // Summary markdown renders '-' for missing counts and includes statuses on CPU profile runs.
+    let load = sample_load_metrics();
+    let host = sample_host();
+    let timings = sample_timings();
+    let profile_note = ProfileNote::default();
+    let cpu_cfg = sample_config(Some(ProfileMode::Cpu));
+    let md = render_summary_markdown_with_diagnostics(
+        &ReportContext {
+            host: &host,
+            commit: "deadbeef",
+            dirty: false,
+            config: &cpu_cfg,
+            load: &load,
+            timings: &timings,
+            profile_note: &profile_note,
+            verified: true,
+            failures: &[],
+        },
+        Some(&report),
+    );
+    assert!(md.contains("### Work Diagnostics"), "summary:\n{md}");
+    assert!(
+        md.contains("| Q00 | 1 | `complete` | 5 | 0 |"),
+        "summary:\n{md}"
+    );
+    assert!(
+        md.contains("| Q00 | 2 | `partial` | 3 | - |"),
+        "summary:\n{md}"
+    );
+    assert!(
+        md.contains("| Q00 | 3 | `unavailable` | - | - |"),
+        "summary:\n{md}"
+    );
+    assert!(
+        md.contains("| Q01 | 1 | `not_applicable` | - | - |"),
+        "summary:\n{md}"
+    );
+    assert!(
+        md.contains("Unmatched settled profile records:** 1"),
+        "summary:\n{md}"
+    );
+}

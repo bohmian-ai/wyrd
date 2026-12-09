@@ -709,7 +709,7 @@ export function VerificationExecution({ executionId, base, result, selection, de
                       <ul className="cites">
                         {each.citations.map((cite, at) => (
                           <li key={at}>
-                            <span className="mono">{cite.slot}</span> {locator(cite.locator)}
+                            <span className="mono">{cite.slot}</span> {cite.locator ? locator(cite.locator) : null}
                           </li>
                         ))}
                       </ul>

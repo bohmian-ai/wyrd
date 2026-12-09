@@ -2072,7 +2072,6 @@ def test_a_judge_cites_a_prior_run_output_it_opened(
     finished: RunQuery = {
         "experiment": experiment,
         "statuses": ["finished"],
-        "include_pending": False,
     }
     visible_runs(finished, 1)
     probe = Probe(cards, wyrd_server, tmp_path / "probe", "opened-desk")
@@ -2231,7 +2230,6 @@ def test_saved_citations_resolve_to_their_exact_originals(
     finished: RunQuery = {
         "experiment": experiment,
         "statuses": ["finished"],
-        "include_pending": False,
     }
     visible_runs(finished, 1)
     probe = Probe(cards, wyrd_server, tmp_path / "probe", "recorded-desk")
@@ -2677,7 +2675,6 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
     finished: RunQuery = {
         "experiment": experiment,
         "statuses": ["finished"],
-        "include_pending": False,
     }
 
     def produce(name: str, table: str) -> str:
@@ -2698,7 +2695,7 @@ def test_a_reviewer_discovers_downloads_and_opens_a_prior_run_output(
         ("experiments.search_runs", {**finished, "labels": {"commit": "absent"}}),
     )[0]
     [latest] = first["items"]
-    assert (latest["run_id"], latest["recording"]) == (candidate, "complete")
+    assert latest["run_id"] == candidate
     assert latest["source"] == {"uri": "jobs/candidate.py"}, "the producing source is kept"
     assert unmatched["items"] == [], "no Run matches, so none is selected"
     [output] = outputs["items"]

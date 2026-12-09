@@ -1,6 +1,5 @@
 """Experiment tracking: record a Run's parameters, metrics, outputs and hardware."""
 
-from .._wyrd.experiment import CardRole as CardRole
 from .._wyrd.experiment import (
     DownloadOutcome,
     ExperimentRun,
@@ -30,7 +29,7 @@ from .._wyrd.experiment import ExperimentSourceFields as ExperimentSourceFields
 from .._wyrd.experiment import MetricInput as MetricInput
 from .._wyrd.experiment import ParameterInput as ParameterInput
 from .._wyrd.experiment import ParameterType as ParameterType
-from .._wyrd.experiment import Recording as Recording
+from .._wyrd.experiment import RunArtifactKind as RunArtifactKind
 from .._wyrd.experiment import RunQuery as RunQuery
 from .._wyrd.experiment import RunStatus as RunStatus
 

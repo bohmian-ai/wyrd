@@ -1185,13 +1185,13 @@ export declare class NativeExperimentRun {
    */
   logTableRows(name: string, rowsJson: string, schemaIpc?: Buffer | undefined | null, layoutJson?: string | undefined | null): Promise<NativeLifecycleResult>
   /**
-   * Link an exact Card, given as JSON, as an `input` or `output`; with
-   * `data_only` it must be a Data Card.
+   * Link an exact Card, given as JSON; with `data_only` it must be a Data
+   * Card.
    *
    * # Errors
    * Returns a napi error only when the reference cannot be serialized.
    */
-  logCard(cardJson: string, role: string, context: string | undefined | null, dataOnly: boolean): Promise<NativeLifecycleResult>
+  logCard(cardJson: string, dataOnly: boolean): Promise<NativeLifecycleResult>
   /**
    * Deliver every queued record, then end the Run with `status`.
    *

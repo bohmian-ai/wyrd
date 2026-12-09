@@ -52,7 +52,7 @@ export const MAX_EXPERIMENT_READS = 12;
 
 /** The hardware sample columns a chart needs: the recorded series identity, the sample and its continuation. */
 const HARDWARE =
-  'SELECT producer_id, name, scope, resource_key, unit, observed_at, value, run_sequence, record_ordinal FROM bifrost.experiments.hardware ' +
+  'SELECT name, value, observed_at, run_sequence, record_ordinal FROM bifrost.experiments.hardware ' +
   'WHERE experiment_card_uid = $1 AND run_id = $2';
 const HARDWARE_ORDER = ` ORDER BY observed_at, run_sequence, record_ordinal LIMIT ${HARDWARE_PAGE}`;
 
@@ -118,7 +118,7 @@ export function validateExperimentReads(reads: unknown): ExperimentRead[] | Prob
 export function hardwareAfter(page: QueryResult): HardwareAfter | undefined {
   if (page.rows.length < HARDWARE_PAGE) return undefined;
   const last = page.rows[page.rows.length - 1];
-  return [String(last[5]), last[7] as number | string, last[8] as number | string];
+  return [String(last[2]), last[3] as number | string, last[4] as number | string];
 }
 
 /** A recorded parameter's type label. */

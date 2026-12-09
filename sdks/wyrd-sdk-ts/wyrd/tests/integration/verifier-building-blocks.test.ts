@@ -45,6 +45,7 @@ import {
 } from "wyrd-ai";
 import { spanExporter } from "wyrd-ai/otel";
 
+import { BENCHMARK, Heap, materialize, readout, timed } from "../profile/verification-driver.mjs";
 import { judgeReply, toolCall, toolTurn } from "../support/assistant.js";
 import type { ReceivedRequest, Reply } from "../support/http-receiver.js";
 import { configureGateway } from "../support/local-development.js";

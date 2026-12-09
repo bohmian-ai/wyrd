@@ -16,12 +16,10 @@ import {
   WyrdError,
 } from "./native.js";
 import type {
-  CardRole,
   ExperimentSource,
   MetricHistoryQuery,
   MetricPoint as MetricPointWire,
   ParameterValue as ParameterValueWire,
-  Recording,
   RunArtifact,
   RunArtifactsQuery,
   RunId,
@@ -29,15 +27,12 @@ import type {
   RunRecord as RunRecordWire,
   RunStatus,
   RunSummary as RunSummaryWire,
-  RunTableOutput as RunTableOutputWire,
 } from "./card-types.js";
 export type {
-  CardRole,
   ExperimentSource,
   HardwareLimitation,
   HardwareRecording,
   MetricHistoryQuery,
-  Recording,
   RunArtifact,
   RunArtifactsQuery,
   RunCardAssociation,
@@ -4955,9 +4950,14 @@ export type ParameterValue =
 /** One metric sample as read back; a step outside the safe range is a `bigint`. */
 export type MetricPoint = Omit<MetricPointWire, "step"> & { readonly step: number | bigint };
 
-/** A Run's native table output as read back; a row count outside the safe range is a `bigint`. */
-export type RunTableOutput = Omit<RunTableOutputWire, "expected_rows"> & {
-  readonly expected_rows?: number | bigint;
+/** Resolved Bifrost table reference returned by {@link ExperimentRun.logTable}. */
+export type RunTableOutput = {
+  /** Logical output name within the Run. */
+  readonly name: string;
+  /** Resolved Bifrost table identity. */
+  readonly table_uid: string;
+  /** Resolved Bifrost table name (`<namespace>.<name>`). */
+  readonly table_name: string;
 };
 
 /** A Run's summary as read back. */
@@ -4967,10 +4967,9 @@ export type RunSummary = Omit<RunSummaryWire, "parameters" | "metrics"> & {
 };
 
 /** A Run read in full. */
-export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics" | "table_outputs"> & {
+export type RunRecord = Omit<RunRecordWire, "parameters" | "metrics"> & {
   readonly parameters: Readonly<Record<string, ParameterValue>>;
   readonly metrics: readonly MetricPoint[];
-  readonly table_outputs: readonly RunTableOutput[];
 };
 
 /**
@@ -4994,7 +4993,6 @@ function runRead<T extends { readonly parameters: Readonly<Record<string, Parame
 export type Page<T> = {
   readonly items: readonly T[];
   readonly next_cursor?: string;
-  readonly recording: Recording;
 };
 
 /** Metric sample fields as written; `step` defaults to 0 and `timestamp` (RFC 3339) to the logging instant. */
@@ -5119,14 +5117,6 @@ export type StartRunOptions = {
   readonly recordHardware?: boolean;
 };
 
-/** How a linked Card relates to the Run. */
-export type CardLinkOptions = {
-  /** `output` by default. */
-  readonly role?: CardRole;
-  /** Optional purpose, such as `training`. */
-  readonly context?: string;
-};
-
 /**
  * Experiment tracking for one client: start or resume Runs and read what they
  * recorded. Obtained from {@link WyrdClient.experiments}.
@@ -5218,7 +5208,7 @@ export class Experiments {
    * Read one Run in full.
    *
    * @param runId - The Run.
-   * @returns The Run; `recording` tells a complete cut from pending history.
+   * @returns The Run.
    * @throws {@link WyrdError} `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown Run.
    */
   async getRun(runId: RunId): Promise<RunRecord> {
@@ -5519,36 +5509,32 @@ export class ExperimentRun {
    * Link a Data Card: an authored one is declared first, an exact reference as is.
    *
    * @param card - A `verify.Data` Card or an exact Data reference.
-   * @param options - Role and context.
    * @returns The exact Data reference.
    * @throws {@link WyrdError} for a Card that is not Data or a refused declaration.
    */
-  async logData(card: definitions.Data | CardRef, options: CardLinkOptions = {}): Promise<CardRef> {
-    return this.#link(card, options, true);
+  async logData(card: definitions.Data | CardRef): Promise<CardRef> {
+    return this.#link(card, true);
   }
 
   /**
-   * Link a Card, such as an exact Model, as a Run input or output: an
-   * authored one is declared first, an exact reference as is.
+   * Link a Card, such as an exact Model, to the Run: an authored one is
+   * declared first, an exact reference as is.
    *
    * @param card - An authored Card or an exact reference.
-   * @param options - Role and context.
    * @returns The exact reference.
    * @throws {@link WyrdError} for a refused declaration or association.
    */
-  async logCard(card: AuthoredCard | CardRef, options: CardLinkOptions = {}): Promise<CardRef> {
-    return this.#link(card, options, false);
+  async logCard(card: AuthoredCard | CardRef): Promise<CardRef> {
+    return this.#link(card, false);
   }
 
   /** Declare `card` when authored, then link its exact reference. */
-  async #link(card: AuthoredCard | CardRef, options: CardLinkOptions, dataOnly: boolean): Promise<CardRef> {
+  async #link(card: AuthoredCard | CardRef, dataOnly: boolean): Promise<CardRef> {
     const ref =
       card instanceof definitions.AuthoredCard
         ? (await (await Cards.connect({ client: this.#client })).declare(card)).root
         : card;
-    return lifecycleValue(
-      await this.#native.logCard(JSON.stringify(ref), options.role ?? "output", options.context, dataOnly),
-    );
+    return lifecycleValue(await this.#native.logCard(JSON.stringify(ref), dataOnly));
   }
 
   /**

@@ -19,9 +19,9 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::RwLock;
 use wyrd_client::experiments::{
-    ArtifactSource, CardRole, ExperimentRun, ExperimentSelector, ExperimentSource, Experiments,
-    Metric, MetricHistoryQuery, Parameter, ResumeRun, RunArtifactsQuery, RunId, RunQuery,
-    RunStatus, StartRun, TableData,
+    ArtifactSource, ExperimentRun, ExperimentSelector, ExperimentSource, Experiments, Metric,
+    MetricHistoryQuery, Parameter, ResumeRun, RunArtifactsQuery, RunId, RunQuery, RunStatus,
+    StartRun, TableData,
 };
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::reference::CardRef;
@@ -688,8 +688,8 @@ impl NativeExperimentRun {
         })
     }
 
-    /// Link an exact Card, given as JSON, as an `input` or `output`; with
-    /// `data_only` it must be a Data Card.
+    /// Link an exact Card, given as JSON; with `data_only` it must be a Data
+    /// Card.
     ///
     /// # Errors
     /// Returns a napi error only when the reference cannot be serialized.
@@ -698,19 +698,16 @@ impl NativeExperimentRun {
         &self,
         env: &'env Env,
         card_json: String,
-        role: String,
-        context: Option<String>,
         data_only: bool,
     ) -> napi::Result<PromiseRaw<'env, NativeLifecycleResult>> {
         let run_id = self.run_id.clone();
         self.publish(env, async move |run| {
             let card: CardRef = decode("card", &card_json)?;
-            let role: CardRole = decode("role", &serde_json::Value::from(role).to_string())?;
             on_open(&run, &run_id, async |run| {
                 if data_only {
-                    run.log_data(card, role, context.as_deref()).await
+                    run.log_data(card).await
                 } else {
-                    run.log_card(card, role, context.as_deref()).await
+                    run.log_card(card).await
                 }
             })
             .await

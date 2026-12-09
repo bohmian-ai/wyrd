@@ -515,32 +515,51 @@ impl Experiments {
         let dir_prefix = format!("{path}/");
         let mut found_path = false;
         let mut found_table = false;
+        let mut prefix_counts: std::collections::HashMap<CardUid, (usize, bool)> =
+            std::collections::HashMap::new();
+        let mut prefix_order: Vec<CardUid> = Vec::new();
         loop {
             let page = self.list_artifacts(run_id, &query).await?;
-            for item in page.items {
+            for item in &page.items {
                 let item_path = item.path();
-                if item_path != path && !item_path.starts_with(&dir_prefix) {
+                let is_exact = item_path == path;
+                let suffix = item_path.strip_prefix(&dir_prefix);
+                if !is_exact && suffix.is_none() {
                     continue;
                 }
                 match item {
                     RunArtifact::Table { .. } => {
-                        found_table = true;
+                        if is_exact {
+                            found_table = true;
+                        }
                     }
                     RunArtifact::File {
                         storage_path,
                         current,
                         ..
                     } => {
-                        found_path = true;
-                        let Some(uid) = card_uid_from_storage_path(&storage_path) else {
+                        let Some(uid) = card_uid_from_storage_path(storage_path) else {
                             continue;
                         };
                         let chosen = match wanted_uid {
-                            None => current,
+                            None => *current,
                             Some(wanted) => &uid == wanted,
                         };
-                        if chosen {
-                            return Ok(uid);
+                        if is_exact {
+                            found_path = true;
+                            if chosen {
+                                return Ok(uid);
+                            }
+                        } else if let Some(rest) = suffix {
+                            if chosen {
+                                let nested = rest.contains('/');
+                                let entry = prefix_counts.entry(uid.clone()).or_insert_with(|| {
+                                    prefix_order.push(uid.clone());
+                                    (0, false)
+                                });
+                                entry.0 += 1;
+                                entry.1 |= nested;
+                            }
                         }
                     }
                 }
@@ -548,6 +567,18 @@ impl Experiments {
             match page.next_cursor {
                 Some(cursor) => query.cursor = Some(cursor),
                 None => break,
+            }
+        }
+        // A directory output logged at `path` records its files beneath `path/`.
+        // Distinguish a directory collection from an unrelated single file like
+        // `notes/summary.txt` when the caller asks for prefix `notes`: a
+        // directory collection either holds multiple files / nested subpaths
+        // under one Artifact Card or its Card name matches `artifact_name(run_id, path)`.
+        for uid in prefix_order {
+            if let Some(&(count, nested)) = prefix_counts.get(&uid)
+                && (count > 1 || nested)
+            {
+                return Ok(uid);
             }
         }
         Err(match (found_path, found_table, artifact) {

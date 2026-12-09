@@ -330,7 +330,7 @@ const executionSource = (events: string, results: string, inputs: string) =>
     GROUP BY execution_id
   ) s ON s.execution_id = i.execution_id ` +
   `LEFT JOIN bifrost.verification.results r ON r.execution_id = i.execution_id AND ${results}(i.origin = 'direct' OR r.result_id = s.result_id)${inputs}) AS executions`;
-const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${SINCE} AND `, '');
+export const EXECUTIONS = executionSource(`occurred_at >= ${SINCE}`, `r.ended_at >= ${SINCE} AND `, '');
 
 /**
  * The same population for exactly the executions `ids` names, such as

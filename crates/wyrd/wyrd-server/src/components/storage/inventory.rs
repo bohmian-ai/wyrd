@@ -25,7 +25,6 @@ use arrow::datatypes::{DataType, Decimal128Type, Field, Int64Type, Schema, Schem
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sha2::{Digest as _, Sha256};
-use skald_spec::MediaFormat;
 use tokio_util::sync::CancellationToken;
 use vala_bifrost_redux::catalog::TableRef;
 use vala_bifrost_redux::namespaces::BifrostNamespace;
@@ -52,7 +51,6 @@ use crate::scribe_outbox::ScribeWrite;
 use crate::state::AppState;
 use crate::verification::authority::SystemReadAuthority;
 use crate::verification::drift::ObservationWindow;
-use crate::verification::hosted::evidence::extension_format;
 use crate::verification::inputs::TABLE_NOT_FOUND;
 
 /// Fully qualified name of the inventory table.
@@ -140,12 +138,6 @@ fn object_row(fact: &ObjectFact) -> StagedRow {
     });
     let card_uid = fact.card_uid.as_ref().map(ToString::to_string);
     let backend = fact.backend.to_string();
-    let content_type = fact.detail.content_type.as_deref().or_else(|| {
-        fact.relative_path
-            .as_deref()
-            .and_then(extension_format)
-            .map(MediaFormat::mime)
-    });
     let cells = SCHEMA
         .fields()
         .iter()
@@ -155,7 +147,7 @@ fn object_row(fact: &ObjectFact) -> StagedRow {
             "backend" => Cell::text(Some(backend.as_str())),
             "sha256" => Cell::text(sha256.as_deref()),
             "size_bytes" => Cell::Int(Some(i64::try_from(fact.size_bytes).unwrap_or(i64::MAX))),
-            "content_type" => Cell::text(content_type),
+            "content_type" => Cell::text(fact.detail.content_type.as_deref()),
             "sse_marker" => Cell::text(fact.detail.sse_marker.as_deref()),
             "origin" => Cell::text(Some(fact.origin.as_str())),
             SUBJECT_CARD_UID => Cell::text(card_uid.as_deref()),

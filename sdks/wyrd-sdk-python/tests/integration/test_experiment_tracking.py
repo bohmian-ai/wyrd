@@ -90,15 +90,53 @@ def read_until(run_id: str, ready: Callable[[RunRecord], bool]) -> RunRecord:
 
 
 def complete(record: RunRecord) -> bool:
-    """Whether the read Run's recording is a complete terminal cut.
+    """Whether the read Run has reached a terminal status.
 
     Args:
         record: A read Run.
 
     Returns:
-        True once the Run's recording is complete.
+        True once the Run has ended.
     """
-    return record.recording == "complete"
+    return record.status != "running"
+
+
+def artifacts_until(
+    run_id: str,
+    ready: Callable[[list[RunArtifact]], bool],
+    *,
+    path: str = "",
+    history: bool = False,
+) -> Page[RunArtifact]:
+    """Read Run artifacts until ``ready`` holds, failing after the visibility budget.
+
+    Args:
+        run_id: The Run to read.
+        ready: Whether the listed artifacts match the expected state.
+        path: Optional logical path prefix.
+        history: Whether to include earlier snapshots.
+
+    Returns:
+        The first artifact page for which ``ready`` holds.
+    """
+    deadline = time.monotonic() + VISIBLE
+    while True:
+        try:
+            page = list_artifacts(run_id, path=path, history=history)
+        except WyrdError as error:
+            if error.code != "WYRD_EXPERIMENT_404_RUN_NOT_FOUND":
+                raise
+        else:
+            if ready(page.items):
+                return page
+        assert time.monotonic() < deadline, f"Run {run_id} artifacts never reached expected state"
+        time.sleep(0.25)
+
+
+def _uid(ref: CardRef) -> str:
+    """Return a CardRef's non-None UID."""
+    assert ref.uid is not None
+    return ref.uid
 
 
 def aware(instant: datetime | None) -> bool:
@@ -182,10 +220,20 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
             assert invalid.value.code == INVALID
 
     assert run.status == "finished"
-    record = read_until(run_id, complete)
+    record = read_until(
+        run_id,
+        lambda current: (
+            current.status == "finished"
+            and len(current.parameters) == 10
+            and len(current.metrics) == 5
+            and current.description == "depth 3, seed 42"
+        ),
+    )
     assert_type(get_run(run_id), RunRecord)
     assert type(record) is RunRecord
     assert isinstance(record, RunSummary)
+    assert not hasattr(record, "recording")
+    assert not hasattr(record, "table_outputs")
     assert record.run_id == run_id
     assert record.status == "finished"
     assert record.run_name == "typed"
@@ -231,7 +279,6 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
     assert record.source.commit is None
     assert record.source.dirty is None
     assert record.cards == []
-    assert record.table_outputs == []
     assert type(record.hardware) is HardwareRecording
     assert record.hardware.enabled is False
     assert record.hardware.measurements == []
@@ -240,11 +287,11 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
     found = search_runs({"experiment": run.experiment_ref, "run_ids": [run_id]})
     assert_type(found, Page[RunSummary])
     assert isinstance(found, Page)
+    assert not hasattr(found, "recording")
     assert [type(summary) for summary in found.items] == [RunSummary]
     assert [summary.run_id for summary in found.items] == [run_id]
     assert found.items[0].parameters["largest"].value == 2**63 - 1
     assert found.next_cursor is None
-    assert found.recording == "complete"
     assert search_runs({"run_ids": [run_id], "ended_before": record.started_at}).items == []
 
     first = get_metric_history(run_id, "loss", order="step", limit=2)
@@ -255,7 +302,6 @@ def test_a_managed_trial_records_typed_and_dictionary_values(wyrd_server: WyrdTe
     rest = get_metric_history(run_id, "loss", order="step", cursor=first.next_cursor)
     assert [(point.step, point.value) for point in rest.items] == [(3, 0.3)]
     assert rest.next_cursor is None
-    assert rest.recording == "complete"
 
     with pytest.raises(WyrdError) as closed:
         run.log_metric(Metric("loss", 0.1))
@@ -288,7 +334,7 @@ def test_a_trial_publishes_outputs_and_links_cards(
     source = ExperimentSource(uri="jobs/publish.py", dirty=True)
     with start_run("py-churn", run_name="published", source=source) as run:
         run_id = run.run_id
-        training_ref = run.log_data(data_card, role="input", context="training")
+        training_ref = run.log_data(data_card)
         assert isinstance(training_ref, CardRef)
         assert training_ref.kind == CardKind.Data
         assert training_ref.uid
@@ -298,7 +344,13 @@ def test_a_trial_publishes_outputs_and_links_cards(
         with pytest.raises(WyrdError) as not_data:
             run.log_data(model_ref)
         assert not_data.value.code == INVALID
-        assert run.log_card(training_ref, role="input", context="evaluation") == training_ref
+        assert run.log_card(training_ref) == training_ref
+        with pytest.raises(TypeError):
+            run.log_card(training_ref, role="input")  # ty: ignore[unknown-argument]
+        with pytest.raises(TypeError):
+            run.log_data(data_card, context="training")  # ty: ignore[unknown-argument]
+        with pytest.raises(TypeError):
+            run.log_model(model_card, role="output")  # ty: ignore[unknown-argument]
 
         figure, axis = plt.subplots()
         axis.plot([0, 1], [0, 1])
@@ -344,7 +396,7 @@ def test_a_trial_publishes_outputs_and_links_cards(
         assert type(predictions) is RunTableOutput
         assert predictions.name == "predictions"
         assert predictions.table_uid
-        assert predictions.expected_rows is None
+        assert not hasattr(predictions, "expected_rows")
         assert (
             run.log_table(
                 pl.DataFrame(
@@ -362,38 +414,69 @@ def test_a_trial_publishes_outputs_and_links_cards(
 
     for ref in (figure_ref, bytes_ref, json_ref, file_ref, tree_ref):
         assert ref.kind == CardKind.Artifact and ref.uid
-    record = read_until(run_id, complete)
+    record = read_until(
+        run_id,
+        lambda current: current.status == "finished" and len(current.cards) >= 2,
+    )
     assert record.status == "finished"
     assert record.source == source
     assert record.source is not None and record.source.dirty is True
     assert all(type(card) is RunCardAssociation for card in record.cards)
     assert all(isinstance(card.card, CardRef) for card in record.cards)
-    linked = [(card.card, card.role, card.context) for card in record.cards]
-    assert (training_ref, "input", "training") in linked
-    assert (training_ref, "input", "evaluation") in linked
-    assert (model_ref, "output", None) in linked
-    assert [type(output) for output in record.table_outputs] == [RunTableOutput]
-    (output,) = record.table_outputs
-    assert (output.name, output.table_uid, output.table_name) == (
+    assert all(not hasattr(card, "role") and not hasattr(card, "context") for card in record.cards)
+    linked = {card.card for card in record.cards}
+    assert training_ref in linked
+    assert model_ref in linked
+
+    expected_paths = {
+        "plots/roc.png",
+        "plots/loss.png",
+        "notes/summary.txt",
+        "metrics/final.json",
+        "report.csv",
+        "reports/again.csv",
+        "outputs/a.txt",
+        "outputs/by-step/b.txt",
         "predictions",
-        predictions.table_uid,
-        predictions.table_name,
+    }
+    artifacts = artifacts_until(
+        run_id, lambda items: expected_paths <= {item.path for item in items}
     )
-    assert output.expected_rows == 5
-    artifacts = list_artifacts(run_id)
     assert_type(artifacts, Page[RunArtifact])
     assert all(type(item) is RunArtifact for item in artifacts.items)
     assert all(item.current is True and aware(item.recorded_at) for item in artifacts.items)
     assert artifacts.next_cursor is None
-    current = {item.path: item.card.uid for item in artifacts.items}
-    assert current["plots/roc.png"] == figure_ref.uid
-    assert current["notes/summary.txt"] == changed.uid
-    assert current["report.csv"] == file_ref.uid
-    assert current["reports/again.csv"] == file_ref.uid
-    assert current["outputs"] == tree_ref.uid
-    history = list_artifacts(run_id, path="notes/summary.txt", history=True).items
-    assert {item.card.uid for item in history} == {text_ref.uid, changed.uid}
-    assert [item.card.uid for item in history if item.current] == [changed.uid]
+    by_path = {item.path: item for item in artifacts.items}
+    assert by_path["plots/roc.png"].kind == "file"
+    assert _uid(figure_ref) in (by_path["plots/roc.png"].storage_path or "")
+    assert by_path["plots/roc.png"].table_uid is None
+    assert by_path["notes/summary.txt"].kind == "file"
+    assert _uid(changed) in (by_path["notes/summary.txt"].storage_path or "")
+    assert _uid(file_ref) in (by_path["report.csv"].storage_path or "")
+    assert _uid(file_ref) in (by_path["reports/again.csv"].storage_path or "")
+    assert _uid(tree_ref) in (by_path["outputs/a.txt"].storage_path or "")
+    assert _uid(tree_ref) in (by_path["outputs/by-step/b.txt"].storage_path or "")
+    table_artifact = by_path["predictions"]
+    assert (
+        table_artifact.kind,
+        table_artifact.storage_path,
+        table_artifact.table_uid,
+        table_artifact.table_name,
+    ) == ("table", None, predictions.table_uid, predictions.table_name)
+    history = artifacts_until(
+        run_id,
+        lambda items: len(items) == 2,
+        path="notes/summary.txt",
+        history=True,
+    ).items
+    assert {
+        _uid(ref)
+        for ref in (text_ref, changed)
+        if any(_uid(ref) in (item.storage_path or "") for item in history)
+    } == {_uid(text_ref), _uid(changed)}
+    current_history = [item for item in history if item.current]
+    assert len(current_history) == 1
+    assert _uid(changed) in (current_history[0].storage_path or "")
 
     namespace, table = predictions.table_name.rsplit(".", 1)
     assert "actual" in bifrost.describe_table(namespace, table)["physical_layout"]["bloom_columns"]
@@ -429,8 +512,13 @@ def test_a_trial_publishes_outputs_and_links_cards(
             ),
         ):
             assert chunked.log_table(data, name="notes") == whole
-    (output,) = read_until(chunked_id, complete).table_outputs
-    assert (output.name, output.expected_rows) == ("notes", 12)
+    read_until(chunked_id, complete)
+    (chunked_table,) = artifacts_until(chunked_id, lambda items: len(items) == 1).items
+    assert (chunked_table.kind, chunked_table.path, chunked_table.table_name) == (
+        "table",
+        "notes",
+        whole.table_name,
+    )
     landed = bifrost.sql(
         f"SELECT note FROM {whole.table_name} WHERE run_id = $1 ORDER BY note NULLS FIRST",
         [chunked_id],
@@ -629,9 +717,20 @@ def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost
         empty = run.log_table(TableData(["note", "weight"], []), name="empty", schema=typed)
         assert len({scores.table_name, held.table_name, empty.table_name}) == 3
 
-    record = read_until(run_id, complete)
-    expected = {output.name: output.expected_rows for output in record.table_outputs}
-    assert expected == {"scores": 4, "held": 1, "empty": 0}
+    read_until(run_id, complete)
+    table_artifacts = {
+        item.path: item
+        for item in artifacts_until(
+            run_id, lambda items: {"scores", "held", "empty"} <= {item.path for item in items}
+        ).items
+    }
+    assert {
+        name: (item.kind, item.table_uid, item.table_name) for name, item in table_artifacts.items()
+    } == {
+        "scores": ("table", scores.table_uid, scores.table_name),
+        "held": ("table", held.table_uid, held.table_name),
+        "empty": ("table", empty.table_uid, empty.table_name),
+    }
     rows = bifrost.sql(
         f"SELECT label, actual, probability, kept FROM {scores.table_name} "
         "WHERE run_id = $1 ORDER BY label NULLS FIRST",
@@ -655,6 +754,11 @@ def test_portable_rows_record_a_typed_table(wyrd_server: WyrdTestServer, bifrost
     ).to_arrow()
     assert [field.type for field in held_rows.schema] == [pa.string(), pa.float64()]
     assert held_rows.to_pylist() == [{"note": None, "weight": None}]
+    empty_rows = bifrost.sql(
+        f"SELECT note, weight FROM {empty.table_name} WHERE run_id = $1", [run_id]
+    ).to_arrow()
+    assert [field.type for field in empty_rows.schema] == [pa.string(), pa.float64()]
+    assert empty_rows.to_pylist() == []
 
 
 def test_a_recorded_artifact_downloads_current_and_earlier_bytes(
@@ -669,7 +773,15 @@ def test_a_recorded_artifact_downloads_current_and_earlier_bytes(
         first = run.log_text("first", path="notes/summary.txt")
         second = run.log_text("second take", path="notes/summary.txt")
         tree = run.log_artifact(outputs, path="outputs")
-    before = read_until(run.run_id, complete)
+    read_until(run.run_id, complete)
+    artifacts_until(
+        run.run_id,
+        lambda items: (
+            {"notes/summary.txt", "outputs/a.txt", "outputs/by-step/b.txt"}
+            <= {item.path for item in items}
+        ),
+    )
+    before = get_run(run.run_id)
 
     current = download_artifact(run.run_id, "notes/summary.txt", tmp_path / "current")
     assert_type(current, DownloadOutcome)
@@ -787,46 +899,116 @@ def test_ending_a_handle_again_returns_the_same_run(wyrd_server: WyrdTestServer)
 def test_a_failed_drain_keeps_the_run_open_and_resume_continues_it(
     wyrd_server: WyrdTestServer,
 ) -> None:
-    """A refused final delivery never claims success; a resumed handle continues accepted history."""
-    run = start_run("py-churn", run_name="conflicting")
-    run.log_parameter(Parameter("seed", 1))
-    read_until(run.run_id, lambda record: "seed" in record.parameters)
-    run.log_parameter(Parameter("seed", 2))
-
-    with pytest.raises(ValueError, match="training failed") as raised:
-        with run:
-            raise ValueError("training failed")
-    notes = "\n".join(getattr(raised.value, "__notes__", []))
-    assert "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT" in notes
-    running = get_run(run.run_id)
-    assert (running.status, running.ended_at, running.recording) == ("running", None, "pending")
-
-    with resume_run(run.run_id, record_hardware=True) as resumed:
-        assert resumed.run_id == run.run_id
-        assert resumed.experiment_ref == run.experiment_ref
+    """Local parameter conflicts refuse before enqueue; a failed drain keeps the Run open and resumable."""
+    # Parameter cache: identical repeat is a no-op, conflict fails locally before enqueue,
+    # plural conflict is rejected atomically, and resume restores the cache from readback.
+    resumable = start_run("py-churn", run_name="param-resume")
+    resumable.log_parameter(Parameter("seed", 1))
+    resumable.log_parameter(Parameter("seed", 1))
+    with pytest.raises(WyrdError) as local_conflict:
+        resumable.log_parameter(Parameter("seed", 2))
+    assert local_conflict.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    with pytest.raises(WyrdError) as plural_conflict:
+        resumable.log_parameters({"lr": 0.1, "seed": 2})
+    assert plural_conflict.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    resumable.log_parameter(Parameter("lr", 0.2))
+    read_until(resumable.run_id, lambda record: {"seed", "lr"} <= set(record.parameters))
+    with resume_run(resumable.run_id, record_hardware=True) as resumed:
+        assert resumed.run_id == resumable.run_id
+        assert resumed.experiment_ref == resumable.experiment_ref
         resumed.log_parameter(Parameter("seed", 1))
+        with pytest.raises(WyrdError) as resumed_conflict:
+            resumed.log_parameter(Parameter("seed", 2))
+        assert resumed_conflict.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
         resumed.log_metric(Metric("loss", 0.2, step=1))
 
-    record = read_until(run.run_id, complete)
+    record = read_until(
+        resumable.run_id,
+        lambda current: current.status == "finished" and current.hardware.enabled,
+    )
     assert record.status == "finished"
     assert {name: (value.type, value.value) for name, value in record.parameters.items()} == {
-        "seed": ("int", 1)
+        "seed": ("int", 1),
+        "lr": ("float", 0.2),
     }
     assert record.hardware.enabled is True
     assert "memory.total_memory" in record.hardware.measurements
 
-    other = start_run("py-churn", run_name="conflict-at-exit")
-    other.log_parameter(Parameter("seed", 1))
-    read_until(other.run_id, lambda record: "seed" in record.parameters)
-    other.log_parameter(Parameter("seed", 2))
+    # Failed drain via partial table write failure: context manager keeps application error
+    # with cleanup note, Run stays running, and a normal exit raises the drain failure.
+    oversized = "x" * (5 * 1024 * 1024)
+    partial_table = pa.concat_tables(
+        [
+            pa.table({"note": pa.array(["accepted"], pa.string())}),
+            pa.table({"note": pa.array([oversized], pa.string())}),
+        ]
+    )
+    run = start_run("py-churn", run_name="failed-drain-with-exc")
+    with pytest.raises(WyrdError) as refused:
+        run.log_table(partial_table, name="drain_notes")
+    assert refused.value.code == "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE"
+    with pytest.raises(ValueError, match="training failed") as raised:
+        with run:
+            raise ValueError("training failed")
+    notes = "\n".join(getattr(raised.value, "__notes__", []))
+    assert "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE" in notes
+    running = get_run(run.run_id)
+    assert (running.status, running.ended_at) == ("running", None)
+    with resume_run(run.run_id) as continued:
+        continued.log_metric(Metric("loss", 0.1, step=2))
+    assert read_until(run.run_id, complete).status == "finished"
+
+    other = start_run("py-churn", run_name="failed-drain-at-exit")
+    with pytest.raises(WyrdError) as refused_other:
+        other.log_table(partial_table, name="drain_notes")
+    assert refused_other.value.code == "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE"
     with pytest.raises(WyrdError) as cleanup:
         with other:
             pass
-    assert cleanup.value.code == "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    assert cleanup.value.code == "WYRD_CLIENT_413_PAYLOAD_TOO_LARGE"
     with pytest.raises(WyrdError) as repeated:
         other.end()
     assert repeated.value.code == "WYRD_EXPERIMENT_409_RUN_CLOSED"
     assert get_run(other.run_id).status == "running"
+
+
+def test_unchanged_repeat_upload_reuses_reference_across_resume(
+    wyrd_server: WyrdTestServer, tmp_path: Path
+) -> None:
+    """Repeating an unchanged upload reuses its remembered/restored reference; changes publish new."""
+    report = tmp_path / "summary.csv"
+    report.write_text("step,auc\n1,0.91\n")
+    run = start_run("py-churn", run_name="upload-cache")
+    first = run.log_artifact(report, path="reports/summary.csv")
+    second = run.log_artifact(report, path="reports/summary.csv")
+    assert second == first
+    artifacts_until(
+        run.run_id,
+        lambda items: any(item.path == "reports/summary.csv" for item in items),
+    )
+
+    with resume_run(run.run_id) as resumed:
+        after_resume = resumed.log_artifact(report, path="reports/summary.csv")
+        assert after_resume == first
+        report.write_text("step,auc\n1,0.91\n2,0.95\n")
+        updated = resumed.log_artifact(report, path="reports/summary.csv")
+        assert updated != first
+
+    read_until(run.run_id, complete)
+    history = artifacts_until(
+        run.run_id,
+        lambda items: len(items) == 2,
+        path="reports/summary.csv",
+        history=True,
+    ).items
+    assert {
+        _uid(ref)
+        for ref in (first, updated)
+        if any(_uid(ref) in (item.storage_path or "") for item in history)
+    } == {_uid(first), _uid(updated)}
+    current_items = [item for item in history if item.current]
+    assert len(current_items) == 1
+    assert _uid(updated) in (current_items[0].storage_path or "")
 
 
 ABANDONED = """
@@ -864,15 +1046,16 @@ def test_a_trial_samples_its_hardware(wyrd_server: WyrdTestServer, bifrost: Bifr
         assert name in record.hardware.measurements, name
     rows = (
         bifrost.sql(
-            "SELECT DISTINCT name, unit, scope FROM bifrost.experiments.hardware "
-            "WHERE run_id = $1 AND scope <> 'core' AND scope <> 'interface' ORDER BY name",
+            "SELECT DISTINCT name FROM bifrost.experiments.hardware "
+            "WHERE run_id = $1 ORDER BY name",
             [run.run_id],
         )
         .to_arrow()
         .to_pylist()
     )
-    assert {"name": "process.resident_memory", "unit": "bytes", "scope": "process"} in rows
-    assert {"name": "memory.total_memory", "unit": "bytes", "scope": "host"} in rows
+    names = {row["name"] for row in rows}
+    assert "process.resident_memory" in names
+    assert "memory.total_memory" in names
 
     with start_run("py-churn", run_name="unsampled") as plain:
         plain.log_metric(Metric("loss", 0.5, step=1))

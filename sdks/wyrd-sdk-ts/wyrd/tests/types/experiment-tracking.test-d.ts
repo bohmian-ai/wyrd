@@ -26,7 +26,6 @@ expectTypeOf<Experiments["listArtifacts"]>().returns.resolves.toEqualTypeOf<Page
 expectTypeOf<ExperimentRun["end"]>().returns.resolves.toEqualTypeOf<RunSummary>();
 expectTypeOf<ExperimentRun["logTable"]>().returns.resolves.toEqualTypeOf<RunTableOutput>();
 expectTypeOf<ExperimentRun["logCard"]>().returns.resolves.toEqualTypeOf<CardRef>();
-expectTypeOf<RunRecord["table_outputs"][number]>().toEqualTypeOf<RunTableOutput>();
 expectTypeOf<RunRecord["cards"][number]>().toEqualTypeOf<RunCardAssociation>();
 expectTypeOf<RunRecord["metrics"][number]>().toEqualTypeOf<MetricPoint>();
 expectTypeOf<Page<MetricPoint>["next_cursor"]>().toEqualTypeOf<string | undefined>();
@@ -34,7 +33,11 @@ expectTypeOf<Page<MetricPoint>["next_cursor"]>().toEqualTypeOf<string | undefine
 // Signed 64-bit integers outside the safe range read as `bigint`; floats stay numbers.
 expectTypeOf<MetricPoint["step"]>().toEqualTypeOf<number | bigint>();
 expectTypeOf<MetricPoint["value"]>().toEqualTypeOf<number>();
-expectTypeOf<RunTableOutput["expected_rows"]>().toEqualTypeOf<number | bigint | undefined>();
+expectTypeOf<RunTableOutput>().toEqualTypeOf<{
+  readonly name: string;
+  readonly table_uid: string;
+  readonly table_name: string;
+}>();
 expectTypeOf<Extract<ParameterValue, { type: "int" }>["value"]>().toEqualTypeOf<number | bigint>();
 expectTypeOf<Extract<ParameterValue, { type: "float" }>["value"]>().toEqualTypeOf<number>();
 expectTypeOf<Extract<ParameterValue, { type: "bool" }>["value"]>().toEqualTypeOf<boolean>();
@@ -47,7 +50,7 @@ expectTypeOf<RunSummary["run_name"]>().toEqualTypeOf<string | undefined>();
 expectTypeOf<RunSummary["ended_at"]>().toEqualTypeOf<string | undefined>();
 expectTypeOf<RunSummary["description"]>().toEqualTypeOf<string | undefined>();
 expectTypeOf<RunRecord["parent_run_id"]>().toEqualTypeOf<RunSummary["run_id"] | undefined>();
-expectTypeOf<RunCardAssociation["context"]>().toEqualTypeOf<string | undefined>();
+expectTypeOf<RunCardAssociation["card"]>().toEqualTypeOf<CardRef>();
 
 // Exact integers may be written as `bigint`.
 expectTypeOf<bigint>().toMatchTypeOf<ParameterInputValue>();

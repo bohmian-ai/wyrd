@@ -13,13 +13,13 @@ use wyrd_ai::Bifrost;
 use wyrd_ai::bifrost::{BifrostOptions, PhysicalLayoutWire, QueryParam};
 use wyrd_ai::cards::{CardKind, CardRef, CardSelector, Cards, ListCardsRequest};
 use wyrd_ai::experiments::{
-    CardFilter, CardRole, Comparison, ExperimentRun, ExperimentSelector, ExperimentSource,
-    Experiments, HardwareMeasurement, HardwareScope, Metric, MetricHistoryOrder,
-    MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter, ParameterValue,
-    RecordRunRequest, Recording, ResumeRun, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort,
-    RunStatus, RunTableOutput, SortDirection, SourceFilter, StartRun, TableData,
+    CardFilter, Comparison, ExperimentRun, ExperimentSelector, ExperimentSource, Experiments,
+    HardwareMeasurement, Metric, MetricHistoryOrder, MetricHistoryQuery, MetricPoint,
+    MetricPredicate, Page, Parameter, ParameterValue, RecordRunRequest, ResumeRun, RunArtifact,
+    RunArtifactsQuery, RunId, RunQuery, RunRecord, RunSort, RunStatus, SortDirection, SourceFilter,
+    StartRun, TableData,
 };
-use wyrd_ai::verify::{Artifact, Data, Experiment, Model};
+use wyrd_ai::verify::{Data, Experiment, Model};
 use wyrd_testing::WyrdTestServer;
 use wyrd_testing::github::GithubAppMock;
 
@@ -139,14 +139,57 @@ async fn read_until(
 ) -> RunRecord {
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
-        let record = experiments.get_run(run_id).await.expect("the Run reads");
-        if ready(&record) {
-            return record;
+        match experiments.get_run(run_id).await {
+            Ok(record) if ready(&record) => return record,
+            Ok(record) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} never reached the expected state: {record:?}"
+                );
+            }
+            Err(error) if error.code() == "WYRD_EXPERIMENT_404_RUN_NOT_FOUND" => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} never became visible: {error}"
+                );
+            }
+            Err(error) => panic!("the Run read failed: {error}"),
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Run {run_id} never reached the expected state: {record:?}"
-        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// List artifacts of `run_id` until `ready` accepts the page.
+///
+/// # Panics
+/// Panics when a read fails or no artifact list is accepted within [`VISIBLE`].
+async fn artifacts_until(
+    experiments: &Experiments,
+    run_id: &RunId,
+    ready: impl Fn(&[RunArtifact]) -> bool,
+) -> Vec<RunArtifact> {
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    loop {
+        match experiments
+            .list_artifacts(run_id, &RunArtifactsQuery::default())
+            .await
+        {
+            Ok(page) if ready(&page.items) => return page.items,
+            Ok(page) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} artifacts never reached expected state: {:?}",
+                    page.items
+                );
+            }
+            Err(error) if error.code() == "WYRD_EXPERIMENT_404_RUN_NOT_FOUND" => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} never became visible: {error}"
+                );
+            }
+            Err(error) => panic!("the artifact list failed: {error}"),
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -167,9 +210,8 @@ async fn trial_records_and_reads_back() {
     let experiment = run.experiment_ref().clone();
     assert_eq!(experiment.kind, CardKind::Experiment);
     assert_eq!(experiment.name.as_str(), "churn_prediction");
-    let started = experiments.get_run(&run_id).await.expect("the Run reads");
+    let started = read_until(&experiments, &run_id, |_| true).await;
     assert_eq!(started.summary.status, RunStatus::Running);
-    assert_eq!(started.summary.recording, Recording::Pending);
     assert_eq!(started.summary.run_name.as_deref(), Some("depth-8"));
 
     run.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
@@ -185,7 +227,9 @@ async fn trial_records_and_reads_back() {
     assert_eq!(ended.status, RunStatus::Finished);
 
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.contains_key("max_depth")
+            && !record.summary.metrics.is_empty()
     })
     .await;
     assert_eq!(record.summary.experiment_ref, experiment);
@@ -212,7 +256,6 @@ async fn trial_records_and_reads_back() {
         .get_metric_history(&run_id, "auc", &MetricHistoryQuery::default())
         .await
         .expect("the history reads");
-    assert_eq!(history.recording, Recording::Complete);
     assert_eq!(history.items.len(), 1);
 }
 
@@ -352,9 +395,16 @@ async fn trials_are_independent_and_parents_are_explicit() {
     assert_eq!(closed.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
 
     // Each trial kept its own history.
-    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
-    let first_record = read_until(&experiments, &first_id, complete).await;
-    let second_record = read_until(&experiments, &second_id, complete).await;
+    let first_record = read_until(&experiments, &first_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.contains_key("max_depth")
+    })
+    .await;
+    let second_record = read_until(&experiments, &second_id, |record| {
+        record.summary.status == RunStatus::Failed
+            && record.summary.parameters.contains_key("max_depth")
+    })
+    .await;
     assert_eq!(
         first_record.summary.parameters.get("max_depth"),
         Some(&ParameterValue::Int(8))
@@ -379,17 +429,25 @@ async fn history_until(
 ) -> Page<MetricPoint> {
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
-        let history = experiments
+        match experiments
             .get_metric_history(run_id, metric, &MetricHistoryQuery::default())
             .await
-            .expect("the history reads");
-        if history.items.len() >= points {
-            return history;
+        {
+            Ok(history) if history.items.len() >= points => return history,
+            Ok(history) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} never showed {points} observations of {metric}: {history:?}"
+                );
+            }
+            Err(error) if error.code() == "WYRD_EXPERIMENT_404_RUN_NOT_FOUND" => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "Run {run_id} never became visible: {error}"
+                );
+            }
+            Err(error) => panic!("the history read failed: {error}"),
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Run {run_id} never showed {points} observations of {metric}: {history:?}"
-        );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -422,11 +480,9 @@ async fn running_trial_is_readable_before_it_ends() {
     run.log_metric(sample(0.9, 1, 1))
         .expect("the sample queues");
     let first = history_until(&experiments, &run_id, "loss", 1).await;
-    assert_eq!(first.recording, Recording::Pending, "the Run is still open");
     assert_eq!(first.items.len(), 1);
     let running = experiments.get_run(&run_id).await.expect("the Run reads");
     assert_eq!(running.summary.status, RunStatus::Running);
-    assert_eq!(running.summary.recording, Recording::Pending);
 
     // A later step, an earlier step logged late, and two more samples of the
     // largest step, the second of them observed before the first.
@@ -465,7 +521,6 @@ async fn running_trial_is_readable_before_it_ends() {
         (0.4, 3, observed(9))
     );
     assert_eq!(latest.summary.status, RunStatus::Running);
-    assert_eq!(latest.summary.recording, Recording::Pending);
 
     let first_page = experiments
         .get_metric_history(
@@ -516,17 +571,6 @@ fn sample(name: &str, value: f64, step: i64) -> Metric {
 async fn stopped_trial_resumes_and_ends_once() {
     let deployment = Deployment::start().await;
     let experiments = tracking(&deployment);
-    let weights = deployment
-        .cards()
-        .await
-        .declare(
-            Artifact::new("churn-weights", None)
-                .artifact_kind("document")
-                .content_type("application/pdf"),
-        )
-        .await
-        .expect("an Artifact declares")
-        .root;
     let start = StartRun::builder("churn_prediction")
         .run_name("interrupted")
         .description("first attempt")
@@ -539,9 +583,10 @@ async fn stopped_trial_resumes_and_ends_once() {
     assert_eq!(run.status(), RunStatus::Running);
     run.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
         .expect("the parameter queues");
-    run.log_artifact(weights.clone(), Some("model/weights"))
+    let weights = run
+        .log_text("weights-v1", "model/weights")
         .await
-        .expect("the output queues");
+        .expect("the output publishes");
     run.log_metric(sample("auc", 0.8, 1))
         .expect("the sample queues");
     history_until(&experiments, &run_id, "auc", 1).await;
@@ -560,7 +605,7 @@ async fn stopped_trial_resumes_and_ends_once() {
     assert_eq!(resumed.run_name(), Some("interrupted"));
     assert_eq!(resumed.status(), RunStatus::Running);
     let kept = read_until(&experiments, &run_id, |record| {
-        record.summary.parameters.contains_key("max_depth") && !record.cards.is_empty()
+        record.summary.parameters.contains_key("max_depth")
     })
     .await;
     assert_eq!(kept.summary.run_name.as_deref(), Some("interrupted"));
@@ -577,19 +622,20 @@ async fn stopped_trial_resumes_and_ends_once() {
         kept.summary.parameters.get("max_depth"),
         Some(&ParameterValue::Int(8))
     );
-    let outputs = experiments
-        .list_artifacts(&run_id, &RunArtifactsQuery::default())
-        .await
-        .expect("the outputs read");
-    let [output] = outputs.items.as_slice() else {
-        panic!("one output is recorded: {:?}", outputs.items);
+    let outputs = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await;
+    let [output] = outputs.as_slice() else {
+        panic!("one output is recorded: {outputs:?}");
     };
-    assert_eq!(output.path, "model/weights");
-    assert_eq!(
-        (&output.card.name, &output.card.version),
-        (&weights.name, &weights.version)
+    assert_eq!(output.path(), "model/weights");
+    let RunArtifact::File { storage_path, .. } = output else {
+        panic!("expected a file artifact: {output:?}");
+    };
+    assert!(
+        storage_path.contains(&weights.uid.as_ref().expect("uid").to_string()),
+        "{storage_path} references {}",
+        weights
     );
-    assert!(output.current);
+    assert!(output.current());
 
     // Handles for the transitions that follow the first end. Only one of
     // them records at a time.
@@ -643,7 +689,7 @@ async fn stopped_trial_resumes_and_ends_once() {
     assert_eq!(missing.code(), "WYRD_EXPERIMENT_404_RUN_NOT_FOUND");
 
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
     })
     .await;
     assert_eq!(record.summary.status, RunStatus::Finished);
@@ -663,7 +709,7 @@ async fn stopped_trial_resumes_and_ends_once() {
         let run_id = run.run_id().clone();
         assert_eq!(run.end(status).await.expect("the Run ends").status, status);
         let record = read_until(&experiments, &run_id, |record| {
-            record.summary.recording == Recording::Complete
+            record.summary.status == status
         })
         .await;
         assert_eq!(record.summary.status, status);
@@ -716,10 +762,10 @@ async fn refused_records_leave_history_unchanged() {
         Parameter::new("rate", 0.25_f64).expect("valid"),
     ];
     run.log_parameters(&fixed).expect("the parameters queue");
-    for (card, context) in [(&model, "candidate"), (&data, "evaluation")] {
-        run.log_card(exact(card), CardRole::Input, Some(context))
+    for card in [&model, &data] {
+        run.log_card(exact(card))
             .await
-            .expect("the association queues");
+            .expect("the card link queues");
     }
     run.log_metrics(&[
         sample("auc", 0.7, 1),
@@ -741,24 +787,51 @@ async fn refused_records_leave_history_unchanged() {
         .expect_err("an empty description is refused when set");
     assert_eq!(empty.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
 
-    // Another value of a fixed parameter is the server's to refuse; the Run
-    // stays open.
-    run.log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
-        .expect("the queue accepts locally");
+    // Repeating an identical typed parameter succeeds locally; another value
+    // of a fixed parameter is refused locally before enqueueing, and a
+    // conflicting plural call leaves neither cache nor queue partially updated.
+    run.log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
+        .expect("identical repeat succeeds");
     let conflict = run
-        .end(RunStatus::Finished)
-        .await
-        .expect_err("another value of a fixed parameter is refused");
+        .log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
+        .expect_err("another value of a fixed parameter is refused locally");
     assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+    let plural_conflict = run
+        .log_parameters(&[
+            Parameter::new("uncommitted", 42_i64).expect("valid"),
+            Parameter::new("largest", 2_i64).expect("valid"),
+        ])
+        .expect_err("a conflicting plural call is refused atomically");
+    assert_eq!(
+        plural_conflict.code(),
+        "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    );
+    // Because the plural call was atomic, "uncommitted" was not remembered.
+    run.log_parameter(Parameter::new("uncommitted", 99_i64).expect("valid"))
+        .expect("uncommitted parameter was not cached");
+    let _ = read_until(&experiments, &run_id, |record| {
+        record.summary.parameters.contains_key("largest")
+            && record.summary.parameters.contains_key("uncommitted")
+    })
+    .await;
+    drop(run);
 
-    // A resumed handle keeps the fixed value the Run already recorded.
+    // A resumed handle seeds its parameter cache from visible readback:
+    // identical repeat succeeds and a changed value fails locally.
     let resumed = experiments
         .resume_run(&run_id, ResumeRun::default())
         .await
         .expect("resumes");
     resumed
         .log_parameter(Parameter::new("largest", i64::MAX).expect("valid"))
-        .expect("the same value queues");
+        .expect("the same value succeeds locally");
+    let resumed_conflict = resumed
+        .log_parameter(Parameter::new("largest", 1_i64).expect("valid"))
+        .expect_err("changed value fails locally after resume");
+    assert_eq!(
+        resumed_conflict.code(),
+        "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    );
     resumed
         .log_metric(sample("auc", 0.8, 2))
         .expect("a sample queues after the resume");
@@ -767,7 +840,7 @@ async fn refused_records_leave_history_unchanged() {
         .await
         .expect("the Run ends");
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished && record.cards.len() == 2
     })
     .await;
     assert_eq!(
@@ -776,6 +849,7 @@ async fn refused_records_leave_history_unchanged() {
             ("largest".to_owned(), ParameterValue::Int(i64::MAX)),
             ("rate".to_owned(), ParameterValue::Float(0.25)),
             ("smallest".to_owned(), ParameterValue::Int(i64::MIN)),
+            ("uncommitted".to_owned(), ParameterValue::Int(99)),
         ]
         .into_iter()
         .collect()
@@ -783,7 +857,6 @@ async fn refused_records_leave_history_unchanged() {
     let history = history_until(&experiments, &run_id, "auc", 4).await;
     assert_eq!(history.items.len(), 4, "refused records recorded nothing");
     assert_eq!(record.summary.description, None);
-    assert_eq!(history.recording, Recording::Complete);
     assert_eq!(record.cards.len(), 2);
 }
 
@@ -830,11 +903,11 @@ async fn runs_are_found_by_what_they_recorded() {
     shallow
         .log_parameter(Parameter::new("max_depth", 4_i64).expect("valid"))
         .expect("the parameter queues");
-    for (card, role) in [(&model, CardRole::Output), (&data, CardRole::Input)] {
+    for card in [&model, &data] {
         shallow
-            .log_card(exact(card), role, None)
+            .log_card(exact(card))
             .await
-            .expect("the association queues");
+            .expect("the card link queues");
     }
     for (value, step) in [(0.8, 1), (0.7, 2)] {
         let scored = Metric::new("auc", value)
@@ -864,19 +937,32 @@ async fn runs_are_found_by_what_they_recorded() {
     let deep_id = deep.run_id().clone();
     deep.log_parameter(Parameter::new("max_depth", 8_i64).expect("valid"))
         .expect("the parameter queues");
-    deep.log_card(exact(&data), CardRole::Input, None)
+    deep.log_card(exact(&data))
         .await
-        .expect("the association queues");
+        .expect("the card link queues");
     deep.log_metrics(&[sample("auc", 0.9, 1), sample("loss", 0.1, 1)])
         .expect("the metrics queue");
     deep.end(RunStatus::Finished).await.expect("the Run ends");
 
     // The idle trial is still running and has no metric.
     let idle = trial(&experiments, "ranking", "idle").await;
+    let idle_id = idle.run_id().clone();
 
-    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
-    let shallow_record = read_until(&experiments, &shallow_id, complete).await;
-    let deep_record = read_until(&experiments, &deep_id, complete).await;
+    let shallow_record = read_until(&experiments, &shallow_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.contains_key("max_depth")
+            && record.cards.len() == 2
+            && !record.summary.metrics.is_empty()
+    })
+    .await;
+    let deep_record = read_until(&experiments, &deep_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.contains_key("max_depth")
+            && record.cards.len() == 1
+            && record.summary.metrics.len() == 2
+    })
+    .await;
+    let _ = read_until(&experiments, &idle_id, |_| true).await;
 
     // What each Run says of where it was produced is what it was given.
     assert_eq!(shallow_record.summary.source.as_ref(), Some(&source));
@@ -940,27 +1026,16 @@ async fn runs_are_found_by_what_they_recorded() {
         ["deep", "shallow"]
     );
 
-    // An association is matched by exact Card and, when given, its role.
-    let associated = |card: &CardRef, role: Option<CardRole>| RunQuery {
-        cards: vec![CardFilter {
-            card: exact(card),
-            role,
-            context: None,
-        }],
+    // A card link is matched by exact Card identity.
+    let associated = |card: &CardRef| RunQuery {
+        cards: vec![CardFilter { card: exact(card) }],
         ..all()
     };
     assert_eq!(
-        found(&experiments, associated(&data, None)).await,
+        found(&experiments, associated(&data)).await,
         ["deep", "shallow"]
     );
-    assert_eq!(
-        found(&experiments, associated(&model, Some(CardRole::Output))).await,
-        ["shallow"]
-    );
-    assert_eq!(
-        found(&experiments, associated(&model, Some(CardRole::Input))).await,
-        Vec::<String>::new()
-    );
+    assert_eq!(found(&experiments, associated(&model)).await, ["shallow"]);
 
     // A source is matched by its exact Repository and commit.
     let produced = |commit: String| RunQuery {
@@ -982,7 +1057,6 @@ async fn runs_are_found_by_what_they_recorded() {
     // Latest finished and best are different questions.
     let latest = RunQuery {
         statuses: vec![RunStatus::Finished],
-        include_pending: false,
         limit: Some(1),
         ..all()
     };
@@ -1123,14 +1197,10 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
     let wide = experiments.start_run(start).await.expect("the Run starts");
     let wide_id = wide.run_id().clone();
     let experiment = wide.experiment_ref().clone();
-    for (card, role) in [
-        (&ranker, CardRole::Output),
-        (&reranker, CardRole::Output),
-        (&holdout, CardRole::Input),
-    ] {
-        wide.log_card(exact(card), role, Some("comparison"))
+    for card in [&ranker, &reranker, &holdout] {
+        wide.log_card(exact(card))
             .await
-            .expect("the association queues");
+            .expect("the card link queues");
     }
     for (name, value) in &parameters {
         wide.log_parameter(Parameter::new(*name, value.clone()).expect("valid"))
@@ -1164,9 +1234,17 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
         .log_metric(sample("auc", 0.4, 1))
         .expect("the metric queues");
 
-    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
-    let wide_record = read_until(&experiments, &wide_id, complete).await;
-    read_until(&experiments, &child_id, complete).await;
+    let wide_record = read_until(&experiments, &wide_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.len() == parameters.len()
+            && record.cards.len() == 3
+            && record.summary.metrics.len() == 2
+    })
+    .await;
+    read_until(&experiments, &child_id, |record| {
+        record.summary.status == RunStatus::Failed && !record.summary.metrics.is_empty()
+    })
+    .await;
     read_until(&experiments, &active_id, |record| {
         !record.summary.metrics.is_empty()
     })
@@ -1296,27 +1374,15 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
         };
         assert_eq!(found(&experiments, failed).await, ["child"]);
 
-        // An association is matched by exact Card, role and context.
-        let associated = |card: CardRef, role: Option<CardRole>, context: Option<&str>| RunQuery {
-            cards: vec![CardFilter {
-                card,
-                role,
-                context: context.map(str::to_owned),
-            }],
+        // A card link is matched by exact Card identity.
+        let associated = |card: CardRef| RunQuery {
+            cards: vec![CardFilter { card }],
             ..all()
         };
-        for (role, context, expected) in [
-            (None, None, vec!["wide"]),
-            (Some(CardRole::Output), Some("comparison"), vec!["wide"]),
-            (Some(CardRole::Input), None, vec![]),
-            (None, Some("baseline"), vec![]),
-        ] {
-            assert_eq!(
-                found(&experiments, associated(exact(&reranker), role, context)).await,
-                expected,
-                "{role:?} {context:?}"
-            );
-        }
+        assert_eq!(
+            found(&experiments, associated(exact(&reranker))).await,
+            vec!["wide"]
+        );
 
         // Best is the requested direction of one series; a trial that never
         // scored in it comes last either way.
@@ -1332,20 +1398,18 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
         assert_eq!(ascending, ["child", "active", "wide"]);
         assert_eq!(descending, ["wide", "active", "child"]);
 
-        // The running trial is found, and never as complete.
+        // The running trial is found, and status filters select terminal Runs.
         let page = experiments
             .search_runs(&all())
             .await
             .expect("the search answers");
-        assert_eq!(page.recording, Recording::Pending);
         let finished = experiments
             .search_runs(&RunQuery {
-                include_pending: false,
+                statuses: vec![RunStatus::Finished, RunStatus::Failed],
                 ..all()
             })
             .await
             .expect("the search answers");
-        assert_eq!(finished.recording, Recording::Complete);
         let names = |page: Page<wyrd_ai::experiments::RunSummary>| -> Vec<String> {
             page.items
                 .into_iter()
@@ -1380,11 +1444,7 @@ async fn trials_are_compared_by_latest_metric_and_exact_identity() {
         ..reranker.clone()
     };
     let by_card = |card: CardRef| RunQuery {
-        cards: vec![CardFilter {
-            card,
-            role: None,
-            context: None,
-        }],
+        cards: vec![CardFilter { card }],
         ..all()
     };
     assert_eq!(
@@ -1513,7 +1573,7 @@ async fn an_old_trial_is_found_among_a_thousand_newer_ones() {
         ..RunQuery::default()
     };
     let complete = RunQuery {
-        include_pending: false,
+        statuses: vec![RunStatus::Finished],
         ..all.clone()
     };
     let best = RunSort::Metric {
@@ -1613,7 +1673,9 @@ async fn a_named_search_continues_the_version_it_began_with() {
     let deployment = Deployment::start().await;
     let experiments = tracking(&deployment);
     let cards = deployment.cards().await;
-    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
+    let complete = |record: &RunRecord| {
+        record.summary.status == RunStatus::Finished && !record.summary.metrics.is_empty()
+    };
     let scored = async |run_name: &str| {
         let run = trial(&experiments, "paging", run_name).await;
         run.log_metric(sample("auc", 0.5, 1))
@@ -1710,14 +1772,6 @@ struct RecordedRevision {
     source_repository_name: Option<String>,
     /// The `source_repository_version` column.
     source_repository_version: Option<String>,
-    /// The `expected_parameter_count` column.
-    expected_parameter_count: Option<i64>,
-    /// The `expected_metric_rows` column.
-    expected_metric_rows: Option<i64>,
-    /// The `expected_hardware_rows` column.
-    expected_hardware_rows: Option<i64>,
-    /// The `expected_association_rows` column.
-    expected_association_rows: Option<i64>,
 }
 
 /// One metric observation joined to its current Run revision.
@@ -1733,21 +1787,17 @@ struct Joined {
     step: i64,
 }
 
-/// One association as `bifrost.experiments.associations` holds it.
+/// One linked Card as `bifrost.experiments.run_cards` holds it.
 #[derive(Debug, PartialEq, serde::Deserialize)]
 struct Associated {
-    /// The `associated_card_uid` column.
-    associated_card_uid: String,
+    /// The `card_uid` column.
+    card_uid: String,
     /// The `card_kind` column.
     card_kind: String,
     /// The `card_name` column.
     card_name: String,
     /// The `card_version` column.
     card_version: String,
-    /// The `role` column.
-    role: String,
-    /// The `context` column.
-    context: Option<String>,
 }
 
 /// One hardware measurement as `bifrost.experiments.hardware` holds it.
@@ -1755,20 +1805,10 @@ struct Associated {
 struct Sampled {
     /// The `experiment_card_uid` column.
     experiment_card_uid: String,
-    /// The `producer_id` column.
-    producer_id: String,
     /// The `name` column.
     name: String,
     /// The `value` column.
     value: f64,
-    /// The `unit` column.
-    unit: String,
-    /// The `scope` column.
-    scope: String,
-    /// The `resource_key` column.
-    resource_key: Option<String>,
-    /// The `sample_interval_ms` column.
-    sample_interval_ms: Option<i64>,
 }
 
 /// One recorded fact of the revised tracking tables, read back through the
@@ -1836,12 +1876,8 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         Parameter::new("nothing", serde_json::Value::Null).expect("valid"),
     ])
     .expect("the parameters queue");
-    run.log_card(model.clone(), CardRole::Output, Some("candidate"))
-        .await
-        .expect("the Model queues");
-    run.log_card(data.clone(), CardRole::Input, Some("training"))
-        .await
-        .expect("the Data queues");
+    run.log_card(model.clone()).await.expect("the Model queues");
+    run.log_card(data.clone()).await.expect("the Data queues");
     run.log_metrics(&[
         Metric::new("val_auc", 0.8)
             .and_then(|metric| metric.with_step(1))
@@ -1853,30 +1889,17 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
     .expect("the metrics queue");
     // Hardware samples are their own facts, never metric observations.
     let sampled_at = chrono::Utc::now();
-    let measurement = |name: &str, value: f64, unit: &str, scope, resource_key: Option<&str>| {
-        HardwareMeasurement {
-            producer_id: "host-sampler".to_owned(),
-            name: name.to_owned(),
-            value,
-            observed_at: sampled_at,
-            unit: unit.to_owned(),
-            scope,
-            resource_key: resource_key.map(str::to_owned),
-            sample_interval_ms: Some(1_000),
-        }
+    let measurement = |name: &str, value: f64| HardwareMeasurement {
+        name: name.to_owned(),
+        value,
+        observed_at: sampled_at,
     };
     let mut sampled: RecordRunRequest =
         serde_json::from_value(serde_json::json!({ "idempotency_key": run_id }))
             .expect("a retry identity");
     sampled.hardware_measurements = vec![
-        measurement("cpu.utilization", 0.5, "ratio", HardwareScope::Host, None),
-        measurement(
-            "cpu.utilization",
-            0.75,
-            "ratio",
-            HardwareScope::Core,
-            Some("core-0"),
-        ),
+        measurement("cpu.utilization", 0.5),
+        measurement("cpu.utilization.core-0", 0.75),
     ];
     experiments
         .record(&run_id, &sampled)
@@ -1884,7 +1907,11 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
         .expect("the hardware samples are accepted");
     run.end(RunStatus::Finished).await.expect("the Run ends");
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.len() == 6
+            && !record.summary.metrics.is_empty()
+            && record.cards.len() == 2
+            && !record.hardware.measurements.is_empty()
     })
     .await;
     assert_eq!(
@@ -1911,9 +1938,7 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
     let revisions: Vec<RecordedRevision> = bifrost
         .sql_as(
             "SELECT experiment_card_uid, experiment_name, experiment_version, status, \
-                    source_repository_uid, source_repository_name, source_repository_version, \
-                    expected_parameter_count, expected_metric_rows, expected_hardware_rows, \
-                    expected_association_rows \
+                    source_repository_uid, source_repository_name, source_repository_version \
                FROM bifrost.experiments.runs WHERE run_id = $1 ORDER BY run_sequence DESC LIMIT 1",
             &id,
         )
@@ -1934,10 +1959,6 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
             source_repository_uid: repository.uid.as_ref().map(ToString::to_string),
             source_repository_name: Some(repository.name.to_string()),
             source_repository_version: Some(repository.version.to_string()),
-            expected_parameter_count: Some(6),
-            expected_metric_rows: Some(2),
-            expected_hardware_rows: Some(2),
-            expected_association_rows: Some(2),
         }]
     );
 
@@ -2042,51 +2063,37 @@ async fn revised_tracking_facts_read_back_through_bifrost() {
 
     let associated: Vec<Associated> = bifrost
         .sql_as(
-            "SELECT associated_card_uid, card_kind, card_name, card_version, role, context \
-               FROM bifrost.experiments.associations WHERE run_id = $1 ORDER BY card_kind",
+            "SELECT card_uid, card_kind, card_name, card_version \
+               FROM bifrost.experiments.run_cards WHERE run_id = $1 ORDER BY card_kind",
             &id,
         )
         .await
-        .expect("the associations read");
-    let exact = |card: &CardRef, role: &str, context: &str| Associated {
-        associated_card_uid: card.uid.as_ref().expect("exact").to_string(),
+        .expect("the run_cards read");
+    let exact = |card: &CardRef| Associated {
+        card_uid: card.uid.as_ref().expect("exact").to_string(),
         card_kind: card.kind.wire_name().to_owned(),
         card_name: card.name.to_string(),
         card_version: card.version.to_string(),
-        role: role.to_owned(),
-        context: Some(context.to_owned()),
     };
-    assert_eq!(
-        associated,
-        [
-            exact(&data, "input", "training"),
-            exact(&model, "output", "candidate"),
-        ]
-    );
+    assert_eq!(associated, [exact(&data), exact(&model)]);
     let hardware: Vec<Sampled> = bifrost
         .sql_as(
-            "SELECT experiment_card_uid, producer_id, name, value, unit, scope, resource_key, \
-                    sample_interval_ms \
-               FROM bifrost.experiments.hardware WHERE run_id = $1 ORDER BY scope DESC",
+            "SELECT experiment_card_uid, name, value \
+               FROM bifrost.experiments.hardware WHERE run_id = $1 ORDER BY record_ordinal",
             &id,
         )
         .await
         .expect("the hardware table reads");
-    let sample = |value: f64, scope: &str, resource_key: Option<&str>| Sampled {
+    let sample = |name: &str, value: f64| Sampled {
         experiment_card_uid: uid.clone(),
-        producer_id: "host-sampler".to_owned(),
-        name: "cpu.utilization".to_owned(),
+        name: name.to_owned(),
         value,
-        unit: "ratio".to_owned(),
-        scope: scope.to_owned(),
-        resource_key: resource_key.map(str::to_owned),
-        sample_interval_ms: Some(1_000),
     };
     assert_eq!(
         hardware,
         [
-            sample(0.5, "host", None),
-            sample(0.75, "core", Some("core-0"))
+            sample("cpu.utilization", 0.5),
+            sample("cpu.utilization.core-0", 0.75)
         ]
     );
     deployment.shutdown().await;
@@ -2183,9 +2190,9 @@ async fn relational_questions_agree_between_search_and_sql() {
     let wide = trial(&experiments, "ranking", "wide").await;
     depth(&wide, 4);
     scored(&wide, &[(0.7, 1), (0.9, 2)]);
-    wide.log_card(ranker.clone(), CardRole::Output, None)
+    wide.log_card(ranker.clone())
         .await
-        .expect("the association queues");
+        .expect("the card link queues");
     let start = StartRun::builder("ranking")
         .run_name("child")
         .parent(wide.run_id().clone())
@@ -2204,9 +2211,12 @@ async fn relational_questions_agree_between_search_and_sql() {
         ids.push(run.run_id().clone());
         run.end(RunStatus::Finished).await.expect("the Run ends");
     }
-    for id in &ids {
+    for (index, id) in ids.iter().enumerate() {
         read_until(&experiments, id, |record| {
-            record.summary.recording == Recording::Complete
+            record.summary.status == RunStatus::Finished
+                && record.summary.parameters.contains_key("depth")
+                && (index != 0 || (!record.cards.is_empty() && !record.summary.metrics.is_empty()))
+                && (index == 2 || !record.summary.metrics.is_empty())
         })
         .await;
     }
@@ -2343,7 +2353,7 @@ async fn relational_questions_agree_between_search_and_sql() {
                   depths AS (SELECT experiment_card_uid, run_id, value_int AS depth \
                                FROM bifrost.experiments.parameters WHERE name = 'depth'), \
                   cards AS (SELECT experiment_card_uid, run_id, count(*) AS associations \
-                              FROM bifrost.experiments.associations \
+                              FROM bifrost.experiments.run_cards \
                              GROUP BY experiment_card_uid, run_id) \
                  SELECT r.run_name, d.depth, m.value AS auc, \
                         coalesce(m.observations, 0) AS observations, \
@@ -2426,10 +2436,6 @@ struct ChartSample {
     observed_micros: i64,
     /// Measured value.
     value: f64,
-    /// Producer that took the sample.
-    producer_id: String,
-    /// Resource it measured.
-    resource_key: Option<String>,
     /// Accepted sequence, the second keyset key.
     run_sequence: i64,
     /// Position in the accepted batch, the third keyset key.
@@ -2492,32 +2498,21 @@ async fn bounded_searches_page_exact_latest_values() {
         middle.run_id().clone(),
         late.run_id().clone(),
     );
-    // Hardware samples of two producers with a gap between minutes 1 and 5.
-    let measurement = |producer: &str, name: &str, value: f64, minutes: i64, core: Option<&str>| {
-        HardwareMeasurement {
-            producer_id: producer.to_owned(),
-            name: name.to_owned(),
-            value,
-            observed_at: minutes_after(base, minutes),
-            unit: "ratio".to_owned(),
-            scope: if core.is_some() {
-                HardwareScope::Core
-            } else {
-                HardwareScope::Host
-            },
-            resource_key: core.map(str::to_owned),
-            sample_interval_ms: Some(60_000),
-        }
+    // Hardware samples with a gap between minutes 1 and 5.
+    let measurement = |name: &str, value: f64, minutes: i64| HardwareMeasurement {
+        name: name.to_owned(),
+        value,
+        observed_at: minutes_after(base, minutes),
     };
     let mut sampled: RecordRunRequest =
         serde_json::from_value(serde_json::json!({ "idempotency_key": early_id }))
             .expect("a retry identity");
     sampled.hardware_measurements = vec![
-        measurement("host-sampler", "cpu.utilization", 0.25, 0, None),
-        measurement("host-sampler", "cpu.utilization", 0.5, 1, None),
-        measurement("core-sampler", "cpu.utilization", 0.75, 1, Some("core-1")),
-        measurement("host-sampler", "cpu.utilization", 0.125, 5, None),
-        measurement("host-sampler", "memory.used", 0.5, 5, None),
+        measurement("cpu.utilization", 0.25, 0),
+        measurement("cpu.utilization", 0.5, 1),
+        measurement("cpu.utilization", 0.75, 1),
+        measurement("cpu.utilization", 0.125, 5),
+        measurement("memory.used", 0.5, 5),
     ];
     experiments
         .record(&early_id, &sampled)
@@ -2525,9 +2520,16 @@ async fn bounded_searches_page_exact_latest_values() {
         .expect("the hardware samples are accepted");
     early.end(RunStatus::Finished).await.expect("the Run ends");
     middle.end(RunStatus::Finished).await.expect("the Run ends");
-    let complete = |record: &RunRecord| record.summary.recording == Recording::Complete;
-    let early_record = read_until(&experiments, &early_id, complete).await;
-    let middle_record = read_until(&experiments, &middle_id, complete).await;
+    let early_record = read_until(&experiments, &early_id, |record| {
+        record.summary.status == RunStatus::Finished
+            && !record.summary.metrics.is_empty()
+            && !record.hardware.measurements.is_empty()
+    })
+    .await;
+    let middle_record = read_until(&experiments, &middle_id, |record| {
+        record.summary.status == RunStatus::Finished && !record.summary.metrics.is_empty()
+    })
+    .await;
     let late_record = read_until(&experiments, &late_id, |_| true).await;
 
     let cohort = || RunQuery {
@@ -2797,8 +2799,8 @@ async fn bounded_searches_page_exact_latest_values() {
     loop {
         let page: Vec<ChartSample> = bifrost
             .sql_as(
-                "SELECT CAST(observed_at AS BIGINT) AS observed_micros, value, producer_id, \
-                        resource_key, run_sequence, record_ordinal \
+                "SELECT CAST(observed_at AS BIGINT) AS observed_micros, value, \
+                        run_sequence, record_ordinal \
                    FROM bifrost.experiments.hardware \
                   WHERE experiment_card_uid = $1 AND run_id = $2 AND name = $3 \
                     AND CAST(observed_at AS BIGINT) >= $4 \
@@ -2828,19 +2830,9 @@ async fn bounded_searches_page_exact_latest_values() {
     assert_eq!(
         charted
             .iter()
-            .map(|sample| (
-                sample.observed_micros,
-                sample.value,
-                sample.producer_id.as_str(),
-                sample.resource_key.as_deref()
-            ))
+            .map(|sample| (sample.observed_micros, sample.value))
             .collect::<Vec<_>>(),
-        [
-            (at(0), 0.25, "host-sampler", None),
-            (at(1), 0.5, "host-sampler", None),
-            (at(1), 0.75, "core-sampler", Some("core-1")),
-            (at(5), 0.125, "host-sampler", None),
-        ]
+        [(at(0), 0.25), (at(1), 0.5), (at(1), 0.75), (at(5), 0.125),]
     );
     assert_eq!(
         early_record.hardware.measurements,
@@ -2898,7 +2890,9 @@ async fn quoted_values_stay_data_and_tenants_stay_apart() {
     let decoy_id = record("decoy", "decoy", injected).await;
     for run_id in [&plain_id, &decoy_id] {
         read_until(&experiments, run_id, |record| {
-            record.summary.recording == Recording::Complete
+            record.summary.status == RunStatus::Finished
+                && record.summary.parameters.contains_key("note")
+                && !record.summary.metrics.is_empty()
         })
         .await;
     }
@@ -2981,7 +2975,7 @@ async fn quoted_values_stay_data_and_tenants_stay_apart() {
     let own_id = own.run_id().clone();
     own.end(RunStatus::Finished).await.expect("the Run ends");
     read_until(&foreign, &own_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished && !record.summary.metrics.is_empty()
     })
     .await;
     assert_eq!(found(&foreign, labelled("obrien")).await, named(&["plain"]));
@@ -3132,27 +3126,37 @@ async fn table_outputs_append_to_one_destination_per_experiment_output() {
     let first_id = first.run_id().clone();
     first.end(RunStatus::Finished).await.expect("the Run ends");
 
-    let record = read_until(&experiments, &first_id, |record| {
-        record
-            .table_outputs
-            .iter()
-            .all(|output| output.expected_rows.is_some())
-            && record.table_outputs.len() == 2
+    let _record = read_until(&experiments, &first_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
-    let mut discovered = record.table_outputs.clone();
-    discovered.sort_by(|left, right| left.name.cmp(&right.name));
+    let artifacts = artifacts_until(&experiments, &first_id, |items| items.len() == 2).await;
+    let mut discovered: Vec<(String, String, String)> = artifacts
+        .into_iter()
+        .filter_map(|artifact| match artifact {
+            RunArtifact::Table {
+                path,
+                table_uid,
+                table_name,
+                ..
+            } => Some((path, table_uid, table_name)),
+            RunArtifact::File { .. } => None,
+        })
+        .collect();
+    discovered.sort();
     assert_eq!(
         discovered,
         [
-            RunTableOutput {
-                expected_rows: Some(3),
-                ..output.clone()
-            },
-            RunTableOutput {
-                expected_rows: Some(0),
-                ..empty.clone()
-            },
+            (
+                output.name.clone(),
+                output.table_uid.clone(),
+                output.table_name.clone()
+            ),
+            (
+                empty.name.clone(),
+                empty.table_uid.clone(),
+                empty.table_name.clone()
+            ),
         ]
     );
 
@@ -3303,6 +3307,7 @@ async fn table_outputs_append_to_one_destination_per_experiment_output() {
                 status: None,
                 filter: None,
                 include_prerelease: false,
+                order: None,
                 limit: None,
                 cursor: None,
             })
@@ -3499,26 +3504,20 @@ async fn incompatible_table_outputs_are_refused_without_forks() {
             .collect::<Vec<_>>(),
         ["a", "b", "f"]
     );
-    let record = read_until(&experiments, &first_id, |record| {
-        record
-            .table_outputs
-            .iter()
-            .all(|output| output.expected_rows.is_some())
+    let _record = read_until(&experiments, &first_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
-    let mut totals: Vec<(String, Option<i64>)> = record
-        .table_outputs
+    let artifacts = artifacts_until(&experiments, &first_id, |items| items.len() == 2).await;
+    let mut names: Vec<String> = artifacts
         .into_iter()
-        .map(|output| (output.name, output.expected_rows))
+        .filter_map(|artifact| match artifact {
+            RunArtifact::Table { path, .. } => Some(path),
+            RunArtifact::File { .. } => None,
+        })
         .collect();
-    totals.sort();
-    assert_eq!(
-        totals,
-        [
-            ("calibration".to_owned(), Some(1)),
-            ("predictions".to_owned(), Some(2)),
-        ]
-    );
+    names.sort();
+    assert_eq!(names, ["calibration", "predictions"]);
     deployment.shutdown().await;
 }
 
@@ -3594,16 +3593,29 @@ async fn a_resumed_run_appends_to_its_custom_layout_output() {
         .await
         .expect("the Run ends");
 
-    let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+    let _record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
+    let artifacts = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await;
     assert_eq!(
-        record.table_outputs,
-        [RunTableOutput {
-            expected_rows: Some(2),
-            ..output.clone()
-        }]
+        artifacts
+            .iter()
+            .filter_map(|artifact| match artifact {
+                RunArtifact::Table {
+                    path,
+                    table_uid,
+                    table_name,
+                    ..
+                } => Some((path.as_str(), table_uid.as_str(), table_name.as_str())),
+                RunArtifact::File { .. } => None,
+            })
+            .collect::<Vec<_>>(),
+        [(
+            output.name.as_str(),
+            output.table_uid.as_str(),
+            output.table_name.as_str()
+        )]
     );
     let rows = output_rows(&bifrost, &output.table_name, &run_id).await;
     assert_eq!(
@@ -3652,6 +3664,7 @@ fn artifacts() -> ListCardsRequest {
         status: None,
         filter: None,
         include_prerelease: false,
+        order: None,
         limit: Some(200),
         cursor: None,
     }
@@ -3683,7 +3696,7 @@ async fn inventory(
     experiments: &Experiments,
     run_id: &RunId,
     history: bool,
-) -> Vec<(String, CardRef, bool)> {
+) -> Vec<(String, String, bool)> {
     let query = RunArtifactsQuery {
         history,
         limit: Some(200),
@@ -3695,7 +3708,15 @@ async fn inventory(
         .expect("the inventory reads")
         .items
         .into_iter()
-        .map(|artifact| (artifact.path, artifact.card, artifact.current))
+        .filter_map(|artifact| match artifact {
+            RunArtifact::File {
+                path,
+                storage_path,
+                current,
+                ..
+            } => Some((path, storage_path, current)),
+            RunArtifact::Table { .. } => None,
+        })
         .collect()
 }
 
@@ -3718,19 +3739,19 @@ async fn a_trial_publishes_outputs_and_links_cards() {
     let run_id = run.run_id().clone();
 
     let linked = run
-        .log_data(training.clone(), CardRole::Input, Some("training"))
+        .log_data(training.clone())
         .await
         .expect("the Data links");
     assert_eq!(linked, training);
     run.log_metric(sample("auc", 0.91, 1))
         .expect("a metric queues right after the link");
     let wrong = run
-        .log_data(classifier.clone(), CardRole::Input, None)
+        .log_data(classifier.clone())
         .await
         .expect_err("log_data links only a Data Card");
     assert_eq!(wrong.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
     let output = run
-        .log_card(classifier.clone(), CardRole::Output, Some("candidate"))
+        .log_card(classifier.clone())
         .await
         .expect("the Model links");
     assert_eq!(output, classifier);
@@ -3882,59 +3903,53 @@ async fn a_trial_publishes_outputs_and_links_cards() {
 
     run.end(RunStatus::Finished).await.expect("the Run ends");
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished && record.cards.len() == 2
     })
     .await;
-    let linked: Vec<(CardRef, CardRole, Option<String>)> = record
+    let linked: Vec<CardRef> = record
         .cards
         .iter()
-        .filter(|association| association.card.kind != CardKind::Artifact)
-        .map(|association| {
-            (
-                association.card.clone(),
-                association.role,
-                association.context.clone(),
-            )
-        })
+        .map(|association| association.card.clone())
         .collect();
-    assert!(linked.contains(&(
-        training.clone(),
-        CardRole::Input,
-        Some("training".to_owned())
-    )));
-    assert!(linked.contains(&(
-        classifier.clone(),
-        CardRole::Output,
-        Some("candidate".to_owned())
-    )));
+    assert!(linked.contains(&training));
+    assert!(linked.contains(&classifier));
 
     let current = inventory(&experiments, &run_id, false).await;
-    let current: Vec<(String, CardRef)> = current
-        .into_iter()
-        .map(|(path, card, is_current)| {
-            assert!(is_current);
-            (path, card)
-        })
-        .collect();
-    for expected in [
+    let uid_of = |card: &CardRef| card.uid.as_ref().expect("uid").to_string();
+    for (expected_path, expected_card) in [
         ("plots/roc.png", &replotted),
         ("plots/roc.jpg", &changed),
         ("plots/pr.jpeg", &pr_curve),
         ("notes/summary.txt", &text),
         ("metrics/final.json", &json),
         ("report.csv", &file),
-        ("outputs/reports", &tree),
+        ("outputs/reports/a.txt", &tree),
+        ("outputs/reports/by-step/b.txt", &tree),
         ("attached/report.csv", &file),
     ] {
+        let uid = uid_of(expected_card);
         assert!(
-            current.contains(&(expected.0.to_owned(), expected.1.clone())),
-            "{} is current: {current:?}",
-            expected.0
+            current.iter().any(|(path, storage_path, is_current)| {
+                path == expected_path && storage_path.contains(&uid) && *is_current
+            }),
+            "{expected_path} ({uid}) is current: {current:?}"
         );
     }
     let history = inventory(&experiments, &run_id, true).await;
-    assert!(history.contains(&("plots/roc.png".to_owned(), plot.clone(), false)));
-    assert!(history.contains(&("plots/roc.png".to_owned(), replotted.clone(), true)));
+    let plot_uid = uid_of(&plot);
+    let replotted_uid = uid_of(&replotted);
+    assert!(
+        history.iter().any(|(path, storage_path, is_current)| {
+            path == "plots/roc.png" && storage_path.contains(&plot_uid) && !*is_current
+        }),
+        "earlier plot snapshot in history: {history:?}"
+    );
+    assert!(
+        history.iter().any(|(path, storage_path, is_current)| {
+            path == "plots/roc.png" && storage_path.contains(&replotted_uid) && *is_current
+        }),
+        "current plot snapshot in history: {history:?}"
+    );
 
     // One call of several batches appends them in order to one output, and
     // the same rows split at other batch boundaries read back the same.
@@ -3972,16 +3987,17 @@ async fn a_trial_publishes_outputs_and_links_cards() {
         .end(RunStatus::Finished)
         .await
         .expect("the Run ends");
-    let record = read_until(&experiments, &chunked_id, |record| {
-        record.summary.recording == Recording::Complete
+    let _record = read_until(&experiments, &chunked_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
-    let totals: Vec<(&str, Option<i64>)> = record
-        .table_outputs
-        .iter()
-        .map(|output| (output.name.as_str(), output.expected_rows))
-        .collect();
-    assert_eq!(totals, vec![("chunks", Some(6))]);
+    let chunked_artifacts =
+        artifacts_until(&experiments, &chunked_id, |items| !items.is_empty()).await;
+    assert!(chunked_artifacts.iter().any(|artifact| matches!(
+        artifact,
+        RunArtifact::Table { path, table_uid, .. }
+            if path == "chunks" && table_uid == &whole.table_uid
+    )));
     let labels: Vec<String> = output_rows(&bifrost, &whole.table_name, &chunked_id)
         .await
         .into_iter()
@@ -4132,9 +4148,7 @@ async fn a_published_output_survives_a_refused_association() {
         uid: None,
         ..data(&cards, "declared-data").await
     };
-    run.log_card(missing, CardRole::Input, None)
-        .await
-        .expect("the association queues");
+    run.log_card(missing).await.expect("the card link queues");
     let summary = run
         .log_text("written before the refusal", "notes/summary.txt")
         .await
@@ -4162,37 +4176,30 @@ async fn a_published_output_survives_a_refused_association() {
         versions(&cards, &summary).await,
         vec![summary.version.to_string()]
     );
-    let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+    let _record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
-    let artifacts: Vec<&CardRef> = record
-        .cards
-        .iter()
-        .filter(|association| association.card.kind == CardKind::Artifact)
-        .map(|association| &association.card)
-        .collect();
-    assert_eq!(artifacts, vec![&summary]);
+    let outputs = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await;
+    let summary_uid = summary.uid.as_ref().expect("uid").to_string();
+    assert!(
+        outputs.iter().any(|artifact| matches!(
+            artifact,
+            RunArtifact::File { path, storage_path, current: true, .. }
+                if path == "notes/summary.txt" && storage_path.contains(&summary_uid)
+        )),
+        "expected summary artifact in {outputs:?}"
+    );
 }
 
 /// One hardware sample row the producing client recorded, as the shared
 /// Bifrost query API reads it back.
 #[derive(Debug, serde::Deserialize)]
 struct HardwareRow {
-    /// The `producer_id` column.
-    producer_id: String,
     /// The `name` column.
     name: String,
     /// The `value` column.
     value: f64,
-    /// The `unit` column.
-    unit: String,
-    /// The `scope` column.
-    scope: String,
-    /// The `resource_key` column.
-    resource_key: Option<String>,
-    /// The `sample_interval_ms` column.
-    sample_interval_ms: Option<i64>,
 }
 
 /// A trial that records hardware samples its own host and process while it
@@ -4242,13 +4249,13 @@ async fn a_trial_samples_its_hardware() {
         .await
         .expect("the Run ends");
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished && !record.hardware.measurements.is_empty()
     })
     .await;
     assert!(record.hardware.enabled, "{:?}", record.hardware);
-    for name in [
+    for prefix in [
         "cpu.cpu_percent_utilization",
-        "cpu.cpu_percent_per_core",
+        "cpu.cpu_percent_per_core.",
         "memory.total_memory",
         "memory.used_percent_memory",
         "network.bytes_recv",
@@ -4262,8 +4269,8 @@ async fn a_trial_samples_its_hardware() {
                 .hardware
                 .measurements
                 .iter()
-                .any(|recorded| recorded == name),
-            "{name} in {:?}",
+                .any(|recorded| recorded.starts_with(prefix)),
+            "{prefix} in {:?}",
             record.hardware
         );
     }
@@ -4273,75 +4280,36 @@ async fn a_trial_samples_its_hardware() {
         .expect("Bifrost connects");
     let rows: Vec<HardwareRow> = bifrost
         .sql_as(
-            "SELECT producer_id, name, value, unit, scope, resource_key, sample_interval_ms \
+            "SELECT name, value \
                FROM bifrost.experiments.hardware WHERE run_id = $1 \
               ORDER BY observed_at, record_ordinal",
             &[QueryParam::String(run_id.to_string())],
         )
         .await
         .expect("the hardware samples read");
-    let producer = &rows.first().expect("samples were recorded").producer_id;
-    assert!(rows.iter().all(|row| &row.producer_id == producer));
-    let named =
-        |name: &str| -> Vec<&HardwareRow> { rows.iter().filter(|row| row.name == name).collect() };
-    let host = |name: &str, unit: &str, interval: bool| {
-        let first = named(name)
-            .into_iter()
-            .find(|row| row.scope == "host")
-            .unwrap_or_else(|| panic!("{name} is sampled for the host"));
-        assert_eq!(
-            (first.unit.as_str(), first.resource_key.is_some()),
-            (unit, false),
-            "{name}"
-        );
-        assert_eq!(
-            first.sample_interval_ms.is_some_and(|ms| ms > 0),
-            interval,
-            "{name}"
-        );
-        first.value
+    assert!(!rows.is_empty(), "hardware samples were recorded");
+    let exact = |name: &str| -> f64 {
+        rows.iter()
+            .find(|row| row.name == name)
+            .unwrap_or_else(|| panic!("{name} is sampled"))
+            .value
     };
-    assert!((0.0..=100.0).contains(&host("cpu.cpu_percent_utilization", "percent", true)));
-    assert!(host("memory.total_memory", "bytes", false) > 0.0);
-    host("memory.used_memory", "bytes", false);
-    host("memory.free_memory", "bytes", false);
-    host("memory.available_memory", "bytes", false);
-    assert!((0.0..=100.0).contains(&host("memory.used_percent_memory", "percent", false)));
-    assert!(host("network.bytes_recv", "bytes", true) >= 0.0);
-    assert!(host("network.bytes_sent", "bytes", true) >= 0.0);
-    for row in named("network.bytes_recv")
-        .into_iter()
-        .chain(named("network.bytes_sent"))
-        .filter(|row| row.scope != "host")
-    {
-        assert_eq!(row.scope, "interface");
-        assert!(row.resource_key.is_some() && row.sample_interval_ms.is_some_and(|ms| ms > 0));
-    }
-    let cores = named("cpu.cpu_percent_per_core");
-    assert!(!cores.is_empty());
-    assert!(cores.iter().all(|core| core.scope == "core"
-        && core.unit == "percent"
-        && core.resource_key.is_some()
-        && core.sample_interval_ms.is_some_and(|ms| ms > 0)));
-    let process = |name: &str, interval: bool| {
-        let first = named(name)
-            .first()
-            .copied()
-            .unwrap_or_else(|| panic!("{name} is sampled"));
-        assert_eq!(
-            (
-                first.unit.as_str(),
-                first.scope.as_str(),
-                first.sample_interval_ms.is_some()
-            ),
-            ("bytes", "process", interval),
-            "{name}"
-        );
-        first.value
-    };
-    assert!(process("process.resident_memory", false) > 0.0);
-    assert!(process("process.disk_read_bytes", true) >= 0.0);
-    assert!(process("process.disk_written_bytes", true) >= 0.0);
+    assert!((0.0..=100.0).contains(&exact("cpu.cpu_percent_utilization")));
+    assert!(exact("memory.total_memory") > 0.0);
+    exact("memory.used_memory");
+    exact("memory.free_memory");
+    exact("memory.available_memory");
+    assert!((0.0..=100.0).contains(&exact("memory.used_percent_memory")));
+    assert!(exact("network.bytes_recv") >= 0.0);
+    assert!(exact("network.bytes_sent") >= 0.0);
+    assert!(
+        rows.iter()
+            .any(|row| row.name.starts_with("cpu.cpu_percent_per_core.")),
+        "per-core CPU measurements are qualified by core name"
+    );
+    assert!(exact("process.resident_memory") > 0.0);
+    assert!(exact("process.disk_read_bytes") >= 0.0);
+    assert!(exact("process.disk_written_bytes") >= 0.0);
     let metrics: Vec<RecordedMetricName> = bifrost
         .sql_as(
             "SELECT DISTINCT name FROM bifrost.experiments.metrics WHERE run_id = $1",
@@ -4360,7 +4328,7 @@ async fn a_trial_samples_its_hardware() {
     let plain_id = plain.run_id().clone();
     plain.end(RunStatus::Finished).await.expect("the Run ends");
     let plain = read_until(&experiments, &plain_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
     })
     .await;
     assert!(!plain.hardware.enabled);
@@ -4404,7 +4372,7 @@ async fn a_full_queue_at_end_records_the_final_sample_as_a_limitation() {
     run.end(RunStatus::Finished).await.expect("the Run ends");
 
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished && !record.hardware.limitations.is_empty()
     })
     .await;
     assert!(record.hardware.enabled, "{:?}", record.hardware);
@@ -4551,28 +4519,20 @@ async fn portable_rows_record_a_typed_table() {
     }
     run.end(RunStatus::Finished).await.expect("the Run ends");
 
-    let record = read_until(&experiments, &run_id, |record| {
-        record.table_outputs.len() == 3
-            && record
-                .table_outputs
-                .iter()
-                .all(|output| output.expected_rows.is_some())
+    let _record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await;
-    let mut expected: Vec<(String, Option<i64>)> = record
-        .table_outputs
-        .iter()
-        .map(|output| (output.name.clone(), output.expected_rows))
+    let artifacts = artifacts_until(&experiments, &run_id, |items| items.len() == 3).await;
+    let mut table_names: Vec<String> = artifacts
+        .into_iter()
+        .filter_map(|artifact| match artifact {
+            RunArtifact::Table { path, .. } => Some(path),
+            RunArtifact::File { .. } => None,
+        })
         .collect();
-    expected.sort();
-    assert_eq!(
-        expected,
-        [
-            ("empty".to_owned(), Some(0)),
-            ("held".to_owned(), Some(1)),
-            ("scores".to_owned(), Some(3)),
-        ]
-    );
+    table_names.sort();
+    assert_eq!(table_names, ["empty", "held", "scores"]);
     assert_ne!(held.table_name, empty.table_name);
     let read: Vec<PortableRow> = bifrost
         .sql_as(
@@ -4646,9 +4606,10 @@ async fn a_recorded_artifact_downloads_current_and_earlier_bytes() {
         .expect("the directory publishes");
     run.end(RunStatus::Finished).await.expect("the Run ends");
     let before = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
     })
     .await;
+    let _ = artifacts_until(&experiments, &run_id, |items| items.len() >= 3).await;
 
     let work = tempfile::tempdir().expect("a directory is created");
     let current = work.path().join("current");
@@ -4739,5 +4700,407 @@ async fn a_recorded_artifact_downloads_current_and_earlier_bytes() {
 
     let after = experiments.get_run(&run_id).await.expect("the Run reads");
     assert_eq!(after.cards, before.cards, "downloading records nothing");
+    deployment.shutdown().await;
+}
+
+/// Forwarding responder that records every `(method, path_and_query)` sent
+/// through a loopback proxy to the real `WyrdTestServer`.
+struct RequestCaptureProxy {
+    /// Upstream server base URL without trailing slash.
+    upstream: String,
+    /// Shared HTTP client for forwarding.
+    client: reqwest::Client,
+    /// Handle to the test's multi-threaded Tokio runtime.
+    runtime: tokio::runtime::Handle,
+    /// Captured `(method, path_and_query)` tuples in arrival order.
+    requests: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+impl wiremock::Respond for RequestCaptureProxy {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let method = request.method.to_string();
+        let path_and_query = request.url.query().map_or_else(
+            || request.url.path().to_owned(),
+            |query| format!("{}?{query}", request.url.path()),
+        );
+        self.requests
+            .lock()
+            .expect("request log")
+            .push((method.clone(), path_and_query.clone()));
+        let url = format!("{}{}", self.upstream, path_and_query);
+        let req_method = reqwest::Method::from_bytes(method.as_bytes()).expect("valid method");
+        let mut builder = self
+            .client
+            .request(req_method, url)
+            .body(request.body.clone());
+        for (name, value) in &request.headers {
+            let name_str = name.as_str();
+            if !name_str.eq_ignore_ascii_case("host")
+                && !name_str.eq_ignore_ascii_case("content-length")
+                && let Ok(val) = value.to_str()
+            {
+                builder = builder.header(name_str, val);
+            }
+        }
+        let runtime = self.runtime.clone();
+        let (status, headers, bytes) = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                let answered = builder.send().await.expect("proxy forwards request");
+                let status = answered.status().as_u16();
+                let headers = answered.headers().clone();
+                let bytes = answered.bytes().await.expect("proxy reads response");
+                (status, headers, bytes)
+            })
+        })
+        .join()
+        .expect("proxy forwarding thread joins");
+        let mut response = wiremock::ResponseTemplate::new(status).set_body_bytes(bytes.to_vec());
+        for (name, value) in &headers {
+            let name_str = name.as_str();
+            if !name_str.eq_ignore_ascii_case("transfer-encoding")
+                && !name_str.eq_ignore_ascii_case("connection")
+                && !name_str.eq_ignore_ascii_case("content-length")
+                && let Ok(val) = value.to_str()
+            {
+                response = response.insert_header(name_str, val);
+            }
+        }
+        response
+    }
+}
+
+/// Through the public Rust SDK with HTTP request capture:
+/// - Repeating an unchanged typed parameter is a local no-op (no extra
+///   `/records` or server lookup request).
+/// - A changed parameter value fails locally with
+///   `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` before enqueueing and is never
+///   sent.
+/// - A conflicting plural `log_parameters` call fails atomically without
+///   partially updating the cache or queue.
+/// - Repeating an unchanged file upload on the same Run and after sequential
+///   resume reuses the remembered/restored reference without re-uploading;
+///   changed content publishes a new snapshot.
+/// - After sequential resume with visible readback, identical parameter
+///   repeats succeed and changed values fail locally with no per-log server
+///   lookup.
+///
+/// # Panics
+/// Panics when a refused write is sent, an unchanged repeat triggers an
+/// upload/record, or a resumed handle fails to restore its caches.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn sdk_parameter_cache_and_upload_dedup_avoid_redundant_requests() {
+    let deployment = Deployment::start().await;
+    let upstream = deployment
+        .server()
+        .base_url()
+        .expect("bound HTTP URL")
+        .trim_end_matches('/')
+        .to_owned();
+    let captured: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let proxy = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(RequestCaptureProxy {
+            upstream,
+            client: reqwest::Client::new(),
+            runtime: tokio::runtime::Handle::current(),
+            requests: Arc::clone(&captured),
+        })
+        .mount(&proxy)
+        .await;
+
+    let key = deployment.key("sdk-cache-admin", &["admin"]).await;
+    let proxied_client = wyrd_ai::WyrdClient::with_config(wyrd_ai::config::ClientConfig {
+        grpc: wyrd_ai::transport::GrpcConfig {
+            endpoint: deployment.server().grpc_url().expect("bound gRPC URL"),
+            ..wyrd_ai::transport::GrpcConfig::default()
+        },
+        http: wyrd_ai::transport::HttpConfig {
+            base_url: proxy.uri(),
+            ..wyrd_ai::transport::HttpConfig::default()
+        },
+        credential: Some(key.into()),
+        ..wyrd_ai::config::ClientConfig::default()
+    })
+    .expect("proxied client configures");
+    let experiments = Experiments::connect_with(&proxied_client)
+        .await
+        .expect("experiments connects");
+    let direct = tracking(&deployment);
+    let cards = deployment.cards().await;
+
+    let run = trial(&experiments, "cache_and_dedup", "trial-1").await;
+    let run_id = run.run_id().clone();
+
+    // 1. Record typed parameter and file, wait until both are visible.
+    run.log_parameter(Parameter::new("lr", 0.01_f64).expect("valid"))
+        .expect("first parameter queues");
+    let v1 = run
+        .log_text("v1 content", "notes/dedup.txt")
+        .await
+        .expect("first upload publishes");
+    let _ = read_until(&direct, &run_id, |record| {
+        record.summary.parameters.get("lr") == Some(&ParameterValue::Float(0.01))
+    })
+    .await;
+    let _ = artifacts_until(&direct, &run_id, |items| !items.is_empty()).await;
+
+    // 2. Clear request log; unchanged parameter repeat, changed parameter
+    // conflict, plural atomicity conflict, and unchanged file repeat must
+    // trigger ZERO HTTP requests.
+    captured.lock().expect("request log").clear();
+    run.log_parameter(Parameter::new("lr", 0.01_f64).expect("valid"))
+        .expect("identical parameter repeat is a local no-op");
+    let err = run
+        .log_parameter(Parameter::new("lr", 0.02_f64).expect("valid"))
+        .expect_err("changed parameter fails locally before enqueue");
+    assert_eq!(err.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+    let plural_err = run
+        .log_parameters(&[
+            Parameter::new("batch_size", 32_i64).expect("valid"),
+            Parameter::new("lr", 0.03_f64).expect("valid"),
+        ])
+        .expect_err("conflicting plural call fails atomically");
+    assert_eq!(plural_err.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+    let v1_repeat = run
+        .log_text("v1 content", "notes/dedup.txt")
+        .await
+        .expect("unchanged file reuses remembered reference");
+    assert_eq!(v1_repeat, v1);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let sent_during_noops = captured.lock().expect("request log").clone();
+    assert!(
+        sent_during_noops.is_empty(),
+        "no HTTP requests should be sent for unchanged repeats or local conflicts: {sent_during_noops:?}"
+    );
+
+    // Because the plural call was atomic, "batch_size" was never cached.
+    run.log_parameter(Parameter::new("batch_size", 64_i64).expect("valid"))
+        .expect("batch_size was not cached by the rejected plural call");
+    let _ = read_until(&direct, &run_id, |record| {
+        record.summary.parameters.get("batch_size") == Some(&ParameterValue::Int(64))
+    })
+    .await;
+    drop(run);
+
+    // 3. Sequential resume seeds both parameter and upload caches from visible
+    // reads; afterwards, parameter checks and unchanged upload perform no
+    // per-log lookup or re-upload.
+    let resumed = experiments
+        .resume_run(&run_id, ResumeRun::default())
+        .await
+        .expect("sequential resume succeeds");
+    captured.lock().expect("request log").clear();
+    resumed
+        .log_parameter(Parameter::new("lr", 0.01_f64).expect("valid"))
+        .expect("identical repeat succeeds after resume");
+    let resumed_conflict = resumed
+        .log_parameter(Parameter::new("lr", 0.99_f64).expect("valid"))
+        .expect_err("changed parameter fails locally after resume");
+    assert_eq!(
+        resumed_conflict.code(),
+        "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+    );
+    let v1_resumed = resumed
+        .log_text("v1 content", "notes/dedup.txt")
+        .await
+        .expect("unchanged upload after resume reuses restored reference");
+    assert_eq!(v1_resumed, v1);
+    assert_eq!(
+        versions(&cards, &v1).await.len(),
+        1,
+        "unchanged upload published no extra version"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let sent_after_resume = captured.lock().expect("request log").clone();
+    assert!(
+        sent_after_resume.is_empty(),
+        "no per-log server lookup or re-upload after resume: {sent_after_resume:?}"
+    );
+
+    // 4. Changed content publishes a new snapshot.
+    let v2 = resumed
+        .log_text("v2 content", "notes/dedup.txt")
+        .await
+        .expect("changed content publishes a new snapshot");
+    assert_ne!(v2, v1);
+    resumed
+        .end(RunStatus::Finished)
+        .await
+        .expect("healthy close drains and finishes");
+    let _ = read_until(&direct, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
+    })
+    .await;
+    let v2_uid = v2.uid.as_ref().expect("uid").to_string();
+    let _ = artifacts_until(&direct, &run_id, |items| {
+        items.iter().any(|artifact| {
+            matches!(
+                artifact,
+                RunArtifact::File { path, storage_path, current: true, .. }
+                    if path == "notes/dedup.txt" && storage_path.contains(&v2_uid)
+            )
+        })
+    })
+    .await;
+    let work = tempfile::tempdir().expect("tempdir");
+    direct
+        .download_artifact(&run_id, "notes/dedup.txt", work.path(), None)
+        .await
+        .expect("current snapshot downloads");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("dedup.txt")).expect("reads"),
+        "v2 content"
+    );
+    deployment.shutdown().await;
+}
+
+/// Attaching two prepublished snapshots at one path in reverse publication
+/// order in a single batch makes the last attachment current, and history
+/// pagination preserves both using `(run_sequence, record_ordinal)`.
+///
+/// # Panics
+/// Panics when current selection, history pagination, or downloaded bytes
+/// disagree with `(run_sequence, record_ordinal)` ordering.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the repository-managed Postgres journey lifecycle"]
+async fn reverse_order_prepublished_snapshots_preserve_ordinal_history() {
+    let deployment = Deployment::start().await;
+    let experiments = tracking(&deployment);
+
+    // Pre-publish two snapshots in order: older first, newer second.
+    let prep = trial(&experiments, "ordinal_history", "prep").await;
+    let prep_id = prep.run_id().clone();
+    let older = prep
+        .log_text("older-bytes", "seed/older.txt")
+        .await
+        .expect("older publishes");
+    let newer = prep
+        .log_text("newer-bytes", "seed/newer.txt")
+        .await
+        .expect("newer publishes");
+    prep.end(RunStatus::Finished).await.expect("prep ends");
+    let prep_artifacts = artifacts_until(&experiments, &prep_id, |items| items.len() == 2).await;
+    let storage_for = |logical: &str| -> String {
+        prep_artifacts
+            .iter()
+            .find_map(|artifact| match artifact {
+                RunArtifact::File {
+                    path, storage_path, ..
+                } if path == logical => Some(storage_path.clone()),
+                _ => None,
+            })
+            .expect("prepublished storage_path")
+    };
+    let older_storage = storage_for("seed/older.txt");
+    let newer_storage = storage_for("seed/newer.txt");
+
+    // Attach [newer, older] (reverse publication order) at one logical path
+    // in a single batch so both share run_sequence and differ by record_ordinal.
+    let run = trial(&experiments, "ordinal_history", "reverse-batch").await;
+    let run_id = run.run_id().clone();
+    let batch: RecordRunRequest = serde_json::from_value(serde_json::json!({
+        "idempotency_key": uuid::Uuid::now_v7(),
+        "artifacts": [
+            {
+                "kind": "file",
+                "path": "plots/curve.txt",
+                "storage_path": newer_storage,
+            },
+            {
+                "kind": "file",
+                "path": "plots/curve.txt",
+                "storage_path": older_storage,
+            },
+        ],
+    }))
+    .expect("valid reverse-order batch");
+    experiments
+        .record(&run_id, &batch)
+        .await
+        .expect("batch records");
+    run.end(RunStatus::Finished).await.expect("run ends");
+    let _ = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
+    })
+    .await;
+
+    // Current view selects the last attachment (older).
+    let current = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await;
+    assert_eq!(current.len(), 1, "one current artifact: {current:?}");
+    assert!(
+        matches!(
+            &current[0],
+            RunArtifact::File { path, storage_path, current: true, .. }
+                if path == "plots/curve.txt" && storage_path == &older_storage
+        ),
+        "last attachment in batch must be current: {current:?}"
+    );
+
+    // History pagination with limit=1 preserves both in (run_sequence, record_ordinal) order.
+    let mut history = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = experiments
+            .list_artifacts(
+                &run_id,
+                &RunArtifactsQuery {
+                    history: true,
+                    limit: Some(1),
+                    cursor,
+                    ..RunArtifactsQuery::default()
+                },
+            )
+            .await
+            .expect("history page reads");
+        assert!(page.items.len() <= 1);
+        history.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    let observed: Vec<(&str, bool)> = history
+        .iter()
+        .filter_map(|artifact| match artifact {
+            RunArtifact::File {
+                storage_path,
+                current,
+                ..
+            } => Some((storage_path.as_str(), *current)),
+            RunArtifact::Table { .. } => None,
+        })
+        .collect();
+    assert_eq!(
+        observed,
+        [
+            (newer_storage.as_str(), false),
+            (older_storage.as_str(), true),
+        ],
+        "history pagination preserves both snapshots by (run_sequence, record_ordinal): {history:?}"
+    );
+
+    // Downloading current resolves to older-bytes; selecting newer resolves to newer-bytes.
+    let work = tempfile::tempdir().expect("tempdir");
+    let current_dir = work.path().join("current");
+    experiments
+        .download_artifact(&run_id, "plots/curve.txt", &current_dir, None)
+        .await
+        .expect("current downloads");
+    assert_eq!(
+        std::fs::read_to_string(current_dir.join("older.txt")).expect("reads"),
+        "older-bytes"
+    );
+    let earlier_dir = work.path().join("earlier");
+    experiments
+        .download_artifact(&run_id, "plots/curve.txt", &earlier_dir, Some(&newer))
+        .await
+        .expect("explicit newer downloads");
+    assert_eq!(
+        std::fs::read_to_string(earlier_dir.join("newer.txt")).expect("reads"),
+        "newer-bytes"
+    );
+    let _ = older;
     deployment.shutdown().await;
 }

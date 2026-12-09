@@ -231,12 +231,9 @@ mod pg_tests {
             ],
             "hardware": {"enabled": true, "measurements": ["cpu_percent"]},
             "hardware_measurements": [{
-                "producer_id": "mcp-host",
                 "name": "cpu_percent",
                 "value": 41.5,
                 "observed_at": "2026-11-20T00:01:00Z",
-                "unit": "percent",
-                "scope": "host",
             }],
         });
         structured(
@@ -268,20 +265,30 @@ mod pg_tests {
             "{closed}"
         );
 
-        // The viewer reads the finished Run once its recording is complete.
+        // The viewer reads the finished Run once its final status and records are visible.
         let deadline = tokio::time::Instant::now() + VISIBLE;
         let record = loop {
-            let record = structured(
-                viewer
-                    .call_tool(call("experiments.get_run", &json!({"run_id": run_id}))?)
-                    .await?,
-            )?;
-            if record["recording"] == "complete" {
-                break record;
+            let response = viewer
+                .call_tool(call("experiments.get_run", &json!({"run_id": run_id}))?)
+                .await;
+            if let Ok(result) = response
+                && let Ok(record) = structured(result)
+            {
+                let auc_step = record["metrics"]
+                    .as_array()
+                    .and_then(|metrics| metrics.iter().find(|m| m["name"] == "auc"))
+                    .and_then(|m| m["step"].as_i64());
+                if record["status"] == "finished"
+                    && record["parameters"]["max_depth"]["value"] == 8
+                    && record["hardware"]["enabled"] == true
+                    && auc_step == Some(3)
+                {
+                    break record;
+                }
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the Run never read back complete: {record}"
+                "the Run never read back finished with all records"
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
@@ -347,7 +354,6 @@ mod pg_tests {
             record["hardware"],
             json!({"enabled": true, "measurements": ["cpu_percent"]})
         );
-        assert_eq!(record["table_outputs"], json!([]));
         let reader = server
             .bootstrap_service("mcp-tracking-reader", &["viewer"])
             .await?;
@@ -374,7 +380,6 @@ mod pg_tests {
                     &json!({
                         "experiment": "ranking",
                         "statuses": ["finished"],
-                        "include_pending": false,
                         "metrics": [{"name": "auc", "op": "gt", "value": 0.5}],
                     }),
                 )?)
@@ -439,17 +444,19 @@ mod pg_tests {
         );
 
         // A weaker finished trial and a stronger one still running: ranked
-        // by their latest score, only complete recordings page when pending
-        // ones are excluded, one Run a page.
+        // by their latest score, only finished trials page when filtered to
+        // finished, one Run a page.
         let runner_up = trial(&editor, 'b', 0.6, true).await?;
         let unfinished = trial(&editor, 'c', 0.99, false).await?;
-        let ranked = |include_pending: bool, cursor: Option<&JsonValue>| {
+        let ranked = |finished_only: bool, cursor: Option<&JsonValue>| {
             let mut query = json!({
                 "experiment": "ranking",
-                "include_pending": include_pending,
                 "sort": {"by": "metric", "name": "auc", "direction": "desc"},
                 "limit": 1,
             });
+            if finished_only {
+                query["statuses"] = json!(["finished"]);
+            }
             if let Some(cursor) = cursor {
                 query["cursor"] = cursor.clone();
             }
@@ -460,13 +467,13 @@ mod pg_tests {
         while pages != [run_id.as_str(), runner_up.as_str()] {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "the complete trials never ranked: {pages:?}"
+                "the finished trials never ranked: {pages:?}"
             );
             tokio::time::sleep(Duration::from_millis(250)).await;
             pages.clear();
             let mut cursor = None;
             loop {
-                let page = structured(viewer.call_tool(ranked(false, cursor.as_ref())?).await?)?;
+                let page = structured(viewer.call_tool(ranked(true, cursor.as_ref())?).await?)?;
                 let items = page["items"].as_array().ok_or("a page of Runs")?;
                 assert!(items.len() <= 1, "{page}");
                 pages.extend(
@@ -481,13 +488,28 @@ mod pg_tests {
             }
         }
 
-        // Pending recordings included, the running trial ranks first; a
-        // cursor continues only the search that returned it.
-        let first = structured(viewer.call_tool(ranked(true, None)?).await?)?;
-        assert_eq!(first["items"][0]["run_id"], unfinished.as_str(), "{first}");
+        // Without the finished filter, the running trial ranks first once
+        // visible; a cursor continues only the search that returned it.
+        let deadline = tokio::time::Instant::now() + VISIBLE;
+        let first = loop {
+            let first = structured(viewer.call_tool(ranked(false, None)?).await?)?;
+            if first["items"]
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(|r| r["run_id"].as_str())
+                == Some(unfinished.as_str())
+            {
+                break first;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the running trial never ranked first: {first}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
         let other = refusal(
             viewer
-                .call_tool(ranked(false, first.get("next_cursor"))?)
+                .call_tool(ranked(true, first.get("next_cursor"))?)
                 .await,
         )?;
         assert!(

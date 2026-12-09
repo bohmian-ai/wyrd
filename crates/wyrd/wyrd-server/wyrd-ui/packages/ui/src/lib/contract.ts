@@ -104,7 +104,7 @@ export type WireRequest =
   | ({ readonly op: 'verification.read_publication_text'; readonly execution_id: string; readonly step_id: string; readonly name: string; readonly max_bytes: number } & CardTypes.PublicationSelector)
   /** One page of the Runs the caller may read, latest revision first filtered, sorted then paged by the server. */
   | ({ readonly op: 'experiments.search_runs' } & CardTypes.RunQuery)
-  /** One Run in full: its associations, hardware state and native table outputs. */
+  /** One Run in full: its registered Cards and hardware state. */
   | { readonly op: 'experiments.get_run'; readonly run_id: string }
   /** One page of one metric's recorded samples. */
   | ({ readonly op: 'experiments.metric_history'; readonly run_id: string; readonly name: string } & CardTypes.MetricHistoryQuery)
@@ -127,7 +127,6 @@ export interface PublicationText {
 export interface TrackingPage<T> {
   readonly items: readonly T[];
   readonly next_cursor?: string;
-  readonly recording: CardTypes.Recording;
 }
 
 /** A complete bounded query result: positional rows, returned only after a valid terminal. */

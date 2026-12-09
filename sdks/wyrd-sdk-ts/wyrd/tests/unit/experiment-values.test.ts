@@ -28,11 +28,10 @@ const SUMMARY_FIELDS = `
     "shuffle": {"type": "bool", "value": true},
     "options": {"type": "json", "value": {"count": ${UNSAFE}, "step": ${MAX}, "type": "int", "value": ${MAX}}}
   },
-  "metrics": [${POINT}],
-  "recording": "complete"`;
+  "metrics": [${POINT}]`;
 const SUMMARY = `{${SUMMARY_FIELDS}}`;
-const OUTPUT = `{"name": "predictions", "table_uid": "t", "table_name": "bifrost.experiments.p", "expected_rows": ${UNSAFE}}`;
-const RECORD = `{${SUMMARY_FIELDS}, "cards": [], "hardware": {"enabled": false}, "table_outputs": [${OUTPUT}]}`;
+const OUTPUT = `{"name": "predictions", "table_uid": "t", "table_name": "bifrost.experiments.p"}`;
+const RECORD = `{${SUMMARY_FIELDS}, "cards": [], "hardware": {"enabled": false}}`;
 
 /** A client whose native experiment handles answer the fixtures above. */
 function client(): WyrdClient {
@@ -55,11 +54,11 @@ function client(): WyrdClient {
       return { valueJson: RECORD };
     },
     async searchRuns() {
-      return { valueJson: `{"items": [${SUMMARY}], "recording": "complete"}` };
+      return { valueJson: `{"items": [${SUMMARY}]}` };
     },
     async getMetricHistory() {
       return {
-        valueJson: `{"items": [${POINT}], "next_cursor": "c", "recording": "pending"}`,
+        valueJson: `{"items": [${POINT}], "next_cursor": "c"}`,
       };
     },
   };
@@ -87,17 +86,12 @@ test("tracking reads keep signed 64-bit integers exact and JSON values JSON", as
 
   const record = await experiments.getRun("01a20b4a-0000-7000-8000-000000000001");
   expectExact(record);
-  expect(record.table_outputs.map((output) => output.expected_rows)).toEqual([BigInt(UNSAFE)]);
   expectExact((await experiments.searchRuns()).items[0] as never);
   const history = await experiments.getMetricHistory(record.run_id, "loss");
-  expect([history.items.map((point) => point.step), history.next_cursor, history.recording]).toEqual([
-    [BigInt(MAX)],
-    "c",
-    "pending",
-  ]);
+  expect([history.items.map((point) => point.step), history.next_cursor]).toEqual([[BigInt(MAX)], "c"]);
 
   const run = await experiments.startRun({ experiment: "bounds" });
   const output = await run.logTable(tableFromArrays({ x: Float64Array.from([1]) }), { name: "predictions" });
-  expect(output.expected_rows).toBe(BigInt(UNSAFE));
+  expect(output).toEqual({ name: "predictions", table_uid: "t", table_name: "bifrost.experiments.p" });
   expectExact(await run.end());
 });

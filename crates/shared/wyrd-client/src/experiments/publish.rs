@@ -556,6 +556,34 @@ impl ExperimentRun {
         card: &CardRef,
         logical_path: &str,
     ) -> Result<Vec<RecordArtifact>, WyrdError> {
+        if let Some(uid) = &card.uid {
+            let cached: Vec<String> = self
+                .uploaded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .values()
+                .filter(|entry| entry.card.uid.as_ref() == Some(uid))
+                .map(|entry| entry.storage_path.clone())
+                .collect();
+            if !cached.is_empty() {
+                let single = cached.len() == 1;
+                let mut resolved = Vec::with_capacity(cached.len());
+                for storage_path in cached {
+                    let path = if single {
+                        logical_path.to_owned()
+                    } else {
+                        let rel = storage_path
+                            .split_once(&format!("/cards/{uid}/"))
+                            .map(|(_, rest)| rest)
+                            .unwrap_or(&storage_path);
+                        format!("{logical_path}/{rel}")
+                    };
+                    validate_logical_path(&path)?;
+                    resolved.push(RecordArtifact::File { path, storage_path });
+                }
+                return Ok(resolved);
+            }
+        }
         let cards = self.cards().await?;
         let uid = match &card.uid {
             Some(uid) => uid.clone(),
@@ -567,7 +595,7 @@ impl ExperimentRun {
                 .ok_or_else(|| WyrdError::internal("resolved Artifact Card has no UID"))?,
         };
         let inventory = cards
-            .list_artifacts(CardSelector::exact(card.clone()))
+            .list_artifacts(CardSelector::uid(card.kind.clone(), uid.clone()))
             .await?;
         if inventory.artifacts.is_empty() {
             return Err(WyrdError::experiment_invalid_input(

@@ -153,12 +153,9 @@ async fn experiment_commands_record_and_read_a_trial() {
             ],
             "hardware": {"enabled": true, "measurements": ["cpu_percent"]},
             "hardware_measurements": [{
-                "producer_id": "cli-host",
                 "name": "cpu_percent",
                 "value": 41.5,
                 "observed_at": "2026-11-20T00:01:00Z",
-                "unit": "percent",
-                "scope": "host",
             }],
         }),
     );
@@ -179,16 +176,28 @@ async fn experiment_commands_record_and_read_a_trial() {
         "WYRD_EXPERIMENT_409_RUN_CLOSED",
     );
 
-    // The viewer reads the finished Run once its recording is complete.
+    // The viewer reads the finished Run once its final status and records are visible.
     let deadline = tokio::time::Instant::now() + VISIBLE;
     let record = loop {
-        let record = printed(&run(command(&["get", &run_id]), &viewer).await);
-        if record["recording"] == "complete" {
-            break record;
+        let output = run(command(&["get", &run_id]), &viewer).await;
+        if output.status.success() {
+            let record = printed(&output);
+            let auc_step = record["metrics"]
+                .as_array()
+                .and_then(|metrics| metrics.iter().find(|m| m["name"] == "auc"))
+                .and_then(|m| m["step"].as_i64());
+            if record["status"] == "finished"
+                && record["parameters"]["max_depth"]["value"] == 8
+                && record["hardware"]["enabled"] == true
+                && auc_step == Some(3)
+            {
+                break record;
+            }
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the Run never read back complete: {record}"
+            "the Run never read back finished with all records: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
@@ -269,7 +278,6 @@ async fn experiment_commands_record_and_read_a_trial() {
         record["hardware"],
         json!({"enabled": true, "measurements": ["cpu_percent"]})
     );
-    assert_eq!(record["table_outputs"], json!([]));
     let reader = Experiments::connect_with(
         &WyrdClient::with_config(ClientConfig {
             grpc: GrpcConfig {
@@ -302,7 +310,6 @@ async fn experiment_commands_record_and_read_a_trial() {
         &json!({
             "experiment": "ranking",
             "statuses": ["finished"],
-            "include_pending": false,
             "metrics": [{"name": "auc", "op": "gt", "value": 0.5}],
         }),
     );
@@ -358,8 +365,8 @@ async fn experiment_commands_record_and_read_a_trial() {
     );
 
     // A weaker finished trial and a stronger one still running: ranked by
-    // their latest score, only complete recordings page when pending ones
-    // are excluded, one Run a page.
+    // their latest score, only finished trials page when filtered to finished,
+    // one Run a page.
     let mut trials = Vec::new();
     for (mark, auc, finish) in [('b', 0.6, true), ('c', 0.99, false)] {
         let key = |step: u8| format!("01a1fc00-0000-7000-8000-00000000{mark}{mark}0{step}");
@@ -395,13 +402,15 @@ async fn experiment_commands_record_and_read_a_trial() {
         trials.push(trial);
     }
     let [runner_up, unfinished] = trials.try_into().expect("two trials");
-    let ranked = |include_pending: bool, cursor: Option<&Value>| {
+    let ranked = |finished_only: bool, cursor: Option<&Value>| {
         let mut query = json!({
             "experiment": "ranking",
-            "include_pending": include_pending,
             "sort": {"by": "metric", "name": "auc", "direction": "desc"},
             "limit": 1,
         });
+        if finished_only {
+            query["statuses"] = json!(["finished"]);
+        }
         if let Some(cursor) = cursor {
             query["cursor"] = cursor.clone();
         }
@@ -416,13 +425,13 @@ async fn experiment_commands_record_and_read_a_trial() {
     while pages != [run_id.as_str(), runner_up.as_str()] {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the complete trials never ranked: {pages:?}"
+            "the finished trials never ranked: {pages:?}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
         pages.clear();
         let mut cursor = None;
         loop {
-            let page = printed(&run(ranked(false, cursor.as_ref()), &viewer).await);
+            let page = printed(&run(ranked(true, cursor.as_ref()), &viewer).await);
             let items = page["items"].as_array().expect("a page of Runs");
             assert!(items.len() <= 1, "{page}");
             pages.extend(
@@ -437,12 +446,27 @@ async fn experiment_commands_record_and_read_a_trial() {
         }
     }
 
-    // Pending recordings included, the running trial ranks first; a cursor
-    // continues only the search that returned it.
-    let first = printed(&run(ranked(true, None), &viewer).await);
-    assert_eq!(first["items"][0]["run_id"], unfinished.as_str(), "{first}");
+    // Without the finished filter, the running trial ranks first once visible;
+    // a cursor continues only the search that returned it.
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    let first = loop {
+        let first = printed(&run(ranked(false, None), &viewer).await);
+        if first["items"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|r| r["run_id"].as_str())
+            == Some(unfinished.as_str())
+        {
+            break first;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the running trial never ranked first: {first}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     refused(
-        &run(ranked(false, first.get("next_cursor")), &viewer).await,
+        &run(ranked(true, first.get("next_cursor")), &viewer).await,
         "WYRD_EXPERIMENT_422_INVALID_INPUT",
     );
 

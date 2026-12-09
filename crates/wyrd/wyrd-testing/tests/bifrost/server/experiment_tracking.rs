@@ -21,14 +21,13 @@ use wyrd_client::bifrost::{
 };
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
-    CardRole, EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement, HardwareScope,
-    Metric, MetricHistoryQuery, Parameter, RecordRunRequest, Recording, ResumeRun, RunId, RunQuery,
-    RunRecord, RunStatus, StartRun,
+    EndRunRequest, ExperimentSelector, Experiments, HardwareMeasurement, Metric,
+    MetricHistoryQuery, Parameter, RecordRunRequest, ResumeRun, RunArtifact, RunArtifactsQuery,
+    RunId, RunQuery, RunRecord, RunStatus, StartRun,
 };
 use wyrd_client::transport::{GrpcConfig, HttpConfig};
 use wyrd_queue::{ClientByteGuard, DurableBatchAck, QueueConfig, SealedBatch, SinkError};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::experiment::TableOutputRows;
 use wyrd_testing::WyrdTestServer;
 
 use super::query::ServerJourneyError;
@@ -172,6 +171,22 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(problem["code"], "WYRD_EXPERIMENT_409_REQUEST_CONFLICT");
 
+    // Raw HTTP recording keeps field/type validation without a server
+    // cross-record parameter-value conflict guard; first-recorded value wins on readback.
+    let changed_param = json!({
+        "idempotency_key": "01a1fc00-0000-7000-8000-0000000000a9",
+        "parameters": [{"name": "max_depth", "value": {"type": "int", "value": 12}}],
+    });
+    let (status, accepted) = call(&server, Some(editor), &records, Some(&changed_param)).await?;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let invalid_param = json!({
+        "idempotency_key": "01a1fc00-0000-7000-8000-0000000000aa",
+        "parameters": [{"name": "", "value": {"type": "int", "value": 1}}],
+    });
+    let (status, problem) = call(&server, Some(editor), &records, Some(&invalid_param)).await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["code"], "WYRD_EXPERIMENT_422_INVALID_INPUT");
+
     let end = json!({
         "idempotency_key": "01a1fc00-0000-7000-8000-0000000000a3",
         "status": "finished",
@@ -183,17 +198,23 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
         (StatusCode::OK, &json!("finished"))
     );
 
-    // The viewer reads the finished Run once its recording is complete: the
-    // repeated and the refused request left exactly one sample.
+    // The viewer reads the finished Run once its final status and records are visible:
+    // the repeated and refused requests left one sample, and first-recorded parameter wins.
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
-        let (_, record) = call(&server, Some(viewer), &format!("/{run_id}"), None).await?;
-        if record["recording"] == "complete" {
+        let (status, record) = call(&server, Some(viewer), &format!("/{run_id}"), None).await?;
+        if status == StatusCode::OK
+            && record["status"] == "finished"
+            && record["parameters"]["max_depth"] == json!({"type": "int", "value": 8})
+            && record["metrics"]
+                .as_array()
+                .is_some_and(|metrics| !metrics.is_empty())
+        {
             break;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the Run never read back complete: {record}"
+            "the Run never read back finished with its records: {status} {record}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -212,7 +233,6 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
     let query = json!({
         "experiment": "http-ranking",
         "statuses": ["finished"],
-        "include_pending": false,
         "metrics": [{"name": "auc", "op": "gt", "value": 0.5}],
     });
     let (status, found) = call(&server, Some(viewer), "/search", Some(&query)).await?;
@@ -234,13 +254,13 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
     assert_eq!(problem["code"], "WYRD_EXPERIMENT_409_STATUS_CONFLICT");
 
     // A weaker finished trial and a stronger one still running: ranked by
-    // their latest score, only complete recordings page when pending ones
-    // are excluded, one Run a page.
+    // their latest score, only finished trials page when filtered to finished,
+    // one Run a page.
     let runner_up = trial(&server, editor, 'b', 0.6, true).await?;
     let unfinished = trial(&server, editor, 'c', 0.99, false).await?;
     let mut ranked = json!({
         "experiment": "http-ranking",
-        "include_pending": false,
+        "statuses": ["finished"],
         "sort": {"by": "metric", "name": "auc", "direction": "desc"},
         "limit": 1,
     });
@@ -249,7 +269,7 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
     while pages != [run_id.as_str(), runner_up.as_str()] {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "the complete trials never ranked: {pages:?}"
+            "the finished trials never ranked: {pages:?}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
         pages.clear();
@@ -271,14 +291,30 @@ async fn a_plain_http_caller_records_and_reads_a_trial() -> Result<(), ServerJou
         }
     }
 
-    // Pending recordings included, the running trial ranks first; a cursor
-    // continues only the search that returned it.
+    // Without the finished filter, the running trial ranks first once visible;
+    // a cursor continues only the search that returned it.
     ranked["cursor"] = Value::Null;
-    ranked["include_pending"] = json!(true);
-    let (_, first) = call(&server, Some(viewer), "/search", Some(&ranked)).await?;
-    assert_eq!(first["items"][0]["run_id"], unfinished.as_str(), "{first}");
+    ranked.as_object_mut().expect("object").remove("statuses");
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    let first = loop {
+        let (status, first) = call(&server, Some(viewer), "/search", Some(&ranked)).await?;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        if first["items"]
+            .as_array()
+            .and_then(|items| items.first())
+            .and_then(|r| r["run_id"].as_str())
+            == Some(unfinished.as_str())
+        {
+            break first;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the running trial never ranked first: {first}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
     ranked["cursor"] = first["next_cursor"].clone();
-    ranked["include_pending"] = json!(false);
+    ranked["statuses"] = json!(["finished"]);
     let (status, problem) = call(&server, Some(viewer), "/search", Some(&ranked)).await?;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
     assert_eq!(problem["details"]["field"], "cursor");
@@ -404,14 +440,60 @@ async fn read_until(
 ) -> Result<RunRecord, ServerJourneyError> {
     let deadline = Instant::now() + VISIBLE;
     loop {
-        let record = experiments.get_run(run_id).await?;
-        if ready(&record) {
-            return Ok(record);
+        match experiments.get_run(run_id).await {
+            Ok(record) if ready(&record) => return Ok(record),
+            Ok(record) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Run {run_id} never got there: {record:?}"
+                );
+            }
+            Err(error) if error.code() == "WYRD_EXPERIMENT_404_RUN_NOT_FOUND" => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Run {run_id} never became visible: {error}"
+                );
+            }
+            Err(error) => return Err(error.into()),
         }
-        assert!(
-            Instant::now() < deadline,
-            "Run {run_id} never got there: {record:?}"
-        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// List artifacts of `run_id` until `ready` accepts the page.
+///
+/// # Errors
+/// Returns the read failure.
+///
+/// # Panics
+/// Panics when no artifact list is accepted within [`VISIBLE`].
+async fn artifacts_until(
+    experiments: &Experiments,
+    run_id: &RunId,
+    ready: impl Fn(&[RunArtifact]) -> bool,
+) -> Result<Vec<RunArtifact>, ServerJourneyError> {
+    let deadline = Instant::now() + VISIBLE;
+    loop {
+        match experiments
+            .list_artifacts(run_id, &RunArtifactsQuery::default())
+            .await
+        {
+            Ok(page) if ready(&page.items) => return Ok(page.items),
+            Ok(page) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Run {run_id} artifacts never got there: {:?}",
+                    page.items
+                );
+            }
+            Err(error) if error.code() == "WYRD_EXPERIMENT_404_RUN_NOT_FOUND" => {
+                assert!(
+                    Instant::now() < deadline,
+                    "Run {run_id} never became visible: {error}"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -520,26 +602,22 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
         .await?
         .end(RunStatus::Failed)
         .await?;
-    let deadline = Instant::now() + VISIBLE;
-    let record = loop {
-        let record = experiments.get_run(&run_id).await?;
-        if record
-            .table_outputs
-            .iter()
-            .all(|output| output.expected_rows.is_some())
-            && !record.table_outputs.is_empty()
-        {
-            break record;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the Run never closed: {record:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    };
+    let record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Failed
+    })
+    .await?;
     assert_eq!(record.summary.status, RunStatus::Failed);
-    let output = &record.table_outputs[0];
-    let visible = counted(&output.table_name, &run_id).await?;
+    let artifacts = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await?;
+    let table_name = artifacts
+        .iter()
+        .find_map(|artifact| match artifact {
+            RunArtifact::Table {
+                path, table_name, ..
+            } if path == "predictions" => Some(table_name.clone()),
+            _ => None,
+        })
+        .ok_or("a recorded table artifact")?;
+    let visible = counted(&table_name, &run_id).await?;
     assert_eq!(
         visible.rows, visible.labels,
         "no accepted row is duplicated"
@@ -548,7 +626,6 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
         0 < visible.rows && visible.rows < i64::try_from(total)?,
         "only the accepted batches remain: {visible:?}"
     );
-    assert_eq!(output.expected_rows, Some(visible.rows));
 
     // Calling again is a new append, never a replay of the earlier call.
     let again = experiments
@@ -564,7 +641,8 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
     again.end(RunStatus::Finished).await?;
     let repeated = counted(&first.table_name, &again_id).await?;
     assert_eq!((repeated.rows, repeated.labels), (6, 3));
-    let closed = experiments.get_run(&again_id).await?;
+    let again_artifacts =
+        artifacts_until(&experiments, &again_id, |items| items.len() == 2).await?;
 
     // Large rows clustered at the end still fit: an oversized slice is split.
     let clustered = experiments
@@ -594,18 +672,22 @@ async fn partial_table_output_delivery_keeps_accepted_batches() -> Result<(), Se
     clustered.end(RunStatus::Finished).await?;
     let delivered = counted(&wide.table_name, &clustered_id).await?;
     assert_eq!((delivered.rows, delivered.labels), (1_000, 1_000));
-    let expected = |table: &str| {
-        closed
-            .table_outputs
-            .iter()
-            .find(|output| output.table_name == table)
-            .and_then(|output| output.expected_rows)
-    };
-    assert_eq!(expected(&first.table_name), Some(6));
+    let mut table_refs: Vec<(&str, &str)> = again_artifacts
+        .iter()
+        .filter_map(|artifact| match artifact {
+            RunArtifact::Table {
+                path, table_name, ..
+            } => Some((path.as_str(), table_name.as_str())),
+            RunArtifact::File { .. } => None,
+        })
+        .collect();
+    table_refs.sort_unstable();
     assert_eq!(
-        expected(&registered.table_name),
-        Some(0),
-        "registration alone delivers no rows"
+        table_refs,
+        [
+            ("predictions", first.table_name.as_str()),
+            ("registered-only", registered.table_name.as_str()),
+        ]
     );
     assert_eq!(counted(&registered.table_name, &again_id).await?.rows, 0);
     server.shutdown().await?;
@@ -640,19 +722,13 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
     let experiment = run.experiment_ref().clone();
     run.log_parameter(Parameter::new("seed", 7_i64)?)?;
     run.log_metric(Metric::new("loss", 0.5)?)?;
-    run.log_card(experiment.clone(), CardRole::Input, None)
-        .await?;
+    run.log_card(experiment.clone()).await?;
     let mut sampled: RecordRunRequest =
         serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
     sampled.hardware_measurements = vec![HardwareMeasurement {
-        producer_id: "host-sampler".to_owned(),
         name: "cpu.utilization".to_owned(),
         value: 0.5,
         observed_at: chrono::Utc::now(),
-        unit: "ratio".to_owned(),
-        scope: HardwareScope::Host,
-        resource_key: None,
-        sample_interval_ms: Some(1_000),
     }];
     experiments.record(&run_id, &sampled).await?;
     let scored = run.log_table("predictions", &predictions(3)?, None).await?;
@@ -660,30 +736,32 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
     run.end(RunStatus::Finished).await?;
 
     let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+        record.summary.status == RunStatus::Finished
+            && record.summary.parameters.contains_key("seed")
+            && !record.summary.metrics.is_empty()
+            && !record.cards.is_empty()
     })
     .await?;
-    let mut totals: Vec<(&str, &str, Option<i64>)> = record
-        .table_outputs
+    let artifacts = artifacts_until(&experiments, &run_id, |items| items.len() == 2).await?;
+    let mut tables: Vec<(&str, &str)> = artifacts
         .iter()
-        .map(|output| {
-            (
-                output.name.as_str(),
-                output.table_uid.as_str(),
-                output.expected_rows,
-            )
+        .filter_map(|artifact| match artifact {
+            RunArtifact::Table {
+                path, table_uid, ..
+            } => Some((path.as_str(), table_uid.as_str())),
+            RunArtifact::File { .. } => None,
         })
         .collect();
-    totals.sort_unstable();
+    tables.sort_unstable();
     assert_eq!(
-        totals,
+        tables,
         [
-            ("empty", empty.table_uid.as_str(), Some(0)),
-            ("predictions", scored.table_uid.as_str(), Some(3)),
+            ("empty", empty.table_uid.as_str()),
+            ("predictions", scored.table_uid.as_str()),
         ]
     );
 
-    // Ending again with the same status keeps the snapshot; nothing more records.
+    // Ending again with the same status keeps the record; nothing more records.
     experiments
         .end(
             &run_id,
@@ -702,38 +780,8 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
         .expect_err("an ended Run records nothing more");
     assert_eq!(experiments.get_run(&run_id).await?, record);
 
-    // Output rows that never arrive leave a Run pending, and a complete-only
-    // page leaves it out before it is cut.
-    let pending = experiments
-        .start_run(
-            StartRun::exact(experiment.clone())
-                .run_name("pending")
-                .build()?,
-        )
-        .await?;
-    let pending_id = pending.run_id().clone();
-    let mut claim: RecordRunRequest =
-        serde_json::from_value(json!({ "idempotency_key": Uuid::now_v7() }))?;
-    claim.table_outputs = vec![TableOutputRows {
-        name: "predictions".to_owned(),
-        table_uid: scored.table_uid.clone(),
-        table_name: scored.table_name.clone(),
-        rows: 2,
-    }];
-    experiments.record(&pending_id, &claim).await?;
-    pending.end(RunStatus::Finished).await?;
-    let unseen = read_until(&experiments, &pending_id, |record| {
-        record.summary.status == RunStatus::Finished
-            && record
-                .table_outputs
-                .iter()
-                .any(|output| output.expected_rows == Some(2))
-    })
-    .await?;
-    assert_eq!(unseen.summary.recording, Recording::Pending);
     let newest = RunQuery {
         experiment: Some(ExperimentSelector::Exact(experiment)),
-        include_pending: false,
         limit: Some(1),
         ..RunQuery::default()
     };
@@ -759,6 +807,10 @@ async fn completion_is_established_from_bifrost_alone() -> Result<(), ServerJour
         .get_metric_history(&run_id, "loss", &MetricHistoryQuery::default())
         .await?;
     assert_eq!(history.items.len(), 1);
+    let after_delete = experiments
+        .list_artifacts(&run_id, &RunArtifactsQuery::default())
+        .await?;
+    assert_eq!(after_delete.items.len(), 2);
     assert_eq!(found().await?, std::slice::from_ref(&run_id));
     let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
     let rows: Vec<Counted> = reader
@@ -943,8 +995,8 @@ async fn a_lost_metric_answer_is_retried_once_around_a_table_output()
     let output = run.log_table("predictions", &predictions(2)?, None).await?;
     run.end(RunStatus::Finished).await?;
 
-    let record = read_until(&experiments, &run_id, |record| {
-        record.summary.recording == Recording::Complete
+    let _record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished && !record.summary.metrics.is_empty()
     })
     .await?;
     let history = experiments
@@ -958,13 +1010,16 @@ async fn a_lost_metric_answer_is_retried_once_around_a_table_output()
     let keys = proxy.keys.lock().expect("identity recorder").clone();
     assert!(keys.len() >= 2, "the lost answer was retried: {keys:?}");
     assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+    let artifacts = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await?;
     assert_eq!(
-        record
-            .table_outputs
+        artifacts
             .iter()
-            .map(|output| (output.table_uid.as_str(), output.expected_rows))
+            .filter_map(|artifact| match artifact {
+                RunArtifact::Table { table_uid, .. } => Some(table_uid.as_str()),
+                RunArtifact::File { .. } => None,
+            })
             .collect::<Vec<_>>(),
-        [(output.table_uid.as_str(), Some(2))]
+        [output.table_uid.as_str()]
     );
     let reader = Bifrost::connect_with(&client, BifrostOptions::default()).await?;
     let rows: Vec<Counted> = reader
@@ -1031,11 +1086,11 @@ async fn an_output_binding_must_name_the_registered_table() -> Result<(), Server
     let binding = |table_uid: &str, table_name: &str| {
         json!({
             "idempotency_key": Uuid::now_v7(),
-            "table_outputs": [{
-                "name": "predictions",
+            "artifacts": [{
+                "kind": "table",
+                "path": "predictions",
                 "table_uid": table_uid,
                 "table_name": table_name,
-                "rows": 0,
             }],
         })
     };
@@ -1064,10 +1119,10 @@ async fn an_output_binding_must_name_the_registered_table() -> Result<(), Server
             "{table_uid} {table_name}: {problem}"
         );
         assert_eq!(problem["code"], "WYRD_EXPERIMENT_422_INVALID_INPUT");
-        assert_eq!(problem["details"]["field"], "table_outputs.table_uid");
+        assert_eq!(problem["details"]["field"], "artifacts.table_uid");
     }
 
-    // The correct empty binding is accepted and closes Complete with zero rows.
+    // The correct empty binding is accepted and reads back in artifacts.
     let (status, accepted) = call(
         &server,
         Some(editor),
@@ -1083,21 +1138,23 @@ async fn an_output_binding_must_name_the_registered_table() -> Result<(), Server
     let (status, ended) =
         call(&server, Some(editor), &format!("/{run_id}/end"), Some(&end)).await?;
     assert_eq!(status, StatusCode::OK, "{ended}");
-    let record = read_until(&experiments, &RunId::from_string(run_id), |record| {
-        record.summary.recording == Recording::Complete
+    let run_id = RunId::from_string(run_id);
+    let _record = read_until(&experiments, &run_id, |record| {
+        record.summary.status == RunStatus::Finished
     })
     .await?;
+    let artifacts = artifacts_until(&experiments, &run_id, |items| !items.is_empty()).await?;
     assert_eq!(
-        record
-            .table_outputs
+        artifacts
             .iter()
-            .map(|output| (
-                output.name.as_str(),
-                output.table_uid.as_str(),
-                output.expected_rows
-            ))
+            .filter_map(|artifact| match artifact {
+                RunArtifact::Table {
+                    path, table_uid, ..
+                } => Some((path.as_str(), table_uid.as_str())),
+                RunArtifact::File { .. } => None,
+            })
             .collect::<Vec<_>>(),
-        [("predictions", predictions_table.table_uid.as_str(), Some(0))]
+        [("predictions", predictions_table.table_uid.as_str())]
     );
     server.shutdown().await?;
     Ok(())

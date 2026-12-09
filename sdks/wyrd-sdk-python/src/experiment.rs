@@ -24,15 +24,14 @@ use pyo3::types::{
     PyType,
 };
 use pyo3::{PyClass, PyClassInitializer};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wyrd_cards::card_ref::CardRefPy;
 use wyrd_client::WyrdClient;
 use wyrd_client::experiments::{
-    ArtifactSource, CardRole, DownloadOutcome, ExperimentSource, Experiments, HardwareLimitation,
+    ArtifactSource, DownloadOutcome, ExperimentSource, Experiments, HardwareLimitation,
     HardwareRecording, Metric, MetricHistoryQuery, MetricPoint, Page, Parameter, ParameterValue,
-    Recording, ResumeRun, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunId, RunQuery,
-    RunRecord, RunStatus, RunSummary, RunTableOutput, StartRun, TableData,
+    ResumeRun, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunId, RunQuery, RunRecord,
+    RunStatus, RunSummary, RunTableOutput, StartRun, TableData,
 };
 use wyrd_interfaces::data::dtype::{DataSourceKind, detect_data_source, is_framework_class};
 use wyrd_spec::envelope::CardKind;
@@ -125,14 +124,6 @@ fn edge<T>(result: Result<T, WyrdError>) -> PyResult<T> {
     result.map_err(|error| WyrdPyError::from(error).into())
 }
 
-/// The wire spelling of a unit enum such as a recording state.
-fn spelling<T: Serialize>(value: &T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_default()
-}
-
 /// A Python `int`, `float`, `str`, `bool` or JSON value for a typed
 /// parameter value.
 ///
@@ -148,7 +139,7 @@ fn parameter_object(py: Python<'_>, value: &ParameterValue) -> WyrdPyResult<Py<P
     })
 }
 
-/// Parse a wire-spelled enum value such as a Run status or Card role.
+/// Parse a wire-spelled enum value such as a Run status.
 ///
 /// # Errors
 /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `field` for any
@@ -812,7 +803,7 @@ impl PyHardwareRecording {
     }
 }
 
-/// One exact Card a Run consumed or produced.
+/// One exact registered Card linked to a Run.
 #[pyclass(
     module = "wyrd._wyrd.experiment",
     name = "RunCardAssociation",
@@ -829,18 +820,6 @@ impl PyRunCardAssociation {
     #[getter]
     fn card(&self) -> CardRefPy {
         CardRefPy(self.0.card.clone())
-    }
-
-    /// `input` or `output`.
-    #[getter]
-    fn role(&self) -> &'static str {
-        self.0.role.as_str()
-    }
-
-    /// User-chosen purpose, if any.
-    #[getter]
-    fn context(&self) -> Option<&str> {
-        self.0.context.as_deref()
     }
 }
 
@@ -874,15 +853,10 @@ impl PyRunTableOutput {
     fn table_name(&self) -> &str {
         &self.0.table_name
     }
-
-    /// Rows the Run's accepted writes appended, known once the Run ended.
-    #[getter]
-    fn expected_rows(&self) -> Option<i64> {
-        self.0.expected_rows
-    }
 }
 
-/// One named Artifact output of a Run.
+/// One named output of a Run: a stored file reference or a native Bifrost
+/// table reference.
 #[pyclass(
     module = "wyrd._wyrd.experiment",
     name = "RunArtifact",
@@ -895,28 +869,55 @@ pub struct PyRunArtifact(RunArtifact);
 
 #[pymethods]
 impl PyRunArtifact {
+    /// Artifact kind discriminator: `file` or `table`.
+    #[getter]
+    fn kind(&self) -> &'static str {
+        self.0.kind().as_str()
+    }
+
     /// Run-relative logical path.
     #[getter]
     fn path(&self) -> &str {
-        &self.0.path
+        self.0.path()
     }
 
-    /// Exact Artifact Card holding the output.
+    /// Physical storage path in `bifrost.storage.objects`, for `file` outputs.
     #[getter]
-    fn card(&self) -> CardRefPy {
-        CardRefPy(self.0.card.clone())
+    fn storage_path(&self) -> Option<&str> {
+        match &self.0 {
+            RunArtifact::File { storage_path, .. } => Some(storage_path.as_str()),
+            RunArtifact::Table { .. } => None,
+        }
     }
 
-    /// When the server recorded the association.
+    /// Resolved Bifrost table identity, for `table` outputs.
+    #[getter]
+    fn table_uid(&self) -> Option<&str> {
+        match &self.0 {
+            RunArtifact::Table { table_uid, .. } => Some(table_uid.as_str()),
+            RunArtifact::File { .. } => None,
+        }
+    }
+
+    /// Resolved Bifrost table name, for `table` outputs.
+    #[getter]
+    fn table_name(&self) -> Option<&str> {
+        match &self.0 {
+            RunArtifact::Table { table_name, .. } => Some(table_name.as_str()),
+            RunArtifact::File { .. } => None,
+        }
+    }
+
+    /// When the server recorded the artifact reference.
     #[getter]
     fn recorded_at(&self) -> DateTime<Utc> {
-        self.0.recorded_at
+        self.0.recorded_at()
     }
 
     /// Whether this is the path's current selection.
     #[getter]
     fn current(&self) -> bool {
-        self.0.current
+        self.0.current()
     }
 }
 
@@ -1014,12 +1015,6 @@ impl PyRunSummary {
         self.0.source.clone().map(PyExperimentSource)
     }
 
-    /// `pending` until every accepted record is visible, then `complete`.
-    #[getter]
-    fn recording(&self) -> String {
-        spelling(&self.0.recording)
-    }
-
     /// Readable form naming the Run and its status.
     fn __repr__(slf: &Bound<'_, Self>) -> PyResult<String> {
         let summary = &slf.get().0;
@@ -1032,8 +1027,7 @@ impl PyRunSummary {
     }
 }
 
-/// One Run in full: its summary fields plus linked Cards, hardware state
-/// and table outputs.
+/// One Run in full: its summary fields plus linked Cards and hardware state.
 #[pyclass(
     module = "wyrd._wyrd.experiment",
     name = "RunRecord",
@@ -1046,8 +1040,6 @@ pub struct PyRunRecord {
     cards: Vec<RunCardAssociation>,
     /// Recorded hardware state.
     hardware: HardwareRecording,
-    /// Native table outputs the Run bound.
-    table_outputs: Vec<RunTableOutput>,
 }
 
 impl PyRunRecord {
@@ -1059,7 +1051,6 @@ impl PyRunRecord {
         let fields = Self {
             cards: record.cards,
             hardware: record.hardware,
-            table_outputs: record.table_outputs,
         };
         Py::new(
             py,
@@ -1085,16 +1076,6 @@ impl PyRunRecord {
     fn hardware(&self) -> PyHardwareRecording {
         PyHardwareRecording(self.hardware.clone())
     }
-
-    /// Native table outputs the Run bound.
-    #[getter]
-    fn table_outputs(&self) -> Vec<PyRunTableOutput> {
-        self.table_outputs
-            .iter()
-            .cloned()
-            .map(PyRunTableOutput)
-            .collect()
-    }
 }
 
 /// One bounded page of a tracking read; generic over its native item class.
@@ -1109,8 +1090,6 @@ pub struct PyPage {
     items: Vec<Py<PyAny>>,
     /// Continuation of the same read; `None` on the last page.
     next_cursor: Option<String>,
-    /// Whether the selected history is complete.
-    recording: Recording,
 }
 
 impl PyPage {
@@ -1130,7 +1109,6 @@ impl PyPage {
                 .map(|item| Ok(Py::new(py, wrap(item))?.into_any()))
                 .collect::<PyResult<_>>()?,
             next_cursor: page.next_cursor,
-            recording: page.recording,
         })
     }
 }
@@ -1147,13 +1125,6 @@ impl PyPage {
     #[getter]
     fn next_cursor(&self) -> Option<&str> {
         self.next_cursor.as_deref()
-    }
-
-    /// `pending` while the selected history may grow, then `complete`;
-    /// independent of whether another page exists.
-    #[getter]
-    fn recording(&self) -> String {
-        spelling(&self.recording)
     }
 
     /// Subscript the class for annotations such as `Page[RunSummary]`.
@@ -1174,10 +1145,9 @@ impl PyPage {
     /// Readable form naming the item count and continuation.
     fn __repr__(&self) -> String {
         format!(
-            "Page(items={}, next_cursor={:?}, recording={:?})",
+            "Page(items={}, next_cursor={:?})",
             self.items.len(),
             self.next_cursor,
-            spelling(&self.recording),
         )
     }
 }
@@ -1660,45 +1630,39 @@ impl PyExperimentRun {
         Ok(PyRunTableOutput(output))
     }
 
-    /// Link a Card as an input or output, declaring a holder through
+    /// Link a Card to the Run, declaring a holder through
     /// `wyrd.cards.Cards.declare` first.
     ///
     /// # Errors
-    /// Raises the declaration's errors, then the shared client's role,
-    /// context and queue errors.
-    #[pyo3(signature = (card, role = "output", context = None, version_bump = None, save_args = None))]
+    /// Raises the declaration's errors, then the shared client's queue errors.
+    #[pyo3(signature = (card, version_bump = None, save_args = None))]
     fn log_card(
         &self,
         py: Python<'_>,
         card: &Bound<'_, PyAny>,
-        role: &str,
-        context: Option<&str>,
         version_bump: Option<&Bound<'_, PyAny>>,
         save_args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CardRefPy> {
-        let role: CardRole = spelled("role", role)?;
         let card = self.declared(card, None, version_bump, save_args)?;
         let card = edge(crate::trace::block_on(py, async {
             let run = self.run.read().await;
             let run = run.as_ref().ok_or_else(|| closed(&self.run_id))?;
-            run.log_card(card.0, role, context).await
+            run.log_card(card.0).await
         }))?;
         Ok(CardRefPy(card))
     }
 
-    /// Link a Model Card as an input or output, declaring a `ModelCard`
-    /// through `Cards.model` first.
+    /// Link a Model Card to the Run, declaring a `ModelCard` through
+    /// `Cards.model` first.
     ///
     /// # Errors
     /// As `log_card`, and `WYRD_EXPERIMENT_422_INVALID_INPUT` for a
     /// reference to another kind.
-    #[pyo3(signature = (card, role = "output", context = None, version_bump = None, save_args = None))]
+    #[pyo3(signature = (card, version_bump = None, save_args = None))]
     fn log_model(
         &self,
         py: Python<'_>,
         card: &Bound<'_, PyAny>,
-        role: &str,
-        context: Option<&str>,
         version_bump: Option<&Bound<'_, PyAny>>,
         save_args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CardRefPy> {
@@ -1706,31 +1670,28 @@ impl PyExperimentRun {
         if card.0.kind != CardKind::Model {
             return edge(Err(invalid("model", "log_model links a Model Card")));
         }
-        self.log_card(py, &card.into_bound_py_any(py)?, role, context, None, None)
+        self.log_card(py, &card.into_bound_py_any(py)?, None, None)
     }
 
-    /// Link a Data Card as an input or output, declaring a `DataCard`
-    /// through `Cards.data` first.
+    /// Link a Data Card to the Run, declaring a `DataCard` through
+    /// `Cards.data` first.
     ///
     /// # Errors
     /// As `log_card`, and `WYRD_EXPERIMENT_422_INVALID_INPUT` for a
     /// reference to another kind.
-    #[pyo3(signature = (card, role = "output", context = None, version_bump = None, save_args = None))]
+    #[pyo3(signature = (card, version_bump = None, save_args = None))]
     fn log_data(
         &self,
         py: Python<'_>,
         card: &Bound<'_, PyAny>,
-        role: &str,
-        context: Option<&str>,
         version_bump: Option<&Bound<'_, PyAny>>,
         save_args: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<CardRefPy> {
-        let role: CardRole = spelled("role", role)?;
         let card = self.declared(card, Some("data"), version_bump, save_args)?;
         let card = edge(crate::trace::block_on(py, async {
             let run = self.run.read().await;
             let run = run.as_ref().ok_or_else(|| closed(&self.run_id))?;
-            run.log_data(card.0, role, context).await
+            run.log_data(card.0).await
         }))?;
         Ok(CardRefPy(card))
     }

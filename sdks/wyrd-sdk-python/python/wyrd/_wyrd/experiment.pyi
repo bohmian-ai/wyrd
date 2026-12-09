@@ -19,11 +19,8 @@ _T = TypeVar("_T")
 RunStatus: TypeAlias = Literal["running", "finished", "failed", "killed"]
 """A Run's lifecycle status."""
 
-CardRole: TypeAlias = Literal["input", "output"]
-"""Whether a Run consumed or produced a linked Card."""
-
-Recording: TypeAlias = Literal["pending", "complete"]
-"""Whether every accepted record of the selected history is visible."""
+RunArtifactKind: TypeAlias = Literal["file", "table"]
+"""Whether a Run artifact reference names a stored file or a native Bifrost table."""
 
 ParameterType: TypeAlias = Literal["int", "float", "str", "bool", "json"]
 """A recorded parameter value's canonical tag."""
@@ -60,7 +57,6 @@ class RunQuery(TypedDict, total=False):
     ended_before: datetime
     metric_observed_from: datetime
     metric_observed_before: datetime
-    include_pending: bool
     sort: Mapping[str, Any]
     cursor: str
     limit: int
@@ -291,19 +287,11 @@ class HardwareRecording:
 
 @final
 class RunCardAssociation:
-    """One exact Card a Run consumed or produced."""
+    """One exact registered Card linked to a Run."""
 
     @property
     def card(self) -> CardRef:
         """The exact associated Card."""
-        ...
-    @property
-    def role(self) -> CardRole:
-        """``input`` or ``output``."""
-        ...
-    @property
-    def context(self) -> str | None:
-        """The user-chosen purpose, if any."""
         ...
 
 @final
@@ -322,10 +310,6 @@ class RunTableOutput:
     def table_name(self) -> str:
         """The resolved Bifrost table name."""
         ...
-    @property
-    def expected_rows(self) -> int | None:
-        """The rows the Run's accepted writes appended, known once the Run ended."""
-        ...
 
 @final
 class DownloadOutcome:
@@ -338,19 +322,31 @@ class DownloadOutcome:
 
 @final
 class RunArtifact:
-    """One named Artifact output of a Run."""
+    """One named output of a Run: a stored file reference or a native Bifrost table reference."""
 
+    @property
+    def kind(self) -> RunArtifactKind:
+        """``file`` or ``table``."""
+        ...
     @property
     def path(self) -> str:
         """The Run-relative logical path."""
         ...
     @property
-    def card(self) -> CardRef:
-        """The exact Artifact Card holding the output."""
+    def storage_path(self) -> str | None:
+        """The physical storage path in ``bifrost.storage.objects``, for ``file`` outputs."""
+        ...
+    @property
+    def table_uid(self) -> str | None:
+        """The resolved Bifrost table identity, for ``table`` outputs."""
+        ...
+    @property
+    def table_name(self) -> str | None:
+        """The resolved Bifrost table name, for ``table`` outputs."""
         ...
     @property
     def recorded_at(self) -> datetime:
-        """When the server recorded the association, in UTC."""
+        """When the server recorded the artifact reference, in UTC."""
         ...
     @property
     def current(self) -> bool:
@@ -408,14 +404,10 @@ class RunSummary:
     def source(self) -> ExperimentSource | None:
         """The producing source, ``None`` when none was recorded."""
         ...
-    @property
-    def recording(self) -> Recording:
-        """``pending`` until every accepted record is visible, then ``complete``."""
-        ...
 
 @final
 class RunRecord(RunSummary):
-    """One Run in full: its summary plus linked Cards, hardware state and table outputs."""
+    """One Run in full: its summary plus linked Cards and hardware state."""
 
     @property
     def cards(self) -> list[RunCardAssociation]:
@@ -424,10 +416,6 @@ class RunRecord(RunSummary):
     @property
     def hardware(self) -> HardwareRecording:
         """The recorded hardware state."""
-        ...
-    @property
-    def table_outputs(self) -> list[RunTableOutput]:
-        """The native table outputs the Run bound."""
         ...
 
 @final
@@ -441,10 +429,6 @@ class Page(Generic[_T]):
     @property
     def next_cursor(self) -> str | None:
         """The continuation of the same read; ``None`` on the last page."""
-        ...
-    @property
-    def recording(self) -> Recording:
-        """Whether the selected history is complete, independent of whether another page exists."""
         ...
 
 @final
@@ -688,8 +672,6 @@ class ExperimentRun:
     def log_model(
         self,
         card: ModelCard[Any] | CardRef,
-        role: CardRole = "output",
-        context: str | None = None,
         version_bump: VersionBump | None = None,
         save_args: ModelSaveArgs | None = None,
     ) -> CardRef:
@@ -697,8 +679,6 @@ class ExperimentRun:
 
         Args:
             card: A ``ModelCard``, declared through ``Cards.model``, or an exact Model reference.
-            role: ``input`` or ``output``.
-            context: The optional purpose, such as ``training``.
             version_bump: How a declared holder's version is derived.
             save_args: Options forwarded to a declared holder's interface.
 
@@ -707,15 +687,12 @@ class ExperimentRun:
 
         Raises:
             WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for a Card of
-                another kind or an invalid context, and the declaration's
-                errors.
+                another kind, and the declaration's errors.
         """
         ...
     def log_data(
         self,
         card: DataCard[Any] | CardRef,
-        role: CardRole = "output",
-        context: str | None = None,
         version_bump: VersionBump | None = None,
         save_args: DataSaveArgs | None = None,
     ) -> CardRef:
@@ -723,8 +700,6 @@ class ExperimentRun:
 
         Args:
             card: A ``DataCard``, declared through ``Cards.data``, or an exact Data reference.
-            role: ``input`` or ``output``.
-            context: The optional purpose, such as ``training``.
             version_bump: How a declared holder's version is derived.
             save_args: Options forwarded to a declared holder's interface.
 
@@ -733,15 +708,12 @@ class ExperimentRun:
 
         Raises:
             WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for a Card of
-                another kind or an invalid context, and the declaration's
-                errors.
+                another kind, and the declaration's errors.
         """
         ...
     def log_card(
         self,
         card: Any,
-        role: CardRole = "output",
-        context: str | None = None,
         version_bump: VersionBump | None = None,
         save_args: DataSaveArgs | ModelSaveArgs | None = None,
     ) -> CardRef:
@@ -749,8 +721,6 @@ class ExperimentRun:
 
         Args:
             card: Any declarable Card, declared through ``Cards.declare``, or an exact reference.
-            role: ``input`` or ``output``.
-            context: The optional purpose, such as ``training``.
             version_bump: How a declared holder's version is derived.
             save_args: Options forwarded to a declared holder's interface.
 
@@ -758,8 +728,7 @@ class ExperimentRun:
             The exact reference that was linked.
 
         Raises:
-            WyrdError: ``WYRD_EXPERIMENT_422_INVALID_INPUT`` for an invalid
-                context, and the declaration's errors.
+            WyrdError: The declaration's errors and queue errors.
         """
         ...
     def end(self, status: Literal["finished", "failed", "killed"] = "finished") -> RunSummary:
@@ -856,7 +825,7 @@ def get_run(run_id: str, *, client: WyrdClient | None = None) -> RunRecord:
         client: The client to read as; omitted, the configured one.
 
     Returns:
-        The Run, its linked Cards, hardware recording and table outputs.
+        The Run, its linked Cards and hardware recording.
 
     Raises:
         WyrdError: ``WYRD_EXPERIMENT_404_RUN_NOT_FOUND``.

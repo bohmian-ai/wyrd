@@ -760,54 +760,73 @@ async fn prepared_scalar_unsupported_input_uses_generic_decode() {
 /// Panics if `WYRD_ORACLE_WORK_DIAGNOSTICS=1` is active in the test process,
 /// if ordinary `QueryProfile` fails to emit, or if any work-diagnostic counter
 /// is recorded or emitted without explicit opt-in.
-#[tokio::test]
-async fn work_diagnostics_stays_off_with_ordinary_metrics_recorder_only() {
+#[test]
+fn work_diagnostics_stays_off_with_ordinary_metrics_recorder_only() {
     assert_ne!(
         std::env::var(WORK_DIAGNOSTICS_ENV).as_deref(),
         Ok("1"),
         "this test proves work diagnostics stays off when {WORK_DIAGNOSTICS_ENV} is not set to 1"
     );
 
-    let fixture = RealFileFixture::new();
-    let tenant = DataTenantId::new_v7();
-    let (batch, expected_count, _, _, _, _) = build_eligible_scalar_batch();
-
-    let mut writer = BifrostVortexWriter::try_new_with_options(
-        Vec::new(),
-        batch.schema_ref(),
-        "prepared-scalar-diag-off",
-        VortexWriterOptions {
-            time_column: Some("wyrd_ingested_at"),
-            two_layer_compact: true,
-            ..VortexWriterOptions::default()
-        },
-    )
-    .expect("open two-layer writer");
-    writer.write(&batch).expect("write batch");
-    let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish file");
-    let file_bytes = Bytes::from(raw_bytes);
-
-    let rel_path = "tenant/prepared_scalar_diag_off.vortex";
-    fixture
-        .warehouse
-        .storage()
-        .objects()
-        .put(&ObjectPath::from(rel_path), file_bytes.clone().into())
-        .await
-        .expect("put vortex object");
-
-    let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t";
     let recorder = wyrd_bench::BenchmarkRecorder::default();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build current-thread test runtime");
 
-    let (fused, batches) = execute_fused_scalar_sql(
-        Arc::clone(&fixture.warehouse),
-        tenant,
-        batch.schema(),
-        rel_path,
-        file_bytes.len(),
-        sql,
-    )
-    .await;
+    // Keep the ordinary `metrics` recorder active across fixture setup,
+    // planning, `fuse_vortex_plans`, execution, and `QueryProfile::fold_root`
+    // so any recorder-triggered work capture at any stage is caught.
+    let (fused, batches, expected_count) = metrics::with_local_recorder(&recorder, || {
+        rt.block_on(async {
+            let fixture = RealFileFixture::new();
+            let tenant = DataTenantId::new_v7();
+            let (batch, expected_count, _, _, _, _) = build_eligible_scalar_batch();
+
+            let mut writer = BifrostVortexWriter::try_new_with_options(
+                Vec::new(),
+                batch.schema_ref(),
+                "prepared-scalar-diag-off",
+                VortexWriterOptions {
+                    time_column: Some("wyrd_ingested_at"),
+                    two_layer_compact: true,
+                    ..VortexWriterOptions::default()
+                },
+            )
+            .expect("open two-layer writer");
+            writer.write(&batch).expect("write batch");
+            let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish file");
+            let file_bytes = Bytes::from(raw_bytes);
+
+            let rel_path = "tenant/prepared_scalar_diag_off.vortex";
+            fixture
+                .warehouse
+                .storage()
+                .objects()
+                .put(&ObjectPath::from(rel_path), file_bytes.clone().into())
+                .await
+                .expect("put vortex object");
+
+            let sql = "SELECT COUNT(val), SUM(val), AVG(val), MIN(val), MAX(val) FROM t";
+            let (fused, batches) = execute_fused_scalar_sql(
+                Arc::clone(&fixture.warehouse),
+                tenant,
+                batch.schema(),
+                rel_path,
+                file_bytes.len(),
+                sql,
+            )
+            .await;
+
+            let profile = QueryProfile::new_if_enabled()
+                .expect("ordinary metrics recorder must enable QueryProfile");
+            profile.fold_root(fused.as_ref());
+            drop(profile);
+
+            (fused, batches, expected_count)
+        })
+    });
+
     assert_eq!(batches.len(), 1);
     assert_eq!(
         batches[0]
@@ -818,13 +837,6 @@ async fn work_diagnostics_stays_off_with_ordinary_metrics_recorder_only() {
             .value(0),
         expected_count
     );
-
-    metrics::with_local_recorder(&recorder, || {
-        let profile = QueryProfile::new_if_enabled()
-            .expect("ordinary metrics recorder must enable QueryProfile");
-        profile.fold_root(fused.as_ref());
-        drop(profile);
-    });
 
     let counters = recorder.snapshot().counters;
     assert_eq!(

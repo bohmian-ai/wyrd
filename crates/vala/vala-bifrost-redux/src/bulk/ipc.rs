@@ -11,12 +11,15 @@ use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 
-use arrow::array::{ArrayData, ArrayDataBuilder, RecordBatchOptions, make_array};
+use arrow::array::{ArrayData, ArrayDataBuilder, ArrayRef, RecordBatchOptions, make_array};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
+use arrow::datatypes::Schema;
 use arrow::ipc::reader::StreamDecoder;
 use arrow::record_batch::RecordBatch;
 use bytes::{Bytes, BytesMut};
-use datafusion::execution::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use datafusion::execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
 use futures_util::{Stream, StreamExt as _};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -474,12 +477,123 @@ pub(crate) fn govern_batch_with_size_from_workspace(
     Ok(batches.pop().expect("single batch input yields one batch"))
 }
 
+/// Attaches deduplicated [`ChargedAllocation`] owners to every column in
+/// `batch` that is not pointer-identical (`Arc::ptr_eq`) to an already-governed
+/// column in `already_governed`, transferring newly allocated bytes out of
+/// `workspace` and returning `(governed_batch, backing_bytes)`.
+///
+/// Preserves exact backing identity and `FIND-R12-01` alias pinning for any
+/// newly allocated, cast, or stamped columns while avoiding redundant registry
+/// shard locks, double wrapping, and `ArrayDataBuilder::build` re-validation
+/// on unchanged caller columns that were already governed during IPC decode.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses the
+/// backing-capacity reservation, or [`BulkIngestError::Internal`] if rebuilding
+/// Arrow array views fails.
+pub(crate) fn govern_batch_preserving_governed_columns(
+    batch: RecordBatch,
+    already_governed: &ReservedBatch,
+    memory_pool: &Arc<dyn MemoryPool>,
+    consumer_name: &str,
+    workspace: Option<MemoryReservation>,
+) -> Result<(RecordBatch, usize), BulkIngestError> {
+    let orig_cols = already_governed.batch.columns();
+    let mut known_ptrs: Vec<usize> = orig_cols
+        .iter()
+        .map(|col| Arc::as_ptr(col).cast::<()>() as usize)
+        .collect();
+    known_ptrs.sort_unstable();
+    known_ptrs.dedup();
+
+    let num_cols = batch.num_columns();
+    let mut is_preserved = Vec::with_capacity(num_cols);
+    let mut new_col_indices = Vec::new();
+    let mut preserved_count = 0_usize;
+
+    for (idx, col) in batch.columns().iter().enumerate() {
+        let ptr = Arc::as_ptr(col).cast::<()>() as usize;
+        if known_ptrs.binary_search(&ptr).is_ok() {
+            is_preserved.push(true);
+            preserved_count += 1;
+        } else {
+            is_preserved.push(false);
+            new_col_indices.push(idx);
+        }
+    }
+
+    if new_col_indices.is_empty() {
+        drop(workspace);
+        let backing_bytes = if preserved_count == orig_cols.len() {
+            already_governed.backing_bytes
+        } else {
+            batch_backing_bytes(&batch)
+        };
+        return Ok((batch, backing_bytes));
+    }
+
+    let schema = batch.schema();
+    let new_fields: Vec<_> = new_col_indices
+        .iter()
+        .map(|&idx| schema.field(idx).clone())
+        .collect();
+    let new_columns: Vec<ArrayRef> = new_col_indices
+        .iter()
+        .map(|&idx| batch.column(idx).clone())
+        .collect();
+    let new_cols_schema = Arc::new(Schema::new(new_fields));
+    let new_cols_batch = RecordBatch::try_new_with_options(
+        new_cols_schema,
+        new_columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|error| BulkIngestError::Internal {
+        detail: format!("construct newly allocated columns RecordBatch: {error}"),
+    })?;
+
+    let (governed_new, new_backing_bytes) = govern_batch_with_size_from_workspace(
+        new_cols_batch,
+        memory_pool,
+        consumer_name,
+        workspace,
+    )?;
+
+    let mut final_columns: Vec<ArrayRef> = Vec::with_capacity(num_cols);
+    let mut new_pos = 0_usize;
+    for (idx, preserved) in is_preserved.into_iter().enumerate() {
+        if preserved {
+            final_columns.push(batch.column(idx).clone());
+        } else {
+            final_columns.push(governed_new.column(new_pos).clone());
+            new_pos += 1;
+        }
+    }
+
+    let governed = RecordBatch::try_new_with_options(
+        schema,
+        final_columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|error| BulkIngestError::Internal {
+        detail: format!("construct governed stamped RecordBatch: {error}"),
+    })?;
+
+    let backing_bytes = if preserved_count == orig_cols.len() {
+        already_governed
+            .backing_bytes
+            .saturating_add(new_backing_bytes)
+    } else {
+        batch_backing_bytes(&governed)
+    };
+    Ok((governed, backing_bytes))
+}
+
 /// Computes the deduplicated backing-allocation byte size retained across a
 /// slice of `batches`.
 ///
 /// Multiple slices or nonzero-offset views referencing the same underlying
 /// backing allocation are counted once at full retained backing capacity.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
     let mut raw_ranges = Vec::new();
@@ -528,7 +642,6 @@ pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
 /// Distinct columns or slices sharing one backing allocation are counted once
 /// at full retained backing capacity rather than multiplied by column count or
 /// scaled down by a slice's row fraction.
-#[cfg(test)]
 #[must_use]
 pub(crate) fn batch_backing_bytes(batch: &RecordBatch) -> usize {
     batches_backing_bytes(std::slice::from_ref(batch))
@@ -747,12 +860,31 @@ fn ipc_decode_worker_count(effective_cpu: usize) -> usize {
     (effective_cpu.max(1) / 4).max(2)
 }
 
+/// Cached header metadata for an in-progress Arrow IPC frame whose FlatBuffer
+/// header has already been parsed and validated while awaiting remaining body
+/// bytes.
+#[derive(Debug, Clone, Copy)]
+struct PendingFrameHeader {
+    /// Total wire byte length (`prefix_len + meta_len + body_len`).
+    total_wire_len: usize,
+    /// Pre-validated declared decoded bytes for uncompressed batches and
+    /// non-batch frames (`None` for compressed batches whose per-buffer 8-byte
+    /// uncompressed length prefixes are read once the full body arrives).
+    uncompressed_decoded_bytes: Option<usize>,
+    /// Classification of this IPC message.
+    kind: FrameKind,
+}
+
 /// Result of inspecting the leading Arrow IPC message frame in `wire_buf`
 /// before handing bytes to [`StreamDecoder`].
 enum PeekedFrame {
-    /// More wire bytes are needed before the complete message (header + body)
-    /// is available.
+    /// More wire bytes are needed before the FlatBuffer message header is
+    /// complete.
     Incomplete,
+    /// The FlatBuffer message header has been parsed and validated, and
+    /// `wire_buf` is awaiting the remaining body bytes up to
+    /// `PendingFrameHeader::total_wire_len`.
+    AwaitingBody(PendingFrameHeader),
     /// Arrow IPC end-of-stream marker (`8` bytes for continuation-framed,
     /// `4` bytes for legacy framing).
     EndOfStream {
@@ -914,7 +1046,11 @@ fn inspect_leading_frame(
     };
 
     if buf.len() < total_wire_len {
-        return Ok(PeekedFrame::Incomplete);
+        return Ok(PeekedFrame::AwaitingBody(PendingFrameHeader {
+            total_wire_len,
+            uncompressed_decoded_bytes: Some(0),
+            kind,
+        }));
     }
     Ok(PeekedFrame::CompleteMessage {
         wire_len: total_wire_len,
@@ -995,7 +1131,11 @@ fn inspect_batch_decoded_bytes(
             });
         }
         if buf.len() < total_wire_len {
-            return Ok(PeekedFrame::Incomplete);
+            return Ok(PeekedFrame::AwaitingBody(PendingFrameHeader {
+                total_wire_len,
+                uncompressed_decoded_bytes: Some(declared_decoded_bytes),
+                kind,
+            }));
         }
         return Ok(PeekedFrame::CompleteMessage {
             wire_len: total_wire_len,
@@ -1005,7 +1145,11 @@ fn inspect_batch_decoded_bytes(
     }
 
     if buf.len() < total_wire_len {
-        return Ok(PeekedFrame::Incomplete);
+        return Ok(PeekedFrame::AwaitingBody(PendingFrameHeader {
+            total_wire_len,
+            uncompressed_decoded_bytes: None,
+            kind,
+        }));
     }
     let declared_decoded_bytes = compressed_buffer_decoded_bytes(
         record_batch,
@@ -1882,6 +2026,7 @@ where
         wire_reservation: MemoryConsumer::new("bifrost-bulk-ipc-wire").register(&memory_pool),
         dict_reservation: MemoryConsumer::new("bifrost-bulk-ipc-dict").register(&memory_pool),
         has_seen_schema: false,
+        pending_frame: None,
         decode_tx: Some(decode_tx),
         memory_pool,
         config,
@@ -1932,6 +2077,10 @@ struct IpcStreamState<'a> {
     dict_reservation: MemoryReservation,
     /// Whether the leading non-batch schema message has been framed.
     has_seen_schema: bool,
+    /// Cached header metadata for an in-progress frame awaiting its remaining
+    /// body bytes so `wire_buf` reserves once per frame and skips redundant
+    /// FlatBuffer verification on intermediate chunks.
+    pending_frame: Option<PendingFrameHeader>,
     /// Bounded ordered queue delivering framed IPC messages to the blocking
     /// decoder task (`None` once closed for EOF/teardown).
     decode_tx: Option<mpsc::Sender<DecodeFrameWork>>,
@@ -2060,8 +2209,43 @@ impl IpcStreamState<'_> {
     /// blocking decoder closes its receiver.
     async fn drain_framed_messages(&mut self) -> Result<(), BulkIngestError> {
         while !self.wire_buf.is_empty() {
-            match inspect_leading_frame(&self.wire_buf, self.config, self.has_seen_schema)? {
+            let peeked = if let Some(pending) = self.pending_frame {
+                if self.wire_buf.len() < pending.total_wire_len {
+                    break;
+                }
+                self.pending_frame = None;
+                if let Some(declared_decoded_bytes) = pending.uncompressed_decoded_bytes {
+                    PeekedFrame::CompleteMessage {
+                        wire_len: pending.total_wire_len,
+                        declared_decoded_bytes,
+                        kind: pending.kind,
+                    }
+                } else {
+                    inspect_leading_frame(&self.wire_buf, self.config, self.has_seen_schema)?
+                }
+            } else {
+                inspect_leading_frame(&self.wire_buf, self.config, self.has_seen_schema)?
+            };
+
+            match peeked {
                 PeekedFrame::Incomplete => break,
+                PeekedFrame::AwaitingBody(pending) => {
+                    let pool_headroom = match self.memory_pool.memory_limit() {
+                        MemoryLimit::Finite(limit) => {
+                            limit.saturating_sub(self.memory_pool.reserved())
+                        }
+                        MemoryLimit::Infinite | MemoryLimit::Unknown => usize::MAX,
+                    };
+                    let needed = pending
+                        .total_wire_len
+                        .saturating_sub(self.wire_buf.len())
+                        .min(pool_headroom);
+                    if needed > 0 {
+                        self.wire_buf.reserve(needed);
+                    }
+                    self.pending_frame = Some(pending);
+                    break;
+                }
                 PeekedFrame::EndOfStream { wire_len } => {
                     let frame = self.wire_buf.split_to(wire_len).freeze();
                     let wire_reservation = self.wire_reservation.split(wire_len);
@@ -3006,6 +3190,9 @@ mod tests {
         );
     }
 
+    /// Verifies that parallel LZ4 `RecordBatch` decoding preserves exact FIFO
+    /// batch ordering across chunked streams and releases all pool
+    /// reservations to zero once decoded batches drop.
     #[tokio::test]
     async fn parallel_lz4_decode_preserves_fifo_order_and_releases_reservations() {
         let schema = Arc::new(Schema::new(vec![

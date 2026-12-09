@@ -38,12 +38,19 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
 use crate::catalog::{LayoutSortKey, NullOrder, SortDirection};
-use arrow::array::{ArrayData, RecordBatch};
+use arrow::array::{
+    Array as _, ArrayData, Date32Array, Date64Array, DurationMicrosecondArray,
+    DurationMillisecondArray, DurationNanosecondArray, DurationSecondArray, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, PrimitiveArray, RecordBatch,
+    Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+};
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, interleave_record_batch, lexsort_to_indices,
     take_record_batch,
 };
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{ArrowPrimitiveType, DataType, SchemaRef, TimeUnit};
 use arrow::ipc::CompressionType;
 use arrow::ipc::reader::FileReader as IpcFileReader;
 use arrow::ipc::writer::{FileWriter as IpcFileWriter, IpcWriteOptions};
@@ -123,6 +130,26 @@ pub(crate) const SPILL_BLOCK_ROWS: usize = 8_192;
 /// Target batch row count emitted into Vortex writers (`65,536` rows = 8
 /// aligned `8,192`-row granules = 1 Vortex segment).
 const MERGE_EMIT_ROWS: usize = 65_536;
+
+/// Minimum finite memory-pool limit (`256 MiB`) above which monotonic
+/// (`!had_inv`) spill runs write [`MERGE_EMIT_ROWS`] (`65,536`-row) blocks
+/// instead of [`SPILL_BLOCK_ROWS`] (`8,192`-row) blocks, cutting LZ4 frame and
+/// per-block governance overhead by 8x while preserving `8,192`-row blocks on
+/// tight test pools and unsorted runs.
+const MONOTONIC_LARGE_BLOCK_POOL_THRESHOLD: usize = 256 << 20;
+
+/// Returns the block row count for monotonic (`!had_inv`) spill runs derived
+/// from `memory_pool.memory_limit()`.
+#[must_use]
+fn monotonic_spill_block_rows(memory_pool: &Arc<dyn MemoryPool>) -> usize {
+    match memory_pool.memory_limit() {
+        MemoryLimit::Finite(limit) if limit >= MONOTONIC_LARGE_BLOCK_POOL_THRESHOLD => {
+            MERGE_EMIT_ROWS
+        }
+        MemoryLimit::Finite(_) => SPILL_BLOCK_ROWS,
+        MemoryLimit::Infinite | MemoryLimit::Unknown => MERGE_EMIT_ROWS,
+    }
+}
 
 /// Minimum rows per concurrent disjoint Vortex file sealer (`4M` rows yields
 /// 8 shards on 16/32 and 16 shards on 32/64 for 100M-row loads without
@@ -261,6 +288,275 @@ pub(crate) enum BatchOrder {
     },
     /// Batch has more than one inversion and requires full in-memory sorting.
     Unsorted,
+}
+
+/// Borrowed primitive sort-key column view supporting zero-allocation
+/// adjacent-row comparison with exact `arrow::row::RowConverter` semantics.
+enum PrimitiveSortColumn<'a> {
+    /// Borrowed `Int8` column.
+    Int8(&'a Int8Array),
+    /// Borrowed `Int16` column.
+    Int16(&'a Int16Array),
+    /// Borrowed `Int32` column.
+    Int32(&'a Int32Array),
+    /// Borrowed `Int64` column.
+    Int64(&'a Int64Array),
+    /// Borrowed `UInt8` column.
+    UInt8(&'a UInt8Array),
+    /// Borrowed `UInt16` column.
+    UInt16(&'a UInt16Array),
+    /// Borrowed `UInt32` column.
+    UInt32(&'a UInt32Array),
+    /// Borrowed `UInt64` column.
+    UInt64(&'a UInt64Array),
+    /// Borrowed `Date32` column.
+    Date32(&'a Date32Array),
+    /// Borrowed `Date64` column.
+    Date64(&'a Date64Array),
+    /// Borrowed `Timestamp(Second, _)` column.
+    TimestampSecond(&'a TimestampSecondArray),
+    /// Borrowed `Timestamp(Millisecond, _)` column.
+    TimestampMillisecond(&'a TimestampMillisecondArray),
+    /// Borrowed `Timestamp(Microsecond, _)` column.
+    TimestampMicrosecond(&'a TimestampMicrosecondArray),
+    /// Borrowed `Timestamp(Nanosecond, _)` column.
+    TimestampNanosecond(&'a TimestampNanosecondArray),
+    /// Borrowed `Time32(Second)` column.
+    Time32Second(&'a Time32SecondArray),
+    /// Borrowed `Time32(Millisecond)` column.
+    Time32Millisecond(&'a Time32MillisecondArray),
+    /// Borrowed `Time64(Microsecond)` column.
+    Time64Microsecond(&'a Time64MicrosecondArray),
+    /// Borrowed `Time64(Nanosecond)` column.
+    Time64Nanosecond(&'a Time64NanosecondArray),
+    /// Borrowed `Duration(Second)` column.
+    DurationSecond(&'a DurationSecondArray),
+    /// Borrowed `Duration(Millisecond)` column.
+    DurationMillisecond(&'a DurationMillisecondArray),
+    /// Borrowed `Duration(Microsecond)` column.
+    DurationMicrosecond(&'a DurationMicrosecondArray),
+    /// Borrowed `Duration(Nanosecond)` column.
+    DurationNanosecond(&'a DurationNanosecondArray),
+    /// Borrowed `Float32` column (compared via IEEE 754 `total_cmp`).
+    Float32(&'a Float32Array),
+    /// Borrowed `Float64` column (compared via IEEE 754 `total_cmp`).
+    Float64(&'a Float64Array),
+}
+
+/// Compares rows `a` and `b` of an ordered primitive array under `opts`
+/// (`nulls_first` and `descending`) with a null-free fast path.
+#[inline]
+fn cmp_ord_primitive<T>(arr: &PrimitiveArray<T>, a: usize, b: usize, opts: SortOptions) -> Ordering
+where
+    T: ArrowPrimitiveType,
+    T::Native: Ord,
+{
+    if arr.null_count() > 0 {
+        match (arr.is_null(a), arr.is_null(b)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => {
+                return if opts.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (false, true) => {
+                return if opts.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, false) => {}
+        }
+    }
+    let values = arr.values();
+    let ord = values[a].cmp(&values[b]);
+    if opts.descending { ord.reverse() } else { ord }
+}
+
+/// Compares rows `a` and `b` of a `Float32Array` under `opts` using
+/// `f32::total_cmp` (matching `arrow::row::RowConverter` ordering for signed
+/// zero and NaN).
+#[inline]
+fn cmp_f32_primitive(arr: &Float32Array, a: usize, b: usize, opts: SortOptions) -> Ordering {
+    if arr.null_count() > 0 {
+        match (arr.is_null(a), arr.is_null(b)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => {
+                return if opts.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (false, true) => {
+                return if opts.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, false) => {}
+        }
+    }
+    let values = arr.values();
+    let ord = values[a].total_cmp(&values[b]);
+    if opts.descending { ord.reverse() } else { ord }
+}
+
+/// Compares rows `a` and `b` of a `Float64Array` under `opts` using
+/// `f64::total_cmp` (matching `arrow::row::RowConverter` ordering for signed
+/// zero and NaN).
+#[inline]
+fn cmp_f64_primitive(arr: &Float64Array, a: usize, b: usize, opts: SortOptions) -> Ordering {
+    if arr.null_count() > 0 {
+        match (arr.is_null(a), arr.is_null(b)) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => {
+                return if opts.nulls_first {
+                    Ordering::Less
+                } else {
+                    Ordering::Greater
+                };
+            }
+            (false, true) => {
+                return if opts.nulls_first {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
+            }
+            (false, false) => {}
+        }
+    }
+    let values = arr.values();
+    let ord = values[a].total_cmp(&values[b]);
+    if opts.descending { ord.reverse() } else { ord }
+}
+
+impl PrimitiveSortColumn<'_> {
+    /// Compares rows `a` and `b` in this column under `opts`.
+    #[inline]
+    fn cmp_rows(&self, a: usize, b: usize, opts: SortOptions) -> Ordering {
+        match self {
+            Self::Int8(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Int16(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Int32(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Int64(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::UInt8(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::UInt16(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::UInt32(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::UInt64(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Date32(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Date64(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::TimestampSecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::TimestampMillisecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::TimestampMicrosecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::TimestampNanosecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Time32Second(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Time32Millisecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Time64Microsecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Time64Nanosecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::DurationSecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::DurationMillisecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::DurationMicrosecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::DurationNanosecond(arr) => cmp_ord_primitive(arr, a, b, opts),
+            Self::Float32(arr) => cmp_f32_primitive(arr, a, b, opts),
+            Self::Float64(arr) => cmp_f64_primitive(arr, a, b, opts),
+        }
+    }
+}
+
+/// Lexicographically compares row `a` against row `b` across `cols`.
+#[inline]
+fn compare_primitive_rows(
+    cols: &[(PrimitiveSortColumn<'_>, SortOptions)],
+    a: usize,
+    b: usize,
+) -> Ordering {
+    for &(ref col, opts) in cols {
+        let ord = col.cmp_rows(a, b, opts);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Attempts to borrow a single Arrow column as a [`PrimitiveSortColumn`],
+/// returning `None` for strings, binary, decimals, or complex types.
+fn try_borrow_primitive_column(col: &dyn arrow::array::Array) -> Option<PrimitiveSortColumn<'_>> {
+    match col.data_type() {
+        DataType::Int8 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Int8),
+        DataType::Int16 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Int16),
+        DataType::Int32 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Int32),
+        DataType::Int64 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Int64),
+        DataType::UInt8 => col.as_any().downcast_ref().map(PrimitiveSortColumn::UInt8),
+        DataType::UInt16 => col.as_any().downcast_ref().map(PrimitiveSortColumn::UInt16),
+        DataType::UInt32 => col.as_any().downcast_ref().map(PrimitiveSortColumn::UInt32),
+        DataType::UInt64 => col.as_any().downcast_ref().map(PrimitiveSortColumn::UInt64),
+        DataType::Date32 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Date32),
+        DataType::Date64 => col.as_any().downcast_ref().map(PrimitiveSortColumn::Date64),
+        DataType::Timestamp(TimeUnit::Second, _) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::TimestampSecond),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::TimestampMillisecond),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::TimestampMicrosecond),
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::TimestampNanosecond),
+        DataType::Time32(TimeUnit::Second) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Time32Second),
+        DataType::Time32(TimeUnit::Millisecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Time32Millisecond),
+        DataType::Time64(TimeUnit::Microsecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Time64Microsecond),
+        DataType::Time64(TimeUnit::Nanosecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Time64Nanosecond),
+        DataType::Duration(TimeUnit::Second) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::DurationSecond),
+        DataType::Duration(TimeUnit::Millisecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::DurationMillisecond),
+        DataType::Duration(TimeUnit::Microsecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::DurationMicrosecond),
+        DataType::Duration(TimeUnit::Nanosecond) => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::DurationNanosecond),
+        DataType::Float32 => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Float32),
+        DataType::Float64 => col
+            .as_any()
+            .downcast_ref()
+            .map(PrimitiveSortColumn::Float64),
+        _ => None,
+    }
 }
 
 /// Compiled sort specification for one table's `sort_keys`.
@@ -462,13 +758,55 @@ impl SortKeySpec {
         Ok((rows, reservation))
     }
 
+    /// Borrows all sort-key columns in `batch` as [`PrimitiveSortColumn`] views
+    /// paired with their [`SortOptions`], or returns `None` if any sort key has
+    /// a non-primitive type (e.g., string, binary, decimal, or nested).
+    fn try_borrow_primitive_columns<'a>(
+        &self,
+        batch: &'a RecordBatch,
+    ) -> Option<Vec<(PrimitiveSortColumn<'a>, SortOptions)>> {
+        let mut cols = Vec::with_capacity(self.col_indices.len());
+        for (&col_idx, &opts) in self.col_indices.iter().zip(self.sort_options.iter()) {
+            let view = try_borrow_primitive_column(batch.column(col_idx).as_ref())?;
+            cols.push((view, opts));
+        }
+        Some(cols)
+    }
+
+    /// Converts and reserves the single sort key at `row_idx` in `batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the single-row key workspace or copied key reservation, or
+    /// [`BulkIngestError::Internal`] if key conversion fails.
+    fn key_at_row_reserved(
+        &self,
+        batch: &RecordBatch,
+        row_idx: usize,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+    ) -> Result<ReservedKey, BulkIngestError> {
+        let (rows, res) =
+            self.convert_keys_reserved(&batch.slice(row_idx, 1), memory_pool, consumer_name)?;
+        let key = ReservedKey::from_row(rows.row(0), memory_pool, consumer_name)?;
+        drop(rows);
+        drop(res);
+        Ok(key)
+    }
+
     /// Scans `batch` in sort-key order and classifies it as [`BatchOrder::Monotonic`],
     /// [`BatchOrder::SingleWraparound`] (two monotonic halves split at the first
     /// inversion index), or [`BatchOrder::Unsorted`], returning `None` when
     /// `batch` is empty.
     ///
+    /// Uses a zero-allocation direct primitive-column scan when all sort keys
+    /// are primitive types, converting only boundary rows (`0`, `split_at - 1`,
+    /// `split_at`, `n - 1`) via `RowConverter`. Falls back to full-batch
+    /// `RowConverter` encoding for strings, binary, decimals, or complex types.
+    ///
     /// All returned boundary keys retain their [`MemoryReservation`] in
-    /// `memory_pool` after the temporary full-batch `Rows` workspace drops.
+    /// `memory_pool` after any temporary workspace drops.
     ///
     /// # Errors
     ///
@@ -484,6 +822,89 @@ impl SortKeySpec {
         if n == 0 {
             return Ok(None);
         }
+
+        if let Some(prim_cols) = self.try_borrow_primitive_columns(batch) {
+            let mut first_inversion: Option<usize> = None;
+            let mut second_inversion = false;
+            for i in 1..n {
+                if compare_primitive_rows(&prim_cols, i - 1, i) == Ordering::Greater {
+                    if first_inversion.is_none() {
+                        first_inversion = Some(i);
+                    } else {
+                        second_inversion = true;
+                        break;
+                    }
+                }
+            }
+            let order = match (first_inversion, second_inversion) {
+                (None, _) => {
+                    let first_key = self.key_at_row_reserved(
+                        batch,
+                        0,
+                        memory_pool,
+                        "bifrost-bulk-inspect-keys",
+                    )?;
+                    let last_key = if n == 1 {
+                        first_key.try_clone(memory_pool, "bifrost-bulk-inspect-keys")?
+                    } else {
+                        self.key_at_row_reserved(
+                            batch,
+                            n - 1,
+                            memory_pool,
+                            "bifrost-bulk-inspect-keys",
+                        )?
+                    };
+                    BatchOrder::Monotonic {
+                        first_key,
+                        last_key,
+                    }
+                }
+                (Some(split_at), false) => {
+                    let head_first_key = self.key_at_row_reserved(
+                        batch,
+                        0,
+                        memory_pool,
+                        "bifrost-bulk-inspect-keys",
+                    )?;
+                    let head_last_key = if split_at == 1 {
+                        head_first_key.try_clone(memory_pool, "bifrost-bulk-inspect-keys")?
+                    } else {
+                        self.key_at_row_reserved(
+                            batch,
+                            split_at - 1,
+                            memory_pool,
+                            "bifrost-bulk-inspect-keys",
+                        )?
+                    };
+                    let tail_first_key = self.key_at_row_reserved(
+                        batch,
+                        split_at,
+                        memory_pool,
+                        "bifrost-bulk-inspect-keys",
+                    )?;
+                    let tail_last_key = if split_at == n - 1 {
+                        tail_first_key.try_clone(memory_pool, "bifrost-bulk-inspect-keys")?
+                    } else {
+                        self.key_at_row_reserved(
+                            batch,
+                            n - 1,
+                            memory_pool,
+                            "bifrost-bulk-inspect-keys",
+                        )?
+                    };
+                    BatchOrder::SingleWraparound {
+                        split_at,
+                        head_first_key,
+                        head_last_key,
+                        tail_first_key,
+                        tail_last_key,
+                    }
+                }
+                (Some(_), true) => BatchOrder::Unsorted,
+            };
+            return Ok(Some(order));
+        }
+
         let (rows, key_res) =
             self.convert_keys_reserved(batch, memory_pool, "bifrost-bulk-inspect-keys")?;
         let mut first_inversion: Option<usize> = None;
@@ -1742,6 +2163,7 @@ fn spill_batches_to_run(
     }
 
     if !had_inv {
+        let block_rows = monotonic_spill_block_rows(memory_pool);
         let run = write_block_indexed_run(spec, schema, memory_pool, |write_block| {
             for reserved in &batches {
                 if cancel.load(AtomicOrdering::Acquire) {
@@ -1755,7 +2177,7 @@ fn spill_batches_to_run(
                     if cancel.load(AtomicOrdering::Acquire) {
                         return Err(BulkIngestError::ShuttingDown);
                     }
-                    let len = SPILL_BLOCK_ROWS.min(total_rows - offset);
+                    let len = block_rows.min(total_rows - offset);
                     let est_bytes = total_bytes
                         .saturating_mul(len)
                         .div_ceil(total_rows.max(1))
@@ -1844,6 +2266,15 @@ fn spill_ipc_write_options() -> (IpcWriteOptions, usize) {
     }
 }
 
+/// Test-only convenience wrapper around
+/// [`inspect_spilled_ipc_bounds_with_known_decoded`] that inspects a completed
+/// Arrow IPC spill file on disk without pre-computed per-block decoded sizes.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+/// metadata inspection reservations, or [`BulkIngestError::Internal`] /
+/// [`BulkIngestError::InvalidStream`] on I/O or framing errors.
 #[cfg(test)]
 fn inspect_spilled_ipc_bounds(
     path: &Path,
@@ -2309,6 +2740,27 @@ fn write_block_indexed_run(
     }))
 }
 
+/// Maximum number of contiguous `(batch_idx, start_row, end_row)` slices in
+/// one merge emit window that [`flush_interleaved_window`] concatenates via
+/// [`concat_batches`] before falling back to row-by-row
+/// [`interleave_record_batch`].
+const MAX_CONCAT_CONTIGUOUS_SLICES: usize = 64;
+
+/// Test-only counters observing which emit and key-conversion fast paths
+/// [`merge_key_range_with_stats`] executed.
+#[cfg(test)]
+#[derive(Default)]
+struct MergeTestStats {
+    /// Number of blocks emitted directly via the depth-1 zero-copy fast path.
+    direct_emits: AtomicUsize,
+    /// Number of windows emitted via `concat_batches`.
+    concat_emits: AtomicUsize,
+    /// Number of windows emitted via `interleave_record_batch`.
+    interleave_emits: AtomicUsize,
+    /// Number of interior blocks whose `convert_keys_reserved` call was skipped.
+    skipped_key_conversions: AtomicUsize,
+}
+
 /// Shared immutable inputs for [`merge_key_range_with_stats`].
 struct MergeRangeContext<'a> {
     /// Spilled sorted runs to scan.
@@ -2323,6 +2775,9 @@ struct MergeRangeContext<'a> {
     cancel: &'a AtomicBool,
     /// Optional high-water mark tracker for simultaneously open cursors.
     peak_open_cursors: Option<&'a AtomicUsize>,
+    /// Optional test-only fast-path execution counters.
+    #[cfg(test)]
+    test_stats: Option<&'a MergeTestStats>,
 }
 
 /// Executes an exact on-demand `8,192`-row block-decode k-way merge across all
@@ -2358,6 +2813,8 @@ pub(crate) fn merge_key_range(
         memory_pool,
         cancel,
         peak_open_cursors: None,
+        #[cfg(test)]
+        test_stats: None,
     };
     merge_key_range_with_stats(&ctx, emit)
 }
@@ -2391,6 +2848,8 @@ fn merge_key_range_with_stats(
         memory_pool,
         cancel,
         peak_open_cursors,
+        #[cfg(test)]
+        test_stats,
     } = *ctx;
     if cancel.load(AtomicOrdering::Acquire) {
         return Err(BulkIngestError::ShuttingDown);
@@ -2437,7 +2896,7 @@ fn merge_key_range_with_stats(
     let mut window_batches: Vec<(RecordBatch, usize)> = Vec::new();
     let mut window_row_counts: Vec<usize> = Vec::new();
     let mut indices: Vec<(usize, usize)> = Vec::with_capacity(MERGE_EMIT_ROWS);
-    let mut contiguous_range: Option<(usize, usize, usize)> = None;
+    let mut contiguous_slices: Option<Vec<(usize, usize, usize)>> = Some(Vec::new());
 
     loop {
         if cancel.load(AtomicOrdering::Acquire) {
@@ -2480,26 +2939,22 @@ fn merge_key_range_with_stats(
                     detail: format!("read spill run IPC header: {error}"),
                 }
             })?;
-            let matching_bounds: Vec<(usize, usize)> = next_run
-                .matching_blocks
-                .into_iter()
-                .map(|blk_idx| {
-                    let bound = next_run
-                        .run
-                        .blocks
-                        .get(blk_idx)
-                        .map_or(next_run.run.max_block_bytes, |b| b.decoded_bound_bytes);
-                    (blk_idx, bound)
-                })
-                .collect();
             let mut cursor = BlockRunCursor::new(
                 reader,
                 reader_reservation,
-                matching_bounds,
+                next_run.run,
+                next_run.matching_blocks,
                 shard.clone(),
                 Arc::clone(memory_pool),
             );
-            if cursor.advance(spec, cancel)? {
+            #[cfg(test)]
+            let skipped_counter = test_stats.map(|s| &s.skipped_key_conversions);
+            if cursor.advance(
+                spec,
+                cancel,
+                #[cfg(test)]
+                skipped_counter,
+            )? {
                 let run_idx = if let Some(slot) = free_slots.pop() {
                     cursors[slot] = Some(cursor);
                     slot
@@ -2520,50 +2975,118 @@ fn merge_key_range_with_stats(
             break;
         };
 
-        // Never advance past either the next active heap head OR the next
-        // unactivated pending run's effective_min_key.
-        let stop_key = match (heap.peek(), pending_runs.front()) {
-            (Some(top_idx), Some(pend)) => {
+        let whole_block_clear = {
+            let cursor = cursors[run_idx]
+                .as_ref()
+                .expect("heap run_idx refers to live cursor");
+            let max_key = cursor.current_block_max_key();
+            let heap_clear = heap.peek().is_none_or(|top_idx| {
                 let top_key = cursors[top_idx]
                     .as_ref()
                     .expect("heap run_idx refers to live cursor")
                     .current_key();
-                let pend_key = pend.effective_min_key.row();
-                if top_key <= pend_key {
-                    Some(top_key)
-                } else {
-                    Some(pend_key)
-                }
-            }
-            (Some(top_idx), None) => Some(
-                cursors[top_idx]
-                    .as_ref()
-                    .expect("heap run_idx refers to live cursor")
-                    .current_key(),
-            ),
-            (None, Some(pend)) => Some(pend.effective_min_key.row()),
-            (None, None) => None,
+                max_key <= top_key
+            });
+            let pend_clear = pending_runs
+                .front()
+                .is_none_or(|pend| max_key <= pend.effective_min_key.row());
+            heap_clear && pend_clear
         };
+
+        // Depth-1 / non-overlapping block zero-copy direct emit: bypasses
+        // `indices`, `window_batches`, `concat_batches`, and
+        // `interleave_record_batch` completely, and avoids decoding the next
+        // block until after `emit` consumes the current governed batch.
+        if whole_block_clear && indices.is_empty() {
+            let cursor = cursors[run_idx]
+                .as_mut()
+                .expect("heap run_idx refers to live cursor");
+            let start_row = cursor.row_idx;
+            let batch_end = cursor.current_batch_end;
+            let len = batch_end.saturating_sub(start_row);
+            if len > 0 && len <= MERGE_EMIT_ROWS {
+                let (batch, backing_bytes) = cursor.take_current_batch();
+                let slice = if start_row == 0 && batch_end == batch.num_rows() {
+                    batch
+                } else {
+                    batch.slice(start_row, len)
+                };
+                #[cfg(test)]
+                if let Some(stats) = test_stats {
+                    stats.direct_emits.fetch_add(1, AtomicOrdering::AcqRel);
+                }
+                emit(ReservedBatch::from_already_governed(slice, backing_bytes))?;
+                #[cfg(test)]
+                let skipped_counter = test_stats.map(|s| &s.skipped_key_conversions);
+                if cursor.advance(
+                    spec,
+                    cancel,
+                    #[cfg(test)]
+                    skipped_counter,
+                )? {
+                    heap.push(run_idx, &cursors);
+                } else {
+                    cursors[run_idx] = None;
+                    free_slots.push(run_idx);
+                    open_cursors = open_cursors.saturating_sub(1);
+                }
+                continue;
+            }
+        }
+
+        if !whole_block_clear {
+            cursors[run_idx]
+                .as_mut()
+                .expect("heap run_idx refers to live cursor")
+                .ensure_keys(spec)?;
+        }
 
         let (start_row, end_row) = {
             let cursor = cursors[run_idx]
                 .as_ref()
                 .expect("heap run_idx refers to live cursor");
             let start_row = cursor.row_idx;
-            let mut end_row = start_row + 1;
             let batch_end = cursor.current_batch_end;
+            let max_end = batch_end.min(start_row + (MERGE_EMIT_ROWS - indices.len()));
 
-            if let Some(bound) = stop_key {
-                while end_row < batch_end
-                    && (end_row - start_row + indices.len()) < MERGE_EMIT_ROWS
-                    && cursor.key_at(end_row) <= bound
-                {
-                    end_row += 1;
-                }
+            if whole_block_clear {
+                (start_row, max_end)
             } else {
-                end_row = batch_end.min(start_row + (MERGE_EMIT_ROWS - indices.len()));
+                // Never advance past either the next active heap head OR the
+                // next unactivated pending run's effective_min_key.
+                let stop_key = match (heap.peek(), pending_runs.front()) {
+                    (Some(top_idx), Some(pend)) => {
+                        let top_key = cursors[top_idx]
+                            .as_ref()
+                            .expect("heap run_idx refers to live cursor")
+                            .current_key();
+                        let pend_key = pend.effective_min_key.row();
+                        if top_key <= pend_key {
+                            Some(top_key)
+                        } else {
+                            Some(pend_key)
+                        }
+                    }
+                    (Some(top_idx), None) => Some(
+                        cursors[top_idx]
+                            .as_ref()
+                            .expect("heap run_idx refers to live cursor")
+                            .current_key(),
+                    ),
+                    (None, Some(pend)) => Some(pend.effective_min_key.row()),
+                    (None, None) => None,
+                };
+
+                let mut end_row = start_row + 1;
+                if let Some(bound) = stop_key {
+                    while end_row < max_end && cursor.key_at(end_row) <= bound {
+                        end_row += 1;
+                    }
+                } else {
+                    end_row = max_end;
+                }
+                (start_row, end_row)
             }
-            (start_row, end_row)
         };
 
         let cursor = cursors[run_idx]
@@ -2579,13 +3102,16 @@ fn merge_key_range_with_stats(
             idx
         };
 
-        if indices.is_empty() {
-            contiguous_range = Some((batch_idx, start_row, end_row));
-        } else if let Some((prev_batch, prev_start, prev_end)) = contiguous_range {
-            if prev_batch == batch_idx && prev_end == start_row {
-                contiguous_range = Some((prev_batch, prev_start, end_row));
+        if let Some(slices) = contiguous_slices.as_mut() {
+            if let Some((prev_batch, _prev_start, prev_end)) = slices.last_mut()
+                && *prev_batch == batch_idx
+                && *prev_end == start_row
+            {
+                *prev_end = end_row;
+            } else if slices.len() < MAX_CONCAT_CONTIGUOUS_SLICES {
+                slices.push((batch_idx, start_row, end_row));
             } else {
-                contiguous_range = None;
+                contiguous_slices = None;
             }
         }
 
@@ -2596,7 +3122,14 @@ fn merge_key_range_with_stats(
         }
 
         cursor.row_idx = end_row;
-        if cursor.advance(spec, cancel)? {
+        #[cfg(test)]
+        let skipped_counter = test_stats.map(|s| &s.skipped_key_conversions);
+        if cursor.advance(
+            spec,
+            cancel,
+            #[cfg(test)]
+            skipped_counter,
+        )? {
             heap.push(run_idx, &cursors);
         } else {
             // Drop exhausted cursor immediately to release file handle and block memory.
@@ -2610,9 +3143,12 @@ fn merge_key_range_with_stats(
                 &mut window_batches,
                 &mut window_row_counts,
                 &mut indices,
-                contiguous_range.take(),
+                contiguous_slices.take(),
                 memory_pool,
+                #[cfg(test)]
+                test_stats,
             )?;
+            contiguous_slices = Some(Vec::new());
             for cursor in cursors.iter_mut().flatten() {
                 cursor.window_batch_idx = None;
             }
@@ -2625,43 +3161,101 @@ fn merge_key_range_with_stats(
             &mut window_batches,
             &mut window_row_counts,
             &mut indices,
-            contiguous_range.take(),
+            contiguous_slices.take(),
             memory_pool,
+            #[cfg(test)]
+            test_stats,
         )?;
         emit(emitted)?;
     }
     Ok(())
 }
 
-/// Emits the accumulated merge window as one [`ReservedBatch`], taking a
-/// zero-copy fast path when all rows form a single contiguous range from one
-/// active block and otherwise calling [`interleave_record_batch`] across the
-/// `<= K` active resident `window_batches` after pre-reserving an output
-/// workspace in `memory_pool`.
+/// Emits the accumulated merge window as one [`ReservedBatch`]:
+/// 1. Zero-copy fast path when all rows form a single contiguous range from one
+///    active block.
+/// 2. Columnar [`concat_batches`] fast path when rows form a bounded number of
+///    non-interleaved contiguous slices (`<= MAX_CONCAT_CONTIGUOUS_SLICES`).
+/// 3. Row-by-row [`interleave_record_batch`] across active resident
+///    `window_batches` for heavily interleaved windows.
+///
+/// Pre-reserves the output workspace in `memory_pool` before any allocation.
 ///
 /// # Errors
 ///
 /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
 /// the output workspace reservation, or [`BulkIngestError::Internal`] on Arrow
-/// interleave failure.
+/// concat or interleave failure.
 fn flush_interleaved_window(
     window_batches: &mut Vec<(RecordBatch, usize)>,
     window_row_counts: &mut Vec<usize>,
     indices: &mut Vec<(usize, usize)>,
-    contiguous_range: Option<(usize, usize, usize)>,
+    contiguous_slices: Option<Vec<(usize, usize, usize)>>,
     memory_pool: &Arc<dyn MemoryPool>,
+    #[cfg(test)] test_stats: Option<&MergeTestStats>,
 ) -> Result<ReservedBatch, BulkIngestError> {
-    if let Some((batch_idx, start_row, end_row)) = contiguous_range {
-        let (batch, backing_bytes) = window_batches.swap_remove(batch_idx);
-        let slice = if start_row == 0 && end_row == batch.num_rows() {
-            batch
-        } else {
-            batch.slice(start_row, end_row - start_row)
-        };
-        window_batches.clear();
-        window_row_counts.clear();
-        indices.clear();
-        return Ok(ReservedBatch::from_already_governed(slice, backing_bytes));
+    if let Some(slices) = contiguous_slices {
+        if slices.len() == 1 {
+            let (batch_idx, start_row, end_row) = slices[0];
+            let (batch, backing_bytes) = window_batches.swap_remove(batch_idx);
+            let slice = if start_row == 0 && end_row == batch.num_rows() {
+                batch
+            } else {
+                batch.slice(start_row, end_row - start_row)
+            };
+            window_batches.clear();
+            window_row_counts.clear();
+            indices.clear();
+            #[cfg(test)]
+            if let Some(stats) = test_stats {
+                stats.direct_emits.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            return Ok(ReservedBatch::from_already_governed(slice, backing_bytes));
+        }
+        if slices.len() > 1 {
+            let estimated_bytes: usize = window_batches
+                .iter()
+                .zip(window_row_counts.iter())
+                .map(|((batch, backing_bytes), &picked)| {
+                    let total_rows = batch.num_rows().max(1);
+                    let base_bytes = batch_buffer_bytes(batch).max(*backing_bytes);
+                    base_bytes.saturating_mul(picked).div_ceil(total_rows)
+                })
+                .fold(0_usize, usize::saturating_add)
+                .max(1);
+            let emit_ws =
+                reserve_pool_bytes(memory_pool, "bifrost-bulk-merge-emit", estimated_bytes)?;
+            let schema = window_batches[0].0.schema();
+            let sliced: Vec<RecordBatch> = slices
+                .into_iter()
+                .map(|(batch_idx, start_row, end_row)| {
+                    let batch = &window_batches[batch_idx].0;
+                    if start_row == 0 && end_row == batch.num_rows() {
+                        batch.clone()
+                    } else {
+                        batch.slice(start_row, end_row - start_row)
+                    }
+                })
+                .collect();
+            let merged =
+                concat_batches(&schema, &sliced).map_err(|error| BulkIngestError::Internal {
+                    detail: format!("concat contiguous k-way merged slices: {error}"),
+                })?;
+            drop(sliced);
+            window_batches.clear();
+            window_row_counts.clear();
+            indices.clear();
+            #[cfg(test)]
+            if let Some(stats) = test_stats {
+                stats.concat_emits.fetch_add(1, AtomicOrdering::AcqRel);
+            }
+            return ReservedBatch::try_new_from_workspace(
+                merged,
+                memory_pool,
+                "bifrost-bulk-merge-emit",
+                emit_ws,
+            );
+        }
     }
 
     let estimated_bytes: usize = window_batches
@@ -2685,6 +3279,10 @@ fn flush_interleaved_window(
     window_batches.clear();
     window_row_counts.clear();
     indices.clear();
+    #[cfg(test)]
+    if let Some(stats) = test_stats {
+        stats.interleave_emits.fetch_add(1, AtomicOrdering::AcqRel);
+    }
     ReservedBatch::try_new_from_workspace(merged, memory_pool, "bifrost-bulk-merge-emit", emit_ws)
 }
 
@@ -2785,19 +3383,25 @@ struct BlockRunCursor {
     /// Live reservation covering `reader`'s footer, metadata, dictionaries, and
     /// buffered I/O window.
     _reader_reservation: MemoryReservation,
-    /// Ordered list of `(block_idx, decoded_bound_bytes)` intersecting `shard`.
-    matching_blocks: Vec<(usize, usize)>,
+    /// Shared run metadata providing per-block `[min_key, max_key]` and decoded
+    /// byte bounds without copying keys.
+    run: Arc<SpilledBlockRun>,
+    /// Ordered list of IPC block indices intersecting `shard`.
+    matching_blocks: Vec<usize>,
     /// Next position into `matching_blocks` to decode on demand.
     next_block_pos: usize,
+    /// Block index of `current_batch` inside `self.run.blocks`.
+    current_block_idx: usize,
     /// Active key-range filter `[lo, hi)`.
     shard: KeyRangeShard,
     /// Shared memory pool governing decoded blocks and converted sort keys.
     memory_pool: Arc<dyn MemoryPool>,
-    /// Currently resident governed `8,192`-row block (at most one per active run).
+    /// Currently resident governed block (at most one per active run).
     current_batch: Option<RecordBatch>,
     /// Cached deduplicated backing-allocation bytes for `current_batch`.
     current_batch_backing_bytes: usize,
-    /// Converted sort keys for `current_batch`.
+    /// Converted sort keys for `current_batch` (`None` on interior blocks
+    /// until row-level comparison is actually needed).
     current_keys: Option<arrow::row::Rows>,
     /// Live reservation covering `current_keys`.
     keys_reservation: Option<MemoryReservation>,
@@ -2817,15 +3421,18 @@ impl BlockRunCursor {
     fn new(
         reader: IpcFileReader<BufReader<File>>,
         reader_reservation: MemoryReservation,
-        matching_blocks: Vec<(usize, usize)>,
+        run: Arc<SpilledBlockRun>,
+        matching_blocks: Vec<usize>,
         shard: KeyRangeShard,
         memory_pool: Arc<dyn MemoryPool>,
     ) -> Self {
         Self {
             reader,
             _reader_reservation: reader_reservation,
+            run,
             matching_blocks,
             next_block_pos: 0,
+            current_block_idx: 0,
             shard,
             memory_pool,
             current_batch: None,
@@ -2838,13 +3445,33 @@ impl BlockRunCursor {
         }
     }
 
+    /// Lazily converts and reserves sort keys for `current_batch` if deferred
+    /// on an interior block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `self.memory_pool`
+    /// refuses the key reservation, or [`BulkIngestError::Internal`] if key
+    /// conversion fails.
+    fn ensure_keys(&mut self, spec: &SortKeySpec) -> Result<(), BulkIngestError> {
+        if self.current_keys.is_some() {
+            return Ok(());
+        }
+        let batch = self.current_batch.as_ref().expect("current_batch loaded");
+        let (keys, keys_res) =
+            spec.convert_keys_reserved(batch, &self.memory_pool, "bifrost-bulk-merge-cursor-keys")?;
+        self.current_keys = Some(keys);
+        self.keys_reservation = Some(keys_res);
+        Ok(())
+    }
+
     /// Returns the converted sort key at `row` inside the currently resident
     /// block.
     ///
     /// # Panics
     ///
-    /// Panics if called before [`Self::advance`] has loaded a resident block
-    /// or if `row` is out of bounds for the resident block.
+    /// Panics if called before [`Self::ensure_keys`] has populated
+    /// `current_keys` or if `row` is out of bounds for the resident block.
     fn key_at(&self, row: usize) -> arrow::row::Row<'_> {
         self.current_keys
             .as_ref()
@@ -2852,13 +3479,35 @@ impl BlockRunCursor {
             .row(row)
     }
 
-    /// Returns the converted sort key at the cursor's current `row_idx`.
+    /// Returns the converted sort key at the cursor's current `row_idx`, using
+    /// the pre-indexed block `min_key` when `row_idx == 0` and full-block key
+    /// conversion was deferred.
     ///
     /// # Panics
     ///
     /// Panics if called before [`Self::advance`] has loaded a resident block.
     fn current_key(&self) -> arrow::row::Row<'_> {
-        self.key_at(self.row_idx)
+        if let Some(keys) = self.current_keys.as_ref() {
+            keys.row(self.row_idx)
+        } else {
+            debug_assert_eq!(self.row_idx, 0);
+            self.run.blocks[self.current_block_idx].min_key.row()
+        }
+    }
+
+    /// Returns the maximum sort key within `[self.row_idx, self.current_batch_end)`
+    /// of the currently resident block, using the pre-indexed block `max_key`
+    /// when full-block key conversion was deferred.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before [`Self::advance`] has loaded a resident block.
+    fn current_block_max_key(&self) -> arrow::row::Row<'_> {
+        if let Some(keys) = self.current_keys.as_ref() {
+            keys.row(self.current_batch_end - 1)
+        } else {
+            self.run.blocks[self.current_block_idx].max_key.row()
+        }
     }
 
     /// Clones the currently resident governed `RecordBatch` (Arc-cheap) paired
@@ -2878,6 +3527,24 @@ impl BlockRunCursor {
         )
     }
 
+    /// Moves ownership of the currently resident governed `RecordBatch` and its
+    /// cached backing byte size out of the cursor for zero-copy direct emit,
+    /// marking the current block exhausted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before [`Self::advance`] has loaded a resident block.
+    fn take_current_batch(&mut self) -> (RecordBatch, usize) {
+        let batch = self.current_batch.take().expect("current_batch loaded");
+        let backing_bytes = self.current_batch_backing_bytes;
+        self.current_batch_backing_bytes = 0;
+        self.current_keys = None;
+        self.keys_reservation = None;
+        self.row_idx = self.current_batch_end;
+        self.window_batch_idx = None;
+        (batch, backing_bytes)
+    }
+
     /// Releases the currently resident block and converted sort keys.
     ///
     /// Any active merge window entry still holding a clone of `current_batch`
@@ -2893,8 +3560,12 @@ impl BlockRunCursor {
     }
 
     /// Ensures a valid row inside `shard` is positioned at `self.row_idx`,
-    /// decoding the next `8,192`-row block on demand when needed after
-    /// pre-reserving its serialized decoded bound in `self.memory_pool`.
+    /// decoding the next block on demand when needed after pre-reserving its
+    /// serialized decoded bound in `self.memory_pool`.
+    ///
+    /// For blocks strictly interior to `self.shard`
+    /// (`blk.min_key >= shard.lo && blk.max_key < shard.hi`), skips
+    /// `convert_keys_reserved` until row-level comparison is actually required.
     ///
     /// Returns `Ok(true)` when a valid row is positioned at `self.row_idx`, or
     /// `Ok(false)` once the run is exhausted for `self.shard`.
@@ -2909,21 +3580,30 @@ impl BlockRunCursor {
         &mut self,
         spec: &SortKeySpec,
         cancel: &AtomicBool,
+        #[cfg(test)] skipped_key_conversions: Option<&AtomicUsize>,
     ) -> Result<bool, BulkIngestError> {
         loop {
             if cancel.load(AtomicOrdering::Acquire) {
                 return Err(BulkIngestError::ShuttingDown);
             }
             if self.row_idx < self.current_batch_end {
+                if self.row_idx > 0 && self.current_keys.is_none() {
+                    self.ensure_keys(spec)?;
+                }
                 return Ok(true);
             }
             self.clear_current_block();
 
-            let Some(&(block_idx, decoded_bound)) = self.matching_blocks.get(self.next_block_pos)
-            else {
+            let Some(&block_idx) = self.matching_blocks.get(self.next_block_pos) else {
                 return Ok(false);
             };
             self.next_block_pos += 1;
+
+            let decoded_bound = self
+                .run
+                .blocks
+                .get(block_idx)
+                .map_or(self.run.max_block_bytes, |b| b.decoded_bound_bytes);
 
             // Admit the full serialized decoded bound BEFORE reading or
             // decompressing the LZ4_FRAME Arrow IPC block.
@@ -2957,13 +3637,41 @@ impl BlockRunCursor {
                 "bifrost-bulk-merge-cursor-block",
                 Some(decode_ws),
             )?;
+            let n = batch.num_rows();
+
+            let is_interior = self.run.blocks.get(block_idx).is_some_and(|blk| {
+                let lo_ok = self
+                    .shard
+                    .lo
+                    .as_ref()
+                    .is_none_or(|lo| blk.min_key.row() >= lo.row());
+                let hi_ok = self
+                    .shard
+                    .hi
+                    .as_ref()
+                    .is_none_or(|hi| blk.max_key.row() < hi.row());
+                lo_ok && hi_ok
+            });
+            if is_interior {
+                #[cfg(test)]
+                if let Some(counter) = skipped_key_conversions {
+                    counter.fetch_add(1, AtomicOrdering::AcqRel);
+                }
+                self.current_block_idx = block_idx;
+                self.row_idx = 0;
+                self.current_batch_end = n;
+                self.current_keys = None;
+                self.keys_reservation = None;
+                self.current_batch = Some(batch);
+                self.current_batch_backing_bytes = backing_bytes;
+                return Ok(true);
+            }
 
             let (keys, keys_res) = spec.convert_keys_reserved(
                 &batch,
                 &self.memory_pool,
                 "bifrost-bulk-merge-cursor-keys",
             )?;
-            let n = batch.num_rows();
 
             let start = if let Some(lo) = &self.shard.lo {
                 let mut l = 0_usize;
@@ -3004,6 +3712,7 @@ impl BlockRunCursor {
                 continue;
             }
             debug_assert!(self.shard.contains(keys.row(start)));
+            self.current_block_idx = block_idx;
             self.row_idx = start;
             self.current_batch_end = end;
             self.current_keys = Some(keys);
@@ -3270,6 +3979,7 @@ mod tests {
             memory_pool: &pool,
             cancel: &cancel,
             peak_open_cursors: Some(&peak_open),
+            test_stats: None,
         };
         merge_key_range_with_stats(&ctx, |reserved| {
             let batch = &reserved.batch;
@@ -3346,11 +4056,11 @@ mod tests {
         let unsorted_cids: Vec<i32> = (0..1_000_i32).rev().collect();
         let unsorted_times: Vec<i64> = (0..1_000_i64).collect();
         let reserved = make_reserved(&unsorted_cids, &unsorted_times, &tiny_pool);
-        let push_err = tiny_buf
+        let sort_err = tiny_buf
             .push(reserved)
+            .and_then(|()| tiny_buf.into_finish_plan(4, &cancel).map(|_| ()))
             .expect_err("sort workspace must fail under tiny pool");
-        assert!(matches!(push_err, BulkIngestError::CapacityExceeded { .. }));
-        drop(tiny_buf);
+        assert!(matches!(sort_err, BulkIngestError::CapacityExceeded { .. }));
         assert_eq!(
             tiny_pool.reserved(),
             0,
@@ -4786,6 +5496,9 @@ mod tests {
         );
     }
 
+    /// Verifies that unsorted pushes defer in-memory sorting until spill and
+    /// that the interleaved k-way merge emits all rows in exact global sort
+    /// order while releasing every pool reservation.
     #[test]
     fn unsorted_push_defers_sort_and_interleave_merge_preserves_order() {
         let schema = test_schema();
@@ -4862,6 +5575,291 @@ mod tests {
             pool.reserved(),
             0,
             "all reservations must release to 0 after interleaved merge"
+        );
+    }
+
+    /// Verifies that the zero-allocation primitive-column monotonicity scan in
+    /// [`SortKeySpec::inspect_batch_order_reserved`] classifies monotonic,
+    /// single-wraparound, and unsorted batches identically to `RowConverter`
+    /// across integers, dates, timestamps, floats (`-0.0`, `+0.0`, `NaN`),
+    /// nulls (`NullsFirst`/`NullsLast` × `Asc`/`Desc`), and multi-column keys.
+    #[test]
+    fn primitive_monotonicity_scan_matches_row_converter_across_types_nulls_and_wraparounds() {
+        let pool = bounded_memory_pool(16 << 20);
+        let assert_matches_row_converter = |spec: &SortKeySpec, batch: &RecordBatch| {
+            let actual = spec
+                .inspect_batch_order_reserved(batch, &pool)
+                .expect("inspect succeeds")
+                .expect("non-empty batch");
+            let (rows, res) = spec
+                .convert_keys_reserved(batch, &pool, "test-reference-rows")
+                .expect("reference convert_keys");
+            let mut first_inv: Option<usize> = None;
+            let mut second_inv = false;
+            for i in 1..batch.num_rows() {
+                if rows.row(i - 1) > rows.row(i) {
+                    if first_inv.is_none() {
+                        first_inv = Some(i);
+                    } else {
+                        second_inv = true;
+                        break;
+                    }
+                }
+            }
+            match (&actual, first_inv, second_inv) {
+                (
+                    BatchOrder::Monotonic {
+                        first_key,
+                        last_key,
+                    },
+                    None,
+                    false,
+                ) => {
+                    assert_eq!(first_key.row(), rows.row(0));
+                    assert_eq!(last_key.row(), rows.row(batch.num_rows() - 1));
+                }
+                (
+                    BatchOrder::SingleWraparound {
+                        split_at,
+                        head_first_key,
+                        head_last_key,
+                        tail_first_key,
+                        tail_last_key,
+                    },
+                    Some(exp_split),
+                    false,
+                ) => {
+                    assert_eq!(*split_at, exp_split);
+                    assert_eq!(head_first_key.row(), rows.row(0));
+                    assert_eq!(head_last_key.row(), rows.row(exp_split - 1));
+                    assert_eq!(tail_first_key.row(), rows.row(exp_split));
+                    assert_eq!(tail_last_key.row(), rows.row(batch.num_rows() - 1));
+                }
+                (BatchOrder::Unsorted, Some(_), true) => {}
+                _ => panic!(
+                    "primitive scan disagreed with RowConverter: first_inv={first_inv:?} second_inv={second_inv}"
+                ),
+            }
+            drop(actual);
+            drop(rows);
+            drop(res);
+        };
+
+        // 1. Multi-column primitive keys with nulls across all 4 (direction, null_order) combos.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Int32, true),
+            Field::new("k2", DataType::Float64, true),
+            Field::new("k3", DataType::Date32, true),
+        ]));
+        let batches = vec![
+            // Monotonic ascending with nulls first.
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![
+                        None,
+                        None,
+                        Some(1),
+                        Some(1),
+                        Some(2),
+                    ])),
+                    Arc::new(Float64Array::from(vec![
+                        None,
+                        Some(-0.0),
+                        Some(-0.0),
+                        Some(0.0),
+                        Some(f64::NAN),
+                    ])),
+                    Arc::new(Date32Array::from(vec![
+                        Some(10),
+                        Some(10),
+                        Some(11),
+                        Some(11),
+                        Some(12),
+                    ])),
+                ],
+            )
+            .expect("monotonic batch"),
+            // Single wraparound at index 3.
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![
+                        Some(10),
+                        Some(20),
+                        Some(30),
+                        Some(1),
+                        Some(5),
+                    ])),
+                    Arc::new(Float64Array::from(vec![
+                        Some(1.0),
+                        Some(2.0),
+                        Some(3.0),
+                        Some(-1.0),
+                        Some(0.0),
+                    ])),
+                    Arc::new(Date32Array::from(vec![
+                        Some(1),
+                        Some(2),
+                        Some(3),
+                        Some(0),
+                        Some(1),
+                    ])),
+                ],
+            )
+            .expect("wraparound batch"),
+            // Unsorted (>1 inversion).
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![
+                        Some(5),
+                        Some(1),
+                        Some(6),
+                        Some(2),
+                        Some(7),
+                    ])),
+                    Arc::new(Float64Array::from(vec![
+                        Some(1.0),
+                        Some(1.0),
+                        Some(1.0),
+                        Some(1.0),
+                        Some(1.0),
+                    ])),
+                    Arc::new(Date32Array::from(vec![
+                        Some(1),
+                        Some(1),
+                        Some(1),
+                        Some(1),
+                        Some(1),
+                    ])),
+                ],
+            )
+            .expect("unsorted batch"),
+        ];
+
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            for null_order in [NullOrder::First, NullOrder::Last] {
+                let keys = vec![
+                    LayoutSortKey {
+                        column: "k1".to_owned(),
+                        direction,
+                        null_order,
+                    },
+                    LayoutSortKey {
+                        column: "k2".to_owned(),
+                        direction,
+                        null_order,
+                    },
+                    LayoutSortKey {
+                        column: "k3".to_owned(),
+                        direction,
+                        null_order,
+                    },
+                ];
+                let spec = SortKeySpec::try_new("test.prim", &schema, &keys).expect("spec");
+                for batch in &batches {
+                    assert_matches_row_converter(&spec, batch);
+                }
+            }
+        }
+        assert_eq!(pool.reserved(), 0, "all reservations release to 0");
+    }
+
+    /// Verifies that depth-1 non-overlapping spilled runs take the zero-copy
+    /// direct emit path in [`merge_key_range_with_stats`] (bypassing
+    /// `interleave_record_batch` and `concat_batches`), skip
+    /// `convert_keys_reserved` on interior blocks, and release all pool
+    /// reservations to zero.
+    #[test]
+    fn depth_one_merge_emits_interior_blocks_zero_copy_without_interleave_or_key_conversion() {
+        let schema = test_schema();
+        let pool = bounded_memory_pool(64 << 20);
+        let spec = SortKeySpec::try_new("test.depth1_direct", &schema, &test_sort_keys())
+            .expect("valid sort spec");
+
+        let mut buf =
+            PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&pool), 4 * 1024);
+        buf.max_buffer_bytes = 256 * 1024;
+
+        // Push 3 strictly disjoint monotonic runs, each spanning multiple
+        // `SPILL_BLOCK_ROWS` blocks so interior blocks exist.
+        let mut expected: Vec<(i32, i64)> = Vec::new();
+        for run_idx in 0_i32..3 {
+            let base = run_idx * 30_000;
+            let ids: Vec<i32> = (base..base + 20_000).collect();
+            let ts: Vec<i64> = ids.iter().map(|&id| i64::from(id) * 10).collect();
+            for (&id, &t) in ids.iter().zip(ts.iter()) {
+                expected.push((id, t));
+            }
+            buf.push(make_reserved(&ids, &ts, &pool))
+                .expect("push monotonic batch");
+            buf.spill_buffered_run().expect("spill monotonic run");
+        }
+        buf.drain_all_spills(&AtomicBool::new(false))
+            .expect("drain spill workers");
+        assert_eq!(buf.spilled_runs.len(), 3);
+
+        let full_shard = KeyRangeShard { lo: None, hi: None };
+        let cancel = AtomicBool::new(false);
+        let peak_open = AtomicUsize::new(0);
+        let stats = MergeTestStats::default();
+        let mut actual: Vec<(i32, i64)> = Vec::new();
+        let ctx = MergeRangeContext {
+            runs: &buf.spilled_runs,
+            shard: &full_shard,
+            spec: &buf.spec,
+            memory_pool: &pool,
+            cancel: &cancel,
+            peak_open_cursors: Some(&peak_open),
+            test_stats: Some(&stats),
+        };
+        merge_key_range_with_stats(&ctx, |reserved| {
+            let c = reserved
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("counter_id");
+            let t = reserved
+                .batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("event_time");
+            for i in 0..reserved.batch.num_rows() {
+                actual.push((c.value(i), t.value(i)));
+            }
+            Ok(())
+        })
+        .expect("depth-1 merge succeeds");
+        drop(buf);
+
+        assert_eq!(actual, expected);
+        assert_eq!(peak_open.load(AtomicOrdering::Acquire), 1);
+        assert!(
+            stats.direct_emits.load(AtomicOrdering::Acquire) >= 6,
+            "expected direct zero-copy emits for all blocks, got {}",
+            stats.direct_emits.load(AtomicOrdering::Acquire)
+        );
+        assert_eq!(
+            stats.interleave_emits.load(AtomicOrdering::Acquire),
+            0,
+            "depth-1 non-overlapping merge must never hit interleave_record_batch"
+        );
+        assert_eq!(
+            stats.concat_emits.load(AtomicOrdering::Acquire),
+            0,
+            "depth-1 non-overlapping merge must never hit concat_batches"
+        );
+        assert!(
+            stats.skipped_key_conversions.load(AtomicOrdering::Acquire) >= 6,
+            "interior blocks must skip convert_keys_reserved"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all reservations must release to 0 after depth-1 direct merge"
         );
     }
 }

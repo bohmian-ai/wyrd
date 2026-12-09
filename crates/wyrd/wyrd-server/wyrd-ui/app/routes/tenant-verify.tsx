@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { LoaderFunctionArgs } from 'react-router';
 import {
@@ -7,7 +7,6 @@ import {
   columnLabel,
   inputProblem,
   loadPanel,
-  resolveRange,
   validatePanel,
   type ChartProps,
   type FacetRailProps,
@@ -16,11 +15,11 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import type { VerifyCharts, VerifyFacets } from '$lib/server/support';
-import { PRESETS, appliedRange, moved, population, readState, writeState, zoomed, type ObserveState } from '$lib/observe-host';
+import { PRESETS, appliedRange, moved, population, readState, stateRange, writeState, zoomed, type ObserveState } from '$lib/observe-host';
 import { pullHref } from '$lib/repositories-host';
 import { VERIFY_FACETS, VERIFY_GROUPS, VERIFY_OPEN, verifyInputs } from '$lib/verify-host';
-import { exceptParams } from '~/lib/revalidate';
-import { mergedRail, useFacetReads, useLive, useSupport } from '~/lib/board';
+import { boardRevalidation } from '~/lib/revalidate';
+import { mergedRail, useBoard } from '~/lib/board';
 import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveRecordTable } from '~/components/RecordTable';
@@ -53,7 +52,7 @@ function counted(chart: ChartProps) {
 }
 
 /** Opening or closing a facet changes only `facets`, which the board reads on its own; the list is not read again. */
-export const shouldRevalidate = exceptParams('facets');
+export const shouldRevalidate = boardRevalidation('facets');
 
 /**
  * The Verify list as this tenant's browser session: one page of executions
@@ -66,10 +65,12 @@ export const shouldRevalidate = exceptParams('facets');
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const state = readState(url.searchParams);
-  const applied = RangeSchema.safeParse(appliedRange(state));
-  if (!applied.success) return { tenantKey, state, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
-  const range = resolveRange(applied.data);
+  const asked = readState(url.searchParams);
+  const applied = RangeSchema.safeParse(appliedRange(asked));
+  if (!applied.success) return { tenantKey, state: asked, range: undefined, problem: inputProblem('Verify', applied.error.issues[0]), list: undefined };
+  const range = stateRange(asked, applied.data);
+  // The state names the window its relative range resolved to, which paging and sorting keep.
+  const state = { ...asked, at: asked.from === undefined ? range.to : undefined };
   const listed = validatePanel('RecordTable', verifyInputs(state).list);
   if ('code' in listed) return { tenantKey, state, range, problem: listed, list: undefined };
   const context: LoadContext = { executor: nodeExecutor(session.client(), (path) => session.api('GET', path)), range, signal: request.signal };
@@ -91,7 +92,7 @@ export default function TenantVerify() {
   const openedExtras = extraVerifyFacets.filter((facet) => (search.get('facets')?.split(',') ?? []).includes(facet));
   const openFacets: readonly string[] = [...VERIFY_OPEN, ...openedExtras];
 
-  const href = (next: ObserveState, facetsList = openFacets) => {
+  const href = (next: ObserveState, facetsList: readonly string[] = openFacets) => {
     const search = writeState(moved(current, next));
     const extras = facetsList.filter((f) => !(VERIFY_OPEN as readonly string[]).includes(f));
     if (extras.length) search.set('facets', extras.join(','));
@@ -99,31 +100,31 @@ export default function TenantVerify() {
   };
   const go = (next: ObserveState) => navigate(href(next));
 
-  // The population's support: read when its params change, never for a page, sort or group.
-  const key = data.range && !data.problem ? writeState(population(current)).toString() : undefined;
+  // The population's support over the list's own tenant and window: read when they change, never for a page, sort or group.
+  const counts = data.range && writeState({ ...population(current), from: data.range.from, to: data.range.to });
   const supportHref = (facets?: string) => {
-    if (!data.range) return undefined;
-    const search = writeState({ ...population(current), from: data.range.from, to: data.range.to });
+    const search = new URLSearchParams(counts || undefined);
     if (facets) {
       search.set('facets', facets);
       search.set('charts', '0');
     }
     return `${base}/verify/support?${search}`;
   };
-  const support = useSupport<VerifyFacets & { charts: VerifyCharts }>(key, () => supportHref());
-  const extras = useFacetReads<VerifyFacets>((column) => supportHref(column));
-  const opened = useRef(openedExtras);
-  opened.current = openedExtras;
-  useEffect(() => {
-    void extras.reload(opened.current);
-  }, [key]);
-  useLive(current.live, data, () => Promise.all([support.reload(), extras.reload(opened.current)]));
+  const board = useBoard<VerifyFacets & { charts: VerifyCharts }, VerifyFacets>({
+    scope: counts && !data.problem ? `${data.tenantKey}\n${counts}` : undefined,
+    support: () => supportHref(),
+    facet: (column) => supportHref(column),
+    facets: openedExtras,
+    live: current.live,
+    data,
+    at: current.at,
+  });
+  const support = { value: board.support?.value, problem: board.support?.problem, pending: board.pending };
+  const extras = { reads: board.facets };
 
   const toggleExtraFacet = (col: string) => {
     const open = openFacets.includes(col);
     navigate(href(current, open ? openFacets.filter((c) => c !== col) : [...openFacets, col]), { replace: true, preventScrollReset: true });
-    if (open) extras.close(col);
-    else void extras.open(col);
   };
 
   const zoom = (factor: number) => {
@@ -276,7 +277,7 @@ export default function TenantVerify() {
                 </div>
               </section>
             )}
-            {!charts && !support.problem && key && (
+            {!charts && !support.problem && counts && (
               <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
                 Reading timelines…
               </p>

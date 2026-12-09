@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Form, Link, redirect, useActionData, useFetcher, useLoaderData, useNavigate, useSearchParams } from 'react-router';
 import type { ActionFunctionArgs, LoaderFunctionArgs } from 'react-router';
 import {
@@ -9,9 +9,9 @@ import {
   inputProblem,
   loadMetric,
   loadPanel,
-  resolveRange,
   spanTree,
   validatePanel,
+  KEY_COLUMNS,
   type FacetRailProps,
   type LoadContext,
   type Problem,
@@ -34,6 +34,7 @@ import {
   moved,
   population,
   readState,
+  stateRange,
   writeState,
   zoomed,
   type ObserveState,
@@ -43,19 +44,19 @@ import { requireTenantSession } from '~/server/session';
 import { WyrdChart } from '~/components/CompactChart';
 import { LiveTraceWaterfall } from '~/components/TraceWaterfall';
 import { LiveRecordDetail } from '~/components/RecordDetail';
-import { LiveRecordTable, Pager, type PageAsk } from '~/components/RecordTable';
+import { HoldNotice, LiveRecordTable, Pager, type PageAsk } from '~/components/RecordTable';
 import { LiveFacetRail } from '~/components/FacetRail';
 import { TimePicker } from '~/components/TimePicker';
 import { ObserveTop } from '~/components/observe/Console';
 import { MetricsExplorer } from '~/components/observe/MetricsExplorer';
 import { Badge, cn } from '~/components/ui/primitives';
-import { exceptParams } from '~/lib/revalidate';
-import { mergedRail, useFacetReads, useLive, useSupport } from '~/lib/board';
+import { boardRevalidation } from '~/lib/revalidate';
+import { mergedRail, useBoard, useLiveHold } from '~/lib/board';
 import type { loader as spanLoader } from './tenant-observe-span';
 import { useThemeMode } from '~/lib/chartTheme';
 
 /** Selecting a span or opening a facet reads only that; the list is not read again. */
-export const shouldRevalidate = exceptParams('span', 'facets');
+export const shouldRevalidate = boardRevalidation('span', 'facets');
 
 const DURATIONS = { p95: 'var(--observe)', p50: 'var(--declare)' } as const;
 const LEVELS = {
@@ -69,13 +70,13 @@ const LEVELS = {
 export async function loader({ params, request }: LoaderFunctionArgs) {
   const tenantKey = params.tenantKey ?? 'dev';
   const { session, url } = await requireTenantSession(tenantKey, request);
-  const listState = closed(readState(url.searchParams));
-  const signal = listState.signal;
-  const applied = RangeSchema.safeParse(appliedRange(listState));
+  const asked = closed(readState(url.searchParams));
+  const signal = asked.signal;
+  const applied = RangeSchema.safeParse(appliedRange(asked));
   if (!applied.success) {
     return {
       tenantKey,
-      state: listState,
+      state: asked,
       range: undefined,
       problem: inputProblem('Observe', applied.error.issues[0]),
       list: undefined,
@@ -88,7 +89,9 @@ export async function loader({ params, request }: LoaderFunctionArgs) {
     };
   }
 
-  const range = resolveRange(applied.data);
+  const range = stateRange(asked, applied.data);
+  // The state names the window its relative range resolved to, which paging and sorting keep.
+  const listState = { ...asked, at: asked.from === undefined ? range.to : undefined };
   const context: LoadContext = {
     executor: nodeExecutor(session.client(), (path) => session.api('GET', path)),
     range,
@@ -225,33 +228,53 @@ export default function TenantObserve() {
   const opened = searchParams.get('facets');
   const activeFacets = metrics ? [] : (opened === null ? (isLogs ? ['severity_text', 'service_name'] : []) : opened.split(',')).filter((c) => boardFacets.includes(c));
 
-  // The population's support and each opened facet: read when the population changes, never for a page, sort or column.
-  const key = data.range && !data.problem && !metrics ? writeState(population(current)).toString() : undefined;
+  // The population's support and each opened facet over the list's own tenant and window: read when they change, never for a page, sort or column.
+  const counts = data.range && writeState({ ...population(current), from: data.range.from, to: data.range.to });
   const supportHref = (facet?: string) => {
-    if (!data.range) return undefined;
-    const search = writeState({ ...population(current), from: data.range.from, to: data.range.to });
+    const search = new URLSearchParams(counts || undefined);
     if (facet) search.set('facet', facet);
     return `${base}/observe/support?${search}`;
   };
-  const support = useSupport<Awaited<ReturnType<typeof observeSupport>>>(key, () => supportHref());
-  const facetReads = useFacetReads<FacetRailProps>((column) => supportHref(column));
-  const openNow = useRef(activeFacets);
-  openNow.current = activeFacets;
-  useEffect(() => {
-    if (key) void facetReads.reload(openNow.current);
-  }, [key]);
-  useLive(current.live, data, () => Promise.all([support.reload(), facetReads.reload(openNow.current)]));
+  const board = useBoard<Awaited<ReturnType<typeof observeSupport>>, FacetRailProps>({
+    scope: counts && !data.problem && !metrics ? `${data.tenantKey}\n${counts}` : undefined,
+    support: () => supportHref(),
+    facet: (column) => supportHref(column),
+    facets: activeFacets,
+    live: current.live,
+    data,
+    at: current.at,
+  });
+  const support = { value: board.support?.value, problem: board.support?.problem };
   const rail = useMemo(
-    () => mergedRail(activeFacets, Object.fromEntries(Object.entries(facetReads.reads).map(([column, read]) => [column, read.value]))),
-    [facetReads.reads, activeFacets.join(',')],
+    () => mergedRail(activeFacets, Object.fromEntries(Object.entries(board.facets).map(([column, read]) => [column, read.value]))),
+    [board.facets],
   );
-  const boardProblems = [support.problem, ...Object.values(facetReads.reads).map((read) => read.problem)].filter((p) => p !== undefined);
+  const boardProblems = [support.problem, ...Object.values(board.facets).map((read) => read.problem)].filter((p) => p !== undefined);
+
+  // Live holds the list on screen while its reader works with it; a new workspace, population or list choice shows its own.
+  const detailOpen = Boolean(data.openTraceId || data.openLogKey);
+  const hold = useLiveHold(data.list, {
+    live: current.live,
+    scope: `${data.tenantKey}\n${writeState({ ...current, at: undefined, live: false })}`,
+    opened: detailOpen,
+    keys: (list) => {
+      if (list?.result.state !== 'populated') return [];
+      const rows = list.result.data.rows;
+      const at = KEY_COLUMNS[listSignal(current)].map((name) => rows.columns.findIndex((c) => c.name === name));
+      return rows.rows.map((row) => JSON.stringify(at.map((i) => row[i])));
+    },
+  });
+  const list = hold.shown;
   const brushed = ({ from, to }: { from: string; to: string }) => go(zoomed(current, Date.parse(from), Date.parse(to)));
   const onPage = (page: PageAsk) => go({ ...closed(current), page: 'after' in page ? { after: [...page.after] } : { before: [...page.before] } });
 
+  /** `params` with the reader's facet choice: none chosen keeps the defaults, and an explicit empty choice stays empty. */
+  const withFacets = (params: URLSearchParams) => {
+    if (opened !== null) params.set('facets', activeFacets.join(','));
+    return params;
+  };
   const buildUrl = (next: ObserveState, extra?: Record<string, string | null>) => {
-    const params = writeState(moved(current, next));
-    if (activeFacets.length) params.set('facets', activeFacets.join(','));
+    const params = withFacets(writeState(moved(current, next)));
     if (extra) {
       for (const [k, v] of Object.entries(extra)) {
         if (v === null) params.delete(k);
@@ -267,8 +290,6 @@ export default function TenantObserve() {
     const next = new URLSearchParams(searchParams);
     next.set('facets', (open ? activeFacets.filter((c) => c !== col) : [...activeFacets, col]).join(','));
     setSearchParams(next, { replace: true, preventScrollReset: true });
-    if (open) facetReads.close(col);
-    else void facetReads.open(col);
   };
 
   const toggleWhere = (column: string, value: string | number | boolean | null, not = false) => {
@@ -290,6 +311,7 @@ export default function TenantObserve() {
   const signalHref = (sig: ObserveState['signal']) =>
     `${base}/observe?${writeState({
       ...closed(current),
+      at: undefined,
       signal: sig,
       where: [],
       where_sql: '',
@@ -305,8 +327,7 @@ export default function TenantObserve() {
     }).toString()}`;
 
   const openTrace = (traceId: string, spanId?: string) => {
-    const next = new URLSearchParams(writeState(current));
-    if (activeFacets.length) next.set('facets', activeFacets.join(','));
+    const next = withFacets(writeState(current));
     next.set('trace', traceId);
     if (spanId) next.set('span', spanId);
     else next.delete('span');
@@ -315,8 +336,7 @@ export default function TenantObserve() {
   };
 
   const openLog = (keyObj: { time_unix_nano: string; wyrd_row_id: string }) => {
-    const next = new URLSearchParams(writeState(current));
-    if (activeFacets.length) next.set('facets', activeFacets.join(','));
+    const next = withFacets(writeState(current));
     next.set('log', JSON.stringify(keyObj));
     next.delete('trace');
     next.delete('span');
@@ -324,9 +344,7 @@ export default function TenantObserve() {
   };
 
   const closeDetail = () => {
-    const next = new URLSearchParams(writeState(closed(current)));
-    if (activeFacets.length) next.set('facets', activeFacets.join(','));
-    navigate(`${base}/observe?${next.toString()}`);
+    navigate(`${base}/observe?${withFacets(writeState(closed(current)))}`);
   };
 
   // The selected span lives in the URL; its record is read alone, so no page loader re-runs.
@@ -343,7 +361,6 @@ export default function TenantObserve() {
   // While the selected span's record is read, the last one shown stays, dimmed.
   const shownRecord = spanRecord ?? spanFetcher.data?.record ?? data.record;
 
-  const detailOpen = Boolean(data.openTraceId || data.openLogKey);
   useEffect(() => {
     if (!detailOpen) return;
     const onKeyDown = (event: KeyboardEvent) => event.key === 'Escape' && closeDetail();
@@ -358,13 +375,14 @@ export default function TenantObserve() {
       navigate(
         `${base}/observe?${writeState({
           ...closed(current),
+          at: undefined,
           signal: 'logs',
           where: [{ column: 'span_id', value: val }],
           where_sql: '',
         }).toString()}`
       );
     } else if (act === 'trace') {
-      const next = new URLSearchParams(writeState({ ...closed(current), signal: 'traces', where: [], where_sql: '' }));
+      const next = writeState({ ...closed(current), at: undefined, signal: 'traces', where: [], where_sql: '' });
       next.set('trace', val);
       navigate(`${base}/observe?${next.toString()}`);
     }
@@ -418,10 +436,10 @@ export default function TenantObserve() {
     };
   }, [data.waterfall]);
 
-  const logTableData = isLogs && data.list?.result.state === 'populated' ? data.list.result.data.rows : undefined;
+  const logTableData = isLogs && list?.result.state === 'populated' ? list.result.data.rows : undefined;
   const logCols = logTableData?.columns ?? [];
   const logRows = logTableData?.rows ?? [];
-  const logPage = isLogs && data.list?.result.state === 'populated' ? data.list.result.data.page : undefined;
+  const logPage = isLogs && list?.result.state === 'populated' ? list.result.data.page : undefined;
 
   const renderFacetRail = () => (
     <div className="space-y-3">
@@ -562,6 +580,11 @@ export default function TenantObserve() {
           </ul>
         )}
 
+        {board.pending && !support.value && !support.problem && (
+          <p role="status" className="m-0 font-mono text-[12px] text-[var(--muted)]">
+            Reading {isLogs ? 'timeline' : 'overview'}…
+          </p>
+        )}
         {boardProblems.map((issue, i) => (
           <p key={i} role="alert" className="m-0 rounded-[2px] border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3 font-mono text-[12px] text-[var(--danger)]">
             {issue.title}: {issue.detail}
@@ -592,8 +615,9 @@ export default function TenantObserve() {
               <div className="w-full shrink-0 lg:w-[172px]">{renderFacetRail()}</div>
 
               <div className="min-w-0 flex-1 overflow-hidden rounded-[2px] border border-[var(--border)] bg-[var(--surface)] shadow-[var(--card-shadow)]">
+                <HoldNotice hold={hold} noun="records" />
                 {logRows.length > 0 ? (
-                  <div className="overflow-x-auto">
+                  <div className="overflow-x-auto" {...hold.region}>
                     <table className="w-full text-left">
                       <thead>
                         <tr className="border-b border-[var(--border)] bg-[var(--surface-2)]/50 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--muted)]">
@@ -830,9 +854,10 @@ export default function TenantObserve() {
               )}
             >
               {filtersOpen && renderFacetRail()}
-              {data.list && (
+              {list && (
                 <LiveRecordTable
-                  table={data.list}
+                  table={list}
+                  hold={hold}
                   controls={listTools}
                   onSort={(sort) => go({ ...closed(current), sort })}
                   onPage={onPage}

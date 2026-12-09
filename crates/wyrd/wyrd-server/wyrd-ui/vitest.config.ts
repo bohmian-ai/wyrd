@@ -13,7 +13,7 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['app/**/*.test.ts', 'packages/ui/src/**/*.test.{ts,tsx}'],
+    include: ['app/**/*.test.{ts,tsx}', 'packages/ui/src/**/*.test.{ts,tsx}'],
     // Real-server tests run only when asked (the identity journey lane sets WYRD_UI_INTEGRATION and names its files).
     exclude: process.env.WYRD_UI_INTEGRATION ? configDefaults.exclude : [...configDefaults.exclude, '**/*.integration.test.ts'],
     // The package's built components import their stylesheets, which only Vite can load.

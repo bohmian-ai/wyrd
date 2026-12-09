@@ -21,6 +21,24 @@ import {
 import { fmtCount, fmtDuration } from 'wyrd-ai-ui/format';
 import { columnIndex, numeric } from 'wyrd-ai-ui/plot';
 import { Badge, cn } from './ui/primitives';
+import type { useLiveHold } from '~/lib/board';
+
+/** A Live list's hold: its state, its Resume and the handlers of the region it watches. */
+export type ListHold = Pick<ReturnType<typeof useLiveHold>, 'holding' | 'fresh' | 'resume' | 'region'>;
+
+/** While Live holds a list: what arrived meanwhile, and Resume, which shows the latest rows. */
+export function HoldNotice({ hold, noun }: { hold: ListHold; noun: string }) {
+  if (!hold.holding) return null;
+  return (
+    <button
+      type="button"
+      onClick={hold.resume}
+      className="flex w-full items-center gap-2 border-0 border-b border-[var(--border)] bg-[var(--declare-soft)] px-3.5 py-1.5 text-left font-mono text-[12px] text-[var(--declare)] cursor-pointer"
+    >
+      Live paused · {hold.fresh > 0 ? `↑ ${fmtCount(hold.fresh)} new ${noun}` : 'Resume'}
+    </button>
+  );
+}
 
 /** A list page's server cursors: the rows before and after it, when there are any. */
 export type ListPage = { readonly older?: readonly QueryParam[]; readonly newer?: readonly QueryParam[] };
@@ -59,6 +77,8 @@ interface LiveRecordTableProps {
   controls?: HTMLElement | null;
   /** A results grid: 30px rows, tabular numerals, and a header pinned over a body that scrolls both ways. */
   dense?: boolean;
+  /** A Live list's hold, which this table watches and offers to resume. */
+  hold?: ListHold;
 }
 
 const NOUNS = {
@@ -85,6 +105,7 @@ export function LiveRecordTable({
   onPage,
   controls,
   dense,
+  hold,
 }: LiveRecordTableProps) {
   const { input, result } = table;
   const signal = 'signal' in input ? input.signal : undefined;
@@ -533,7 +554,8 @@ export function LiveRecordTable({
         </div>
       )}
 
-      <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')}>
+      {hold && <HoldNotice hold={hold} noun={nouns[1]} />}
+      <div className={cn('overflow-x-auto', dense && 'max-h-[70vh] overflow-y-auto')} {...hold?.region}>
         {/* Content-sized columns: a narrow viewport scrolls the table sideways instead of crushing its cells. */}
         <table className="w-full text-left">
           <thead>

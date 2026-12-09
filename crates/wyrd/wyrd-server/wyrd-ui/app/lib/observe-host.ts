@@ -14,11 +14,13 @@ import {
   overviewQueries,
   signalColumns,
   sortColumns,
+  resolveRange,
   type AbsoluteRange,
   type HistogramView,
   type ListSort,
   type MetricAggregation,
-  type MetricInput
+  type MetricInput,
+  type Range
 } from 'wyrd-ai-ui/loaders';
 
 /** The Observe signals the host offers. */
@@ -50,6 +52,12 @@ export interface ObserveState {
   /** An absolute range, custom or zoomed, applied over the preset. */
   readonly from?: string;
   readonly to?: string;
+  /**
+   * The instant a relative range ended when its list was read. Paging,
+   * sorting, grouping and columns keep it, so one population is counted
+   * over one window; another population, or a Live refresh, resolves anew.
+   */
+  readonly at?: string;
   /** The zone instants are shown and typed in. */
   readonly tz: 'utc' | 'local';
   readonly where: readonly HostFilter[];
@@ -114,12 +122,14 @@ export function readState(params: Params): ObserveState {
   const after = json(params.get('after'));
   const before = json(params.get('before'));
   const by = json(params.get('by'));
+  const at = params.get('at');
   return {
     signal,
     mode: params.get('mode') === 'spans' ? 'spans' : 'traces',
     last: params.get('last') ?? '1h',
     from: absolute ? from : undefined,
     to: absolute ? to : undefined,
+    at: !absolute && at !== null && !Number.isNaN(Date.parse(at)) ? new Date(at).toISOString() : undefined,
     tz: params.get('tz') === 'local' ? 'local' : 'utc',
     where: Array.isArray(where) ? (where as HostFilter[]) : [],
     where_sql: params.get('where_sql') ?? '',
@@ -148,7 +158,7 @@ export function writeState(state: ObserveState): URLSearchParams {
   if (state.from !== undefined && state.to !== undefined) {
     params.set('from', state.from);
     params.set('to', state.to);
-  }
+  } else if (state.at !== undefined) params.set('at', state.at);
   if (state.tz === 'local') params.set('tz', 'local');
   if (state.where.length) params.set('where', JSON.stringify(state.where));
   if (state.where_sql.trim()) params.set('where_sql', state.where_sql);
@@ -204,6 +214,11 @@ export function selectedMetric(state: ObserveState): SelectedMetric | undefined 
   return { metric, type, unit, ...(typeof temporality === 'number' ? { temporality } : {}), ...(typeof monotonic === 'boolean' ? { monotonic } : {}) };
 }
 
+/** The applied range resolved to instants: a relative range ends at `at` when the state pins one, else now. */
+export function stateRange(state: ObserveState, applied: Range): AbsoluteRange {
+  return resolveRange(applied, state.at === undefined ? undefined : Date.parse(state.at));
+}
+
 /** The applied range: the absolute bounds, else the relative preset. */
 export function appliedRange(state: ObserveState): { from: string; to: string } | { last: string } {
   return state.from !== undefined && state.to !== undefined ? { from: state.from, to: state.to } : { last: state.last };
@@ -254,11 +269,14 @@ export function listInputs(state: ObserveState) {
 
 /**
  * `next`, back on the list's first page when it reads another list than
- * `state`: another signal, mode, range, WHERE, predicate or sort.
+ * `state`: another signal, mode, range, WHERE, predicate or sort. Another
+ * population also drops the pinned window, so its relative range resolves anew.
  */
 export function moved(state: ObserveState, next: ObserveState): ObserveState {
   const list = (each: ObserveState) => JSON.stringify([listSignal(each), each.last, each.from, each.to, each.where, each.where_sql, each.sort]);
-  return list(state) === list(next) ? next : { ...next, page: undefined };
+  const counted = (each: ObserveState) => writeState(population(each)).toString();
+  const windowed = counted(state) === counted(next) ? next : { ...next, at: undefined };
+  return list(state) === list(next) ? windowed : { ...windowed, page: undefined };
 }
 
 /** The state with nothing open in the drawer. */
@@ -273,7 +291,7 @@ export function closed(state: ObserveState): ObserveState {
  * or sorting names the same population and never reads its support again.
  */
 export function population(state: ObserveState): ObserveState {
-  return { ...closed(state), tz: 'utc', group: undefined, live: false, columns: undefined, sort: undefined, page: undefined, agg: undefined, by: undefined, apart: undefined, view: undefined, points: false };
+  return { ...closed(state), at: undefined, tz: 'utc', group: undefined, live: false, columns: undefined, sort: undefined, page: undefined, agg: undefined, by: undefined, apart: undefined, view: undefined, points: false };
 }
 
 /** The state over another absolute range, keeping the preset a reset returns to. */

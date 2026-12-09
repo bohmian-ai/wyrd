@@ -2,6 +2,7 @@
 import { expect, test, vi } from 'vitest';
 import type { Executor, QueryResult, WireRequest } from 'wyrd-ai-ui/loaders';
 import { loader, shouldRevalidate } from '~/routes/tenant-verify';
+import { pinWindow } from '~/lib/revalidate';
 import { loader as supportLoader } from '~/routes/tenant-verify-support';
 import { loader as observeLoader, shouldRevalidate as observeRevalidates } from '~/routes/tenant-observe';
 import { loader as observeSupportLoader } from '~/routes/tenant-observe-support';
@@ -39,7 +40,7 @@ async function cost(read: () => Promise<unknown>, rows: number) {
 }
 
 test('a Verify page, its next page and its sort read the list alone, the same at 1 and 50 rows', async () => {
-  for (const search of ['', '?after=%5B%222026-11-24T13%3A00%3A00Z%22%2C%22e-1%22%5D', '?sort=status&dir=asc']) {
+  for (const search of ['', '?after=%5B%222026-11-24T13%3A00%3A00Z%22%2C%22e-1%22%5D', '?sort=status:asc']) {
     const one = await cost(() => loader(args(`${PAGE}${search}`)), 1);
     expect(one).toHaveLength(1);
     expect(one[0]).toHaveLength(1);
@@ -57,6 +58,22 @@ test('the support route reads the population once, its cost the same at 1 and 50
   const opened = await cost(() => supportLoader(args(`${support}&facets=run_id&charts=0`)), 1);
   expect(opened[0]).toHaveLength(1);
   expect(await cost(() => supportLoader(args(`${support}&facets=run_id&charts=0`)), 50)).toEqual(opened);
+});
+
+test('a pinned relative window is the one the list reads, and pinning a shown window reruns no loader', async () => {
+  const pinned = (await loader(args(`${PAGE}?last=1h&at=2026-11-24T13:00:00.000Z`))) as { range: { from: string; to: string }; state: { at?: string } };
+  expect(pinned.range).toEqual({ from: '2026-11-24T12:00:00.000Z', to: '2026-11-24T13:00:00.000Z' });
+  expect(pinned.state.at).toBe('2026-11-24T13:00:00.000Z');
+  const fresh = (await loader(args(PAGE))) as { range: { to: string }; state: { at?: string } };
+  expect(fresh.state.at).toBe(fresh.range.to);
+  const revalidates = (from: string, to: string) =>
+    shouldRevalidate({ currentUrl: new URL(`${PAGE}${from}`), nextUrl: new URL(`${PAGE}${to}`), defaultShouldRevalidate: true } as never);
+  // Only the window the shown list was read over is added without a read; any other instant reads its own.
+  expect(revalidates('?last=1h', '?last=1h&at=2026-11-24T13%3A00%3A00.000Z')).toBe(true);
+  pinWindow('last=1h', '2026-11-24T13:00:00.000Z');
+  expect(revalidates('?last=1h', '?last=1h&at=2026-11-24T13%3A00%3A00.000Z')).toBe(false);
+  expect(revalidates('?last=1h', '?last=1h&at=2026-11-24T14%3A00%3A00.000Z')).toBe(true);
+  expect(revalidates('?last=1h&at=2026-11-24T13%3A00%3A00.000Z', '?last=1h')).toBe(true);
 });
 
 test('opening a facet reruns no loader; a new page or population does', () => {

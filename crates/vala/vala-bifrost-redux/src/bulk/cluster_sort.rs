@@ -72,6 +72,111 @@ const MERGE_EMIT_ROWS: usize = 65_536;
 /// ~`0.95 GiB` per file on 100M ClickBench across 6–7 concurrent sealers).
 const TARGET_ROWS_PER_SHARD: u64 = 15_000_000;
 
+/// Conservative retained memory budget (`512 KiB`) for the reusable
+/// `LZ4_FRAME` `FrameEncoder` (`BlockSize::Max256KB` hash table + input/output
+/// block buffers) owned by `arrow_ipc::writer::IpcWriteContext` across the
+/// complete lifetime of an open spill [`IpcFileWriter`].
+const SPILL_WRITER_LZ4_ENCODER_BYTES: usize = 512 * 1024;
+
+/// A heap-allocated Arrow [`OwnedRow`] sort key paired with its live
+/// [`MemoryReservation`].
+///
+/// Serves every retained sort-key owner in [`SortKeySpec`],
+/// [`PartitionSortBuffer`], [`BlockKeyRange`], [`SpilledBlockRun`], merge
+/// frontier state, and direct rollover state so copied key bytes remain charged
+/// in the shared [`MemoryPool`] from before allocation until the key drops.
+///
+/// Intentionally does not implement `Clone`: duplicating a key allocates a
+/// separate `Box<[u8]>` and must reserve its bytes explicitly via
+/// [`Self::try_clone`].
+pub(crate) struct ReservedKey {
+    /// Owned Arrow row-format sort key bytes.
+    key: OwnedRow,
+    /// Live pool reservation covering `key.as_ref().len()` bytes until drop.
+    _reservation: MemoryReservation,
+}
+
+impl ReservedKey {
+    /// Admits `row.as_ref().len()` bytes in `memory_pool` under `consumer_name`
+    /// before copying `row` into an owned heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the key reservation.
+    pub(crate) fn from_row(
+        row: arrow::row::Row<'_>,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+    ) -> Result<Self, BulkIngestError> {
+        let bytes = row.as_ref().len();
+        let reservation = reserve_pool_bytes(memory_pool, consumer_name, bytes)?;
+        Ok(Self {
+            key: row.owned(),
+            _reservation: reservation,
+        })
+    }
+
+    /// Admits `self.key.as_ref().len()` bytes in `memory_pool` under
+    /// `consumer_name` before cloning the underlying [`OwnedRow`] into a
+    /// separate heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
+    /// the cloned key reservation.
+    pub(crate) fn try_clone(
+        &self,
+        memory_pool: &Arc<dyn MemoryPool>,
+        consumer_name: &str,
+    ) -> Result<Self, BulkIngestError> {
+        let bytes = self.key.as_ref().len();
+        let reservation = reserve_pool_bytes(memory_pool, consumer_name, bytes)?;
+        Ok(Self {
+            key: self.key.clone(),
+            _reservation: reservation,
+        })
+    }
+
+    /// Returns a borrowed Arrow [`arrow::row::Row`] view of this key.
+    #[must_use]
+    pub(crate) fn row(&self) -> arrow::row::Row<'_> {
+        self.key.row()
+    }
+
+    /// Returns a shared reference to the underlying [`OwnedRow`].
+    #[must_use]
+    pub(crate) fn as_owned_row(&self) -> &OwnedRow {
+        &self.key
+    }
+}
+
+impl AsRef<[u8]> for ReservedKey {
+    fn as_ref(&self) -> &[u8] {
+        self.key.as_ref()
+    }
+}
+
+impl PartialEq for ReservedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for ReservedKey {}
+
+impl PartialOrd for ReservedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ReservedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
 /// Compiled sort specification for one table's `sort_keys`.
 pub(crate) struct SortKeySpec {
     /// Column indices in the conformed/stamped Arrow schema.
@@ -272,23 +377,27 @@ impl SortKeySpec {
     }
 
     /// Returns `true` when `batch` is already monotonically non-decreasing in
-    /// sort-key order, along with its `(first_key, last_key)` if non-empty.
+    /// sort-key order, along with its memory-reserved `(first_key, last_key)`
+    /// if non-empty.
+    ///
+    /// Both copied boundary keys retain their [`MemoryReservation`] in
+    /// `memory_pool` after the temporary full-batch `Rows` workspace drops.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
-    /// the converted-key workspace, or [`BulkIngestError::Internal`] if key
-    /// conversion fails.
+    /// the converted-key workspace or copied boundary reservations, or
+    /// [`BulkIngestError::Internal`] if key conversion fails.
     pub(crate) fn inspect_batch_order_reserved(
         &self,
         batch: &RecordBatch,
         memory_pool: &Arc<dyn MemoryPool>,
-    ) -> Result<Option<(bool, OwnedRow, OwnedRow)>, BulkIngestError> {
+    ) -> Result<Option<(bool, ReservedKey, ReservedKey)>, BulkIngestError> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(None);
         }
-        let (rows, _key_res) =
+        let (rows, key_res) =
             self.convert_keys_reserved(batch, memory_pool, "bifrost-bulk-inspect-keys")?;
         let mut is_sorted = true;
         for i in 1..n {
@@ -297,43 +406,45 @@ impl SortKeySpec {
                 break;
             }
         }
-        Ok(Some((
-            is_sorted,
-            rows.row(0).owned(),
-            rows.row(n - 1).owned(),
-        )))
+        let first = ReservedKey::from_row(rows.row(0), memory_pool, "bifrost-bulk-inspect-keys")?;
+        let last =
+            ReservedKey::from_row(rows.row(n - 1), memory_pool, "bifrost-bulk-inspect-keys")?;
+        drop(rows);
+        drop(key_res);
+        Ok(Some((is_sorted, first, last)))
     }
 
-    /// Returns `(first_key, last_key)` for a non-empty `batch`, reserving
-    /// converted-key memory in `memory_pool` under `consumer_name` before
-    /// converting rows.
+    /// Returns memory-reserved `(first_key, last_key)` for a non-empty `batch`,
+    /// reserving converted-key workspace and copied key bytes in `memory_pool`
+    /// under `consumer_name` before allocation.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
-    /// the key reservation, or [`BulkIngestError::Internal`] if key conversion
-    /// fails.
+    /// the key workspace or copied key reservations, or
+    /// [`BulkIngestError::Internal`] if key conversion fails.
     pub(crate) fn first_and_last_key_reserved(
         &self,
         batch: &RecordBatch,
         memory_pool: &Arc<dyn MemoryPool>,
         consumer_name: &str,
-    ) -> Result<Option<(OwnedRow, OwnedRow)>, BulkIngestError> {
+    ) -> Result<Option<(ReservedKey, ReservedKey)>, BulkIngestError> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(None);
         }
         let (first_rows, first_res) =
             self.convert_keys_reserved(&batch.slice(0, 1), memory_pool, consumer_name)?;
-        let first = first_rows.row(0).owned();
+        let first = ReservedKey::from_row(first_rows.row(0), memory_pool, consumer_name)?;
         drop(first_rows);
         drop(first_res);
         if n == 1 {
-            return Ok(Some((first.clone(), first)));
+            let last = first.try_clone(memory_pool, consumer_name)?;
+            return Ok(Some((first, last)));
         }
         let (last_rows, last_res) =
             self.convert_keys_reserved(&batch.slice(n - 1, 1), memory_pool, consumer_name)?;
-        let last = last_rows.row(0).owned();
+        let last = ReservedKey::from_row(last_rows.row(0), memory_pool, consumer_name)?;
         drop(last_rows);
         drop(last_res);
         Ok(Some((first, last)))
@@ -396,30 +507,33 @@ impl SortKeySpec {
         )
     }
 
-    /// Returns the sort key of the final row in `batch`, reserving converted-key
-    /// bytes in `memory_pool` before conversion, or `None` when `batch` is
-    /// empty.
+    /// Returns the memory-reserved sort key of the final row in `batch`,
+    /// reserving both conversion workspace and copied key bytes in
+    /// `memory_pool` before allocation, or `None` when `batch` is empty.
     ///
     /// # Errors
     ///
     /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
-    /// the key reservation, or [`BulkIngestError::Internal`] if sort-key
-    /// conversion fails.
+    /// the key workspace or copied key reservation, or
+    /// [`BulkIngestError::Internal`] if sort-key conversion fails.
     pub(crate) fn last_key(
         &self,
         batch: &RecordBatch,
         memory_pool: &Arc<dyn MemoryPool>,
-    ) -> Result<Option<OwnedRow>, BulkIngestError> {
+    ) -> Result<Option<ReservedKey>, BulkIngestError> {
         let n = batch.num_rows();
         if n == 0 {
             return Ok(None);
         }
-        let (rows, _res) = self.convert_keys_reserved(
+        let (rows, res) = self.convert_keys_reserved(
             &batch.slice(n - 1, 1),
             memory_pool,
             "bifrost-bulk-rollover-keys",
         )?;
-        Ok(Some(rows.row(0).owned()))
+        let key = ReservedKey::from_row(rows.row(0), memory_pool, "bifrost-bulk-rollover-keys")?;
+        drop(rows);
+        drop(res);
+        Ok(Some(key))
     }
 
     /// Returns the first row index in a non-decreasing sorted `batch` whose
@@ -439,7 +553,7 @@ impl SortKeySpec {
     pub(crate) fn first_row_strictly_greater_than(
         &self,
         batch: &RecordBatch,
-        boundary: &OwnedRow,
+        boundary: &ReservedKey,
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<usize, BulkIngestError> {
         let n = batch.num_rows();
@@ -492,14 +606,15 @@ impl SortKeySpec {
 }
 
 /// Key-only metadata for one `8,192`-row Arrow IPC block inside a spilled run.
-#[derive(Clone)]
 pub(crate) struct BlockKeyRange {
     /// Zero-based Arrow IPC record-batch index inside the run file.
     block_idx: usize,
-    /// First (minimum) sort key in this sorted block.
-    min_key: OwnedRow,
-    /// Last (maximum) sort key in this sorted block.
-    max_key: OwnedRow,
+    /// First (minimum) sort key in this sorted block, retaining its memory
+    /// reservation until the owning run drops.
+    min_key: ReservedKey,
+    /// Last (maximum) sort key in this sorted block, retaining its memory
+    /// reservation until the owning run drops.
+    max_key: ReservedKey,
     /// Exact row count of this block (`<= SPILL_BLOCK_ROWS`).
     row_count: usize,
     /// Conservative decoded byte bound for reading and decompressing this
@@ -512,13 +627,17 @@ pub(crate) struct BlockKeyRange {
 
 /// One spilled temporary Arrow IPC run file written in `8,192`-row blocks with
 /// a key-only block index, deleted automatically when all references drop.
+///
+/// Both the per-block keys in `blocks` and the separately allocated run
+/// endpoint aliases (`min_key`, `max_key`) retain their [`MemoryReservation`]
+/// through the lifetime of this run.
 pub(crate) struct SpilledBlockRun {
     /// Temporary IPC file path on local scratch disk.
     path: PathBuf,
-    /// Minimum sort key across the entire run.
-    min_key: OwnedRow,
-    /// Maximum sort key across the entire run.
-    max_key: OwnedRow,
+    /// Minimum sort key across the entire run (separately charged alias).
+    min_key: ReservedKey,
+    /// Maximum sort key across the entire run (separately charged alias).
+    max_key: ReservedKey,
     /// Conservative byte bound for `IpcFileReader::try_new` (footer, metadata,
     /// and any retained dictionary batches).
     reader_init_bytes: usize,
@@ -549,14 +668,14 @@ pub(crate) struct KeyRangeShard {
 
 impl KeyRangeShard {
     /// Returns `true` when `[min_key, max_key]` overlaps `[self.lo, self.hi)`.
-    fn overlaps(&self, min_key: &OwnedRow, max_key: &OwnedRow) -> bool {
+    fn overlaps(&self, min_key: &ReservedKey, max_key: &ReservedKey) -> bool {
         if let Some(lo) = &self.lo
-            && max_key < lo
+            && max_key.as_owned_row() < lo
         {
             return false;
         }
         if let Some(hi) = &self.hi
-            && min_key >= hi
+            && min_key.as_owned_row() >= hi
         {
             return false;
         }
@@ -622,8 +741,8 @@ impl ResidencyPlan {
         let mut max_cursor_bytes = 1_usize;
         let mut max_block_bytes = 1_usize;
         for run in runs {
-            events.push((&run.min_key, 0));
-            events.push((&run.max_key, 1));
+            events.push((run.min_key.as_owned_row(), 0));
+            events.push((run.max_key.as_owned_row(), 1));
             max_block_bytes = max_block_bytes.max(run.max_block_bytes);
             max_cursor_bytes =
                 max_cursor_bytes.max(run.reader_init_bytes.saturating_add(run.max_block_bytes));
@@ -650,7 +769,7 @@ impl ResidencyPlan {
             for blk in &run.blocks {
                 let rows = u64::try_from(blk.row_count).unwrap_or(0);
                 total_rows = total_rows.saturating_add(rows);
-                samples.push((&blk.min_key, rows));
+                samples.push((blk.min_key.as_owned_row(), rows));
             }
         }
 
@@ -782,8 +901,9 @@ pub(crate) struct PartitionSortBuffer {
     buffered_bytes: usize,
     /// Spilled `8,192`-row block-indexed sorted Arrow IPC runs.
     spilled_runs: Vec<Arc<SpilledBlockRun>>,
-    /// Highest key observed in `buffered` for O(1) cross-batch inversion detection.
-    window_last_key: Option<OwnedRow>,
+    /// Highest key observed in `buffered` for O(1) cross-batch inversion
+    /// detection, retaining its memory reservation until cleared or dropped.
+    window_last_key: Option<ReservedKey>,
     /// Whether any cross-batch inversion was observed inside `buffered`.
     window_had_inversion: bool,
 }
@@ -1140,11 +1260,13 @@ fn concat_reserved_batches(
 }
 
 /// Builds IPC write options with LZ4 frame compression when supported by the
-/// compiled `arrow-ipc` crate, falling back to uncompressed IPC otherwise.
-fn spill_ipc_write_options() -> IpcWriteOptions {
-    IpcWriteOptions::default()
-        .try_with_compression(Some(CompressionType::LZ4_FRAME))
-        .unwrap_or_default()
+/// compiled `arrow-ipc` crate, along with the conservative retained encoder
+/// byte budget held by `IpcWriteContext` for the writer's full lifetime.
+fn spill_ipc_write_options() -> (IpcWriteOptions, usize) {
+    match IpcWriteOptions::default().try_with_compression(Some(CompressionType::LZ4_FRAME)) {
+        Ok(options) => (options, SPILL_WRITER_LZ4_ENCODER_BYTES),
+        Err(_) => (IpcWriteOptions::default(), 0),
+    }
 }
 
 /// Per-file conservative decoded bounds inspected from the serialized
@@ -1378,23 +1500,24 @@ fn write_block_indexed_run(
     const SPILL_WRITER_INIT_BYTES: usize = 4096;
     const SPILL_WRITER_PER_BLOCK_BYTES: usize = 128;
 
+    let (ipc_options, retained_encoder_bytes) = spill_ipc_write_options();
     let writer_res = reserve_pool_bytes(
         memory_pool,
         "bifrost-bulk-spill-writer",
-        SPILL_WRITER_INIT_BYTES,
+        SPILL_WRITER_INIT_BYTES.saturating_add(retained_encoder_bytes),
     )?;
     let path =
         std::env::temp_dir().join(format!("wyrd-bulk-sort-run-{}.arrow", uuid::Uuid::now_v7()));
     let file = File::create(&path).map_err(|error| BulkIngestError::Internal {
         detail: format!("create spill run {}: {error}", path.display()),
     })?;
-    let mut writer = IpcFileWriter::try_new_with_options(file, schema, spill_ipc_write_options())
-        .map_err(|error| {
-        let _ = std::fs::remove_file(&path);
-        BulkIngestError::Internal {
-            detail: format!("open IPC writer for spill run: {error}"),
-        }
-    })?;
+    let mut writer =
+        IpcFileWriter::try_new_with_options(file, schema, ipc_options).map_err(|error| {
+            let _ = std::fs::remove_file(&path);
+            BulkIngestError::Internal {
+                detail: format!("open IPC writer for spill run: {error}"),
+            }
+        })?;
 
     let mut blocks = Vec::new();
 
@@ -1442,12 +1565,14 @@ fn write_block_indexed_run(
     }
 
     if let Err(error) = writer.finish() {
+        drop(writer);
         drop(writer_res);
         let _ = std::fs::remove_file(&path);
         return Err(BulkIngestError::Internal {
             detail: format!("finish spill run IPC file: {error}"),
         });
     }
+    drop(writer);
     drop(writer_res);
 
     if blocks.is_empty() {
@@ -1478,8 +1603,20 @@ fn write_block_indexed_run(
         max_block_bytes = max_block_bytes.max(decoded_bound.saturating_add(block.key_bound_bytes));
     }
 
-    let min_key = blocks[0].min_key.clone();
-    let max_key = blocks.last().expect("non-empty blocks").max_key.clone();
+    let min_key = blocks[0]
+        .min_key
+        .try_clone(memory_pool, "bifrost-bulk-spill-keys")
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
+    let max_key = blocks
+        .last()
+        .expect("non-empty blocks")
+        .max_key
+        .try_clone(memory_pool, "bifrost-bulk-spill-keys")
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })?;
     Ok(Some(SpilledBlockRun {
         path,
         min_key,
@@ -1552,8 +1689,10 @@ struct PendingRun {
     run: Arc<SpilledBlockRun>,
     /// Ordered list of IPC block indices intersecting the target shard.
     matching_blocks: Vec<usize>,
-    /// Shard-clamped lower bound key for frontier ordering (`max(first_block.min_key, shard.lo)`).
-    effective_min_key: OwnedRow,
+    /// Shard-clamped lower bound key for frontier ordering
+    /// (`max(first_block.min_key, shard.lo)`), retaining its memory charge
+    /// while queued in the frontier.
+    effective_min_key: ReservedKey,
 }
 
 /// Core implementation of [`merge_key_range`] with optional peak-open-cursor
@@ -1585,7 +1724,7 @@ fn merge_key_range_with_stats(
             continue;
         }
         let mut matching_blocks = Vec::new();
-        let mut first_block_min: Option<&OwnedRow> = None;
+        let mut first_block_min: Option<&ReservedKey> = None;
         for blk in &run.blocks {
             if shard.overlaps(&blk.min_key, &blk.max_key) {
                 if first_block_min.is_none() {
@@ -1598,8 +1737,10 @@ fn merge_key_range_with_stats(
             continue;
         };
         let effective_min_key = match &shard.lo {
-            Some(lo) if lo > first_min => lo.clone(),
-            _ => first_min.clone(),
+            Some(lo) if lo > first_min.as_owned_row() => {
+                ReservedKey::from_row(lo.row(), memory_pool, "bifrost-bulk-merge-cursor-keys")?
+            }
+            _ => first_min.try_clone(memory_pool, "bifrost-bulk-merge-cursor-keys")?,
         };
         pending_vec.push(PendingRun {
             run: Arc::clone(run),
@@ -1795,8 +1936,9 @@ fn flush_pending_slices(
 
 /// Min-heap entry for k-way run merging.
 struct MergeHeapItem {
-    /// Current sort key at the head of `run_idx`.
-    key: OwnedRow,
+    /// Current sort key at the head of `run_idx`, retaining its memory charge
+    /// while resident in the merge heap.
+    key: ReservedKey,
     /// Index into the active `cursors` vector.
     run_idx: usize,
 }
@@ -1937,13 +2079,17 @@ impl BlockRunCursor {
         &mut self,
         spec: &SortKeySpec,
         cancel: &AtomicBool,
-    ) -> Result<Option<OwnedRow>, BulkIngestError> {
+    ) -> Result<Option<ReservedKey>, BulkIngestError> {
         loop {
             if cancel.load(AtomicOrdering::Acquire) {
                 return Err(BulkIngestError::ShuttingDown);
             }
             if self.row_idx < self.current_batch_end {
-                return Ok(Some(self.key_at(self.row_idx).owned()));
+                return Ok(Some(ReservedKey::from_row(
+                    self.key_at(self.row_idx),
+                    &self.memory_pool,
+                    "bifrost-bulk-merge-cursor-keys",
+                )?));
             }
             self.clear_current_block();
 
@@ -2037,7 +2183,11 @@ impl BlockRunCursor {
             self.current_keys = Some(keys);
             self.keys_reservation = Some(keys_res);
             self.current_batch = Some(batch);
-            return Ok(Some(self.key_at(start).owned()));
+            return Ok(Some(ReservedKey::from_row(
+                self.key_at(start),
+                &self.memory_pool,
+                "bifrost-bulk-merge-cursor-keys",
+            )?));
         }
     }
 }
@@ -2183,10 +2333,23 @@ mod tests {
             drop(sorted);
         }
         expected.sort_unstable();
+        let expected_run_key_bytes: usize = buf
+            .spilled_runs
+            .iter()
+            .map(|run| {
+                let endpoints = run.min_key.as_ref().len() + run.max_key.as_ref().len();
+                let blocks: usize = run
+                    .blocks
+                    .iter()
+                    .map(|b| b.min_key.as_ref().len() + b.max_key.as_ref().len())
+                    .sum();
+                endpoints + blocks
+            })
+            .sum();
         assert_eq!(
             pool.reserved(),
-            0,
-            "spilled runs must release all in-memory batch reservations"
+            expected_run_key_bytes,
+            "spilled runs must release batch reservations while keeping retained key index bytes charged"
         );
 
         let cancel = AtomicBool::new(false);
@@ -2238,10 +2401,11 @@ mod tests {
         }
 
         assert_eq!(actual, expected);
+        drop(runs);
         assert_eq!(
             pool.reserved(),
             0,
-            "pool.reserved() must return to 0 after spill/merge completion"
+            "pool.reserved() must return to 0 after spill/merge completion and run drop"
         );
     }
 
@@ -2309,6 +2473,7 @@ mod tests {
             1,
             "disjoint depth-1 runs inside one shard must keep at most 1 open BlockRunCursor at a time"
         );
+        drop(buf);
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -2467,6 +2632,7 @@ mod tests {
             "retained emitted batches must stay charged until dropped"
         );
         drop(retained);
+        drop(buf);
         assert_eq!(pool.reserved(), 0);
     }
 
@@ -2814,8 +2980,10 @@ mod tests {
                 .expect("multi spill run succeeds");
         }
         assert_eq!(multi_buf.spilled_runs.len(), 3);
-        let (expected_endpoint_bytes, expected_block_key_bytes): (usize, usize) =
-            multi_buf.spilled_runs.iter().fold((0, 0), |(ep, blk), run| {
+        let (expected_endpoint_bytes, expected_block_key_bytes): (usize, usize) = multi_buf
+            .spilled_runs
+            .iter()
+            .fold((0, 0), |(ep, blk), run| {
                 let run_ep = run.min_key.as_ref().len() + run.max_key.as_ref().len();
                 let run_blk: usize = run
                     .blocks
@@ -2838,7 +3006,9 @@ mod tests {
         // charges are omitted, and must fail with typed CapacityExceeded before
         // conversion/allocation when those charges are accounted.
         let distinct_batch = long_key_batch("distinct", 6, 64 * 1024);
-        let distinct_key_est = multi_buf.spec.estimate_converted_keys_bytes(&distinct_batch);
+        let distinct_key_est = multi_buf
+            .spec
+            .estimate_converted_keys_bytes(&distinct_batch);
         let tightened_multi_limit = distinct_key_est + expected_retained_run_keys / 2;
         multi_rec.set_limit(tightened_multi_limit);
         let _ = multi_rec.take_ops();
@@ -2885,25 +3055,17 @@ mod tests {
         let enc_pool: Arc<dyn MemoryPool> = enc_rec.clone();
         let mut reserved_before_first_block = 0_usize;
         let mut reserved_after_block_and_input_drop = 0_usize;
-        let enc_run = write_block_indexed_run(
-            &enc_spec,
-            &skew_schema,
-            &enc_pool,
-            |write_block| {
-                reserved_before_first_block = enc_pool.reserved();
-                let small_input = ReservedBatch::try_new(
-                    long_key_batch("enc", 2, 128),
-                    &enc_pool,
-                    "enc-small-input",
-                )
-                .expect("reserve small input");
-                let est = batch_buffer_bytes(&small_input.batch);
-                write_block(small_input.batch.clone(), est)?;
-                drop(small_input);
-                reserved_after_block_and_input_drop = enc_pool.reserved();
-                Ok(())
-            },
-        )
+        let enc_run = write_block_indexed_run(&enc_spec, &skew_schema, &enc_pool, |write_block| {
+            reserved_before_first_block = enc_pool.reserved();
+            let small_input =
+                ReservedBatch::try_new(long_key_batch("enc", 2, 128), &enc_pool, "enc-small-input")
+                    .expect("reserve small input");
+            let est = batch_buffer_bytes(&small_input.batch);
+            write_block(small_input.batch.clone(), est)?;
+            drop(small_input);
+            reserved_after_block_and_input_drop = enc_pool.reserved();
+            Ok(())
+        })
         .expect("encoder observation spill succeeds");
         if reserved_before_first_block < 512 * 1024 {
             failures.push(format!(
@@ -2940,7 +3102,10 @@ mod tests {
                 write_block(tiny, est)
             },
         );
-        if !matches!(constrained_enc_err, Err(BulkIngestError::CapacityExceeded { .. })) {
+        if !matches!(
+            constrained_enc_err,
+            Err(BulkIngestError::CapacityExceeded { .. })
+        ) {
             failures.push(format!(
                 "Case 1g-constrained: 128 KiB pool expected CapacityExceeded admitting retained LZ4 encoder context, got {:?}",
                 constrained_enc_err.map(|_| "Ok(..)")

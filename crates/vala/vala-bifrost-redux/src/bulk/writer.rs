@@ -41,7 +41,7 @@ use crate::vortex::{
 use super::BulkIngestError;
 use super::cluster_sort::{
     DEFAULT_SORT_BUFFER_BYTES, KeyRangeShard, PartitionFinishPlan, PartitionSortBuffer,
-    SPILL_BLOCK_ROWS, SortKeySpec, SpilledBlockRun, merge_key_range,
+    ReservedKey, SPILL_BLOCK_ROWS, SortKeySpec, SpilledBlockRun, merge_key_range,
 };
 use super::ipc::{
     ReservedBatch, batch_buffer_bytes, govern_batch_from_workspace, reserve_pool_bytes,
@@ -811,22 +811,24 @@ impl BulkWriterState {
     /// middle of an equal-key run.
     ///
     /// Whenever the active file reaches `roll_target_bytes`, records the
-    /// current boundary key and defers retiring the file until the first row
-    /// strictly greater than that boundary key (splitting the incoming
-    /// [`ReservedBatch`] cleanly at that key change so sibling files have
-    /// strictly disjoint `[min_key, max_key]` ranges).
+    /// current boundary key as a [`ReservedKey`] (keeping its copied bytes
+    /// charged in `self.params.memory_pool` across subsequent granules) and
+    /// defers retiring the file until the first row strictly greater than that
+    /// boundary key (splitting the incoming [`ReservedBatch`] cleanly at that
+    /// key change so sibling files have strictly disjoint `[min_key, max_key]`
+    /// ranges).
     ///
     /// # Errors
     ///
-    /// Returns [`BulkIngestError`] on sort-key inspection, cancellation, or
-    /// sealer failure.
+    /// Returns [`BulkIngestError`] on sort-key inspection, memory-pool refusal,
+    /// cancellation, or sealer failure.
     fn write_direct_sorted_batches(
         &mut self,
         partition: &PhysicalPartition,
         spec: &SortKeySpec,
         batches: Vec<ReservedBatch>,
     ) -> Result<(), BulkIngestError> {
-        let mut pending_roll_boundary: Option<arrow::row::OwnedRow> = None;
+        let mut pending_roll_boundary: Option<ReservedKey> = None;
 
         for mut batch in batches {
             if batch.batch.num_rows() == 0 {
@@ -2498,7 +2500,9 @@ mod tests {
             if !expect_ok {
                 let keys = std::mem::take(&mut *uploaded_keys.lock().expect("keys"));
                 if keys.is_empty() {
-                    failures.push(format!("{name}: expected non-empty uploaded_keys for cleanup"));
+                    failures.push(format!(
+                        "{name}: expected non-empty uploaded_keys for cleanup"
+                    ));
                 }
                 rt.block_on(cleanup_uncommitted_objects(gated_store, keys));
                 if state.cleanup_calls.load(Ordering::Acquire) == 0 {
@@ -2652,11 +2656,15 @@ mod tests {
             let boundary_1 = spec
                 .last_key(&make_stamped_batch(&[300], 16), &pool)
                 .expect("boundary 1")
-                .expect("non-empty");
+                .expect("non-empty")
+                .as_owned_row()
+                .clone();
             let boundary_2 = spec
                 .last_key(&make_stamped_batch(&[650], 16), &pool)
                 .expect("boundary 2")
-                .expect("non-empty");
+                .expect("non-empty")
+                .as_owned_row()
+                .clone();
             let shards = vec![
                 KeyRangeShard {
                     lo: None,

@@ -464,6 +464,9 @@ impl OracleQueryScanStats {
         if let Some(fused) = plan.downcast_ref::<super::fused::FusedScalarAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }
+        if let Some(fused) = plan.downcast_ref::<super::fused::FusedDictGroupExec>() {
+            Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
+        }
         if let Some(fused) = plan.downcast_ref::<super::vortex_engine::VortexAggregateExec>() {
             Self::record_file_scan_config(fused.file_scan_config(), local_metrics, stats);
         }

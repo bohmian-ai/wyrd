@@ -26,6 +26,9 @@ use datafusion::physical_plan::repartition::RepartitionExec;
 use vortex_datafusion::VortexSource;
 
 use super::aggregate_exec::FusedScalarAggregateExec;
+use super::dictionary::countwalk::DictGroupAggKind;
+use super::grouped_exec::{FusedDictGroupExec, FusedDictGroupSpec};
+use super::keys::is_supported_group_key_type;
 use super::spec::{AggregateOutputMode, FusedScalarSpec, ScalarAggKind};
 
 /// Rewrites eligible Vortex-backed physical subtrees in `plan`.
@@ -50,15 +53,20 @@ pub(crate) fn fuse_worker_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn 
 }
 
 /// Recursively walks `node` top-down, replacing every eligible zero-group-key
-/// scalar `AggregateExec` subtree with [`FusedScalarAggregateExec`].
+/// scalar `AggregateExec` subtree with [`FusedScalarAggregateExec`] and every
+/// eligible single-column string / dictionary-derived grouped `AggregateExec`
+/// subtree with [`FusedDictGroupExec`].
 fn rewrite_scalar_plans(
     node: Arc<dyn ExecutionPlan>,
     preserve_metric_topology: bool,
 ) -> Arc<dyn ExecutionPlan> {
-    if let Some(agg) = node.downcast_ref::<AggregateExec>()
-        && let Some(fused) = try_fuse_scalar_aggregate(agg, preserve_metric_topology)
-    {
-        return fused;
+    if let Some(agg) = node.downcast_ref::<AggregateExec>() {
+        if let Some(fused) = try_fuse_scalar_aggregate(agg, preserve_metric_topology) {
+            return fused;
+        }
+        if let Some(fused) = try_fuse_dict_group_aggregate(agg, preserve_metric_topology) {
+            return fused;
+        }
     }
     let children = node.children();
     if children.is_empty() {
@@ -279,6 +287,207 @@ fn try_fuse_scalar_aggregate(
         exec
     };
     Some(Arc::new(exec))
+}
+
+/// Returns `true` when `agg` carries clauses unsupported by
+/// [`FusedDictGroupExec`] (`FILTER`, `LIMIT`/`fetch`, `GROUPING SETS`,
+/// `DISTINCT`, or `ORDER BY` inside aggregates).
+fn has_unsupported_dict_group_clauses(agg: &AggregateExec) -> bool {
+    if agg.fetch().is_some()
+        || agg.group_expr().expr().len() != 1
+        || agg.group_expr().groups().len() > 1
+        || agg.filter_expr().iter().any(Option::is_some)
+        || agg
+            .aggr_expr()
+            .iter()
+            .any(|a| a.is_distinct() || !a.order_bys().is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+/// Extracts the single raw scan column referenced by `expr` (if it references
+/// exactly one column) and rewrites `expr` to reference `Column(0)` of a
+/// 1-column schema. Returns `(scan_col_idx, rewritten_opt)` where
+/// `rewritten_opt` is `None` when `expr` is directly `Column(scan_col_idx)`.
+fn extract_single_source_col_expr(
+    expr: &Arc<dyn PhysicalExpr>,
+    raw_schema: &SchemaRef,
+) -> Option<(usize, Option<Arc<dyn PhysicalExpr>>)> {
+    let mut single_col: Option<usize> = None;
+    let mut multiple_cols = false;
+    expr.apply(|node| {
+        if let Some(col) = (node.as_ref() as &dyn Any).downcast_ref::<Column>() {
+            match single_col {
+                None => single_col = Some(col.index()),
+                Some(prev) if prev == col.index() => {}
+                Some(_) => {
+                    multiple_cols = true;
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+            }
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .ok()?;
+    if multiple_cols {
+        return None;
+    }
+    let scan_idx = single_col?;
+    if (expr.as_ref() as &dyn Any)
+        .downcast_ref::<Column>()
+        .is_some()
+    {
+        return Some((scan_idx, None));
+    }
+    let col_name = raw_schema.field(scan_idx).name().clone();
+    let rewritten = Arc::clone(expr)
+        .transform_down(|node| {
+            if (node.as_ref() as &dyn Any)
+                .downcast_ref::<Column>()
+                .is_some()
+            {
+                let replacement: Arc<dyn PhysicalExpr> = Arc::new(Column::new(&col_name, 0));
+                return Ok(Transformed::new(replacement, true, TreeNodeRecursion::Jump));
+            }
+            Ok(Transformed::no(node))
+        })
+        .ok()?
+        .data;
+    Some((scan_idx, Some(rewritten)))
+}
+
+/// Attempts to fuse a single-column string / dictionary-derived grouped
+/// `AggregateExec` (`Single`, `Partial`, or `Final` over `Partial`) into
+/// [`FusedDictGroupExec`].
+fn try_fuse_dict_group_aggregate(
+    outer: &AggregateExec,
+    preserve_metric_topology: bool,
+) -> Option<Arc<dyn ExecutionPlan>> {
+    if has_unsupported_dict_group_clauses(outer) {
+        return None;
+    }
+
+    let (output_mode, bottom_agg) = match outer.mode() {
+        AggregateMode::Final | AggregateMode::FinalPartitioned => {
+            let child = peel_exchange(outer.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial
+                || has_unsupported_dict_group_clauses(partial)
+            {
+                return None;
+            }
+            (AggregateOutputMode::Final, partial)
+        }
+        AggregateMode::Single | AggregateMode::SinglePartitioned => {
+            (AggregateOutputMode::Single, outer)
+        }
+        AggregateMode::Partial => (AggregateOutputMode::Partial, outer),
+        AggregateMode::PartialReduce => return None,
+    };
+
+    let leaf = match_vortex_leaf(bottom_agg.input())?;
+
+    let (group_expr, _) = bottom_agg.group_expr().expr().first()?;
+    let composed_key = compose_expr_onto_raw(group_expr, &leaf)?;
+    let (source_scan_col, key_expr) =
+        extract_single_source_col_expr(&composed_key, &leaf.raw_schema)?;
+    let source_field = Arc::new(leaf.raw_schema.field(source_scan_col).clone());
+    if !is_str_or_bin_type(source_field.data_type()) {
+        return None;
+    }
+
+    let out_schema = outer.schema();
+    let key_output_type = out_schema.fields().first()?.data_type().clone();
+    if !is_supported_group_key_type(&key_output_type) {
+        return None;
+    }
+
+    let mut aggs = Vec::with_capacity(bottom_agg.aggr_expr().len());
+    for aggr_expr in bottom_agg.aggr_expr() {
+        let kind = match_dict_group_aggr(aggr_expr, &leaf, source_scan_col)?;
+        aggs.push(kind);
+    }
+
+    // Verify exact output schema column count and types.
+    if 1 + aggs.len() != out_schema.fields().len() {
+        return None;
+    }
+    for (agg, actual_field) in aggs.iter().zip(out_schema.fields().iter().skip(1)) {
+        if agg.output_type() != *actual_field.data_type() {
+            return None;
+        }
+    }
+
+    let has_filter = leaf.vortex_source.predicate().is_some();
+    let exec = FusedDictGroupExec::from_spec(FusedDictGroupSpec {
+        file_scan_config: leaf.file_scan_config,
+        vortex_source: leaf.vortex_source,
+        source_scan_col,
+        source_field,
+        key_expr,
+        key_output_type,
+        aggs,
+        output_mode,
+        output_schema: out_schema,
+        has_filter,
+    });
+    let exec = if preserve_metric_topology {
+        exec.with_metric_topology_child(Arc::clone(outer.input()))
+    } else {
+        exec
+    };
+    Some(Arc::new(exec))
+}
+
+/// Converts one DataFusion [`AggregateFunctionExpr`] into a
+/// [`DictGroupAggKind`] referencing `source_scan_col` (or `COUNT(*)`).
+fn match_dict_group_aggr(
+    aggr: &Arc<datafusion::physical_expr::aggregate::AggregateFunctionExpr>,
+    leaf: &MatchedLeaf,
+    source_scan_col: usize,
+) -> Option<DictGroupAggKind> {
+    let name = aggr.fun().name();
+    let args = aggr.expressions();
+    match name {
+        "count" => {
+            if args.is_empty() {
+                return Some(DictGroupAggKind::CountStar);
+            }
+            if args.len() == 1 {
+                if let Some(lit) = (args[0].as_ref() as &dyn Any).downcast_ref::<Literal>() {
+                    return (!lit.value().is_null()).then_some(DictGroupAggKind::CountStar);
+                }
+                let composed = compose_expr_onto_raw(&args[0], leaf)?;
+                let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                if col.index() == source_scan_col {
+                    return Some(DictGroupAggKind::CountSameCol);
+                }
+            }
+            None
+        }
+        "min" | "max" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let composed = compose_expr_onto_raw(&args[0], leaf)?;
+            let col = (composed.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+            if col.index() != source_scan_col {
+                return None;
+            }
+            let dt = leaf.raw_schema.field(source_scan_col).data_type().clone();
+            if !is_str_or_bin_type(&dt) {
+                return None;
+            }
+            Some(if name == "min" {
+                DictGroupAggKind::MinSameCol { data_type: dt }
+            } else {
+                DictGroupAggKind::MaxSameCol { data_type: dt }
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Resolves `expr` (after optional lossless widening cast unwrap) to a direct

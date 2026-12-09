@@ -96,6 +96,163 @@ pub use profile::{
     ScopedWorkDiagnosticsGuard, ScopedWorkDiagnosticsOffGuard, enable_work_diagnostics_for_test,
     lock_work_diagnostics_off_for_test,
 };
+
+/// Inspects a persisted Vortex file buffer's column named `col_name` and
+/// returns its decoded dictionary values in exact code order (`code 0, 1, ...`)
+/// when the column is persisted as a sorted front-coded `DictLayout` with
+/// logical `U32` codes.
+///
+/// # Errors
+///
+/// Returns a descriptive error string if the Vortex file cannot be opened,
+/// `col_name` is missing from the root struct dtype, the column is not a sorted
+/// front-coded `U32`-code `DictLayout`, or decoding its dictionary values fails.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn inspect_persisted_vortex_dict_values(
+    file_bytes: &[u8],
+    col_name: &str,
+) -> Result<Vec<Option<String>>, String> {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::VarBinView;
+    use vortex::array::serde::SerializedArray;
+    use vortex::buffer::ByteBuffer;
+    use vortex::dtype::{DType, PType};
+    use vortex::file::OpenOptionsSessionExt as _;
+    use vortex::layout::LayoutRef;
+    use vortex::layout::layouts::dict::{Dict, decode_front_coded_utf8_default};
+    use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
+    use vortex::layout::layouts::zoned::Zoned;
+
+    fn find_dict(layout: &LayoutRef) -> Result<Option<LayoutRef>, String> {
+        if layout.is::<Dict>() {
+            return Ok(Some(layout.clone()));
+        }
+        for child in layout.children().map_err(|e| e.to_string())? {
+            if let Some(found) = find_dict(&child)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    fn collect_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> Result<(), String> {
+        if layout.is::<Flat>() {
+            flats.push(layout.clone());
+            return Ok(());
+        }
+        let children = layout.children().map_err(|e| e.to_string())?;
+        if layout.is::<Zoned>() {
+            if let Some(data_child) = children.first() {
+                collect_flats(data_child, flats)?;
+            }
+            return Ok(());
+        }
+        for child in children {
+            collect_flats(&child, flats)?;
+        }
+        Ok(())
+    }
+
+    let opened = vortex_scan::oracle_vortex_session()
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
+        .map_err(|e| format!("open persisted Vortex file: {e}"))?;
+    let DType::Struct(struct_fields, _) = opened.dtype() else {
+        return Err(format!(
+            "expected root Struct dtype, got {:?}",
+            opened.dtype()
+        ));
+    };
+    let col_idx = struct_fields
+        .names()
+        .iter()
+        .position(|name| name.as_ref() == col_name)
+        .ok_or_else(|| format!("column {col_name:?} not found in persisted Vortex schema"))?;
+    let root_children = opened
+        .footer()
+        .layout()
+        .children()
+        .map_err(|e| format!("read root layout children: {e}"))?;
+    let dict_layout = find_dict(&root_children[col_idx])?
+        .ok_or_else(|| format!("column {col_name:?} was not persisted as a DictLayout"))?;
+    let dict = dict_layout.as_::<Dict>();
+    if !dict.is_sorted() || !dict.is_front_coded() {
+        return Err(format!(
+            "column {col_name:?} DictLayout must be sorted and front-coded (sorted={}, front_coded={})",
+            dict.is_sorted(),
+            dict.is_front_coded()
+        ));
+    }
+    let dict_children = dict_layout
+        .children()
+        .map_err(|e| format!("read DictLayout children: {e}"))?;
+    let codes_dtype = dict_children[1].dtype();
+    if !matches!(codes_dtype, DType::Primitive(PType::U32, _)) {
+        return Err(format!(
+            "column {col_name:?} DictLayout codes must be logical U32, got {codes_dtype:?}"
+        ));
+    }
+
+    let mut flats = Vec::new();
+    collect_flats(&dict_children[0], &mut flats)?;
+    if flats.is_empty() {
+        return Err(format!(
+            "column {col_name:?} DictLayout has zero persisted values leaves"
+        ));
+    }
+    let mut exec_ctx = opened.session().create_execution_ctx();
+    let mut values = Vec::new();
+    for node in flats {
+        let flat = node.as_::<Flat>();
+        let raw_segment = opened
+            .segment_source()
+            .request(flat.segment_id())
+            .await
+            .map_err(|e| format!("read dict values segment: {e}"))?;
+        let layer1_segment = if let Some(raw_len) = flat.zstd_uncompressed_len() {
+            unwrap_flat_segment(raw_segment, raw_len, opened.session())
+                .map_err(|e| format!("unwrap zstd dict values segment: {e}"))?
+        } else {
+            raw_segment
+        };
+        let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+            SerializedArray::from_flatbuffer_and_segment(array_tree, layer1_segment)
+                .map_err(|e| format!("parse flatbuffer dict values: {e}"))?
+        } else {
+            SerializedArray::try_from(layer1_segment)
+                .map_err(|e| format!("parse serialized dict values: {e}"))?
+        };
+        let leaf = parts
+            .decode(
+                flat.dtype(),
+                usize::try_from(flat.row_count()).map_err(|e| e.to_string())?,
+                flat.array_ctx(),
+                opened.session(),
+            )
+            .map_err(|e| format!("decode dict values leaf: {e}"))?;
+        let decoded = decode_front_coded_utf8_default(leaf, &mut exec_ctx)
+            .map_err(|e| format!("decode front-coded dict values: {e}"))?;
+        let vbv = decoded
+            .as_opt::<VarBinView>()
+            .ok_or_else(|| "decoded dict values must be VarBinView".to_owned())?;
+        let mask = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut exec_ctx))
+            .map_err(|e| format!("execute dict values validity mask: {e}"))?;
+        for i in 0..vbv.len() {
+            if mask.value(i) {
+                let s = std::str::from_utf8(vbv.bytes_at(i).as_slice())
+                    .map_err(|e| format!("invalid UTF-8 dict entry: {e}"))?
+                    .to_owned();
+                values.push(Some(s));
+            } else {
+                values.push(None);
+            }
+        }
+    }
+    Ok(values)
+}
 mod query_stream;
 mod running;
 pub(crate) mod spill;
@@ -405,7 +562,10 @@ impl OracleTelemetry {
             rows_scanned = tracing::field::Empty,
             bytes_scanned = tracing::field::Empty,
             prepared_tiles_consumed = tracing::field::Empty,
-            generic_decode_spans = tracing::field::Empty
+            generic_decode_spans = tracing::field::Empty,
+            code_domain_rows = tracing::field::Empty,
+            deferred_materializations = tracing::field::Empty,
+            full_string_fallback_rows = tracing::field::Empty
         );
         let source_span = tracing::info_span!(
             parent: &span,
@@ -3676,6 +3836,26 @@ fn collect_cacheable_vortex_leaves(
         });
         return true;
     }
+    if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
+        let source = agg.vortex_source();
+        if source
+            .predicate()
+            .is_some_and(physical_expr_has_dynamic_filter)
+        {
+            return false;
+        }
+        let Some(cache_writes) = vortex_scan::source_cache_writes(source) else {
+            return false;
+        };
+        let (pruned_stats, pruned_bloom) =
+            extract_pre_pruned_metrics(agg.file_scan_config().file_source().metrics());
+        leaves.push(planner::CachedVortexLeaf {
+            cache_writes,
+            pruned_stats,
+            pruned_bloom,
+        });
+        return true;
+    }
     if let Some(agg) = any.downcast_ref::<vortex_engine::VortexAggregateExec>() {
         let source = agg.vortex_source();
         if source
@@ -3791,6 +3971,22 @@ fn restore_cached_physical_plan(
         .transform_up(|node| {
             let any = node.as_ref() as &dyn std::any::Any;
             if let Some(agg) = any.downcast_ref::<fused::FusedScalarAggregateExec>() {
+                let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
+                    DataFusionError::Internal(
+                        "cached physical plan vortex leaf count mismatch".to_owned(),
+                    )
+                })?;
+                leaf_index += 1;
+                let bound = vortex_scan::bind_warehouse_vortex_source_fresh(
+                    agg.vortex_source(),
+                    storage,
+                    tenant,
+                    leaf.cache_writes,
+                );
+                restore_pre_pruned_metrics(bound.as_ref(), leaf.pruned_stats, leaf.pruned_bloom);
+                return Ok(Transformed::yes(agg.rebind_vortex_source(bound)));
+            }
+            if let Some(agg) = any.downcast_ref::<fused::FusedDictGroupExec>() {
                 let leaf = template.vortex_leaves.get(leaf_index).ok_or_else(|| {
                     DataFusionError::Internal(
                         "cached physical plan vortex leaf count mismatch".to_owned(),

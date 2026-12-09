@@ -595,6 +595,7 @@ fn sum_recorder_profile_metric(counters: &HashMap<String, u64>, metric_name: &st
 /// code-domain / deferred-materialization work counts are missing.
 #[tokio::test]
 async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
+    let _work_diag = super::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -813,6 +814,7 @@ async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
 /// results disagree, or if `full_string_fallback_rows` is not recorded.
 #[tokio::test]
 async fn dictionary_group_flat_string_fallback_reports_fallback_rows() {
+    let _work_diag = super::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -912,6 +914,7 @@ async fn dictionary_group_flat_string_fallback_reports_fallback_rows() {
 /// DataFusion's error behavior.
 #[tokio::test]
 async fn dictionary_group_fallible_expression_unselected_succeeds_selected_errors() {
+    let _work_diag = super::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let sql = "SELECT CAST(val AS INT) AS k, COUNT(*) AS c FROM t WHERE keep = true GROUP BY CAST(val AS INT)";
@@ -965,7 +968,7 @@ async fn dictionary_group_fallible_expression_unselected_succeeds_selected_error
     )
     .await
     .expect("baseline DataFusion must succeed when fallible value is unselected");
-    let (_, fused_ok) = execute_multi_file_sql(
+    let (fused_ok_plan, fused_ok) = execute_multi_file_sql(
         Arc::clone(&fixture.warehouse),
         tenant,
         unselected_batch.schema(),
@@ -978,6 +981,12 @@ async fn dictionary_group_fallible_expression_unselected_succeeds_selected_error
     let expected_ok = vec![(Some(10), 2), (Some(20), 1)];
     assert_eq!(collect_sorted_int_count(&baseline_ok), expected_ok);
     assert_eq!(collect_sorted_int_count(&fused_ok), expected_ok);
+    let unselected_code_rows =
+        sum_plan_count_metric(fused_ok_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
+    assert!(
+        unselected_code_rows > 0,
+        "unselected-fallible CAST success must execute in the dictionary code domain ({CODE_DOMAIN_ROWS_METRIC} > 0), got {unselected_code_rows}"
+    );
 
     // Case B: invalid string "not_an_int" is selected (`keep = true`).
     let selected_batch = build_keep_val_batch(

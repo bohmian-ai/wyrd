@@ -11,14 +11,19 @@ use std::sync::Arc;
 use arrow::array::{Array, Int64Array, LargeStringArray, StringArray, StringViewArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use futures_util::TryStreamExt as _;
+use iceberg::Catalog as _;
+use vala_bifrost_redux::catalog::TenantTableBinding;
+use vala_bifrost_redux::oracle::{
+    enable_work_diagnostics_for_test, inspect_persisted_vortex_dict_values,
+};
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
-use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
+use wyrd_spec::vala::api::{BifrostNamespace, BifrostQueryRequest, QueryClass, TableRef};
 use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta};
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
 
-use crate::analytical_activation::{COORDINATOR, PEER_FOLLOWERS, PEER_SCRIBE, RemoteWork};
-use crate::peer_cluster::PeerCluster;
+use crate::analytical_activation::{COORDINATOR, PEER_FOLLOWERS, PEER_SCRIBE};
 use crate::support::*;
 
 /// Pinned REQ-011 work-diagnostic counter name for selected rows processed in
@@ -261,12 +266,97 @@ async fn dictionary_group_cold_warm_and_renamed_typed_lowering() {
         .expect("dictionary group cold/warm/renamed journey holds");
 }
 
+/// Inspects every promoted compacted data file of `table` in Iceberg and
+/// asserts that exactly two real sorted front-coded `DictLayout` files exist on
+/// `col_name` with non-null dictionary orders `["A", "a"]` and `["a", "b"]`,
+/// proving `"a"` has different local codes across slices and code `0` denotes
+/// different values across slices.
+///
+/// # Errors
+///
+/// Returns an error if catalog loading, file reading, or Vortex dictionary
+/// inspection fails, or if the persisted dictionaries do not match.
+async fn assert_persisted_cross_slice_dictionaries(
+    server: &wyrd_testing::WyrdTestServer,
+    tenant: wyrd_spec::DataTenantId,
+    table: &str,
+    col_name: &str,
+) -> Result<(), JourneyError> {
+    let catalog = server
+        .state()
+        .bifrost_catalog()
+        .ok_or("server missing Bifrost catalog")?
+        .iceberg_catalog();
+    let binding =
+        TenantTableBinding::resolve((tenant, TableRef::new(BifrostNamespace::Bifrost, table)))?;
+    let promoted = catalog.load_table(&binding.table_ident()).await?;
+    let mut tasks = promoted.scan().select_all().build()?.plan_files().await?;
+    let mut dicts: Vec<Vec<Option<String>>> = Vec::new();
+    while let Some(task) = tasks.try_next().await? {
+        let bytes = promoted
+            .file_io()
+            .new_input(&task.data_file_path)?
+            .read()
+            .await?;
+        let values = inspect_persisted_vortex_dict_values(&bytes, col_name)
+            .await
+            .map_err(JourneyError::from)?;
+        dicts.push(values);
+    }
+    assert_eq!(
+        dicts.len(),
+        2,
+        "{table}: expected 2 compacted two-layer dictionary files, found {}",
+        dicts.len()
+    );
+    let non_null_sets: Vec<Vec<&str>> = dicts
+        .iter()
+        .map(|d| d.iter().filter_map(Option::as_deref).collect())
+        .collect();
+    let (dict_aa, dict_ab) = if non_null_sets[0] == vec!["A", "a"] {
+        (&dicts[0], &dicts[1])
+    } else {
+        (&dicts[1], &dicts[0])
+    };
+    let aa_non_null: Vec<&str> = dict_aa.iter().filter_map(Option::as_deref).collect();
+    let ab_non_null: Vec<&str> = dict_ab.iter().filter_map(Option::as_deref).collect();
+    assert_eq!(
+        aa_non_null,
+        vec!["A", "a"],
+        "{table}: first compacted dictionary must be [\"A\", \"a\"] (full={dict_aa:?})"
+    );
+    assert_eq!(
+        ab_non_null,
+        vec!["a", "b"],
+        "{table}: second compacted dictionary must be [\"a\", \"b\"] (full={dict_ab:?})"
+    );
+    let code_a_one = dict_aa
+        .iter()
+        .position(|v| v.as_deref() == Some("a"))
+        .ok_or("\"a\" missing from [\"A\", \"a\"] dictionary")?;
+    let code_a_two = dict_ab
+        .iter()
+        .position(|v| v.as_deref() == Some("a"))
+        .ok_or("\"a\" missing from [\"a\", \"b\"] dictionary")?;
+    assert_ne!(
+        code_a_one, code_a_two,
+        "{table}: \"a\" must have different local codes across slices ({code_a_one} vs {code_a_two})"
+    );
+    assert_ne!(
+        dict_aa[0], dict_ab[0],
+        "{table}: code 0 must denote different values across slices ({:?} vs {:?})",
+        dict_aa[0], dict_ab[0]
+    );
+    Ok(())
+}
+
 /// Drives [`dictionary_group_cold_warm_and_renamed_typed_lowering`].
 ///
 /// # Errors
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_cold_warm_and_renamed() -> Result<(), JourneyError> {
+    let _work_diag = enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -288,6 +378,7 @@ async fn prove_cold_warm_and_renamed() -> Result<(), JourneyError> {
     rw.write(&fqn, &schema, slice_two_rows(false)).await?;
     server.flush_bifrost().await?;
     compact_sealed_batch(&cluster, tenant, &table, 2).await?;
+    assert_persisted_cross_slice_dictionaries(server, tenant, &table, "val").await?;
     cluster.refresh_oracle_snapshots().await?;
 
     let sql = format!(
@@ -377,6 +468,7 @@ async fn prove_cold_warm_and_renamed() -> Result<(), JourneyError> {
         .await?;
     server.flush_bifrost().await?;
     compact_sealed_batch(&cluster, tenant, &renamed_table, 2).await?;
+    assert_persisted_cross_slice_dictionaries(server, tenant, &renamed_table, "label").await?;
     cluster.refresh_oracle_snapshots().await?;
 
     let renamed_sql = format!(
@@ -440,47 +532,60 @@ async fn dictionary_group_peer_cluster_follower_cross_slice_and_profile() {
 ///
 /// # Errors
 ///
-/// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
+/// Returns cluster, ingest, compaction, SDK, remote-work, or telemetry errors.
 async fn prove_peer_cluster_follower() -> Result<(), JourneyError> {
-    let cluster = PeerCluster::start(&[
-        ServerTarget::BifrostQuery,
-        ServerTarget::BifrostQuery,
-        ServerTarget::BifrostQuery,
-        ServerTarget::BifrostIngest,
-    ])
+    let _work_diag = enable_work_diagnostics_for_test().await;
+    let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
+        BifrostClusterSpec::for_targets(&[
+            ServerTarget::BifrostQuery,
+            ServerTarget::BifrostQuery,
+            ServerTarget::BifrostQuery,
+            ServerTarget::BifrostIngest,
+            ServerTarget::BifrostMaintenance,
+        ]),
+    )
     .await?;
-    let api_key = cluster
-        .provision_public_api_key("dict-group-peer-caller")
-        .await?;
+    let tenant = cluster.data_tenant_id();
     let table = unique_table("dict_group_peer");
     let fqn = format!("bifrost.bifrost.{table}");
     let schema = dict_group_schema();
-    let ingest = cluster.server(PEER_SCRIBE)?;
-    register_schema_table(ingest, cluster.tenant(), &table, &schema).await?;
-    let rw = writer_for_tenant(ingest, cluster.tenant(), "dict-group-peer-writer").await?;
+    let ingest = cluster.server(PEER_SCRIBE).ok_or("missing ingest pod")?;
+    register_schema_table(ingest, tenant, &table, &schema).await?;
+    let rw = writer_for_tenant(ingest, tenant, "dict-group-peer-writer").await?;
 
-    // Write two separate flushed objects so remote followers execute partial
-    // stages over distinct slice-local dictionaries (["A", "a"] vs ["a", "b"]).
+    // Write and Forge-compact two separate two-layer Vortex objects so remote
+    // followers execute partial stages over real distinct slice-local
+    // dictionaries (["A", "a"] vs ["a", "b"]).
     rw.write(&fqn, &schema, slice_one_rows(false)).await?;
     ingest.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
 
     rw.write(&fqn, &schema, slice_two_rows(false)).await?;
     ingest.flush_bifrost().await?;
+    compact_sealed_batch(&cluster, tenant, &table, 2).await?;
+    assert_persisted_cross_slice_dictionaries(ingest, tenant, &table, "val").await?;
+    cluster.refresh_oracle_snapshots().await?;
 
-    for index in [
-        COORDINATOR,
-        PEER_FOLLOWERS[0],
-        PEER_FOLLOWERS[1],
-        PEER_SCRIBE,
-    ] {
-        cluster.refresh_snapshot(index).await?;
-    }
+    let follower_leases_before: Vec<u64> = PEER_FOLLOWERS
+        .iter()
+        .map(|&idx| {
+            let server = cluster.server(idx).ok_or("missing follower pod")?;
+            Ok(server
+                .state()
+                .bifrost_query()
+                .map_or((0, 0), |oracle| oracle.engine().graph_lease_counts())
+                .0)
+        })
+        .collect::<Result<_, JourneyError>>()?;
+    let peer_polls_before = wyrd_server::grpc::peer_body_polls();
 
-    let remote_before = RemoteWork::observe(&cluster)?;
     let telemetry = cluster.telemetry();
     let cp = telemetry.checkpoint()?;
 
-    let client = public_client(cluster.server(COORDINATOR)?, &api_key)?;
+    let coordinator = cluster
+        .server(COORDINATOR)
+        .ok_or("missing coordinator pod")?;
+    let client = client(coordinator, "dict-group-peer-caller").await?;
     let sql = format!(
         "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m \
          FROM {fqn} WHERE keep = true GROUP BY LOWER(val)"
@@ -501,7 +606,23 @@ async fn prove_peer_cluster_follower() -> Result<(), JourneyError> {
         "distributed cross-slice LOWER+MIN multiset must match"
     );
 
-    remote_before.expect_advanced(&cluster, "dictionary group peer cluster")?;
+    for (offset, &idx) in PEER_FOLLOWERS.iter().enumerate() {
+        let server = cluster.server(idx).ok_or("missing follower pod")?;
+        let activated = server
+            .state()
+            .bifrost_query()
+            .map_or((0, 0), |oracle| oracle.engine().graph_lease_counts())
+            .0;
+        assert!(
+            activated > follower_leases_before[offset],
+            "follower {idx} must execute a remote graph lease (was {}, now {activated})",
+            follower_leases_before[offset]
+        );
+    }
+    assert!(
+        wyrd_server::grpc::peer_body_polls() > peer_polls_before,
+        "peer body polls must advance on distributed dictionary-group query"
+    );
 
     wait_for_spans(
         telemetry,

@@ -9,9 +9,11 @@
 pub(crate) mod aggregate;
 pub(crate) mod aggregate_exec;
 pub(crate) mod dictionary;
+pub(crate) mod distinct;
 pub(crate) mod grouped_exec;
 pub(crate) mod keys;
 pub(crate) mod memory;
+pub(crate) mod merge;
 pub(crate) mod planner;
 pub(crate) mod scan;
 pub(crate) mod spec;

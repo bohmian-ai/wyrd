@@ -44,7 +44,10 @@ export const ExperimentReadSchema = z.discriminatedUnion('read', [
   z.object({ read: z.literal('preview'), card_uid: uid, relative_path: z.string().min(1).max(4096), selection: z.unknown() }).strict(),
   z.object({ read: z.literal('hardware'), experiment_uid: uid, run_id: id, after: HardwareAfterSchema.optional() }).strict(),
   z.object({ read: z.literal('judgments'), models: z.array(uid).min(1).max(20), since: z.iso.datetime({ offset: true }), after: JudgmentAfterSchema.optional() }).strict(),
-  z.object({ read: z.literal('tables'), experiment_uid: uid, run_id: id, after: z.string().min(1).max(4096).optional() }).strict(),
+  z
+    .object({ read: z.literal('tables'), experiment_uid: uid, run_id: id, after: z.string().min(1).max(4096).optional(), path: z.string().min(1).max(4096).optional() })
+    .strict()
+    .refine((read) => read.after === undefined || read.path === undefined, { message: 'a table lookup by path does not page', path: ['after'] }),
   z.object({ read: z.literal('output'), table_name: tableName, run_id: id }).strict()
 ]);
 
@@ -61,14 +64,15 @@ const HARDWARE =
 const HARDWARE_ORDER = ` ORDER BY observed_at, run_sequence, record_ordinal LIMIT ${HARDWARE_PAGE}`;
 
 /**
- * A Run's recorded output references, each path's current selection (the
- * greatest Run sequence and record ordinal) first; a path whose current
- * selection is a file is not a native table.
+ * A Run's recorded output references whose paths match `paths` (a predicate
+ * on `$3`, or none), each path's current selection (the greatest Run
+ * sequence and record ordinal) first; a path whose current selection is a
+ * file is not a native table.
  */
-const OUTPUTS =
+const outputs = (paths: string) =>
   'SELECT path, table_uid, table_name, recorded_at FROM (SELECT path, kind, table_uid, table_name, recorded_at, ' +
   'row_number() OVER (PARTITION BY path ORDER BY run_sequence DESC, record_ordinal DESC) AS selection ' +
-  'FROM bifrost.experiments.artifacts WHERE experiment_card_uid = $1 AND run_id = $2) AS outputs ' +
+  `FROM bifrost.experiments.artifacts WHERE experiment_card_uid = $1 AND run_id = $2${paths}) AS outputs ` +
   "WHERE selection = 1 AND kind = 'table'";
 
 /**
@@ -77,7 +81,9 @@ const OUTPUTS =
  * ordinal) order, so pages never repeat or skip a sample. Judgments are each
  * exact Model version's executions recorded since `since`, with the result
  * each execution's latest checkpoint selected, newest first. Native table
- * references page in path order, continuing strictly after the last path.
+ * references page in path order, continuing strictly after the last path;
+ * a lookup by `path` reads that one path's reference, so a link to a table
+ * on a later page resolves without paging.
  */
 export function planExperimentRead(read: ExperimentRead): WireRequest {
   switch (read.read) {
@@ -110,9 +116,10 @@ export function planExperimentRead(read: ExperimentRead): WireRequest {
       return { op: 'bifrost.query', sql, params: [read.since, ...read.models, ...(read.after ?? [])], max_rows: JUDGMENT_PAGE };
     }
     case 'tables': {
-      const params = [read.experiment_uid, read.run_id, ...(read.after === undefined ? [] : [read.after])];
-      const sql = `${OUTPUTS}${read.after === undefined ? '' : ' AND path > $3'} ORDER BY path LIMIT ${TABLE_PAGE}`;
-      return { op: 'bifrost.query', sql, params, max_rows: TABLE_PAGE };
+      const params = [read.experiment_uid, read.run_id];
+      if (read.path !== undefined) return { op: 'bifrost.query', sql: `${outputs(' AND path = $3')} LIMIT 1`, params: [...params, read.path], max_rows: 1 };
+      if (read.after === undefined) return { op: 'bifrost.query', sql: `${outputs('')} ORDER BY path LIMIT ${TABLE_PAGE}`, params, max_rows: TABLE_PAGE };
+      return { op: 'bifrost.query', sql: `${outputs(' AND path > $3')} ORDER BY path LIMIT ${TABLE_PAGE}`, params: [...params, read.after], max_rows: TABLE_PAGE };
     }
     case 'output':
       return { op: 'bifrost.query', sql: `SELECT * FROM ${read.table_name} WHERE run_id = $1 LIMIT ${OUTPUT_ROWS}`, params: [read.run_id], max_rows: OUTPUT_ROWS };

@@ -83,9 +83,13 @@ function answer(read: ExperimentRead): ExperimentReadResult {
     case 'metric':
       return ok({ items: [1, 2, 3].map((step) => point(read.name, step, Number(`${read.run_id === 'r1' ? 1 : 2}.${step}`))) });
     case 'files':
-      return ok({ items: FILES });
-    case 'tables':
-      return ok(result(['path', 'table_uid', 'table_name', 'recorded_at'], [['tables/predictions', 't1', 'bifrost.outputs.predictions', at(6)], ['tables/empty', 't2', 'bifrost.outputs.empty', at(6)]]));
+      return ok({ items: read.query.prefix === undefined ? FILES : FILES.filter((file) => file.path.startsWith(String(read.query.prefix))).slice(0, 1) });
+    case 'tables': {
+      // The first page lists two tables; `tables/later` is recorded on a later page and is found only by its path.
+      const listed = [['tables/predictions', 't1', 'bifrost.outputs.predictions', at(6)], ['tables/empty', 't2', 'bifrost.outputs.empty', at(6)]];
+      const rows = read.path === undefined ? listed : [...listed, ['tables/later', 't3', 'bifrost.outputs.later', at(7)]].filter(([path]) => path === read.path);
+      return ok(result(['path', 'table_uid', 'table_name', 'recorded_at'], rows));
+    }
     case 'preview':
       if (read.relative_path.endsWith('.html'))
         return ok({ format: 'html', limitations: [], content: { text: { units: [{ locator: { lines: { start: 1 } }, text: '<p>report</p><script>parent.stolen = 1</script>' }] } } });
@@ -296,6 +300,21 @@ test('artifacts read nothing until selected; HTML renders isolated with a source
   await settle();
   expect(q(view, '[data-testid="output-empty"]').textContent).toContain('no rows');
   expect(server.sent('preview')).toHaveLength(2);
+});
+
+test('a direct link to a native table beyond the first table page resolves by its path and shows its rows', async () => {
+  const server = recorder();
+  const view = await mount(<Harness initial="tab=artifacts&run=r1&path=tables%2Flater" executor={server.executor} />);
+  // One fallback batch reads the path as a file and as a native table.
+  const lookup = server.calls.find((call) => call.reads.some((read) => read.read === 'tables' && read.path !== undefined));
+  expect(lookup?.reads).toEqual([
+    { read: 'files', run_id: 'r1', query: { prefix: 'tables/later', limit: 1 } },
+    { read: 'tables', experiment_uid: 'exp1', run_id: 'r1', path: 'tables/later' },
+  ]);
+  expect(view.querySelector('[data-state="not-found"]')).toBeNull();
+  expect(q(view, '[data-testid="table-name"]').textContent).toBe('bifrost.outputs.later');
+  expect(server.sent('output')).toEqual([{ read: 'output', table_name: 'bifrost.outputs.later', run_id: 'r1' }]);
+  expect([...view.querySelectorAll('[data-testid="output-rows"] tbody tr')].map((row) => row.textContent)).toEqual(['r1churned', 'r1stayed']);
 });
 
 test('hidden tabs read nothing, loaded Runs are reused across tabs, and a late answer for an earlier Run never replaces the current one', async () => {

@@ -127,6 +127,21 @@ test('native table references are each path current selection, paged by path', (
   expect(next.sql).toContain('path > $3');
 });
 
+test('a native table lookup by path binds the path and reads only its current reference', () => {
+  const [lookup] = valid([{ read: 'tables', experiment_uid: EXPERIMENT, run_id: RUN, path: "tables/o'brien" }]).map(planExperimentRead);
+  expect(lookup).toMatchObject({ op: 'bifrost.query', params: [EXPERIMENT, RUN, "tables/o'brien"], max_rows: 1 });
+  if (lookup.op !== 'bifrost.query') throw new Error('a table lookup plans a query');
+  expect(lookup.sql).not.toContain("o'brien");
+  expect(lookup.sql).toContain('AND path = $3) AS outputs');
+  expect(lookup.sql).toContain('PARTITION BY path ORDER BY run_sequence DESC, record_ordinal DESC');
+  expect(lookup.sql).toMatch(/WHERE selection = 1 AND kind = 'table' LIMIT 1$/);
+  for (const read of [
+    { read: 'tables', experiment_uid: EXPERIMENT, run_id: RUN, path: '' },
+    { read: 'tables', experiment_uid: EXPERIMENT, run_id: RUN, path: 'tables/a', after: 'tables/0' }
+  ])
+    expect(validateExperimentReads([read]), JSON.stringify(read)).toMatchObject({ code: 'WYRD_SPEC_400_VALIDATION' });
+});
+
 test('a full table-reference page continues after its last path and a short page ends', () => {
   const rows = Array.from({ length: TABLE_PAGE }, (_, index) => [`t/${String(index).padStart(3, '0')}`, `uid${index}`, 'bifrost.datasets.p', '2026-12-01T00:00:00+00:00']);
   expect(tablesAfter(page(rows))).toBe(`t/${String(TABLE_PAGE - 1).padStart(3, '0')}`);

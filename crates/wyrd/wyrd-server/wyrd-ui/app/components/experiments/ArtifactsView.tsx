@@ -57,11 +57,22 @@ export function ArtifactsView(props: ArtifactsViewProps) {
   const files = answer.state === 'ready' ? outcome<TrackingPage<CardTypes.RunFile>>(answer.data[0]) : answer;
   const tables = answer.state === 'ready' ? outcome<QueryResult>(answer.data[1]) : answer;
   const listed = files.state === 'ready' ? files.data.items.find((file) => file.path === state.path) : undefined;
-  const table = tables.state === 'ready' && state.path ? tableRefs(tables.data).find((ref) => ref.path === state.path) : undefined;
-  /** A direct link to a file outside the listed page reads that one path. */
-  const lookup = useReads(executor, state.path && files.state === 'ready' && tables.state !== 'loading' && !listed && !table ? [{ read: 'files', run_id: run.run_id, query: { prefix: state.path, limit: 1 } }] : undefined, refresh);
+  const paged = tables.state === 'ready' && state.path ? tableRefs(tables.data).find((ref) => ref.path === state.path) : undefined;
+  /** A direct link to an entry outside the loaded file and table pages reads that one path as a file and as a native table, in one batch. */
+  const lookup = useReads(
+    executor,
+    state.path && files.state === 'ready' && tables.state !== 'loading' && !listed && !paged
+      ? [
+          { read: 'files', run_id: run.run_id, query: { prefix: state.path, limit: 1 } },
+          { read: 'tables', experiment_uid: experiment.uid, run_id: run.run_id, path: state.path },
+        ]
+      : undefined,
+    refresh,
+  );
   const found = lookup.state === 'ready' ? outcome<TrackingPage<CardTypes.RunFile>>(lookup.data[0]) : undefined;
+  const foundTable = lookup.state === 'ready' ? outcome<QueryResult>(lookup.data[1]) : undefined;
   const linked = found?.state === 'ready' ? found.data.items.find((file) => file.path === state.path) : undefined;
+  const table = paged ?? (foundTable?.state === 'ready' ? tableRefs(foundTable.data).find((ref) => ref.path === state.path) : undefined);
   const selected = listed ?? linked;
 
   return (
@@ -167,6 +178,8 @@ export function ArtifactsView(props: ArtifactsViewProps) {
           <Loading what={state.path} />
         ) : found?.state === 'error' ? (
           <ProblemState problem={found.problem} />
+        ) : foundTable?.state === 'error' ? (
+          <ProblemState problem={foundTable.problem} />
         ) : (
           <div className="state" role="status" data-state="not-found">
             <b>Not a file in this run</b>

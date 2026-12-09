@@ -6193,24 +6193,26 @@ pub(crate) mod tests {
         );
     }
 
-    /// R3 proof for FIND-R12-03: real current-edition front-coded dictionary
-    /// files with two fields and two slices admit expanded offsets + payload
-    /// bytes into `ImmutableFileCache::flat_dicts` before build and reuse that
-    /// single `FlatDict` across code lookup, pushed predicate, and length
-    /// consumers without rebuilding `VarBinViewArray::from_iter_str` copies.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn r3_real_front_coded_dictionary_reuses_flat_dict() {
+    /// Builds a two-slice front-coded dictionary Vortex test file whose string
+    /// columns (`cat_a`, `cat_b`) carry `nullable` Arrow schema nullability
+    /// with all-valid dictionary entries.
+    async fn build_front_coded_test_file(nullable: bool) -> (Arc<Schema>, Bytes) {
         use crate::tables::fields::PARQUET_FIELD_ID;
+        use vortex::arrow::ArrowSessionExt as _;
+        use vortex::compressor::BtrBlocksCompressorBuilder;
+        use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
+        use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
+        use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
 
-        let field_with_id = |name: &str, dt: DataType, nullable: bool, id: i32| {
-            Field::new(name, dt, nullable).with_metadata(HashMap::from([(
+        let field_with_id = |name: &str, dt: DataType, is_nullable: bool, id: i32| {
+            Field::new(name, dt, is_nullable).with_metadata(HashMap::from([(
                 PARQUET_FIELD_ID.to_owned(),
                 id.to_string(),
             )]))
         };
         let schema = Arc::new(Schema::new(vec![
-            field_with_id("cat_a", DataType::Utf8, false, 501),
-            field_with_id("cat_b", DataType::Utf8, false, 502),
+            field_with_id("cat_a", DataType::Utf8, nullable, 501),
+            field_with_id("cat_b", DataType::Utf8, nullable, 502),
             field_with_id("val", DataType::Int64, false, 503),
         ]));
         let make_batch = |offset: usize, len: usize| {
@@ -6247,72 +6249,208 @@ pub(crate) mod tests {
             .expect("batch")
         };
 
-        let file_bytes = {
-            use vortex::arrow::ArrowSessionExt as _;
-            use vortex::compressor::BtrBlocksCompressorBuilder;
-            use vortex::file::{WriteOptionsSessionExt as _, WriteStrategyBuilder};
-            use vortex::layout::layouts::dict::writer::{DictLayoutConstraints, DictLayoutOptions};
-            use vortex::layout::layouts::flat::writer::FlatLayoutStrategy;
+        let storage = storage_schema(&schema);
+        let session =
+            crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
+        let strategy = WriteStrategyBuilder::from_session(&session)
+            .with_row_block_size(8_192)
+            .with_data_block_target_bytes(None)
+            .with_segment_row_multiple(8_192)
+            .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
+            .with_dict_options(DictLayoutOptions {
+                constraints: DictLayoutConstraints {
+                    max_bytes: 64 << 20,
+                    max_len: 8_192,
+                },
+                probe_len: 8_192,
+                strings_only: true,
+                max_ndv_ratio: Some(0.65),
+                max_rows: Some(8_192),
+                sort_values: true,
+            })
+            .with_btrblocks_builder(
+                BtrBlocksCompressorBuilder::from_session(&session)
+                    .with_compact()
+                    .exclude_zstd(),
+            )
+            .build();
+        let batches = [make_batch(0, 8_192), make_batch(8_192, 8_192)];
+        let mut dtype_opt = None;
+        let mut v_batches = Vec::with_capacity(2);
+        for b in batches {
+            let arr = session
+                .arrow()
+                .from_arrow_record_batch(b, &storage)
+                .expect("arrow to vortex");
+            if dtype_opt.is_none() {
+                dtype_opt = Some(arr.dtype().clone());
+            }
+            v_batches.push(arr);
+        }
+        let mut sink = Vec::new();
+        let mut writer = session
+            .write_options()
+            .include_nested_statistics()
+            .with_strategy(strategy)
+            .writer(&mut sink, dtype_opt.expect("dtype"));
+        for arr in v_batches {
+            writer.push(arr).await.expect("push batch");
+        }
+        let seal = crate::vortex::VortexSeal::new(
+            &schema,
+            "test-r3-front-coded".to_owned(),
+            *FIXTURE_TENANT,
+            None,
+        );
+        let _ = writer
+            .finish_with_metadata(seal.segments().expect("seal segments"))
+            .await
+            .expect("finish");
+        (schema, Bytes::from(sink))
+    }
 
-            let storage = storage_schema(&schema);
-            let session =
-                crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-            let strategy = WriteStrategyBuilder::from_session(&session)
-                .with_row_block_size(8_192)
-                .with_data_block_target_bytes(None)
-                .with_segment_row_multiple(8_192)
-                .with_flat_strategy(Arc::new(FlatLayoutStrategy::default().with_zstd_wrap(true)))
-                .with_dict_options(DictLayoutOptions {
-                    constraints: DictLayoutConstraints {
-                        max_bytes: 64 << 20,
-                        max_len: 8_192,
-                    },
-                    probe_len: 8_192,
-                    strings_only: true,
-                    max_ndv_ratio: Some(0.65),
-                    max_rows: Some(8_192),
-                    sort_values: true,
-                })
-                .with_btrblocks_builder(
-                    BtrBlocksCompressorBuilder::from_session(&session)
-                        .with_compact()
-                        .exclude_zstd(),
-                )
-                .build();
-            let batches = [make_batch(0, 8_192), make_batch(8_192, 8_192)];
-            let mut dtype_opt = None;
-            let mut v_batches = Vec::with_capacity(2);
-            for b in batches {
-                let arr = session
-                    .arrow()
-                    .from_arrow_record_batch(b, &storage)
-                    .expect("arrow to vortex");
-                if dtype_opt.is_none() {
-                    dtype_opt = Some(arr.dtype().clone());
+    /// Executes `sql` against a single sealed Vortex file in `warehouse` using
+    /// the production physical optimizer and fused Vortex scan/aggregate plan.
+    async fn run_front_coded_test_sql(
+        warehouse: Arc<BifrostIcebergStorage>,
+        schema: Arc<Schema>,
+        path_str: String,
+        size: usize,
+        sql: String,
+        pool: Arc<RecordingMemoryPool>,
+    ) -> Vec<RecordBatch> {
+        use datafusion::common::tree_node::{Transformed, TreeNode as _};
+        use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
+
+        let df_ctx = datafusion::prelude::SessionContext::new();
+        df_ctx
+            .register_table(
+                "t",
+                Arc::new(
+                    datafusion::datasource::MemTable::try_new(
+                        Arc::clone(&schema),
+                        vec![Vec::new()],
+                    )
+                    .expect("memtable"),
+                ),
+            )
+            .expect("register");
+        let opts = crate::resources::OracleSessionShape::for_test().config_options();
+        let source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&warehouse)),
+            *FIXTURE_TENANT,
+            &schema,
+            true,
+            None,
+        );
+        let base_scan = super::super::exec::hot_file_scan(
+            source,
+            vec![super::super::exec::HotFileSource {
+                location: path_str,
+                size_bytes: size,
+                row_count: Some(16_384),
+                event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
+                    crate::catalog::event_time::EventTimeBoundsDefect::Missing,
+                ),
+            }],
+            &HotObjects::Warehouse(warehouse),
+            &schema,
+            None,
+            &Arc::new(opts.clone()),
+            None,
+        )
+        .expect("base scan");
+        let swapped = df_ctx
+            .sql(&sql)
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan")
+            .transform_up(|node| {
+                if !node.children().is_empty() {
+                    return Ok(Transformed::no(node));
                 }
-                v_batches.push(arr);
+                let cols = node
+                    .schema()
+                    .fields()
+                    .iter()
+                    .map(|f| {
+                        let idx = schema.index_of(f.name()).expect("col");
+                        datafusion::physical_expr::projection::ProjectionExpr::new(
+                            Arc::new(datafusion::physical_expr::expressions::Column::new(
+                                f.name(),
+                                idx,
+                            )),
+                            f.name(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                Ok(Transformed::yes(Arc::new(
+                    datafusion::physical_plan::projection::ProjectionExec::try_new(
+                        cols,
+                        Arc::clone(&base_scan),
+                    )?,
+                )))
+            })
+            .expect("swap")
+            .data;
+        let filtered = datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
+            .optimize(swapped, &opts)
+            .expect("filter pushdown");
+        let projected =
+            datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
+                .optimize(filtered, &opts)
+                .expect("projection pushdown");
+        let fused = super::super::vortex_engine::planner::fuse_vortex_plans(projected);
+        let grant = super::super::bindings::OracleExecutionGrant::for_test(
+            crate::oracle::QueryClass::Analytical,
+        );
+        bind_plan_attempt_context(
+            fused.as_ref(),
+            grant.cancellation.clone(),
+            Some(Arc::clone(&pool) as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
+        );
+        let task_ctx = super::super::bindings::bind_test_session(
+            datafusion::prelude::SessionConfig::new(),
+            pool,
+            grant,
+        );
+        datafusion::physical_plan::collect(fused, task_ctx)
+            .await
+            .expect("collect query")
+    }
+
+    /// Extracts sorted `(cat_a, count, sum_len)` rows from grouped front-coded
+    /// test query batches.
+    fn extract_front_coded_group_rows(batches: &[RecordBatch]) -> Vec<(String, i64, i64)> {
+        let mut rows = Vec::new();
+        for b in batches {
+            let cats = b
+                .column(0)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("cat_a utf8");
+            let c1 = arrow::compute::cast(b.column(1), &DataType::Int64).expect("c1 i64");
+            let c2 = arrow::compute::cast(b.column(2), &DataType::Int64).expect("c2 i64");
+            let c1 = c1.as_any().downcast_ref::<Int64Array>().expect("c1");
+            let c2 = c2.as_any().downcast_ref::<Int64Array>().expect("c2");
+            for i in 0..b.num_rows() {
+                rows.push((cats.value(i).to_owned(), c1.value(i), c2.value(i)));
             }
-            let mut sink = Vec::new();
-            let mut writer = session
-                .write_options()
-                .include_nested_statistics()
-                .with_strategy(strategy)
-                .writer(&mut sink, dtype_opt.expect("dtype"));
-            for arr in v_batches {
-                writer.push(arr).await.expect("push batch");
-            }
-            let seal = crate::vortex::VortexSeal::new(
-                &schema,
-                "test-r3-front-coded".to_owned(),
-                *FIXTURE_TENANT,
-                None,
-            );
-            let _ = writer
-                .finish_with_metadata(seal.segments().expect("seal segments"))
-                .await
-                .expect("finish");
-            Bytes::from(sink)
-        };
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// R3 proof for FIND-R12-03: real current-edition front-coded dictionary
+    /// files with two fields and two slices admit expanded offsets + payload
+    /// bytes into `ImmutableFileCache::flat_dicts` before build and reuse that
+    /// single `FlatDict` across code lookup, pushed predicate, and length
+    /// consumers without rebuilding `VarBinViewArray::from_iter_str` copies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r3_real_front_coded_dictionary_reuses_flat_dict() {
+        let (schema, file_bytes) = build_front_coded_test_file(false).await;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let log = Arc::new(ReadLog::default());
@@ -6331,114 +6469,14 @@ pub(crate) mod tests {
 
         // Helper running real DataFusion queries (predicate pushdown + VortexAggregateExec lookup + ByteLength).
         let run_sql = |sql: String, pool: Arc<RecordingMemoryPool>| {
-            let warehouse = Arc::clone(&warehouse);
-            let schema = Arc::clone(&schema);
-            let path_str = path.to_string();
-            let size = file_bytes.len();
-            async move {
-                use datafusion::common::tree_node::{Transformed, TreeNode as _};
-                use datafusion::physical_optimizer::PhysicalOptimizerRule as _;
-
-                let df_ctx = datafusion::prelude::SessionContext::new();
-                df_ctx
-                    .register_table(
-                        "t",
-                        Arc::new(
-                            datafusion::datasource::MemTable::try_new(
-                                Arc::clone(&schema),
-                                vec![Vec::new()],
-                            )
-                            .expect("memtable"),
-                        ),
-                    )
-                    .expect("register");
-                let opts = crate::resources::OracleSessionShape::for_test().config_options();
-                let source = vortex_source_with_options(
-                    &HotObjects::Warehouse(Arc::clone(&warehouse)),
-                    *FIXTURE_TENANT,
-                    &schema,
-                    true,
-                    None,
-                );
-                let base_scan = super::super::exec::hot_file_scan(
-                    source,
-                    vec![super::super::exec::HotFileSource {
-                        location: path_str,
-                        size_bytes: size,
-                        row_count: Some(16_384),
-                        event_time: crate::catalog::event_time::EventTimeStatistics::Unusable(
-                            crate::catalog::event_time::EventTimeBoundsDefect::Missing,
-                        ),
-                    }],
-                    &HotObjects::Warehouse(warehouse),
-                    &schema,
-                    None,
-                    &Arc::new(opts.clone()),
-                    None,
-                )
-                .expect("base scan");
-                let swapped = df_ctx
-                    .sql(&sql)
-                    .await
-                    .expect("sql")
-                    .create_physical_plan()
-                    .await
-                    .expect("plan")
-                    .transform_up(|node| {
-                        if !node.children().is_empty() {
-                            return Ok(Transformed::no(node));
-                        }
-                        let cols = node
-                            .schema()
-                            .fields()
-                            .iter()
-                            .map(|f| {
-                                let idx = schema.index_of(f.name()).expect("col");
-                                datafusion::physical_expr::projection::ProjectionExpr::new(
-                                    Arc::new(datafusion::physical_expr::expressions::Column::new(
-                                        f.name(),
-                                        idx,
-                                    )),
-                                    f.name(),
-                                )
-                            })
-                            .collect::<Vec<_>>();
-                        Ok(Transformed::yes(Arc::new(
-                            datafusion::physical_plan::projection::ProjectionExec::try_new(
-                                cols,
-                                Arc::clone(&base_scan),
-                            )?,
-                        )))
-                    })
-                    .expect("swap")
-                    .data;
-                let filtered =
-                    datafusion::physical_optimizer::filter_pushdown::FilterPushdown::new()
-                        .optimize(swapped, &opts)
-                        .expect("filter pushdown");
-                let projected =
-                    datafusion::physical_optimizer::projection_pushdown::ProjectionPushdown::new()
-                        .optimize(filtered, &opts)
-                        .expect("projection pushdown");
-                let fused = super::super::vortex_engine::planner::fuse_vortex_plans(projected);
-                let grant = super::super::bindings::OracleExecutionGrant::for_test(
-                    crate::oracle::QueryClass::Analytical,
-                );
-                bind_plan_attempt_context(
-                    fused.as_ref(),
-                    grant.cancellation.clone(),
-                    Some(Arc::clone(&pool)
-                        as Arc<dyn datafusion::execution::memory_pool::MemoryPool>),
-                );
-                let task_ctx = super::super::bindings::bind_test_session(
-                    datafusion::prelude::SessionConfig::new(),
-                    pool,
-                    grant,
-                );
-                datafusion::physical_plan::collect(fused, task_ctx)
-                    .await
-                    .expect("collect query")
-            }
+            run_front_coded_test_sql(
+                Arc::clone(&warehouse),
+                Arc::clone(&schema),
+                path.to_string(),
+                file_bytes.len(),
+                sql,
+                pool,
+            )
         };
 
         // 1. Cold query exercising pushed predicate on `cat_b` AND code lookup + `octet_length(cat_a)`.
@@ -6451,26 +6489,7 @@ pub(crate) mod tests {
             RecordingMemoryPool::new(64 * 1024 * 1024),
         )
         .await;
-        let extract_group_rows = |batches: &[RecordBatch]| -> Vec<(String, i64, i64)> {
-            let mut rows = Vec::new();
-            for b in batches {
-                let cats = b
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<StringArray>()
-                    .expect("cat_a utf8");
-                let c1 = arrow::compute::cast(b.column(1), &DataType::Int64).expect("c1 i64");
-                let c2 = arrow::compute::cast(b.column(2), &DataType::Int64).expect("c2 i64");
-                let c1 = c1.as_any().downcast_ref::<Int64Array>().expect("c1");
-                let c2 = c2.as_any().downcast_ref::<Int64Array>().expect("c2");
-                for i in 0..b.num_rows() {
-                    rows.push((cats.value(i).to_owned(), c1.value(i), c2.value(i)));
-                }
-            }
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            rows
-        };
-        let q1_rows = extract_group_rows(&q1_batches);
+        let q1_rows = extract_front_coded_group_rows(&q1_batches);
         assert_eq!(
             q1_rows,
             vec![
@@ -6523,7 +6542,7 @@ pub(crate) mod tests {
         )
         .await;
         assert_eq!(
-            extract_group_rows(&q2_batches),
+            extract_front_coded_group_rows(&q2_batches),
             vec![
                 (
                     "alpha-cat-03-long-prefix-for-front-code".to_owned(),
@@ -6616,6 +6635,87 @@ pub(crate) mod tests {
             refusal_pool.peak() > 0,
             "FlatDict namespace refusal must charge decoded dictionary bytes to query MemoryPool"
         );
+    }
+
+    /// Regression test for Gate 2a ClickBench panic: nullable `utf8?` columns
+    /// with all-valid front-coded dictionary entries must decode through
+    /// `FrontCodedDictCache`, `varbin_array_from_retained_flat_dict`, and
+    /// `CachedDecodedVarBinView::to_arrow_array` without panicking on
+    /// `Validity::NonNullable`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn r3_real_front_coded_dictionary_nullable_utf8_reuses_flat_dict() {
+        let (schema, file_bytes) = build_front_coded_test_file(true).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable file cache");
+        let path = Path::from("tenant/r3_front_coded_nullable_utf8.vortex");
+        warehouse
+            .storage()
+            .objects()
+            .put(&path, file_bytes.clone().into())
+            .await
+            .expect("put file");
+
+        warehouse.storage().clear_data_cache_for_test();
+        opened_vortex_file_cache().invalidate_and_sync(&path, *FIXTURE_TENANT);
+        let batches = run_front_coded_test_sql(
+            Arc::clone(&warehouse),
+            Arc::clone(&schema),
+            path.to_string(),
+            file_bytes.len(),
+            "SELECT cat_a, COUNT(*), SUM(octet_length(cat_a)) FROM t \
+             WHERE cat_b = 'beta-dept-03-long-prefix-for-front-code' GROUP BY cat_a"
+                .to_owned(),
+            RecordingMemoryPool::new(64 * 1024 * 1024),
+        )
+        .await;
+        assert_eq!(
+            extract_front_coded_group_rows(&batches),
+            vec![
+                (
+                    "alpha-cat-03-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+                (
+                    "alpha-cat-11-long-prefix-for-front-code".to_owned(),
+                    1_024,
+                    39_936
+                ),
+            ]
+        );
+        assert_eq!(
+            warehouse
+                .storage()
+                .decoded_onpair_cache()
+                .expect("onpair cache")
+                .total_bytes(),
+            0
+        );
+
+        let retained = file_cache
+            .get_flat_dict(&crate::storage::file_cache::FlatDictKey {
+                tenant_id: *FIXTURE_TENANT,
+                object: ObjectIdentity::from_path(path.as_ref(), None),
+                col_id: 501,
+                dict_slice_id: 0,
+            })
+            .expect("nullable front-coded column must admit FlatDict");
+        let dict = crate::storage::CachedDecodedVarBinView::from_retained_flat_dict(
+            crate::storage::file_cache::RetainedFlatDict::Cached(retained),
+        );
+        let mut exec_ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+        let nullable_view_field = Field::new("cat_a", DataType::Utf8View, true);
+        let (arrow_vals, _did_cast) = dict
+            .to_arrow_array(&DataType::Utf8View, &nullable_view_field, &mut exec_ctx)
+            .expect("to_arrow_array for nullable Utf8View");
+        assert_eq!(arrow_vals.data_type(), &DataType::Utf8View);
+        assert_eq!(arrow_vals.len(), 16);
+        assert_eq!(arrow_vals.null_count(), 0);
     }
 
     /// R3 proof for FIND-R12-04: real query-attempt cancellation propagates to

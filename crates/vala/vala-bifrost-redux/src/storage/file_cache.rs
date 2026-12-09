@@ -404,6 +404,10 @@ impl AsRef<[u8]> for FlatDictBytesOwner {
 
 /// Constructs a zero-copy-payload Vortex `VarBinArray` directly over
 /// `retained`'s contiguous [`FlatDict`] without rebuilding `VarBinViewArray`.
+///
+/// Pairs `dtype`'s nullability with matching [`Validity`] (`Validity::AllValid`
+/// when nullable, `Validity::NonNullable` otherwise) because every [`FlatDict`]
+/// contains all-valid entries.
 #[must_use]
 pub fn varbin_array_from_retained_flat_dict(
     retained: RetainedFlatDict,
@@ -413,15 +417,9 @@ pub fn varbin_array_from_retained_flat_dict(
     let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
     let bytes_buf =
         ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
+    let validity = Validity::from(dtype.nullability());
     let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
-    VarBinArray::new(
-        offsets_arr,
-        bytes_buf,
-        dtype,
-        Validity::NonNullable,
-        &mut ctx,
-    )
-    .into_array()
+    VarBinArray::new(offsets_arr, bytes_buf, dtype, validity, &mut ctx).into_array()
 }
 
 /// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when backed
@@ -2837,5 +2835,38 @@ mod tests {
             .expect("leader joined")
             .expect("leader ok");
         assert!(leader_res.is_cached());
+    }
+
+    /// Verifies `varbin_array_from_retained_flat_dict` pairs non-nullable and
+    /// nullable `DType::Utf8` targets with matching validity (`NonNullable` vs
+    /// `AllValid`) instead of panicking on `utf8?`.
+    #[test]
+    fn varbin_array_from_retained_flat_dict_matches_dtype_nullability() {
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::VarBinViewArray;
+        use vortex::array::dtype::{DType, Nullability};
+
+        let retained =
+            super::RetainedFlatDict::Uncached(Arc::new(super::UncachedFlatDictReservation {
+                flat: FlatDict {
+                    offsets: vec![0, 5, 9],
+                    bytes: b"alphabeta".to_vec(),
+                    is_sorted: true,
+                    empty_code: None,
+                },
+                reservation: None,
+            }));
+        let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+        for nullability in [Nullability::NonNullable, Nullability::Nullable] {
+            let dtype = DType::Utf8(nullability);
+            let arr = super::varbin_array_from_retained_flat_dict(retained.clone(), dtype.clone());
+            assert_eq!(arr.dtype(), &dtype);
+            let vbv = arr
+                .execute::<VarBinViewArray>(&mut ctx)
+                .expect("execute VarBinViewArray");
+            assert_eq!(vbv.len(), 2);
+            assert_eq!(vbv.bytes_at(0).as_slice(), b"alpha");
+            assert_eq!(vbv.bytes_at(1).as_slice(), b"beta");
+        }
     }
 }

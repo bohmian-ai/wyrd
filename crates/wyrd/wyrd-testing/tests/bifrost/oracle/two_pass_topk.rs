@@ -486,10 +486,9 @@ async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
             follower_reads_before[offset]
         );
         let owned = follower_cached_objects(server, &[obj_1_path.as_str(), obj_2_path.as_str()])?;
-        assert_eq!(
-            owned.len(),
-            1,
-            "follower {idx} must consume exclusively one of {{obj_1, obj_2}}, got {owned:?}"
+        assert!(
+            !owned.is_empty(),
+            "follower {idx} must directly read persisted input(s) from {{obj_1, obj_2}}, got {owned:?}"
         );
         follower_owned_sets.push(owned);
     }

@@ -35,6 +35,7 @@ use std::time::Duration;
 use datafusion::execution::memory_pool::MemoryReservation;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{PrimitiveArray, VarBinArray};
 use vortex::array::dtype::DType;
 use vortex::array::validity::Validity;
@@ -280,14 +281,18 @@ pub type DictSliceCoordEntry = (DictSliceSegmentKey, DictSliceCoords);
 /// dictionary scans, length lookups, and SIMD substring filters.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FlatDict {
-    /// `len + 1` monotonically non-decreasing byte offsets into `bytes`.
-    pub offsets: Vec<u32>,
+    /// `len + 1` monotonically non-decreasing byte offsets into `bytes`,
+    /// stored as a reference-counted [`vortex::buffer::Buffer<u32>`] so warm
+    /// hits share offsets zero-copy via `Arc` clone.
+    pub offsets: vortex::buffer::Buffer<u32>,
     /// Contiguous UTF-8 / binary dictionary payload.
     pub bytes: Vec<u8>,
     /// Whether dictionary entries are strictly lexicographically sorted.
     pub is_sorted: bool,
     /// Dictionary code of the empty string `""`, if present.
     pub empty_code: Option<u32>,
+    /// Whether the dictionary payload holds raw binary bytes rather than UTF-8.
+    pub is_binary: bool,
 }
 
 impl FlatDict {
@@ -326,7 +331,7 @@ impl FlatDict {
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+            .saturating_add(self.offsets.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.bytes.capacity())
     }
 }
@@ -402,8 +407,10 @@ impl AsRef<[u8]> for FlatDictBytesOwner {
     }
 }
 
-/// Constructs a zero-copy-payload Vortex `VarBinArray` directly over
-/// `retained`'s contiguous [`FlatDict`] without rebuilding `VarBinViewArray`.
+/// Constructs a zero-copy Vortex `VarBinArray` directly over `retained`'s
+/// contiguous [`FlatDict`] (`Buffer<u32>` offsets via `Arc` clone and
+/// `FlatDictBytesOwner` payload) without copying offsets or rebuilding
+/// `VarBinViewArray`.
 ///
 /// Pairs `dtype`'s nullability with matching [`Validity`] (`Validity::AllValid`
 /// when nullable, `Validity::NonNullable` otherwise) because every [`FlatDict`]
@@ -413,7 +420,7 @@ pub fn varbin_array_from_retained_flat_dict(
     retained: RetainedFlatDict,
     dtype: DType,
 ) -> VortexArrayRef {
-    let offsets_buf = vortex::buffer::Buffer::<u32>::from(retained.flat().offsets.clone());
+    let offsets_buf = retained.flat().offsets.clone();
     let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
     let bytes_buf =
         ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
@@ -422,16 +429,55 @@ pub fn varbin_array_from_retained_flat_dict(
     VarBinArray::new(offsets_arr, bytes_buf, dtype, validity, &mut ctx).into_array()
 }
 
-/// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when backed
-/// by [`FlatDictBytesOwner`] (e.g. a `VarBinArray` produced by
-/// `FrontCodedDictCache` or a canonicalized `VarBinViewArray` sharing it).
+/// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when `array`
+/// is an unsliced, all-valid `VarBin` or `VarBinView` backed by
+/// [`FlatDictBytesOwner`] with `array.len() == flat.len()`.
 #[must_use]
 pub fn extract_retained_flat_dict(array: &VortexArrayRef) -> Option<RetainedFlatDict> {
-    for handle in array.buffer_handles() {
-        if let Some(host) = handle.as_host_opt()
-            && let Some(owner) = host.external_owner::<FlatDictBytesOwner>()
+    if let Some(vb) = array.as_opt::<vortex::array::arrays::VarBin>() {
+        if !matches!(
+            vb.validity().ok()?,
+            Validity::NonNullable | Validity::AllValid
+        ) {
+            return None;
+        }
+        let host = vb.bytes();
+        let owner = host.external_owner::<FlatDictBytesOwner>()?;
+        let flat = owner.0.flat();
+        if vb.len() != flat.len()
+            || host.as_ptr() != flat.bytes.as_ptr()
+            || host.len() != flat.bytes.len()
         {
-            return Some(owner.0.clone());
+            return None;
+        }
+        let offsets_prim = vb.offsets().as_opt::<vortex::array::arrays::Primitive>()?;
+        if offsets_prim.ptype() != vortex::array::dtype::PType::U32
+            || offsets_prim.len() != flat.offsets.len()
+            || offsets_prim.as_slice::<u32>().as_ptr() != flat.offsets.as_ptr()
+        {
+            return None;
+        }
+        return Some(owner.0.clone());
+    }
+    if let Some(vbv) = array.as_opt::<vortex::array::arrays::VarBinView>() {
+        if !matches!(
+            vbv.validity().ok()?,
+            Validity::NonNullable | Validity::AllValid
+        ) {
+            return None;
+        }
+        for handle in vbv.data_buffers().iter() {
+            if let Some(host) = handle.as_host_opt()
+                && let Some(owner) = host.external_owner::<FlatDictBytesOwner>()
+            {
+                let flat = owner.0.flat();
+                if vbv.len() == flat.len()
+                    && host.as_ptr() == flat.bytes.as_ptr()
+                    && host.len() == flat.bytes.len()
+                {
+                    return Some(owner.0.clone());
+                }
+            }
         }
     }
     None
@@ -714,6 +760,31 @@ impl CacheStats {
             refusals: self.refusals.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Lightweight atomic counters tracking hot-path dictionary build, fallback,
+/// and prefix-scan activity on [`ImmutableFileCache`].
+#[derive(Debug, Default)]
+struct DictHotPathStats {
+    flat_dict_builds: AtomicU64,
+    legacy_dict_fallbacks: AtomicU64,
+    prefix_scans: AtomicU64,
+}
+
+/// Point-in-time snapshot of hot-path dictionary telemetry on
+/// [`ImmutableFileCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DictHotPathStatsSnapshot {
+    /// Total [`FlatDict`] constructions executed (front-coded or `VarBinView`).
+    pub flat_dict_builds: u64,
+    /// Total [`FlatDict`] cache hits served from `flat_dicts`.
+    pub flat_dict_hits: u64,
+    /// Total fallbacks to legacy `VarBinView` decoding (NULLs, `>4 GiB`, or
+    /// missing `SegmentIdentity`).
+    pub legacy_dict_fallbacks: u64,
+    /// Total O(N) front-coded dictionary prefix scans performed for payload
+    /// estimation.
+    pub prefix_scans: u64,
 }
 
 /// Error returned by a cancellation-aware [`ImmutableFileCache`] lookup/admission.
@@ -1751,6 +1822,7 @@ pub struct ImmutableFileCache {
     flat_dicts: ShardedLru<FlatDictKey, FlatDict>,
     dict_filters: ShardedLru<DictFilterKey, DictEvalEntry>,
     conditions: ShardedLru<ConditionKey, ConditionEntry>,
+    dict_hot_path_stats: DictHotPathStats,
 }
 
 impl ImmutableFileCache {
@@ -1770,6 +1842,7 @@ impl ImmutableFileCache {
             flat_dicts: ShardedLru::new(budgets.flat_dicts_bytes, resources.clone()),
             dict_filters: ShardedLru::new(budgets.dict_filters_bytes, resources.clone()),
             conditions: ShardedLru::new(budgets.conditions_bytes, resources),
+            dict_hot_path_stats: DictHotPathStats::default(),
         }
     }
 
@@ -2042,6 +2115,49 @@ impl ImmutableFileCache {
         ]
     }
 
+    /// Records one [`FlatDict`] construction (front-coded or `VarBinView`).
+    pub fn record_flat_dict_build(&self) {
+        self.dict_hot_path_stats
+            .flat_dict_builds
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one fallback from [`FlatDict`] caching to legacy `VarBinView`
+    /// decoding.
+    pub fn record_legacy_dict_fallback(&self) {
+        self.dict_hot_path_stats
+            .legacy_dict_fallbacks
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one O(N) front-coded dictionary prefix scan performed for
+    /// payload size estimation.
+    pub fn record_prefix_scan(&self) {
+        self.dict_hot_path_stats
+            .prefix_scans
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns a relaxed snapshot of hot-path dictionary telemetry counters.
+    #[must_use]
+    pub fn dict_hot_path_stats(&self) -> DictHotPathStatsSnapshot {
+        DictHotPathStatsSnapshot {
+            flat_dict_builds: self
+                .dict_hot_path_stats
+                .flat_dict_builds
+                .load(Ordering::Relaxed),
+            flat_dict_hits: self.flat_dicts.stats().hits,
+            legacy_dict_fallbacks: self
+                .dict_hot_path_stats
+                .legacy_dict_fallbacks
+                .load(Ordering::Relaxed),
+            prefix_scans: self
+                .dict_hot_path_stats
+                .prefix_scans
+                .load(Ordering::Relaxed),
+        }
+    }
+
     /// Drops every cached entry across all five namespaces.
     pub fn clear(&self) {
         self.unwrapped_segments.clear();
@@ -2213,10 +2329,11 @@ mod tests {
                 128,
                 || -> Result<_, ()> {
                     Ok(FlatDict {
-                        offsets: vec![0, 0, 5],
+                        offsets: vortex::buffer::Buffer::<u32>::from(vec![0, 0, 5]),
                         bytes: b"alpha".to_vec(),
                         is_sorted: true,
                         empty_code: Some(0),
+                        is_binary: false,
                     })
                 },
             )
@@ -2849,10 +2966,11 @@ mod tests {
         let retained =
             super::RetainedFlatDict::Uncached(Arc::new(super::UncachedFlatDictReservation {
                 flat: FlatDict {
-                    offsets: vec![0, 5, 9],
+                    offsets: vortex::buffer::Buffer::<u32>::from(vec![0, 5, 9]),
                     bytes: b"alphabeta".to_vec(),
                     is_sorted: true,
                     empty_code: None,
+                    is_binary: false,
                 },
                 reservation: None,
             }));
@@ -2868,5 +2986,97 @@ mod tests {
             assert_eq!(vbv.bytes_at(0).as_slice(), b"alpha");
             assert_eq!(vbv.bytes_at(1).as_slice(), b"beta");
         }
+    }
+
+    /// Verifies `varbin_array_from_retained_flat_dict` shares both payload bytes
+    /// and `Buffer<u32>` offsets zero-copy, and `extract_retained_flat_dict`
+    /// accepts only unsliced, all-valid `VarBin`/`VarBinView` arrays matching
+    /// `flat.len()`.
+    #[test]
+    fn extract_retained_flat_dict_enforces_unsliced_all_valid_and_zero_copy() {
+        use vortex::array::IntoArray as _;
+        use vortex::array::VortexSessionExecute as _;
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, VarBin, VarBinArray, VarBinViewArray};
+        use vortex::array::dtype::{DType, Nullability};
+        use vortex::array::validity::Validity;
+
+        let retained =
+            super::RetainedFlatDict::Uncached(Arc::new(super::UncachedFlatDictReservation {
+                flat: FlatDict {
+                    offsets: vortex::buffer::Buffer::<u32>::from(vec![0, 15, 31]),
+                    bytes: b"long-alpha-val!long-beta-value!".to_vec(),
+                    is_sorted: true,
+                    empty_code: None,
+                    is_binary: false,
+                },
+                reservation: None,
+            }));
+        let flat_bytes_ptr = retained.flat().bytes.as_ptr();
+        let flat_offsets_ptr = retained.flat().offsets.as_ptr();
+
+        let arr = super::varbin_array_from_retained_flat_dict(
+            retained.clone(),
+            DType::Utf8(Nullability::NonNullable),
+        );
+        // Zero-copy pointer identity on both bytes and Buffer<u32> offsets.
+        let vb = arr.as_opt::<VarBin>().expect("VarBin array");
+        assert_eq!(
+            vb.bytes().as_ptr(),
+            flat_bytes_ptr,
+            "VarBin bytes must share FlatDict::bytes zero-copy"
+        );
+        let offsets_prim = vb
+            .offsets()
+            .as_opt::<Primitive>()
+            .expect("Primitive offsets");
+        assert_eq!(
+            offsets_prim.as_slice::<u32>().as_ptr(),
+            flat_offsets_ptr,
+            "VarBin offsets must share FlatDict::offsets Buffer<u32> zero-copy"
+        );
+        assert!(
+            super::extract_retained_flat_dict(&arr).is_some(),
+            "unsliced all-valid VarBin must extract RetainedFlatDict"
+        );
+
+        // Sliced VarBin (len < flat.len()) must be rejected.
+        let sliced_vb = arr.slice(0..1).expect("slice VarBin");
+        assert!(
+            super::extract_retained_flat_dict(&sliced_vb).is_none(),
+            "sliced VarBin sharing FlatDictBytesOwner must not return full FlatDict"
+        );
+
+        // Canonicalized unsliced VarBinView with out-of-line views (>12 bytes)
+        // must extract, while a sliced VarBinView must be rejected.
+        let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+        let vbv = arr
+            .clone()
+            .execute::<VarBinViewArray>(&mut ctx)
+            .expect("execute VarBinViewArray")
+            .into_array();
+        assert!(
+            super::extract_retained_flat_dict(&vbv).is_some(),
+            "unsliced all-valid VarBinView sharing FlatDictBytesOwner must extract"
+        );
+        let sliced_vbv = vbv.slice(0..1).expect("slice VarBinView");
+        assert!(
+            super::extract_retained_flat_dict(&sliced_vbv).is_none(),
+            "sliced VarBinView must not return full FlatDict"
+        );
+
+        // Masked VarBin with a NULL entry sharing FlatDictBytesOwner must be rejected.
+        let masked_vb = VarBinArray::new(
+            vb.offsets().clone(),
+            vb.bytes().clone(),
+            DType::Utf8(Nullability::Nullable),
+            Validity::from_iter([true, false]),
+            &mut ctx,
+        )
+        .into_array();
+        assert!(
+            super::extract_retained_flat_dict(&masked_vb).is_none(),
+            "masked VarBin with NULLs must not extract all-valid FlatDict"
+        );
     }
 }

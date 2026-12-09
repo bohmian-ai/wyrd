@@ -1197,7 +1197,7 @@ impl TenantWarehouseReads {
             .data()?;
         super::vortex_scan::bind_plan_attempt_context(
             rebound.as_ref(),
-            self.attempt_cancel.clone(),
+            Some(self.attempt_cancel.clone()),
             self.attempt_pool.clone(),
         );
         Ok(rebound)

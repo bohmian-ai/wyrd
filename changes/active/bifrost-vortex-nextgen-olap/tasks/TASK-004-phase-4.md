@@ -1,7 +1,7 @@
 ---
 id: TASK-004
 kind: implementation
-status: proposed
+status: approved
 spec: SPEC-bifrost-vortex-nextgen-olap
 spec_revision: 4
 requirements: [REQ-001, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011]
@@ -13,7 +13,7 @@ remediates: []
 # Phase 4 — Reuse predicates and exact metadata through fused execution
 
 This is the single implementation task/plan for phase 4. Contract:
-[revision 4, pending approval](../spec.md). Approach:
+[revision 4, approved](../spec.md). Approach:
 [phase-4 design](../design/phase-4-plan-proposal.md) §§4.1–4.3 and the
 [accepted competitor choices](../design/competitor-grounded-conflicts.md).
 
@@ -27,7 +27,9 @@ witnesses. This phase consumes that persisted layout; it does not rewrite it.
 
 A caller repeating a predicate or asking for an aggregate will reuse completed,
 equivalent work or exact metadata through the same fused path. Extend
-`storage/file_cache.rs::ImmutableFileCache` and its dictionary/condition families;
+`storage/file_cache.rs::ImmutableFileCache` with dictionary-expression and
+row-predicate entry families sharing its single unified CLOCK memory budget
+(do not re-introduce static `%` per-namespace walls);
 `vortex/evidence.rs` adapts file evidence, the typed planner owns eligibility,
 and existing query/source owners apply visibility and finalize states. Current
 entry families alone do not prove the new consumers execute. Reuse these

@@ -1,7 +1,7 @@
 ---
 id: TASK-003
 kind: implementation
-status: proposed
+status: approved
 spec: SPEC-bifrost-vortex-nextgen-olap
 spec_revision: 4
 requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011]
@@ -13,20 +13,21 @@ remediates: []
 # Phase 3 — Prepared execution through real Oracle consumers
 
 This is the single implementation task/plan for phase 3. Its parts are ordered
-journeys and experiments, not separate tasks. Contract: [revision 4, pending approval](../spec.md).
+journeys and experiments, not separate tasks. Contract: [revision 4, approved](../spec.md).
 Approach: [phase-3 design](../design/phase-3-plan-proposal.md) §§3.1–3.5 and
 [competitor-grounded decisions](../design/competitor-grounded-conflicts.md).
 
 ## Entry, outcome and ownership
 
 `depends_on` lists predecessor tasks in this new three-task packet; it is empty
-for phase 3 because phase 1–2 remediation belongs to the existing packet.
-That external prerequisite remains mandatory: enter after accepted phases 1–2
-remediation, including its per-statement source
-snapshot and distributed captures, not merely landed code. Use the current
-[remediation packet](../review/phase1-2-decision-complete-remediation/phase1-2-R2-complete-remediation.md)
-and accepted amendments/evidence; this task does not close that work. Freeze
-the actual remediated Wyrd/Vortex/DataFusion revisions and patches as control.
+for phase 3 because phases 1–2 and Gate 3 R4 remediation closed on pinned
+control **`c7c693caa2` / `0bb9b36842`** (Vortex `50bc9d8690`, Compaction
+`be6db90f44`; 16/32 Gate 4 control: `69.88 s` load, `6.95 GiB`, `0 B` dead data,
+`11.01 s` best-hot / `79.4 ms` geomean, 43/43 verified; 32/64: `65.75 s` load,
+`7.00 GiB`, `8.63 s` best-hot / `75.8 ms` geomean). That control supplies the
+per-statement source snapshot and distributed captures, independently sorted
+immutable Vortex parts (Option A), and the unified CLOCK `ImmutableFileCache`.
+Freeze this pinned Wyrd/Vortex/Compaction control for phase 3 comparisons.
 E2-Rev4 remains historical context, not an isolated phase-3 control.
 
 The accepted production writer/reader/cache supplies charged post-wrapper
@@ -60,6 +61,94 @@ Representation kernels stay in Vortex; SQL eligibility/aggregate semantics
 stay at the Bifrost–DataFusion boundary. Reuse leader algorithms with their
 proof conditions; clean-room algorithm precedent only
 source. Preserve the Vortex-only storage boundary in REQ-007.
+
+## Settled implementation seam
+
+### Vortex prepared-tile API (`vortex-fastlanes`)
+
+Extend existing `encodings/fastlanes/src/chunk_unpack.rs` via
+`src/chunk_unpack/{prepared,scratch,validity}.rs` in the Vortex fork,
+re-exported through `encodings/fastlanes/src/lib.rs` (`pub use chunk_unpack::*`).
+Do not create another decoder crate or scan/IO framework.
+
+```rust
+pub struct PreparedPrimitive<T: FastLanesChunkUnpack> { /* immutable descriptor + retained owners */ }
+
+pub struct PrimitiveTileScratch<T: FastLanesChunkUnpack> {
+    values: [T; FL_CHUNK_SIZE],
+    block: [T; FL_CHUNK_SIZE],
+    indices: [u16; FL_CHUNK_SIZE],
+    valid: [bool; FL_CHUNK_SIZE],
+}
+
+pub enum TileValidity<'a> {
+    AllValid,
+    AllNull,
+    Mask(&'a [bool]),
+}
+
+pub struct PrimitiveTile<'a, T> {
+    pub values: &'a [T],
+    pub validity: TileValidity<'a>,
+}
+
+impl<T: FastLanesChunkUnpack> PreparedPrimitive<T> {
+    pub fn try_new(
+        array: ArrayRef,
+        ancestors: &[Validity],
+        ctx: &mut ExecutionCtx,
+    ) -> VortexResult<Option<Self>>;
+    pub fn len(&self) -> usize;
+    pub fn decode_tile<'a>(
+        &self,
+        rows: Range<usize>,
+        scratch: &'a mut PrimitiveTileScratch<T>,
+    ) -> VortexResult<PrimitiveTile<'a, T>>;
+}
+```
+
+- `try_new` resolves encoding, collapsed slice coordinates (`push_down_slice`),
+  global/blocked `BitPacked` offsets (`execute_block_offsets`, unifying
+  `BitPacked` and `BitPackedV2`), `FoR` reference, `MaterializedPatches`
+  (including patch + `FoR` reference), single-block `rle_decompress::decode_chunk`
+  tables, `ConstantData::scalar`, and ancestor-conjoined `Validity::execute_mask`
+  **once** (`Ok(None)` = unsupported representation; malformed supported input = `Err`).
+- `decode_tile` accepts any in-bounds `0..=1024` logical range with **zero heap
+  allocation, zero `ExecutionCtx`, and zero IO**. Returning `TileValidity::AllValid`
+  lets non-null tiles skip `scratch.valid` writes and per-row null branches.
+- Retain owning `ArrayRef`/`ByteBuffer` handles so `pin_charged_unwrapped_segment`
+  keeps `Arc<ChargedEntry<UnwrappedSegment>>` charged across cache eviction and
+  async borrows; newly materialized auxiliary buffers and scratch take
+  query-owned reservations.
+
+### Wyrd `oracle/fused/` layout & integration points
+
+Create modules incrementally as each journey lands under
+`crates/vala/vala-bifrost-redux/src/oracle/fused/`:
+
+- Core (Journey 2): `mod.rs` (exports only), `planner.rs`, `spec.rs`,
+  `aggregate_exec.rs`, `scan.rs`, `memory.rs`, `aggregate/{mod,update,output}.rs`,
+  `keys/{mod,strings}.rs`
+- Journeys 3–6: `dictionary/{mod,front_light,countwalk}.rs`, `distinct.rs`,
+  `admission.rs`, `top_k.rs`, `top_k_scan.rs`, `unordered_limit.rs`,
+  `merge/{mod,radix,table}.rs`
+
+Pin these six integration points:
+1. Cold planning: `super::fused::fuse_vortex_plans` at `oracle/mod.rs:3006`.
+2. Cached fused leaves & rebinding: `oracle/mod.rs` (`collect_cacheable_vortex_leaves`,
+   `restore_cached_physical_plan`, `is_single_batch_plan`), preserving fresh
+   per-execution state and single-leaf two-source Top-K rebinding.
+3. Execution recognition & attempt context: `OracleQueryScanStats::visit`
+   (`oracle/exec.rs`) and `bind_plan_attempt_context` (`oracle/vortex_scan.rs`).
+4. Scribe follower: retain fusion at `oracle/follower.rs` after authenticated
+   provider resolution and codec decode.
+5. Persisted Oracle worker: call `super::fused::fuse_vortex_plans` after
+   `self.bind(event.plan)?` in `TenantWarehouseReads::rewrite_worker_plan`
+   (`oracle/exec.rs`), keeping `vortex_stage_codec` unchanged.
+6. Reuse vs. retire: relocate `agg_state.rs`/`output.rs`, `DistinctPartitionChunks`,
+   `merge/radix.rs`, and `StreamingTopK`. Do **not** carry `MorselScheduler` into
+   `oracle/fused/`, and do **not** copy `peel_scan_batch`'s `unmasked_field`
+   shortcut (it drops ancestor validity).
 
 ## Ordered journeys and live evidence
 
@@ -300,7 +389,10 @@ same global winner through ordinary aggregation.
 REQ-003, REQ-004, REQ-007, REQ-008. Actual sort-prefix/minmax evidence and
 selected row locators from the prepared source feed pruning/boundary search,
 ZoneWalk/Top-K and late payload gathers; dictionary ordering uses journey 3's
-actual owner. Prove remaining bounds exclude every better row, including
+actual owner. Because Phase 1–2 emits independently sorted immutable Vortex
+parts (Option A) whose leading-key ranges may overlap across parts, cross-part
+pruning and ZoneWalk must use per-part/per-granule bounds and never assume
+globally disjoint parts. Prove remaining bounds exclude every better row, including
 secondary ties, before stopping. Adjacent run folding cannot globally close a
 group. Dictionary Top-K counts occurrences, not unique codes. Unordered grouped
 LIMIT may choose candidates, but their final aggregates still consume all
@@ -466,6 +558,9 @@ For every experimental implementation milestone, in order:
    Leave the new work capture off in this qualifying run.
    Record correctness and actual cold/hot, storage/load and hypothesis outcome
    against the fixed control, including counterexamples and interactions.
+   At each **phase exit**, also run a `32 vCPU / 64 GiB` scaling check
+   (`WYRD_CPU_LIMIT=32 WYRD_MEMORY_LIMIT_BYTES=68719476736`) on the same pinned
+   candidate to confirm scaling without oversubscription.
 
 The ClickBench task owns `bench:build`, dist binaries and resource limits at
 every scale. Do not replace it with debug builds or scripts. Use `--allow-dirty`

@@ -33,6 +33,7 @@ mod dictionary_group;
 mod distinct_riders;
 mod distributed;
 mod mcp;
+mod ordered_limit;
 mod peer_cluster;
 mod peer_network;
 mod prepared_scalar;

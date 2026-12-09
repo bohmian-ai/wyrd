@@ -82,6 +82,8 @@ mod live;
 mod memtable_source;
 #[cfg(test)]
 mod nested_pushdown;
+#[cfg(test)]
+mod ordered_limit_tests;
 mod sizing;
 #[cfg(feature = "test-support")]
 pub use live::live_source_batches_for_test;

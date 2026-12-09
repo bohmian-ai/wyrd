@@ -11,6 +11,7 @@ pub(crate) mod aggregate;
 pub(crate) mod aggregate_exec;
 pub(crate) mod dictionary;
 pub(crate) mod distinct;
+pub(crate) mod distinct_exec;
 pub(crate) mod grouped_exec;
 pub(crate) mod keys;
 pub(crate) mod memory;
@@ -20,11 +21,17 @@ pub(crate) mod scan;
 pub(crate) mod spec;
 pub(crate) mod top_k;
 pub(crate) mod top_k_scan;
+pub(crate) mod two_pass_exec;
 pub(crate) mod unordered_limit;
+pub(crate) mod unordered_limit_exec;
 
 pub(crate) use self::aggregate_exec::FusedScalarAggregateExec;
+pub(crate) use self::distinct_exec::FusedDistinctRidersExec;
 pub(crate) use self::grouped_exec::FusedDictGroupExec;
 pub(crate) use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
+pub(crate) use self::top_k_scan::VortexTopKScanExec;
+pub(crate) use self::two_pass_exec::FusedTwoPassTopKExec;
+pub(crate) use self::unordered_limit_exec::FusedUnorderedLimitExec;
 
 /// Pinned DataFusion `MetricValue::Count` name for `<=1,024`-value prepared
 /// tiles consumed by `oracle/fused/` execution when work diagnostics are

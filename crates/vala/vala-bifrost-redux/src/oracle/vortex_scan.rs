@@ -187,6 +187,35 @@ pub(super) fn bind_plan_attempt_context(
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
     }
     if let Some(agg) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::fused::FusedDistinctRidersExec>()
+    {
+        bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+    }
+    if let Some(agg) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::fused::FusedTwoPassTopKExec>()
+    {
+        bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+    }
+    if let Some(agg) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::fused::FusedUnorderedLimitExec>()
+    {
+        bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());
+    }
+    if let Some(topk) =
+        (plan as &dyn std::any::Any).downcast_ref::<super::fused::VortexTopKScanExec>()
+    {
+        bind_source_attempt_context(
+            topk.phase1_vortex_source(),
+            cancel.clone(),
+            memory_pool.clone(),
+        );
+        bind_source_attempt_context(
+            topk.phase2_vortex_source(),
+            cancel.clone(),
+            memory_pool.clone(),
+        );
+    }
+    if let Some(agg) =
         (plan as &dyn std::any::Any).downcast_ref::<super::vortex_engine::VortexAggregateExec>()
     {
         bind_source_attempt_context(agg.vortex_source(), cancel.clone(), memory_pool.clone());

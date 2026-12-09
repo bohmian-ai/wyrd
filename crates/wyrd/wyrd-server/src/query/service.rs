@@ -162,7 +162,8 @@ impl<'a> QueryAuthority<'a> {
 ///
 /// The verified delegation chain and any SYSTEM executor travel with the
 /// effective principal so both local and forwarded execution build the same
-/// attributed read decision.
+/// attributed read decision. When the inbound request continued a caller's W3C
+/// trace, its `trace_id` travels on the context as well.
 ///
 /// # Errors
 ///
@@ -173,7 +174,7 @@ pub(crate) fn oracle_context(caller: &Caller) -> Result<AuthorizedQueryContext, 
         caller.principal.clone(),
         caller.data_tenant_id,
         caller.request_id.clone(),
-        None,
+        wyrd_telemetry::continued_context().map(|context| context.trace_id),
         AuthMethod::Jwt,
         Permission::bifrost_query_read(),
     )

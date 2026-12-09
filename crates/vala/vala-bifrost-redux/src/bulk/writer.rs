@@ -540,9 +540,9 @@ struct ParallelMergeWorkerArgs {
     shard: KeyRangeShard,
     /// Shared cancellation flag owned by [`MergeWorkerGuard`].
     worker_cancel: Arc<AtomicBool>,
-    /// Whether this sealer should use the shared column-parallel Vortex encode
-    /// pool (`true` when few concurrent shards run) or an isolated
-    /// per-sealer `CurrentThreadRuntime` (`false` when shard-parallel).
+    /// Whether this sealer drives per-column encoding on the `effective_cpu`-sized
+    /// shared work-stealing Vortex encode pool (`true`) or an isolated
+    /// per-sealer `CurrentThreadRuntime` (`false`).
     parallel_encode: bool,
 }
 
@@ -1246,7 +1246,6 @@ impl BulkWriterState {
                     );
                     self.retire_streaming_sealer(&partition)?;
 
-                    let parallel_encode = shards.len() < (self.sealer_limit / 2).max(2);
                     let mut merge_guard = MergeWorkerGuard::with_runtime(
                         self.params.cancel.clone(),
                         &self.params.runtime,
@@ -1270,7 +1269,7 @@ impl BulkWriterState {
                             runs: runs.clone(),
                             shard,
                             worker_cancel: merge_guard.cancel_flag(),
-                            parallel_encode,
+                            parallel_encode: true,
                         })?;
                         merge_guard.push(handle);
 
@@ -1573,7 +1572,7 @@ fn open_partition_writer(
         .iter()
         .map(|k| k.column.clone())
         .collect();
-    let writer = BifrostVortexWriter::try_new_with_options(
+    let writer = BifrostVortexWriter::try_new_with_options_and_encode_workers(
         sink,
         schema.as_ref(),
         &uri,
@@ -1587,6 +1586,7 @@ fn open_partition_writer(
             shared_onpair_parsers: None,
             two_layer_compact: true,
         },
+        params.effective_cpu,
     )
     .map_err(|error| BulkIngestError::Internal {
         detail: format!("open BifrostVortexWriter for {}: {error}", params.table_fqn),

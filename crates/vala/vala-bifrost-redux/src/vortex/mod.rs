@@ -220,7 +220,8 @@ pub struct VortexWriterOptions<'a> {
     /// Columns carrying Bloom filters; wrapped in the Bloom layout and exempted
     /// from selective Zstd.
     pub bloom_columns: &'a [String],
-    /// Optional row block size override; `None` uses [`DEFAULT_ROW_BLOCK_SIZE`].
+    /// Optional row block size override; `None` uses `DEFAULT_ROW_BLOCK_SIZE`
+    /// (`8_192` rows).
     pub row_block_size: Option<usize>,
     /// Optional compression preset override; `None` reads
     /// [`VORTEX_COMPRESSION_ENV`].
@@ -1269,32 +1270,113 @@ impl<W: Write + Send + 'static> VortexWrite for SharedSink<W> {
     }
 }
 
+/// Environment variable overriding the effective CPU budget for Bifrost
+/// components, used to size the shared Vortex encode worker pool when a caller
+/// does not pass an explicit worker count.
+const BIFROST_EFFECTIVE_CPU_ENV: &str = "WYRD_BIFROST_EFFECTIVE_CPU";
+
+/// Environment variable overriding the process CPU limit, used as a fallback
+/// for the shared Vortex encode worker pool when neither an explicit worker
+/// count nor [`BIFROST_EFFECTIVE_CPU_ENV`] is set.
+const CPU_LIMIT_ENV: &str = "WYRD_CPU_LIMIT";
+
 /// Process-wide multi-threaded Vortex encoding runtime shared by all
-/// [`BifrostVortexWriter`] instances.
+/// [`BifrostVortexWriter`] instances targeting the same `effective_cpu` worker
+/// count.
 ///
 /// Driving `StructStrategy`'s per-column futures and `CompressingStrategy` /
-/// `ZonedStrategy` CPU tasks on a shared work-stealing pool lets a single wide
-/// table writer saturate all available CPU cores without spawning or tearing
-/// down OS threads per output file.
+/// `ZonedStrategy` CPU tasks on a shared work-stealing pool lets wide table
+/// writers and concurrent merge sealers saturate the configured `effective_cpu`
+/// cores without spawning or tearing down OS threads per output file or
+/// oversubscribing container CPU limits.
 struct VortexEncodeRuntime {
-    /// Shared work-stealing executor driven by `_pool` and callers in `block_on`.
+    /// Shared work-stealing executor driven by `pool` and callers in `block_on`.
     runtime: CurrentThreadRuntime,
-    /// Background worker pool kept alive for the lifetime of the process.
-    _pool: CurrentThreadWorkerPool,
+    /// Background worker pool sized to `effective_cpu`, kept alive while cached.
+    pool: CurrentThreadWorkerPool,
 }
 
-/// Returns the process-wide multi-threaded Vortex encoding runtime.
-fn shared_encode_runtime() -> &'static CurrentThreadRuntime {
-    static ENCODE_RUNTIME: LazyLock<VortexEncodeRuntime> = LazyLock::new(|| {
+impl VortexEncodeRuntime {
+    /// Creates a new work-stealing Vortex encoding runtime with `worker_count`
+    /// background workers (clamped to at least `1`).
+    fn new(worker_count: usize) -> Self {
         let runtime = CurrentThreadRuntime::new();
         let pool = runtime.new_pool();
-        pool.set_workers_to_available_parallelism();
-        VortexEncodeRuntime {
-            runtime,
-            _pool: pool,
-        }
-    });
-    &ENCODE_RUNTIME.runtime
+        pool.set_workers(worker_count.max(1));
+        Self { runtime, pool }
+    }
+
+    /// Returns the number of background worker threads currently backing this
+    /// encoding runtime.
+    fn worker_count(&self) -> usize {
+        self.pool.worker_count()
+    }
+}
+
+/// Parses a positive worker count from an optional environment variable value.
+fn parse_positive_worker_env(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&count| count > 0)
+}
+
+/// Resolves the Vortex encode worker count from an explicit `effective_cpu`
+/// override, environment variables (`WYRD_BIFROST_EFFECTIVE_CPU`, then
+/// `WYRD_CPU_LIMIT`), or `available_parallelism`, without any arbitrary upper
+/// cap and clamped to at least `1`.
+fn resolve_encode_worker_count_from(
+    explicit: Option<usize>,
+    env_effective_cpu: Option<&str>,
+    env_cpu_limit: Option<&str>,
+    available_parallelism: usize,
+) -> usize {
+    explicit
+        .or_else(|| parse_positive_worker_env(env_effective_cpu))
+        .or_else(|| parse_positive_worker_env(env_cpu_limit))
+        .unwrap_or(available_parallelism)
+        .max(1)
+}
+
+/// Resolves the Vortex encode worker count for [`shared_encode_runtime`] from
+/// an explicit `effective_cpu` budget, `WYRD_BIFROST_EFFECTIVE_CPU`,
+/// `WYRD_CPU_LIMIT`, or host `available_parallelism()`.
+fn resolve_encode_worker_count(explicit: Option<usize>) -> usize {
+    let env_effective_cpu = std::env::var(BIFROST_EFFECTIVE_CPU_ENV).ok();
+    let env_cpu_limit = std::env::var(CPU_LIMIT_ENV).ok();
+    let available = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    resolve_encode_worker_count_from(
+        explicit,
+        env_effective_cpu.as_deref(),
+        env_cpu_limit.as_deref(),
+        available,
+    )
+}
+
+/// Returns the process-wide multi-threaded Vortex encoding runtime sized to
+/// `worker_count` (clamped to at least `1`).
+///
+/// Runtimes are cached by exact `worker_count` so a production server with one
+/// `effective_cpu` shares a single work-stealing pool across all writers, while
+/// callers or tests specifying different `effective_cpu` budgets each receive a
+/// pool with the exact requested worker count.
+fn shared_encode_runtime(worker_count: usize) -> CurrentThreadRuntime {
+    static ENCODE_RUNTIMES: LazyLock<Mutex<HashMap<usize, VortexEncodeRuntime>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let workers = worker_count.max(1);
+    let mut cache = ENCODE_RUNTIMES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cache
+        .entry(workers)
+        .or_insert_with(|| {
+            let entry = VortexEncodeRuntime::new(workers);
+            tracing::debug!(
+                encode_workers = entry.worker_count(),
+                "initialized shared Bifrost Vortex encode worker pool"
+            );
+            entry
+        })
+        .runtime
+        .clone()
 }
 
 /// Writes one Bifrost Vortex object with column-parallel encoding across
@@ -1370,7 +1452,27 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         object_identity: &str,
         options: VortexWriterOptions<'_>,
     ) -> Result<Self, VortexFormatError> {
-        Self::open(sink, schema, object_identity, options)
+        Self::open(sink, schema, object_identity, options, None)
+    }
+
+    /// Opens a writer of `schema` into `sink` for `object_identity`, applying
+    /// `options` and sizing the shared parallel Vortex encode pool to
+    /// `encode_workers` (clamped to at least `1`) when `options.parallel_encode`
+    /// is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VortexFormatError::BloomColumn`] for a Bloom column without a
+    /// top-level field ID, and the Vortex error when a type has no Vortex
+    /// import or a Bloom column cannot be built.
+    pub fn try_new_with_options_and_encode_workers(
+        sink: W,
+        schema: &Schema,
+        object_identity: &str,
+        options: VortexWriterOptions<'_>,
+        encode_workers: usize,
+    ) -> Result<Self, VortexFormatError> {
+        Self::open(sink, schema, object_identity, options, Some(encode_workers))
     }
 
     /// Opens a writer as [`Self::try_new`] does, but repartitioning rows and
@@ -1397,11 +1499,13 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
                 row_block_size: Some(row_block_size),
                 ..Default::default()
             },
+            None,
         )
     }
 
     /// Opens a writer of `schema` into `sink` for `object_identity` using
-    /// `options`.
+    /// `options` and optional explicit `encode_workers` budget for the shared
+    /// parallel Vortex encode pool.
     ///
     /// # Errors
     ///
@@ -1411,6 +1515,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
         schema: &Schema,
         object_identity: &str,
         options: VortexWriterOptions<'_>,
+        encode_workers: Option<usize>,
     ) -> Result<Self, VortexFormatError> {
         let schema = Arc::new(Schema::new_with_metadata(
             schema
@@ -1460,7 +1565,7 @@ impl<W: Write + Send + 'static> BifrostVortexWriter<W> {
             .unwrap_or_else(VortexCompressionPreset::from_env);
 
         let runtime = if options.parallel_encode {
-            shared_encode_runtime().clone()
+            shared_encode_runtime(resolve_encode_worker_count(encode_workers))
         } else {
             CurrentThreadRuntime::new()
         };
@@ -3854,5 +3959,99 @@ pub(crate) mod tests {
             strided_tail_bytes * 100 < prefix_tail_bytes * 85,
             "strided within-batch sampling must compress tail half >=15% smaller than prefix-only: strided={strided_tail_bytes}B vs prefix={prefix_tail_bytes}B"
         );
+    }
+
+    #[test]
+    fn shared_encode_worker_count_honors_effective_cpu_without_arbitrary_cap() {
+        // Explicit effective_cpu takes precedence over env vars and host
+        // parallelism without any arbitrary upper cap.
+        assert_eq!(
+            resolve_encode_worker_count_from(Some(16), Some("8"), Some("4"), 32),
+            16
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(Some(32), Some("16"), Some("16"), 32),
+            32
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(Some(64), None, None, 32),
+            64
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(Some(128), None, None, 32),
+            128
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(Some(0), Some("16"), Some("16"), 32),
+            1
+        );
+
+        // When explicit is None, falls back to WYRD_BIFROST_EFFECTIVE_CPU,
+        // then WYRD_CPU_LIMIT, then available_parallelism.
+        assert_eq!(
+            resolve_encode_worker_count_from(None, Some("16"), Some("32"), 64),
+            16
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(None, None, Some("16"), 32),
+            16
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(None, Some("0"), Some("24"), 32),
+            24
+        );
+        assert_eq!(
+            resolve_encode_worker_count_from(None, Some("invalid"), Some("48"), 32),
+            48
+        );
+        assert_eq!(resolve_encode_worker_count_from(None, None, None, 32), 32);
+        assert_eq!(resolve_encode_worker_count_from(None, None, None, 0), 1);
+
+        // Real VortexEncodeRuntime worker pools match requested effective_cpu
+        // counts exactly, including counts above typical host core counts.
+        for (requested, expected) in [(0, 1), (1, 1), (4, 4), (16, 16), (32, 32), (48, 48)] {
+            let rt = VortexEncodeRuntime::new(requested);
+            assert_eq!(
+                rt.worker_count(),
+                expected,
+                "VortexEncodeRuntime::new({requested}) must spawn {expected} workers"
+            );
+        }
+
+        // Opening BifrostVortexWriter with explicit encode_workers writes and
+        // seals cleanly on the effective_cpu-sized shared encode pool.
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["alpha", "beta", "gamma", "delta"])),
+            ],
+        )
+        .expect("batch");
+        for workers in [4_usize, 16] {
+            let mut writer = BifrostVortexWriter::try_new_with_options_and_encode_workers(
+                Vec::new(),
+                &schema,
+                "tenant/table/encode-pool.vortex",
+                VortexWriterOptions {
+                    parallel_encode: true,
+                    ..Default::default()
+                },
+                workers,
+            )
+            .expect("open writer with explicit encode workers");
+            writer.write(&batch).expect("write batch");
+            let (summary, seal, bytes) = writer
+                .finish(DataTenantId::new_v7(), None)
+                .expect("finish writer");
+            assert_eq!(summary.row_count(), 4);
+            assert!(!bytes.is_empty());
+            seal.verify("tenant/table/encode-pool.vortex", &schema)
+                .expect("seal verifies");
+        }
     }
 }

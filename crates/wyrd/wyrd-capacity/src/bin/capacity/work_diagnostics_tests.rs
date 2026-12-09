@@ -459,3 +459,145 @@ fn work_diagnostics_classifies_missing_partial_and_not_applicable_without_zero_c
         "summary:\n{md}"
     );
 }
+
+/// Verifies that all 11 Phase 3 REQ-011 work-diagnostic counters parse from
+/// plain `INFO` lines, JSON lines, and `profile="..."` operator blobs, join
+/// strictly by `trace_id`, round-trip through `work_diagnostics.json`, render
+/// in `summary.md`, and keep omitted counters as `None` (never coerced to `0`).
+#[test]
+fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkCounts, WorkDiagnosticsCollector, WorkDiagnosticsReport,
+        render_work_diagnostics_markdown, write_work_diagnostics_json,
+    };
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let trace_text = "11111111111111111111111111111111".to_owned();
+    let trace_json = "22222222222222222222222222222222".to_owned();
+    let trace_blob = "33333333333333333333333333333333".to_owned();
+    let trace_partial = "44444444444444444444444444444444".to_owned();
+
+    collector.register_repetition(12, 0, trace_text.clone());
+    collector.register_repetition(18, 0, trace_json.clone());
+    collector.register_repetition(23, 0, trace_blob.clone());
+    collector.register_repetition(31, 0, trace_partial.clone());
+
+    // Emit records out of registration order to confirm strict trace_id joins.
+    let log_lines = [
+        // 1. JSON log line with all 11 counters.
+        format!(
+            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_json}\",\"prepared_tiles_consumed\":10,\"generic_decode_spans\":0,\"code_domain_rows\":1000,\"deferred_materializations\":25,\"full_string_fallback_rows\":0,\"fused_distinct_rider_rows\":500,\"two_pass_admitted_keys\":12,\"two_pass_eliminated_rows\":4000,\"two_pass_declined\":0,\"topk_payload_rows_gathered\":10,\"unordered_limit_locked_groups\":0}}}}"
+        ),
+        // 2. Profile blob accumulating across two operators for all 11 counters.
+        format!(
+            "2026-12-09T20:10:00.000Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_blob} profile=\"ScanA.prepared_tiles_consumed=2 ScanB.prepared_tiles_consumed=3 ScanA.generic_decode_spans=1 ScanA.code_domain_rows=50 ScanB.code_domain_rows=70 ScanA.deferred_materializations=4 ScanA.full_string_fallback_rows=6 ScanA.fused_distinct_rider_rows=8 ScanA.two_pass_admitted_keys=9 ScanA.two_pass_eliminated_rows=11 ScanA.two_pass_declined=1 ScanA.topk_payload_rows_gathered=13 ScanA.unordered_limit_locked_groups=14\""
+        ),
+        // 3. Partial record carrying only one Phase 3 counter (no baseline prepared/generic).
+        format!(
+            "2026-12-09T20:10:00.050Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial} two_pass_declined=1"
+        ),
+        // 4. Plain tracing::info! line matching QueryProfile::drop emission format.
+        format!(
+            "2026-12-09T20:10:00.100Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_text} prepared_tiles_consumed=7 generic_decode_spans=1 code_domain_rows=350 deferred_materializations=10 full_string_fallback_rows=6 fused_distinct_rider_rows=30 two_pass_admitted_keys=14 two_pass_eliminated_rows=100 two_pass_declined=2 topk_payload_rows_gathered=5 unordered_limit_locked_groups=10"
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+    assert_eq!(report.unmatched_profile_records, 0);
+    assert_eq!(report.repetitions.len(), 4);
+
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[0].counts,
+        WorkCounts {
+            prepared_tiles_consumed: Some(7),
+            generic_decode_spans: Some(1),
+            code_domain_rows: Some(350),
+            deferred_materializations: Some(10),
+            full_string_fallback_rows: Some(6),
+            fused_distinct_rider_rows: Some(30),
+            two_pass_admitted_keys: Some(14),
+            two_pass_eliminated_rows: Some(100),
+            two_pass_declined: Some(2),
+            topk_payload_rows_gathered: Some(5),
+            unordered_limit_locked_groups: Some(10),
+            extra: std::collections::BTreeMap::new(),
+        }
+    );
+
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[1].counts,
+        WorkCounts {
+            prepared_tiles_consumed: Some(10),
+            generic_decode_spans: Some(0),
+            code_domain_rows: Some(1000),
+            deferred_materializations: Some(25),
+            full_string_fallback_rows: Some(0),
+            fused_distinct_rider_rows: Some(500),
+            two_pass_admitted_keys: Some(12),
+            two_pass_eliminated_rows: Some(4000),
+            two_pass_declined: Some(0),
+            topk_payload_rows_gathered: Some(10),
+            unordered_limit_locked_groups: Some(0),
+            extra: std::collections::BTreeMap::new(),
+        }
+    );
+
+    assert_eq!(report.repetitions[2].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[2].counts,
+        WorkCounts {
+            prepared_tiles_consumed: Some(5),
+            generic_decode_spans: Some(1),
+            code_domain_rows: Some(120),
+            deferred_materializations: Some(4),
+            full_string_fallback_rows: Some(6),
+            fused_distinct_rider_rows: Some(8),
+            two_pass_admitted_keys: Some(9),
+            two_pass_eliminated_rows: Some(11),
+            two_pass_declined: Some(1),
+            topk_payload_rows_gathered: Some(13),
+            unordered_limit_locked_groups: Some(14),
+            extra: std::collections::BTreeMap::new(),
+        }
+    );
+
+    // Partial record keeps omitted counters as None (never coerced to 0).
+    assert_eq!(report.repetitions[3].status, EvidenceStatus::Partial);
+    assert_eq!(report.repetitions[3].counts.two_pass_declined, Some(1));
+    assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
+    assert_eq!(report.repetitions[3].counts.code_domain_rows, None);
+    assert_eq!(
+        report.repetitions[3].counts.unordered_limit_locked_groups,
+        None
+    );
+
+    // Verify JSON round-trip preserves all 11 fields and explicit None values.
+    let dir = tempfile::tempdir().expect("tempdir for work_diagnostics.json");
+    let json_path =
+        write_work_diagnostics_json(dir.path(), &report).expect("write work_diagnostics.json");
+    let parsed: WorkDiagnosticsReport =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).expect("read artifact"))
+            .expect("parse work_diagnostics.json");
+    assert_eq!(parsed, report);
+
+    // Verify Markdown renders all 11 columns and uses '-' for missing values.
+    let md = render_work_diagnostics_markdown(Some(&report));
+    assert!(
+        md.contains("| Q12 | 1 | `complete` | 7 | 1 | 350 | 10 | 6 | 30 | 14 | 100 | 2 | 5 | 10 |"),
+        "markdown:\n{md}"
+    );
+    assert!(
+        md.contains(
+            "| Q18 | 1 | `complete` | 10 | 0 | 1000 | 25 | 0 | 500 | 12 | 4000 | 0 | 10 | 0 |"
+        ),
+        "markdown:\n{md}"
+    );
+    assert!(
+        md.contains("| Q31 | 1 | `partial` | - | - | - | - | - | - | - | - | 1 | - | - |"),
+        "markdown:\n{md}"
+    );
+}

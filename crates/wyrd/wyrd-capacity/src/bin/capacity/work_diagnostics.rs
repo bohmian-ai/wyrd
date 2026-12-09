@@ -38,6 +38,57 @@ pub const PREPARED_TILES_CONSUMED_KEY: &str = "prepared_tiles_consumed";
 /// encodings or old editions.
 pub const GENERIC_DECODE_SPANS_KEY: &str = "generic_decode_spans";
 
+/// Pinned metric name for selected rows processed in the dictionary code domain
+/// without per-row full-string decoding.
+pub const CODE_DOMAIN_ROWS_KEY: &str = "code_domain_rows";
+
+/// Pinned metric name for deferred dictionary-entry materializations (live-code
+/// transforms and deferred `MIN`/`MAX` output).
+pub const DEFERRED_MATERIALIZATIONS_KEY: &str = "deferred_materializations";
+
+/// Pinned metric name for selected rows that fell back to full-string
+/// processing on non-dictionary or ineligible inputs.
+pub const FULL_STRING_FALLBACK_ROWS_KEY: &str = "full_string_fallback_rows";
+
+/// Pinned metric name for rows processed by fused `COUNT(DISTINCT)` riders
+/// alongside an aggregate scan.
+pub const FUSED_DISTINCT_RIDER_ROWS_KEY: &str = "fused_distinct_rider_rows";
+
+/// Pinned metric name for group keys admitted by pass 1 of two-pass Top-K
+/// grouped admission.
+pub const TWO_PASS_ADMITTED_KEYS_KEY: &str = "two_pass_admitted_keys";
+
+/// Pinned metric name for rows eliminated in pass 2 of two-pass Top-K grouped
+/// admission before payload accumulation.
+pub const TWO_PASS_ELIMINATED_ROWS_KEY: &str = "two_pass_eliminated_rows";
+
+/// Pinned metric name for two-pass Top-K admission attempts declined because
+/// selectivity or key-cardinality criteria were not met.
+pub const TWO_PASS_DECLINED_KEY: &str = "two_pass_declined";
+
+/// Pinned metric name for payload rows gathered after ordered Top-K row-index
+/// selection.
+pub const TOPK_PAYLOAD_ROWS_GATHERED_KEY: &str = "topk_payload_rows_gathered";
+
+/// Pinned metric name for groups locked early under unordered grouped `LIMIT`
+/// execution.
+pub const UNORDERED_LIMIT_LOCKED_GROUPS_KEY: &str = "unordered_limit_locked_groups";
+
+/// All 11 pinned Phase 3 REQ-011 work-diagnostic counter keys.
+const ALL_WORK_COUNTER_KEYS: [&str; 11] = [
+    PREPARED_TILES_CONSUMED_KEY,
+    GENERIC_DECODE_SPANS_KEY,
+    CODE_DOMAIN_ROWS_KEY,
+    DEFERRED_MATERIALIZATIONS_KEY,
+    FULL_STRING_FALLBACK_ROWS_KEY,
+    FUSED_DISTINCT_RIDER_ROWS_KEY,
+    TWO_PASS_ADMITTED_KEYS_KEY,
+    TWO_PASS_ELIMINATED_ROWS_KEY,
+    TWO_PASS_DECLINED_KEY,
+    TOPK_PAYLOAD_ROWS_GATHERED_KEY,
+    UNORDERED_LIMIT_LOCKED_GROUPS_KEY,
+];
+
 /// File name written beside CPU profile artifacts inside the profiles directory.
 pub const WORK_DIAGNOSTICS_FILENAME: &str = "work_diagnostics.json";
 
@@ -82,9 +133,53 @@ pub struct WorkCounts {
     pub prepared_tiles_consumed: Option<u64>,
     /// Fallback/generic decoded spans on unsupported encodings or old editions.
     pub generic_decode_spans: Option<u64>,
+    /// Selected rows processed in the dictionary code domain without per-row
+    /// full-string decoding.
+    pub code_domain_rows: Option<u64>,
+    /// Deferred dictionary-entry materializations (live-code transforms and
+    /// deferred `MIN`/`MAX` output).
+    pub deferred_materializations: Option<u64>,
+    /// Selected rows that fell back to full-string processing on
+    /// non-dictionary or ineligible inputs.
+    pub full_string_fallback_rows: Option<u64>,
+    /// Rows processed by fused `COUNT(DISTINCT)` riders alongside an aggregate
+    /// scan.
+    pub fused_distinct_rider_rows: Option<u64>,
+    /// Group keys admitted by pass 1 of two-pass Top-K grouped admission.
+    pub two_pass_admitted_keys: Option<u64>,
+    /// Rows eliminated in pass 2 of two-pass Top-K grouped admission before
+    /// payload accumulation.
+    pub two_pass_eliminated_rows: Option<u64>,
+    /// Two-pass Top-K admission attempts declined because selectivity or
+    /// key-cardinality criteria were not met.
+    pub two_pass_declined: Option<u64>,
+    /// Payload rows gathered after ordered Top-K row-index selection.
+    pub topk_payload_rows_gathered: Option<u64>,
+    /// Groups locked early under unordered grouped `LIMIT` execution.
+    pub unordered_limit_locked_groups: Option<u64>,
     /// Additional phase-specific work counters folded from the settled profile.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, u64>,
+}
+
+impl WorkCounts {
+    /// Returns `true` if at least one REQ-011 work counter or extra counter was
+    /// observed on the settled profile.
+    #[must_use]
+    fn has_any_counter(&self) -> bool {
+        self.prepared_tiles_consumed.is_some()
+            || self.generic_decode_spans.is_some()
+            || self.code_domain_rows.is_some()
+            || self.deferred_materializations.is_some()
+            || self.full_string_fallback_rows.is_some()
+            || self.fused_distinct_rider_rows.is_some()
+            || self.two_pass_admitted_keys.is_some()
+            || self.two_pass_eliminated_rows.is_some()
+            || self.two_pass_declined.is_some()
+            || self.topk_payload_rows_gathered.is_some()
+            || self.unordered_limit_locked_groups.is_some()
+            || !self.extra.is_empty()
+    }
 }
 
 /// One settled `QueryProfile` or `bifrost.oracle.stream` record parsed from
@@ -237,6 +332,51 @@ impl WorkDiagnosticsCollector {
                     record.counts.generic_decode_spans,
                     &mut existing.conflict,
                 );
+                merge_counter_field(
+                    &mut existing.counts.code_domain_rows,
+                    record.counts.code_domain_rows,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.deferred_materializations,
+                    record.counts.deferred_materializations,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.full_string_fallback_rows,
+                    record.counts.full_string_fallback_rows,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.fused_distinct_rider_rows,
+                    record.counts.fused_distinct_rider_rows,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.two_pass_admitted_keys,
+                    record.counts.two_pass_admitted_keys,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.two_pass_eliminated_rows,
+                    record.counts.two_pass_eliminated_rows,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.two_pass_declined,
+                    record.counts.two_pass_declined,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.topk_payload_rows_gathered,
+                    record.counts.topk_payload_rows_gathered,
+                    &mut existing.conflict,
+                );
+                merge_counter_field(
+                    &mut existing.counts.unordered_limit_locked_groups,
+                    record.counts.unordered_limit_locked_groups,
+                    &mut existing.conflict,
+                );
                 for (key, value) in record.counts.extra {
                     match existing.counts.extra.get(&key) {
                         None => {
@@ -345,7 +485,7 @@ impl WorkDiagnosticsCollector {
                                 )
                             }),
                         )
-                    } else if !has_prepared && !has_generic && entry.counts.extra.is_empty() {
+                    } else if !entry.counts.has_any_counter() {
                         (
                             EvidenceStatus::Unavailable,
                             entry.detail.clone().or_else(|| {
@@ -481,26 +621,31 @@ pub fn render_work_diagnostics_markdown(report: Option<&WorkDiagnosticsReport>) 
 
     let _ = writeln!(
         out,
-        "\n| Query | Run | Status | Prepared Tiles | Generic Decode Spans |"
+        "\n| Query | Run | Status | Prepared Tiles | Generic Decode Spans | Code Domain Rows | Deferred Mat. | Full-String Fallback | Fused Distinct Riders | Two-Pass Admitted | Two-Pass Eliminated | Two-Pass Declined | Top-K Payload Gathered | Unordered Limit Locked |"
     );
-    let _ = writeln!(out, "|---|---:|---|---:|---:|");
+    let _ = writeln!(
+        out,
+        "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+    );
     for rep in &report.repetitions {
-        let prepared = rep
-            .counts
-            .prepared_tiles_consumed
-            .map_or_else(|| "-".to_owned(), |v| v.to_string());
-        let generic = rep
-            .counts
-            .generic_decode_spans
-            .map_or_else(|| "-".to_owned(), |v| v.to_string());
+        let c = &rep.counts;
         let _ = writeln!(
             out,
-            "| Q{:02} | {} | `{}` | {} | {} |",
+            "| Q{:02} | {} | `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             rep.query_id,
             rep.run_idx + 1,
             rep.status.as_str(),
-            prepared,
-            generic,
+            fmt_opt_u64(c.prepared_tiles_consumed),
+            fmt_opt_u64(c.generic_decode_spans),
+            fmt_opt_u64(c.code_domain_rows),
+            fmt_opt_u64(c.deferred_materializations),
+            fmt_opt_u64(c.full_string_fallback_rows),
+            fmt_opt_u64(c.fused_distinct_rider_rows),
+            fmt_opt_u64(c.two_pass_admitted_keys),
+            fmt_opt_u64(c.two_pass_eliminated_rows),
+            fmt_opt_u64(c.two_pass_declined),
+            fmt_opt_u64(c.topk_payload_rows_gathered),
+            fmt_opt_u64(c.unordered_limit_locked_groups),
         );
     }
     if report.unmatched_profile_records > 0 {
@@ -511,6 +656,12 @@ pub fn render_work_diagnostics_markdown(report: Option<&WorkDiagnosticsReport>) 
         );
     }
     out
+}
+
+/// Formats an optional counter for Markdown tables, rendering `None` as `-`
+/// rather than `0`.
+fn fmt_opt_u64(value: Option<u64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |v| v.to_string())
 }
 
 /// Merges one optional counter from a secondary record sharing the same
@@ -530,8 +681,7 @@ fn is_oracle_profile_marker(text: &str) -> bool {
         || text.contains("Oracle query profile")
         || text.contains("bifrost.oracle.stream")
         || text.contains("oracle_query_profile")
-        || text.contains(PREPARED_TILES_CONSUMED_KEY)
-        || text.contains(GENERIC_DECODE_SPANS_KEY)
+        || ALL_WORK_COUNTER_KEYS.iter().any(|key| text.contains(key))
 }
 
 /// Parses a JSON-encoded tracing log line into a [`SettledProfileRecord`].
@@ -555,8 +705,9 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
 
-    let has_work_fields = lookup_json_field(obj, fields, PREPARED_TILES_CONSUMED_KEY).is_some()
-        || lookup_json_field(obj, fields, GENERIC_DECODE_SPANS_KEY).is_some()
+    let has_work_fields = ALL_WORK_COUNTER_KEYS
+        .iter()
+        .any(|key| lookup_json_field(obj, fields, key).is_some())
         || lookup_json_field(obj, fields, "profile").is_some();
 
     if !has_work_fields
@@ -575,11 +726,10 @@ fn parse_json_profile_record(value: &serde_json::Value) -> Option<SettledProfile
     if let Some(profile_str) = lookup_json_str(obj, fields, "profile") {
         apply_profile_events_blob(&profile_str, &mut counts);
     }
-    if let Some(v) = lookup_json_u64(obj, fields, PREPARED_TILES_CONSUMED_KEY) {
-        counts.prepared_tiles_consumed = Some(v);
-    }
-    if let Some(v) = lookup_json_u64(obj, fields, GENERIC_DECODE_SPANS_KEY) {
-        counts.generic_decode_spans = Some(v);
+    for key in ALL_WORK_COUNTER_KEYS {
+        if let Some(v) = lookup_json_u64(obj, fields, key) {
+            set_named_counter(key, v, &mut counts);
+        }
     }
 
     let mut remote_missing = lookup_json_bool(obj, fields, "remote_contribution_missing")
@@ -699,14 +849,19 @@ fn parse_text_profile_record(line: &str) -> Option<SettledProfileRecord> {
     for (key, value) in &kvs {
         match *key {
             "profile" => apply_profile_events_blob(value, &mut counts),
-            PREPARED_TILES_CONSUMED_KEY => {
+            PREPARED_TILES_CONSUMED_KEY
+            | GENERIC_DECODE_SPANS_KEY
+            | CODE_DOMAIN_ROWS_KEY
+            | DEFERRED_MATERIALIZATIONS_KEY
+            | FULL_STRING_FALLBACK_ROWS_KEY
+            | FUSED_DISTINCT_RIDER_ROWS_KEY
+            | TWO_PASS_ADMITTED_KEYS_KEY
+            | TWO_PASS_ELIMINATED_ROWS_KEY
+            | TWO_PASS_DECLINED_KEY
+            | TOPK_PAYLOAD_ROWS_GATHERED_KEY
+            | UNORDERED_LIMIT_LOCKED_GROUPS_KEY => {
                 if let Ok(parsed) = value.parse::<u64>() {
-                    counts.prepared_tiles_consumed = Some(parsed);
-                }
-            }
-            GENERIC_DECODE_SPANS_KEY => {
-                if let Ok(parsed) = value.parse::<u64>() {
-                    counts.generic_decode_spans = Some(parsed);
+                    set_named_counter(key, parsed, &mut counts);
                 }
             }
             "remote_contribution_missing" | "remote_missing" | "remote_fold_incomplete" => {
@@ -756,6 +911,24 @@ fn apply_profile_events_blob(blob: &str, counts: &mut WorkCounts) {
     }
 }
 
+/// Sets a single top-level pinned work-diagnostic counter on `counts`.
+fn set_named_counter(key: &str, value: u64, counts: &mut WorkCounts) {
+    match key {
+        PREPARED_TILES_CONSUMED_KEY => counts.prepared_tiles_consumed = Some(value),
+        GENERIC_DECODE_SPANS_KEY => counts.generic_decode_spans = Some(value),
+        CODE_DOMAIN_ROWS_KEY => counts.code_domain_rows = Some(value),
+        DEFERRED_MATERIALIZATIONS_KEY => counts.deferred_materializations = Some(value),
+        FULL_STRING_FALLBACK_ROWS_KEY => counts.full_string_fallback_rows = Some(value),
+        FUSED_DISTINCT_RIDER_ROWS_KEY => counts.fused_distinct_rider_rows = Some(value),
+        TWO_PASS_ADMITTED_KEYS_KEY => counts.two_pass_admitted_keys = Some(value),
+        TWO_PASS_ELIMINATED_ROWS_KEY => counts.two_pass_eliminated_rows = Some(value),
+        TWO_PASS_DECLINED_KEY => counts.two_pass_declined = Some(value),
+        TOPK_PAYLOAD_ROWS_GATHERED_KEY => counts.topk_payload_rows_gathered = Some(value),
+        UNORDERED_LIMIT_LOCKED_GROUPS_KEY => counts.unordered_limit_locked_groups = Some(value),
+        _ => {}
+    }
+}
+
 /// Accumulates a single `key=value` counter into `counts` when `key` matches
 /// one of the pinned work-diagnostic counter names (bare or `<Operator>.<name>`).
 fn apply_named_counter(key: &str, value: &str, counts: &mut WorkCounts) {
@@ -763,25 +936,21 @@ fn apply_named_counter(key: &str, value: &str, counts: &mut WorkCounts) {
     let Ok(parsed) = value.parse::<u64>() else {
         return;
     };
-    match metric_name {
-        PREPARED_TILES_CONSUMED_KEY => {
-            counts.prepared_tiles_consumed = Some(
-                counts
-                    .prepared_tiles_consumed
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        GENERIC_DECODE_SPANS_KEY => {
-            counts.generic_decode_spans = Some(
-                counts
-                    .generic_decode_spans
-                    .unwrap_or(0)
-                    .saturating_add(parsed),
-            );
-        }
-        _ => {}
-    }
+    let slot = match metric_name {
+        PREPARED_TILES_CONSUMED_KEY => &mut counts.prepared_tiles_consumed,
+        GENERIC_DECODE_SPANS_KEY => &mut counts.generic_decode_spans,
+        CODE_DOMAIN_ROWS_KEY => &mut counts.code_domain_rows,
+        DEFERRED_MATERIALIZATIONS_KEY => &mut counts.deferred_materializations,
+        FULL_STRING_FALLBACK_ROWS_KEY => &mut counts.full_string_fallback_rows,
+        FUSED_DISTINCT_RIDER_ROWS_KEY => &mut counts.fused_distinct_rider_rows,
+        TWO_PASS_ADMITTED_KEYS_KEY => &mut counts.two_pass_admitted_keys,
+        TWO_PASS_ELIMINATED_ROWS_KEY => &mut counts.two_pass_eliminated_rows,
+        TWO_PASS_DECLINED_KEY => &mut counts.two_pass_declined,
+        TOPK_PAYLOAD_ROWS_GATHERED_KEY => &mut counts.topk_payload_rows_gathered,
+        UNORDERED_LIMIT_LOCKED_GROUPS_KEY => &mut counts.unordered_limit_locked_groups,
+        _ => return,
+    };
+    *slot = Some(slot.unwrap_or(0).saturating_add(parsed));
 }
 
 /// Extracts `key=value` and `key="quoted value"` pairs from a plain

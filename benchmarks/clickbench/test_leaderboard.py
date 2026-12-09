@@ -176,17 +176,25 @@ def test_acceptance_3_1_cli_invocation(tmp_path: Path) -> None:
     assert re.search(r"exclud", out, re.I), f"CLI must disclose exclusions:\n{out}"
     assert "SystemC" in out, f"CLI must disclose excluded record SystemC:\n{out}"
 
-    # Method, source, filter, and caching/reuse disclosures.
+    # Pinned official method/source, complete-43 eligibility, and cache policy disclosures.
     lower = out.lower()
-    assert "0.010" in out or "10 ms" in lower or "10ms" in lower, (
-        f"CLI must disclose official 10 ms / 0.010 s shift method:\n{out}"
+    assert "benchmark.clickhouse.com" in lower or "clickhouse/clickbench" in lower, (
+        f"CLI must disclose pinned official ClickBench method/source reference:\n{out}"
     )
-    assert "select" in lower and "cach" in lower and "disabl" in lower, (
+    assert re.search(
+        r"\(0\.010\s*\+\s*time\)\s*/\s*\(0\.010\s*\+\s*(cohort[- ])?best",
+        lower,
+    ), f"CLI must disclose official shifted-ratio formula (0.010 + time)/(0.010 + cohort-best):\n{out}"
+    assert "43/43" in out and re.search(r"complete|all[- ]?43|eligib", lower), (
+        f"CLI must disclose complete 43/43 eligibility:\n{out}"
+    )
+    assert re.search(r"final\s+select\b[^\n]*cach[^\n]*disabl", lower), (
         f"CLI must disclose final SELECT caching is disabled:\n{out}"
     )
-    assert "intermediate" in lower and "reuse" in lower, (
-        f"CLI must distinguish intermediate reuse from final results:\n{out}"
-    )
+    assert re.search(
+        r"intermediate\s+reuse[^\n]*(distinct|separate|not|from)[^\n]*final[^\n]*result",
+        lower,
+    ), f"CLI must distinguish intermediate reuse from final result caching:\n{out}"
 
 
 def test_zero_and_sub_millisecond_times_without_1ms_floor() -> None:
@@ -247,19 +255,60 @@ def test_unequal_hot_runs_and_failed_hot_run_exclusion(tmp_path: Path) -> None:
     assert [e.system for e in entries] == ["GoodHot"]
     assert entries[0].hots_s[:4] == (0.008, 0.007, 0.0, 0.0)
 
-    # Local result parser must also enforce both hot repetitions and preserve 0.0.
-    bad_local = tmp_path / "bad_local.json"
-    bad_local.write_text(
+    # Local result parser must select min(2nd, 3rd), preserve 0.0, avoid 1-ms floor, and reject failed hot reps.
+    good_local_zero = tmp_path / "good_local_zero.json"
+    good_local_zero.write_text(
         json.dumps(
             {
-                "system": "LocalBad",
-                "result": [*([[0.1, 0.01, 0.01]] * 42), [0.1, 0.01, None]],
+                "system": "LocalZero",
+                "result": [
+                    [0.050, 0.012, 0.004],
+                    [0.050, 0.012, 0.0],
+                    *([[0.020, 0.0005, 0.0002]] * 41),
+                ],
             }
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError):
-        lb.parse_local_result(bad_local)
+    parsed_zero = lb.parse_local_result(good_local_zero)
+    assert parsed_zero["hots"][0] == 0.004
+    assert parsed_zero["hots"][1] == 0.0
+    assert parsed_zero["hots"][2] == 0.0002
+    assert math.isclose(
+        parsed_zero["hot_sum_s"], 0.004 + 41 * 0.0002, rel_tol=0.0, abs_tol=1e-12
+    )
+    assert parsed_zero["hot_geomean_ms"] == 0.0
+
+    good_local_subms = tmp_path / "good_local_subms.json"
+    good_local_subms.write_text(
+        json.dumps(
+            {
+                "system": "LocalSubMs",
+                "result": [[0.020, 0.0005, 0.0002] for _ in range(43)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed_subms = lb.parse_local_result(good_local_subms)
+    assert math.isclose(parsed_subms["hot_sum_s"], 43 * 0.0002, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(parsed_subms["hot_geomean_ms"], 0.2, rel_tol=1e-9, abs_tol=1e-12)
+
+    for bad_name, bad_row in [
+        ("bad_local_null.json", [0.1, 0.01, None]),
+        ("bad_local_neg.json", [0.1, -0.001, 0.01]),
+    ]:
+        bad_local = tmp_path / bad_name
+        bad_local.write_text(
+            json.dumps(
+                {
+                    "system": "LocalBad",
+                    "result": [*([[0.1, 0.01, 0.01]] * 42), bad_row],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            lb.parse_local_result(bad_local)
 
 
 def test_cohort_change_updates_best_and_shifted_ratios() -> None:
@@ -360,13 +409,14 @@ def test_same_host_local_baseline_comparison_cli(tmp_path: Path) -> None:
     fixture_js = _write_leaderboard_js(tmp_path / "live.js", cohort_records)
 
     wyrd_json = tmp_path / "wyrd.json"
+    wyrd_rows = [*([[0.020, 0.0005, 0.0002]] * 42), [0.020, 0.012, 0.0]]
     wyrd_json.write_text(
         json.dumps(
             {
                 "system": "Wyrd",
                 "load_time": 50.0,
                 "data_size": 7 * 1024**3,
-                "result": [[0.020, 0.0002, 0.0004] for _ in range(43)],
+                "result": wyrd_rows,
                 "wyrd": {"server_vcpus": 16, "server_memory_gib": 32},
             }
         ),
@@ -380,7 +430,7 @@ def test_same_host_local_baseline_comparison_cli(tmp_path: Path) -> None:
                 "system": "ClickHouse-local",
                 "load_time": 55.0,
                 "data_size": 8 * 1024**3,
-                "result": [[0.040, 0.002, 0.003] for _ in range(43)],
+                "result": [[0.040, 0.0006, 0.0003] for _ in range(43)],
             }
         ),
         encoding="utf-8",
@@ -402,15 +452,31 @@ def test_same_host_local_baseline_comparison_cli(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"CLI failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     out = proc.stdout
 
-    # Wyrd raw hot geomean on 0.0002 s must report 0.2 ms (not 1.0 ms floored).
+    # Wyrd raw hot sum (42 * 0.0002 + 0.0 = 0.0084 s) and raw hot geomean (0.0 ms, no 1-ms floor).
+    wyrd_sum_match = re.search(r"Hot Sum:\s*(\d+\.\d+)\s*s", out)
+    assert wyrd_sum_match is not None, f"missing Hot Sum in comparison:\n{out}"
+    _assert_displayed_score_close(wyrd_sum_match.group(1), 42 * 0.0002)
+
     geo_match = re.search(r"Hot Geomean:\s*(\d+\.\d+)\s*ms", out)
     assert geo_match is not None, f"missing Hot Geomean in comparison:\n{out}"
-    _assert_displayed_score_close(geo_match.group(1), 0.2)
+    _assert_displayed_score_close(geo_match.group(1), 0.0)
 
-    # Shifted ratio vs cohort (0.010 + 0.0002) / (0.010 + 0.010) = 0.51.
+    # Local baseline selects 3rd rep (0.0003 s < 0.0006 s) -> 0.3 ms raw hot geomean (no 1-ms floor).
+    base_geo_match = re.search(r"Hot Geomean:\s*Wyrd\s+\d+\.\d+\s*ms\s+vs\s+(\d+\.\d+)\s*ms", out)
+    assert base_geo_match is not None, f"missing baseline Hot Geomean in comparison:\n{out}"
+    _assert_displayed_score_close(base_geo_match.group(1), 0.3)
+
+    # Shifted ratio vs cohort (42 slots at 0.0002 s, 1 slot at 0.0 s, cohort best 0.010 s).
+    expected_wyrd_ratio = math.exp(
+        (
+            42 * math.log((SHIFT_S + 0.0002) / (SHIFT_S + 0.010))
+            + math.log((SHIFT_S + 0.0) / (SHIFT_S + 0.010))
+        )
+        / 43.0
+    )
     ratio_match = re.search(r"Ratio vs c6a\.4xlarge cohort best:\s*(\d+\.\d+)x", out)
     assert ratio_match is not None, f"missing cohort ratio in comparison:\n{out}"
-    _assert_displayed_score_close(ratio_match.group(1), (SHIFT_S + 0.0002) / (SHIFT_S + 0.010))
+    _assert_displayed_score_close(ratio_match.group(1), expected_wyrd_ratio)
 
     # Same-host baseline section present and cross-host scaling disclosed as projection.
     assert "Apples-to-Apples vs Local Baseline" in out
@@ -419,7 +485,7 @@ def test_same_host_local_baseline_comparison_cli(tmp_path: Path) -> None:
         f"CLI must disclose cross-host scaling is a projection:\n{out}"
     )
 
-    # Without --local-baseline, CLI still succeeds and discloses same-host baseline unavailability.
+    # Without --local-baseline, CLI still succeeds and explicitly discloses unavailability.
     proc_no_base = _run_cli(
         fixture_js,
         [
@@ -432,6 +498,8 @@ def test_same_host_local_baseline_comparison_cli(tmp_path: Path) -> None:
         ],
     )
     assert proc_no_base.returncode == 0, f"CLI failed without baseline:\n{proc_no_base.stderr}"
-    assert re.search(r"same-host|local baseline", proc_no_base.stdout, re.I), (
-        f"CLI must disclose same-host local baseline availability:\n{proc_no_base.stdout}"
-    )
+    assert re.search(
+        r"(same-host|local)\s+baseline[^\n]*(not provided|not supplied|unavailable|none)",
+        proc_no_base.stdout,
+        re.I,
+    ), f"CLI must explicitly disclose same-host local baseline unavailability:\n{proc_no_base.stdout}"

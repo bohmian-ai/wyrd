@@ -790,6 +790,7 @@ impl BulkIngest {
             tx,
             Arc::clone(&self.memory_pool),
             &self.config,
+            self.effective_cpu,
             load_cancel.clone(),
         )
         .await;

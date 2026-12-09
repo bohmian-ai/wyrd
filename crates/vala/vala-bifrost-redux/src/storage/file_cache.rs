@@ -1940,6 +1940,7 @@ impl ImmutableFileCacheBudgets {
 #[derive(Debug)]
 pub struct ImmutableFileCache {
     unwrapped_segments: ShardedLru<UnwrappedSegmentKey, UnwrappedSegment>,
+    /// Layer-2 prepared footer and `8,192`-row granule index cache.
     prepared_indexes: ShardedLru<PreparedIndexKey, PreparedFileIndex, PREPARED_INDEX_SHARD_COUNT>,
     flat_dicts: ShardedLru<FlatDictKey, FlatDict>,
     dict_filters: ShardedLru<DictFilterKey, DictEvalEntry>,

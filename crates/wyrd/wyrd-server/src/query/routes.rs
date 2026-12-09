@@ -10,6 +10,7 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use bytes::BytesMut;
 use futures_util::StreamExt;
 use vala_bifrost_redux::oracle::OracleQueryStream;
 use wyrd_spec::error::{WyrdError, WyrdProblem};
@@ -20,6 +21,7 @@ use wyrd_spec::vala::api::{
 };
 use wyrd_spec::vala::error::BifrostError;
 use wyrd_tonic::frame_codec::FrameEncoder;
+use wyrd_tonic::prost::Message as _;
 
 use crate::components::auth::Caller;
 use crate::http::error::WyrdErrorResponse;
@@ -80,6 +82,72 @@ fn encode_query_frame(
         .map_err(|error| query_body_error(QueryBodyFailure::FrameEncoding, error))
 }
 
+/// Encodes all already-settled frames into one contiguous `Bytes` buffer while
+/// recording their outcome on `timing`.
+///
+/// # Errors
+///
+/// Returns a scrubbed [`io::Error`] when protobuf encoding fails.
+fn encode_settled_frames(
+    frames: Vec<wyrd_spec::vala::api::QueryStreamFrame>,
+    timing: &mut QueryTiming,
+) -> Result<Bytes, io::Error> {
+    let mut encoded = Vec::with_capacity(frames.len());
+    let mut total_len = 0_usize;
+    for frame in frames {
+        timing.observe_frame(&frame);
+        let proto = wyrd_tonic::wyrd::v1::QueryStreamFrame::from(frame);
+        let len = proto.encoded_len();
+        total_len = total_len.saturating_add(wyrd_tonic::prost::length_delimiter_len(len) + len);
+        encoded.push(proto);
+    }
+    let mut buf = BytesMut::with_capacity(total_len);
+    for proto in &encoded {
+        proto
+            .encode_length_delimited(&mut buf)
+            .map_err(|error| query_body_error(QueryBodyFailure::FrameEncoding, error))?;
+    }
+    Ok(buf.freeze())
+}
+
+/// Builds a `200 OK` HTTP query response with the canonical stream headers.
+fn build_query_response(schema_fingerprint: String, deadline_ms: i64, body: Body) -> Response {
+    match Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, QUERY_STREAM_CONTENT_TYPE)
+        .header("x-wyrd-schema-fingerprint", schema_fingerprint)
+        .header("x-wyrd-query-deadline-ms", deadline_ms)
+        .body(body)
+    {
+        Ok(response) => response,
+        Err(error) => query_error_response(WyrdError::Internal {
+            message: "failed to build query response".to_owned(),
+            details: serde_json::json!({ "detail": error.to_string() }),
+        }),
+    }
+}
+
+/// Coalesces already-settled query frames into a single `Content-Length` HTTP
+/// response body (`Body::from(Bytes)`), emitting exact canonical wire bytes in
+/// one write without chunked framing or an `async_stream` state machine.
+fn settled_query_response(
+    schema_fingerprint: String,
+    deadline_ms: i64,
+    frames: Vec<wyrd_spec::vala::api::QueryStreamFrame>,
+    mut timing: QueryTiming,
+) -> Response {
+    let body = match encode_settled_frames(frames, &mut timing) {
+        Ok(bytes) => Body::from(bytes),
+        Err(error) => Body::from_stream(futures_util::stream::once(std::future::ready(Err::<
+            Bytes,
+            io::Error,
+        >(
+            error
+        )))),
+    };
+    build_query_response(schema_fingerprint, deadline_ms, body)
+}
+
 /// One public query's server timing, recorded once through
 /// [`wyrd_benchmark::record_timing`] at boundary `bifrost.query` when
 /// dropped: from its HTTP arrival through the handoff of its terminal frame
@@ -117,17 +185,21 @@ impl QueryTiming {
 
     /// Notes the outcome `frame` settles, if it is a terminal or an error.
     fn observe(&mut self, frame: &Result<wyrd_spec::vala::api::QueryStreamFrame, BifrostError>) {
-        use wyrd_spec::vala::api::{QueryStreamFrame, QueryTerminalOutcome};
         match frame {
-            Ok(QueryStreamFrame::Terminal(terminal)) => {
-                self.outcome = if terminal.outcome == QueryTerminalOutcome::Success {
-                    "success"
-                } else {
-                    "failed"
-                };
-            }
+            Ok(frame) => self.observe_frame(frame),
             Err(_) => self.outcome = "failed",
-            Ok(_) => {}
+        }
+    }
+
+    /// Notes the outcome of one decoded `frame`, if it is a terminal frame.
+    fn observe_frame(&mut self, frame: &wyrd_spec::vala::api::QueryStreamFrame) {
+        use wyrd_spec::vala::api::{QueryStreamFrame, QueryTerminalOutcome};
+        if let QueryStreamFrame::Terminal(terminal) = frame {
+            self.outcome = if terminal.outcome == QueryTerminalOutcome::Success {
+                "success"
+            } else {
+                "failed"
+            };
         }
     }
 }
@@ -414,14 +486,14 @@ pub(crate) async fn sync_query(
 ) -> Response {
     let mut timing = QueryTiming::new(arrival.map(|Extension(arrival)| arrival));
     let edge_timer = edge_timer.map(|Extension(timer)| timer);
-    let result = match service::stream_query(state.clone(), caller, body, edge_timer.as_ref()).await
-    {
-        Ok(result) => result,
-        Err(error) => {
-            timing.outcome = "rejected";
-            return query_error_response(error);
-        }
-    };
+    let result =
+        match service::stream_query_http(state.clone(), caller, body, edge_timer.as_ref()).await {
+            Ok(result) => result,
+            Err(error) => {
+                timing.outcome = "rejected";
+                return query_error_response(error);
+            }
+        };
     #[cfg(feature = "test-support")]
     let fault = state
         .test_hooks
@@ -437,23 +509,60 @@ pub(crate) async fn sync_query(
             .and_then(super::super::state::QueryStreamFaultController::claim_stall),
         _ => None,
     };
-    // Passive: the capture reads this query's probe and returns the stream
-    // untouched to its real caller, so the body below sees no fault at all.
     #[cfg(feature = "test-support")]
-    if matches!(fault, Some(crate::state::QueryStreamFault::CaptureProbe))
-        && let Some(capture) = state
+    let capture = if matches!(fault, Some(crate::state::QueryStreamFault::CaptureProbe)) {
+        state
             .test_hooks
             .query_stream_fault
             .as_ref()
             .and_then(super::super::state::QueryStreamFaultController::claim_capture)
-    {
-        capture.bind(result.resource_probe_for_test());
+    } else {
+        None
+    };
+    match result {
+        service::HttpQueryStream::Settled {
+            schema_fingerprint,
+            deadline_ms,
+            frames,
+            #[cfg(feature = "test-support")]
+            resource_probe,
+        } => {
+            #[cfg(feature = "test-support")]
+            {
+                if let Some(capture) = capture {
+                    capture.bind(std::sync::Arc::clone(&resource_probe));
+                }
+                if fault.is_some()
+                    && !matches!(fault, Some(crate::state::QueryStreamFault::CaptureProbe))
+                {
+                    if let Some(stall) = &stall {
+                        stall.bind_resource_probe(resource_probe);
+                    }
+                    let mut stream = OracleQueryStream::test_new(
+                        schema_fingerprint,
+                        Box::pin(futures_util::stream::iter(frames.into_iter().map(Ok))),
+                        tokio_util::sync::CancellationToken::new(),
+                    );
+                    stream.deadline_ms = deadline_ms;
+                    return query_stream_response_with_fault(stream, fault, stall, timing);
+                }
+            }
+            settled_query_response(schema_fingerprint, deadline_ms, frames, timing)
+        }
+        service::HttpQueryStream::Streaming(result) => {
+            // Passive: the capture reads this query's probe and returns the stream
+            // untouched to its real caller, so the body below sees no fault at all.
+            #[cfg(feature = "test-support")]
+            if let Some(capture) = capture {
+                capture.bind(result.resource_probe_for_test());
+            }
+            #[cfg(not(feature = "test-support"))]
+            let fault = None;
+            #[cfg(not(feature = "test-support"))]
+            let stall = None;
+            query_stream_response_with_fault(result, fault, stall, timing)
+        }
     }
-    #[cfg(not(feature = "test-support"))]
-    let fault = None;
-    #[cfg(not(feature = "test-support"))]
-    let stall = None;
-    query_stream_response_with_fault(result, fault, stall, timing)
 }
 
 /// Converts an admitted Oracle stream into the stable HTTP frame transport.
@@ -543,19 +652,7 @@ fn query_stream_response_with_fault(
         }
     });
 
-    match Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, QUERY_STREAM_CONTENT_TYPE)
-        .header("x-wyrd-schema-fingerprint", schema_fingerprint)
-        .header("x-wyrd-query-deadline-ms", deadline_ms)
-        .body(body)
-    {
-        Ok(response) => response,
-        Err(error) => query_error_response(WyrdError::Internal {
-            message: "failed to build query response".to_owned(),
-            details: serde_json::json!({ "detail": error.to_string() }),
-        }),
-    }
+    build_query_response(schema_fingerprint, deadline_ms, body)
 }
 
 #[cfg(not(feature = "test-support"))]
@@ -575,19 +672,7 @@ fn query_stream_response_with_fault(
             yield frame;
         }
     });
-    match Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, QUERY_STREAM_CONTENT_TYPE)
-        .header("x-wyrd-schema-fingerprint", schema_fingerprint)
-        .header("x-wyrd-query-deadline-ms", deadline_ms)
-        .body(body)
-    {
-        Ok(response) => response,
-        Err(error) => query_error_response(WyrdError::Internal {
-            message: "failed to build query response".to_owned(),
-            details: serde_json::json!({ "detail": error.to_string() }),
-        }),
-    }
+    build_query_response(schema_fingerprint, deadline_ms, body)
 }
 
 /// Renders pre-stream query errors and marks unavailable roles retryable.
@@ -1131,5 +1216,99 @@ mod tests {
             "arrival through the delayed terminal: {lowest} ns"
         );
         assert!(success.excluded.is_none(), "a query excludes no wait");
+    }
+
+    /// Proves coalesced settled responses produce an exact `Content-Length`
+    /// body with wire bytes identical to the streaming path and decode cleanly
+    /// through `FrameDecoder`.
+    ///
+    /// # Panics
+    /// Panics when the body is not exact-sized, wire bytes differ, or frames
+    /// fail to decode.
+    #[tokio::test]
+    async fn settled_query_response_coalesces_exact_length_wire_frames() {
+        use axum::body::HttpBody as _;
+
+        let expected = vec![
+            QueryStreamFrame::Schema(QuerySchemaFrame {
+                schema_fingerprint: "abcd".to_owned(),
+                arrow_ipc_schema: vec![1, 2],
+            }),
+            QueryStreamFrame::Batch(QueryBatchFrame {
+                arrow_ipc_batch: vec![3, 4, 5],
+            }),
+            QueryStreamFrame::Terminal(QueryTerminalFrame {
+                outcome: QueryTerminalOutcome::Success,
+                query_class: wyrd_spec::vala::api::QueryClass::Interactive,
+                row_count: 1,
+                warnings: Vec::new(),
+                source_completion: complete_sources(),
+                error: None,
+                arrow_ipc_eos: EOS.to_vec(),
+            }),
+        ];
+        let response = settled_query_response(
+            "abcd".to_owned(),
+            12_345,
+            expected.clone(),
+            QueryTiming::new(None),
+        );
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE),
+            Some(
+                &QUERY_STREAM_CONTENT_TYPE
+                    .parse()
+                    .expect("static media type")
+            )
+        );
+        assert_eq!(
+            response.headers().get("x-wyrd-schema-fingerprint"),
+            Some(&"abcd".parse().expect("static fingerprint"))
+        );
+        assert_eq!(
+            response.headers().get("x-wyrd-query-deadline-ms"),
+            Some(&"12345".parse().expect("static deadline"))
+        );
+        let exact_len = response
+            .body()
+            .size_hint()
+            .exact()
+            .expect("coalesced Body::from(Bytes) carries exact Content-Length");
+
+        let coalesced_bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("coalesced body collects")
+            .to_bytes();
+        assert_eq!(coalesced_bytes.len() as u64, exact_len);
+
+        let streamed_bytes = query_stream_response(OracleQueryStream::test_new(
+            "abcd".to_owned(),
+            Box::pin(futures_util::stream::iter(
+                expected.clone().into_iter().map(Ok),
+            )),
+            tokio_util::sync::CancellationToken::new(),
+        ))
+        .into_body()
+        .collect()
+        .await
+        .expect("streamed body collects")
+        .to_bytes();
+        assert_eq!(coalesced_bytes, streamed_bytes);
+
+        let mut decoder = FrameDecoder::new(1024);
+        let decoded = decoder
+            .push::<wyrd_tonic::wyrd::v1::QueryStreamFrame>(&coalesced_bytes)
+            .expect("coalesced frames decode");
+        decoder.finish().expect("body ends cleanly between frames");
+        assert_eq!(
+            decoded,
+            expected
+                .into_iter()
+                .map(wyrd_tonic::wyrd::v1::QueryStreamFrame::from)
+                .collect::<Vec<_>>()
+        );
     }
 }

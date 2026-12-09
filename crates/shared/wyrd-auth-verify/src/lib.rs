@@ -339,11 +339,12 @@ impl TokenVerifier {
     /// `surface` itself. Nothing is read from a store and no authority is
     /// produced: the server's authority owner attaches the account's current
     /// grants afterwards. A token this verifier already accepted for the same
-    /// tenant and surface is accepted again from memory until its `exp`,
-    /// without re-checking its signature; that is the same identity decision
-    /// the full check would make, since no key of this verifier can be
-    /// removed. Credential and account state are checked by the server, not
-    /// here. The configured skew past `exp` is left to the full check.
+    /// surface is accepted again from memory until its `exp` (after checking
+    /// that its verified tenant matches `expected_tenant`), without
+    /// re-checking its signature; that is the same identity decision the full
+    /// check would make, since no key of this verifier can be removed.
+    /// Credential and account state are checked by the server, not here. The
+    /// configured skew past `exp` is left to the full check.
     ///
     /// # Errors
     /// Returns [`AuthError::BadTokenFormat`] for an oversized bearer,
@@ -375,8 +376,11 @@ impl TokenVerifier {
         if token.len() > MAX_BEARER_TOKEN_BYTES {
             return Err(AuthError::BadTokenFormat);
         }
-        let digest = Self::digest(token, expected_tenant, surface);
+        let digest = Self::digest(token, surface);
         if let Some(verified) = self.remembered(&digest, Utc::now()) {
+            if &verified.principal.tenant_id != expected_tenant {
+                return Err(AuthError::InvalidToken);
+            }
             tracing::Span::current().record("principal_id", verified.principal.id.to_string());
             return Ok(verified);
         }
@@ -392,13 +396,37 @@ impl TokenVerifier {
         Ok(verified)
     }
 
-    /// The SHA-256 of `surface`, `tenant`, and the complete `token`, the only
-    /// form a verified token is remembered under.
-    fn digest(token: &str, tenant: &DataTenantId, surface: TokenAudience) -> [u8; 32] {
+    /// Returns an already-verified token for `surface` from the warm cache
+    /// without decoding or re-verifying the JWT, if present and unexpired.
+    ///
+    /// Only a token previously accepted by [`Self::verify_on`] for the same
+    /// `surface` is remembered, and an entry whose `exp` has passed is evicted
+    /// and returns `None` so the caller falls through to the full verification
+    /// path (which enforces expiry, skew, and error mapping). Because every
+    /// cached entry already passed signature, issuer, audience, and claim-shape
+    /// checks for `surface`, its `principal.tenant_id` is the token's verified
+    /// tenant; callers that require a specific expected tenant must still check
+    /// it or call [`Self::verify_on`].
+    #[must_use]
+    pub fn verify_cached_on(
+        &self,
+        token: &SecretString,
+        surface: TokenAudience,
+    ) -> Option<VerifiedToken> {
+        let token = token.expose_secret();
+        if token.len() > MAX_BEARER_TOKEN_BYTES {
+            return None;
+        }
+        let digest = Self::digest(token, surface);
+        self.remembered(&digest, Utc::now())
+    }
+
+    /// The SHA-256 of `surface` and the complete `token`, the only form a
+    /// verified token is remembered under.
+    fn digest(token: &str, surface: TokenAudience) -> [u8; 32] {
         let mut digest = Sha256::new();
         digest.update(surface.as_str().as_bytes());
         digest.update([0]);
-        digest.update(tenant.as_uuid().as_bytes());
         digest.update(token.as_bytes());
         digest.finalize().into()
     }
@@ -1758,8 +1786,8 @@ mod tests {
         assert!(matches!(result, Err(AuthError::InvalidToken)));
     }
 
-    /// An accepted token is remembered for its tenant and surface until its
-    /// `exp`; at `exp` the entry is no longer used and is removed.
+    /// An accepted token is remembered for its surface until its `exp`; at
+    /// `exp` the entry is no longer used and is removed.
     #[test]
     fn an_accepted_token_is_remembered_until_it_expires() {
         let token = SecretString::from(encode_eddsa_with_kid(&claims_with_times(
@@ -1767,8 +1795,7 @@ mod tests {
             now(),
         )));
         let verifier = verifier(WyrdAuthVerifySettings::default());
-        let digest =
-            TokenVerifier::digest(token.expose_secret(), &tenant_id(), TokenAudience::Wyrd);
+        let digest = TokenVerifier::digest(token.expose_secret(), TokenAudience::Wyrd);
 
         let verified = verifier
             .verify(&token, &tenant_id())
@@ -1812,16 +1839,62 @@ mod tests {
         assert!(
             verifier
                 .remembered(
-                    &TokenVerifier::digest(
-                        token.expose_secret(),
-                        &tenant_id(),
-                        TokenAudience::Bifrost
-                    ),
+                    &TokenVerifier::digest(token.expose_secret(), TokenAudience::Bifrost),
                     Utc::now()
                 )
                 .is_none()
         );
         assert_eq!(verifier.verified.lock().expect("unpoisoned").len(), 1);
+    }
+
+    /// Warm-cache lookup hits only on the verified surface before `exp` and
+    /// never crosses surfaces or serves expired entries.
+    #[test]
+    fn verify_cached_on_enforces_surface_and_expiry() {
+        let mut bifrost_claims = claims_with_times(now() + 3_600, now());
+        bifrost_claims.aud = TokenAudience::Bifrost.as_str().to_owned();
+        let token = SecretString::from(encode_eddsa_with_kid(&bifrost_claims));
+        let verifier = verifier(WyrdAuthVerifySettings::default());
+
+        assert!(
+            verifier
+                .verify_cached_on(&token, TokenAudience::Bifrost)
+                .is_none(),
+            "uncached token misses"
+        );
+        let verified = verifier
+            .verify_on(&token, &tenant_id(), TokenAudience::Bifrost)
+            .expect("bifrost token verifies on bifrost surface");
+        let cached = verifier
+            .verify_cached_on(&token, TokenAudience::Bifrost)
+            .expect("verified token hits warm cache on same surface");
+        assert_eq!(cached.principal.id, verified.principal.id);
+        assert_eq!(cached.principal.tenant_id, tenant_id());
+        assert!(
+            verifier
+                .verify_cached_on(&token, TokenAudience::Wyrd)
+                .is_none(),
+            "cached bifrost token must miss on wyrd surface"
+        );
+        assert!(
+            matches!(
+                verifier.verify_on(&token, &tenant_id(), TokenAudience::Wyrd),
+                Err(AuthError::InvalidToken | AuthError::Jwt(_))
+            ),
+            "bifrost-only token must fail verification on wyrd surface"
+        );
+
+        let digest = TokenVerifier::digest(token.expose_secret(), TokenAudience::Bifrost);
+        assert!(
+            verifier.remembered(&digest, verified.exp).is_none(),
+            "entry at or past exp is rejected and evicted"
+        );
+        assert!(
+            verifier
+                .verify_cached_on(&token, TokenAudience::Bifrost)
+                .is_none(),
+            "evicted entry no longer hits warm cache"
+        );
     }
 
     /// An oversized bearer is refused before any decoding.

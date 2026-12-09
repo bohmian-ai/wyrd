@@ -58,10 +58,10 @@ use super::telemetry::laned_vortex_runtime;
 use crate::catalog::iceberg_storage::BifrostIcebergStorage;
 use crate::resources::{MetadataReservation, OracleMetadataResources};
 use crate::storage::file_cache::{
-    CacheAdmissionError, CacheAdmissionOutcome, CacheOutcome, ChargedEntry, DictSliceCoordEntry,
-    DictSliceCoords, DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache,
-    ObjectIdentity, PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict,
-    StatScalar, UncachedFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
+    CacheAdmissionError, CacheAdmissionOutcome, ChargedEntry, DictSliceCoordEntry, DictSliceCoords,
+    DictSliceSegmentKey, FlatDict, FlatDictKey, GranuleStats, ImmutableFileCache, ObjectIdentity,
+    PreparedColumnStats, PreparedFileIndex, PreparedIndexKey, RetainedFlatDict, StatScalar,
+    UncachedFlatDictReservation, UnwrappedSegment, UnwrappedSegmentKey, path_hash_of,
     varbin_array_from_retained_flat_dict,
 };
 use crate::storage::{
@@ -2185,7 +2185,7 @@ impl TenantVortexReaderFactory {
         let session = oracle_vortex_session();
         let cancel = self.attempt.cancellation_token();
         let outcome = match file_cache
-            .get_or_insert_prepared_index_async(key, estimated, Some(&cancel), || async {
+            .try_get_or_insert_prepared_index_async(key, estimated, Some(&cancel), || async {
                 Ok::<_, ()>(
                     build_prepared_file_index_from_file(vortex_file, sealed_schema, &session).await,
                 )
@@ -2201,8 +2201,8 @@ impl TenantVortexReaderFactory {
             Err(CacheAdmissionError::Build(())) => return Ok(None),
         };
         match outcome {
-            CacheOutcome::Cached(entry) => Ok(Some(entry)),
-            CacheOutcome::Uncached(_) => Ok(None),
+            CacheAdmissionOutcome::Cached(entry) => Ok(Some(entry)),
+            CacheAdmissionOutcome::Uncached(_) | CacheAdmissionOutcome::Refused => Ok(None),
         }
     }
 }
@@ -3407,8 +3407,8 @@ async fn map_dict_code_ranges_by_parent_rows(
                 .iter()
                 .position(|n| n.as_ref() == "max" || n.as_ref().starts_with("vortex.max"));
             if let (Some(min_idx), Some(max_idx)) = (min_col, max_col) {
-                let min_arr = stats.unmasked_field(min_idx);
-                let max_arr = stats.unmasked_field(max_idx);
+                let min_vals = extract_u32_column(stats.unmasked_field(min_idx), &mut exec);
+                let max_vals = extract_u32_column(stats.unmasked_field(max_idx), &mut exec);
                 for z in 0..stats.len() {
                     let c_start = slice
                         .row_start
@@ -3423,16 +3423,11 @@ async fn map_dict_code_ranges_by_parent_rows(
                     let c_last_g = usize::try_from((c_end - 1) / zone_len_u64)
                         .unwrap_or(nzones)
                         .min(nzones.saturating_sub(1));
-                    let bounds_opt = min_arr
-                        .execute_scalar(z, &mut exec)
-                        .ok()
-                        .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>()))
-                        .zip(
-                            max_arr
-                                .execute_scalar(z, &mut exec)
-                                .ok()
-                                .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u32>())),
-                        );
+                    let bounds_opt = min_vals
+                        .get(z)
+                        .copied()
+                        .flatten()
+                        .zip(max_vals.get(z).copied().flatten());
                     for (g, state) in states
                         .iter_mut()
                         .enumerate()
@@ -3463,10 +3458,22 @@ async fn map_dict_code_ranges_by_parent_rows(
         }
 
         // Fallback when `codes_layout` is a direct un-zoned `Flat` codes slice
-        // (e.g. a small <8192-row tail dictionary slice): evaluate codes directly
+        // (a small `<= zone_len` tail dictionary slice): evaluate codes directly
         // strictly for parent granules completely covered by this single slice.
+        // Large un-zoned `codes_layout`s (e.g. multi-million-row `Chunked(Flat)`)
+        // must never be decoded during index preparation; leave them `Unavailable`.
         let codes_len = usize::try_from(slice.codes_layout.row_count()).unwrap_or(0);
         if codes_len == 0 {
+            continue;
+        }
+        if codes_len > zone_len {
+            for state in states
+                .iter_mut()
+                .take(last_g.saturating_add(1))
+                .skip(first_g)
+            {
+                *state = GranuleDictRangeState::Unavailable;
+            }
             continue;
         }
         let Ok(reader) = slice.codes_layout.new_reader(
@@ -3562,11 +3569,565 @@ async fn map_dict_code_ranges_by_parent_rows(
         .collect()
 }
 
+/// Bounded concurrency for fetching per-column zoned statistics during
+/// [`build_prepared_file_index_from_file`].
+const PREPARED_INDEX_COLUMN_CONCURRENCY: usize = 8;
+
+/// Decoded per-zone integer sum state extracted once per stats column.
+#[derive(Clone, Copy)]
+enum ZoneSum {
+    /// Exact non-overflowing `i128` sum.
+    Value(i128),
+    /// Sum overflowed `i128` (granule sum unavailable, `exact = false`).
+    Overflow,
+    /// All-null or absent sum (not an overflow).
+    Empty,
+    /// Null scalar in a non-struct sum column (overflow iff `zone_rows > null_count`).
+    Null,
+}
+
+/// Canonicalizes a Vortex stats column into `Vec<Option<u32>>` in a single
+/// vector execution pass instead of per-zone scalar dispatches.
+fn extract_u32_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<Option<u32>> {
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::dtype::PType;
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+        return vec![None; len];
+    };
+    let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![None; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let mut out = Vec::with_capacity(len);
+    match prim.ptype() {
+        PType::U32 => {
+            for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(v));
+            }
+        }
+        PType::U16 => {
+            for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+            }
+        }
+        PType::U8 => {
+            for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+            }
+        }
+        PType::U64 => {
+            for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u32::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I8 => {
+            for (i, &v) in prim.as_slice::<i8>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u32::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I16 => {
+            for (i, &v) in prim.as_slice::<i16>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u32::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I32 => {
+            for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u32::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I64 => {
+            for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u32::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        _ => out.resize(len, None),
+    }
+    out
+}
+
+/// Canonicalizes a Vortex stats column into `Vec<Option<u64>>` in a single
+/// vector execution pass.
+fn extract_u64_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<Option<u64>> {
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::dtype::PType;
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+        return vec![None; len];
+    };
+    let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![None; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let mut out = Vec::with_capacity(len);
+    match prim.ptype() {
+        PType::U64 => {
+            for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(v));
+            }
+        }
+        PType::U32 => {
+            for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::U16 => {
+            for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::U8 => {
+            for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                out.push((all_valid || mask.value(i)).then_some(u64::from(v)));
+            }
+        }
+        PType::I8 => {
+            for (i, &v) in prim.as_slice::<i8>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u64::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I16 => {
+            for (i, &v) in prim.as_slice::<i16>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u64::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I32 => {
+            for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u64::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        PType::I64 => {
+            for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                out.push(if all_valid || mask.value(i) {
+                    u64::try_from(v).ok()
+                } else {
+                    None
+                });
+            }
+        }
+        _ => out.resize(len, None),
+    }
+    out
+}
+
+/// Canonicalizes a Vortex boolean stats column into `Vec<bool>` (`false` for
+/// nulls) in a single vector execution pass.
+fn extract_bool_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<bool> {
+    use vortex::array::arrays::BoolArray;
+    use vortex::array::arrays::bool::BoolArrayExt as _;
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    let Ok(bool_arr) = arr.clone().execute::<BoolArray>(exec) else {
+        return vec![false; len];
+    };
+    let Ok(mask) = bool_arr.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![false; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let bits = bool_arr.to_bit_buffer();
+    (0..len)
+        .map(|i| (all_valid || mask.value(i)) && bits.value(i))
+        .collect()
+}
+
+/// Canonicalizes a Vortex `min`/`max` stats column into
+/// `Vec<Option<StatScalar>>` in a single vector execution pass, preserving
+/// exact [`stat_scalar_from_vortex`] type mapping.
+fn extract_stat_scalar_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<Option<StatScalar>> {
+    use vortex::array::arrays::bool::BoolArrayExt as _;
+    use vortex::array::arrays::{BoolArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::dtype::{DType, PType};
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    match arr.dtype() {
+        DType::Primitive(_, _) => {
+            let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let mut out = Vec::with_capacity(len);
+            match prim.ptype() {
+                PType::I8 => {
+                    for (i, &v) in prim.as_slice::<i8>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I16 => {
+                    for (i, &v) in prim.as_slice::<i16>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I32 => {
+                    for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::I64 => {
+                    for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(StatScalar::I64(v)));
+                    }
+                }
+                PType::U8 => {
+                    for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::U16 => {
+                    for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::U32 => {
+                    for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::I64(i64::from(v))),
+                        );
+                    }
+                }
+                PType::U64 => {
+                    for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then(|| {
+                                i64::try_from(v).map_or(StatScalar::U64(v), StatScalar::I64)
+                            }),
+                        );
+                    }
+                }
+                PType::F16 => {
+                    for (i, &v) in prim
+                        .as_slice::<vortex::array::dtype::half::f16>()
+                        .iter()
+                        .enumerate()
+                    {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::F64(f64::from(v))),
+                        );
+                    }
+                }
+                PType::F32 => {
+                    for (i, &v) in prim.as_slice::<f32>().iter().enumerate() {
+                        out.push(
+                            (all_valid || mask.value(i)).then_some(StatScalar::F64(f64::from(v))),
+                        );
+                    }
+                }
+                PType::F64 => {
+                    for (i, &v) in prim.as_slice::<f64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(StatScalar::F64(v)));
+                    }
+                }
+            }
+            out
+        }
+        DType::Bool(_) => {
+            let Ok(bool_arr) = arr.clone().execute::<BoolArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = bool_arr.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let bits = bool_arr.to_bit_buffer();
+            (0..len)
+                .map(|i| (all_valid || mask.value(i)).then(|| StatScalar::Bool(bits.value(i))))
+                .collect()
+        }
+        DType::Utf8(_) | DType::Binary(_) => {
+            let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = vbv.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            (0..len)
+                .map(|i| {
+                    (all_valid || mask.value(i))
+                        .then(|| StatScalar::Bytes(vbv.bytes_at(i).as_slice().to_vec()))
+                })
+                .collect()
+        }
+        _ => vec![None; len],
+    }
+}
+
+/// Canonicalizes a Vortex integer/decimal/16-byte-binary sum value column into
+/// `Vec<Option<i128>>` in a single vector execution pass.
+fn extract_i128_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<Option<i128>> {
+    use vortex::array::arrays::{DecimalArray, PrimitiveArray, VarBinViewArray};
+    use vortex::array::dtype::{DType, DecimalType, PType};
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    match arr.dtype() {
+        DType::Primitive(_, _) => {
+            let Ok(prim) = arr.clone().execute::<PrimitiveArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = prim.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let mut out = Vec::with_capacity(len);
+            match prim.ptype() {
+                PType::I8 => {
+                    for (i, &v) in prim.as_slice::<i8>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::I16 => {
+                    for (i, &v) in prim.as_slice::<i16>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::I32 => {
+                    for (i, &v) in prim.as_slice::<i32>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::I64 => {
+                    for (i, &v) in prim.as_slice::<i64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::U8 => {
+                    for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::U16 => {
+                    for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::U32 => {
+                    for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::U64 => {
+                    for (i, &v) in prim.as_slice::<u64>().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                PType::F16 | PType::F32 | PType::F64 => out.resize(len, None),
+            }
+            out
+        }
+        DType::Decimal(_, _) => {
+            let Ok(dec) = arr.clone().execute::<DecimalArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = dec.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            let mut out = Vec::with_capacity(len);
+            match dec.values_type() {
+                DecimalType::I8 => {
+                    let buf = dec.buffer::<i8>();
+                    for (i, &v) in buf.as_slice().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                DecimalType::I16 => {
+                    let buf = dec.buffer::<i16>();
+                    for (i, &v) in buf.as_slice().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                DecimalType::I32 => {
+                    let buf = dec.buffer::<i32>();
+                    for (i, &v) in buf.as_slice().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                DecimalType::I64 => {
+                    let buf = dec.buffer::<i64>();
+                    for (i, &v) in buf.as_slice().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(i128::from(v)));
+                    }
+                }
+                DecimalType::I128 => {
+                    let buf = dec.buffer::<i128>();
+                    for (i, &v) in buf.as_slice().iter().enumerate() {
+                        out.push((all_valid || mask.value(i)).then_some(v));
+                    }
+                }
+                DecimalType::I256 => out.resize(len, None),
+            }
+            out
+        }
+        DType::Binary(_) => {
+            let Ok(vbv) = arr.clone().execute::<VarBinViewArray>(exec) else {
+                return vec![None; len];
+            };
+            let Ok(mask) = vbv.validity().and_then(|v| v.execute_mask(len, exec)) else {
+                return vec![None; len];
+            };
+            let all_valid = matches!(mask, Mask::AllTrue(_));
+            (0..len)
+                .map(|i| {
+                    if !all_valid && !mask.value(i) {
+                        return None;
+                    }
+                    let bytes = vbv.bytes_at(i);
+                    let arr16 = <[u8; 16]>::try_from(bytes.as_slice()).ok()?;
+                    Some(i128::from_le_bytes(arr16))
+                })
+                .collect()
+        }
+        _ => vec![None; len],
+    }
+}
+
+/// Canonicalizes a Vortex `vortex.sum_i128` / `vortex.sum_v2` stats column
+/// (either a partial struct `(sum, overflow, is_empty)` or a direct scalar
+/// column) into `Vec<ZoneSum>` in a single vector execution pass.
+fn extract_sum_column(
+    arr: &vortex::array::ArrayRef,
+    exec: &mut vortex::array::ExecutionCtx,
+) -> Vec<ZoneSum> {
+    use vortex::array::arrays::StructArray;
+    use vortex::array::arrays::struct_::StructArrayExt as _;
+    use vortex::array::dtype::DType;
+    use vortex::mask::Mask;
+
+    let len = arr.len();
+    if matches!(arr.dtype(), DType::Struct(..)) {
+        let Ok(st) = arr.clone().execute::<StructArray>(exec) else {
+            return vec![ZoneSum::Empty; len];
+        };
+        let Ok(mask) = st.validity().and_then(|v| v.execute_mask(len, exec)) else {
+            return vec![ZoneSum::Empty; len];
+        };
+        let all_valid = matches!(mask, Mask::AllTrue(_));
+        let nfields = st.names().len();
+        let vals = if nfields > 0 {
+            extract_i128_column(st.unmasked_field(0), exec)
+        } else {
+            vec![None; len]
+        };
+        let overflows = if nfields > 1 {
+            extract_bool_column(st.unmasked_field(1), exec)
+        } else {
+            vec![false; len]
+        };
+        let empties = if nfields > 2 {
+            extract_bool_column(st.unmasked_field(2), exec)
+        } else {
+            vec![false; len]
+        };
+        return (0..len)
+            .map(|z| {
+                if !all_valid && !mask.value(z) {
+                    ZoneSum::Null
+                } else if overflows.get(z).copied().unwrap_or(false) {
+                    ZoneSum::Overflow
+                } else if empties.get(z).copied().unwrap_or(false) {
+                    ZoneSum::Empty
+                } else if let Some(v) = vals.get(z).copied().flatten() {
+                    ZoneSum::Value(v)
+                } else {
+                    ZoneSum::Empty
+                }
+            })
+            .collect();
+    }
+
+    let Ok(mask) = arr.validity().and_then(|v| v.execute_mask(len, exec)) else {
+        return vec![ZoneSum::Empty; len];
+    };
+    let all_valid = matches!(mask, Mask::AllTrue(_));
+    let vals = extract_i128_column(arr, exec);
+    (0..len)
+        .map(|z| {
+            if !all_valid && !mask.value(z) {
+                ZoneSum::Null
+            } else if let Some(v) = vals.get(z).copied().flatten() {
+                ZoneSum::Value(v)
+            } else {
+                ZoneSum::Empty
+            }
+        })
+        .collect()
+}
+
 /// Builds a [`PreparedFileIndex`] from an opened [`VortexFile`], populating
 /// both footer totals and real per-granule (`8,192`-parent-row) auxiliary
 /// statistics (including partial final granules, `null_count`, `nan_count`,
 /// `sum_i128`/`sum_overflow`, parent-row-mapped `dict_code_range`, unknown/inexact
 /// legacy markers, and stable Iceberg field IDs).
+///
+/// Fetches per-column zoned statistics with bounded concurrency
+/// ([`PREPARED_INDEX_COLUMN_CONCURRENCY`]) and canonicalizes each stats column
+/// once per column to avoid per-zone scalar dispatch overhead.
 pub(crate) async fn build_prepared_file_index_from_file(
     file: &VortexFile,
     sealed_schema: Option<&arrow::datatypes::Schema>,
@@ -3579,216 +4140,227 @@ pub(crate) async fn build_prepared_file_index_from_file(
     let mut index = build_prepared_file_index_with_schema(file.footer(), sealed_schema);
     let row_count = file.row_count();
     let root_children = file.footer().layout().children().unwrap_or_default();
-    let mut exec = session.create_execution_ctx();
+    let col_count = index.columns.len();
 
-    for col_idx in 0..index.columns.len() {
-        let Some(col_layout) = root_children.get(col_idx) else {
-            if row_count > 0 {
-                index.columns[col_idx].granules = vec![GranuleStats {
-                    row_range: (0, row_count),
-                    min: None,
-                    max: None,
-                    non_null: None,
-                    null_count: None,
-                    nan_count: None,
-                    sum_i128: None,
-                    sum_overflow: false,
-                    dict_code_range: None,
-                    exact: false,
-                }];
-            }
-            continue;
-        };
-        let is_float_col = matches!(
-            col_layout.dtype(),
-            vortex::array::dtype::DType::Primitive(
-                vortex::array::dtype::PType::F16
-                    | vortex::array::dtype::PType::F32
-                    | vortex::array::dtype::PType::F64,
-                _
-            )
-        );
-        // Locate the top-level `Zoned` layout for this column (skipping Bloom
-        // wrappers when present).
-        let zoned_layout = if col_layout.is::<Zoned>() {
-            Some(col_layout.clone())
-        } else {
-            col_layout
-                .children()
-                .ok()
-                .and_then(|ch| ch.into_iter().find(|c| c.is::<Zoned>()))
-        };
-        let Some(zoned_layout) = zoned_layout else {
-            if row_count > 0 {
-                let dict_ranges = map_dict_code_ranges_by_parent_rows(
-                    file,
-                    col_layout,
-                    usize::try_from(row_count).unwrap_or(8_192),
-                    1,
-                    session,
-                )
-                .await;
-                index.columns[col_idx].granules = vec![GranuleStats {
-                    row_range: (0, row_count),
-                    min: None,
-                    max: None,
-                    non_null: None,
-                    null_count: None,
-                    nan_count: None,
-                    sum_i128: None,
-                    sum_overflow: false,
-                    dict_code_range: dict_ranges.first().copied().flatten(),
-                    exact: false,
-                }];
-            }
-            continue;
-        };
-        let Some((zone_len, stats)) = read_zoned_stats_struct(file, &zoned_layout, session).await
-        else {
-            if row_count > 0 {
-                index.columns[col_idx].granules = vec![GranuleStats {
-                    row_range: (0, row_count),
-                    min: None,
-                    max: None,
-                    non_null: None,
-                    null_count: None,
-                    nan_count: None,
-                    sum_i128: None,
-                    sum_overflow: false,
-                    dict_code_range: None,
-                    exact: false,
-                }];
-            }
-            continue;
-        };
-        index.granule_rows = u32::try_from(zone_len).unwrap_or(8_192);
+    let mut col_results: Vec<(usize, Option<u32>, Vec<GranuleStats>)> =
+        futures_util::stream::iter(0..col_count)
+            .map(|col_idx| {
+                let col_layout = root_children.get(col_idx).cloned();
+                async move {
+                    let Some(col_layout) = col_layout else {
+                        let granules = if row_count > 0 {
+                            vec![GranuleStats {
+                                row_range: (0, row_count),
+                                min: None,
+                                max: None,
+                                non_null: None,
+                                null_count: None,
+                                nan_count: None,
+                                sum_i128: None,
+                                sum_overflow: false,
+                                dict_code_range: None,
+                                exact: false,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        return (col_idx, None, granules);
+                    };
+                    let is_float_col = matches!(
+                        col_layout.dtype(),
+                        vortex::array::dtype::DType::Primitive(
+                            vortex::array::dtype::PType::F16
+                                | vortex::array::dtype::PType::F32
+                                | vortex::array::dtype::PType::F64,
+                            _
+                        )
+                    );
+                    // Locate the top-level `Zoned` layout for this column
+                    // (skipping Bloom wrappers when present).
+                    let zoned_layout = if col_layout.is::<Zoned>() {
+                        Some(col_layout.clone())
+                    } else {
+                        col_layout
+                            .children()
+                            .ok()
+                            .and_then(|ch| ch.into_iter().find(|c| c.is::<Zoned>()))
+                    };
+                    let Some(zoned_layout) = zoned_layout else {
+                        let granules = if row_count > 0 {
+                            let dict_ranges = map_dict_code_ranges_by_parent_rows(
+                                file,
+                                &col_layout,
+                                usize::try_from(row_count).unwrap_or(8_192),
+                                1,
+                                session,
+                            )
+                            .await;
+                            vec![GranuleStats {
+                                row_range: (0, row_count),
+                                min: None,
+                                max: None,
+                                non_null: None,
+                                null_count: None,
+                                nan_count: None,
+                                sum_i128: None,
+                                sum_overflow: false,
+                                dict_code_range: dict_ranges.first().copied().flatten(),
+                                exact: false,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        return (col_idx, None, granules);
+                    };
+                    let Some((zone_len, stats)) =
+                        read_zoned_stats_struct(file, &zoned_layout, session).await
+                    else {
+                        let granules = if row_count > 0 {
+                            vec![GranuleStats {
+                                row_range: (0, row_count),
+                                min: None,
+                                max: None,
+                                non_null: None,
+                                null_count: None,
+                                nan_count: None,
+                                sum_i128: None,
+                                sum_overflow: false,
+                                dict_code_range: None,
+                                exact: false,
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        return (col_idx, None, granules);
+                    };
+                    let granule_rows = Some(u32::try_from(zone_len).unwrap_or(8_192));
+                    let nzones = stats.len();
+                    let dict_ranges = map_dict_code_ranges_by_parent_rows(
+                        file,
+                        &zoned_layout,
+                        zone_len,
+                        nzones,
+                        session,
+                    )
+                    .await;
 
-        let nzones = stats.len();
-        let dict_ranges =
-            map_dict_code_ranges_by_parent_rows(file, &zoned_layout, zone_len, nzones, session)
-                .await;
-        let names = stats.names();
-        let find_col = |prefixes: &[&str]| -> Option<usize> {
-            names.iter().position(|n| {
-                let s = n.as_ref();
-                prefixes.iter().any(|p| s == *p || s.starts_with(p))
-            })
-        };
-        let min_idx = find_col(&["min", "vortex.min", "vortex.bounded_min"]);
-        let max_idx = find_col(&["max", "vortex.max", "vortex.bounded_max"]);
-        let min_trunc_idx = find_col(&["min_is_truncated"]);
-        let max_trunc_idx = find_col(&["max_is_truncated"]);
-        let null_idx = find_col(&["null_count", "vortex.null_count"]);
-        let nan_idx = find_col(&["nan_count", "vortex.nan_count"]);
-        let sum_i128_idx = find_col(&["vortex.sum_i128"]);
-        let sum_v2_idx = find_col(&["vortex.sum_v2"]);
+                    let names = stats.names();
+                    let find_col = |prefixes: &[&str]| -> Option<usize> {
+                        names.iter().position(|n| {
+                            let s = n.as_ref();
+                            prefixes.iter().any(|p| s == *p || s.starts_with(p))
+                        })
+                    };
+                    let min_idx = find_col(&["min", "vortex.min", "vortex.bounded_min"]);
+                    let max_idx = find_col(&["max", "vortex.max", "vortex.bounded_max"]);
+                    let min_trunc_idx = find_col(&["min_is_truncated"]);
+                    let max_trunc_idx = find_col(&["max_is_truncated"]);
+                    let null_idx = find_col(&["null_count", "vortex.null_count"]);
+                    let nan_idx = find_col(&["nan_count", "vortex.nan_count"]);
+                    let sum_col =
+                        find_col(&["vortex.sum_i128"]).or_else(|| find_col(&["vortex.sum_v2"]));
 
-        let mut granules = Vec::with_capacity(nzones);
-        for z in 0..nzones {
-            let start = (z as u64).saturating_mul(zone_len as u64);
-            let end = start.saturating_add(zone_len as u64).min(row_count);
-            let zone_rows = end.saturating_sub(start);
+                    let mut exec = session.create_execution_ctx();
+                    let mins = min_idx
+                        .map(|i| extract_stat_scalar_column(stats.unmasked_field(i), &mut exec));
+                    let maxs = max_idx
+                        .map(|i| extract_stat_scalar_column(stats.unmasked_field(i), &mut exec));
+                    let min_truncs = min_trunc_idx
+                        .map(|i| extract_bool_column(stats.unmasked_field(i), &mut exec));
+                    let max_truncs = max_trunc_idx
+                        .map(|i| extract_bool_column(stats.unmasked_field(i), &mut exec));
+                    let nulls =
+                        null_idx.map(|i| extract_u64_column(stats.unmasked_field(i), &mut exec));
+                    let nans =
+                        nan_idx.map(|i| extract_u64_column(stats.unmasked_field(i), &mut exec));
+                    let sums =
+                        sum_col.map(|i| extract_sum_column(stats.unmasked_field(i), &mut exec));
 
-            let mut exact = true;
-            let min = min_idx.and_then(|i| {
-                let s = stats.unmasked_field(i).execute_scalar(z, &mut exec).ok()?;
-                stat_scalar_from_vortex(&s)
-            });
-            let max = max_idx.and_then(|i| {
-                let s = stats.unmasked_field(i).execute_scalar(z, &mut exec).ok()?;
-                stat_scalar_from_vortex(&s)
-            });
-            if let Some(i) = min_trunc_idx
-                && stats
-                    .unmasked_field(i)
-                    .execute_scalar(z, &mut exec)
-                    .ok()
-                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
-                    .unwrap_or(false)
-            {
-                exact = false;
-            }
-            if let Some(i) = max_trunc_idx
-                && stats
-                    .unmasked_field(i)
-                    .execute_scalar(z, &mut exec)
-                    .ok()
-                    .and_then(|s| s.as_bool_opt().and_then(|b| b.value()))
-                    .unwrap_or(false)
-            {
-                exact = false;
-            }
-            let null_count = null_idx.and_then(|i| {
-                stats
-                    .unmasked_field(i)
-                    .execute_scalar(z, &mut exec)
-                    .ok()
-                    .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
-            });
-            if null_count.is_none() {
-                exact = false;
-            }
-            let mut nan_count = nan_idx.and_then(|i| {
-                stats
-                    .unmasked_field(i)
-                    .execute_scalar(z, &mut exec)
-                    .ok()
-                    .and_then(|s| s.as_primitive_opt().and_then(|p| p.as_::<u64>()))
-            });
-            if nan_count.is_none() {
-                if is_float_col {
-                    exact = false;
-                } else {
-                    nan_count = Some(0);
-                }
-            }
+                    let mut granules = Vec::with_capacity(nzones);
+                    let mut mins_iter = mins.map(IntoIterator::into_iter);
+                    let mut maxs_iter = maxs.map(IntoIterator::into_iter);
+                    for z in 0..nzones {
+                        let start = (z as u64).saturating_mul(zone_len as u64);
+                        let end = start.saturating_add(zone_len as u64).min(row_count);
+                        let zone_rows = end.saturating_sub(start);
 
-            let mut sum_i128 = None;
-            let mut sum_overflow = false;
-            let sum_col = sum_i128_idx.or(sum_v2_idx);
-            if let Some(i) = sum_col
-                && let Ok(s) = stats.unmasked_field(i).execute_scalar(z, &mut exec)
-            {
-                if !s.is_null()
-                    && let Some(st) = s.as_struct_opt().filter(|st| !st.is_null())
-                {
-                    let overflow_flag = st
-                        .field_by_idx(1)
-                        .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
-                        .unwrap_or(false);
-                    let is_empty = st
-                        .field_by_idx(2)
-                        .and_then(|f| f.as_bool_opt().and_then(|b| b.value()))
-                        .unwrap_or(false);
-                    if overflow_flag {
-                        sum_overflow = true;
-                        exact = false;
-                    } else if !is_empty && let Some(sum_field) = st.field_by_idx(0) {
-                        sum_i128 = extract_i128_from_scalar(&sum_field);
+                        let mut exact = true;
+                        let min = mins_iter.as_mut().and_then(Iterator::next).flatten();
+                        let max = maxs_iter.as_mut().and_then(Iterator::next).flatten();
+                        if min_truncs
+                            .as_ref()
+                            .and_then(|v| v.get(z).copied())
+                            .unwrap_or(false)
+                        {
+                            exact = false;
+                        }
+                        if max_truncs
+                            .as_ref()
+                            .and_then(|v| v.get(z).copied())
+                            .unwrap_or(false)
+                        {
+                            exact = false;
+                        }
+                        let null_count = nulls.as_ref().and_then(|v| v.get(z).copied().flatten());
+                        if null_count.is_none() {
+                            exact = false;
+                        }
+                        let mut nan_count = nans.as_ref().and_then(|v| v.get(z).copied().flatten());
+                        if nan_count.is_none() {
+                            if is_float_col {
+                                exact = false;
+                            } else {
+                                nan_count = Some(0);
+                            }
+                        }
+
+                        let mut sum_i128 = None;
+                        let mut sum_overflow = false;
+                        if let Some(zone_sum) = sums.as_ref().and_then(|v| v.get(z).copied()) {
+                            match zone_sum {
+                                ZoneSum::Value(v) => sum_i128 = Some(v),
+                                ZoneSum::Overflow => {
+                                    sum_overflow = true;
+                                    exact = false;
+                                }
+                                ZoneSum::Null => {
+                                    if zone_rows > null_count.unwrap_or(0) {
+                                        sum_overflow = true;
+                                        exact = false;
+                                    }
+                                }
+                                ZoneSum::Empty => {}
+                            }
+                        }
+
+                        let dict_code_range = dict_ranges.get(z).copied().flatten();
+                        let non_null = null_count.map(|nc| {
+                            u32::try_from(zone_rows.saturating_sub(nc)).unwrap_or(u32::MAX)
+                        });
+                        granules.push(GranuleStats {
+                            row_range: (start, end),
+                            min,
+                            max,
+                            non_null,
+                            null_count: null_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                            nan_count: nan_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
+                            sum_i128,
+                            sum_overflow,
+                            dict_code_range,
+                            exact,
+                        });
                     }
-                } else if let Some(v) = extract_i128_from_scalar(&s) {
-                    sum_i128 = Some(v);
-                } else if s.is_null() && zone_rows > null_count.unwrap_or(0) {
-                    sum_overflow = true;
-                    exact = false;
+                    (col_idx, granule_rows, granules)
                 }
-            }
+            })
+            .buffer_unordered(PREPARED_INDEX_COLUMN_CONCURRENCY)
+            .collect()
+            .await;
 
-            let dict_code_range = dict_ranges.get(z).copied().flatten();
-            let non_null = null_count
-                .map(|nc| u32::try_from(zone_rows.saturating_sub(nc)).unwrap_or(u32::MAX));
-            granules.push(GranuleStats {
-                row_range: (start, end),
-                min,
-                max,
-                non_null,
-                null_count: null_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
-                nan_count: nan_count.map(|nc| u32::try_from(nc).unwrap_or(u32::MAX)),
-                sum_i128,
-                sum_overflow,
-                dict_code_range,
-                exact,
-            });
+    col_results.sort_unstable_by_key(|(col_idx, _, _)| *col_idx);
+    for (col_idx, granule_rows, granules) in col_results {
+        if let Some(gr) = granule_rows {
+            index.granule_rows = gr;
         }
         index.columns[col_idx].granules = granules;
     }
@@ -3826,6 +4398,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::catalog::iceberg_storage::BifrostIcebergStorage;
     use crate::storage::BifrostStorage;
+    use crate::storage::file_cache::CacheOutcome;
     use crate::tables::fields::PARQUET_FIELD_ID;
     use crate::vortex::KEY_TENANT;
     use crate::vortex::tests::{open, write_sealed, write_with_segments};
@@ -9687,6 +10260,145 @@ pub(crate) mod tests {
         assert!(
             attempt.0.cancellation_token().is_cancelled(),
             "cancel = None must preserve the previously bound CancellationToken"
+        );
+    }
+
+    /// Proves that when `prepared_indexes` refuses admission (`capacity <
+    /// estimated`), [`TenantVortexReaderFactory::ensure_prepared_index`] returns
+    /// `Ok(None)` immediately with zero segment reads (never invoking
+    /// [`build_prepared_file_index_from_file`]), and succeeds once capacity is
+    /// restored.
+    #[tokio::test]
+    async fn ensure_prepared_index_refused_performs_zero_segment_reads() {
+        /// Segment source wrapper counting every segment read triggered by
+        /// [`build_prepared_file_index_from_file`].
+        struct CountingSegmentSource {
+            inner: Arc<dyn SegmentSource>,
+            requests: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl SegmentSource for CountingSegmentSource {
+            fn request(&self, id: SegmentId) -> SegmentFuture {
+                self.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.request(id)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = Arc::new(ReadLog::default());
+        let warehouse = logged_warehouse(dir.path(), &log);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..10_000_i64)),
+                Arc::new(StringArray::from_iter_values(
+                    (0..10_000).map(|i| format!("row-{i}")),
+                )),
+            ],
+        )
+        .expect("record batch");
+        let bytes = write_sealed(&batch, &[], *FIXTURE_TENANT);
+        let path = Path::from("warehouse/prepared-refusal/part-000.vortex");
+        let store = warehouse.storage().objects();
+        store
+            .put(&path, PutPayload::from_bytes(Bytes::from(bytes.clone())))
+            .await
+            .expect("put vortex file");
+        let file_len = bytes.len() as u64;
+
+        let file_cache = warehouse
+            .storage()
+            .immutable_file_cache()
+            .expect("immutable_file_cache enabled");
+
+        let segment_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let opened = oracle_vortex_session()
+            .open_options()
+            .include_metadata()
+            .open_object_store(store, path.clone())
+            .await
+            .expect("open vortex file");
+        let vortex_file = opened
+            .clone()
+            .with_segment_source(Arc::new(CountingSegmentSource {
+                inner: opened.segment_source(),
+                requests: Arc::clone(&segment_requests),
+            }));
+
+        let factory = TenantVortexReaderFactory {
+            store: Arc::clone(store),
+            metadata_cache: None,
+            ranges: None,
+            immutable_file_cache: Some(Arc::clone(file_cache)),
+            decoded_onpair_cache: None,
+            dict_slices: Arc::new(RwLock::new(HashMap::new())),
+            attempt: VortexAttemptContext::new(),
+            metadata_resources: None,
+            cache_writes: true,
+            tenant: *FIXTURE_TENANT,
+        };
+
+        // Tighten `prepared_indexes` cap below the file's estimated size so
+        // admission is refused before `build_prepared_file_index_from_file`.
+        file_cache.set_prepared_indexes_cap_for_test(Some(64));
+        let reads_before = log.ranges(file_len).len();
+        let refusals_before = file_cache.stats()[1].refusals;
+
+        let refused = factory
+            .ensure_prepared_index(path.as_ref(), &vortex_file, Some(schema.as_ref()))
+            .await
+            .expect("refusal must return Ok(None), not an error");
+        assert!(
+            refused.is_none(),
+            "refused prepared_indexes admission must return Ok(None)"
+        );
+        assert_eq!(
+            segment_requests.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "refused ensure_prepared_index must perform zero Vortex segment reads"
+        );
+        assert_eq!(
+            log.ranges(file_len).len(),
+            reads_before,
+            "refused ensure_prepared_index must perform zero object-store reads"
+        );
+        assert!(
+            file_cache.stats()[1].refusals > refusals_before,
+            "refused admission must record a prepared_indexes refusal"
+        );
+        let key = PreparedIndexKey {
+            tenant_id: *FIXTURE_TENANT,
+            object: ObjectIdentity::from_path(path.as_ref(), None),
+        };
+        assert!(
+            file_cache.get_prepared_index(&key).is_none(),
+            "refused index must not be cached"
+        );
+
+        // Restoring normal budget admits and populates real granule stats.
+        file_cache.set_prepared_indexes_cap_for_test(None);
+        let admitted = factory
+            .ensure_prepared_index(path.as_ref(), &vortex_file, Some(schema.as_ref()))
+            .await
+            .expect("admitted ensure_prepared_index succeeds")
+            .expect("index must be cached once capacity is restored");
+        assert_eq!(admitted.value().columns.len(), 2);
+        assert!(
+            admitted
+                .value()
+                .columns
+                .iter()
+                .all(|c| !c.granules.is_empty()),
+            "admitted prepared index must populate per-granule stats"
+        );
+        assert!(
+            segment_requests.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "admitted build must read zoned stats segments"
         );
     }
 }

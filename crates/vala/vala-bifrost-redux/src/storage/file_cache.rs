@@ -55,11 +55,17 @@ trait RetainedBytes {
     fn retained_bytes(&self) -> usize;
 }
 
-/// Number of independent LRU shards per cache namespace.
+/// Number of independent LRU shards per hot per-segment/per-dict cache namespace.
 const SHARD_COUNT: usize = 32;
 
-/// Bitmask for fast `hash & SHARD_MASK` shard indexing.
-const SHARD_MASK: usize = SHARD_COUNT - 1;
+/// Number of LRU shards for the whole-file `prepared_indexes` namespace.
+///
+/// `prepared_indexes` holds whole-file metadata (dozens of files rather than
+/// millions of segments), so using a single shard avoids dividing the
+/// namespace budget by 32 and artificially rejecting wide multi-million-row
+/// file indexes while staying strictly bounded by `prepared_indexes_bytes` and
+/// the shared `MemoryPool`.
+const PREPARED_INDEX_SHARD_COUNT: usize = 1;
 
 /// Maximum cold entries evicted per admission attempt when reclaiming room
 /// for a new entry.
@@ -1100,11 +1106,11 @@ impl<K: Eq + Hash + Clone, V> ShardState<K, V> {
     }
 }
 
-/// 32-shard LRU cache with reserve-before-allocate admission, borrower-held
+/// Sharded LRU cache with reserve-before-allocate admission, borrower-held
 /// reservations, and single-flight miss coalescing.
-struct ShardedLru<K, V> {
-    /// 32 independent LRU shards.
-    shards: [Mutex<ShardState<K, V>>; SHARD_COUNT],
+struct ShardedLru<K, V, const SHARDS: usize = SHARD_COUNT> {
+    /// Independent LRU shards.
+    shards: [Mutex<ShardState<K, V>>; SHARDS],
     /// Maximum resident bytes per shard.
     shard_cap_bytes: usize,
     /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
@@ -1248,7 +1254,7 @@ impl TestFlightPause {
     }
 }
 
-impl<K: Eq + Hash + Clone, V> std::fmt::Debug for ShardedLru<K, V> {
+impl<K: Eq + Hash + Clone, V, const SHARDS: usize> std::fmt::Debug for ShardedLru<K, V, SHARDS> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShardedLru")
             .field("shard_cap_bytes", &self.shard_cap_bytes)
@@ -1265,13 +1271,19 @@ enum ReserveOutcome {
     Refused,
 }
 
-impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
-    /// Builds a 32-shard LRU bounded by `total_budget_bytes` and `resources`.
+impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, V, SHARDS> {
+    /// Builds a `SHARDS`-shard LRU bounded by `total_budget_bytes` and `resources`.
     fn new(total_budget_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
+        const {
+            assert!(
+                SHARDS.is_power_of_two(),
+                "shard count must be a power of two"
+            );
+        }
         let shard_cap_bytes = if total_budget_bytes == 0 {
             0
         } else {
-            (total_budget_bytes / SHARD_COUNT).max(1)
+            (total_budget_bytes / SHARDS).max(1)
         };
         Self {
             shards: std::array::from_fn(|_| Mutex::new(ShardState::default())),
@@ -1325,7 +1337,10 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes> ShardedLru<K, V> {
 
     /// Selects the shard index for `key`.
     fn shard_index(&self, key: &K) -> usize {
-        usize::try_from(self.hasher_builder.hash_one(key) & (SHARD_MASK as u64)).unwrap_or(0)
+        if SHARDS == 1 {
+            return 0;
+        }
+        usize::try_from(self.hasher_builder.hash_one(key) & ((SHARDS - 1) as u64)).unwrap_or(0)
     }
 
     /// Looks up `key` without triggering computation.
@@ -1914,8 +1929,9 @@ impl ImmutableFileCacheBudgets {
 /// Unified tenant-isolated, `MemoryPool`-bounded cache owner for immutable
 /// warehouse files.
 ///
-/// Owns five 32-shard LRU namespaces under one [`OracleMetadataResources`]
-/// issuer:
+/// Owns five LRU namespaces under one [`OracleMetadataResources`] issuer
+/// (32 shards for hot per-segment/per-dictionary namespaces, 1 shard for
+/// whole-file `prepared_indexes`):
 /// 1. Layer-1 unwrapped Vortex segments ([`UnwrappedSegment`])
 /// 2. Prepared footer & `8,192`-row granule stats ([`PreparedFileIndex`])
 /// 3. Contiguous flat string dictionaries ([`FlatDict`])
@@ -1924,7 +1940,7 @@ impl ImmutableFileCacheBudgets {
 #[derive(Debug)]
 pub struct ImmutableFileCache {
     unwrapped_segments: ShardedLru<UnwrappedSegmentKey, UnwrappedSegment>,
-    prepared_indexes: ShardedLru<PreparedIndexKey, PreparedFileIndex>,
+    prepared_indexes: ShardedLru<PreparedIndexKey, PreparedFileIndex, PREPARED_INDEX_SHARD_COUNT>,
     flat_dicts: ShardedLru<FlatDictKey, FlatDict>,
     dict_filters: ShardedLru<DictFilterKey, DictEvalEntry>,
     conditions: ShardedLru<ConditionKey, ConditionEntry>,
@@ -2140,6 +2156,33 @@ impl ImmutableFileCache {
     {
         self.prepared_indexes
             .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+            .await
+    }
+
+    /// Cancellation-aware async lookup/admission for a prepared file/granule
+    /// stats index that returns [`CacheAdmissionOutcome::Refused`] **before**
+    /// invoking `build` when namespace pre-allocation admission is denied.
+    ///
+    /// Callers that discard uncached prepared indexes must use this method so
+    /// namespace refusal never triggers wasted metadata segment reads or CPU
+    /// work.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheAdmissionError::Cancelled`] when `cancel` fires before
+    /// the entry is ready, or [`CacheAdmissionError::Build`] on builder error.
+    pub async fn try_get_or_insert_prepared_index_async<E, Fut>(
+        &self,
+        key: PreparedIndexKey,
+        estimated_bytes: usize,
+        cancel: Option<&CancellationToken>,
+        build: impl FnOnce() -> Fut,
+    ) -> Result<CacheAdmissionOutcome<PreparedFileIndex>, CacheAdmissionError<E>>
+    where
+        Fut: Future<Output = Result<PreparedFileIndex, E>>,
+    {
+        self.prepared_indexes
+            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
@@ -2400,6 +2443,12 @@ impl ImmutableFileCache {
     #[cfg(test)]
     pub(crate) fn set_unwrapped_segments_cap_for_test(&self, cap: Option<usize>) {
         self.unwrapped_segments.set_shard_cap_bytes_for_test(cap);
+    }
+
+    /// Overrides the `prepared_indexes` per-shard capacity ceiling for tests.
+    #[cfg(test)]
+    pub(crate) fn set_prepared_indexes_cap_for_test(&self, cap: Option<usize>) {
+        self.prepared_indexes.set_shard_cap_bytes_for_test(cap);
     }
 
     /// Overrides the `flat_dicts` per-shard capacity ceiling for tests.
@@ -3273,5 +3322,75 @@ mod tests {
             super::extract_retained_flat_dict(&masked_vb).is_none(),
             "masked VarBin with NULLs must not extract all-valid FlatDict"
         );
+    }
+
+    /// Proves that `prepared_indexes` admits a wide-file `PreparedFileIndex`
+    /// larger than `prepared_indexes_bytes / 32` while strictly refusing
+    /// entries exceeding `prepared_indexes_bytes` without invoking `build`.
+    #[tokio::test]
+    async fn prepared_indexes_admits_wide_file_within_namespace_and_refuses_without_building() {
+        let budgets = ImmutableFileCacheBudgets {
+            unwrapped_segments_bytes: 1 << 20,
+            prepared_indexes_bytes: 64 << 20,
+            flat_dicts_bytes: 1 << 20,
+            dict_filters_bytes: 1 << 20,
+            conditions_bytes: 1 << 20,
+        };
+        let cache = ImmutableFileCache::with_budgets(budgets, None);
+        let t = tenant(0xF099);
+
+        // 32 MiB estimate exceeds `64 MiB / 32 = 2 MiB` but fits the
+        // `prepared_indexes` namespace ceiling (`64 MiB`).
+        let fits_key = PreparedIndexKey {
+            tenant_id: t,
+            object: ObjectIdentity::from_path("warehouse/hits/wide-000.vortex", None),
+        };
+        let built = Arc::new(AtomicUsize::new(0));
+        let built_fit = Arc::clone(&built);
+        let outcome = cache
+            .try_get_or_insert_prepared_index_async(fits_key, 32 << 20, None, || async move {
+                built_fit.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(PreparedFileIndex {
+                    row_count: 14_285_714,
+                    granule_rows: 8_192,
+                    columns: Vec::new(),
+                })
+            })
+            .await
+            .expect("wide file within prepared_indexes_bytes must not error");
+        assert!(
+            matches!(outcome, super::CacheAdmissionOutcome::Cached(_)),
+            "32 MiB prepared index must be admitted into 64 MiB prepared_indexes namespace"
+        );
+        assert_eq!(built.load(Ordering::SeqCst), 1);
+
+        // 65 MiB estimate exceeds `prepared_indexes_bytes` (64 MiB): must
+        // return `Refused` without invoking `build`.
+        let oversized_key = PreparedIndexKey {
+            tenant_id: t,
+            object: ObjectIdentity::from_path("warehouse/hits/oversized.vortex", None),
+        };
+        let built_refused = Arc::clone(&built);
+        let refused = cache
+            .try_get_or_insert_prepared_index_async(oversized_key, 65 << 20, None, || async move {
+                built_refused.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, ()>(PreparedFileIndex {
+                    row_count: 1,
+                    granule_rows: 8_192,
+                    columns: Vec::new(),
+                })
+            })
+            .await
+            .expect("refusal must return Ok(Refused)");
+        assert!(
+            matches!(refused, super::CacheAdmissionOutcome::Refused),
+            "entry exceeding prepared_indexes_bytes must be refused"
+        );
+        assert_eq!(
+            built.load(Ordering::SeqCst),
+            1,
+            "refused prepared index must never invoke build"
+        );
+        assert!(cache.stats()[1].refusals >= 1);
     }
 }

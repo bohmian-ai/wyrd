@@ -22,6 +22,8 @@ mod pg_durable_verifier_work;
 /// Experiment tracking reads and recording over real Postgres and Bifrost.
 #[cfg(feature = "test-support")]
 mod pg_experiment_tracking;
+/// Experiment workspace end-to-end UI journey over real Postgres, Bifrost, and storage.
+mod pg_experiment_ui_e2e;
 // Inspects recovered WAL state through `replay_wal_directory`, which exists only
 // under `vala-bifrost-redux/test-support`; this crate's `test-support` feature
 // forwards it.

@@ -1,0 +1,813 @@
+//! Experiment workspace end-to-end UI journey host.
+//!
+//! Starts a real bound [`WyrdTestServer`] backed by real Postgres, Bifrost, and
+//! object storage, seeds two isolated workspaces (`exp-alpha` and `exp-beta`)
+//! through the real public Rust SDK ([`Cards`], [`Experiments`], [`WyrdClient`]),
+//! flushes Bifrost so analytical reads are complete, and launches the Vitest /
+//! Playwright real-browser journey `app/lib/experiment.integration.test.ts` with
+//! `WYRD_UI_INTEGRATION=1`.
+//!
+//! Ignored by default so fast lanes without a built UI skip it visibly; run
+//! with `WYRD_UI_INTEGRATION=1` and `--ignored` against a built UI.
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::{ArrayRef, Float64Array, StringArray};
+use arrow::record_batch::RecordBatch;
+use base64::Engine as _;
+use secrecy::{ExposeSecret as _, SecretString};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wyrd_client::WyrdClient;
+use wyrd_client::cards::{CardRef, Cards};
+use wyrd_client::config::ClientConfig;
+use wyrd_client::experiments::{
+    EndRunRequest, ExperimentSelector, ExperimentSource, Experiments, Metric, Parameter,
+    RecordRunRequest, RunId, RunRecord, RunStatus, StartRun, StartRunRequest,
+};
+use wyrd_client::transport::{GrpcConfig, HttpConfig};
+use wyrd_spec::ids::DataTenantId;
+use wyrd_spec::metadata::Labels;
+use wyrd_testing::{WyrdTestServer, WyrdTestServerBuilder};
+
+/// How long a read may wait for an accepted Run recording to become complete.
+const VISIBLE: Duration = Duration::from_secs(60);
+
+/// Number of filler Runs seeded to ensure total Runs exceed a 50-row page.
+const FILLER_RUNS: usize = 50;
+
+/// Number of files uploaded in the batch directory to exceed a 50-file page.
+const BATCH_FILE_COUNT: usize = 60;
+
+/// Minimal valid 1x1 PNG pixel (base64).
+const PIXEL_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// Minimal valid 2x1 PNG image (hex) used as a second distinct plot.
+const SECOND_PLOT_PNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000020000000108020000007b40e8dd0000000f49444154789c63e43a21c7c0c0000004aa00f2c8dcfebd0000000049454e44ae426082";
+
+/// Minimal valid single-page PDF document for PDF preview and download tests.
+const SAMPLE_PDF: &[u8] = b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj\n3 0 obj<</Type/Page/MediaBox[0 0 200 200]/Parent 2 0 R/Resources<<>>>>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000052 00000 n \n0000000101 00000 n \ntrailer<</Size 4/Root 1 0 R>>\nstartxref\n178\n%%EOF\n";
+
+/// HTML artifact containing an inline `<script>` probe to verify sandbox isolation.
+const SANDBOX_HTML: &str = "<!doctype html>\n<html><head><title>Sandbox</title></head><body><h1>Sandbox Probe</h1><p>Isolated HTML content</p><script>window.__wyrdXssExecuted = true; document.title = 'PWNED';</script></body></html>\n";
+
+/// Plain text artifact content for preview and raw download verification.
+const README_TEXT: &str = "Experiment trial-alpha notes\nLine 2: verified real storage bytes\n";
+
+/// Unsupported binary bytes for limitation display and byte-exact download.
+const UNSUPPORTED_BINARY: &[u8] = &[0x00, 0x9f, 0x92, 0x96, 0xde, 0xad, 0xbe, 0xef];
+
+/// An unused loopback port.
+///
+/// # Panics
+/// Panics when no loopback port can be bound.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("loopback port binds")
+        .local_addr()
+        .expect("bound port has an address")
+        .port()
+}
+
+/// The React UI package directory.
+fn ui_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("wyrd-ui")
+}
+
+/// Build an authenticated public [`WyrdClient`] pointed at `server`'s HTTP and
+/// gRPC listeners using `api_key`.
+///
+/// # Panics
+/// Panics when the server URLs are unavailable or client configuration fails.
+fn sdk_client(server: &WyrdTestServer, api_key: &SecretString) -> WyrdClient {
+    WyrdClient::with_config(ClientConfig {
+        grpc: GrpcConfig {
+            endpoint: server.grpc_url().expect("bound server has gRPC URL"),
+            ..GrpcConfig::default()
+        },
+        http: HttpConfig {
+            base_url: server
+                .base_url()
+                .expect("bound server has HTTP URL")
+                .to_owned(),
+            ..HttpConfig::default()
+        },
+        credential: Some(api_key.clone()),
+        ..ClientConfig::default()
+    })
+    .expect("SDK client builds")
+}
+
+/// Exchange an API key for a short-lived bearer access token against `server`.
+///
+/// # Panics
+/// Panics when the token exchange request fails or returns no access token.
+async fn access_token(server: &str, api_key: &str) -> String {
+    let reply = reqwest::Client::new()
+        .post(format!("{server}/v1/auth/token"))
+        .header("x-wyrd-api-key", api_key)
+        .send()
+        .await
+        .expect("token exchange sends");
+    assert!(
+        reply.status().is_success(),
+        "token exchange failed: {}",
+        reply.status()
+    );
+    let body: Value = reply.json().await.expect("token body decodes");
+    body["access_token"]
+        .as_str()
+        .expect("access_token present")
+        .to_owned()
+}
+
+/// Declare one Card from `yaml` through the public [`Cards`] SDK handle.
+///
+/// # Panics
+/// Panics when writing the temporary file or declaring the Card fails.
+async fn declare_card(cards: &Cards, filename: &str, yaml: &str) -> CardRef {
+    let dir = tempfile::tempdir().expect("tempdir creates");
+    let path = dir.path().join(filename);
+    std::fs::write(&path, yaml).expect("card yaml writes");
+    cards
+        .declare_from_path(&path)
+        .await
+        .unwrap_or_else(|error| panic!("card {filename} declares: {error}"))
+        .root
+}
+
+/// Poll `experiments.get_run` until `run_id` is readable as finished.
+///
+/// # Panics
+/// Panics when the Run does not become visible as finished within [`VISIBLE`].
+async fn wait_complete(experiments: &Experiments, run_id: &RunId) -> RunRecord {
+    let deadline = tokio::time::Instant::now() + VISIBLE;
+    loop {
+        let record = experiments.get_run(run_id).await;
+        if let Ok(record) = &record
+            && record.summary.status == RunStatus::Finished
+        {
+            return record.clone();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Run {run_id} never read finished: {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Build a predictions [`RecordBatch`] with `rows` rows (`row-0000` onward).
+///
+/// # Panics
+/// Panics when constructing the Arrow record batch fails.
+fn predictions_batch(prefix: &str, rows: usize) -> RecordBatch {
+    let labels: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..rows).map(|index| format!("{prefix}-{index:04}")),
+    ));
+    let scores: ArrayRef =
+        Arc::new(Float64Array::from_iter_values((0..rows).map(|index| {
+            0.5 + 0.05 * f64::from(u32::try_from(index).unwrap_or(0))
+        })));
+    RecordBatch::try_from_iter([("label", labels), ("score", scores)])
+        .expect("predictions batch builds")
+}
+
+/// Serialize a [`CardRef`] into a compact JSON fixture object.
+fn card_json(card: &CardRef) -> Value {
+    json!({
+        "kind": card.kind,
+        "name": card.name.as_str(),
+        "version": card.version.to_string(),
+        "uid": card.uid.as_ref().map(ToString::to_string),
+    })
+}
+
+/// Execute one direct verification of `verifier_uid` against `subject_uid`.
+///
+/// # Panics
+/// Panics when the verification execution request is refused.
+async fn execute_verification(
+    server: &str,
+    token: &str,
+    verifier_uid: &str,
+    subject_uid: &str,
+    answer: i64,
+) {
+    let reply = reqwest::Client::new()
+        .post(format!("{server}/v1/verification/execute"))
+        .bearer_auth(token)
+        .json(&json!({
+            "verifier_card_uid": verifier_uid,
+            "card_uid": subject_uid,
+            "inputs": { "answer": { "kind": "json", "value": answer } },
+        }))
+        .send()
+        .await
+        .expect("verification execute sends");
+    assert!(
+        reply.status().is_success(),
+        "verification execute failed ({}): {}",
+        reply.status(),
+        reply.text().await.unwrap_or_default()
+    );
+}
+
+/// Seed a fast finished Run with one metric value through the wire SDK methods.
+///
+/// # Panics
+/// Panics when starting, recording, or ending the Run fails.
+async fn seed_fast_run(
+    experiments: &Experiments,
+    experiment: &CardRef,
+    run_name: &str,
+    val_auc: f64,
+    max_depth: i64,
+) -> RunId {
+    let started = experiments
+        .start(&StartRunRequest {
+            idempotency_key: Uuid::now_v7(),
+            experiment: ExperimentSelector::Exact(experiment.clone()),
+            run_name: Some(run_name.to_owned()),
+            description: Some(format!("Seeded pagination trial {run_name}")),
+            labels: Labels::new(),
+            parent_run_id: None,
+            source: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("fast run {run_name} starts: {error}"));
+    let run_id = started.run_id;
+    experiments
+        .record(
+            &run_id,
+            &RecordRunRequest {
+                idempotency_key: Uuid::now_v7(),
+                metrics: vec![
+                    Metric::new("val_auc", val_auc)
+                        .and_then(|metric| metric.with_step(1))
+                        .expect("valid metric"),
+                ],
+                parameters: vec![Parameter::new("max_depth", max_depth).expect("valid param")],
+                labels: Labels::new(),
+                description: wyrd_spec::experiment::DescriptionChange::Keep,
+                cards: Vec::new(),
+                artifacts: Vec::new(),
+                hardware: None,
+                hardware_measurements: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("fast run {run_name} records: {error}"));
+    experiments
+        .end(
+            &run_id,
+            &EndRunRequest {
+                idempotency_key: Uuid::now_v7(),
+                status: RunStatus::Finished,
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("fast run {run_name} ends: {error}"));
+    run_id
+}
+
+/// Seed Tenant A (`exp-alpha`) with a full Experiment, registered Cards,
+/// Verifier judgments, two primary trials, multipage Runs with tied sort values
+/// and a search match beyond page 1, multipage files, native Bifrost tables
+/// (populated and empty), an active running trial, and an unauthorized scoped
+/// principal.
+///
+/// # Panics
+/// Panics when any SDK or HTTP seeding step fails.
+async fn seed_tenant_a(srv: &WyrdTestServer, server_url: &str) -> (DataTenantId, Value) {
+    let tenant = srv.seed_tenant("exp-alpha").await.expect("tenant A seeds");
+    let admin_key = srv
+        .bootstrap_service_in_tenant(tenant, "exp-alpha-admin", &["admin"])
+        .await
+        .expect("tenant A admin bootstraps")
+        .api_key()
+        .expect("admin has API key")
+        .clone();
+    let denied_key = srv
+        .bootstrap_service_in_tenant(tenant, "exp-alpha-denied", &[])
+        .await
+        .expect("tenant A bare principal bootstraps")
+        .api_key()
+        .expect("bare principal has API key")
+        .clone();
+
+    let client = sdk_client(srv, &admin_key);
+    let cards = Cards::connect_with(&client).await.expect("cards connect");
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("experiments connect");
+
+    let experiment_ref = declare_card(
+        &cards,
+        "experiment.yaml",
+        "apiVersion: wyrd/v1\nkind: Experiment\nmetadata:\n  name: churn-forecast\n  version: \"1.0.0\"\n  description: \"Real SDK seeded experiment for UI E2E verification\"\nspec:\n  default_parameters:\n    learning_rate:\n      type: float\n      value: 0.025\n",
+    )
+    .await;
+    let repo_ref = declare_card(
+        &cards,
+        "repository.yaml",
+        "apiVersion: wyrd/v1\nkind: Repository\nmetadata:\n  name: ml-training\n  version: \"1.0.0\"\nspec:\n  repository_id: \"acme/ml-training\"\n",
+    )
+    .await;
+    let data_ref = declare_card(
+        &cards,
+        "data.yaml",
+        "apiVersion: wyrd/v1\nkind: Data\nmetadata:\n  name: churn-dataset\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Parquet\n    meta:\n      compression: Snappy\n  schema:\n    columns:\n      - name: tenure_months\n        dtype: int32\n",
+    )
+    .await;
+    let model_v1_ref = declare_card(
+        &cards,
+        "model-v1.yaml",
+        "apiVersion: wyrd/v1\nkind: Model\nmetadata:\n  name: churn-model\n  version: \"1.0.0\"\nspec:\n  interface:\n    kind: Custom\n    meta:\n      framework_version: \"0.1.0\"\n      loader_module: fixture\n      loader_class: ChurnModel\n      extra: {}\n  task_type: Other\n  signature:\n    inputs:\n      - name: f0\n        dtype: float64\n    outputs:\n      - name: score\n        dtype: float64\n  card_refs: []\n",
+    )
+    .await;
+    let model_v2_ref = declare_card(
+        &cards,
+        "model-v2.yaml",
+        "apiVersion: wyrd/v1\nkind: Model\nmetadata:\n  name: churn-model\n  version: \"2.0.0\"\nspec:\n  interface:\n    kind: Custom\n    meta:\n      framework_version: \"0.2.0\"\n      loader_module: fixture\n      loader_class: ChurnModelV2\n      extra: {}\n  task_type: Other\n  signature:\n    inputs:\n      - name: f0\n        dtype: float64\n    outputs:\n      - name: score\n        dtype: float64\n  card_refs: []\n",
+    )
+    .await;
+    let verifier_ref = declare_card(
+        &cards,
+        "verifier.yaml",
+        "apiVersion: wyrd/v1\nkind: Verifier\nmetadata:\n  name: accuracy-gate\n  version: \"1.0.0\"\nspec:\n  inputs:\n    answer:\n      type: json\n  requirements:\n    - id: meets-threshold\n      statement: \"Model meets accuracy threshold\"\n      check:\n        kind: assert\n        path: inputs.answer\n        operator: equals\n        expected: 1\n",
+    )
+    .await;
+
+    // Record exact Model-version verification judgments (PASS for v1, FAIL for v2).
+    let token = access_token(server_url, admin_key.expose_secret()).await;
+    let verifier_uid = verifier_ref.uid.as_ref().expect("verifier uid").to_string();
+    let model_v1_uid = model_v1_ref.uid.as_ref().expect("model v1 uid").to_string();
+    let model_v2_uid = model_v2_ref.uid.as_ref().expect("model v2 uid").to_string();
+    execute_verification(server_url, &token, &verifier_uid, &model_v1_uid, 1).await;
+    execute_verification(server_url, &token, &verifier_uid, &model_v2_uid, 2).await;
+
+    // Seed the search/filter match beyond page 1 FIRST so newest-first ordering places it on page 2.
+    let needle_id = seed_fast_run(
+        &experiments,
+        &experiment_ref,
+        "needle-beyond-page-one",
+        0.77,
+        6,
+    )
+    .await;
+
+    // Seed two runs with tied val_auc sort values plus filler runs to exceed page 1 (50 rows).
+    let tie_a_id = seed_fast_run(&experiments, &experiment_ref, "tie-run-a", 0.88, 5).await;
+    let tie_b_id = seed_fast_run(&experiments, &experiment_ref, "tie-run-b", 0.88, 5).await;
+    for index in 0..FILLER_RUNS {
+        let name = format!("filler-{index:03}");
+        let score = 0.50 + 0.004 * f64::from(u32::try_from(index).unwrap_or(0));
+        seed_fast_run(&experiments, &experiment_ref, &name, score, 3).await;
+    }
+
+    // Primary Trial 2 (trial-beta): comparison trial with distinct params/metrics and hardware disabled.
+    let beta = experiments
+        .start_run(
+            StartRun::exact(experiment_ref.clone())
+                .run_name("trial-beta")
+                .description("Comparison trial without hardware sampling")
+                .label("stage", "baseline")
+                .source(ExperimentSource {
+                    repository: Some(repo_ref.clone()),
+                    commit: Some("b2c3d4e5f60002".to_owned()),
+                    uri: Some("https://ci.example.test/jobs/102".to_owned()),
+                    dirty: Some(true),
+                })
+                .record_hardware(false)
+                .build()
+                .expect("trial-beta start valid"),
+        )
+        .await
+        .expect("trial-beta starts");
+    let beta_id = beta.run_id().clone();
+    beta.log_parameters(&[
+        Parameter::new("learning_rate", 0.05_f64).expect("float param"),
+        Parameter::new("max_depth", 4_i64).expect("int param"),
+        Parameter::new("optimizer", "sgd").expect("string param"),
+        Parameter::new("early_stopping", false).expect("bool param"),
+        Parameter::new("schedule", json!({"warmup": 0, "decay": "step"})).expect("json param"),
+    ])
+    .expect("trial-beta params queue");
+    for (step, auc, loss) in [
+        (1, 0.68, 0.70),
+        (2, 0.74, 0.58),
+        (3, 0.79, 0.49),
+        (4, 0.83, 0.44),
+    ] {
+        beta.log_metric(
+            Metric::new("val_auc", auc)
+                .and_then(|metric| metric.with_step(step))
+                .expect("valid auc"),
+        )
+        .expect("beta auc queues");
+        beta.log_metric(
+            Metric::new("val_loss", loss)
+                .and_then(|metric| metric.with_step(step))
+                .expect("valid loss"),
+        )
+        .expect("beta loss queues");
+    }
+    beta.log_data(data_ref.clone())
+        .await
+        .expect("beta logs data card");
+    beta.log_card(model_v2_ref.clone())
+        .await
+        .expect("beta logs model v2");
+    beta.end(RunStatus::Finished)
+        .await
+        .expect("trial-beta ends");
+
+    // Primary Trial 1 (trial-alpha): full typed params, multi-step metrics, hardware enabled,
+    // registered Cards, all viewer file types + multipage batch directory, populated + empty native tables.
+    let alpha = experiments
+        .start_run(
+            StartRun::exact(experiment_ref.clone())
+                .run_name("trial-alpha")
+                .description("Primary trial with full artifacts, tables, and hardware")
+                .label("stage", "candidate")
+                .source(ExperimentSource {
+                    repository: Some(repo_ref.clone()),
+                    commit: Some("a1b2c3d4e5f60001".to_owned()),
+                    uri: Some("https://ci.example.test/jobs/101".to_owned()),
+                    dirty: Some(false),
+                })
+                .record_hardware(true)
+                .build()
+                .expect("trial-alpha start valid"),
+        )
+        .await
+        .expect("trial-alpha starts");
+    let alpha_id = alpha.run_id().clone();
+    alpha
+        .log_parameters(&[
+            Parameter::new("learning_rate", 0.025_f64).expect("float param"),
+            Parameter::new("max_depth", 8_i64).expect("int param"),
+            Parameter::new("optimizer", "adamw").expect("string param"),
+            Parameter::new("early_stopping", true).expect("bool param"),
+            Parameter::new("schedule", json!({"warmup": 10, "decay": "cosine"}))
+                .expect("json param"),
+        ])
+        .expect("trial-alpha params queue");
+    for (step, auc, loss) in [
+        (1, 0.72, 0.61),
+        (2, 0.79, 0.48),
+        (3, 0.85, 0.39),
+        (4, 0.89, 0.31),
+        (5, 0.92, 0.27),
+    ] {
+        alpha
+            .log_metric(
+                Metric::new("val_auc", auc)
+                    .and_then(|metric| metric.with_step(step))
+                    .expect("valid auc"),
+            )
+            .expect("alpha auc queues");
+        alpha
+            .log_metric(
+                Metric::new("val_loss", loss)
+                    .and_then(|metric| metric.with_step(step))
+                    .expect("valid loss"),
+            )
+            .expect("alpha loss queues");
+    }
+    alpha
+        .log_data(data_ref.clone())
+        .await
+        .expect("alpha logs data card");
+    alpha
+        .log_card(model_v1_ref.clone())
+        .await
+        .expect("alpha logs model v1");
+
+    // Upload real files across every supported viewer + sandboxed HTML + unsupported binary + multipage dir.
+    let pixel_png = base64::engine::general_purpose::STANDARD
+        .decode(PIXEL_PNG_B64)
+        .expect("pixel png decodes");
+    let second_png = hex::decode(SECOND_PLOT_PNG_HEX).expect("second png decodes");
+    alpha
+        .log_plot(&pixel_png, "plots/roc-curve.png")
+        .await
+        .expect("roc plot uploads");
+    alpha
+        .log_plot(&second_png, "plots/loss-curve.png")
+        .await
+        .expect("loss plot uploads");
+    alpha
+        .log_text(README_TEXT, "notes/readme.txt")
+        .await
+        .expect("readme uploads");
+    alpha
+        .log_json(
+            &json!({"model": "churn-model", "version": "1.0.0", "layers": [64, 32, 1]}),
+            "config/hparams.json",
+        )
+        .await
+        .expect("hparams json uploads");
+
+    let staging = tempfile::tempdir().expect("staging dir creates");
+    let pdf_path = staging.path().join("summary.pdf");
+    std::fs::write(&pdf_path, SAMPLE_PDF).expect("pdf writes");
+    alpha
+        .log_artifact(pdf_path.as_path(), Some("reports/summary.pdf"))
+        .await
+        .expect("pdf uploads");
+
+    let csv_path = staging.path().join("metrics.csv");
+    let mut csv_bytes = b"step,val_auc,val_loss\n".to_vec();
+    for step in 1..=12 {
+        csv_bytes.extend_from_slice(
+            format!(
+                "{step},{:.3},{:.3}\n",
+                0.70 + 0.015 * f64::from(step),
+                0.65 - 0.03 * f64::from(step)
+            )
+            .as_bytes(),
+        );
+    }
+    std::fs::write(&csv_path, &csv_bytes).expect("csv writes");
+    alpha
+        .log_artifact(csv_path.as_path(), Some("tables/metrics.csv"))
+        .await
+        .expect("csv uploads");
+
+    let html_path = staging.path().join("sandbox.html");
+    std::fs::write(&html_path, SANDBOX_HTML).expect("html writes");
+    alpha
+        .log_artifact(html_path.as_path(), Some("reports/sandbox.html"))
+        .await
+        .expect("html uploads");
+
+    let bin_path = staging.path().join("model.bin");
+    std::fs::write(&bin_path, UNSUPPORTED_BINARY).expect("binary writes");
+    alpha
+        .log_artifact(bin_path.as_path(), Some("weights/model.bin"))
+        .await
+        .expect("binary uploads");
+
+    // Multipage directory of 60 files so artifact listing genuinely spans multiple pages.
+    let batch_dir = staging.path().join("batch");
+    std::fs::create_dir_all(&batch_dir).expect("batch dir creates");
+    for index in 1..=BATCH_FILE_COUNT {
+        std::fs::write(
+            batch_dir.join(format!("item-{index:03}.txt")),
+            format!("batch item {index:03}\n"),
+        )
+        .expect("batch file writes");
+    }
+    alpha
+        .log_artifact(batch_dir.as_path(), Some("batch"))
+        .await
+        .expect("batch directory uploads");
+
+    // Native Bifrost output tables: one populated and one empty.
+    let populated_output = alpha
+        .log_table("predictions", &predictions_batch("alpha", 6), None)
+        .await
+        .expect("populated native table logs");
+    let empty_output = alpha
+        .log_table("empty_audit", &predictions_batch("empty", 0), None)
+        .await
+        .expect("empty native table logs");
+
+    // Allow the hardware sampler's initial tick to fire before ending with its final sample.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    alpha
+        .end(RunStatus::Finished)
+        .await
+        .expect("trial-alpha ends");
+
+    // Active (running) Run that stays open so the Playwright test can push a live metric update.
+    let live_started = experiments
+        .start(&StartRunRequest {
+            idempotency_key: Uuid::now_v7(),
+            experiment: ExperimentSelector::Exact(experiment_ref.clone()),
+            run_name: Some("trial-live".to_owned()),
+            description: Some("Active running trial for live refresh verification".to_owned()),
+            labels: Labels::new(),
+            parent_run_id: None,
+            source: None,
+        })
+        .await
+        .expect("trial-live starts");
+    let live_id = live_started.run_id;
+    experiments
+        .record(
+            &live_id,
+            &RecordRunRequest {
+                idempotency_key: Uuid::now_v7(),
+                metrics: vec![
+                    Metric::new("val_auc", 0.75)
+                        .and_then(|metric| metric.with_step(1))
+                        .expect("valid step 1"),
+                    Metric::new("val_auc", 0.80)
+                        .and_then(|metric| metric.with_step(2))
+                        .expect("valid step 2"),
+                ],
+                parameters: vec![Parameter::new("learning_rate", 0.01_f64).expect("valid param")],
+                labels: Labels::new(),
+                description: wyrd_spec::experiment::DescriptionChange::Keep,
+                cards: Vec::new(),
+                artifacts: Vec::new(),
+                hardware: None,
+                hardware_measurements: Vec::new(),
+            },
+        )
+        .await
+        .expect("trial-live records initial metrics");
+
+    wait_complete(&experiments, &alpha_id).await;
+    wait_complete(&experiments, &beta_id).await;
+    wait_complete(&experiments, &needle_id).await;
+
+    let total_runs = FILLER_RUNS + 6;
+    let fixture = json!({
+        "key": "exp-alpha",
+        "adminKey": admin_key.expose_secret(),
+        "deniedKey": denied_key.expose_secret(),
+        "experiment": card_json(&experiment_ref),
+        "repository": card_json(&repo_ref),
+        "data": card_json(&data_ref),
+        "modelV1": card_json(&model_v1_ref),
+        "modelV2": card_json(&model_v2_ref),
+        "verifier": card_json(&verifier_ref),
+        "trialAlpha": {
+            "runId": alpha_id.to_string(),
+            "runName": "trial-alpha",
+            "commit": "a1b2c3d4e5f60001",
+            "populatedTable": populated_output.table_name,
+            "emptyTable": empty_output.table_name,
+            "files": {
+                "plotPng": "plots/roc-curve.png",
+                "plotSecondPng": "plots/loss-curve.png",
+                "pdf": "reports/summary.pdf",
+                "csv": "tables/metrics.csv",
+                "json": "config/hparams.json",
+                "text": "notes/readme.txt",
+                "html": "reports/sandbox.html",
+                "binary": "weights/model.bin",
+                "textContent": README_TEXT,
+                "binaryHex": hex::encode(UNSUPPORTED_BINARY),
+                "batchCount": BATCH_FILE_COUNT,
+            },
+        },
+        "trialBeta": {
+            "runId": beta_id.to_string(),
+            "runName": "trial-beta",
+            "commit": "b2c3d4e5f60002",
+        },
+        "trialLive": {
+            "runId": live_id.to_string(),
+            "runName": "trial-live",
+        },
+        "tiedRuns": [
+            { "runId": tie_a_id.to_string(), "runName": "tie-run-a", "valAuc": 0.88 },
+            { "runId": tie_b_id.to_string(), "runName": "tie-run-b", "valAuc": 0.88 },
+        ],
+        "needleRun": {
+            "runId": needle_id.to_string(),
+            "runName": "needle-beyond-page-one",
+        },
+        "totalRuns": total_runs,
+    });
+    (tenant, fixture)
+}
+
+/// Seed Tenant B (`exp-beta`) with its own Experiment, Run, file, and native
+/// Bifrost output table for strict cross-tenant isolation verification.
+///
+/// # Panics
+/// Panics when any SDK seeding step fails.
+async fn seed_tenant_b(srv: &WyrdTestServer) -> (DataTenantId, Value) {
+    let tenant = srv.seed_tenant("exp-beta").await.expect("tenant B seeds");
+    let admin_key = srv
+        .bootstrap_service_in_tenant(tenant, "exp-beta-admin", &["admin"])
+        .await
+        .expect("tenant B admin bootstraps")
+        .api_key()
+        .expect("tenant B admin has API key")
+        .clone();
+
+    let client = sdk_client(srv, &admin_key);
+    let cards = Cards::connect_with(&client).await.expect("cards connect");
+    let experiments = Experiments::connect_with(&client)
+        .await
+        .expect("experiments connect");
+
+    let experiment_ref = declare_card(
+        &cards,
+        "beta-experiment.yaml",
+        "apiVersion: wyrd/v1\nkind: Experiment\nmetadata:\n  name: secret-beta-exp\n  version: \"1.0.0\"\nspec:\n  default_parameters: {}\n",
+    )
+    .await;
+
+    let run = experiments
+        .start_run(
+            StartRun::exact(experiment_ref.clone())
+                .run_name("beta-secret-run")
+                .description("Tenant B isolated trial")
+                .build()
+                .expect("beta run start valid"),
+        )
+        .await
+        .expect("beta run starts");
+    let run_id = run.run_id().clone();
+    run.log_parameter(Parameter::new("secret_param", "tenant-b-only").expect("valid param"))
+        .expect("beta param queues");
+    run.log_metric(
+        Metric::new("val_auc", 0.99)
+            .and_then(|metric| metric.with_step(1))
+            .expect("valid metric"),
+    )
+    .expect("beta metric queues");
+    run.log_text("TENANT_B_CONFIDENTIAL_BYTES\n", "secrets/beta-note.txt")
+        .await
+        .expect("beta text uploads");
+    let beta_table = run
+        .log_table(
+            "beta_predictions",
+            &predictions_batch("beta-secret", 3),
+            None,
+        )
+        .await
+        .expect("beta table logs");
+    run.end(RunStatus::Finished).await.expect("beta run ends");
+    wait_complete(&experiments, &run_id).await;
+
+    let fixture = json!({
+        "key": "exp-beta",
+        "adminKey": admin_key.expose_secret(),
+        "experiment": card_json(&experiment_ref),
+        "runId": run_id.to_string(),
+        "runName": "beta-secret-run",
+        "filePath": "secrets/beta-note.txt",
+        "tableName": beta_table.table_name,
+    });
+    (tenant, fixture)
+}
+
+/// The Experiment workspace UI journey: boots a real bound [`WyrdTestServer`]
+/// with Postgres, Bifrost, and storage, seeds two tenants through the real
+/// public Rust SDK, and drives `app/lib/experiment.integration.test.ts` in
+/// real Chromium through the production BFF and a recording proxy.
+///
+/// # Panics
+/// Panics when server setup, SDK seeding, or the Playwright journey fails.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a built UI; run with WYRD_UI_INTEGRATION=1"]
+async fn experiment_ui_journey() {
+    let host = format!("localhost:{}", free_port());
+    let origin = format!("http://{host}");
+    let srv = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+
+    let (_tenant_a, fixture_a) = seed_tenant_a(&srv, &server).await;
+    let (_tenant_b, fixture_b) = seed_tenant_b(&srv).await;
+    srv.flush_bifrost().await.expect("seeded records flush");
+
+    let fixture = json!({
+        "origin": origin,
+        "server": server,
+        "tenantA": fixture_a,
+        "tenantB": fixture_b,
+    });
+
+    let mut vitest = Command::new("pnpm");
+    vitest
+        .current_dir(ui_dir())
+        .args([
+            "exec",
+            "vitest",
+            "run",
+            "app/lib/experiment.integration.test.ts",
+        ])
+        .env("WYRD_UI_INTEGRATION", "1")
+        .env("WYRD_UI_EXPERIMENT", fixture.to_string());
+    if let Some(filter) = std::env::var("WYRD_UI_EXPERIMENT_FILTER")
+        .ok()
+        .filter(|value| !value.is_empty())
+    {
+        vitest.args(["-t", &filter]);
+    }
+    let status = tokio::task::spawn_blocking(move || vitest.status())
+        .await
+        .expect("vitest task joins")
+        .expect("vitest runs");
+    srv.shutdown().await.expect("server shuts down");
+    assert!(
+        status.success(),
+        "the experiment UI journey failed: {status}"
+    );
+}

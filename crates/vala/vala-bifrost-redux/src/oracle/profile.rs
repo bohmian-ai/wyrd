@@ -51,8 +51,8 @@ static TEST_WORK_DIAGNOSTICS_GUARDS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(any(test, feature = "test-support"))]
-static TEST_WORK_DIAGNOSTICS_LOCK: LazyLock<Arc<tokio::sync::RwLock<()>>> =
-    LazyLock::new(|| Arc::new(tokio::sync::RwLock::new(())));
+static TEST_WORK_DIAGNOSTICS_LOCK: LazyLock<tokio::sync::RwLock<()>> =
+    LazyLock::new(|| tokio::sync::RwLock::new(()));
 
 /// Scoped RAII guard that opts in-process tests into REQ-011 query work
 /// diagnostics while coordinating with default-off tests via a reader/writer
@@ -63,7 +63,7 @@ static TEST_WORK_DIAGNOSTICS_LOCK: LazyLock<Arc<tokio::sync::RwLock<()>>> =
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct ScopedWorkDiagnosticsGuard {
-    _read_lock: tokio::sync::OwnedRwLockReadGuard<()>,
+    _read_lock: tokio::sync::RwLockReadGuard<'static, ()>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -79,14 +79,14 @@ impl Drop for ScopedWorkDiagnosticsGuard {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct ScopedWorkDiagnosticsOffGuard {
-    _write_lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+    _write_lock: tokio::sync::RwLockWriteGuard<'static, ()>,
 }
 
 /// Enables REQ-011 query work diagnostics for the lifetime of the returned
 /// [`ScopedWorkDiagnosticsGuard`] in scoped async tests.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
-    let read_lock = Arc::clone(&TEST_WORK_DIAGNOSTICS_LOCK).read_owned().await;
+    let read_lock = TEST_WORK_DIAGNOSTICS_LOCK.read().await;
     TEST_WORK_DIAGNOSTICS_GUARDS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     ScopedWorkDiagnosticsGuard {
         _read_lock: read_lock,
@@ -98,7 +98,7 @@ pub async fn enable_work_diagnostics_for_test() -> ScopedWorkDiagnosticsGuard {
 #[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn lock_work_diagnostics_off_for_test() -> ScopedWorkDiagnosticsOffGuard {
-    let write_lock = Arc::clone(&TEST_WORK_DIAGNOSTICS_LOCK).blocking_write_owned();
+    let write_lock = TEST_WORK_DIAGNOSTICS_LOCK.blocking_write();
     ScopedWorkDiagnosticsOffGuard {
         _write_lock: write_lock,
     }

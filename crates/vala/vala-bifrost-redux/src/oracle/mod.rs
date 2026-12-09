@@ -62,6 +62,8 @@ pub mod analytical_transport;
 pub(crate) mod bindings;
 pub mod codec;
 pub mod dispatcher;
+#[cfg(test)]
+mod distinct_riders_tests;
 pub(crate) mod exec;
 pub(crate) mod fused;
 

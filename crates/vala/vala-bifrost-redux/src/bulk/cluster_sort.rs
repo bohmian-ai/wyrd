@@ -26,7 +26,6 @@
 //!    directly into core-scaled concurrent Vortex file sealers.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Write as _};
 #[cfg(test)]
@@ -41,7 +40,8 @@ use std::time::Instant;
 use crate::catalog::{LayoutSortKey, NullOrder, SortDirection};
 use arrow::array::{ArrayData, RecordBatch};
 use arrow::compute::{
-    SortColumn, SortOptions, concat_batches, lexsort_to_indices, take_record_batch,
+    SortColumn, SortOptions, concat_batches, interleave_record_batch, lexsort_to_indices,
+    take_record_batch,
 };
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::ipc::CompressionType;
@@ -52,7 +52,7 @@ use datafusion::execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservat
 
 use super::BulkIngestError;
 use super::ipc::{
-    ReservedBatch, batch_buffer_bytes, batch_slice_buffer_bytes, batches_backing_bytes,
+    ReservedBatch, batch_buffer_bytes, batch_slice_buffer_bytes,
     govern_batch_with_size_from_workspace, reserve_pool_bytes,
 };
 #[cfg(test)]
@@ -124,9 +124,10 @@ pub(crate) const SPILL_BLOCK_ROWS: usize = 8_192;
 /// aligned `8,192`-row granules = 1 Vortex segment).
 const MERGE_EMIT_ROWS: usize = 65_536;
 
-/// Target rows per concurrent disjoint Vortex file sealer (`~15M` rows yields
-/// ~`0.95 GiB` per file on 100M ClickBench across 6–7 concurrent sealers).
-const TARGET_ROWS_PER_SHARD: u64 = 15_000_000;
+/// Minimum rows per concurrent disjoint Vortex file sealer (`4M` rows yields
+/// 8 shards on 16/32 and 16 shards on 32/64 for 100M-row loads without
+/// small-file explosion on small loads).
+const MIN_ROWS_PER_SHARD: u64 = 4_000_000;
 
 /// Conservative retained memory budget (`512 KiB`) for the reusable
 /// `LZ4_FRAME` `FrameEncoder` (`BlockSize::Max256KB` hash table + input/output
@@ -931,7 +932,7 @@ impl ResidencyPlan {
             .saturating_add(per_worker_emit_bytes);
         let budget_capped_workers = (memory_budget_bytes / min_bytes_per_worker.max(1)).max(1);
 
-        let desired_by_rows = usize::try_from(total_rows.div_ceil(TARGET_ROWS_PER_SHARD))
+        let desired_by_rows = usize::try_from(total_rows / MIN_ROWS_PER_SHARD)
             .unwrap_or(max_shards)
             .max(1);
         let shard_count = desired_by_rows
@@ -1294,6 +1295,24 @@ impl PartitionSortBuffer {
     /// cancellation, or [`BulkIngestError::Internal`] on sort or spill failure.
     pub(crate) fn push(&mut self, reserved: ReservedBatch) -> Result<(), BulkIngestError> {
         self.collect_finished_spills()?;
+        if reserved.batch.num_rows() == 0 {
+            return Ok(());
+        }
+        // Once the active window has any inversion, skip per-batch order
+        // inspection and synchronous sorting on the single writer thread; the
+        // background spill worker (or `into_finish_plan` for small loads) will
+        // sort the window once in parallel.
+        if self.window_had_inversion {
+            let batch_bytes = reserved
+                .reserved_bytes()
+                .max(batch_buffer_bytes(&reserved.batch));
+            self.buffered.push(reserved);
+            self.buffered_bytes = self.buffered_bytes.saturating_add(batch_bytes);
+            if self.buffered_bytes >= self.max_buffer_bytes {
+                self.spawn_background_spill()?;
+            }
+            return Ok(());
+        }
         let order = loop {
             match self
                 .spec
@@ -1320,48 +1339,32 @@ impl PartitionSortBuffer {
                 tail_last_key,
             } => {
                 let (head, tail) = reserved.split_at(split_at);
-                if !self.window_had_inversion {
-                    if self
-                        .window_last_key
-                        .as_ref()
-                        .is_some_and(|prev| head_first_key < *prev)
-                        && !self.buffered.is_empty()
-                    {
-                        self.spawn_background_spill()?;
-                    }
-                    let head_bytes = batch_slice_buffer_bytes(&head.batch);
-                    self.window_last_key = Some(head_last_key);
-                    self.buffered.push(head);
-                    self.buffered_bytes = self.buffered_bytes.saturating_add(head_bytes);
-                    // Flush the monotonic head run cleanly (`had_inv = false`)
-                    // and start a fresh monotonic run with `tail`.
+                if self
+                    .window_last_key
+                    .as_ref()
+                    .is_some_and(|prev| head_first_key < *prev)
+                    && !self.buffered.is_empty()
+                {
                     self.spawn_background_spill()?;
-
-                    let tail_bytes = tail
-                        .reserved_bytes()
-                        .max(batch_slice_buffer_bytes(&tail.batch));
-                    self.window_last_key = Some(tail_last_key);
-                    self.buffered.push(tail);
-                    self.buffered_bytes = self.buffered_bytes.saturating_add(tail_bytes);
-                    if self.buffered_bytes >= self.max_buffer_bytes {
-                        self.spawn_background_spill()?;
-                    }
-                    return Ok(());
                 }
-                // Already in an unsorted window: preserve general fallback.
-                let batch_bytes = head.reserved_bytes().max(batch_buffer_bytes(&head.batch));
-                self.window_last_key = Some(match self.window_last_key.take() {
-                    Some(prev) if prev > head_last_key && prev > tail_last_key => prev,
-                    _ if head_last_key > tail_last_key => head_last_key,
-                    _ => tail_last_key,
-                });
+                let head_bytes = batch_slice_buffer_bytes(&head.batch);
+                self.window_last_key = Some(head_last_key);
                 self.buffered.push(head);
+                self.buffered_bytes = self.buffered_bytes.saturating_add(head_bytes);
+                // Flush the monotonic head run cleanly (`had_inv = false`)
+                // and start a fresh monotonic run with `tail`.
+                self.spawn_background_spill()?;
+
+                let tail_bytes = tail
+                    .reserved_bytes()
+                    .max(batch_slice_buffer_bytes(&tail.batch));
+                self.window_last_key = Some(tail_last_key);
                 self.buffered.push(tail);
-                self.buffered_bytes = self.buffered_bytes.saturating_add(batch_bytes);
+                self.buffered_bytes = self.buffered_bytes.saturating_add(tail_bytes);
                 if self.buffered_bytes >= self.max_buffer_bytes {
                     self.spawn_background_spill()?;
                 }
-                let _ = (head_first_key, tail_first_key);
+                let _ = tail_first_key;
                 Ok(())
             }
             BatchOrder::Monotonic {
@@ -1373,18 +1376,19 @@ impl PartitionSortBuffer {
                     .as_ref()
                     .is_some_and(|prev| first_key < *prev)
                 {
-                    if !self.window_had_inversion
-                        && self.buffered_bytes >= self.max_buffer_bytes / 4
-                    {
+                    if self.buffered_bytes >= self.max_buffer_bytes / 4 {
                         self.spawn_background_spill()?;
                     } else {
                         self.window_had_inversion = true;
+                        self.window_last_key = None;
                     }
                 }
-                self.window_last_key = Some(match self.window_last_key.take() {
-                    Some(prev) if prev > last_key => prev,
-                    _ => last_key,
-                });
+                if !self.window_had_inversion {
+                    self.window_last_key = Some(match self.window_last_key.take() {
+                        Some(prev) if prev > last_key => prev,
+                        _ => last_key,
+                    });
+                }
                 let batch_bytes = reserved
                     .reserved_bytes()
                     .max(batch_buffer_bytes(&reserved.batch));
@@ -1397,55 +1401,12 @@ impl PartitionSortBuffer {
                 Ok(())
             }
             BatchOrder::Unsorted => {
-                let sorted = loop {
-                    match self
-                        .spec
-                        .sort_batch_reserved(&reserved.batch, &self.memory_pool)
-                    {
-                        Ok(sorted) => break sorted,
-                        Err(BulkIngestError::CapacityExceeded { .. })
-                            if !self.inflight_spills.is_empty() =>
-                        {
-                            self.join_oldest_spill()?;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                // Input batch is no longer needed; release its reservation now.
-                drop(reserved);
-                let sorted_keys = loop {
-                    match self.spec.first_and_last_key_reserved(
-                        &sorted.batch,
-                        &self.memory_pool,
-                        "bifrost-bulk-inspect-keys",
-                    ) {
-                        Ok(keys) => break keys,
-                        Err(BulkIngestError::CapacityExceeded { .. })
-                            if !self.inflight_spills.is_empty() =>
-                        {
-                            self.join_oldest_spill()?;
-                        }
-                        Err(error) => return Err(error),
-                    }
-                };
-                let Some((first_key, last_key)) = sorted_keys else {
-                    return Ok(());
-                };
-                if self
-                    .window_last_key
-                    .as_ref()
-                    .is_some_and(|prev| first_key < *prev)
-                {
-                    self.window_had_inversion = true;
-                }
-                self.window_last_key = Some(match self.window_last_key.take() {
-                    Some(prev) if prev > last_key => prev,
-                    _ => last_key,
-                });
-                let batch_bytes = sorted
+                self.window_had_inversion = true;
+                self.window_last_key = None;
+                let batch_bytes = reserved
                     .reserved_bytes()
-                    .max(batch_buffer_bytes(&sorted.batch));
-                self.buffered.push(sorted);
+                    .max(batch_buffer_bytes(&reserved.batch));
+                self.buffered.push(reserved);
                 self.buffered_bytes = self.buffered_bytes.saturating_add(batch_bytes);
 
                 if self.buffered_bytes >= self.max_buffer_bytes {
@@ -2356,8 +2317,6 @@ struct MergeRangeContext<'a> {
     shard: &'a KeyRangeShard,
     /// Compiled sort specification for key conversion and comparisons.
     spec: &'a SortKeySpec,
-    /// Schema of batches emitted by the merge.
-    schema: &'a SchemaRef,
     /// Shared memory pool governing cursor blocks and emit buffers.
     memory_pool: &'a Arc<dyn MemoryPool>,
     /// Shared cancellation flag polled promptly during merge execution.
@@ -2387,7 +2346,7 @@ pub(crate) fn merge_key_range(
     runs: &[Arc<SpilledBlockRun>],
     shard: &KeyRangeShard,
     spec: &SortKeySpec,
-    schema: &SchemaRef,
+    _schema: &SchemaRef,
     memory_pool: &Arc<dyn MemoryPool>,
     cancel: &AtomicBool,
     emit: impl FnMut(ReservedBatch) -> Result<(), BulkIngestError>,
@@ -2396,7 +2355,6 @@ pub(crate) fn merge_key_range(
         runs,
         shard,
         spec,
-        schema,
         memory_pool,
         cancel,
         peak_open_cursors: None,
@@ -2430,7 +2388,6 @@ fn merge_key_range_with_stats(
         runs,
         shard,
         spec,
-        schema,
         memory_pool,
         cancel,
         peak_open_cursors,
@@ -2475,10 +2432,12 @@ fn merge_key_range_with_stats(
     let mut cursors: Vec<Option<BlockRunCursor>> = Vec::new();
     let mut free_slots: Vec<usize> = Vec::new();
     let mut open_cursors = 0_usize;
-    let mut heap: BinaryHeap<MergeHeapItem> = BinaryHeap::new();
+    let mut heap = CursorMinHeap::new();
 
-    let mut pending_slices: Vec<(RecordBatch, usize)> = Vec::new();
-    let mut pending_rows = 0_usize;
+    let mut window_batches: Vec<(RecordBatch, usize)> = Vec::new();
+    let mut window_row_counts: Vec<usize> = Vec::new();
+    let mut indices: Vec<(usize, usize)> = Vec::with_capacity(MERGE_EMIT_ROWS);
+    let mut contiguous_range: Option<(usize, usize, usize)> = None;
 
     loop {
         if cancel.load(AtomicOrdering::Acquire) {
@@ -2488,9 +2447,13 @@ fn merge_key_range_with_stats(
         // Lazily activate pending runs whose shard-clamped min_key has entered
         // the active merge frontier (or the next run whenever the heap is empty).
         while let Some(front) = pending_runs.front() {
-            let due = heap
-                .peek()
-                .is_none_or(|top| front.effective_min_key <= top.key);
+            let due = heap.peek().is_none_or(|top_idx| {
+                let top_key = cursors[top_idx]
+                    .as_ref()
+                    .expect("heap run_idx refers to live cursor")
+                    .current_key();
+                front.effective_min_key.row() <= top_key
+            });
             if !due {
                 break;
             }
@@ -2536,7 +2499,7 @@ fn merge_key_range_with_stats(
                 shard.clone(),
                 Arc::clone(memory_pool),
             );
-            if let Some(key) = cursor.advance_key(spec, cancel)? {
+            if cursor.advance(spec, cancel)? {
                 let run_idx = if let Some(slot) = free_slots.pop() {
                     cursors[slot] = Some(cursor);
                     slot
@@ -2549,61 +2512,92 @@ fn merge_key_range_with_stats(
                 if let Some(peak) = peak_open_cursors {
                     peak.fetch_max(open_cursors, AtomicOrdering::AcqRel);
                 }
-                heap.push(MergeHeapItem { key, run_idx });
+                heap.push(run_idx, &cursors);
             }
         }
 
-        let Some(MergeHeapItem { run_idx, .. }) = heap.pop() else {
+        let Some(run_idx) = heap.pop(&cursors) else {
             break;
         };
 
         // Never advance past either the next active heap head OR the next
         // unactivated pending run's effective_min_key.
         let stop_key = match (heap.peek(), pending_runs.front()) {
-            (Some(top), Some(pend)) => {
-                if top.key <= pend.effective_min_key {
-                    Some(top.key.row())
+            (Some(top_idx), Some(pend)) => {
+                let top_key = cursors[top_idx]
+                    .as_ref()
+                    .expect("heap run_idx refers to live cursor")
+                    .current_key();
+                let pend_key = pend.effective_min_key.row();
+                if top_key <= pend_key {
+                    Some(top_key)
                 } else {
-                    Some(pend.effective_min_key.row())
+                    Some(pend_key)
                 }
             }
-            (Some(top), None) => Some(top.key.row()),
+            (Some(top_idx), None) => Some(
+                cursors[top_idx]
+                    .as_ref()
+                    .expect("heap run_idx refers to live cursor")
+                    .current_key(),
+            ),
             (None, Some(pend)) => Some(pend.effective_min_key.row()),
             (None, None) => None,
+        };
+
+        let (start_row, end_row) = {
+            let cursor = cursors[run_idx]
+                .as_ref()
+                .expect("heap run_idx refers to live cursor");
+            let start_row = cursor.row_idx;
+            let mut end_row = start_row + 1;
+            let batch_end = cursor.current_batch_end;
+
+            if let Some(bound) = stop_key {
+                while end_row < batch_end
+                    && (end_row - start_row + indices.len()) < MERGE_EMIT_ROWS
+                    && cursor.key_at(end_row) <= bound
+                {
+                    end_row += 1;
+                }
+            } else {
+                end_row = batch_end.min(start_row + (MERGE_EMIT_ROWS - indices.len()));
+            }
+            (start_row, end_row)
         };
 
         let cursor = cursors[run_idx]
             .as_mut()
             .expect("heap run_idx refers to live cursor");
-        let start_row = cursor.row_idx;
-        let mut end_row = start_row + 1;
-        let batch_end = cursor.current_batch_end;
-
-        if let Some(bound) = stop_key {
-            while end_row < batch_end
-                && (end_row - start_row + pending_rows) < MERGE_EMIT_ROWS
-                && cursor.key_at(end_row) <= bound
-            {
-                end_row += 1;
-            }
+        let batch_idx = if let Some(idx) = cursor.window_batch_idx {
+            idx
         } else {
-            end_row = batch_end.min(start_row + (MERGE_EMIT_ROWS - pending_rows));
+            let idx = window_batches.len();
+            window_batches.push(cursor.clone_current_batch());
+            window_row_counts.push(0);
+            cursor.window_batch_idx = Some(idx);
+            idx
+        };
+
+        if indices.is_empty() {
+            contiguous_range = Some((batch_idx, start_row, end_row));
+        } else if let Some((prev_batch, prev_start, prev_end)) = contiguous_range {
+            if prev_batch == batch_idx && prev_end == start_row {
+                contiguous_range = Some((prev_batch, prev_start, end_row));
+            } else {
+                contiguous_range = None;
+            }
         }
 
-        let slice_len = end_row - start_row;
-        // Zero-copy slice of `cursor.current_batch`: retains the original
-        // backing allocation's `ChargedAllocation` automatically even after
-        // `cursor.advance_key` drops `cursor.current_batch`.
-        let (slice, backing_bytes) = cursor.slice_current(start_row, slice_len);
-        pending_rows += slice.num_rows();
-        pending_slices.push((slice, backing_bytes));
+        window_row_counts[batch_idx] =
+            window_row_counts[batch_idx].saturating_add(end_row - start_row);
+        for row in start_row..end_row {
+            indices.push((batch_idx, row));
+        }
 
         cursor.row_idx = end_row;
-        if let Some(next_key) = cursor.advance_key(spec, cancel)? {
-            heap.push(MergeHeapItem {
-                key: next_key,
-                run_idx,
-            });
+        if cursor.advance(spec, cancel)? {
+            heap.push(run_idx, &cursors);
         } else {
             // Drop exhausted cursor immediately to release file handle and block memory.
             cursors[run_idx] = None;
@@ -2611,86 +2605,169 @@ fn merge_key_range_with_stats(
             open_cursors = open_cursors.saturating_sub(1);
         }
 
-        if pending_rows >= MERGE_EMIT_ROWS {
-            let emitted = flush_pending_slices(schema, &mut pending_slices, memory_pool)?;
-            pending_rows = 0;
+        if indices.len() >= MERGE_EMIT_ROWS {
+            let emitted = flush_interleaved_window(
+                &mut window_batches,
+                &mut window_row_counts,
+                &mut indices,
+                contiguous_range.take(),
+                memory_pool,
+            )?;
+            for cursor in cursors.iter_mut().flatten() {
+                cursor.window_batch_idx = None;
+            }
             emit(emitted)?;
         }
     }
 
-    if !pending_slices.is_empty() {
-        let emitted = flush_pending_slices(schema, &mut pending_slices, memory_pool)?;
+    if !indices.is_empty() {
+        let emitted = flush_interleaved_window(
+            &mut window_batches,
+            &mut window_row_counts,
+            &mut indices,
+            contiguous_range.take(),
+            memory_pool,
+        )?;
         emit(emitted)?;
     }
     Ok(())
 }
 
-/// Emits `pending_slices` as one [`ReservedBatch`], taking a zero-copy fast
-/// path when `pending_slices.len() == 1` (skipping `concat_batches` and pool
-/// churn) and reserving a conservative output buffer bound in `memory_pool`
-/// **before** calling `concat_batches` when multiple slices must be combined.
+/// Emits the accumulated merge window as one [`ReservedBatch`], taking a
+/// zero-copy fast path when all rows form a single contiguous range from one
+/// active block and otherwise calling [`interleave_record_batch`] across the
+/// `<= K` active resident `window_batches` after pre-reserving an output
+/// workspace in `memory_pool`.
 ///
 /// # Errors
 ///
 /// Returns [`BulkIngestError::CapacityExceeded`] when `memory_pool` refuses
-/// the output reservation, or [`BulkIngestError::Internal`] on Arrow
-/// concatenation failure.
-fn flush_pending_slices(
-    schema: &SchemaRef,
-    pending_slices: &mut Vec<(RecordBatch, usize)>,
+/// the output workspace reservation, or [`BulkIngestError::Internal`] on Arrow
+/// interleave failure.
+fn flush_interleaved_window(
+    window_batches: &mut Vec<(RecordBatch, usize)>,
+    window_row_counts: &mut Vec<usize>,
+    indices: &mut Vec<(usize, usize)>,
+    contiguous_range: Option<(usize, usize, usize)>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> Result<ReservedBatch, BulkIngestError> {
-    if pending_slices.len() == 1 {
-        let (single, backing_bytes) = pending_slices.pop().expect("single pending slice");
-        return Ok(ReservedBatch::from_already_governed(single, backing_bytes));
+    if let Some((batch_idx, start_row, end_row)) = contiguous_range {
+        let (batch, backing_bytes) = window_batches.swap_remove(batch_idx);
+        let slice = if start_row == 0 && end_row == batch.num_rows() {
+            batch
+        } else {
+            batch.slice(start_row, end_row - start_row)
+        };
+        window_batches.clear();
+        window_row_counts.clear();
+        indices.clear();
+        return Ok(ReservedBatch::from_already_governed(slice, backing_bytes));
     }
-    let raw_batches: Vec<RecordBatch> = pending_slices.drain(..).map(|(batch, _)| batch).collect();
-    let slice_bytes: usize = raw_batches
+
+    let estimated_bytes: usize = window_batches
         .iter()
-        .map(batch_slice_buffer_bytes)
-        .fold(0_usize, usize::saturating_add);
-    let estimated_bytes = batches_backing_bytes(raw_batches.as_slice())
-        .max(slice_bytes)
+        .zip(window_row_counts.iter())
+        .map(|((batch, backing_bytes), &picked)| {
+            let total_rows = batch.num_rows().max(1);
+            let base_bytes = batch_buffer_bytes(batch).max(*backing_bytes);
+            base_bytes.saturating_mul(picked).div_ceil(total_rows)
+        })
+        .fold(0_usize, usize::saturating_add)
         .max(1);
-    let emit_res = reserve_pool_bytes(memory_pool, "bifrost-bulk-merge-emit", estimated_bytes)?;
-    let merged = concat_batches(schema, raw_batches.as_slice()).map_err(|error| {
+    let emit_ws = reserve_pool_bytes(memory_pool, "bifrost-bulk-merge-emit", estimated_bytes)?;
+    let batch_refs: Vec<&RecordBatch> = window_batches.iter().map(|(batch, _)| batch).collect();
+    let merged = interleave_record_batch(&batch_refs, indices.as_slice()).map_err(|error| {
         BulkIngestError::Internal {
-            detail: format!("concat k-way merged batches: {error}"),
+            detail: format!("interleave k-way merged batches: {error}"),
         }
     })?;
-    drop(raw_batches);
-    ReservedBatch::try_new_from_workspace(merged, memory_pool, "bifrost-bulk-merge-emit", emit_res)
+    drop(batch_refs);
+    window_batches.clear();
+    window_row_counts.clear();
+    indices.clear();
+    ReservedBatch::try_new_from_workspace(merged, memory_pool, "bifrost-bulk-merge-emit", emit_ws)
 }
 
-/// Min-heap entry for k-way run merging.
-struct MergeHeapItem {
-    /// Current sort key at the head of `run_idx`, retaining its memory charge
-    /// while resident in the merge heap.
-    key: ReservedKey,
-    /// Index into the active `cursors` vector.
-    run_idx: usize,
+/// Index-based binary min-heap of active `run_idx` slots ordered by
+/// `(cursors[run_idx].current_key(), run_idx)` in-place without copying or
+/// reserving sort keys on every heap operation.
+struct CursorMinHeap {
+    /// Binary min-heap storing indices into the active `cursors` slice.
+    slots: Vec<usize>,
 }
 
-impl PartialEq for MergeHeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.run_idx == other.run_idx
+impl CursorMinHeap {
+    /// Constructs an empty [`CursorMinHeap`].
+    const fn new() -> Self {
+        Self { slots: Vec::new() }
     }
-}
 
-impl Eq for MergeHeapItem {}
-
-impl PartialOrd for MergeHeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
+    /// Returns the smallest active `run_idx` without removing it.
+    fn peek(&self) -> Option<usize> {
+        self.slots.first().copied()
     }
-}
 
-impl Ord for MergeHeapItem {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .key
-            .cmp(&self.key)
-            .then_with(|| other.run_idx.cmp(&self.run_idx))
+    /// Inserts `run_idx` into the heap and restores the min-heap invariant.
+    fn push(&mut self, run_idx: usize, cursors: &[Option<BlockRunCursor>]) {
+        let mut idx = self.slots.len();
+        self.slots.push(run_idx);
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if Self::is_less(self.slots[idx], self.slots[parent], cursors) {
+                self.slots.swap(idx, parent);
+                idx = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Removes and returns the smallest active `run_idx`, restoring the
+    /// min-heap invariant.
+    fn pop(&mut self, cursors: &[Option<BlockRunCursor>]) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let min_slot = self.slots.swap_remove(0);
+        let len = self.slots.len();
+        let mut idx = 0_usize;
+        loop {
+            let left = 2 * idx + 1;
+            if left >= len {
+                break;
+            }
+            let right = left + 1;
+            let smallest =
+                if right < len && Self::is_less(self.slots[right], self.slots[left], cursors) {
+                    right
+                } else {
+                    left
+                };
+            if Self::is_less(self.slots[smallest], self.slots[idx], cursors) {
+                self.slots.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                break;
+            }
+        }
+        Some(min_slot)
+    }
+
+    /// Compares two live cursor slots by `(current_key, run_idx)`.
+    fn is_less(a: usize, b: usize, cursors: &[Option<BlockRunCursor>]) -> bool {
+        let key_a = cursors[a]
+            .as_ref()
+            .expect("heap run_idx refers to live cursor")
+            .current_key();
+        let key_b = cursors[b]
+            .as_ref()
+            .expect("heap run_idx refers to live cursor")
+            .current_key();
+        match key_a.cmp(&key_b) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => a < b,
+        }
     }
 }
 
@@ -2728,6 +2805,9 @@ struct BlockRunCursor {
     row_idx: usize,
     /// Exclusive upper row index inside `current_batch` whose keys `< shard.hi`.
     current_batch_end: usize,
+    /// Index of `current_batch` inside the active merge emit window, or `None`
+    /// if the current block has not yet been registered in the current window.
+    window_batch_idx: Option<usize>,
 }
 
 impl BlockRunCursor {
@@ -2754,6 +2834,7 @@ impl BlockRunCursor {
             keys_reservation: None,
             row_idx: 0,
             current_batch_end: 0,
+            window_batch_idx: None,
         }
     }
 
@@ -2762,8 +2843,8 @@ impl BlockRunCursor {
     ///
     /// # Panics
     ///
-    /// Panics if called before [`Self::advance_key`] has loaded a resident
-    /// block or if `row` is out of bounds for the resident block.
+    /// Panics if called before [`Self::advance`] has loaded a resident block
+    /// or if `row` is out of bounds for the resident block.
     fn key_at(&self, row: usize) -> arrow::row::Row<'_> {
         self.current_keys
             .as_ref()
@@ -2771,28 +2852,36 @@ impl BlockRunCursor {
             .row(row)
     }
 
-    /// Returns a zero-copy `RecordBatch` slice of `len` rows starting at
-    /// `offset` inside the currently resident governed block paired with its
-    /// cached deduplicated backing-allocation byte size.
+    /// Returns the converted sort key at the cursor's current `row_idx`.
     ///
     /// # Panics
     ///
-    /// Panics if called before [`Self::advance_key`] has loaded a resident
-    /// block or if `offset + len` exceeds the resident block's row count.
-    fn slice_current(&self, offset: usize, len: usize) -> (RecordBatch, usize) {
+    /// Panics if called before [`Self::advance`] has loaded a resident block.
+    fn current_key(&self) -> arrow::row::Row<'_> {
+        self.key_at(self.row_idx)
+    }
+
+    /// Clones the currently resident governed `RecordBatch` (Arc-cheap) paired
+    /// with its cached deduplicated backing-allocation byte size for
+    /// registration in the active merge emit window.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called before [`Self::advance`] has loaded a resident block.
+    fn clone_current_batch(&self) -> (RecordBatch, usize) {
         (
             self.current_batch
                 .as_ref()
                 .expect("current_batch loaded")
-                .slice(offset, len),
+                .clone(),
             self.current_batch_backing_bytes,
         )
     }
 
     /// Releases the currently resident block and converted sort keys.
     ///
-    /// Any downstream zero-copy slice still referencing `current_batch`'s
-    /// backing buffers keeps its shared backing charge alive until dropped.
+    /// Any active merge window entry still holding a clone of `current_batch`
+    /// keeps its shared backing charge alive until flushed.
     fn clear_current_block(&mut self) {
         self.current_batch = None;
         self.current_batch_backing_bytes = 0;
@@ -2800,11 +2889,15 @@ impl BlockRunCursor {
         self.keys_reservation = None;
         self.row_idx = 0;
         self.current_batch_end = 0;
+        self.window_batch_idx = None;
     }
 
     /// Ensures a valid row inside `shard` is positioned at `self.row_idx`,
     /// decoding the next `8,192`-row block on demand when needed after
     /// pre-reserving its serialized decoded bound in `self.memory_pool`.
+    ///
+    /// Returns `Ok(true)` when a valid row is positioned at `self.row_idx`, or
+    /// `Ok(false)` once the run is exhausted for `self.shard`.
     ///
     /// # Errors
     ///
@@ -2812,27 +2905,23 @@ impl BlockRunCursor {
     /// [`BulkIngestError::CapacityExceeded`] when `self.memory_pool` refuses
     /// the block decode or key reservation, or [`BulkIngestError::Internal`] on
     /// IPC seek, decode, or sort-key conversion failure.
-    fn advance_key(
+    fn advance(
         &mut self,
         spec: &SortKeySpec,
         cancel: &AtomicBool,
-    ) -> Result<Option<ReservedKey>, BulkIngestError> {
+    ) -> Result<bool, BulkIngestError> {
         loop {
             if cancel.load(AtomicOrdering::Acquire) {
                 return Err(BulkIngestError::ShuttingDown);
             }
             if self.row_idx < self.current_batch_end {
-                return Ok(Some(ReservedKey::from_row(
-                    self.key_at(self.row_idx),
-                    &self.memory_pool,
-                    "bifrost-bulk-merge-cursor-keys",
-                )?));
+                return Ok(true);
             }
             self.clear_current_block();
 
             let Some(&(block_idx, decoded_bound)) = self.matching_blocks.get(self.next_block_pos)
             else {
-                return Ok(None);
+                return Ok(false);
             };
             self.next_block_pos += 1;
 
@@ -2851,7 +2940,7 @@ impl BlockRunCursor {
                 })?;
             let Some(batch_result) = self.reader.next() else {
                 drop(decode_ws);
-                return Ok(None);
+                return Ok(false);
             };
             let raw_batch = batch_result.map_err(|error| BulkIngestError::Internal {
                 detail: format!("read spill run block {block_idx}: {error}"),
@@ -2921,11 +3010,7 @@ impl BlockRunCursor {
             self.keys_reservation = Some(keys_res);
             self.current_batch = Some(batch);
             self.current_batch_backing_bytes = backing_bytes;
-            return Ok(Some(ReservedKey::from_row(
-                self.key_at(start),
-                &self.memory_pool,
-                "bifrost-bulk-merge-cursor-keys",
-            )?));
+            return Ok(true);
         }
     }
 }
@@ -3182,7 +3267,6 @@ mod tests {
             runs: &buf.spilled_runs,
             shard: &full_shard,
             spec: &buf.spec,
-            schema: &schema,
             memory_pool: &pool,
             cancel: &cancel,
             peak_open_cursors: Some(&peak_open),
@@ -4699,6 +4783,85 @@ mod tests {
             pool.reserved(),
             0,
             "all reservations must release to 0 after wraparound merge"
+        );
+    }
+
+    #[test]
+    fn unsorted_push_defers_sort_and_interleave_merge_preserves_order() {
+        let schema = test_schema();
+        let pool = bounded_memory_pool(64 << 20);
+        let spec = SortKeySpec::try_new("test.unsorted", &schema, &test_sort_keys())
+            .expect("valid sort spec");
+        // Tiny max_buffer_bytes forces multiple overlapping unsorted spills.
+        let mut buf =
+            PartitionSortBuffer::new(spec, Arc::clone(&schema), Arc::clone(&pool), 4 * 1024);
+        buf.max_buffer_bytes = 16 * 1024;
+
+        let mut expected: Vec<(i32, i64)> = Vec::new();
+        for batch_idx in 0_i32..8 {
+            let mut ids = Vec::with_capacity(1_000);
+            let mut ts = Vec::with_capacity(1_000);
+            for row in (0_i32..1_000).rev() {
+                let id = (row * 13 + batch_idx * 7) % 100;
+                let t = i64::from(batch_idx * 10_000 + row);
+                ids.push(id);
+                ts.push(t);
+                expected.push((id, t));
+            }
+            buf.push(make_reserved(&ids, &ts, &pool))
+                .expect("push unsorted batch");
+        }
+        expected.sort_unstable();
+
+        let plan = buf
+            .into_finish_plan(4, &AtomicBool::new(false))
+            .expect("finish plan succeeds");
+        let PartitionFinishPlan::ParallelDisjoint {
+            spec,
+            schema,
+            runs,
+            shards,
+            ..
+        } = plan
+        else {
+            panic!("expected ParallelDisjoint plan");
+        };
+        assert!(
+            runs.len() >= 2,
+            "expected multiple overlapping spilled runs"
+        );
+
+        let mut actual: Vec<(i32, i64)> = Vec::new();
+        let cancel = AtomicBool::new(false);
+        for shard in &shards {
+            merge_key_range(&runs, shard, &spec, &schema, &pool, &cancel, |reserved| {
+                let c = reserved
+                    .batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .expect("counter_id");
+                let t = reserved
+                    .batch
+                    .column(1)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .expect("event_time");
+                for i in 0..reserved.batch.num_rows() {
+                    actual.push((c.value(i), t.value(i)));
+                }
+                Ok(())
+            })
+            .expect("merge shard succeeds");
+        }
+        drop(runs);
+        drop(shards);
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all reservations must release to 0 after interleaved merge"
         );
     }
 }

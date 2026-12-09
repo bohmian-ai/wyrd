@@ -10273,7 +10273,9 @@ pub(crate) mod tests {
         /// Segment source wrapper counting every segment read triggered by
         /// [`build_prepared_file_index_from_file`].
         struct CountingSegmentSource {
+            /// Underlying segment source delegated to on each request.
             inner: Arc<dyn SegmentSource>,
+            /// Total number of segment read requests observed.
             requests: Arc<std::sync::atomic::AtomicUsize>,
         }
 

@@ -6,10 +6,10 @@
 //! batch memory from the shared [`MemoryPool`] before pushing into a bounded
 //! channel so backpressure propagates directly to the caller's TCP connection.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Display;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 
 use arrow::array::{ArrayData, ArrayDataBuilder, RecordBatchOptions, make_array};
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer};
@@ -479,6 +479,7 @@ pub(crate) fn govern_batch_with_size_from_workspace(
 ///
 /// Multiple slices or nonzero-offset views referencing the same underlying
 /// backing allocation are counted once at full retained backing capacity.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn batches_backing_bytes(batches: &[RecordBatch]) -> usize {
     let mut raw_ranges = Vec::new();
@@ -702,13 +703,48 @@ const IPC_CONTINUATION_MARKER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 /// Classification of a complete Arrow IPC message frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameKind {
-    /// Schema or other non-data metadata message.
-    SchemaOrOther,
+    /// Leading Arrow IPC `Schema` message, recording whether any column (or
+    /// nested child field) uses dictionary encoding.
+    Schema {
+        /// `true` when the schema contains any dictionary-encoded field.
+        has_dictionaries: bool,
+    },
+    /// Other non-data metadata message.
+    Other,
     /// Arrow IPC `RecordBatch` carrying row data.
     RecordBatch,
     /// Arrow IPC `DictionaryBatch` retained by [`StreamDecoder`] for the
     /// lifetime of the stream.
     DictionaryBatch,
+}
+
+/// Returns `true` if `field` or any nested child field declares an Arrow IPC
+/// dictionary encoding descriptor.
+fn ipc_field_has_dictionary(field: &arrow::ipc::Field<'_>) -> bool {
+    if field.dictionary().is_some() {
+        return true;
+    }
+    field.children().is_some_and(|children| {
+        children
+            .iter()
+            .any(|child| ipc_field_has_dictionary(&child))
+    })
+}
+
+/// Returns `true` if `schema` contains any dictionary-encoded field (including
+/// nested fields).
+fn ipc_schema_has_dictionary(schema: &arrow::ipc::Schema<'_>) -> bool {
+    schema
+        .fields()
+        .is_some_and(|fields| fields.iter().any(|field| ipc_field_has_dictionary(&field)))
+}
+
+/// Returns the `effective_cpu`-scaled number of parallel blocking Arrow IPC
+/// `RecordBatch` decode workers for non-dictionary schemas
+/// (`(effective_cpu / 4).max(2)`).
+#[must_use]
+fn ipc_decode_worker_count(effective_cpu: usize) -> usize {
+    (effective_cpu.max(1) / 4).max(2)
 }
 
 /// Result of inspecting the leading Arrow IPC message frame in `wire_buf`
@@ -869,13 +905,21 @@ fn inspect_leading_frame(
         );
     }
 
+    let kind = if let Some(schema) = message.header_as_schema() {
+        FrameKind::Schema {
+            has_dictionaries: ipc_schema_has_dictionary(&schema),
+        }
+    } else {
+        FrameKind::Other
+    };
+
     if buf.len() < total_wire_len {
         return Ok(PeekedFrame::Incomplete);
     }
     Ok(PeekedFrame::CompleteMessage {
         wire_len: total_wire_len,
         declared_decoded_bytes: 0,
-        kind: FrameKind::SchemaOrOther,
+        kind,
     })
 }
 
@@ -1137,7 +1181,482 @@ enum DecodeFrameWork {
         wire_reservation: MemoryReservation,
         /// Pre-reserved decoded batch workspace (present for `RecordBatch`).
         batch_reservation: Option<MemoryReservation>,
+        /// Classification of this IPC message frame.
+        kind: FrameKind,
     },
+}
+
+/// Decodes one complete Arrow IPC message frame using `decoder`, releases
+/// `wire_reservation`, enforces `max_decoded_frame_bytes`, and transfers
+/// `batch_reservation` onto a governed [`ReservedBatch`] when a batch is
+/// produced.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] on malformed frames or
+/// unconsumed bytes, [`BulkIngestError::PayloadTooLarge`] when decoded bytes
+/// exceed `max_decoded_frame_bytes`, or [`BulkIngestError::CapacityExceeded`]
+/// / [`BulkIngestError::Internal`] when memory governance fails.
+fn decode_message_frame(
+    decoder: &mut StreamDecoder,
+    frame: Bytes,
+    wire_reservation: MemoryReservation,
+    batch_reservation: Option<MemoryReservation>,
+    memory_pool: &Arc<dyn MemoryPool>,
+    max_decoded_frame_bytes: usize,
+) -> Result<Option<ReservedBatch>, BulkIngestError> {
+    let mut pending = Buffer::from(frame);
+    let mut decoded_batch = None;
+    while !pending.is_empty() {
+        let before = pending.len();
+        // Catch panics from arrow-ipc on malformed caller input, matching
+        // `scribe::preprocess::NativeSliceProducer::decode_next`.
+        let decoded = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
+            .map_err(|_| BulkIngestError::InvalidStream {
+                detail: "malformed Arrow IPC frame".to_owned(),
+            })?
+            .map_err(|error| BulkIngestError::InvalidStream {
+                detail: format!("invalid Arrow IPC frame: {error}"),
+            })?;
+        if let Some(batch) = decoded {
+            decoded_batch = Some(batch);
+            break;
+        }
+        if pending.len() == before {
+            break;
+        }
+    }
+    let unconsumed = pending.len();
+    drop(pending);
+    drop(wire_reservation);
+    if unconsumed > 0 {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "Arrow IPC decoder left {unconsumed} unconsumed bytes in complete frame"
+            ),
+        });
+    }
+
+    let Some(batch) = decoded_batch else {
+        return Ok(None);
+    };
+    let decoded_bytes = batch_buffer_bytes(&batch);
+    if decoded_bytes > max_decoded_frame_bytes {
+        return Err(BulkIngestError::PayloadTooLarge {
+            bytes: decoded_bytes,
+            limit: max_decoded_frame_bytes,
+        });
+    }
+    let reserved = match batch_reservation {
+        Some(ws) => {
+            ReservedBatch::try_new_from_workspace(batch, memory_pool, "bifrost-bulk-ipc-batch", ws)?
+        }
+        None => ReservedBatch::try_new(batch, memory_pool, "bifrost-bulk-ipc-batch")?,
+    };
+    Ok(Some(reserved))
+}
+
+/// Decodes an Arrow IPC end-of-stream marker on `decoder`, releases
+/// `wire_reservation`, and rejects any trailing unconsumed bytes.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] when the marker is malformed or
+/// leaves trailing unconsumed bytes.
+fn decode_eos_frame(
+    decoder: &mut StreamDecoder,
+    frame: Bytes,
+    wire_reservation: MemoryReservation,
+) -> Result<(), BulkIngestError> {
+    let mut pending = Buffer::from(frame);
+    let _ = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
+        .map_err(|_| BulkIngestError::InvalidStream {
+            detail: "malformed Arrow IPC end-of-stream marker".to_owned(),
+        })?
+        .map_err(|error| BulkIngestError::InvalidStream {
+            detail: format!("invalid Arrow IPC end-of-stream marker: {error}"),
+        })?;
+    let unconsumed = pending.len();
+    drop(pending);
+    drop(wire_reservation);
+    if unconsumed > 0 {
+        return Err(BulkIngestError::InvalidStream {
+            detail: format!(
+                "trailing unconsumed bytes ({unconsumed}) after Arrow IPC end-of-stream"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Sends one decoded [`ReservedBatch`] to `tx` on `runtime` while observing
+/// `cancel`.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::ShuttingDown`] when `cancel` fires or `tx` is
+/// closed.
+fn send_decoded_batch(
+    tx: &mpsc::Sender<ReservedBatch>,
+    reserved: ReservedBatch,
+    cancel: &CancellationToken,
+    runtime: &tokio::runtime::Handle,
+) -> Result<(), BulkIngestError> {
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
+            sent = tx.send(reserved) => {
+                sent.map_err(|_| BulkIngestError::ShuttingDown)
+            }
+        }
+    })
+}
+
+/// One `RecordBatch` frame dispatched to a parallel blocking decode worker.
+struct ParallelDecodeJob {
+    /// Framed Arrow IPC `RecordBatch` bytes.
+    frame: Bytes,
+    /// Live wire reservation covering `frame.len()` bytes until decoded.
+    wire_reservation: MemoryReservation,
+    /// Pre-reserved decoded batch workspace.
+    batch_reservation: Option<MemoryReservation>,
+    /// One-shot channel delivering the decoded result to the FIFO collector.
+    result_tx: std::sync::mpsc::SyncSender<Result<Option<ReservedBatch>, BulkIngestError>>,
+}
+
+/// Shared FIFO work queue feeding parallel Arrow IPC decode workers.
+struct SharedDecodeQueue {
+    /// Mutex-protected pending jobs and closed flag.
+    state: Mutex<SharedDecodeQueueState>,
+    /// Condition variable waking idle workers on new jobs or queue close.
+    ready: Condvar,
+}
+
+/// Interior state of [`SharedDecodeQueue`].
+struct SharedDecodeQueueState {
+    /// Queued `RecordBatch` decode jobs awaiting a worker.
+    jobs: VecDeque<ParallelDecodeJob>,
+    /// `true` once no further jobs will be enqueued.
+    closed: bool,
+}
+
+impl SharedDecodeQueue {
+    /// Constructs an empty open [`SharedDecodeQueue`].
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SharedDecodeQueueState {
+                jobs: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Enqueues `job` and wakes one waiting worker.
+    fn push(&self, job: ParallelDecodeJob) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.jobs.push_back(job);
+        drop(guard);
+        self.ready.notify_one();
+    }
+
+    /// Removes and returns the next job, blocking until one arrives or the
+    /// queue is closed.
+    fn pop(&self) -> Option<ParallelDecodeJob> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(job) = guard.jobs.pop_front() {
+                return Some(job);
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Marks the queue closed and wakes all waiting workers.
+    fn close(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.closed = true;
+        drop(guard);
+        self.ready.notify_all();
+    }
+}
+
+/// Ordered item handed from the dispatcher to the FIFO collector thread.
+enum CollectorItem {
+    /// One-shot receiver for a `RecordBatch` decoding on a parallel worker.
+    Parallel(std::sync::mpsc::Receiver<Result<Option<ReservedBatch>, BulkIngestError>>),
+    /// Batch already decoded synchronously on the dispatcher fallback path.
+    Direct(ReservedBatch),
+}
+
+/// Primes a fresh [`StreamDecoder`] with the already-validated `schema_frame`
+/// for a parallel non-dictionary decode worker.
+///
+/// # Errors
+///
+/// Returns [`BulkIngestError::InvalidStream`] if priming fails unexpectedly.
+fn init_worker_decoder(schema_frame: Bytes) -> Result<StreamDecoder, BulkIngestError> {
+    let mut decoder = StreamDecoder::new();
+    let mut pending = Buffer::from(schema_frame);
+    while !pending.is_empty() {
+        let before = pending.len();
+        let _ = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
+            .map_err(|_| BulkIngestError::InvalidStream {
+                detail: "malformed Arrow IPC schema frame".to_owned(),
+            })?
+            .map_err(|error| BulkIngestError::InvalidStream {
+                detail: format!("invalid Arrow IPC schema frame: {error}"),
+            })?;
+        if pending.len() == before {
+            break;
+        }
+    }
+    Ok(decoder)
+}
+
+/// Configuration and shared resources for [`run_parallel_ipc_decoder`].
+struct ParallelDecodeContext {
+    /// Leading non-dictionary Arrow IPC `Schema` frame bytes used to prime
+    /// each worker's independent [`StreamDecoder`].
+    schema_frame: Bytes,
+    /// Shared memory pool governing decoded batch reservations.
+    memory_pool: Arc<dyn MemoryPool>,
+    /// Hard decoded-batch memory limit enforced per batch.
+    max_decoded_frame_bytes: usize,
+    /// Number of parallel blocking decode worker threads.
+    worker_count: usize,
+    /// Cancellation token shared across dispatcher, workers, and collector.
+    cancel: CancellationToken,
+    /// Tokio runtime handle used for cancellable channel sends/receives.
+    runtime: tokio::runtime::Handle,
+}
+
+/// Decodes non-dictionary Arrow IPC `RecordBatch` frames in parallel across
+/// `ctx.worker_count` blocking workers while preserving exact FIFO stream
+/// order, pre-allocation [`MemoryPool`] governance, cancellation, and error
+/// propagation.
+///
+/// # Errors
+///
+/// Propagates [`BulkIngestError::InvalidStream`],
+/// [`BulkIngestError::PayloadTooLarge`], [`BulkIngestError::CapacityExceeded`],
+/// or [`BulkIngestError::ShuttingDown`].
+fn run_parallel_ipc_decoder(
+    ctx: ParallelDecodeContext,
+    mut primary_decoder: StreamDecoder,
+    mut decode_rx: mpsc::Receiver<DecodeFrameWork>,
+    tx: mpsc::Sender<ReservedBatch>,
+) -> Result<u64, BulkIngestError> {
+    let ParallelDecodeContext {
+        schema_frame,
+        memory_pool,
+        max_decoded_frame_bytes,
+        worker_count,
+        cancel,
+        runtime,
+    } = ctx;
+    let queue = Arc::new(SharedDecodeQueue::new());
+    let (order_tx, order_rx) = std::sync::mpsc::sync_channel::<CollectorItem>(worker_count.max(2));
+
+    let (dispatch_result, collector_result) = std::thread::scope(|scope| {
+        let mut worker_handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let worker_queue = Arc::clone(&queue);
+            let worker_schema = schema_frame.clone();
+            let worker_pool = Arc::clone(&memory_pool);
+            let worker_cancel = cancel.clone();
+            worker_handles.push(scope.spawn(move || {
+                let mut decoder_result = init_worker_decoder(worker_schema);
+                while let Some(job) = worker_queue.pop() {
+                    if worker_cancel.is_cancelled() {
+                        let _ = job.result_tx.send(Err(BulkIngestError::ShuttingDown));
+                        continue;
+                    }
+                    let outcome = match &mut decoder_result {
+                        Ok(decoder) => decode_message_frame(
+                            decoder,
+                            job.frame,
+                            job.wire_reservation,
+                            job.batch_reservation,
+                            &worker_pool,
+                            max_decoded_frame_bytes,
+                        ),
+                        Err(err) => Err(BulkIngestError::InvalidStream {
+                            detail: format!("worker schema init failed: {err}"),
+                        }),
+                    };
+                    let _ = job.result_tx.send(outcome);
+                }
+            }));
+        }
+
+        let collector_cancel = cancel.clone();
+        let collector_runtime = runtime.clone();
+        let collector_handle = scope.spawn(move || -> Result<u64, BulkIngestError> {
+            let mut total_batches: u64 = 0;
+            while let Ok(item) = order_rx.recv() {
+                if collector_cancel.is_cancelled() {
+                    return Err(BulkIngestError::ShuttingDown);
+                }
+                let maybe_batch = match item {
+                    CollectorItem::Parallel(result_rx) => match result_rx.recv() {
+                        Ok(Ok(batch)) => batch,
+                        Ok(Err(err)) => {
+                            collector_cancel.cancel();
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            collector_cancel.cancel();
+                            return Err(BulkIngestError::ShuttingDown);
+                        }
+                    },
+                    CollectorItem::Direct(batch) => Some(batch),
+                };
+                if let Some(reserved) = maybe_batch {
+                    if let Err(err) =
+                        send_decoded_batch(&tx, reserved, &collector_cancel, &collector_runtime)
+                    {
+                        collector_cancel.cancel();
+                        return Err(err);
+                    }
+                    total_batches = total_batches.saturating_add(1);
+                }
+            }
+            if collector_cancel.is_cancelled() {
+                return Err(BulkIngestError::ShuttingDown);
+            }
+            Ok(total_batches)
+        });
+
+        let mut saw_eos = false;
+        let mut fallback_sequential = false;
+        let mut dispatch_res: Result<(), BulkIngestError> = Ok(());
+
+        loop {
+            let next_work = runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    work = decode_rx.recv() => work,
+                }
+            });
+            let Some(work) = next_work else {
+                break;
+            };
+            if cancel.is_cancelled() {
+                dispatch_res = Err(BulkIngestError::ShuttingDown);
+                break;
+            }
+            match work {
+                DecodeFrameWork::EndOfStream {
+                    frame,
+                    wire_reservation,
+                } => {
+                    if let Err(err) =
+                        decode_eos_frame(&mut primary_decoder, frame, wire_reservation)
+                    {
+                        cancel.cancel();
+                        dispatch_res = Err(err);
+                        break;
+                    }
+                    saw_eos = true;
+                }
+                DecodeFrameWork::Message {
+                    frame,
+                    wire_reservation,
+                    batch_reservation,
+                    kind: FrameKind::RecordBatch,
+                } if !saw_eos && !fallback_sequential => {
+                    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+                    queue.push(ParallelDecodeJob {
+                        frame,
+                        wire_reservation,
+                        batch_reservation,
+                        result_tx,
+                    });
+                    if order_tx.send(CollectorItem::Parallel(result_rx)).is_err() {
+                        // Collector exited early (error or cancellation).
+                        break;
+                    }
+                }
+                DecodeFrameWork::Message {
+                    frame,
+                    wire_reservation,
+                    batch_reservation,
+                    kind: _,
+                } => {
+                    fallback_sequential = true;
+                    match decode_message_frame(
+                        &mut primary_decoder,
+                        frame,
+                        wire_reservation,
+                        batch_reservation,
+                        &memory_pool,
+                        max_decoded_frame_bytes,
+                    ) {
+                        Ok(Some(reserved)) => {
+                            if order_tx.send(CollectorItem::Direct(reserved)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            cancel.cancel();
+                            dispatch_res = Err(err);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        queue.close();
+        drop(order_tx);
+
+        let collector_res = collector_handle.join().unwrap_or_else(|_| {
+            Err(BulkIngestError::Internal {
+                detail: "bulk load IPC collector thread panicked".to_owned(),
+            })
+        });
+        for handle in worker_handles {
+            let _ = handle.join();
+        }
+        (dispatch_res, collector_res)
+    });
+
+    if let Err(err) = &collector_result
+        && !matches!(err, BulkIngestError::ShuttingDown)
+    {
+        return collector_result;
+    }
+    dispatch_result?;
+    let total_batches = collector_result?;
+
+    if cancel.is_cancelled() {
+        return Err(BulkIngestError::ShuttingDown);
+    }
+    primary_decoder
+        .finish()
+        .map_err(|error| BulkIngestError::InvalidStream {
+            detail: format!("truncated or malformed Arrow IPC stream: {error}"),
+        })?;
+    Ok(total_batches)
 }
 
 /// RAII guard cancelling the blocking IPC decoder task if
@@ -1161,6 +1680,10 @@ impl Drop for DecoderCancelGuard {
 /// frames off the Tokio async worker thread so socket reads, IPC decoding, and
 /// `run_bulk_writer` overlap cleanly.
 ///
+/// For non-dictionary schemas, dispatches `RecordBatch` frames across
+/// `worker_count` parallel blocking workers while preserving exact FIFO order.
+/// Dictionary-encoded schemas decode sequentially on one [`StreamDecoder`].
+///
 /// # Errors
 ///
 /// Propagates [`BulkIngestError::InvalidStream`],
@@ -1171,11 +1694,80 @@ fn run_blocking_ipc_decoder(
     tx: mpsc::Sender<ReservedBatch>,
     memory_pool: Arc<dyn MemoryPool>,
     max_decoded_frame_bytes: usize,
+    worker_count: usize,
     cancel: CancellationToken,
     runtime: tokio::runtime::Handle,
 ) -> Result<u64, BulkIngestError> {
     let mut decoder = StreamDecoder::new();
     let mut total_batches: u64 = 0;
+
+    if let Some(first_work) = decode_rx.blocking_recv() {
+        if cancel.is_cancelled() {
+            return Err(BulkIngestError::ShuttingDown);
+        }
+        match first_work {
+            DecodeFrameWork::Message {
+                frame,
+                wire_reservation,
+                batch_reservation,
+                kind:
+                    FrameKind::Schema {
+                        has_dictionaries: false,
+                    },
+            } if worker_count > 1 => {
+                let schema_frame = frame.clone();
+                if let Some(reserved) = decode_message_frame(
+                    &mut decoder,
+                    frame,
+                    wire_reservation,
+                    batch_reservation,
+                    &memory_pool,
+                    max_decoded_frame_bytes,
+                )? {
+                    send_decoded_batch(&tx, reserved, &cancel, &runtime)?;
+                    total_batches = total_batches.saturating_add(1);
+                }
+                let parallel_batches = run_parallel_ipc_decoder(
+                    ParallelDecodeContext {
+                        schema_frame,
+                        memory_pool,
+                        max_decoded_frame_bytes,
+                        worker_count,
+                        cancel,
+                        runtime,
+                    },
+                    decoder,
+                    decode_rx,
+                    tx,
+                )?;
+                return Ok(total_batches.saturating_add(parallel_batches));
+            }
+            DecodeFrameWork::EndOfStream {
+                frame,
+                wire_reservation,
+            } => {
+                decode_eos_frame(&mut decoder, frame, wire_reservation)?;
+            }
+            DecodeFrameWork::Message {
+                frame,
+                wire_reservation,
+                batch_reservation,
+                kind: _,
+            } => {
+                if let Some(reserved) = decode_message_frame(
+                    &mut decoder,
+                    frame,
+                    wire_reservation,
+                    batch_reservation,
+                    &memory_pool,
+                    max_decoded_frame_bytes,
+                )? {
+                    send_decoded_batch(&tx, reserved, &cancel, &runtime)?;
+                    total_batches = total_batches.saturating_add(1);
+                }
+            }
+        }
+    }
 
     while let Some(work) = decode_rx.blocking_recv() {
         if cancel.is_cancelled() {
@@ -1186,91 +1778,23 @@ fn run_blocking_ipc_decoder(
                 frame,
                 wire_reservation,
             } => {
-                let mut pending = Buffer::from(frame);
-                let _ = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
-                    .map_err(|_| BulkIngestError::InvalidStream {
-                        detail: "malformed Arrow IPC end-of-stream marker".to_owned(),
-                    })?
-                    .map_err(|error| BulkIngestError::InvalidStream {
-                        detail: format!("invalid Arrow IPC end-of-stream marker: {error}"),
-                    })?;
-                let unconsumed = pending.len();
-                drop(pending);
-                drop(wire_reservation);
-                if unconsumed > 0 {
-                    return Err(BulkIngestError::InvalidStream {
-                        detail: format!(
-                            "trailing unconsumed bytes ({unconsumed}) after Arrow IPC end-of-stream"
-                        ),
-                    });
-                }
+                decode_eos_frame(&mut decoder, frame, wire_reservation)?;
             }
             DecodeFrameWork::Message {
                 frame,
                 wire_reservation,
                 batch_reservation,
+                kind: _,
             } => {
-                let mut pending = Buffer::from(frame);
-                let mut decoded_batch = None;
-                while !pending.is_empty() {
-                    let before = pending.len();
-                    // Catch panics from arrow-ipc on malformed caller input, matching
-                    // `scribe::preprocess::NativeSliceProducer::decode_next`.
-                    let decoded = catch_unwind(AssertUnwindSafe(|| decoder.decode(&mut pending)))
-                        .map_err(|_| BulkIngestError::InvalidStream {
-                            detail: "malformed Arrow IPC frame".to_owned(),
-                        })?
-                        .map_err(|error| BulkIngestError::InvalidStream {
-                            detail: format!("invalid Arrow IPC frame: {error}"),
-                        })?;
-                    if let Some(batch) = decoded {
-                        decoded_batch = Some(batch);
-                        break;
-                    }
-                    if pending.len() == before {
-                        break;
-                    }
-                }
-                let unconsumed = pending.len();
-                drop(pending);
-                drop(wire_reservation);
-                if unconsumed > 0 {
-                    return Err(BulkIngestError::InvalidStream {
-                        detail: format!(
-                            "Arrow IPC decoder left {unconsumed} unconsumed bytes in complete frame"
-                        ),
-                    });
-                }
-
-                if let Some(batch) = decoded_batch {
-                    let decoded_bytes = batch_buffer_bytes(&batch);
-                    if decoded_bytes > max_decoded_frame_bytes {
-                        return Err(BulkIngestError::PayloadTooLarge {
-                            bytes: decoded_bytes,
-                            limit: max_decoded_frame_bytes,
-                        });
-                    }
-                    let reserved = match batch_reservation {
-                        Some(ws) => ReservedBatch::try_new_from_workspace(
-                            batch,
-                            &memory_pool,
-                            "bifrost-bulk-ipc-batch",
-                            ws,
-                        )?,
-                        None => {
-                            ReservedBatch::try_new(batch, &memory_pool, "bifrost-bulk-ipc-batch")?
-                        }
-                    };
-                    let send_outcome = runtime.block_on(async {
-                        tokio::select! {
-                            biased;
-                            () = cancel.cancelled() => Err(BulkIngestError::ShuttingDown),
-                            sent = tx.send(reserved) => {
-                                sent.map_err(|_| BulkIngestError::ShuttingDown)
-                            }
-                        }
-                    });
-                    send_outcome?;
+                if let Some(reserved) = decode_message_frame(
+                    &mut decoder,
+                    frame,
+                    wire_reservation,
+                    batch_reservation,
+                    &memory_pool,
+                    max_decoded_frame_bytes,
+                )? {
+                    send_decoded_batch(&tx, reserved, &cancel, &runtime)?;
                     total_batches = total_batches.saturating_add(1);
                 }
             }
@@ -1322,13 +1846,15 @@ pub(crate) async fn stream_ipc_to_channel<S, E>(
     tx: mpsc::Sender<ReservedBatch>,
     memory_pool: Arc<dyn MemoryPool>,
     config: &BulkIngestConfig,
+    effective_cpu: usize,
     cancel: CancellationToken,
 ) -> Result<u64, BulkIngestError>
 where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: Display,
 {
-    let decode_queue_cap = config.channel_capacity.max(2);
+    let worker_count = ipc_decode_worker_count(effective_cpu);
+    let decode_queue_cap = config.channel_capacity.max(worker_count);
     let (decode_tx, decode_rx) = mpsc::channel::<DecodeFrameWork>(decode_queue_cap);
     let decoder_cancel = cancel.child_token();
     let mut decoder_guard = DecoderCancelGuard {
@@ -1345,6 +1871,7 @@ where
             tx,
             decoder_pool,
             max_decoded_frame_bytes,
+            worker_count,
             decoder_task_cancel,
             runtime,
         )
@@ -1581,18 +2108,19 @@ impl IpcStreamState<'_> {
                                 })?;
                             None
                         }
-                        FrameKind::SchemaOrOther => None,
+                        FrameKind::Schema { .. } | FrameKind::Other => None,
                     };
 
                     let frame = self.wire_buf.split_to(wire_len).freeze();
                     let wire_reservation = self.wire_reservation.split(wire_len);
-                    if matches!(kind, FrameKind::SchemaOrOther) {
+                    if matches!(kind, FrameKind::Schema { .. } | FrameKind::Other) {
                         self.has_seen_schema = true;
                     }
                     self.send_decode_work(DecodeFrameWork::Message {
                         frame,
                         wire_reservation,
                         batch_reservation,
+                        kind,
                     })
                     .await?;
                 }
@@ -1702,8 +2230,15 @@ mod tests {
 
             let reader_pool = Arc::clone(&pool);
             let reader_task = tokio::spawn(async move {
-                stream_ipc_to_channel(chunked_stream(wire, 17), tx, reader_pool, &config, cancel)
-                    .await
+                stream_ipc_to_channel(
+                    chunked_stream(wire, 17),
+                    tx,
+                    reader_pool,
+                    &config,
+                    16,
+                    cancel,
+                )
+                .await
             });
 
             let mut decoded = Vec::new();
@@ -1738,7 +2273,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let stalled = stream::pending::<Result<Bytes, std::io::Error>>();
 
-        let error = stream_ipc_to_channel(stalled, tx, Arc::clone(&pool), &config, cancel)
+        let error = stream_ipc_to_channel(stalled, tx, Arc::clone(&pool), &config, 16, cancel)
             .await
             .expect_err("stalled stream must time out");
         assert!(matches!(error, BulkIngestError::Timeout { .. }));
@@ -1764,6 +2299,7 @@ mod tests {
             tx,
             Arc::clone(&pool),
             &config,
+            16,
             cancel,
         )
         .await
@@ -1786,6 +2322,7 @@ mod tests {
             tx,
             Arc::clone(&pool),
             &config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -1802,6 +2339,7 @@ mod tests {
             tx,
             Arc::clone(&pool),
             &config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -1825,6 +2363,7 @@ mod tests {
             tx,
             Arc::clone(&tiny_pool),
             &config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -1872,6 +2411,7 @@ mod tests {
             tx,
             Arc::clone(&pool),
             &config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -1922,6 +2462,7 @@ mod tests {
             tx,
             Arc::clone(&pool),
             &config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -1958,6 +2499,7 @@ mod tests {
                 batch_tx,
                 reader_pool,
                 &config,
+                16,
                 CancellationToken::new(),
             )
             .await
@@ -2046,6 +2588,7 @@ mod tests {
                 tx,
                 Arc::clone(&pool),
                 &config,
+                16,
                 CancellationToken::new(),
             )
             .await
@@ -2091,6 +2634,7 @@ mod tests {
                 batch_tx,
                 reader_pool,
                 &config,
+                16,
                 CancellationToken::new(),
             )
             .await
@@ -2140,6 +2684,7 @@ mod tests {
             oom_tx,
             Arc::clone(&tiny_pool),
             &oom_config,
+            16,
             CancellationToken::new(),
         )
         .await
@@ -2323,6 +2868,7 @@ mod tests {
                 tx,
                 reader_pool,
                 &config,
+                16,
                 CancellationToken::new(),
             )
             .await
@@ -2457,6 +3003,74 @@ mod tests {
             failures.is_empty(),
             "r3_same_ipc_backing_is_charged_once failures:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn parallel_lz4_decode_preserves_fifo_order_and_releases_reservations() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let batch_count: i64 = 24;
+        let batches: Vec<RecordBatch> = (0..batch_count)
+            .map(|seq| {
+                let ids: Vec<i64> = (0..128).map(|i| seq * 1_000 + i).collect();
+                let labels: Vec<String> = (0..128).map(|i| format!("row-{seq}-{i}")).collect();
+                let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(ids)),
+                        Arc::new(StringArray::from(label_refs)),
+                    ],
+                )
+                .expect("build test batch")
+            })
+            .collect();
+
+        let wire = encode_ipc_stream(&batches, Some(CompressionType::LZ4_FRAME));
+        let pool = bounded_memory_pool(32 << 20);
+        let config = BulkIngestConfig::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        let reader_pool = Arc::clone(&pool);
+        let handle = tokio::spawn(async move {
+            stream_ipc_to_channel(
+                chunked_stream(wire, 1024),
+                tx,
+                reader_pool,
+                &config,
+                16,
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        let mut received = Vec::new();
+        while let Some(reserved) = rx.recv().await {
+            let first_id = reserved
+                .batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id column")
+                .value(0);
+            received.push(first_id);
+        }
+        let decoded_count = handle
+            .await
+            .expect("join decoder task")
+            .expect("parallel LZ4 decode succeeds");
+        assert_eq!(decoded_count, u64::try_from(batch_count).expect("positive"));
+        let expected: Vec<i64> = (0..batch_count).map(|seq| seq * 1_000).collect();
+        assert_eq!(
+            received, expected,
+            "parallel decode must preserve exact FIFO order"
+        );
+        assert_eq!(
+            pool.reserved(),
+            0,
+            "all reservations must release to 0 after parallel LZ4 decode"
         );
     }
 }

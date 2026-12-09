@@ -13,6 +13,7 @@ import { createServer, request as forward, type IncomingMessage, type ServerResp
 import type { AddressInfo } from 'node:net';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
+import { LIVE_MS } from './board';
 
 type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string };
 type Fixture = { origin: string; server: string; seededAt: string; tenants: [Tenant, Tenant] };
@@ -20,6 +21,9 @@ type Fixture = { origin: string; server: string; seededAt: string; tenants: [Ten
 const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
 const [A, B] = fixture?.tenants ?? [];
 const timeout = 120_000;
+
+/** Poll `read` until its assertion passes, for longer than a navigation that discovers routes first takes. */
+const eventually = <T>(read: () => T | Promise<T>, options?: { timeout?: number }) => expect.poll(read, { timeout: 15_000, interval: 100, ...options });
 
 /** One upstream request the BFF made: its method, path with query, and for a query its SQL. */
 type Upstream = { method: string; path: string; sql?: string };
@@ -158,8 +162,9 @@ async function step({ requests, idle }: Board, act: () => Promise<unknown>, unti
 /** A browser request whose replies `page` holds until each is released, in any order. */
 async function holding({ page, held: all, forget }: Board, pattern: RegExp) {
   const held: Route[] = [];
+  const matches = (url: URL) => pattern.test(url.pathname + url.search);
   await page.route(
-    (url) => pattern.test(url.pathname + url.search),
+    matches,
     (route) => {
       all.add(route.request());
       held.push(route);
@@ -173,7 +178,7 @@ async function holding({ page, held: all, forget }: Board, pattern: RegExp) {
       all.delete(request);
       return held[index].continue().catch(() => forget(request));
     },
-    stop: () => page.unroute((url) => pattern.test(url.pathname + url.search)),
+    stop: () => page.unroute(matches),
   };
 }
 
@@ -230,18 +235,18 @@ test('17: a same-document workspace change shows only the destination, holding i
       // B's support is held from its first load, so B has never shown an answer.
       const support = await holding(board, /\/support\?/);
       await open(board, path(B));
-      await expect.poll(() => page.locator('main').innerText()).toContain(own);
+      await eventually(() => page.locator('main').innerText()).toContain(own);
       const fromB = support.held.length;
       expect(fromB).toBeGreaterThan(0);
       // A, with its support in flight too.
       await route(page, path(A));
-      await expect.poll(() => page.locator('main').innerText()).toContain('alpha-');
-      await expect.poll(() => support.held.length).toBeGreaterThan(fromB);
+      await eventually(() => page.locator('main').innerText()).toContain('alpha-');
+      await eventually(() => support.held.length).toBeGreaterThan(fromB);
       const fromA = support.held.length;
       // Back to B in the same document: B's support is held again, and A's older replies are released.
       await page.goBack();
-      await expect.poll(() => page.locator('main').innerText()).toContain(own);
-      await expect.poll(() => support.held.length).toBeGreaterThan(fromA);
+      await eventually(() => page.locator('main').innerText()).toContain(own);
+      await eventually(() => support.held.length).toBeGreaterThan(fromA);
       for (let index = 0; index < fromA; index += 1) await support.release(index);
       await board.idle();
       expect(await page.locator('main').innerText()).not.toContain('alpha');
@@ -250,7 +255,7 @@ test('17: a same-document workspace change shows only the destination, holding i
       // B's own support settles normally.
       await support.stop();
       for (let index = fromA; index < support.held.length; index += 1) await support.release(index);
-      await expect.poll(answered).toContain(settled);
+      await eventually(answered).toContain(settled);
       expect(await railText(page)).toContain(path === logs ? 'beta' : 'completed');
       expect(await page.locator('main').innerText()).not.toContain('alpha');
     }
@@ -264,25 +269,25 @@ test('07: drag and reset show only the resulting window, whatever order support 
   const { page, context } = board;
   try {
     await open(board, logs(A));
-    await expect.poll(() => railText(page)).toContain('70');
+    await eventually(() => railText(page)).toContain('70');
     const support = await holding(board, /\/observe\/support\?/);
     // Drag across the newest part of the hour, then reset, holding every support read.
     await drag(page, 0.75, 0.95);
-    await expect.poll(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
+    await eventually(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
     const zoomed = new URL(page.url()).searchParams;
     const inside = seededIn(A, zoomed.get('from')!, zoomed.get('to')!);
     expect(inside).toBeGreaterThan(0);
     expect(inside).toBeLessThan(A.records);
-    await expect.poll(() => shownIds(page, A.service).then((ids) => ids.length)).toBe(Math.min(inside, 50));
+    await eventually(() => shownIds(page, A.service).then((ids) => ids.length)).toBe(Math.min(inside, 50));
     // While waiting, the old window's totals and counts are gone.
     expect(await railText(page)).not.toContain('70');
     const zoomReads = support.held.length;
     await page.getByRole('button', { name: 'Reset zoom' }).click();
-    await expect.poll(() => new URL(page.url()).searchParams.get('from')).toBeNull();
-    await expect.poll(() => support.held.length).toBeGreaterThan(zoomReads);
+    await eventually(() => new URL(page.url()).searchParams.get('from')).toBeNull();
+    await eventually(() => support.held.length).toBeGreaterThan(zoomReads);
     // The reset window's replies first, then the superseded zoom's, late.
     for (let index = zoomReads; index < support.held.length; index += 1) await support.release(index);
-    await expect.poll(() => railText(page)).toContain('70');
+    await eventually(() => railText(page)).toContain('70');
     for (let index = 0; index < zoomReads; index += 1) await support.release(index);
     await board.idle();
     expect(await railText(page)).toContain('70');
@@ -292,17 +297,17 @@ test('07: drag and reset show only the resulting window, whatever order support 
 
     // Verify: a window before every execution shows none, and its replies never show the whole hour's.
     await open(board, verify(A));
-    await expect.poll(() => page.locator('main').innerText()).toContain('70 executions');
+    await eventually(() => page.locator('main').innerText()).toContain('70 executions');
     const verifySupport = await holding(board, /\/verify\/support\?/);
     await drag(page, 0.05, 0.3);
-    await expect.poll(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
-    await expect.poll(() => page.locator('main').innerText()).not.toContain('alpha-verifier');
+    await eventually(() => new URL(page.url()).searchParams.get('from')).not.toBeNull();
+    await eventually(() => page.locator('main').innerText()).not.toContain('alpha-verifier');
     expect(await page.locator('main').innerText()).not.toContain('70 executions');
     const before = verifySupport.held.length;
     await page.getByRole('button', { name: 'Reset zoom' }).click();
-    await expect.poll(() => verifySupport.held.length).toBeGreaterThan(before);
+    await eventually(() => verifySupport.held.length).toBeGreaterThan(before);
     for (let index = before; index < verifySupport.held.length; index += 1) await verifySupport.release(index);
-    await expect.poll(() => page.locator('main').innerText()).toContain('70 executions');
+    await eventually(() => page.locator('main').innerText()).toContain('70 executions');
     for (let index = 0; index < before; index += 1) await verifySupport.release(index);
     await board.idle();
     expect(await page.locator('main').innerText()).toContain('70 executions');
@@ -316,8 +321,8 @@ test('08: facets follow the URL through paging, close, Back and Forward at two s
   const board = await signedIn();
   const { page, context } = board;
   const facet = (name: string) => page.getByRole('button', { name: new RegExp(`^[+−] ${name}$`, 'i') });
-  const expanded = (name: string, open: boolean) => () => expect.poll(() => facet(name).getAttribute('aria-expanded')).toBe(String(open));
-  const firstId = (id: string) => () => expect.poll(() => shownIds(page, id.split('-')[0]).then((ids) => ids[0])).toBe(id);
+  const expanded = (name: string, open: boolean) => () => eventually(() => facet(name).getAttribute('aria-expanded')).toBe(String(open));
+  const firstId = (id: string) => () => eventually(() => shownIds(page, id.split('-')[0]).then((ids) => ids[0])).toBe(id);
   try {
     const budgets: unknown[] = [];
     for (const tenant of [A, B]) {
@@ -367,10 +372,10 @@ test('08: facets follow the URL through paging, close, Back and Forward at two s
     expect(empty()).toBe('');
     expect(sorted.upstream).toEqual(['list']);
     await page.getByText('alpha-069').click();
-    await expect.poll(() => new URL(page.url()).searchParams.get('log')).not.toBeNull();
+    await eventually(() => new URL(page.url()).searchParams.get('log')).not.toBeNull();
     expect(empty()).toBe('');
     await page.getByRole('button', { name: 'Close log record' }).click();
-    await expect.poll(() => new URL(page.url()).searchParams.get('log')).toBeNull();
+    await eventually(() => new URL(page.url()).searchParams.get('log')).toBeNull();
     expect(empty()).toBe('');
     expect(new URL(page.url()).searchParams.get('sort')).toBe('time_unix_nano:asc');
     expect(await railText(page)).toBe('');
@@ -378,11 +383,11 @@ test('08: facets follow the URL through paging, close, Back and Forward at two s
 
     // Verify keeps its default facets and reads an extra one once.
     await open(board, verify(A));
-    await expect.poll(() => railText(page)).toContain('completed');
+    await eventually(() => railText(page)).toContain('completed');
     const verifier = await step(board, () => facet('verifier').click(), expanded('verifier', true));
     expect(verifier.browser).toEqual([expect.stringMatching(/\/verify\/support\?.*facets=verifier_card_uid/)]);
     expect(verifier.upstream).toEqual(['facet:verifier_card_uid']);
-    await expect.poll(() => railText(page)).toContain('alpha-verifier');
+    await eventually(() => railText(page)).toContain('alpha-verifier');
     expect(await step(board, () => facet('verifier').click(), expanded('verifier', false))).toEqual({ browser: [], upstream: [] });
     expect(await railText(page)).not.toContain('alpha-verifier');
     expect(await railText(page)).toContain('completed');
@@ -405,7 +410,7 @@ test('09: Older then Newer returns to the first page, and a population or sort c
   const { page, context } = board;
   const ids = (from: number, count: number) => Array.from({ length: count }, (_, i) => `alpha-${String(from + i).padStart(3, '0')}`);
   const cursor = () => ['after', 'before'].some((key) => new URL(page.url()).searchParams.has(key));
-  const showing = (expected: string[]) => () => expect.poll(() => shownIds(page, 'alpha')).toEqual(expected);
+  const showing = (expected: string[]) => () => eventually(() => shownIds(page, 'alpha')).toEqual(expected);
   const older = () => page.getByRole('button', { name: 'Older ›' }).click();
   const newer = () => page.getByRole('button', { name: '‹ Newer' }).click();
   try {
@@ -425,20 +430,120 @@ test('09: Older then Newer returns to the first page, and a population or sort c
     const top = await executionIds(page);
     expect(top).toHaveLength(50);
     const rest = () => executionIds(page).then((now) => now.length === 20 && now.every((id) => !top.includes(id)));
-    await step(board, older, () => expect.poll(rest).toBe(true));
+    await step(board, older, () => eventually(rest).toBe(true));
     const tail = await executionIds(page);
-    await step(board, newer, () => expect.poll(() => executionIds(page)).toEqual(top));
-    await step(board, older, () => expect.poll(rest).toBe(true));
+    await step(board, newer, () => eventually(() => executionIds(page)).toEqual(top));
+    await step(board, older, () => eventually(rest).toBe(true));
     expect(cursor()).toBe(true);
-    await step(board, () => page.getByRole('button', { name: /^failed\b/ }).first().click(), () => expect.poll(() => executionIds(page).then((now) => now.length)).toBe(23));
+    await step(board, () => page.getByRole('button', { name: /^failed\b/ }).first().click(), () => eventually(() => executionIds(page).then((now) => now.length)).toBe(23));
     expect(cursor()).toBe(false);
     await open(board, verify(A));
-    await step(board, older, () => expect.poll(rest).toBe(true));
+    await step(board, older, () => eventually(rest).toBe(true));
     expect(cursor()).toBe(true);
-    await step(board, () => page.getByRole('columnheader', { name: /^Time/i }).getByRole('button').click(), () => expect.poll(() => new URL(page.url()).searchParams.get('sort')).not.toBeNull());
+    await step(board, () => page.getByRole('columnheader', { name: /^Time/i }).getByRole('button').click(), () => eventually(() => new URL(page.url()).searchParams.get('sort')).not.toBeNull());
     expect(cursor()).toBe(false);
     expect(await executionIds(page)).toEqual([...top, ...tail].reverse().slice(0, 50));
   } finally {
     await context.close();
   }
 }, timeout);
+
+/** Write `bodies` as `tenant`'s newest logs through public OTLP ingest, as an exporter would. */
+async function ingest(tenant: Tenant, bodies: readonly string[]) {
+  const now = BigInt(Date.now()) * 1_000_000n;
+  const response = await fetch(`${fixture.server}/v1/logs`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-wyrd-api-key': tenant.adminKey },
+    body: JSON.stringify({
+      resourceLogs: [
+        {
+          resource: { attributes: [{ key: 'service.name', value: { stringValue: tenant.service } }] },
+          scopeLogs: [{ scope: { name: 'board' }, logRecords: bodies.map((body, index) => ({ timeUnixNano: String(now - BigInt(index)), severityText: 'INFO', body: { stringValue: body } })) }],
+        },
+      ],
+    }),
+  });
+  expect(response.ok).toBe(true);
+}
+
+/** The board's list reads (route data) among `requests`. */
+const listReads = (requests: readonly string[]) => requests.filter((path) => /\/(observe|verify)\.data\?/.test(path));
+
+test('06: Live holds an investigated list across ticks, counts distinct arrivals, resumes, and stops on Pause or departure', async () => {
+  const board = await signedIn();
+  const { page, context, requests } = board;
+  const notice = page.getByRole('button', { name: /^Live paused/ });
+  try {
+    // An opened record holds the Logs list until Resume, while Live keeps reading.
+    await open(board, logs(A, '&live=1'));
+    expect((await shownIds(page, 'alpha'))[0]).toBe('alpha-000');
+    await page.getByText('alpha-003').click();
+    await eventually(() => new URL(page.url()).searchParams.get('log')).not.toBeNull();
+    await eventually(() => notice.innerText()).toBe('Live paused · Resume');
+    await ingest(A, ['alpha-new-1', 'alpha-new-2']);
+    requests.length = 0;
+    await eventually(() => notice.innerText(), { timeout: 3 * LIVE_MS }).toBe('Live paused · ↑ 2 new records');
+    const shown = await shownIds(page, 'alpha');
+    expect(shown.slice(0, 2)).toEqual(['alpha-000', 'alpha-001']);
+    // Another tick with no arrival counts the same two once.
+    const ticked = listReads(requests).length;
+    await eventually(() => listReads(requests).length, { timeout: 2 * LIVE_MS }).toBeGreaterThan(ticked);
+    await board.idle();
+    expect(await notice.innerText()).toBe('Live paused · ↑ 2 new records');
+    expect(await shownIds(page, 'alpha')).toEqual(shown);
+    await notice.click();
+    await eventually(() => page.locator('main').innerText()).toContain('alpha-new-1');
+    expect(await notice.count()).toBe(0);
+    await page.getByRole('button', { name: 'Close log record' }).click();
+
+    // Hovering holds too, and leaving the list shows the latest rows.
+    await page.locator('main table').hover();
+    await eventually(() => notice.count()).toBe(1);
+    await page.mouse.move(5, 5);
+    await eventually(() => notice.count()).toBe(0);
+
+    // A refresh whose list reply is held past a tick issues no second refresh; released, its list then its support are read.
+    for (const path of [logs(A, '&live=1'), verify(A, '?live=1')]) {
+      await open(board, path);
+      const list = await holding(board, /\/(observe|verify)\.data\?/);
+      requests.length = 0;
+      await eventually(() => list.held.length, { timeout: 2 * LIVE_MS }).toBe(1);
+      // Absence is observed over a whole Live period: no second refresh starts while this one waits.
+      await page.waitForTimeout(LIVE_MS + 2_000);
+      expect(list.held).toHaveLength(1);
+      expect(requests).toEqual([expect.stringMatching(/\.data\?/)]);
+      await list.stop();
+      await list.release(0);
+      await eventually(() => requests.some((path) => path.includes('/support?'))).toBe(true);
+      await board.idle();
+      expect(requests[0]).toMatch(/\.data\?/);
+      expect(requests.slice(1).length).toBeGreaterThan(0);
+      expect(requests.slice(1).every((path) => path.includes('/support?'))).toBe(true);
+    }
+
+    // Pause stops the cadence.
+    await open(board, verify(A, '?live=1'));
+    await page.getByRole('button', { name: 'Live', pressed: true }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('live')).toBeNull();
+    await board.idle();
+    requests.length = 0;
+    await page.waitForTimeout(LIVE_MS + 2_000);
+    expect(requests).toEqual([]);
+
+    // Leaving retires the pending cycle: a held refresh released after departure updates nothing and schedules nothing.
+    await open(board, logs(A, '&live=1'));
+    const list = await holding(board, /\/observe\.data\?/);
+    await eventually(() => list.held.length, { timeout: 2 * LIVE_MS }).toBe(1);
+    await route(page, `/t/${A.key}`);
+    await eventually(() => new URL(page.url()).pathname).toBe(`/t/${A.key}`);
+    await list.stop();
+    await list.release(0);
+    requests.length = 0;
+    await page.waitForTimeout(LIVE_MS + 2_000);
+    expect(requests).toEqual([]);
+    expect(new URL(page.url()).pathname).toBe(`/t/${A.key}`);
+  } finally {
+    await context.close();
+  }
+}, 4 * timeout);
+

@@ -717,6 +717,7 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     const filesNext = page.getByTestId('files-next');
     await eventually(() => filesNext.count()).toBe(1);
     await ensureDirOpen(page, 'z-batch');
+    await eventually(() => page.locator('details[data-dir="z-batch"] a[data-path]').count()).toBeGreaterThan(0);
     const filePage1Paths = await page.locator('[data-testid="tree"] a[data-path]').evaluateAll((links) => links.map((a) => a.getAttribute('data-path') ?? ''));
     expect(filePage1Paths.length).toBeGreaterThan(0);
     expect(filePage1Paths.length).toBeLessThanOrEqual(50);

@@ -854,6 +854,214 @@ async fn usage_ui_journey() {
     );
 }
 
+/// One board tenant's seed: its route key, the service its records name,
+/// its Verifier's name, and how many logs and executions it holds.
+struct BoardSeed {
+    tenant: &'static str,
+    service: &'static str,
+    severity: &'static str,
+    verifier: &'static str,
+    records: usize,
+}
+
+/// POST `body` to `path` as `token` under a fresh idempotency key and return
+/// the JSON reply.
+///
+/// # Panics
+/// Panics when the request fails or does not succeed.
+async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
+    let response = reqwest::Client::new()
+        .post(format!("{server}{path}"))
+        .header("x-wyrd-access-token", format!("Bearer {token}"))
+        .header("Idempotency-Key", uuid::Uuid::now_v7().to_string())
+        .json(&body)
+        .send()
+        .await
+        .expect("server answers");
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "{path} returned {status}: {body}");
+    body
+}
+
+/// Seed one board tenant through public HTTP: `records` OTLP log records,
+/// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
+/// `ERROR` past the first, and `records` direct verifications of its
+/// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
+/// failing every third. Returns the tenant's admin key and the verified
+/// Prompt's 1.0.0 uid.
+///
+/// # Panics
+/// Panics when any seed write is refused.
+async fn seed_board(
+    srv: &WyrdTestServer,
+    server: &str,
+    seed: &BoardSeed,
+    now_ns: i64,
+) -> (String, String) {
+    let tenant = srv.seed_tenant(seed.tenant).await.expect("tenant seeds");
+    for (namespace, table) in [("traces", "spans"), ("logs", "records")] {
+        srv.ensure_builtin_table_for_test(tenant, namespace, table)
+            .await
+            .expect("signal table provisions");
+    }
+    let admin_key = srv
+        .bootstrap_service_in_tenant(tenant, &format!("{}-admin", seed.tenant), &["admin"])
+        .await
+        .expect("admin bootstraps")
+        .api_key()
+        .expect("a service has a key")
+        .expose_secret()
+        .to_owned();
+    let records: Vec<Value> = (0..seed.records)
+        .map(|index| {
+            let severity = if index % 2 == 1 {
+                "ERROR"
+            } else {
+                seed.severity
+            };
+            json!({
+                "timeUnixNano": (now_ns - 30_000_000_000 * (index as i64 + 1)).to_string(),
+                "severityText": severity,
+                "body": { "stringValue": format!("{}-{index:03}", seed.service) },
+            })
+        })
+        .collect();
+    let logs = reqwest::Client::new()
+        .post(format!("{server}/v1/logs"))
+        .header("x-wyrd-api-key", &admin_key)
+        .json(&json!({ "resourceLogs": [{
+            "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": seed.service } }] },
+            "scopeLogs": [{ "scope": { "name": "board" }, "logRecords": records }],
+        }] }))
+        .send()
+        .await
+        .expect("OTLP answers");
+    assert!(logs.status().is_success(), "logs ingest: {}", logs.status());
+
+    let token = access_token(server, &admin_key).await;
+    let prompt = |version: &str| {
+        json!({ "apiVersion": "wyrd/v1", "kind": "Prompt",
+            "metadata": { "name": format!("{}-prompt", seed.service), "version": version },
+            "spec": { "provider": "openai", "model": "gpt-4o", "messages": [{ "role": "user", "content": version }] },
+            "artifacts": [] })
+    };
+    let subject = post(
+        server,
+        &token,
+        "/v1/cards",
+        json!({ "submissions": [prompt("1.0.0")] }),
+    )
+    .await;
+    let verifier = post(server, &token, "/v1/cards", json!({ "submissions": [
+        { "apiVersion": "wyrd/v1", "kind": "Verifier",
+          "metadata": { "name": seed.verifier, "version": "1.0.0" },
+          "spec": { "inputs": { "answer": { "type": "json" } }, "requirements": [{
+              "id": "answer-is-one", "statement": "The answer is one.",
+              "check": { "kind": "assert", "path": "inputs.answer", "operator": "equals", "expected": 1 } }] },
+          "artifacts": [] },
+    ] })).await;
+    post(
+        server,
+        &token,
+        "/v1/cards",
+        json!({ "submissions": [prompt("2.0.0")] }),
+    )
+    .await;
+    let uid = |declared: Value| {
+        declared["outcomes"][0]["card_ref"]["uid"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no uid in {declared}"))
+            .to_owned()
+    };
+    let (subject, verifier) = (uid(subject), uid(verifier));
+    for index in 0..seed.records {
+        post(server, &token, "/v1/verification/execute", json!({
+            "verifier_card_uid": verifier,
+            "card_uid": subject,
+            "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
+        })).await;
+    }
+    (admin_key, subject)
+}
+
+/// The Verify and Observe board journey: a real Chromium at the public
+/// origin of a production BFF, which the Vitest journey starts in front of a
+/// recording proxy to one bound Wyrd server, over two workspaces whose
+/// filters match and whose seeded records differ.
+///
+/// `board-a` holds 70 logs and 70 executions, more than one 50-row page;
+/// `board-b` holds 3 of each, so each read budget is observed at two sizes.
+/// Every record is written through public HTTP (OTLP logs, Card declaration
+/// and direct verification), and the Vitest journey
+/// `app/lib/board.integration.test.ts` ingests more logs while Live holds.
+///
+/// # Panics
+/// Panics when setup fails or the Vitest journey does not pass.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a built UI; run via `mise run test:board:ui`"]
+async fn board_ui_journey() {
+    let host = format!("localhost:{}", free_port());
+    let origin = format!("http://{host}");
+    let srv = WyrdTestServerBuilder::default()
+        .start_bound()
+        .await
+        .expect("server starts");
+    let server = srv.base_url().expect("bound server has a URL").to_owned();
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock is after the epoch")
+            .as_nanos(),
+    )
+    .expect("now fits in i64 nanoseconds");
+    let seeds = [
+        BoardSeed {
+            tenant: "board-a",
+            service: "alpha",
+            severity: "INFO",
+            verifier: "alpha-verifier",
+            records: 70,
+        },
+        BoardSeed {
+            tenant: "board-b",
+            service: "beta",
+            severity: "WARN",
+            verifier: "beta-verifier",
+            records: 3,
+        },
+    ];
+    let mut tenants = Vec::new();
+    for seed in &seeds {
+        let (admin_key, prompt) = seed_board(&srv, &server, seed, now_ns).await;
+        tenants.push(json!({
+            "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
+            "records": seed.records, "adminKey": admin_key, "prompt": prompt,
+        }));
+    }
+    srv.flush_bifrost().await.expect("seeded records flush");
+
+    let fixture = json!({ "origin": origin, "server": server, "seededAt": now_ns.to_string(), "tenants": tenants });
+    let mut vitest = Command::new("pnpm");
+    vitest
+        .current_dir(ui_dir())
+        .args(["exec", "vitest", "run", "app/lib/board.integration.test.ts"])
+        .env("WYRD_UI_INTEGRATION", "1")
+        .env("WYRD_UI_BOARD", fixture.to_string());
+    if let Some(filter) = std::env::var("WYRD_UI_BOARD_FILTER")
+        .ok()
+        .filter(|f| !f.is_empty())
+    {
+        vitest.args(["-t", &filter]);
+    }
+    let status = tokio::task::spawn_blocking(move || vitest.status())
+        .await
+        .expect("vitest task joins")
+        .expect("vitest runs");
+    srv.shutdown().await.expect("server shuts down");
+    assert!(status.success(), "the board UI journey failed: {status}");
+}
+
 /// The production onboarding UI journey: a real Chromium at the public
 /// origin of a production BFF in front of one bound Wyrd server, with the
 /// repository Mailpit as the deployment's mail relay, and the journey's own

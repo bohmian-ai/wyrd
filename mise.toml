@@ -823,6 +823,20 @@ pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell 
 pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
 cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E 'test(=identity_ui_e2e::production_ui_bff_journey) | test(=identity_ui_e2e::onboarding_ui_journey) | test(=identity_ui_e2e::usage_ui_journey)'
 """
+[tasks."test:board:ui"]
+description = """The Verify and Observe board journey: a real Chromium through a production BFF and a recording proxy in
+front of one bound Wyrd server, over two seeded workspaces. Builds the UI first."""
+depends = ["ts:build"]
+run = """
+scripts/postgres/with-test-postgres.sh -- bash -lc '
+set -e
+mise run db:migrate:inner
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui install --frozen-lockfile
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui exec playwright install --only-shell chromium
+pnpm --dir crates/wyrd/wyrd-server/wyrd-ui build
+cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=identity_ui_e2e::board_ui_journey)"
+'
+"""
 [tasks."test:identity:ui:container"]
 description = """Official Debian image: real Keycloak sign-in, session use on pages and /v1, refusals, restart
 continuity, and logout at nginx's public origin. Builds the image on Linux."""

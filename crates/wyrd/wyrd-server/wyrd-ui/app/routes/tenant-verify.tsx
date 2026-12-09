@@ -257,7 +257,7 @@ export default function TenantVerify() {
         ) : (
           <>
             {/* 2 Compact Stacked Bar Charts — 1:1 with Svelte */}
-            {charts && (
+            {(charts || current.from) && (
               <section className="grid gap-2" aria-label="Timelines" aria-busy={support.pending}>
                 <p className="m-0 flex items-center gap-3 font-mono text-[11px] uppercase tracking-[0.06em] text-[var(--muted)]">
                   Drag across either chart to zoom both
@@ -271,10 +271,10 @@ export default function TenantVerify() {
                     </button>
                   )}
                 </p>
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {charts && <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   <WyrdChart chart={charts.verdicts} bars colors={VERDICTS} headline={counted(charts.verdicts)} themeMode={themeMode} onRangeSelect={brushed} />
                   <WyrdChart chart={charts.verifiers} bars colors={verifierColors} headline={counted(charts.verifiers)} themeMode={themeMode} onRangeSelect={brushed} />
-                </div>
+                </div>}
               </section>
             )}
             {!charts && !support.problem && counts && (

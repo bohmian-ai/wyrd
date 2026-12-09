@@ -11,7 +11,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, data as answer, redirect, useLoaderData, useLocation, useNavigate, useNavigation, type ActionFunctionArgs, type LoaderFunctionArgs } from 'react-router';
 import { Cards, type AnalyticsAsset, type CardTypes, type DashboardExecution } from 'wyrd-ai';
 import type { ActionIntent, ActionState, CardRef, Loaded } from 'wyrd-ai-ui/contract';
@@ -44,6 +44,7 @@ import {
 } from 'wyrd-ai-ui/loaders';
 import { nodeExecutor } from 'wyrd-ai-ui/node';
 import { CARD_TABS, PROMPT_TABS, SERVICE_TABS, SUBJECT_TABS, VERIFIER_TABS, readDetail, writeDetail, type DetailState } from '$lib/cards-host';
+import { experimentExecutor, nextExperimentState, readExperimentState, writeExperimentState } from '$lib/experiment-host';
 import { RANGES, type ChartDefinition } from '$lib/dashboards-host';
 import { call, id, settle } from '$lib/server/admin';
 import type { BrowserSession } from '$lib/server/auth/browser-sessions';
@@ -57,8 +58,9 @@ import { CardFacts, CardFiles, PromptMessages, PromptVariables, RelationshipList
 import { ServiceDeclared, ServiceOverview, SubjectOverview } from '~/components/cards/KindViews';
 import { ServiceCharts, type ChartsActed, type ServiceChartsData } from '~/components/cards/ServiceCharts';
 import { Crumbs } from '~/components/Crumbs';
+import { ExperimentWorkspace } from '~/components/experiments/ExperimentWorkspace';
 import { BODY, CONTROL, LINK, MONO, ProblemNotice } from '~/components/repositories/parts';
-import { EmptyState, Notice, cn } from '~/components/ui/primitives';
+import { EmptyState, cn } from '~/components/ui/primitives';
 import { requireTenantSession, tenantAction } from '~/server/session';
 
 /** A link drawn as the primary `Button`: the header's one primary action. */
@@ -88,6 +90,7 @@ interface DetailData {
   readonly artifacts?: ArtifactTableProps;
   readonly ranges?: SubjectRanges;
   readonly prompt?: { readonly messages: PromptMessagesProps; readonly variables: PromptVariablesProps; readonly usedBy: UsedByProps };
+  readonly experiment?: boolean;
 }
 
 /** The kinds of referencing Cards a page's Relationships lists, when another panel already lists the rest. */
@@ -164,6 +167,7 @@ export async function loader({ params, request }: LoaderFunctionArgs): Promise<D
     const [header, diff] = await Promise.all([heading, loadPanel('VersionDiff', { cardRef, ...(state.versions ? { cursor: state.versions } : {}), ...compared }, context) as Promise<VersionDiffProps | Problem>]);
     return { ...shown, header, diff };
   }
+  if (kind === 'Experiment') return { ...shown, header: await heading, experiment: true };
   const kinds = OTHER_INBOUND[kind];
   const relationships = panel('RelationshipList', { cardRef, ...(state.inbound ? { cursor: state.inbound } : {}), ...(kinds ? { kinds } : {}) }) as Promise<RelationshipListProps>;
   const facts = panel('CardFacts', one) as Promise<CardFactsProps>;
@@ -341,6 +345,7 @@ export default function TenantCardsDetail() {
   const going = useNavigation().location;
   const base = `/t/${encodeURIComponent(data.tenantKey)}`;
   const [actions, setActions] = useState<Record<string, ActionState>>({});
+  const expExecutor = useMemo(() => experimentExecutor(data.tenantKey), [data.tenantKey]);
   const { cardRef, state, header } = data;
   const card = header?.result.state === 'populated' ? header.result.data.card : undefined;
   /** The exact Card shown, by the UID its records and executions carry. */
@@ -463,16 +468,26 @@ export default function TenantCardsDetail() {
   else if (data.yaml) body = <CardFacts {...data.yaml} />;
   else if (data.diff) body = 'code' in data.diff ? <ProblemNotice problem={data.diff} /> : <VersionDiff {...data.diff} actions={actions} onaction={onaction('VersionDiff')} link={link('VersionDiff')} />;
   else if (data.versions && cardRef) body = <VersionList base={base} current={cardRef} cursor={state?.versions} versions={data.versions} />;
-  else if (data.facts && data.relationships && cardRef)
+  else if (data.experiment && cardRef && uid) {
+    const search = new URLSearchParams(here.search);
+    const expState = readExperimentState(search);
+    const expHref = (patch: Parameters<typeof nextExperimentState>[1]) => `${here.pathname}${writeExperimentState(nextExperimentState(expState, patch), search)}`;
+    body = (
+      <ExperimentWorkspace
+        experiment={{ kind: 'Experiment', name: cardRef.name, version: cardRef.version, uid }}
+        description={(card?.spec as { description?: string } | undefined)?.description}
+        state={expState}
+        executor={expExecutor}
+        href={expHref}
+        go={(patch) => void navigate(expHref(patch), { preventScrollReset: true })}
+        artifactHref={(artifactUid, path, inline) => `${base}/cards/artifact?${new URLSearchParams({ uid: artifactUid, path, ...(inline ? { inline: '1' } : {}) })}`}
+        title={false}
+      />
+    );
+  } else if (data.facts && data.relationships && cardRef)
     body = (
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_380px]">
         <div className={COLUMN}>
-          {cardRef.kind === 'Experiment' && (
-            <Notice
-              title="Experiment detail is not available yet"
-              detail="The Experiment view of runs and verdicts is pending the verdict-response-mapping change. This version's metadata, relationships, files and YAML are complete below and in the tabs."
-            />
-          )}
           {data.verifier ? (
             <VerifierDefinition key={`${cardRef.name}@${cardRef.version}`} {...data.verifier.definition} />
           ) : data.service && card ? (

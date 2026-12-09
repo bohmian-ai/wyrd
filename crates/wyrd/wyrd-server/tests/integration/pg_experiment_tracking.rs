@@ -19,7 +19,7 @@ use wyrd_client::cards::{CardRef, Cards};
 use wyrd_client::config::ClientConfig;
 use wyrd_client::experiments::{
     ExperimentRun, ExperimentSelector, Experiments, Metric, MetricHistoryQuery, Parameter,
-    Recording, RunArtifactsQuery, RunId, RunQuery, RunRecord, RunStatus, StartRun,
+    RunArtifactsQuery, RunId, RunQuery, RunRecord, RunStatus, StartRun,
 };
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::transport::config::HttpConfig;
@@ -145,17 +145,16 @@ async fn finished(experiments: &Experiments, weights: CardRef) -> RunRecord {
     complete(experiments, &run_id).await
 }
 
-/// Read `run_id` until its recording is complete.
+/// Read `run_id` until it is visible in Bifrost.
 ///
 /// # Panics
-/// Panics when a read fails or the recording is not complete within
-/// [`VISIBLE`].
+/// Panics when a read fails or the Run is not visible within [`VISIBLE`].
 async fn complete(experiments: &Experiments, run_id: &RunId) -> RunRecord {
     let deadline = tokio::time::Instant::now() + VISIBLE;
     loop {
         let record = experiments.get_run(run_id).await;
         if let Ok(record) = &record
-            && record.summary.recording == Recording::Complete
+            && record.summary.status == RunStatus::Finished
         {
             return record.clone();
         }
@@ -167,13 +166,12 @@ async fn complete(experiments: &Experiments, run_id: &RunId) -> RunRecord {
     }
 }
 
-/// The search for complete recordings only.
+/// The search for this Experiment's Runs.
 fn complete_only() -> RunQuery {
     RunQuery {
         experiment: Some(ExperimentSelector::Name(
             EXPERIMENT.parse().expect("a Card name"),
         )),
-        include_pending: false,
         ..RunQuery::default()
     }
 }
@@ -305,15 +303,17 @@ async fn a_failed_or_degraded_query_answers_nothing_complete() {
         "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
 
-    // Published, the Run is read without the live source, never as complete.
+    // Published, a degraded read with live tail unavailable returns an error.
     server.flush_bifrost().await.expect("Bifrost flushes");
     server.set_tail_discovery_unavailable_for_test(true);
     let degraded = experiments.get_run(&run_id).await;
     let refused = experiments.search_runs(&complete_only()).await;
     server.set_tail_discovery_unavailable_for_test(false);
     assert_eq!(
-        degraded.expect("a degraded read answers").summary.recording,
-        Recording::Pending
+        degraded
+            .expect_err("a degraded read fails")
+            .code(),
+        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
     assert_eq!(
         refused
@@ -352,66 +352,45 @@ async fn a_later_degraded_read_answers_nothing_complete() {
     let record = finished(&experiments, weights(&client).await).await;
     let run_id = record.summary.run_id.clone();
     server.flush_bifrost().await.expect("Bifrost flushes");
-    let with_pending = RunQuery {
-        include_pending: true,
-        ..complete_only()
-    };
+    let with_pending = complete_only();
 
-    // Each read's completeness query lists every tracking table, so the
-    // outage starts once the queries before hydration listed the table: the
-    // one completeness query of a Run read, its history or its outputs, and of
-    // a search including pending Runs; a complete-only search's selecting
-    // page also counts complete recordings and then confirms them, so three.
+    // Each read that encounters a degraded tail listing fails with
+    // WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE rather than returning partial
+    // results. Once the outage ends, each read succeeds again.
     let degraded = |table: &'static str, listed: usize| {
         set_tail_listing_unavailable_for_table_for_test(Some((table, listed)));
     };
     degraded("metrics", 1);
     let read = experiments.get_run(&run_id).await;
-    degraded("metrics", 3);
-    let refused = experiments.search_runs(&complete_only()).await;
     degraded("metrics", 1);
-    let pending = experiments.search_runs(&with_pending).await;
+    let refused = experiments.search_runs(&complete_only()).await;
     degraded("metrics", 1);
     let history = experiments
         .get_metric_history(&run_id, "auc", &MetricHistoryQuery::default())
         .await;
-    degraded("associations", 1);
+    degraded("artifacts", 1);
     let outputs = experiments
         .list_artifacts(&run_id, &RunArtifactsQuery::default())
         .await;
     set_tail_listing_unavailable_for_table_for_test(None);
 
     assert_eq!(
-        read.expect("a degraded read answers").summary.recording,
-        Recording::Pending
+        read.expect_err("a degraded read fails").code(),
+        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
     assert_eq!(
         refused
-            .expect_err("a degraded query certifies no complete recording")
+            .expect_err("a degraded query refuses")
             .code(),
         "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
-    let pending = pending.expect("a search including pending Runs answers");
     assert_eq!(
-        (
-            pending.recording,
-            pending
-                .items
-                .iter()
-                .map(|item| item.recording)
-                .collect::<Vec<_>>()
-        ),
-        (Recording::Pending, vec![Recording::Pending])
+        history.expect_err("a degraded history fails").code(),
+        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
-    let history = history.expect("a degraded history answers");
     assert_eq!(
-        (history.recording, history.items.len()),
-        (Recording::Pending, 2)
-    );
-    let outputs = outputs.expect("degraded outputs answer");
-    assert_eq!(
-        (outputs.recording, outputs.items.len()),
-        (Recording::Pending, 1)
+        outputs.expect_err("degraded outputs fail").code(),
+        "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"
     );
 
     assert_eq!(
@@ -419,10 +398,9 @@ async fn a_later_degraded_read_answers_nothing_complete() {
         record
     );
     let found = experiments
-        .search_runs(&complete_only())
+        .search_runs(&with_pending)
         .await
         .expect("the search reads");
-    assert_eq!(found.recording, Recording::Complete);
     assert_eq!(found.items.len(), 1);
 }
 

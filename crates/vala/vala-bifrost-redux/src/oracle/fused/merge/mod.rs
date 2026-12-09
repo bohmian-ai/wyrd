@@ -724,14 +724,6 @@ impl RiderState {
             _ => {}
         }
     }
-
-    /// Estimates extra heap bytes owned by variable-length rider buffers
-    /// beyond `size_of::<Self>()`.
-    #[inline]
-    #[must_use]
-    pub(crate) fn extra_heap_bytes(&self) -> usize {
-        0
-    }
 }
 
 /// Chunk of pre-tagged `(key, rider_states)` rows routed to one radix partition.
@@ -791,10 +783,11 @@ impl<K: MergeGroupKey> RiderChunk<K> {
         self.keys.len()
     }
 
-    /// Estimates heap bytes retained by this chunk.
+    /// Estimates heap bytes retained by this chunk in `O(1)` (`RiderState`
+    /// owns no heap buffers).
+    #[inline]
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let extra: usize = self.riders.iter().map(RiderState::extra_heap_bytes).sum();
         self.keys
             .capacity()
             .saturating_mul(size_of::<K>())
@@ -803,7 +796,6 @@ impl<K: MergeGroupKey> RiderChunk<K> {
                     .capacity()
                     .saturating_mul(size_of::<RiderState>()),
             )
-            .saturating_add(extra)
     }
 }
 
@@ -840,7 +832,6 @@ impl<K: MergeGroupKey> MergedGroup<K> {
                     )
             })
             .sum();
-        let rider_extra: usize = self.riders.iter().map(RiderState::extra_heap_bytes).sum();
         size_of::<Self>()
             .saturating_add(
                 self.distinct_counts
@@ -858,7 +849,6 @@ impl<K: MergeGroupKey> MergedGroup<K> {
                     .capacity()
                     .saturating_mul(size_of::<RiderState>()),
             )
-            .saturating_add(rider_extra)
     }
 }
 

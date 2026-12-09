@@ -1,7 +1,7 @@
 ---
 id: SPEC-bifrost-vortex-nextgen-olap
 revision: 4
-status: draft
+status: approved
 ---
 
 # Bifrost Vortex: prepared execution, reuse and retirement
@@ -22,13 +22,13 @@ state, and materialize the strings actually needed by its result. A passing
 query that silently uses only the old or general path does not prove that this
 optimization was delivered.
 
-This specification covers phases 3–5. Phases 1–2 and their remediation remain
-governed by their existing contracts and must close before phase 3 starts.
-Their storage-layout changes exist in the working tree; this document does not
-declare them accepted or establish their performance. In particular, the
-source-selection prerequisite in remediation item 11, revision 2 (the agreed
-per-statement snapshot mechanism, including distributed captures), cannot be
-waived here.
+This specification covers phases 3–5. Phases 1–2 and their Gate 3 R4 remediation
+closed on pinned candidate `c7c693caa2` / `0bb9b36842` (Vortex `50bc9d8690`,
+Compaction `be6db90f44`), delivering the per-statement source snapshot and
+distributed captures, independently sorted immutable Vortex parts (Option A,
+whose key ranges may overlap across parts), and a single unified CLOCK
+`ImmutableFileCache`. The source-selection prerequisite (per-statement snapshot
+including distributed captures) remains mandatory and cannot be waived here.
 
 The agreed solution and rationale are in the finalized
 [design](design/notes.md) and [competitor research](design/competitor-grounded-conflicts.md).

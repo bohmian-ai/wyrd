@@ -1,7 +1,7 @@
 ---
 id: TASK-005
 kind: implementation
-status: proposed
+status: approved
 spec: SPEC-bifrost-vortex-nextgen-olap
 spec_revision: 4
 requirements: [REQ-001, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011]
@@ -13,7 +13,7 @@ remediates: []
 # Phase 5 — Retire the old engine, qualify and preserve the experiment
 
 This is the single implementation task/plan for phase 5. Contract:
-[revision 4, pending approval](../spec.md). Approach:
+[revision 4, approved](../spec.md). Approach:
 [phase-5 design](../design/phase-5-plan-proposal.md) §§5.1–5.3.
 
 ## Entry, outcome and ownership

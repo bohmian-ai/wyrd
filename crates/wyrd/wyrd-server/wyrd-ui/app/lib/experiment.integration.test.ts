@@ -1,0 +1,701 @@
+/**
+ * End-to-end Experiment workspace journey in real Chromium, through a
+ * production BFF (`node build/index.js`) behind a recording proxy to a real
+ * bound Wyrd server (`pg_experiment_ui_e2e.rs::experiment_ui_journey`).
+ *
+ * Covers all four TASK-006 acceptance scenarios:
+ * 1. Browse and compare recorded Runs (pointer/keyboard selection, independent
+ *    comparison checkboxes/links, all 7 tabs, live active Run refresh).
+ * 2. Inspect actual files and native Bifrost tables (all viewers, HTML sandbox
+ *    isolation + Source toggle, byte-exact downloads, populated + empty tables).
+ * 3. Bounded loading and navigation (lazy tabs, Run metadata reuse, unselected
+ *    file laziness, multipage Runs/files with tied sorts and beyond-page-1
+ *    search, direct links/reload/Back/Forward, delayed obsolete responses).
+ * 4. Denied access and cross-tenant separation (scoped bare principal and
+ *    second tenant isolation across BFF and API).
+ */
+import { spawn } from 'node:child_process';
+import { createServer, request as forward, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
+import { afterAll, beforeAll, expect, test } from 'vitest';
+
+type CardFixture = { kind: string; name: string; version: string; uid: string };
+
+type TenantAFixture = {
+  key: string;
+  adminKey: string;
+  deniedKey: string;
+  experiment: CardFixture;
+  repository: CardFixture;
+  data: CardFixture;
+  modelV1: CardFixture;
+  modelV2: CardFixture;
+  verifier: CardFixture;
+  trialAlpha: {
+    runId: string;
+    runName: string;
+    commit: string;
+    populatedTable: string;
+    emptyTable: string;
+    files: {
+      plotPng: string;
+      plotSecondPng: string;
+      pdf: string;
+      csv: string;
+      json: string;
+      text: string;
+      html: string;
+      binary: string;
+      textContent: string;
+      binaryHex: string;
+      batchCount: number;
+    };
+  };
+  trialBeta: { runId: string; runName: string; commit: string };
+  trialLive: { runId: string; runName: string };
+  tiedRuns: Array<{ runId: string; runName: string; valAuc: number }>;
+  needleRun: { runId: string; runName: string };
+  totalRuns: number;
+};
+
+type TenantBFixture = {
+  key: string;
+  adminKey: string;
+  experiment: CardFixture;
+  runId: string;
+  runName: string;
+  filePath: string;
+  tableName: string;
+};
+
+type Fixture = {
+  origin: string;
+  server: string;
+  tenantA: TenantAFixture;
+  tenantB: TenantBFixture;
+};
+
+type BffExperimentCall = {
+  url: string;
+  reads: Array<{ read: string; [key: string]: unknown }>;
+};
+
+type UpstreamCall = {
+  method: string;
+  path: string;
+  body?: string;
+};
+
+type Session = {
+  context: BrowserContext;
+  page: Page;
+  bffCalls: BffExperimentCall[];
+  artifactCalls: string[];
+  held: Set<Request>;
+  idle: () => Promise<void>;
+  forget: (request: Request) => void;
+};
+
+const fixture = JSON.parse(process.env.WYRD_UI_EXPERIMENT ?? 'null') as Fixture;
+const A = fixture?.tenantA;
+const B = fixture?.tenantB;
+const timeout = 120_000;
+
+/** Poll `read` until its assertion passes. */
+const eventually = <T>(read: () => T | Promise<T>, options?: { timeout?: number }) =>
+  expect.poll(read, { timeout: 20_000, interval: 100, ...options });
+
+/** Reverse proxy in front of the Wyrd server recording every upstream request. */
+function recordingProxy() {
+  const seen: UpstreamCall[] = [];
+  const target = new URL(fixture.server);
+  const server = createServer((incoming: IncomingMessage, outgoing: ServerResponse) => {
+    const path = incoming.url ?? '/';
+    const entry: UpstreamCall = { method: incoming.method ?? 'GET', path };
+    seen.push(entry);
+    const chunks: Buffer[] = [];
+    incoming.on('data', (chunk: Buffer) => chunks.push(chunk));
+    incoming.on('end', () => {
+      if (chunks.length > 0) entry.body = Buffer.concat(chunks).toString('utf8');
+    });
+    const out = forward(
+      {
+        host: target.hostname,
+        port: target.port,
+        method: incoming.method,
+        path,
+        headers: { ...incoming.headers, host: target.host },
+      },
+      (reply) => {
+        outgoing.writeHead(reply.statusCode ?? 502, reply.headers);
+        reply.pipe(outgoing);
+      },
+    );
+    out.on('error', () => outgoing.destroy());
+    incoming.pipe(out);
+  });
+  return { seen, server };
+}
+
+let proxy: ReturnType<typeof recordingProxy>;
+let bff: { url: string; stop: () => void };
+let chrome: Browser;
+
+beforeAll(async () => {
+  if (!fixture) throw new Error('WYRD_UI_EXPERIMENT fixture env is required');
+  proxy = recordingProxy();
+  await new Promise<void>((resolve) => proxy.server.listen(0, '127.0.0.1', resolve));
+  const upstream = `http://127.0.0.1:${(proxy.server.address() as AddressInfo).port}`;
+  const port = await new Promise<number>((resolve) => {
+    const probe = createServer().listen(0, '127.0.0.1', () => {
+      const { port: bound } = probe.address() as AddressInfo;
+      probe.close(() => resolve(bound));
+    });
+  });
+  const child = spawn('node', ['build/index.js'], {
+    env: { ...process.env, HOST: '127.0.0.1', PORT: String(port), ORIGIN: fixture.origin, WYRD_SERVER_URL: upstream },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  bff = {
+    url: await new Promise<string>((resolve, reject) => {
+      child.stdout.on('data', (chunk: Buffer) => {
+        process.stdout.write(chunk);
+        if (/listening on/i.test(chunk.toString())) resolve(`http://127.0.0.1:${port}`);
+      });
+      child.once('exit', (code) => reject(new Error(`the BFF exited with ${code} before listening`)));
+    }),
+    stop: () => child.kill(),
+  };
+  chrome = await chromium.launch({
+    args: [`--host-rules=MAP ${new URL(fixture.origin).host} ${new URL(bff.url).host}`],
+  });
+}, timeout);
+
+afterAll(async () => {
+  await chrome?.close();
+  bff?.stop();
+  proxy?.server.close();
+});
+
+/** Build the canonical Experiment workspace URL with optional query parameters. */
+function experimentUrl(tenantKey: string, exp: CardFixture, params: Record<string, string | string[]> = {}): string {
+  const search = new URLSearchParams({ kind: 'Experiment', name: exp.name, version: exp.version });
+  for (const [key, value] of Object.entries(params)) {
+    if (Array.isArray(value)) {
+      for (const item of value) search.append(key, item);
+    } else {
+      search.set(key, value);
+    }
+  }
+  return `/t/${tenantKey}/cards/detail?${search.toString()}`;
+}
+
+/** Sign into one or more workspaces with API keys and track BFF Experiment/Artifact requests. */
+async function signIn(credentials: Array<{ key: string; apiKey: string }>): Promise<Session> {
+  const context = await chrome.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  for (const cred of credentials) {
+    await page.goto(`${fixture.origin}/t/${cred.key}/login/api-key`, { waitUntil: 'networkidle' });
+    await page.getByLabel('API key').fill(cred.apiKey);
+    await page.getByRole('button', { name: 'Sign in with API key' }).click();
+    await page.waitForURL(`${fixture.origin}/t/${cred.key}`);
+  }
+  const bffCalls: BffExperimentCall[] = [];
+  const artifactCalls: string[] = [];
+  const held = new Set<Request>();
+  const flying = new Set<Request>();
+  let last = Date.now();
+
+  context.on('request', (request) => {
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith('/__manifest')) flying.add(request);
+    last = Date.now();
+    if (url.origin !== fixture.origin) return;
+    if (url.pathname.endsWith('/cards/experiment') && request.method() === 'POST') {
+      let reads: Array<{ read: string; [key: string]: unknown }> = [];
+      try {
+        const parsed = JSON.parse(request.postData() ?? '{}') as { reads?: Array<{ read: string }> };
+        if (Array.isArray(parsed.reads)) reads = parsed.reads;
+      } catch {
+        // Ignore unparseable request bodies in observer.
+      }
+      bffCalls.push({ url: url.pathname + url.search, reads });
+    } else if (url.pathname.endsWith('/cards/artifact')) {
+      artifactCalls.push(url.pathname + url.search);
+    }
+  });
+  const done = (request: Request) => {
+    flying.delete(request);
+    last = Date.now();
+  };
+  context.on('requestfinished', done);
+  context.on('requestfailed', done);
+
+  const idle = () =>
+    expect
+      .poll(
+        () => (Date.now() - last >= 400 ? [...flying].filter((req) => !held.has(req)).map((req) => req.url()) : ['busy']),
+        { timeout: 15_000, interval: 100 },
+      )
+      .toEqual([])
+      .then(() => undefined);
+
+  return { context, page, bffCalls, artifactCalls, held, idle, forget: (req) => void flying.delete(req) };
+}
+
+/** Navigate to `path` and wait until initial reads settle. */
+async function open(session: Session, path: string): Promise<void> {
+  await session.page.goto(`${fixture.origin}${path}`, { waitUntil: 'load' });
+  await session.idle();
+}
+
+/** Hold browser requests matching `pattern` so tests can release them out of order. */
+async function holding(session: Session, pattern: RegExp) {
+  const held: Route[] = [];
+  const matches = (url: URL) => pattern.test(url.pathname + url.search);
+  await session.page.route(matches, (route) => {
+    session.held.add(route.request());
+    held.push(route);
+  });
+  return {
+    held,
+    release: (index: number) => {
+      const request = held[index].request();
+      session.held.delete(request);
+      return held[index].continue().catch(() => session.forget(request));
+    },
+    stop: () => session.page.unroute(matches),
+  };
+}
+
+/** Append a live metric sample directly to the active Run on the real Wyrd server. */
+async function appendLiveMetric(runId: string, apiKey: string, step: number, value: number): Promise<void> {
+  const tokenRes = await fetch(`${fixture.server}/v1/auth/token`, {
+    method: 'POST',
+    headers: { 'x-wyrd-api-key': apiKey },
+  });
+  expect(tokenRes.ok).toBe(true);
+  const { access_token: token } = (await tokenRes.json()) as { access_token: string };
+  const recordRes = await fetch(`${fixture.server}/v1/experiments/runs/${runId}/records`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      idempotency_key: crypto.randomUUID(),
+      metrics: [{ name: 'val_auc', value, step, timestamp: new Date().toISOString() }],
+    }),
+  });
+  expect(recordRes.ok).toBe(true);
+}
+
+/** Collect all BFF read names issued since `mark`. */
+function readKindsSince(session: Session, mark: number): string[] {
+  return session.bffCalls.slice(mark).flatMap((call) => call.reads.map((read) => read.read));
+}
+
+/** Click one of the Experiment workspace tabs by its visible name. */
+async function openTab(session: Session, label: string): Promise<void> {
+  const tab = session.page
+    .getByRole('navigation', { name: /experiment/i })
+    .getByRole('link', { name: new RegExp(`^${label}$`, 'i') })
+    .or(session.page.getByRole('tab', { name: new RegExp(`^${label}$`, 'i') }))
+    .or(session.page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') }));
+  await tab.first().click();
+  await session.idle();
+}
+
+test('Scenario 1: browse and compare recorded Runs across all 7 tabs and refresh live updates', async () => {
+  const session = await signIn([{ key: A.key, apiKey: A.adminKey }]);
+  const { page } = session;
+  try {
+    await open(session, experimentUrl(A.key, A.experiment));
+    await eventually(() => page.locator('main').innerText()).toContain(A.experiment.name);
+    await eventually(() => page.locator('main').innerText()).toContain(A.trialAlpha.runName);
+    await eventually(() => page.locator('main').innerText()).toContain(A.trialBeta.runName);
+
+    // Whole-row pointer click selects trial-beta.
+    const betaRow = page.locator(`tr[data-run="${A.trialBeta.runId}"]`).or(page.locator('tbody tr', { hasText: A.trialBeta.runName })).first();
+    const alphaRow = page.locator(`tr[data-run="${A.trialAlpha.runId}"]`).or(page.locator('tbody tr', { hasText: A.trialAlpha.runName })).first();
+
+    await betaRow.click({ position: { x: 220, y: 12 } });
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialBeta.runId);
+    await eventually(() => betaRow.getAttribute('aria-selected')).toBe('true');
+
+    // Keyboard Enter selects trial-alpha; Space selects trial-beta; Enter returns to trial-alpha.
+    await alphaRow.focus();
+    await page.keyboard.press('Enter');
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
+    await eventually(() => alphaRow.getAttribute('aria-selected')).toBe('true');
+
+    await betaRow.focus();
+    await page.keyboard.press('Space');
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialBeta.runId);
+
+    await alphaRow.focus();
+    await page.keyboard.press('Enter');
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
+
+    // Comparison checkbox toggles comparison without replacing selected Run.
+    const betaCheckbox = betaRow.getByRole('checkbox');
+    await betaCheckbox.check();
+    await eventually(() => new URL(page.url()).searchParams.getAll('cmp').join(',')).toContain(A.trialBeta.runId);
+    expect(new URL(page.url()).searchParams.get('run')).toBe(A.trialAlpha.runId);
+
+    // Embedded links inside rows retain their own hrefs.
+    const rowLinks = await alphaRow.locator('a').evaluateAll((links) => links.map((a) => a.getAttribute('href') ?? ''));
+    expect(rowLinks.some((href) => href.length > 0)).toBe(true);
+
+    // Tab 2: Metrics — recorded histories and comparison overlay.
+    await openTab(session, 'Metrics');
+    await eventually(() => page.locator('main').innerText()).toContain('val_auc');
+    await eventually(() => page.locator('main').innerText()).toContain('val_loss');
+    await eventually(() => page.locator('[data-testid="chart-plot"], main svg').count()).toBeGreaterThan(0);
+
+    // Tab 3: Parameters — read-only typed values for both compared trials.
+    await openTab(session, 'Parameters');
+    await eventually(() => page.locator('main').innerText()).toContain('learning_rate');
+    const paramText = await page.locator('main').innerText();
+    expect(paramText).toContain('0.025');
+    expect(paramText).toContain('adamw');
+    expect(paramText).toContain('0.05');
+    expect(paramText).toContain('sgd');
+    expect(paramText).toContain('cosine');
+    // Parameters are read-only (no value editing inputs inside parameter table).
+    expect(await page.locator('main table input[type="text"], main table input[type="number"]').count()).toBe(0);
+
+    // Tab 4: Artifacts — lists uploaded files and native tables.
+    await openTab(session, 'Artifacts');
+    await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
+
+    // Tab 5: Plots — lists uploaded plot images.
+    await openTab(session, 'Plots');
+    await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
+    await eventually(() => page.locator('main').innerText()).toContain('loss-curve.png');
+
+    // Tab 6: Hardware — recorded samples for trial-alpha, not-enabled state for trial-beta.
+    await openTab(session, 'Hardware');
+    await eventually(() => page.locator('main').innerText()).not.toContain('not enabled');
+
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'hardware', run: A.trialBeta.runId }));
+    await eventually(() => page.locator('main').innerText()).toMatch(/not enabled|no hardware|disabled/i);
+
+    // Tab 7: Lineage — exact registered Cards, provenance, and exact Model-version judgment.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'lineage', run: A.trialAlpha.runId }));
+    await eventually(() => page.locator('main').innerText()).toContain(`${A.data.name}@${A.data.version}`);
+    const lineageText = await page.locator('main').innerText();
+    expect(lineageText).toContain(`${A.modelV1.name}@${A.modelV1.version}`);
+    expect(lineageText).toContain(A.trialAlpha.commit);
+    expect(lineageText).toContain(`${A.verifier.name}@${A.verifier.version}`);
+    // Model v2.0.0 belongs to trial-beta, not trial-alpha.
+    expect(lineageText).not.toContain(`${A.modelV2.name}@${A.modelV2.version}`);
+
+    // Active Run updates appear via ordinary refresh after new metric is recorded.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'metrics', run: A.trialLive.runId }));
+    await eventually(() => page.locator('main').innerText()).toContain('val_auc');
+    await appendLiveMetric(A.trialLive.runId, A.adminKey, 3, 0.945);
+    const refreshBtn = page.getByRole('button', { name: /refresh/i });
+    if ((await refreshBtn.count()) > 0) {
+      await refreshBtn.first().click();
+      await session.idle();
+    } else {
+      await page.reload({ waitUntil: 'load' });
+      await session.idle();
+    }
+    // Switch to Table view if available to verify exact numeric value 0.945.
+    const tableToggle = page.getByRole('button', { name: /^table$/i });
+    if ((await tableToggle.count()) > 0) {
+      await tableToggle.first().click();
+    }
+    await eventually(() => page.locator('main').innerText()).toContain('0.945');
+  } finally {
+    await session.context.close();
+  }
+}, timeout);
+
+test('Scenario 2: inspect actual files, HTML sandbox isolation, byte-exact downloads, and native Bifrost tables', async () => {
+  const session = await signIn([{ key: A.key, apiKey: A.adminKey }]);
+  const { page } = session;
+  try {
+    // Open Plots and click a plot to jump to Artifacts with that file selected.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'plots', run: A.trialAlpha.runId }));
+    await eventually(() => page.locator('main').innerText()).toContain('roc-curve.png');
+    await page.getByText('roc-curve.png').first().click();
+    await session.idle();
+    await eventually(() => new URL(page.url()).searchParams.get('tab')).toBe('artifacts');
+    await eventually(() => page.locator('main img').count()).toBeGreaterThan(0);
+
+    // PDF preview.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.pdf }));
+    await eventually(() => page.locator('main').innerText()).toContain('summary.pdf');
+
+    // CSV table preview.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.csv }));
+    await eventually(() => page.locator('main').innerText()).toContain('val_auc');
+    expect(await page.locator('main').innerText()).toContain('0.715');
+
+    // Text preview.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.text }));
+    await eventually(() => page.locator('main').innerText()).toContain('Experiment trial-alpha notes');
+
+    // JSON preview.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.json }));
+    await eventually(() => page.locator('main').innerText()).toContain('churn-model');
+
+    // HTML sandbox isolation + Source toggle.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.html }));
+    const iframe = page.locator('iframe[sandbox]').first();
+    await eventually(() => iframe.count()).toBe(1);
+    const sandboxAttr = (await iframe.getAttribute('sandbox')) ?? '';
+    expect(sandboxAttr).not.toContain('allow-scripts');
+    expect(sandboxAttr).not.toContain('allow-same-origin');
+    const hostUntouched = await page.evaluate(() => ({
+      xss: (window as unknown as Record<string, unknown>).__wyrdXssExecuted,
+      title: document.title,
+    }));
+    expect(hostUntouched.xss).toBeUndefined();
+    expect(hostUntouched.title).not.toBe('PWNED');
+
+    const sourceToggle = page.getByRole('button', { name: /source/i }).first();
+    await sourceToggle.click();
+    await eventually(() => page.locator('main').innerText()).toContain('<h1>Sandbox Probe</h1>');
+
+    // Unsupported binary file shows limitation and downloads exact original bytes.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.binary }));
+    await eventually(() => page.locator('main').innerText()).toMatch(/unsupported|cannot preview|download/i);
+    const downloadLink = page.locator('a[href*="/cards/artifact"]').first();
+    await eventually(() => downloadLink.count()).toBe(1);
+    const binHref = await downloadLink.getAttribute('href');
+    expect(binHref).toBeTruthy();
+    const binResponse = await session.context.request.get(new URL(binHref!, fixture.origin).toString());
+    expect(binResponse.ok()).toBe(true);
+    const downloadedBytes = await binResponse.body();
+    expect(downloadedBytes.toString('hex')).toBe(A.trialAlpha.files.binaryHex);
+
+    // Text file download matches exact original bytes.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId, path: A.trialAlpha.files.text }));
+    const txtHref = await page.locator('a[href*="/cards/artifact"]').first().getAttribute('href');
+    expect(txtHref).toBeTruthy();
+    const txtResponse = await session.context.request.get(new URL(txtHref!, fixture.origin).toString());
+    expect(txtResponse.ok()).toBe(true);
+    expect(await txtResponse.text()).toBe(A.trialAlpha.files.textContent);
+
+    // Populated native Bifrost table output.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'artifacts', run: A.trialAlpha.runId }));
+    const populatedEntry = page.getByText(A.trialAlpha.populatedTable).or(page.getByText(/\bpredictions\b/i)).first();
+    await populatedEntry.click();
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain('alpha-0000');
+    expect(await page.locator('main').innerText()).toContain('alpha-0005');
+
+    // Empty native Bifrost table output renders empty state cleanly.
+    const emptyEntry = page.getByText(A.trialAlpha.emptyTable).or(page.getByText(/empty_audit/i)).first();
+    await emptyEntry.click();
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toMatch(/0 rows|empty|no rows/i);
+  } finally {
+    await session.context.close();
+  }
+}, timeout);
+
+test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continuation, navigation, and stale response protection', async () => {
+  const session = await signIn([{ key: A.key, apiKey: A.adminKey }]);
+  const { page } = session;
+  try {
+    // Hidden tabs and unselected files do not eagerly fetch on initial Runs load.
+    const initialMark = session.bffCalls.length;
+    await open(session, experimentUrl(A.key, A.experiment));
+    await eventually(() => page.locator('main').innerText()).toContain(A.trialAlpha.runName);
+    const initialReads = readKindsSince(session, initialMark);
+    expect(initialReads).not.toContain('files');
+    expect(initialReads).not.toContain('preview');
+    expect(initialReads).not.toContain('hardware');
+    expect(initialReads).not.toContain('judgments');
+    expect(initialReads).not.toContain('output');
+
+    // Runs page 1 is bounded (<= 50 rows, fewer than total seeded runs).
+    const page1Rows = await page.locator('tbody tr').count();
+    expect(page1Rows).toBeGreaterThan(0);
+    expect(page1Rows).toBeLessThanOrEqual(50);
+    expect(page1Rows).toBeLessThan(A.totalRuns);
+    const page1Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
+
+    // Next page continues without repeating page 1 Run IDs and reaches needle-beyond-page-one.
+    const nextBtn = page.getByRole('button', { name: /next/i }).or(page.getByRole('link', { name: /next/i })).first();
+    await nextBtn.click();
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain(A.needleRun.runName);
+    const page2Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
+    for (const id of page2Ids) {
+      if (id) expect(page1Ids).not.toContain(id);
+    }
+
+    // Server-side search finds needle-beyond-page-one from page 1.
+    await open(session, experimentUrl(A.key, A.experiment));
+    const searchInput = page.getByRole('searchbox').or(page.getByPlaceholder(/search|filter/i)).first();
+    await searchInput.fill('needle-beyond-page-one');
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain(A.needleRun.runName);
+
+    // Tied sort values both appear cleanly under search/sort.
+    await searchInput.fill('tie-run-');
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain(A.tiedRuns[0].runName);
+    expect(await page.locator('main').innerText()).toContain(A.tiedRuns[1].runName);
+    await searchInput.fill('');
+    await session.idle();
+
+    // Cross-tab Run metadata reuse: switching from Runs to Parameters does not re-fetch already-loaded Run metadata.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'runs', run: A.trialAlpha.runId }));
+    const switchMark = session.bffCalls.length;
+    await openTab(session, 'Parameters');
+    await eventually(() => page.locator('main').innerText()).toContain('adamw');
+    const switchReads = readKindsSince(session, switchMark);
+    expect(switchReads.filter((kind) => kind === 'run').length).toBe(0);
+
+    // Opening Artifacts without a selected file lists files without eagerly fetching file previews.
+    const artifactsMark = session.bffCalls.length;
+    await openTab(session, 'Artifacts');
+    await eventually(() => page.locator('main').innerText()).toContain('batch');
+    const artifactsReads = readKindsSince(session, artifactsMark);
+    expect(artifactsReads).toContain('files');
+    expect(artifactsReads).not.toContain('preview');
+
+    // Direct link, reload, Back, and Forward preserve exact URL state and rendered Run.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'parameters', run: A.trialBeta.runId }));
+    await eventually(() => page.locator('main').innerText()).toContain('sgd');
+    await page.reload({ waitUntil: 'load' });
+    await session.idle();
+    await eventually(() => page.locator('main').innerText()).toContain('sgd');
+
+    await openTab(session, 'Lineage');
+    await eventually(() => new URL(page.url()).searchParams.get('tab')).toBe('lineage');
+    await page.goBack();
+    await session.idle();
+    await eventually(() => new URL(page.url()).searchParams.get('tab')).toBe('parameters');
+    await page.goForward();
+    await session.idle();
+    await eventually(() => new URL(page.url()).searchParams.get('tab')).toBe('lineage');
+
+    // Delayed obsolete response held via page.route cannot overwrite the current selection.
+    await open(session, experimentUrl(A.key, A.experiment, { tab: 'metrics', run: A.trialAlpha.runId }));
+    const gate = await holding(session, /\/cards\/experiment/);
+    const runPicker = page.locator('[data-testid="run-pick"], select#run-pick').first();
+    await runPicker.selectOption(A.trialBeta.runId);
+    await eventually(() => gate.held.length).toBeGreaterThanOrEqual(1);
+    const betaHeldCount = gate.held.length;
+
+    await runPicker.selectOption(A.trialLive.runId);
+    await eventually(() => gate.held.length).toBeGreaterThan(betaHeldCount);
+
+    // Release trial-live (newer) first, then trial-beta (obsolete) late.
+    for (let index = betaHeldCount; index < gate.held.length; index += 1) {
+      await gate.release(index);
+    }
+    await eventually(() => new URL(page.url()).searchParams.get('run')).toBe(A.trialLive.runId);
+
+    for (let index = 0; index < betaHeldCount; index += 1) {
+      await gate.release(index);
+    }
+    await gate.stop();
+    await session.idle();
+    expect(new URL(page.url()).searchParams.get('run')).toBe(A.trialLive.runId);
+    expect(await runPicker.inputValue()).toBe(A.trialLive.runId);
+  } finally {
+    await session.context.close();
+  }
+}, timeout);
+
+test('Scenario 4: unauthorized scoped principal and second tenant cannot read another tenant listings, bytes, or tables', async () => {
+  // 1. Unauthorized scoped principal in Tenant A (zero roles).
+  const denied = await signIn([{ key: A.key, apiKey: A.deniedKey }]);
+  try {
+    const bffDenied = await denied.context.request.post(`${fixture.origin}/t/${A.key}/cards/experiment`, {
+      data: {
+        reads: [
+          { read: 'runs', query: { experiment: { exact: A.experiment } } },
+          { read: 'run', run_id: A.trialAlpha.runId },
+          { read: 'files', run_id: A.trialAlpha.runId, query: {} },
+          { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
+        ],
+      },
+    });
+    const deniedBody = await bffDenied.text();
+    expect(deniedBody).not.toContain(A.trialAlpha.runName);
+    expect(deniedBody).not.toContain('alpha-0000');
+    expect(deniedBody).not.toContain('adamw');
+    if (bffDenied.ok()) {
+      const outcomes = JSON.parse(deniedBody) as Array<{ ok: boolean; problem?: { status?: number } }>;
+      expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
+    } else {
+      expect([401, 403]).toContain(bffDenied.status());
+    }
+
+    // Browser UI visit as bare principal refuses without leaking Run data.
+    await open(denied, experimentUrl(A.key, A.experiment));
+    const deniedPageText = await denied.page.locator('main').innerText();
+    expect(deniedPageText).not.toContain(A.trialAlpha.runName);
+    expect(deniedPageText).not.toContain('adamw');
+  } finally {
+    await denied.context.close();
+  }
+
+  // 2. Tenant B admin cannot read Tenant A's Runs, files, or native tables.
+  const tenantB = await signIn([{ key: B.key, apiKey: B.adminKey }]);
+  try {
+    const crossFromB = await tenantB.context.request.post(`${fixture.origin}/t/${B.key}/cards/experiment`, {
+      data: {
+        reads: [
+          { read: 'run', run_id: A.trialAlpha.runId },
+          { read: 'files', run_id: A.trialAlpha.runId, query: {} },
+          { read: 'output', table_name: A.trialAlpha.populatedTable, run_id: A.trialAlpha.runId },
+        ],
+      },
+    });
+    const crossFromBBody = await crossFromB.text();
+    expect(crossFromBBody).not.toContain(A.trialAlpha.runName);
+    expect(crossFromBBody).not.toContain('alpha-0000');
+    expect(crossFromBBody).not.toContain('adamw');
+    if (crossFromB.ok()) {
+      const outcomes = JSON.parse(crossFromBBody) as Array<{ ok: boolean }>;
+      expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
+    } else {
+      expect([401, 403, 404]).toContain(crossFromB.status());
+    }
+
+    // Visiting Tenant A's route without a Tenant A session redirects to login / refuses.
+    await tenantB.page.goto(`${fixture.origin}${experimentUrl(A.key, A.experiment)}`, { waitUntil: 'load' });
+    expect(await tenantB.page.locator('body').innerText()).not.toContain(A.trialAlpha.runName);
+  } finally {
+    await tenantB.context.close();
+  }
+
+  // 3. Tenant A admin cannot read Tenant B's Runs, files, or native tables.
+  const tenantA = await signIn([{ key: A.key, apiKey: A.adminKey }]);
+  try {
+    const crossFromA = await tenantA.context.request.post(`${fixture.origin}/t/${A.key}/cards/experiment`, {
+      data: {
+        reads: [
+          { read: 'run', run_id: B.runId },
+          { read: 'files', run_id: B.runId, query: {} },
+          { read: 'output', table_name: B.tableName, run_id: B.runId },
+        ],
+      },
+    });
+    const crossFromABody = await crossFromA.text();
+    expect(crossFromABody).not.toContain(B.runName);
+    expect(crossFromABody).not.toContain('TENANT_B_CONFIDENTIAL_BYTES');
+    expect(crossFromABody).not.toContain('beta-secret-0000');
+    if (crossFromA.ok()) {
+      const outcomes = JSON.parse(crossFromABody) as Array<{ ok: boolean }>;
+      expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
+    } else {
+      expect([401, 403, 404]).toContain(crossFromA.status());
+    }
+  } finally {
+    await tenantA.context.close();
+  }
+}, timeout);

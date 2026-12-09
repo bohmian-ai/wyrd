@@ -1723,10 +1723,17 @@ impl FusedDistinctAggregator {
             .saturating_add(scratch_bytes)
     }
 
-    /// Reserves estimated scratch and ingest state capacity against
-    /// [`Self::ingest_reservation`] BEFORE allocating for `num_rows`.
+    /// Reserves estimated scratch, distinct-block, arena, and ingest state
+    /// capacity against [`Self::ingest_reservation`] BEFORE allocating for
+    /// `num_rows`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+    /// cannot admit the worst-case growth for this batch.
     fn reserve_before_ingest(&mut self, num_rows: usize) -> DataFusionResult<()> {
         let num_riders = self.spec.riders.len();
+        let num_distincts = self.spec.distincts.len();
         let extra_keys = num_rows
             .saturating_sub(self.row_keys_scratch.capacity())
             .saturating_mul(size_of::<FusedGroupKey>());
@@ -1737,14 +1744,23 @@ impl FusedDistinctAggregator {
             .saturating_sub(self.row_rider_scratch.capacity())
             .saturating_mul(size_of::<RiderState>());
         let per_row_rider_growth = size_of::<FusedGroupKey>()
-            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()));
+            .saturating_add(num_riders.saturating_mul(size_of::<RiderState>()))
+            .saturating_add(64);
         let rider_growth = num_rows.saturating_mul(per_row_rider_growth);
+        // Reserve worst-case new 8,192-pair distinct block + dedup headroom per
+        // distinct stream BEFORE `DistinctWorkerStream::push` can allocate one.
+        let distinct_block_growth = num_distincts.saturating_mul(
+            DISTINCT_BLOCK_CAP
+                .max(num_rows)
+                .saturating_mul(size_of::<(u64, u64)>().saturating_add(size_of::<u64>())),
+        );
         let needed = self
             .allocated_bytes()
             .saturating_add(extra_keys)
             .saturating_add(extra_hashes)
             .saturating_add(extra_rider_buf)
-            .saturating_add(rider_growth);
+            .saturating_add(rider_growth)
+            .saturating_add(distinct_block_growth);
         self.ingest_reservation.sync_exact(needed)
     }
 

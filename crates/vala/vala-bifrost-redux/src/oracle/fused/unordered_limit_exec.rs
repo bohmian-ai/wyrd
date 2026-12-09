@@ -393,7 +393,17 @@ async fn execute_unordered_limit(
             else {
                 continue;
             };
+            let row_fixed_key_bytes = spec
+                .group_scan_cols
+                .len()
+                .saturating_mul(std::mem::size_of::<CompositeKeyVal>());
             for row in 0..rb.num_rows() {
+                // Pre-admit the per-row candidate key vector before allocating.
+                let live_table_bytes = locked
+                    .capacity()
+                    .saturating_mul(entry_stride)
+                    .saturating_add(key_heap_bytes);
+                reservation.sync(live_table_bytes.saturating_add(row_fixed_key_bytes))?;
                 let mut key = Vec::with_capacity(spec.group_scan_cols.len());
                 for &(scan_col, _) in &spec.group_scan_cols {
                     key.push(extract_composite_key_val(

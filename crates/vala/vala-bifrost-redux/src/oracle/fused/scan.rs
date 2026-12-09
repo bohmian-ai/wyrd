@@ -232,6 +232,11 @@ impl TypedTileScratch {
 /// Reserves capacity for a lazily-needed scratch slot of type `T` before
 /// allocating it when `is_allocated` is `false`, returning the resulting
 /// baseline `scratch + acc` byte charge.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+/// cannot admit the new scratch slot.
 fn reserve_lazy_slot<T: FastLanesChunkUnpack>(
     current_raw_bytes: usize,
     is_allocated: bool,
@@ -254,8 +259,9 @@ fn reserve_lazy_slot<T: FastLanesChunkUnpack>(
 
 /// Estimates the auxiliary heap bytes materialized by
 /// [`PreparedPrimitive::try_new`] (descriptor struct, conjoined validity
-/// bitmasks, and per-chunk block metadata) so they are reserved against
-/// [`FusedReservation`] before preparation and released when dropped.
+/// bitmasks, per-chunk block metadata, and any materialized RLE child buffers)
+/// so they are reserved against [`FusedReservation`] before preparation and
+/// released when dropped.
 fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
     array: &VortexArrayRef,
     ancestor: &Validity,
@@ -273,10 +279,39 @@ fn prepared_aux_bytes<T: FastLanesChunkUnpack>(
     let chunk_meta_bytes = num_chunks
         .saturating_add(1)
         .saturating_mul(size_of::<u64>());
-    bytes.saturating_add(chunk_meta_bytes)
+    bytes = bytes.saturating_add(chunk_meta_bytes);
+    // Compressed RLE inputs materialize decoded values, per-row u16 run indices,
+    // and per-chunk u64 offsets inside `PreparedPrimitive::try_new`. Peel any
+    // outer Slice wrappers to detect RLE and admit its worst-case child buffers
+    // before preparation allocates them.
+    let mut inner = array.clone();
+    while let Some(sliced) = inner.as_opt::<Slice>() {
+        inner = sliced.child().clone();
+    }
+    if inner
+        .as_opt::<vortex::encodings::fastlanes::RLE>()
+        .is_some()
+    {
+        let rle_child_bytes = inner
+            .len()
+            .saturating_mul(size_of::<T>().saturating_add(size_of::<u16>()))
+            .saturating_add(
+                inner
+                    .len()
+                    .div_ceil(FL_CHUNK_SIZE)
+                    .saturating_add(1)
+                    .saturating_mul(size_of::<u64>()),
+            );
+        bytes = bytes.saturating_add(rle_child_bytes);
+    }
+    bytes
 }
 
 /// Checks `cancel` and returns a cancellation execution error if triggered.
+///
+/// # Errors
+///
+/// Returns [`DataFusionError::Execution`] when `cancel` is cancelled.
 #[inline]
 fn check_cancelled(cancel: Option<&CancellationToken>) -> DataFusionResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {

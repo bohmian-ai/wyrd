@@ -721,8 +721,8 @@ async fn top_k_having_guard_unordered_limit_and_oom_pool_zero() {
     let explain = displayable(fused_plan.as_ref()).indent(true).to_string();
     assert!(
         explain.contains("FusedUnorderedLimitExec: limit=3")
-            || explain.contains("VortexAggregateExec"),
-        "expected FusedUnorderedLimitExec or VortexAggregateExec:\n{explain}"
+            || (explain.contains("fetch=3") && explain.contains("VortexAggregateExec")),
+        "expected FusedUnorderedLimitExec(limit=3) or fetch=3 over VortexAggregateExec:\n{explain}"
     );
     let lim_batches = collect(fused_plan, ctx.task_ctx()).await.unwrap();
     let lim_rows: usize = lim_batches.iter().map(RecordBatch::num_rows).sum();

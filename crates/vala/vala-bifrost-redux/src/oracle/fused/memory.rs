@@ -54,8 +54,19 @@ impl FusedReservation {
         Ok(())
     }
 
-    /// Syncs `current_bytes` against the memory pool on the first non-zero
-    /// allocation or whenever the delta reaches [`MEMORY_SYNC_GRANULARITY`].
+    /// Returns the number of bytes currently reserved against the pool.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn reserved(&self) -> usize {
+        self.reserved
+    }
+
+    /// Admits any positive growth above [`Self::reserved`] immediately against
+    /// the memory pool, and shrinks when freed bytes reach
+    /// [`MEMORY_SYNC_GRANULARITY`].
+    ///
+    /// Positive growth is never deferred so retained operator state cannot
+    /// exceed admitted memory before reconciliation.
     ///
     /// # Errors
     ///
@@ -64,10 +75,8 @@ impl FusedReservation {
     pub(crate) fn sync(&mut self, current_bytes: usize) -> DataFusionResult<()> {
         if current_bytes > self.reserved {
             let delta = current_bytes - self.reserved;
-            if self.reserved == 0 || delta >= MEMORY_SYNC_GRANULARITY {
-                self.reservation.try_grow(delta)?;
-                self.reserved = current_bytes;
-            }
+            self.reservation.try_grow(delta)?;
+            self.reserved = current_bytes;
         } else if self.reserved - current_bytes >= MEMORY_SYNC_GRANULARITY {
             let delta = self.reserved - current_bytes;
             self.reservation.shrink(delta);

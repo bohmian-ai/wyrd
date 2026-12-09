@@ -9,7 +9,7 @@
  * when it needs that reply late.
  */
 import { spawn } from 'node:child_process';
-import { createServer, request as forward, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request as forward, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { chromium, type Browser, type BrowserContext, type Page, type Request, type Route } from 'playwright';
 import { afterAll, beforeAll, expect, test } from 'vitest';
@@ -410,6 +410,46 @@ const executionIds = (page: Page) =>
     const at = rows?.columns.findIndex((c) => c.name === 'execution_id') ?? -1;
     return rows?.rows.map((row) => String(row[at])) ?? [];
   });
+
+/** POST `body` to the BFF at `path` as a client at `origin` would, carrying `context`'s cookies, and read the answer. */
+async function postAs(context: BrowserContext, origin: string, path: string, body: string) {
+  const cookie = (await context.cookies(fixture.origin)).map(({ name, value }) => `${name}=${value}`).join('; ');
+  const headers: OutgoingHttpHeaders = { host: new URL(fixture.origin).host, origin, cookie, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) };
+  return new Promise<{ status: number; body: { code?: string } }>((resolve, reject) => {
+    const sent = forward(`${bff.url}${path}`, { method: 'POST', headers }, (reply) => {
+      const chunks: Buffer[] = [];
+      reply.on('data', (chunk: Buffer) => chunks.push(chunk));
+      reply.on('end', () => resolve({ status: reply.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString() || '{}') as { code?: string } }));
+    });
+    sent.on('error', reject);
+    sent.end(body);
+  });
+}
+
+test('03: the execution resource refuses a cancel from another origin before reading the session, and a same-origin cancel reaches its execution once', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  try {
+    await open(board, verify(A));
+    const [execution] = await executionIds(page);
+    expect(execution).toBeTruthy();
+    const path = `/t/${A.key}/verify/executions/${execution}/cancel`;
+    const calls = (mark: number) => proxy.seen.slice(mark).map((entry) => `${entry.method} ${entry.path}`);
+
+    let mark = proxy.seen.length;
+    const refused = await postAs(context, 'https://elsewhere.example', path, '{}');
+    expect(refused.status).toBe(403);
+    expect(refused.body.code).toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
+    expect(calls(mark)).toEqual([]);
+
+    mark = proxy.seen.length;
+    const allowed = await postAs(context, fixture.origin, path, '{}');
+    expect(allowed.body.code).not.toBe('WYRD_AUTH_403_ORIGIN_REFUSED');
+    expect(calls(mark)).toEqual([`GET /auth/browser/session?tenant=${A.key}`, `POST /v1/verification/executions/${execution}/cancel`]);
+  } finally {
+    await context.close();
+  }
+}, timeout);
 
 test('09: Older then Newer returns to the first page, and a population or sort change starts over', async () => {
   const board = await signedIn();

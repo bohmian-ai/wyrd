@@ -10,6 +10,7 @@
 pub(crate) mod cluster_sort;
 pub mod commit;
 pub mod ipc;
+pub(crate) mod sealer;
 pub mod writer;
 
 use std::fmt::Display;

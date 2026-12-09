@@ -212,12 +212,16 @@ with `WYRD_VALA_409_BIFROST_TABLE_VERSION_CONFLICT`, and recheck both before
 every commit attempt so only unchanged-definition data commits may rebase.
 Bulk writes honor the pinned definition's field IDs, partition spec
 `(spec_id, time_partition, extra_dims)`, custom `time_column`, Bloom settings,
-and declared `sort_keys`, verifying already-sorted streams in `O(N)` or sorting
-unsorted streams with bounded memory to emit globally disjoint sorted Vortex
-files stamped with the pinned Iceberg `sort_order_id`. New Vortex writes target
-immutable edition `WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats
-and two-layer disk compression) while keeping `WYRD_2026_11_0` frozen for
-backward reads.
+and declared `sort_keys`. Each bulk load streams verified monotonic batches
+(splitting single-wraparound batches cleanly across part boundaries) or sorts
+unsorted chunks in memory within the shared `MemoryPool` budget to emit
+independently sorted immutable Vortex parts — with zero local `/tmp` spill and
+one Vortex encode pass — whose key ranges may overlap across sibling parts,
+atomically committed and stamped with the pinned Iceberg `sort_order_id`.
+Cross-part consolidation is independent Forge maintenance, never a synchronous
+bulk-ingest rewrite. New Vortex writes target immutable edition
+`WYRD_2026_12_0` (adding `vortex.sum_v2` granule/file stats and two-layer disk
+compression) while keeping `WYRD_2026_11_0` frozen for backward reads.
 
 This is an in-baseline persisted-contract replacement with no release
 migration, backfill, compatibility alias, automatic reset or dual authority.

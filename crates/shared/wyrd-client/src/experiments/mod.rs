@@ -550,16 +550,16 @@ impl Experiments {
                             if chosen {
                                 return Ok(uid);
                             }
-                        } else if let Some(rest) = suffix {
-                            if chosen {
-                                let nested = rest.contains('/');
-                                let entry = prefix_counts.entry(uid.clone()).or_insert_with(|| {
-                                    prefix_order.push(uid.clone());
-                                    (0, false)
-                                });
-                                entry.0 += 1;
-                                entry.1 |= nested;
-                            }
+                        } else if let Some(rest) = suffix
+                            && chosen
+                        {
+                            let nested = rest.contains('/');
+                            let entry = prefix_counts.entry(uid.clone()).or_insert_with(|| {
+                                prefix_order.push(uid.clone());
+                                (0, false)
+                            });
+                            entry.0 += 1;
+                            entry.1 |= nested;
                         }
                     }
                 }

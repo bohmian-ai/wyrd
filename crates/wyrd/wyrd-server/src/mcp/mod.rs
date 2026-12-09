@@ -394,7 +394,7 @@ impl WyrdMcpHandler {
                 self.validate_predicate(caller, arguments).await
             }
             bifrost::QUERY_PROFILE => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 self.query_profile(caller, arguments).await
             }
             principals::LIST_CREDENTIALS => {
@@ -512,7 +512,7 @@ impl WyrdMcpHandler {
                     .map_err(wyrd_error_to_mcp)
             }
             name if analytics::TOOLS.contains(&name) => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited per asset by the operation.
                 self.mcp_analytics(name, caller, arguments)
                     .await
@@ -541,7 +541,7 @@ impl WyrdMcpHandler {
                     .map_err(wyrd_error_to_mcp)
             }
             usage::READ => {
-                let caller = Self::caller(&context).map_err(wyrd_error_to_mcp)?;
+                let caller = Self::caller(context).map_err(wyrd_error_to_mcp)?;
                 // Authorized and audited by the read.
                 self.mcp_usage(caller, arguments)
                     .await

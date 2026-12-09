@@ -156,6 +156,22 @@ manufacture RED results or a second evidence ledger.
    cannot pass. Use retained React integration/identity fixtures and affected
    owner tests. No parallel Svelte production app or new ingestion route is
    introduced. The new Experiment pages remain TASK-006's proof.
+   - **Evidence:** Merged `thorrester/wyrd-ui-react` (`d85c6793aa2f6fce7eef49bcbcec89abad25df8b`)
+     into `change/verdict-response-mapping` (`10ca8bcde98804a25d9fa8df37ab6e5578e0fb26`)
+     at merge commit `cd0aa82e909e649ae8520ce5fc99de029104363b`; ported Arrow C++
+     24.0.0 safe cast commits (`c7c6e7e^..71df385`) onto `arrow-rs` `wyrd-production`
+     (`f45d930c50c2513d5a2245cea46b826230536240`, Arrow 60.2.0) per maintainer
+     direction; removed all deleted SvelteKit host/component files and fixed the
+     22 React `nodeExecutor` `V1Call` callers (`d2acf5f0a`).
+     Assertions: `crates/wyrd/wyrd-server/wyrd-ui/app/lib/server/production-host.integration.test.ts`
+     (production `node build/index.js` + `WyrdTestServer`: authenticated pages/Card
+     detail, Bifrost query workbench + SQL results, file download + inline preview
+     + blocked `.bin` preview, cross-tenant 302/401/403/404 and RBAC 403 refusals)
+     and `crates/wyrd/wyrd-server/wyrd-ui/packages/ui/src/lib/mcp.integration.test.ts`.
+     Commands: `mise run codegen:check`, `mise run ts:napi:check`, `mise run ui:check`,
+     `mise exec -C crates/wyrd/wyrd-server/wyrd-ui -- pnpm build`, and
+     `scripts/postgres/with-test-postgres.sh -- bash -lc 'mise run db:migrate:all:inner && cd crates/wyrd/wyrd-server/wyrd-ui && env WYRD_UI_INTEGRATION=1 pnpm exec vitest run packages/ui/src/lib/mcp.integration.test.ts app/lib/server/production-host.integration.test.ts'`
+     (2/2 passed).
 2. **Write and read the agreed schema** (REQ-005–009).
    Through the real public recording SDK and WyrdTestServer, record parameters,
    repeated metric samples, hardware and registered Card references, a plot/file
@@ -178,6 +194,26 @@ manufacture RED results or a second evidence ledger.
    data or uniqueness across clients. Attach two prepublished snapshots
    at one path in reverse publication order in one batch; the last attachment
    is current and history pagination preserves both using sequence/ordinal.
+   - **Evidence:** Six built-in `bifrost.experiments` tables (`runs`, `parameters`,
+     `metrics`, `hardware`, `artifacts`, `run_cards`; `associations` deleted) pinned
+     by `crates/vala/vala-bifrost-redux/src/tables/experiments.rs` and `tables/mod.rs`
+     (`mise exec -- cargo nextest run --locked -p vala-bifrost-redux --lib -E 'test(experiments) | test(tables::tests)'`: 8/8 passed);
+     PostgreSQL `wyrd.experiment_runs` cleanup folded directly into
+     `crates/wyrd/wyrd-sql/migrations/20261117000000_experiment_runs.sql` (and
+     `20261127002000_forge_experiments_namespace.sql` in `vala-sql`) per explicit
+     maintainer direction ("fold it. no migrations"); server query/projection tests
+     in `crates/wyrd/wyrd-server/src/components/experiments/history.rs` (11/11 passed);
+     shared Rust client parameter/upload cache unit tests in
+     `crates/shared/wyrd-client/src/experiments/mod.rs` (28/28 passed);
+     Tier 1 real-server journeys in
+     `crates/wyrd/wyrd-testing/tests/bifrost/server/experiment_tracking.rs` (5/5 passed,
+     including raw HTTP cross-record parameter value change + first-recorded readback),
+     `sdks/wyrd-sdk-rust/tests/integration/experiment_tracking.rs` (24/24 passed,
+     including `sdk_parameter_cache_and_upload_dedup_avoid_redundant_requests`
+     and `reverse_order_prepublished_snapshots_preserve_ordinal_history`),
+     `sdks/wyrd-sdk-python/tests/integration/test_experiment_tracking.py` (11/11 passed)
+     + `sdks/wyrd-sdk-python/tests/unit/test_experiment_reads.py` (request capture),
+     and `sdks/wyrd-sdk-ts/wyrd/tests/integration/experiment-tracking.test.ts` (10/10 passed).
 3. **Avoid ordinary repeated uploads and preserve close ordering** (REQ-001,
    REQ-002, REQ-004–006). Publish a file, repeat the unchanged upload on that Run,
    and resume sequentially after the reference is visible. The client uses its
@@ -188,6 +224,15 @@ manufacture RED results or a second evidence ledger.
    Healthy close drains before end and does not wait for analytical visibility.
    Tier 1 SDK lifecycle journey and focused client/transport failure tests. Do
    not add cross-client uniqueness or crash-recovery guarantees.
+   - **Evidence:** Shared Rust client uploaded-reference cache (`logical_path -> (sha256, CardRef, storage_path)`)
+     and `resume_run` restoration in `crates/shared/wyrd-client/src/experiments/publish.rs`
+     and `mod.rs`; verified in `wyrd-client` unit tests (28/28), Rust SDK
+     `sdk_parameter_cache_and_upload_dedup_avoid_redundant_requests` and
+     `a_failed_drain_keeps_the_run_open_and_resume_continues_it`, Python SDK
+     `test_unchanged_repeat_upload_reuses_reference_across_resume` and
+     `test_a_failed_drain_keeps_the_run_open_and_resume_continues_it`, and TS SDK
+     `experiment-tracking.test.ts` (`withRun` `AggregateError` on failed drain +
+     upload dedup/resume).
 4. **Preserve public boundaries** (REQ-001–009; root AGENTS.md).
    Exercise changed client/recording shapes through the Rust, Python and
    TypeScript public SDKs, including actual language lifetime/error handling.
@@ -197,6 +242,16 @@ manufacture RED results or a second evidence ledger.
    no new convenience surface is inferred. A second tenant cannot read another
    tenant's references/content, and existing denied-resource paths still refuse
    access. Tier 1 actual surface journeys, with existing fixtures and permissions.
+   - **Evidence:** Removed `role`/`context`, `recording`/`include_pending`, and
+     `expected_*`/`table_outputs` across `wyrd-spec`, `wyrd-client`, `wyrd-server`,
+     `wyrd-cli`, `wyrd-sdk-rust`, `wyrd-sdk-python` (including authored `.pyi`
+     stubs verified by `mise run py:lints && mise run py:typecheck`),
+     `wyrd-sdk-ts` (verified by `mise run codegen:check && mise run ts:napi:check`),
+     and `wyrd-ui`. Real-server journeys pass across HTTP (`wyrd-testing`), CLI
+     (`wyrd-cli` `experiment_journey`), MCP (`wyrd-mcp` `experiments::`), Rust
+     (`wyrd-ai`), Python (`test_experiment_tracking.py`), TypeScript
+     (`experiment-tracking.test.ts`), and React UI (`production-host.integration.test.ts`),
+     including cross-tenant and RBAC denial assertions.
 
 ## Verification owners and runners
 

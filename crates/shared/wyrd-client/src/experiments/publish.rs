@@ -574,8 +574,7 @@ impl ExperimentRun {
                     } else {
                         let rel = storage_path
                             .split_once(&format!("/cards/{uid}/"))
-                            .map(|(_, rest)| rest)
-                            .unwrap_or(&storage_path);
+                            .map_or(storage_path.as_str(), |(_, rest)| rest);
                         format!("{logical_path}/{rel}")
                     };
                     validate_logical_path(&path)?;

@@ -402,14 +402,8 @@ test('08: facets follow the URL through paging, close, Back and Forward at two s
   }
 }, timeout);
 
-/** The executions the Verify route's loader data lists, in order. */
-const executionIds = (page: Page) =>
-  page.evaluate(() => {
-    const router = (window as unknown as { __reactRouterDataRouter: { state: { loaderData: Record<string, { list?: { result: { data?: { rows: { columns: { name: string }[]; rows: unknown[][] } } } } }> } } }).__reactRouterDataRouter;
-    const rows = router.state.loaderData['routes/tenant-verify']?.list?.result.data?.rows;
-    const at = rows?.columns.findIndex((c) => c.name === 'execution_id') ?? -1;
-    return rows?.rows.map((row) => String(row[at])) ?? [];
-  });
+/** The Verify list's shown executions, in order, each named by the exact time its row shows. */
+const executionTimes = (page: Page) => page.locator('main tbody tr > td:first-child span[title]').evaluateAll((spans) => spans.map((span) => span.getAttribute('title') ?? ''));
 
 /** Send `method` `path` to the BFF as a client at `origin` would, with `context`'s cookies, and read the answer's status and text. */
 async function send(context: BrowserContext, method: string, origin: string, path: string, body?: string) {
@@ -440,8 +434,9 @@ test('03: the execution resource refuses a cancel from another origin before rea
   const { page, context } = board;
   try {
     await open(board, verify(A));
-    const [execution] = await executionIds(page);
-    expect(execution).toBeTruthy();
+    await page.locator('main tbody tr').first().locator('td').first().click();
+    await eventually(() => new URL(page.url()).pathname).toMatch(new RegExp(`^/t/${A.key}/verify/executions/[^/]+$`));
+    const execution = new URL(page.url()).pathname.split('/').pop();
     const path = `/t/${A.key}/verify/executions/${execution}/cancel`;
 
     let mark = proxy.seen.length;
@@ -573,47 +568,46 @@ test('05: Gateway Overview pages its models through the models resource alone', 
   }
 }, timeout);
 
-/** The Verify list's rows as the loader answered them, each as a record by column name. */
-const verifyRows = (page: Page) =>
-  page.evaluate(() => {
-    const router = (window as unknown as { __reactRouterDataRouter: { state: { loaderData: Record<string, { list?: { result: { data?: { rows: { columns: { name: string }[]; rows: unknown[][] } } } } }> } } }).__reactRouterDataRouter;
-    const rows = router.state.loaderData['routes/tenant-verify']?.list?.result.data?.rows;
-    return rows?.rows.map((row) => Object.fromEntries(rows.columns.map((column, at) => [column.name, row[at]]))) ?? [];
-  });
-
 test('10: an execution opens its exact Verifier version and its pull request at the generation that admitted it, from the page and from the Verify row', async () => {
   const board = await signedIn();
   const { page, context } = board;
   try {
     // Grouping by pull request is how Verify shows the pull request column.
-    await open(board, verify(B, '?group=pull_request'));
-    const rows = await verifyRows(page);
-    const pulls = rows.filter((row) => typeof row.review_set === 'string');
-    const generations = [...new Set(pulls.map((row) => row.review_set))];
-    expect(generations, JSON.stringify(pulls)).toHaveLength(2);
-    // The second generation superseded the first, cancelling its execution.
-    const first = pulls.find((row) => row.status === 'cancelled')!;
-    expect(pulls.find((row) => row.status === 'pending')?.review_set).not.toBe(first.review_set);
-    const expectPull = async (generation: unknown, head: string) => {
+    const grouped = verify(B, '?group=pull_request');
+    const title = 'Open the review sets of policy#7';
+    const pullRows = page.locator('tr', { has: page.getByTitle(title) });
+    const pullAt = async (head: string) => {
       await eventually(() => new URL(page.url()).pathname).toBe(`/t/${B.key}/repositories/policy/pulls/7`);
       const search = new URL(page.url()).searchParams;
-      expect([search.get('repository_id'), search.get('set')]).toEqual(['4242', generation]);
+      expect(search.get('repository_id')).toBe('4242');
       await eventually(() => page.locator('main').innerText()).toContain(head.slice(0, 7));
+      return search.get('set');
     };
 
-    // The Verify row's pull request cell.
-    const cell = page.getByTitle('Open the review sets of policy#7');
-    await page.locator('tr', { has: cell }).filter({ hasText: 'cancelled' }).getByTitle('Open the review sets of policy#7').click();
-    await expectPull(first.review_set, fixture.pullHeads[0]);
+    // Each pull request row opens the review set that admitted its execution: the
+    // first generation's execution was superseded (cancelled), the second's is queued.
+    await open(board, grouped);
+    await eventually(() => pullRows.count()).toBe(2);
+    await pullRows.filter({ hasText: 'cancelled' }).getByTitle(title).click();
+    const first = await pullAt(fixture.pullHeads[0]);
+    await open(board, grouped);
+    await pullRows.filter({ hasText: 'queued' }).getByTitle(title).click();
+    const second = await pullAt(fixture.pullHeads[1]);
+    expect(first).toBeTruthy();
+    expect(second).toBeTruthy();
+    expect(second).not.toBe(first);
 
-    // The execution page's pull request control.
-    await open(board, `/t/${B.key}/verify/executions/${first.execution_id}`);
+    // The same execution's page pins the same generation.
+    await open(board, grouped);
+    await pullRows.filter({ hasText: 'cancelled' }).locator('td').first().click();
+    await eventually(() => new URL(page.url()).pathname).toMatch(new RegExp(`^/t/${B.key}/verify/executions/`));
     await page.getByRole('button', { name: 'policy#7' }).click();
-    await expectPull(first.review_set, fixture.pullHeads[0]);
+    expect(await pullAt(fixture.pullHeads[0])).toBe(first);
 
     // The execution page's Verifier control opens the version it ran, though a newer one exists.
-    const direct = rows.find((row) => row.review_set == null)!;
-    await open(board, `/t/${B.key}/verify/executions/${direct.execution_id}`);
+    await open(board, grouped);
+    await page.locator('tr', { hasText: B.verifier }).first().locator('td').first().click();
+    await eventually(() => new URL(page.url()).pathname).toMatch(new RegExp(`^/t/${B.key}/verify/executions/`));
     await page.getByRole('button', { name: B.verifier }).and(page.getByTitle(`Verifier/${B.verifier}@1.0.0`)).click();
     await eventually(() => new URL(page.url()).pathname).toBe(`/t/${B.key}/cards/detail`);
     const card = new URL(page.url()).searchParams;
@@ -645,24 +639,24 @@ test('09: Older then Newer returns to the first page, and a population or sort c
     await step(board, () => page.getByRole('button', { name: /^ERROR\b/ }).first().click(), showing(ids(0, 70).filter((_, i) => i % 2 === 1)));
     expect(cursor()).toBe(false);
 
-    // Verify: the same round trip by execution ID, then a population change and a sort change each start over.
+    // Verify: the same round trip by each row's exact time, then a population change and a sort change each start over.
     await open(board, verify(A));
-    const top = await executionIds(page);
+    const top = await executionTimes(page);
     expect(top).toHaveLength(50);
-    const rest = () => executionIds(page).then((now) => now.length === 20 && now.every((id) => !top.includes(id)));
+    const rest = () => executionTimes(page).then((now) => now.length === 20 && now.every((id) => !top.includes(id)));
     await step(board, older, () => eventually(rest).toBe(true));
-    const tail = await executionIds(page);
-    await step(board, newer, () => eventually(() => executionIds(page)).toEqual(top));
+    const tail = await executionTimes(page);
+    await step(board, newer, () => eventually(() => executionTimes(page)).toEqual(top));
     await step(board, older, () => eventually(rest).toBe(true));
     expect(cursor()).toBe(true);
-    await step(board, () => page.getByRole('button', { name: /^failed\b/ }).first().click(), () => eventually(() => executionIds(page).then((now) => now.length)).toBe(23));
+    await step(board, () => page.getByRole('button', { name: /^failed\b/ }).first().click(), () => eventually(() => executionTimes(page).then((now) => now.length)).toBe(23));
     expect(cursor()).toBe(false);
     await open(board, verify(A));
     await step(board, older, () => eventually(rest).toBe(true));
     expect(cursor()).toBe(true);
     await step(board, () => page.getByRole('columnheader', { name: /^Time/i }).getByRole('button').click(), () => eventually(() => new URL(page.url()).searchParams.get('sort')).not.toBeNull());
     expect(cursor()).toBe(false);
-    expect(await executionIds(page)).toEqual([...top, ...tail].reverse().slice(0, 50));
+    expect(await executionTimes(page)).toEqual([...top, ...tail].reverse().slice(0, 50));
   } finally {
     await context.close();
   }
@@ -881,4 +875,3 @@ test('06: Live holds an investigated list across ticks, counts distinct arrivals
     await context.close();
   }
 }, 4 * timeout);
-

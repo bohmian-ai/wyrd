@@ -933,7 +933,7 @@ async fn seed_board(
                 seed.severity
             };
             json!({
-                "timeUnixNano": (now_ns - 30_000_000_000 * (index as i64 + 1)).to_string(),
+                "timeUnixNano": (now_ns - 30_000_000_000 * i64::try_from(index + 1).expect("a seeded record index fits i64")).to_string(),
                 "severityText": severity,
                 "body": { "stringValue": format!("{}-{index:03}", seed.service) },
             })
@@ -1121,7 +1121,7 @@ async fn seed_pull_request(
         ),
     );
     for (action, head) in [("opened", PULL_HEADS[0]), ("synchronize", PULL_HEADS[1])] {
-        mock.edit_pull_request(REPOSITORY, 7, |pull| pull.head_sha = head.to_owned());
+        mock.edit_pull_request(REPOSITORY, 7, |pull| head.clone_into(&mut pull.head_sha));
         let payload = mock.pull_request_event(INSTALLATION, REPOSITORY, 7, action);
         let (status, _) = mock
             .deliver_new(server, "pull_request", &payload)

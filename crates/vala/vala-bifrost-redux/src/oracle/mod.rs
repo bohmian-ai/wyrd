@@ -83,6 +83,8 @@ mod nested_pushdown;
 mod sizing;
 #[cfg(feature = "test-support")]
 pub use live::live_source_batches_for_test;
+#[cfg(test)]
+mod dictionary_group_tests;
 mod participant_cut;
 pub mod peer;
 pub mod planner;

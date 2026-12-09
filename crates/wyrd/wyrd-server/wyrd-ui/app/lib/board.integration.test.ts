@@ -15,7 +15,7 @@ import { chromium, type Browser, type BrowserContext, type Page, type Request, t
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { LIVE_MS } from './board';
 
-type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string };
+type Tenant = { key: string; service: string; verifier: string; records: number; adminKey: string; prompt: string; dashboard: string };
 type Fixture = { origin: string; server: string; seededAt: string; tenants: [Tenant, Tenant] };
 
 const fixture = JSON.parse(process.env.WYRD_UI_BOARD ?? 'null') as Fixture;
@@ -193,12 +193,18 @@ async function shownIds(page: Page, service: string): Promise<string[]> {
 /** The text of the facet rail's values. */
 const railText = (page: Page) => page.getByText('Click a value to add it to WHERE').locator('..').innerText().catch(() => '');
 
-/** The seeded logs of `tenant` inside `[from, to)`. */
-function seededIn(tenant: Tenant, from: string, to: string): number {
+/** The indices of the seeded logs of `tenant` inside `[from, to)`. */
+function seededAt(tenant: Tenant, from: string, to: string): number[] {
   const now = BigInt(fixture.seededAt);
   const [lo, hi] = [BigInt(Date.parse(from)) * 1_000_000n, BigInt(Date.parse(to)) * 1_000_000n];
-  return Array.from({ length: tenant.records }, (_, index) => now - 30_000_000_000n * BigInt(index + 1)).filter((at) => at >= lo && at < hi).length;
+  return Array.from({ length: tenant.records }, (_, index) => index).filter((index) => {
+    const at = now - 30_000_000_000n * BigInt(index + 1);
+    return at >= lo && at < hi;
+  });
 }
+
+/** How many seeded logs of `tenant` fall inside `[from, to)`. */
+const seededIn = (tenant: Tenant, from: string, to: string) => seededAt(tenant, from, to).length;
 
 /** Drag across the board's first chart from `start` to `end`, fractions of its width. */
 async function drag(page: Page, start: number, end: number) {
@@ -443,6 +449,121 @@ test('09: Older then Newer returns to the first page, and a population or sort c
     await step(board, () => page.getByRole('columnheader', { name: /^Time/i }).getByRole('button').click(), () => eventually(() => new URL(page.url()).searchParams.get('sort')).not.toBeNull());
     expect(cursor()).toBe(false);
     expect(await executionIds(page)).toEqual([...top, ...tail].reverse().slice(0, 50));
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+const dashboard = (tenant: Tenant, search = '') => `/t/${tenant.key}/observe/dashboards/${tenant.dashboard}${search}`;
+
+/** The value a stat panel shows. */
+const stat = (page: Page, id: string) => page.getByTestId(`panel-${id}`).locator('p').innerText();
+
+/** The upstream requests since `mark` whose method and path match. */
+const upstreamSince = (mark: number, method: string, path: RegExp) => proxy.seen.slice(mark).filter((entry) => entry.method === method && path.test(entry.path));
+
+test('07 dashboard: a drag reruns every panel in one batch, reset reuses the loaded answer, and the final range wins', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  const execute = new RegExp(`^/v1/analytics/dashboards/${A.dashboard}/execute$`);
+  try {
+    await open(board, dashboard(A));
+    await eventually(() => stat(page, 'total')).toBe('70');
+    expect(await stat(page, 'errors')).toBe('35');
+    const runs = await holding(board, /\/observe\/dashboards\/[^/]+\/run$/);
+
+    // A drag submits one run; reset drops it and shows the loaded hour again without another.
+    let mark = proxy.seen.length;
+    await drag(page, 0.05, 0.4);
+    await eventually(() => runs.held.length).toBe(1);
+    await eventually(() => stat(page, 'total')).toBe('Loading…');
+    await page.getByRole('button', { name: 'Reset zoom' }).click();
+    await eventually(() => stat(page, 'total')).toBe('70');
+    expect(runs.held.length).toBe(1);
+
+    // A second drag while the first is still held; its reply lands first, the abandoned one after it.
+    await drag(page, 0.75, 0.95);
+    await eventually(() => runs.held.length).toBe(2);
+    const { range } = (runs.held[1].request().postDataJSON() as { selections: { range: { from: string; to: string } } }).selections;
+    const inside = seededAt(A, range.from, range.to);
+    expect(inside.length).toBeGreaterThan(0);
+    expect(inside.length).toBeLessThan(A.records);
+    await runs.release(1);
+    await eventually(() => stat(page, 'total')).toBe(String(inside.length));
+    await runs.release(0);
+    await board.idle();
+    expect(await stat(page, 'total')).toBe(String(inside.length));
+    expect(await stat(page, 'errors')).toBe(String(inside.filter((index) => index % 2 === 1).length));
+    await expect(page.getByTestId('panel-trend').locator('canvas').count()).resolves.toBeGreaterThan(0);
+    // Only the second drag reached the server: one execution for every panel.
+    expect(upstreamSince(mark, 'POST', execute)).toHaveLength(1);
+
+    // Reset again: the loaded hour, with no run at all.
+    mark = proxy.seen.length;
+    const before = runs.held.length;
+    await page.getByRole('button', { name: 'Reset zoom' }).click();
+    await eventually(() => stat(page, 'total')).toBe('70');
+    await board.idle();
+    expect(runs.held.length).toBe(before);
+    expect(upstreamSince(mark, 'POST', execute)).toHaveLength(0);
+    await runs.stop();
+  } finally {
+    await context.close();
+  }
+}, timeout);
+
+/** Each panel's grid column and row, by id. */
+const bounds = (page: Page) =>
+  page.locator('main article[data-testid^="panel-"]').evaluateAll((panels) => Object.fromEntries(panels.map((panel) => [panel.dataset.testid, `${(panel as HTMLElement).style.gridColumn} | ${(panel as HTMLElement).style.gridRow}`])));
+
+test('13: narrow reading follows saved positions; Escape keeps the saved bounds unwritten; a kept keyboard edit saves and reloads exactly', async () => {
+  const board = await signedIn();
+  const { page, context } = board;
+  const asset = new RegExp(`^/v1/analytics/assets/${A.dashboard}$`);
+  const order = () => page.locator('main article[data-testid^="panel-"]').evaluateAll((panels) => panels.map((panel) => (panel as HTMLElement).dataset.testid));
+  try {
+    await open(board, dashboard(A));
+    await eventually(() => stat(page, 'total')).toBe('70');
+    // Wide, the panels keep their authored order and sit at their saved places.
+    expect(await order()).toEqual(['panel-trend', 'panel-total', 'panel-errors']);
+    const saved = { 'panel-trend': '1 / span 12 | 7 / span 6', 'panel-total': '1 / span 6 | 1 / span 6', 'panel-errors': '7 / span 6 | 1 / span 6' };
+    expect(await bounds(page)).toEqual(saved);
+    // Narrow, they stack in the saved reading order.
+    await page.setViewportSize({ width: 600, height: 900 });
+    await eventually(order).toEqual(['panel-total', 'panel-errors', 'panel-trend']);
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    // A keyboard preview cancelled by Escape writes nothing.
+    await open(board, dashboard(A, '?edit=1'));
+    let mark = proxy.seen.length;
+    board.requests.length = 0;
+    const errors = page.getByRole('button', { name: 'Move Errors in range' });
+    await errors.focus();
+    await page.keyboard.press('Shift+ArrowLeft');
+    await eventually(() => bounds(page).then((all) => all['panel-errors'])).toBe('7 / span 5 | 1 / span 6');
+    await page.keyboard.press('Escape');
+    await eventually(() => bounds(page)).toEqual(saved);
+    await errors.blur();
+    await board.idle();
+    expect(await bounds(page)).toEqual(saved);
+    await expect(page.getByText('6×6 at 6,0').count()).resolves.toBe(1);
+    expect(board.requests).toEqual([]);
+    expect(upstreamSince(mark, 'PUT', asset)).toHaveLength(0);
+
+    // A kept keyboard resize, saved, reloads with exactly those bounds.
+    const trend = page.getByRole('button', { name: 'Move Records per bucket' });
+    await trend.focus();
+    await page.keyboard.press('Shift+ArrowDown');
+    await page.keyboard.press('Enter');
+    await eventually(() => page.getByText('12×7 at 0,6').count()).toBe(1);
+    mark = proxy.seen.length;
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await eventually(() => new URL(page.url()).searchParams.get('edit')).toBeNull();
+    expect(upstreamSince(mark, 'PUT', asset)).toHaveLength(1);
+    await page.reload();
+    await page.waitForFunction(() => '__reactRouterDataRouter' in window);
+    await eventually(() => bounds(page)).toEqual({ ...saved, 'panel-trend': '1 / span 12 | 7 / span 7' });
+    await expect(page.locator('body').innerText()).resolves.toMatch(/\br2\b/);
   } finally {
     await context.close();
   }

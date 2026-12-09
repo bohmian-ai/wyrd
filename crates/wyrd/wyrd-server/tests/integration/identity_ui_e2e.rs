@@ -888,8 +888,10 @@ async fn post(server: &str, token: &str, path: &str, body: Value) -> Value {
 /// one every 30 seconds back from `now_ns`, alternating `seed.severity` and
 /// `ERROR` past the first, and `records` direct verifications of its
 /// Verifier against version 1.0.0 of its Prompt (which also has a 2.0.0),
-/// failing every third. Returns the tenant's admin key and the verified
-/// Prompt's 1.0.0 uid.
+/// failing every third, and one saved Dashboard over its logs whose
+/// authored panel order (trend, total, errors) differs from its saved visual
+/// order (total and errors above trend). Returns the tenant's admin key, the
+/// verified Prompt's 1.0.0 uid and the Dashboard's id.
 ///
 /// # Panics
 /// Panics when any seed write is refused.
@@ -898,7 +900,7 @@ async fn seed_board(
     server: &str,
     seed: &BoardSeed,
     now_ns: i64,
-) -> (String, String) {
+) -> (String, String, String) {
     let tenant = srv.seed_tenant(seed.tenant).await.expect("tenant seeds");
     for (namespace, table) in [("traces", "spans"), ("logs", "records")] {
         srv.ensure_builtin_table_for_test(tenant, namespace, table)
@@ -982,7 +984,32 @@ async fn seed_board(
             "inputs": { "answer": { "kind": "json", "value": if index % 3 == 2 { 2 } else { 1 } } },
         })).await;
     }
-    (admin_key, subject)
+    let window = "time_unix_nano >= $1::timestamptz AND time_unix_nano < $2::timestamptz";
+    let ranged = json!([{ "binding": "range_start" }, { "binding": "range_end" }]);
+    let stat = |sql: String| {
+        json!({ "inline": { "visualization": { "type": "stat", "y": "records" },
+            "query": { "inline": { "sql": sql, "parameters": ranged } } } })
+    };
+    let panels = json!([
+        { "id": "trend", "title": "Records per bucket", "layout": { "x": 0, "y": 6, "w": 12, "h": 6 },
+          "chart": { "inline": { "visualization": { "type": "timeseries", "x": "at", "y": ["records"] },
+            "query": { "inline": {
+                "sql": format!("SELECT date_bin($3::interval, time_unix_nano, $1::timestamptz) AS at, count(*) AS records FROM bifrost.logs.records WHERE {window} GROUP BY 1 ORDER BY at"),
+                "parameters": [{ "binding": "range_start" }, { "binding": "range_end" }, { "binding": "bucket" }] } } } } },
+        { "id": "total", "title": "Records in range", "layout": { "x": 0, "y": 0, "w": 6, "h": 6 },
+          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window}")) },
+        { "id": "errors", "title": "Errors in range", "layout": { "x": 6, "y": 0, "w": 6, "h": 6 },
+          "chart": stat(format!("SELECT count(*) AS records FROM bifrost.logs.records WHERE {window} AND severity_text = 'ERROR'")) },
+    ]);
+    let dashboard = post(server, &token, "/v1/analytics/assets", json!({
+        "title": format!("{} board", seed.service),
+        "definition": { "kind": "dashboard", "spec": { "default_range": { "last": "1h" }, "panels": panels } },
+    })).await;
+    let dashboard = dashboard["summary"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no dashboard id in {dashboard}"))
+        .to_owned();
+    (admin_key, subject, dashboard)
 }
 
 /// The Verify and Observe board journey: a real Chromium at the public
@@ -1033,10 +1060,10 @@ async fn board_ui_journey() {
     ];
     let mut tenants = Vec::new();
     for seed in &seeds {
-        let (admin_key, prompt) = seed_board(&srv, &server, seed, now_ns).await;
+        let (admin_key, prompt, dashboard) = seed_board(&srv, &server, seed, now_ns).await;
         tenants.push(json!({
             "key": seed.tenant, "service": seed.service, "verifier": seed.verifier,
-            "records": seed.records, "adminKey": admin_key, "prompt": prompt,
+            "records": seed.records, "adminKey": admin_key, "prompt": prompt, "dashboard": dashboard,
         }));
     }
     srv.flush_bifrost().await.expect("seeded records flush");

@@ -41,11 +41,15 @@ export function place(layouts: (Layout | undefined)[], heights: readonly number[
   return placed;
 }
 
-/** Moves (`resize` false) or resizes a layout by whole cells, kept inside the grid. */
-export function edit(from: Layout, dx: number, dy: number, resize: boolean): Layout {
+/**
+ * Moves (`resize` false) or resizes a layout by whole cells, kept inside the
+ * grid. The result is the saved layout alone, never a placement's `auto`, so
+ * a completed edit can be persisted as it is.
+ */
+export function edit({ x, y, w, h }: Layout, dx: number, dy: number, resize: boolean): Layout {
   const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
-  if (resize) return { ...from, w: clamp(from.w + dx, 1, COLUMNS - from.x), h: clamp(from.h + dy, 1, 48) };
-  return { ...from, x: clamp(from.x + dx, 0, COLUMNS - from.w), y: Math.max(0, from.y + dy) };
+  if (resize) return { x, y, w: clamp(w + dx, 1, COLUMNS - x), h: clamp(h + dy, 1, 48) };
+  return { x: clamp(x + dx, 0, COLUMNS - w), y: Math.max(0, y + dy), w, h };
 }
 
 /** The fixed CSS height of `h` rows, gaps included. */

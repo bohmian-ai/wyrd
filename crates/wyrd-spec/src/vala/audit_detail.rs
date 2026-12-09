@@ -687,6 +687,12 @@ pub enum AuditDetail {
         deleted_paths: Vec<StoragePath>,
         /// Objects skipped after the final live-set/age check.
         skipped_paths: Vec<StoragePath>,
+        /// Authorized candidate ownership class pinned when this batch was prepared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_class: Option<ForgeOrphanGcClass>,
+        /// Inclusive UTC millisecond age cutoff pinned when this batch was prepared.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        age_cutoff_ms: Option<i64>,
     },
     /// Authentication failure metadata; credentials are never representable here.
     AuthFailure {
@@ -971,6 +977,23 @@ pub enum ForgeOrphanGcPhase {
     Committed,
     /// Reconciliation completed a previously prepared batch.
     Recovered,
+}
+
+/// Authorized candidate class recorded on a prepared Forge orphan-GC batch.
+///
+/// Persisted on [`AuditDetail::ForgeOrphanGc`] so interrupted reconciliation
+/// replays only under the originating sweep class and never lets an ordinary
+/// Forge sweep close a bulk preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeOrphanGcClass {
+    /// Canonical Forge rewrite outputs under `data/forge/`.
+    Forge,
+    /// Canonical BulkIngest outputs under `data/bulk/`.
+    Bulk,
+    /// Direct maintenance sweep covering both canonical roots.
+    All,
 }
 
 /// Closed storage backend identifiers.

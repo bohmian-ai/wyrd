@@ -2749,18 +2749,42 @@ async fn r3_front_coded_sdk_projection_predicates_and_order() {
         .filter(|p| p.extension().is_some_and(|e| e == "vortex"))
         .collect();
     assert!(!files.is_empty(), "bulk_load wrote Vortex files");
-    let mut saw_front_coded = false;
+    let mut category_dict_front_coded_flags = Vec::new();
     for path in &files {
         let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
             .expect("open committed Vortex file");
-        let layout_dbg = format!("{:?}", run.footer().layout());
-        if layout_dbg.contains("Dict") {
-            saw_front_coded = true;
+        let stored_schema = run.stored_schema().expect("read stored Vortex schema");
+        let category_idx = stored_schema
+            .index_of("category")
+            .expect("resolve `category` field index in persisted Vortex schema");
+        let root_children = run
+            .footer()
+            .layout()
+            .children()
+            .expect("read root StructLayout children");
+        let category_layout = root_children
+            .get(category_idx)
+            .expect("category column layout present");
+        let mut stack = vec![category_layout.clone()];
+        while let Some(node) = stack.pop() {
+            if node.encoding_id().as_ref() == "vortex.dict" {
+                let meta = node.metadata();
+                let front_coded = parse_dict_layout_front_coded_bit(&meta)
+                    .expect("decode persisted DictLayoutMetadata protobuf");
+                category_dict_front_coded_flags.push(front_coded);
+            }
+            for child in node.children().expect("read child layouts") {
+                stack.push(child);
+            }
         }
     }
     assert!(
-        saw_front_coded,
-        "expected low-NDV string bulk file to persist Dict layout"
+        !category_dict_front_coded_flags.is_empty(),
+        "expected `category` column to persist at least one DictLayout"
+    );
+    assert!(
+        category_dict_front_coded_flags.iter().all(|&fc| fc),
+        "expected every persisted `category` DictLayout to set its front_coded bit, got {category_dict_front_coded_flags:?}"
     );
 
     // 1. Full projection ordered by id.
@@ -3036,6 +3060,14 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         .await
         .expect("retained load succeeds");
     assert_eq!(r1.rows_loaded, 5);
+    let expected_retained_rows: Vec<(i64, String)> = (0..5_i64)
+        .map(|id| (id, format!("retained-{id}")))
+        .collect();
+    assert_eq!(
+        query_exact_basic_rows(&bifrost, &fqn).await,
+        expected_retained_rows,
+        "SDK must return exact retained rows before crash"
+    );
 
     // Hold exclusive table maintenance authority so the real child writer process
     // blocks inside `publish_snapshot` after uploading its durable Vortex file.
@@ -3136,7 +3168,6 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
                 .with_forge_interval(Duration::from_secs(1))
                 .with_forge_completion_observer_for_test(observer.clone())
                 .with_forge_config_for_test(ForgeConfig {
-                    enable_bulk_orphan_gc: true,
                     snapshot_retention: Duration::from_hours(6),
                     lease_ttl: Duration::from_secs(6),
                     iceberg_total_retry_timeout: Duration::from_secs(2),
@@ -3156,9 +3187,9 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         .await
         .expect("connect Bifrost on restarted server");
     assert_eq!(
-        query_row_count(&restarted_bifrost, &fqn).await,
-        5,
-        "SDK must see only the 5 committed rows and zero partial rows after crash"
+        query_exact_basic_rows(&restarted_bifrost, &fqn).await,
+        expected_retained_rows,
+        "SDK must see exact committed retained rows and zero child rows after crash and restart"
     );
 
     // Commit a subsequent load through the restarted server so its Forge leader
@@ -3176,16 +3207,80 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         .await
         .expect("current load succeeds after restart");
     assert_eq!(r2.rows_loaded, 5);
-    assert_eq!(query_row_count(&restarted_bifrost, &fqn).await, 10);
+    let expected_all_rows: Vec<(i64, String)> = expected_retained_rows
+        .iter()
+        .cloned()
+        .chain((100..105_i64).map(|id| (id, format!("current-{id}"))))
+        .collect();
+    assert_eq!(
+        query_exact_basic_rows(&restarted_bifrost, &fqn).await,
+        expected_all_rows,
+        "SDK must return exact retained + current rows with zero child input"
+    );
 
-    // Let the restarted Forge worker drain the commit's compaction check
-    // (`pending_commits` -> 0) so maintenance passes run `clean_orphans`.
+    // Trigger real Forge compaction so `op_retained` is replaced in the current
+    // snapshot head while remaining referenced by a retained ancestor snapshot.
+    // Assert both facts from actual Iceberg metadata before running maintenance.
+    let retained_files = find_files_containing(&storage_root, &op_retained.to_string());
+    assert!(
+        !retained_files.is_empty(),
+        "retained load wrote at least one Vortex file"
+    );
     restarted
         .forge_clock()
         .advance(chrono::Duration::hours(2))
         .expect("advance Forge clock past compaction interval");
-    restarted.request_forge_scheduler_pass_for_test();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    let storage = BifrostStorage::for_test(&storage_root, false);
+    let inspect_catalog = Arc::new(
+        BifrostCatalog::new(
+            restarted.pg_fixture().catalog_dsn().expose_secret(),
+            Arc::clone(&storage),
+            restarted.pg_fixture().vala_postgres().clone(),
+        )
+        .await
+        .expect("inspect BifrostCatalog"),
+    );
+    let table_binding = vala_bifrost_redux::catalog::TenantTableBinding::resolve((
+        tenant_id,
+        vala_bifrost_redux::catalog::TableRef::new(
+            vala_bifrost_redux::namespaces::BifrostNamespace::Datasets,
+            name.to_owned(),
+        ),
+    ))
+    .expect("resolve table binding for Iceberg metadata inspection");
+    let compaction_deadline = Instant::now() + Duration::from_secs(30);
+    let (head_file_paths, retained_only_file_paths) = loop {
+        restarted.request_forge_scheduler_pass_for_test();
+        let (head_files, ancestor_files) =
+            load_iceberg_snapshot_file_sets(&inspect_catalog, &table_binding).await;
+        let retained_in_ancestor_only = retained_files.iter().all(|p| {
+            let needle = p.file_name().expect("file name").to_string_lossy();
+            ancestor_files.iter().any(|f| f.contains(needle.as_ref()))
+                && !head_files.iter().any(|f| f.contains(needle.as_ref()))
+        });
+        if retained_in_ancestor_only && !head_files.is_empty() {
+            break (head_files, ancestor_files);
+        }
+        assert!(
+            Instant::now() < compaction_deadline,
+            "Forge compaction did not replace op_retained in current head while keeping it in a retained snapshot \
+             (head_files={head_files:?}, ancestor_files={ancestor_files:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for p in &retained_files {
+        let needle = p.file_name().expect("file name").to_string_lossy();
+        assert!(
+            retained_only_file_paths
+                .iter()
+                .any(|f| f.contains(needle.as_ref())),
+            "Iceberg metadata must reference op_retained in a retained historical snapshot"
+        );
+        assert!(
+            !head_file_paths.iter().any(|f| f.contains(needle.as_ref())),
+            "Iceberg metadata must omit op_retained from the current snapshot head"
+        );
+    }
 
     // Run normal maintenance while the orphan is still young -> must preserve it.
     let pass1 = restarted.completed_forge_scheduler_passes_for_test();
@@ -3201,12 +3296,24 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         "young crash orphan must be preserved by normal maintenance"
     );
 
-    // Backdate retained + current committed files > 24h: both must still be preserved.
+    // Backdate retained historical-only + current head committed files > 24h:
+    // both must still be preserved.
     let aged_time = std::time::SystemTime::now() - Duration::from_hours(26);
-    let retained_files = find_files_containing(&storage_root, &op_retained.to_string());
     let current_files = find_files_containing(&storage_root, &op_current.to_string());
-    assert!(!retained_files.is_empty() && !current_files.is_empty());
-    for p in retained_files.iter().chain(current_files.iter()) {
+    assert!(!current_files.is_empty());
+    let head_local_files: Vec<PathBuf> = head_file_paths
+        .iter()
+        .filter_map(|uri| uri.strip_prefix("file://").map(PathBuf::from))
+        .collect();
+    assert!(
+        !head_local_files.is_empty(),
+        "current head must have local data files"
+    );
+    for p in retained_files
+        .iter()
+        .chain(current_files.iter())
+        .chain(head_local_files.iter())
+    {
         std::fs::OpenOptions::new()
             .write(true)
             .open(p)
@@ -3223,13 +3330,18 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
     std::fs::write(&late_put_path, b"late-put").expect("write late PUT object");
 
     // Backdate the orphan > 24h and inject a delete failure so the interrupted
-    // delete must be retried and reclaimed by a successor maintenance pass.
+    // delete persists a Prepared batch that must be recovered by a successor pass.
     std::fs::OpenOptions::new()
         .write(true)
         .open(&orphan_vortex_path)
         .expect("open orphan file")
         .set_modified(aged_time)
         .expect("backdate orphan file");
+    let orphan_file_name = orphan_vortex_path
+        .file_name()
+        .expect("orphan file name")
+        .to_string_lossy()
+        .into_owned();
     let store_ctl = restarted
         .forge_object_store_control_for_test()
         .expect("ForgeObjectStoreControl present");
@@ -3248,8 +3360,38 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         "interrupted first delete leaves aged orphan intact pending retry"
     );
 
+    // Positively identify the persisted Prepared batch for the interrupted delete.
+    let prep_deadline = Instant::now() + Duration::from_secs(10);
+    let interrupted_prep_op_id = loop {
+        let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+            "SELECT operation_id, prepared_detail \
+             FROM vala.forge_operation_state \
+             WHERE data_tenant_id = $1 AND family = 'orphan_gc' AND phase = 'prepared'",
+        )
+        .bind(tenant_id.as_uuid())
+        .fetch_all(restarted.pg_fixture().operator_pool().pool())
+        .await
+        .expect("query open orphan_gc prepared operations");
+        if let Some((op_id, _)) = rows.into_iter().find(|(_, detail)| {
+            detail
+                .get("candidate_paths")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.contains(&orphan_file_name)))
+                })
+        }) {
+            break op_id;
+        }
+        assert!(
+            Instant::now() < prep_deadline,
+            "interrupted delete fault did not leave an open Prepared orphan_gc operation for {orphan_file_name}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
     // Wait for real production lease expiry + retry backoff (~66s) so the
-    // successor attempt reconciles the prepared orphan_gc batch and deletes it.
+    // successor attempt reconciles `interrupted_prep_op_id` and applies the delete.
     let reclaim_deadline = Instant::now() + Duration::from_secs(90);
     while orphan_vortex_path.exists() {
         assert!(
@@ -3259,8 +3401,47 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 
-    // Committed, retained, and late-PUT young objects must all remain intact.
-    for p in retained_files.iter().chain(current_files.iter()) {
+    // Verify the original prepared batch itself transitioned to `recovered` and
+    // recorded the orphan key in `deleted_paths` (not a fresh scan).
+    let recover_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (phase, current_detail): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT phase, current_detail \
+             FROM vala.forge_operation_state \
+             WHERE data_tenant_id = $1 AND operation_id = $2",
+        )
+        .bind(tenant_id.as_uuid())
+        .bind(interrupted_prep_op_id)
+        .fetch_one(restarted.pg_fixture().operator_pool().pool())
+        .await
+        .expect("read recovered orphan_gc operation state");
+        if phase == "recovered" {
+            let deleted_by_original = current_detail
+                .get("deleted_paths")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str().is_some_and(|s| s.contains(&orphan_file_name)))
+                });
+            assert!(
+                deleted_by_original,
+                "original prepared batch {interrupted_prep_op_id} must apply the actual delete for {orphan_file_name}, got {current_detail}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < recover_deadline,
+            "original prepared batch {interrupted_prep_op_id} did not transition to recovered (phase={phase})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Committed historical-only, current head, and late-PUT young objects must all remain intact.
+    for p in retained_files
+        .iter()
+        .chain(current_files.iter())
+        .chain(head_local_files.iter())
+    {
         assert!(
             p.exists(),
             "committed/retained file must survive: {}",
@@ -3268,8 +3449,153 @@ async fn r3_bulk_process_death_reclaims_only_aged_orphans() {
         );
     }
     assert!(late_put_path.exists(), "late PUT young file must survive");
-    assert_eq!(query_row_count(&restarted_bifrost, &fqn).await, 10);
+    assert_eq!(
+        query_exact_basic_rows(&restarted_bifrost, &fqn).await,
+        expected_all_rows,
+        "SDK must return exact rows and identities after reclamation, with zero child input"
+    );
 
     restarted.shutdown().await.expect("restarted shuts down");
     server.shutdown().await.expect("server shuts down");
+}
+
+/// Decodes the `front_coded` (field tag 5, varint) flag from persisted
+/// `DictLayoutMetadata` protobuf bytes.
+///
+/// # Errors
+///
+/// Returns `Err` if the protobuf wire format is truncated or contains an
+/// unsupported wire type.
+fn parse_dict_layout_front_coded_bit(bytes: &[u8]) -> Result<bool, String> {
+    let mut idx = 0_usize;
+    let mut front_coded = false;
+    while idx < bytes.len() {
+        let (key, next_idx) = decode_protobuf_varint(bytes, idx)?;
+        idx = next_idx;
+        let field_number = key >> 3;
+        let wire_type = key & 0x07;
+        match wire_type {
+            0 => {
+                let (val, after_val) = decode_protobuf_varint(bytes, idx)?;
+                idx = after_val;
+                if field_number == 5 {
+                    front_coded = val != 0;
+                }
+            }
+            2 => {
+                let (len, after_len) = decode_protobuf_varint(bytes, idx)?;
+                let len =
+                    usize::try_from(len).map_err(|_| "protobuf length overflow".to_owned())?;
+                idx = after_len
+                    .checked_add(len)
+                    .filter(|&end| end <= bytes.len())
+                    .ok_or_else(|| "truncated length-delimited field".to_owned())?;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected protobuf wire type {other} on field {field_number}"
+                ));
+            }
+        }
+    }
+    Ok(front_coded)
+}
+
+/// Decodes one unsigned base-128 protobuf varint starting at `start`.
+///
+/// # Errors
+///
+/// Returns `Err` when `bytes` ends mid-varint or exceeds 64 bits.
+fn decode_protobuf_varint(bytes: &[u8], start: usize) -> Result<(u64, usize), String> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    let mut idx = start;
+    while idx < bytes.len() {
+        let byte = bytes[idx];
+        idx += 1;
+        value |= u64::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok((value, idx));
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("varint overflow".to_owned());
+        }
+    }
+    Err("truncated varint".to_owned())
+}
+
+/// Executes `SELECT id, label FROM {fqn} ORDER BY id ASC` through the real SDK
+/// and returns exact `(id, label)` row identities.
+///
+/// # Panics
+///
+/// Panics if the SQL query fails or returns unexpected column types.
+async fn query_exact_basic_rows(bifrost: &Bifrost, fqn: &str) -> Vec<(i64, String)> {
+    let res = bifrost
+        .sql(&format!("SELECT id, label FROM {fqn} ORDER BY id ASC"), &[])
+        .await
+        .expect("query exact basic rows succeeds");
+    let mut rows = Vec::new();
+    for batch in res.batches() {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column is Int64");
+        let labels = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("label column is Utf8");
+        for row in 0..batch.num_rows() {
+            rows.push((ids.value(row), labels.value(row).to_owned()));
+        }
+    }
+    rows
+}
+
+/// Reads actual Iceberg metadata for `binding` through [`BifrostCatalog`] and
+/// returns `(head_files, ancestor_files)` listing live data file paths
+/// referenced by the current snapshot versus non-current retained ancestor
+/// snapshots.
+///
+/// # Panics
+///
+/// Panics if catalog loading or manifest reading fails.
+async fn load_iceberg_snapshot_file_sets(
+    catalog: &vala_bifrost_redux::catalog::BifrostCatalog,
+    binding: &vala_bifrost_redux::catalog::TenantTableBinding,
+) -> (Vec<String>, Vec<String>) {
+    let table = catalog
+        .iceberg_catalog()
+        .load_table(&binding.table_ident())
+        .await
+        .expect("load Iceberg table for snapshot inspection");
+    let current_id = table.metadata().current_snapshot_id();
+
+    let mut head_files = Vec::new();
+    let mut ancestor_files = Vec::new();
+    for snapshot in table.metadata().snapshots() {
+        let manifest_list = Box::pin(table.manifest_list_reader(snapshot).load())
+            .await
+            .expect("load manifest list");
+        let target = if Some(snapshot.snapshot_id()) == current_id {
+            &mut head_files
+        } else {
+            &mut ancestor_files
+        };
+        for manifest_file in manifest_list.entries() {
+            let manifest = manifest_file
+                .load_manifest(table.file_io())
+                .await
+                .expect("load manifest");
+            for entry in manifest.entries() {
+                if entry.is_alive() {
+                    target.push(entry.data_file().file_path().to_owned());
+                }
+            }
+        }
+    }
+    (head_files, ancestor_files)
 }

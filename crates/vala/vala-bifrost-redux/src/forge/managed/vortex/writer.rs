@@ -10,7 +10,8 @@ use iceberg::scan::FileScanTask;
 use iceberg::spec::DataFile;
 use iceberg_compaction_core::CompactionError;
 use iceberg_compaction_core::managed::{
-    RewriteFormatWriter, RewriteFormatWriterFactory, SealedFormatMetadata, SpillWriteSink,
+    ManagedExecutionContext, RewriteEvent, RewriteFormatWriter, RewriteFormatWriterFactory,
+    SealedFormatMetadata, SpillWriteSink,
 };
 use vortex::file::OpenOptionsSessionExt;
 use vortex::io::VortexReadAt;
@@ -41,68 +42,107 @@ const SMALL_TARGET_THRESHOLD_BYTES: u64 = 1024 * 1024;
 /// Medium-target threshold (`64 MiB`) below which medium row blocks are used.
 const MEDIUM_TARGET_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Emits one terminal [`RewriteEvent::Cancelled`] on the attempt ledger and
+/// returns [`ForgeError::Shutdown`] when cancellation interrupts Variant
+/// preflight before [`iceberg_compaction_core::managed::rewrite::ManagedRewritePipeline::execute`]
+/// begins.
+fn emit_preflight_cancelled(context: &ManagedExecutionContext) -> ForgeError {
+    let ledger = context.ledger();
+    let outputs = ledger.outputs();
+    ledger.emit(RewriteEvent::Cancelled {
+        attempt_id: context.attempt_id(),
+        outputs,
+    });
+    ForgeError::Shutdown
+}
+
 /// Computes the combined Variant shredding layout across all source `.vortex`
 /// footers when `physical_schema` declares Variant columns.
 ///
+/// Cancellation on `context` is checked before the first source access and
+/// raced with every async source I/O step so a cancelled attempt never opens a
+/// source footer or hangs on a pending open.
+///
 /// # Errors
 ///
-/// Returns [`ForgeError::Catalog`] if opening source footers or combining
-/// Variant layouts fails.
+/// Returns [`ForgeError::Shutdown`] (after emitting one
+/// [`RewriteEvent::Cancelled`]) if `context` is cancelled before or during
+/// preflight, or [`ForgeError::Catalog`] if opening source footers or
+/// combining Variant layouts fails.
 pub(super) async fn combine_source_variant_layout(
     file_io: &FileIO,
     data_files: &[FileScanTask],
     physical_schema: &Schema,
+    context: &ManagedExecutionContext,
 ) -> Result<Arc<CombinedVariantLayout>, ForgeError> {
     if variant_field_paths(physical_schema.fields()).is_empty() {
         return Ok(Arc::new(CombinedVariantLayout::default()));
+    }
+    let cancel = context.cancellation();
+    if cancel.is_cancelled() {
+        return Err(emit_preflight_cancelled(context));
     }
 
     let session = bifrost_session(laned_vortex_runtime());
     let mut opened = Vec::with_capacity(data_files.len());
     for task in data_files {
+        if cancel.is_cancelled() {
+            return Err(emit_preflight_cancelled(context));
+        }
         let input = file_io
             .new_input(&task.data_file_path)
             .map_err(ForgeError::Catalog)?;
         let file_size = if task.length > 0 {
             task.length
         } else {
-            input.metadata().await.map_err(ForgeError::Catalog)?.size
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(emit_preflight_cancelled(context)),
+                meta = input.metadata() => meta.map_err(ForgeError::Catalog)?.size,
+            }
         };
-        let reader: Arc<dyn FileRead> =
-            Arc::from(input.reader().await.map_err(ForgeError::Catalog)?);
+        let reader: Arc<dyn FileRead> = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(emit_preflight_cancelled(context)),
+            res = input.reader() => Arc::from(res.map_err(ForgeError::Catalog)?),
+        };
         let read_at: Arc<dyn VortexReadAt> = Arc::new(FileIoReadAt {
             reader,
             size: file_size,
             uri: Arc::from(task.data_file_path.as_str()),
         });
-        let vxf = session
-            .open_options()
-            .with_file_size(file_size)
-            .include_metadata()
-            .open_read(read_at)
-            .await
-            .map_err(|error| {
+        let vxf = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(emit_preflight_cancelled(context)),
+            res = session
+                .open_options()
+                .with_file_size(file_size)
+                .include_metadata()
+                .open_read(read_at) => res.map_err(|error| {
                 ForgeError::Catalog(iceberg::Error::new(
                     iceberg::ErrorKind::Unexpected,
                     format!("open source Vortex footer for Variant layout combine: {error}"),
                 ))
-            })?;
+            })?,
+        };
         opened.push(vxf);
     }
 
-    let combined = CombinedVariantLayout::combine_vortex_sources(
-        physical_schema,
-        &opened,
-        &session,
-        &crate::parquet::BIFROST_VARIANT_SHREDDING,
-    )
-    .await
-    .map_err(|error| {
-        ForgeError::Catalog(iceberg::Error::new(
-            iceberg::ErrorKind::Unexpected,
-            format!("combine Forge Vortex source Variant layouts: {error}"),
-        ))
-    })?;
+    let combined = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(emit_preflight_cancelled(context)),
+        res = CombinedVariantLayout::combine_vortex_sources(
+            physical_schema,
+            &opened,
+            &session,
+            &crate::parquet::BIFROST_VARIANT_SHREDDING,
+        ) => res.map_err(|error| {
+            ForgeError::Catalog(iceberg::Error::new(
+                iceberg::ErrorKind::Unexpected,
+                format!("combine Forge Vortex source Variant layouts: {error}"),
+            ))
+        })?,
+    };
     Ok(Arc::new(combined))
 }
 
@@ -124,13 +164,25 @@ pub(super) fn select_row_block_size(
 }
 
 /// Bifrost Vortex implementation of [`RewriteFormatWriterFactory`].
+///
+/// Shares one [`CombinedVariantLayout`] and [`SharedOnPairParsers`] pool across
+/// every rolling output opened for a single compaction plan so Variant
+/// shredding stays uniform across outputs and on-pair parser tables are not
+/// rebuilt per file.
 pub(super) struct VortexFormatWriterFactory {
+    /// Authenticated tenant sealed into every finished output file.
     tenant: DataTenantId,
+    /// Table time-axis column name forwarded to [`VortexWriterOptions`].
     time_column: String,
+    /// Resolved sort-key column names forwarded to [`VortexWriterOptions`].
     sort_keys: Vec<String>,
+    /// Bloom-indexed column names forwarded to [`VortexWriterOptions`].
     bloom_columns: Vec<String>,
+    /// Optional row-block size override derived from the table's target sizes.
     row_block_size: Option<usize>,
+    /// Combined Variant shredding schema computed once for the plan.
     variant_layout: Arc<CombinedVariantLayout>,
+    /// Reusable on-pair parser cache shared across writers opened by this factory.
     shared_onpair_parsers: Arc<SharedOnPairParsers>,
 }
 
@@ -195,8 +247,13 @@ impl RewriteFormatWriterFactory for VortexFormatWriterFactory {
 }
 
 /// Streaming [`BifrostVortexWriter`] adapter implementing [`RewriteFormatWriter`].
+///
+/// Owns one open Vortex spill sink until [`RewriteFormatWriter::finish`] seals
+/// the file with `tenant` and hands back the closed sink and footer metadata.
 struct VortexFormatWriter {
+    /// Active Vortex encoder writing into the managed spill sink.
     writer: BifrostVortexWriter<SpillWriteSink>,
+    /// Authenticated tenant embedded into the sealed Vortex footer.
     tenant: DataTenantId,
 }
 
@@ -227,7 +284,12 @@ impl RewriteFormatWriter for VortexFormatWriter {
 }
 
 /// Sealed Vortex footer statistics adapter implementing [`SealedFormatMetadata`].
+///
+/// Retains the finished [`vortex::file::Footer`] so the compaction core can
+/// materialize Iceberg [`DataFile`] statistics and record Variant residual
+/// telemetry once the object upload finishes.
 struct SealedVortexMetadata {
+    /// Sealed footer produced by [`BifrostVortexWriter::finish`].
     footer: vortex::file::Footer,
 }
 

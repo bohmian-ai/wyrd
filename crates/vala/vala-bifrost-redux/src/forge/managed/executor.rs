@@ -354,21 +354,19 @@ impl ForgeManagedRewrite {
                 detail: "process memory pressure pauses new Forge rewrites".to_owned(),
             }));
         };
-        let output_data_files_raw = if super::vortex_rewrite::is_vortex_plan(&planned.plan) {
+        let output_data_files_raw = if super::vortex::is_vortex_plan(&planned.plan) {
             let rewrite = workloads.lanes().laned(
                 operation.context(),
-                super::vortex_rewrite::rewrite_vortex_plan(
-                    super::vortex_rewrite::VortexRewriteParams {
-                        plan: &planned.plan,
-                        table,
-                        policy,
-                        tenant: self.binding.tenant,
-                        attempt_id: self.attempt_id,
-                        context: &self.context,
-                        time_column: time_axis.column(),
-                        bloom_columns: &bloom_columns,
-                    },
-                ),
+                super::vortex::rewrite_vortex_plan(super::vortex::VortexRewriteParams {
+                    plan: &planned.plan,
+                    table,
+                    policy,
+                    tenant: self.binding.tenant,
+                    attempt_id: self.attempt_id,
+                    context: &self.context,
+                    time_column: time_axis.column(),
+                    bloom_columns: &bloom_columns,
+                }),
             );
             match rewrite.await {
                 Ok(files) => files,

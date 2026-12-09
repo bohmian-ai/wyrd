@@ -740,6 +740,8 @@ mod pg_tests {
                 ],
                 deleted_paths: vec![],
                 skipped_paths: vec![],
+                candidate_class: None,
+                age_cutoff_ms: None,
             };
             let prepared_event = event("forge.orphan_gc.prepared", resource(), Some(detail));
 
@@ -764,6 +766,8 @@ mod pg_tests {
                     candidate_paths: candidate_paths.clone(),
                     deleted_paths: candidate_paths.clone(),
                     skipped_paths: vec![],
+                    candidate_class: None,
+                    age_cutoff_ms: None,
                 },
                 _ => panic!("expected orphan-GC detail"),
             };
@@ -838,6 +842,8 @@ mod pg_tests {
                         ],
                         deleted_paths: vec![],
                         skipped_paths: vec![],
+                        candidate_class: None,
+                        age_cutoff_ms: None,
                     },
                     "Reset transition is not valid for family orphan_gc",
                 ),
@@ -1091,6 +1097,8 @@ mod pg_tests {
                 candidate_paths: candidate_paths.clone(),
                 deleted_paths: vec![],
                 skipped_paths: vec![],
+                candidate_class: None,
+                age_cutoff_ms: None,
             };
             seed_state_row(
                 pool,
@@ -1121,6 +1129,8 @@ mod pg_tests {
                     candidate_paths: candidate_paths.clone(),
                     deleted_paths: candidate_paths,
                     skipped_paths: vec![],
+                    candidate_class: None,
+                    age_cutoff_ms: None,
                 }),
             );
             let () = match append_terminal(
@@ -1189,6 +1199,8 @@ mod pg_tests {
                         ],
                         deleted_paths: vec![],
                         skipped_paths: vec![],
+                        candidate_class: None,
+                        age_cutoff_ms: None,
                     },
                     _ => {
                         expire_detail(operation_id, ForgeSnapshotExpirePhase::Prepared, resource())

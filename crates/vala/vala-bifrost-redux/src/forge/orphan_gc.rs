@@ -25,6 +25,7 @@ use wyrd_spec::DataTenantId;
 use wyrd_spec::vala::api::{
     AuditDetail, ForgeOrphanGcPhase, StoragePath, audit_detail_canonical_json,
 };
+use wyrd_spec::vala::audit_detail::ForgeOrphanGcClass;
 
 use vala_sql::row_types::forge_tasks::{ForgeCleanupCandidate, ForgeTaskStrategy};
 
@@ -130,8 +131,11 @@ pub(crate) struct MaintenanceProtection {
     /// Inclusive last-modified cutoff for canonical BulkIngest outputs,
     /// clamped to at least [`BULK_ORPHAN_GC_GRACE_FLOOR`] before `now` (OC-1).
     bulk_age_cutoff: DateTime<Utc>,
-    /// Whether canonical BulkIngest candidates are active on this worker (OC-6).
-    enable_bulk_orphan_gc: bool,
+    /// Whether canonical BulkIngest candidates are in scope for this sweep.
+    allow_bulk_candidates: bool,
+    /// Fail-closed guard set when a recovered bulk batch lacks persisted
+    /// class or PostgreSQL cutoff metadata, keeping bulk objects protected.
+    bulk_eligibility_unrecoverable: bool,
 }
 
 /// Object-store evidence evaluated by the shared eligibility predicate.
@@ -173,7 +177,7 @@ impl MaintenanceProtection {
         object_age_cutoff: DateTime<Utc>,
         bulk_now: DateTime<Utc>,
         bulk_cutoff_candidate: DateTime<Utc>,
-        enable_bulk_orphan_gc: bool,
+        allow_bulk_candidates: bool,
     ) -> Self {
         let bulk_floor = bulk_now
             .checked_sub_signed(chrono::Duration::hours(24))
@@ -191,8 +195,16 @@ impl MaintenanceProtection {
             now,
             object_age_cutoff,
             bulk_age_cutoff,
-            enable_bulk_orphan_gc,
+            allow_bulk_candidates,
+            bulk_eligibility_unrecoverable: false,
         }
+    }
+
+    /// Marks bulk eligibility metadata as unrecoverable so any canonical bulk
+    /// candidate fails closed to [`GcEligibility::Protected`].
+    const fn with_unrecoverable_bulk_protection(mut self, unrecoverable: bool) -> Self {
+        self.bulk_eligibility_unrecoverable = unrecoverable;
+        self
     }
 
     /// Applies the single closed eligibility truth used before prepare and delete.
@@ -259,7 +271,7 @@ impl MaintenanceProtection {
             MaintenanceScope::AttemptGeneration => {
                 if ForgeOutputIdentity::parse(&normalized, &forge_data_prefix(binding)).is_ok() {
                     CandidateClass::Forge
-                } else if self.enable_bulk_orphan_gc
+                } else if self.allow_bulk_candidates
                     && BulkOutputIdentity::parse(&normalized, &bulk_data_prefix(binding)).is_ok()
                 {
                     CandidateClass::Bulk
@@ -284,6 +296,9 @@ impl MaintenanceProtection {
                 }
             }
             CandidateClass::Bulk => {
+                if self.bulk_eligibility_unrecoverable {
+                    return GcEligibility::Protected;
+                }
                 // OC-4: unknown / epoch modification timestamps stay protected.
                 if metadata.last_modified.timestamp_millis() <= 0 {
                     return GcEligibility::Protected;
@@ -592,6 +607,7 @@ fn current_gc_exemption(
         candidate_paths,
         deleted_paths,
         skipped_paths,
+        ..
     } = detail
     else {
         return Err(ForgeError::Reconciliation {
@@ -1032,9 +1048,6 @@ impl Forge {
             self.core.config.lease_ttl,
         )
         .await?;
-        let _bulk_guard = self
-            .bulk_orphan_gc_active()
-            .then(|| self.core.config.bulk_orphan_gc_control.enter_in_flight());
         let outcome = self
             .run_orphan_gc_for_table(
                 &mut lease,
@@ -1098,48 +1111,6 @@ pub struct OrphanGcReport {
 }
 
 impl Forge {
-    /// Returns whether BulkIngest orphan cleanup is currently enabled and not paused.
-    #[must_use]
-    pub fn bulk_orphan_gc_active(&self) -> bool {
-        self.core.config.enable_bulk_orphan_gc
-            && !self.core.config.bulk_orphan_gc_control.is_paused()
-    }
-
-    /// Returns whether operational pause has halted new bulk orphan cleanup.
-    #[must_use]
-    pub fn is_bulk_orphan_gc_paused(&self) -> bool {
-        self.core.config.bulk_orphan_gc_control.is_paused()
-    }
-
-    /// Returns the number of currently in-flight bulk orphan cleanup executions.
-    #[must_use]
-    pub fn in_flight_bulk_orphan_gc_count(&self) -> usize {
-        self.core.config.bulk_orphan_gc_control.in_flight()
-    }
-
-    /// Pauses new bulk orphan cleanup planning and queued worker admission.
-    ///
-    /// Ordinary Forge compaction, snapshot expiration, and `/data/forge/`
-    /// orphan cleanup continue unaffected.
-    pub fn pause_bulk_orphan_gc(&self) {
-        self.core.config.bulk_orphan_gc_control.pause();
-    }
-
-    /// Resumes bulk orphan cleanup planning and worker admission when enabled.
-    pub fn resume_bulk_orphan_gc(&self) {
-        self.core.config.bulk_orphan_gc_control.resume();
-    }
-
-    /// Pauses new bulk orphan cleanup and waits for in-flight bulk deletions
-    /// to finish settling before rolling back workers or writers.
-    pub async fn pause_and_settle_bulk_orphan_gc(&self) {
-        self.core
-            .config
-            .bulk_orphan_gc_control
-            .pause_and_settle()
-            .await;
-    }
-
     /// Reads PostgreSQL's authoritative transaction timestamp (`statement_timestamp()`).
     ///
     /// Bulk orphan cleanup ages unreferenced BulkIngest outputs strictly against
@@ -1202,7 +1173,49 @@ impl Forge {
         if scan.candidates.is_empty() {
             return Ok(outcome);
         }
-        let detail = Self::gc_detail(table.task_id, table.key, scan.candidates)?;
+        let bulk_prefix = bulk_data_prefix(table.binding);
+        let forge_prefix = forge_data_prefix(table.binding);
+        let (candidate_class, age_cutoff_ms) = if table.scan_prefix == Some(bulk_prefix.as_str()) {
+            (
+                ForgeOrphanGcClass::Bulk,
+                protection.bulk_age_cutoff.timestamp_millis(),
+            )
+        } else if table.scan_prefix == Some(forge_prefix.as_str()) {
+            (
+                ForgeOrphanGcClass::Forge,
+                protection.object_age_cutoff.timestamp_millis(),
+            )
+        } else {
+            let has_bulk = scan
+                .candidates
+                .iter()
+                .any(|c| BulkOutputIdentity::parse(c, &bulk_prefix).is_ok());
+            let has_forge = scan
+                .candidates
+                .iter()
+                .any(|c| ForgeOutputIdentity::parse(c, &forge_prefix).is_ok());
+            match (has_bulk, has_forge) {
+                (true, false) => (
+                    ForgeOrphanGcClass::Bulk,
+                    protection.bulk_age_cutoff.timestamp_millis(),
+                ),
+                (false, true) => (
+                    ForgeOrphanGcClass::Forge,
+                    protection.object_age_cutoff.timestamp_millis(),
+                ),
+                _ => (
+                    ForgeOrphanGcClass::All,
+                    protection.bulk_age_cutoff.timestamp_millis(),
+                ),
+            }
+        };
+        let detail = Self::gc_detail(
+            table.task_id,
+            table.key,
+            scan.candidates,
+            Some(candidate_class),
+            Some(age_cutoff_ms),
+        )?;
         self.append_gc_transition(lease, table.key.tenant, &detail, "forge.orphan_gc.prepared")
             .await?;
         // Past the prepared audit the operation row owns this batch. A caller
@@ -1366,15 +1379,15 @@ impl Forge {
             (true, Some(_)) => object_age_cutoff,
             _ => self.gc_bulk_age_cutoff(pg_now)?,
         };
-        let allow_bulk_in_protection = if is_bulk_task_scan {
-            // Task already passed active admission (or recovery); keep enabled
-            // unless `enable_bulk_orphan_gc` was disabled across restart/rollback.
-            self.core.config.enable_bulk_orphan_gc
-        } else if is_forge_task_scan {
-            false
-        } else {
-            self.bulk_orphan_gc_active()
-        };
+        let allow_bulk_in_protection = !is_forge_task_scan;
+        let bulk_eligibility_unrecoverable = matches!(
+            request.current_gc_detail,
+            Some(AuditDetail::ForgeOrphanGc {
+                candidate_class,
+                age_cutoff_ms,
+                ..
+            }) if candidate_class.is_none() || age_cutoff_ms.is_none()
+        );
         Ok(MaintenanceProtection::new(
             composed.live_set,
             composed.blocked,
@@ -1383,7 +1396,8 @@ impl Forge {
             pg_now,
             bulk_cutoff_candidate,
             allow_bulk_in_protection,
-        ))
+        )
+        .with_unrecoverable_bulk_protection(bulk_eligibility_unrecoverable))
     }
 
     /// Reads every durable root class and PostgreSQL's `statement_timestamp()`
@@ -1702,10 +1716,9 @@ impl Forge {
         if let Some(ref only) = explicit_prefix {
             prefixes.push((only.as_str(), table.start_after));
         } else {
-            if self.bulk_orphan_gc_active()
-                && table
-                    .start_after
-                    .is_none_or(|cursor| cursor < forge_prefix.as_str())
+            if table
+                .start_after
+                .is_none_or(|cursor| cursor < forge_prefix.as_str())
             {
                 prefixes.push((bulk_prefix.as_str(), table.start_after));
             }
@@ -2022,22 +2035,66 @@ impl Forge {
                 .saturating_add(1);
             return Ok(outcome);
         }
+        let bulk_prefix = bulk_data_prefix(table.binding);
+        let forge_prefix = forge_data_prefix(table.binding);
+        let incoming_class = if table.scan_prefix == Some(bulk_prefix.as_str()) {
+            ForgeOrphanGcClass::Bulk
+        } else if table.scan_prefix == Some(forge_prefix.as_str()) {
+            ForgeOrphanGcClass::Forge
+        } else {
+            ForgeOrphanGcClass::All
+        };
         for row in page.operations {
             require_running(table.stop)?;
             let detail = row.prepared_detail;
             let AuditDetail::ForgeOrphanGc {
-                candidate_paths, ..
+                candidate_paths,
+                candidate_class,
+                age_cutoff_ms,
+                ..
             } = &detail
             else {
                 return Err(ForgeError::Reconciliation {
                     detail: "orphan-GC prepared detail has the wrong kind".to_owned(),
                 });
             };
+            let has_bulk_candidates = candidate_paths
+                .iter()
+                .any(|p| BulkOutputIdentity::parse(p.as_str(), &bulk_prefix).is_ok());
+            let owner_class = candidate_class.unwrap_or(if has_bulk_candidates {
+                ForgeOrphanGcClass::Bulk
+            } else {
+                ForgeOrphanGcClass::Forge
+            });
+            // Never let an ordinary Forge sweep close a bulk preparation or let
+            // a bulk sweep close an ordinary Forge preparation.
+            if (incoming_class == ForgeOrphanGcClass::Forge
+                && owner_class != ForgeOrphanGcClass::Forge)
+                || (incoming_class == ForgeOrphanGcClass::Bulk
+                    && owner_class == ForgeOrphanGcClass::Forge)
+            {
+                continue;
+            }
+            let replay_scan_prefix = match owner_class {
+                ForgeOrphanGcClass::Bulk => Some(bulk_prefix.as_str()),
+                ForgeOrphanGcClass::Forge => Some(forge_prefix.as_str()),
+                ForgeOrphanGcClass::All => None,
+            };
+            let replay_table = GcTableContext {
+                key: table.key,
+                binding: table.binding,
+                now: table.now,
+                stop: table.stop,
+                age_cutoff_ms: age_cutoff_ms.or(table.age_cutoff_ms),
+                start_after: table.start_after,
+                scan_prefix: replay_scan_prefix,
+                task_id: table.task_id,
+            };
             let batch = self
                 .delete_gc_batch(
                     lease,
                     GcBatchRequest {
-                        table,
+                        table: &replay_table,
                         detail: &detail,
                         recovered: true,
                         deadline: None,
@@ -2065,6 +2122,8 @@ impl Forge {
         task_id: Option<Uuid>,
         key: &ForgeTableKey,
         mut candidates: Vec<String>,
+        candidate_class: Option<ForgeOrphanGcClass>,
+        age_cutoff_ms: Option<i64>,
     ) -> Result<AuditDetail, ForgeError> {
         candidates.sort_unstable();
         let candidate_paths = candidates
@@ -2081,6 +2140,8 @@ impl Forge {
             candidate_paths,
             deleted_paths: Vec::new(),
             skipped_paths: Vec::new(),
+            candidate_class,
+            age_cutoff_ms,
         })
     }
 
@@ -2095,6 +2156,8 @@ impl Forge {
                 operation_id,
                 group,
                 candidate_paths,
+                candidate_class,
+                age_cutoff_ms,
                 ..
             } => AuditDetail::ForgeOrphanGc {
                 operation_id: *operation_id,
@@ -2103,6 +2166,8 @@ impl Forge {
                 candidate_paths: candidate_paths.clone(),
                 deleted_paths: Self::paths_to_storage(deleted),
                 skipped_paths: Self::paths_to_storage(skipped),
+                candidate_class: *candidate_class,
+                age_cutoff_ms: *age_cutoff_ms,
             },
             _ => detail.clone(),
         }
@@ -2310,7 +2375,7 @@ mod tests {
             "tenants/t/traces/spans/data/a.parquet".to_owned(),
         ];
         let identity = |task_id: Option<Uuid>, candidates: Vec<String>| match Forge::gc_detail(
-            task_id, &key, candidates,
+            task_id, &key, candidates, None, None,
         )
         .expect("candidate paths are valid storage paths")
         {
@@ -2939,8 +3004,8 @@ mod tests {
 
     /// Proves canonical `BulkOutputIdentity` parsing, the 24-hour bulk grace
     /// floor (`max(orphan_gc_ttl, 24h)`), unknown-timestamp protection,
-    /// live-set protection, and the `enable_bulk_orphan_gc` rollout gate
-    /// (OC-1, OC-4, OC-6).
+    /// live-set protection, ordinary-Forge scope separation, and unrecoverable
+    /// bulk eligibility fail-closed protection (OC-1, OC-4, FIND-R2-02).
     #[test]
     fn s9_bulk_output_identity_and_grace_floor_contract() {
         let binding = TenantTableBinding::resolve((
@@ -3123,8 +3188,9 @@ mod tests {
             GcEligibility::Protected
         );
 
-        // OC-6: Disabling bulk orphan GC rejects bulk candidates while leaving Forge unaffected.
-        let protection_disabled = MaintenanceProtection::new(
+        // Ordinary Forge sweep scope excludes bulk candidates, and unrecoverable
+        // bulk eligibility metadata fails closed to Protected.
+        let protection_forge_only = MaintenanceProtection::new(
             ProtectedLiveSet::default(),
             false,
             bulk_now,
@@ -3134,13 +3200,32 @@ mod tests {
             false,
         );
         assert_eq!(
-            protection_disabled.gc_eligibility(
+            protection_forge_only.gc_eligibility(
                 &binding,
                 &canonical,
                 ObjectEvidence::Present(&aged_25h)
             ),
             GcEligibility::InvalidPath,
-            "disabled bulk orphan GC must not admit bulk candidates"
+            "ordinary Forge sweep must not admit bulk candidates"
+        );
+        let protection_unrecoverable = MaintenanceProtection::new(
+            ProtectedLiveSet::default(),
+            false,
+            bulk_now,
+            short_ttl_bulk_cutoff,
+            bulk_now,
+            short_ttl_bulk_cutoff,
+            true,
+        )
+        .with_unrecoverable_bulk_protection(true);
+        assert_eq!(
+            protection_unrecoverable.gc_eligibility(
+                &binding,
+                &canonical,
+                ObjectEvidence::Present(&aged_25h)
+            ),
+            GcEligibility::Protected,
+            "unrecoverable bulk eligibility metadata must protect canonical bulk objects"
         );
     }
 }

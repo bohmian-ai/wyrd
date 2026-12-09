@@ -1889,8 +1889,9 @@ impl iceberg::io::Storage for VariantPreflightProbeStorage {
         &self,
         _path: &str,
         _recursive: bool,
-    ) -> iceberg::Result<futures_util::stream::BoxStream<'static, iceberg::Result<iceberg::io::ListEntry>>>
-    {
+    ) -> iceberg::Result<
+        futures_util::stream::BoxStream<'static, iceberg::Result<iceberg::io::ListEntry>>,
+    > {
         Ok(Box::pin(futures_util::stream::empty()))
     }
 
@@ -1995,8 +1996,8 @@ fn variant_preflight_fixture(
     .build()
     .expect("metadata")
     .metadata;
-    let file_io = FileIOBuilder::new(Arc::new(VariantPreflightProbeStorageFactory { storage }))
-        .build();
+    let file_io =
+        FileIOBuilder::new(Arc::new(VariantPreflightProbeStorageFactory { storage })).build();
     let table = Table::builder()
         .file_io(file_io)
         .metadata(metadata)
@@ -2006,7 +2007,10 @@ fn variant_preflight_fixture(
         .disable_cache()
         .build()
         .expect("table");
-    let source_path = root.join("missing_source.vortex").to_string_lossy().into_owned();
+    let source_path = root
+        .join("missing_source.vortex")
+        .to_string_lossy()
+        .into_owned();
     let plan = CompactionPlan::new(
         FileGroup::new(vec![vortex_scan_task(
             source_path,

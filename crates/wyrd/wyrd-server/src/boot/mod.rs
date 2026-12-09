@@ -266,57 +266,6 @@ pub enum ServerBootError {
 /// [`Forge::new`], which runs [`ForgeConfig::validate`] and the maintenance
 /// interval check; this function performs no validation itself and never
 /// panics.
-/// Environment rollout gate controlling whether Forge orphan maintenance
-/// reclaims canonical BulkIngest outputs (`data/bulk/...`).
-///
-/// Defaults to `false` until pre-policy unbounded writers have drained; set to
-/// `"true"` or `"1"` after rollout completion, or `"false"` / `"0"` to disable
-/// before writer rollback.
-const FORGE_BULK_ORPHAN_GC_ENABLED_ENV: &str = "WYRD_BIFROST_FORGE_BULK_ORPHAN_GC_ENABLED";
-
-/// Parses an explicit bulk orphan GC rollout toggle value.
-///
-/// Defaults to `false` when unset, accepts `"true"`, `"1"`, `"false"`, and
-/// `"0"` (trimmed, ASCII case-insensitive), and fails closed on any other value.
-///
-/// # Errors
-///
-/// Returns [`ForgeError::InvalidConfig`] when the supplied string is not a
-/// valid boolean rollout toggle.
-fn parse_bulk_orphan_gc_enabled_value(raw: Option<&str>) -> Result<bool, ForgeError> {
-    let Some(raw) = raw else {
-        return Ok(false);
-    };
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-        Ok(true)
-    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-        Ok(false)
-    } else {
-        Err(ForgeError::InvalidConfig {
-            detail: format!(
-                "{FORGE_BULK_ORPHAN_GC_ENABLED_ENV} must be true/false or 1/0, got {trimmed:?}"
-            ),
-        })
-    }
-}
-
-/// Resolves the Forge bulk orphan GC rollout gate from process environment.
-///
-/// # Errors
-///
-/// Returns [`ForgeError::InvalidConfig`] when the environment variable is
-/// non-UTF-8 or contains an unrecognized toggle value.
-fn resolve_bulk_orphan_gc_enabled_from_env() -> Result<bool, ForgeError> {
-    match std::env::var(FORGE_BULK_ORPHAN_GC_ENABLED_ENV) {
-        Ok(value) => parse_bulk_orphan_gc_enabled_value(Some(&value)),
-        Err(std::env::VarError::NotPresent) => Ok(false),
-        Err(std::env::VarError::NotUnicode(_)) => Err(ForgeError::InvalidConfig {
-            detail: format!("{FORGE_BULK_ORPHAN_GC_ENABLED_ENV} must be valid UTF-8"),
-        }),
-    }
-}
-
 fn resolve_forge_config(forge_runtime: &ForgeRuntimeConfig) -> (ForgeConfig, Duration) {
     let base = ForgeConfig::default();
     let config = ForgeConfig {
@@ -851,7 +800,6 @@ pub async fn compose_bifrost(
         let (mut forge_config, maintenance_interval) = resolve_forge_config(&forge_runtime);
         forge_config.max_plan_parallelism =
             ForgeConfig::default_max_plan_parallelism(resource_plan.effective_cpu);
-        forge_config.enable_bulk_orphan_gc = resolve_bulk_orphan_gc_enabled_from_env()?;
         #[cfg(feature = "test-support")]
         let forge_config = test_controls
             .as_ref()
@@ -2546,32 +2494,12 @@ mod tests {
     fn resolve_forge_config_defaults_match_compiled_defaults() {
         let (config, maintenance_interval) = resolve_forge_config(&ForgeRuntimeConfig::default());
         assert_eq!(config, ForgeConfig::default());
-        assert!(
-            !config.enable_bulk_orphan_gc,
-            "bulk orphan cleanup must default to OFF until bounded-writer rollout"
-        );
         assert_eq!(
             config.default_target_file_size_bytes,
             2 * 1024 * 1024 * 1024,
             "an unset deployment file target is 2 GiB, not Iceberg's 512 MiB"
         );
         assert_eq!(maintenance_interval, DEFAULT_MAINTENANCE_INTERVAL);
-    }
-
-    /// Bulk orphan GC rollout gate parsing defaults OFF, accepts canonical
-    /// boolean toggles, and fails closed on invalid values.
-    ///
-    /// # Panics
-    ///
-    /// Panics if valid rollout toggle values fail or invalid values are accepted.
-    #[test]
-    fn bulk_orphan_gc_rollout_env_defaults_off_and_validates_values() {
-        assert!(!parse_bulk_orphan_gc_enabled_value(None).expect("unset defaults off"));
-        assert!(parse_bulk_orphan_gc_enabled_value(Some("true")).expect("true parses"));
-        assert!(parse_bulk_orphan_gc_enabled_value(Some(" 1 ")).expect("1 parses"));
-        assert!(!parse_bulk_orphan_gc_enabled_value(Some("FALSE")).expect("false parses"));
-        assert!(!parse_bulk_orphan_gc_enabled_value(Some("0")).expect("0 parses"));
-        assert!(parse_bulk_orphan_gc_enabled_value(Some("maybe")).is_err());
     }
 
     /// Supplied `forge` values override the compiled defaults on exactly the

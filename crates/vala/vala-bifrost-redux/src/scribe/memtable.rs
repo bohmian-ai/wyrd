@@ -1940,11 +1940,7 @@ impl LiveCapture {
                 });
             }
             publication_revision = capture.publication_revision;
-            if capture.lease.sources().is_empty() {
-                None
-            } else {
-                Some(Arc::new(capture.lease))
-            }
+            Some(Arc::new(capture.lease))
         } else {
             None
         };

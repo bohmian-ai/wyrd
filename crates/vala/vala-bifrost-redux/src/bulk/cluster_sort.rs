@@ -3815,9 +3815,10 @@ pub(crate) struct VortexMergeInput {
     pub(crate) min_key: ReservedKey,
     /// Maximum sort key in this file, retaining its memory reservation.
     pub(crate) max_key: ReservedKey,
-    /// Conservative per-block decoded byte bound for `SPILL_BLOCK_ROWS`-row
-    /// chunks read from this file.
-    pub(crate) estimated_block_bytes: usize,
+    /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
+    /// chunk read from this file, recorded while streaming batches into the
+    /// provisional Vortex sealer.
+    pub(crate) max_chunk_decoded_bytes: usize,
 }
 
 /// One sorted input participating in interval-local overlap repair.
@@ -3847,13 +3848,13 @@ impl OverlapMergeInput {
         }
     }
 
-    /// Returns the conservative per-block decoded byte bound for one resident
+    /// Returns the trustworthy per-block decoded byte bound for one resident
     /// block from this input.
     #[must_use]
     fn block_bytes(&self) -> usize {
         match self {
             Self::Spill(run) => run.max_block_bytes,
-            Self::Vortex(v) => v.estimated_block_bytes,
+            Self::Vortex(v) => v.max_chunk_decoded_bytes,
         }
     }
 
@@ -3863,7 +3864,7 @@ impl OverlapMergeInput {
     fn cursor_memory_bytes(&self) -> usize {
         match self {
             Self::Spill(run) => run.reader_init_bytes.saturating_add(run.max_block_bytes),
-            Self::Vortex(v) => VORTEX_READER_INIT_BYTES.saturating_add(v.estimated_block_bytes),
+            Self::Vortex(v) => VORTEX_READER_INIT_BYTES.saturating_add(v.max_chunk_decoded_bytes),
         }
     }
 }
@@ -3907,8 +3908,9 @@ struct VortexRunCursor {
     _reader_reservation: MemoryReservation,
     /// Shared memory pool governing decoded blocks and converted sort keys.
     memory_pool: Arc<dyn MemoryPool>,
-    /// Conservative per-block decode workspace reservation bound.
-    estimated_block_bytes: usize,
+    /// Pre-decode workspace reservation bound covering Vortex chunk decode,
+    /// Arrow conversion, and any storage-to-logical schema casts.
+    decode_workspace_bytes: usize,
     /// Currently resident governed block (at most one per active cursor).
     current_batch: Option<RecordBatch>,
     /// Cached deduplicated backing-allocation bytes for `current_batch`.
@@ -3954,9 +3956,25 @@ impl VortexRunCursor {
             runtime,
             object_key,
             file_size,
-            estimated_block_bytes,
+            max_chunk_decoded_bytes,
             ..
         } = input;
+
+        let storage = crate::vortex::storage_schema(&schema);
+        let cast_columns = storage
+            .fields()
+            .iter()
+            .zip(schema.fields())
+            .filter(|(stored, logical)| stored.data_type() != logical.data_type())
+            .count();
+        let decode_multiplier = if cast_columns > 0 { 3 } else { 2 };
+        let cast_offset_headroom = cast_columns
+            .saturating_mul(SPILL_BLOCK_ROWS)
+            .saturating_mul(std::mem::size_of::<i32>());
+        let decode_workspace_bytes = max_chunk_decoded_bytes
+            .max(1)
+            .saturating_mul(decode_multiplier)
+            .saturating_add(cast_offset_headroom);
 
         let stream_schema = Arc::clone(&schema);
         let stream: BoxStream<'static, Result<RecordBatch, BulkIngestError>> =
@@ -3981,7 +3999,6 @@ impl VortexRunCursor {
                     return Ok(futures_util::stream::empty().boxed());
                 }
 
-                let storage = crate::vortex::storage_schema(&stream_schema);
                 let names: Vec<&str> = stream_schema
                     .fields()
                     .iter()
@@ -4070,7 +4087,7 @@ impl VortexRunCursor {
             runtime,
             _reader_reservation: reader_reservation,
             memory_pool,
-            estimated_block_bytes,
+            decode_workspace_bytes,
             current_batch: None,
             current_batch_backing_bytes: 0,
             current_keys: None,
@@ -4163,7 +4180,7 @@ impl VortexRunCursor {
             let decode_ws = reserve_pool_bytes(
                 &self.memory_pool,
                 "bifrost-bulk-repair-vortex-decode",
-                self.estimated_block_bytes.max(1),
+                self.decode_workspace_bytes,
             )?;
             let next_item = self.runtime.block_on(self.stream.next());
             let Some(batch_result) = next_item else {

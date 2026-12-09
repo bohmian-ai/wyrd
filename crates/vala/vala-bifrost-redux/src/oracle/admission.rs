@@ -846,7 +846,6 @@ impl OracleAdmission {
             tenant,
             query_class,
             target_partitions,
-            enqueue,
             wait_deadline,
             &cancellation,
         )? {
@@ -892,14 +891,14 @@ impl OracleAdmission {
     /// Returns an internal error when the admission state lock is poisoned,
     /// [`BifrostError::OracleRoleUnavailable`] without live membership,
     /// query-admission rejection when the class is disabled or admission is
-    /// closed, and [`BifrostError::QueryQueueFull`] when every waiting place is
-    /// taken.
+    /// closed, [`BifrostError::QueryTimeout`] when `wait_deadline` has already
+    /// elapsed by the time the state lock is acquired, and
+    /// [`BifrostError::QueryQueueFull`] when every waiting place is taken.
     fn try_grant_immediate_or_enqueue(
         &self,
         tenant: DataTenantId,
         query_class: QueryClass,
         target_partitions: usize,
-        enqueue: Instant,
         wait_deadline: Instant,
         cancellation: &CancellationToken,
     ) -> Result<ImmediateOrQueued, BifrostError> {
@@ -944,8 +943,16 @@ impl OracleAdmission {
             );
             return Err(BifrostError::QueryAdmissionRejected);
         }
+        let now = Instant::now();
+        if now >= wait_deadline {
+            OracleTelemetry::record_admission(
+                query_class,
+                OracleAdmissionOutcome::Rejected,
+                OracleAdmissionReason::QueueDeadline,
+            );
+            return Err(BifrostError::QueryTimeout);
+        }
         if state.queued == 0
-            && enqueue < wait_deadline
             && !cancellation.is_cancelled()
             && !self.shared.root_cancel.is_cancelled()
         {
@@ -3092,29 +3099,14 @@ pub(in crate::oracle) mod tests {
             resources.clone(),
         );
         let cancel = CancellationToken::new();
-        let now = Instant::now();
         let ImmediateOrQueued::Granted(held_grant) = rejecting
-            .try_grant_immediate_or_enqueue(
-                tenant,
-                QueryClass::Interactive,
-                8,
-                now,
-                deadline,
-                &cancel,
-            )
+            .try_grant_immediate_or_enqueue(tenant, QueryClass::Interactive, 8, deadline, &cancel)
             .expect("first interactive request is admitted")
         else {
             panic!("first interactive request must take the immediate-grant fast path");
         };
         let ImmediateOrQueued::Queued(mut waiting) = rejecting
-            .try_grant_immediate_or_enqueue(
-                tenant,
-                QueryClass::Interactive,
-                8,
-                now,
-                deadline,
-                &cancel,
-            )
+            .try_grant_immediate_or_enqueue(tenant, QueryClass::Interactive, 8, deadline, &cancel)
             .expect("second interactive request occupies the finite queue")
         else {
             panic!("second interactive request must queue while the single slot is held");
@@ -3124,7 +3116,6 @@ pub(in crate::oracle) mod tests {
             tenant,
             QueryClass::Interactive,
             8,
-            now,
             deadline,
             &cancel,
         );
@@ -3426,6 +3417,48 @@ pub(in crate::oracle) mod tests {
             "a closed queue is shutdown, not a full queue"
         );
         drop(held);
+    }
+
+    /// Immediate admission re-reads `Instant::now()` after acquiring the state
+    /// lock so mutex contention past `max_queue_wait` cannot bypass the queue
+    /// deadline and admit an already-expired request.
+    #[tokio::test]
+    async fn immediate_admission_rejects_expired_deadline_after_lock_contention() {
+        let owner = owner(OracleAdmissionConfig {
+            interactive_slots: 1,
+            analytical_slots: 1,
+            queue_capacity: 4,
+            max_queue_wait: Duration::from_millis(20),
+            ..Default::default()
+        });
+        let request = PreparedAdmission {
+            tenant: DataTenantId::new_v7(),
+            query_class: QueryClass::Interactive,
+            target_partitions: 1,
+            deadline: Instant::now() + Duration::from_secs(30),
+            cancellation: CancellationToken::new(),
+        };
+
+        let lock_acquired = Arc::new(tokio::sync::Notify::new());
+        let lock_acquired_tx = Arc::clone(&lock_acquired);
+        let shared_for_blocker = Arc::clone(&owner.shared);
+        let blocker = std::thread::spawn(move || {
+            let _guard = shared_for_blocker.state.lock().expect("lock state");
+            lock_acquired_tx.notify_one();
+            std::thread::sleep(Duration::from_millis(60));
+        });
+        lock_acquired.notified().await;
+
+        let result = owner.admit(request).await;
+        blocker.join().expect("blocker thread joined");
+
+        assert!(
+            matches!(result, Err(BifrostError::QueryTimeout)),
+            "lock contention past max_queue_wait must return QueryTimeout"
+        );
+        let state = owner.shared.state.lock().expect("lock state");
+        assert_eq!(state.active_queries, 0);
+        assert_eq!(state.queued, 0);
     }
 
     /// Local probe release remains idempotent through its watch state.

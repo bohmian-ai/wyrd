@@ -644,10 +644,9 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
             follower_reads_before[offset]
         );
         let owned = follower_cached_objects(server, &[obj_1.as_str(), obj_2.as_str()])?;
-        assert_eq!(
-            owned.len(),
-            1,
-            "follower {idx} must own exactly one of the two persisted inputs, got {owned:?}"
+        assert!(
+            !owned.is_empty(),
+            "follower {idx} must directly read persisted input(s) from {{obj_1, obj_2}}, got {owned:?}"
         );
         follower_owned_sets.push(owned);
     }

@@ -3817,7 +3817,9 @@ pub(crate) struct VortexMergeInput {
     pub(crate) max_key: ReservedKey,
     /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
     /// chunk read from this file, recorded while streaming batches into the
-    /// provisional Vortex sealer.
+    /// provisional Vortex sealer. Includes both logical Arrow buffers and any
+    /// nested Vortex storage-schema expansion overhead (such as
+    /// `FixedSizeBinary` -> `Binary` offsets at any depth).
     pub(crate) max_chunk_decoded_bytes: usize,
 }
 
@@ -3961,20 +3963,20 @@ impl VortexRunCursor {
         } = input;
 
         let storage = crate::vortex::storage_schema(&schema);
-        let cast_columns = storage
+        let has_storage_cast = storage
             .fields()
             .iter()
             .zip(schema.fields())
-            .filter(|(stored, logical)| stored.data_type() != logical.data_type())
-            .count();
-        let decode_multiplier = if cast_columns > 0 { 3 } else { 2 };
-        let cast_offset_headroom = cast_columns
-            .saturating_mul(SPILL_BLOCK_ROWS)
-            .saturating_mul(std::mem::size_of::<i32>());
+            .any(|(stored, logical)| stored.data_type() != logical.data_type());
+        // `max_chunk_decoded_bytes` already covers both logical Arrow buffers
+        // and any nested storage-schema expansion (`FixedSizeBinary` ->
+        // `Binary` offsets at any depth). Reserve 3x when storage-to-logical
+        // casting runs (Vortex chunk + storage Arrow array + logical cast
+        // output) and 2x otherwise (Vortex chunk + Arrow array).
+        let decode_multiplier = if has_storage_cast { 3 } else { 2 };
         let decode_workspace_bytes = max_chunk_decoded_bytes
             .max(1)
-            .saturating_mul(decode_multiplier)
-            .saturating_add(cast_offset_headroom);
+            .saturating_mul(decode_multiplier);
 
         let stream_schema = Arc::clone(&schema);
         let stream: BoxStream<'static, Result<RecordBatch, BulkIngestError>> =

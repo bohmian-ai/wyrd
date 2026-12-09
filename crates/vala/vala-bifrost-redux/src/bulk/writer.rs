@@ -772,15 +772,75 @@ const TINY_WRAPAROUND_FALLBACK_THRESHOLD: usize = 8;
 /// without per-batch monotonicity inspection.
 const UNSORTED_FALLBACK_THRESHOLD: usize = 2;
 
+/// Returns the additional byte overhead required when `array` is stored in
+/// Bifrost's Vortex storage schema, where `FixedSizeBinary` at any nesting
+/// depth is widened to `Binary` and gains an `i32` offsets buffer of
+/// `(len + 1) * size_of::<i32>()` bytes.
+#[must_use]
+fn storage_expansion_overhead_bytes(array: &dyn arrow::array::Array) -> usize {
+    use arrow::array::{FixedSizeListArray, LargeListArray, ListArray, MapArray, StructArray};
+    use arrow::datatypes::DataType;
+
+    match array.data_type() {
+        DataType::FixedSizeBinary(_) => array
+            .len()
+            .saturating_add(1)
+            .saturating_mul(std::mem::size_of::<i32>()),
+        DataType::Struct(_) => array.as_any().downcast_ref::<StructArray>().map_or(0, |s| {
+            s.columns().iter().fold(0_usize, |acc, col| {
+                acc.saturating_add(storage_expansion_overhead_bytes(col.as_ref()))
+            })
+        }),
+        DataType::List(_) => array
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .map_or(0, |list| {
+                storage_expansion_overhead_bytes(list.values().as_ref())
+            }),
+        DataType::LargeList(_) => array
+            .as_any()
+            .downcast_ref::<LargeListArray>()
+            .map_or(0, |list| {
+                storage_expansion_overhead_bytes(list.values().as_ref())
+            }),
+        DataType::FixedSizeList(_, _) => array
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .map_or(0, |list| {
+                storage_expansion_overhead_bytes(list.values().as_ref())
+            }),
+        DataType::Map(_, _) => array
+            .as_any()
+            .downcast_ref::<MapArray>()
+            .map_or(0, |map| storage_expansion_overhead_bytes(map.entries())),
+        _ => 0,
+    }
+}
+
+/// Returns the decoded Arrow byte upper bound for `batch`, covering both its
+/// logical Arrow buffers and any nested Vortex storage-schema expansion
+/// overhead (`FixedSizeBinary` -> `Binary` offsets at any nesting depth).
+#[must_use]
+fn batch_storage_decoded_bytes(batch: &RecordBatch) -> usize {
+    let logical = batch_buffer_bytes(batch)
+        .max(batch.get_array_memory_size())
+        .max(1);
+    let expansion = batch.columns().iter().fold(0_usize, |acc, col| {
+        acc.saturating_add(storage_expansion_overhead_bytes(col.as_ref()))
+    });
+    logical.saturating_add(expansion)
+}
+
 /// Sliding-window upper-bound tracker for the maximum decoded Arrow byte size
 /// of any contiguous `SPILL_BLOCK_ROWS`-row chunk read back from a provisional
-/// Vortex file during overlap repair.
+/// Vortex file during overlap repair, including both logical Arrow buffers and
+/// any nested Vortex storage-schema expansion overhead.
 ///
 /// Tracks consecutive streamed batches whose interior row count stays strictly
 /// below [`SPILL_BLOCK_ROWS`]; every `SPILL_BLOCK_ROWS`-row scan chunk can
 /// intersect at most the batches currently in the window, so `max_bytes` is a
-/// sound decoded upper bound regardless of Vortex compression ratio or
-/// variable-length column skew.
+/// sound decoded upper bound regardless of Vortex compression ratio,
+/// variable-length column skew, or nested storage-schema expansion.
 #[derive(Default)]
 struct ChunkDecodedBoundTracker {
     /// Active sliding window of `(row_count, decoded_bytes)` entries.
@@ -794,8 +854,14 @@ struct ChunkDecodedBoundTracker {
 }
 
 impl ChunkDecodedBoundTracker {
+    /// Observes one non-empty streamed [`RecordBatch`], recording its row
+    /// count and storage-expanded decoded byte upper bound.
+    fn observe(&mut self, batch: &RecordBatch) {
+        self.record(batch.num_rows(), batch_storage_decoded_bytes(batch));
+    }
+
     /// Records one non-empty streamed batch of `rows` rows and `decoded_bytes`
-    /// decoded Arrow bytes.
+    /// storage-expanded decoded Arrow bytes.
     fn record(&mut self, rows: usize, decoded_bytes: usize) {
         let bytes = decoded_bytes.max(1);
         self.window.push_back((rows, bytes));
@@ -844,8 +910,9 @@ struct StagedVortexFile {
     min_key: ReservedKey,
     /// Maximum sort key in this file, retaining its memory reservation.
     max_key: ReservedKey,
-    /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
-    /// chunk read back from this file during overlap repair.
+    /// Exact upper bound on decoded Arrow bytes (including nested Vortex
+    /// storage-schema expansion overhead) for any `SPILL_BLOCK_ROWS`-row chunk
+    /// read back from this file during overlap repair.
     max_chunk_decoded_bytes: usize,
 }
 
@@ -858,8 +925,9 @@ struct StagedSealerHandle {
     min_key: ReservedKey,
     /// Maximum sort key of all rows sent to this sealer.
     max_key: ReservedKey,
-    /// Exact upper bound on decoded Arrow bytes for any `SPILL_BLOCK_ROWS`-row
-    /// chunk read back from this file during overlap repair.
+    /// Exact upper bound on decoded Arrow bytes (including nested Vortex
+    /// storage-schema expansion overhead) for any `SPILL_BLOCK_ROWS`-row chunk
+    /// read back from this file during overlap repair.
     max_chunk_decoded_bytes: usize,
 }
 
@@ -1246,11 +1314,7 @@ impl BulkWriterState {
         // Register the spawned worker in `state.active_sealer` immediately so
         // any subsequent fallible step (channel send or rollover-key clone)
         // cannot detach the background sealer thread from drop-time settlement.
-        let slice_rows_usize = slice.batch.num_rows();
-        let slice_rows = u64::try_from(slice_rows_usize).unwrap_or(u64::MAX);
-        let decoded_bytes = batch_buffer_bytes(&slice.batch)
-            .max(slice.batch.get_array_memory_size())
-            .max(1);
+        let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
         let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
         {
             let state = self
@@ -1281,6 +1345,7 @@ impl BulkWriterState {
                 .sealer
                 .queued_bytes
                 .fetch_add(slice_bytes, Ordering::AcqRel);
+            active.chunk_decoded_bound.observe(&slice.batch);
             if active.sealer.tx.send(slice).is_err() {
                 active
                     .sealer
@@ -1290,9 +1355,6 @@ impl BulkWriterState {
             } else {
                 active.rows = slice_rows;
                 active.uncompressed_bytes = slice_bytes;
-                active
-                    .chunk_decoded_bound
-                    .record(slice_rows_usize, decoded_bytes);
                 let est = active.sealer.estimated_bytes.load(Ordering::Acquire);
                 let effective = if est > 0 {
                     est
@@ -1360,11 +1422,7 @@ impl BulkWriterState {
         if self.params.cancel.is_cancelled() {
             return Err(BulkIngestError::ShuttingDown);
         }
-        let slice_rows_usize = slice.batch.num_rows();
-        let slice_rows = u64::try_from(slice_rows_usize).unwrap_or(u64::MAX);
-        let decoded_bytes = batch_buffer_bytes(&slice.batch)
-            .max(slice.batch.get_array_memory_size())
-            .max(1);
+        let slice_rows = u64::try_from(slice.batch.num_rows()).unwrap_or(u64::MAX);
         let slice_bytes = u64::try_from(slice.batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let send_outcome = {
             let state = self
@@ -1379,6 +1437,7 @@ impl BulkWriterState {
                 .sealer
                 .queued_bytes
                 .fetch_add(slice_bytes, Ordering::AcqRel);
+            active.chunk_decoded_bound.observe(&slice.batch);
             if active.sealer.tx.send(slice).is_err() {
                 active
                     .sealer
@@ -1389,9 +1448,6 @@ impl BulkWriterState {
                 active.max_key = last_key;
                 active.rows = active.rows.saturating_add(slice_rows);
                 active.uncompressed_bytes = active.uncompressed_bytes.saturating_add(slice_bytes);
-                active
-                    .chunk_decoded_bound
-                    .record(slice_rows_usize, decoded_bytes);
                 let est = active.sealer.estimated_bytes.load(Ordering::Acquire);
                 let effective = if est > 0 {
                     est
@@ -5071,12 +5127,14 @@ mod tests {
         }
 
         impl fmt::Debug for FailDeleteStore {
+            /// Formats `FailDeleteStore` for debugging output.
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.debug_struct("FailDeleteStore").finish()
             }
         }
 
         impl fmt::Display for FailDeleteStore {
+            /// Formats the human-readable store label.
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("FailDeleteStore")
             }
@@ -5084,6 +5142,11 @@ mod tests {
 
         #[async_trait]
         impl ObjectStore for FailDeleteStore {
+            /// Delegates `put_opts` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn put_opts(
                 &self,
                 location: &ObjPath,
@@ -5093,6 +5156,11 @@ mod tests {
                 self.inner.put_opts(location, payload, opts).await
             }
 
+            /// Delegates `put_multipart_opts` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn put_multipart_opts(
                 &self,
                 location: &ObjPath,
@@ -5101,6 +5169,11 @@ mod tests {
                 self.inner.put_multipart_opts(location, opts).await
             }
 
+            /// Delegates `get_opts` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn get_opts(
                 &self,
                 location: &ObjPath,
@@ -5109,6 +5182,11 @@ mod tests {
                 self.inner.get_opts(location, options).await
             }
 
+            /// Delegates `get_ranges` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn get_ranges(
                 &self,
                 location: &ObjPath,
@@ -5117,6 +5195,8 @@ mod tests {
                 self.inner.get_ranges(location, ranges).await
             }
 
+            /// Deletes each streamed path from the inner store, injecting a
+            /// generic error for any path containing `fail_delete_needle`.
             fn delete_stream(
                 &self,
                 locations: BoxStream<'static, object_store::Result<ObjPath>>,
@@ -5143,6 +5223,7 @@ mod tests {
                     .boxed()
             }
 
+            /// Delegates `list` to the inner store.
             fn list(
                 &self,
                 prefix: Option<&ObjPath>,
@@ -5150,6 +5231,11 @@ mod tests {
                 self.inner.list(prefix)
             }
 
+            /// Delegates `list_with_delimiter` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn list_with_delimiter(
                 &self,
                 prefix: Option<&ObjPath>,
@@ -5157,6 +5243,11 @@ mod tests {
                 self.inner.list_with_delimiter(prefix).await
             }
 
+            /// Delegates `copy_opts` to the inner store.
+            ///
+            /// # Errors
+            ///
+            /// Propagates any error returned by the inner store.
             async fn copy_opts(
                 &self,
                 from: &ObjPath,
@@ -5259,5 +5350,215 @@ mod tests {
             "abort cleanup must remove all retained provisional and replacement objects, found {remaining:?}"
         );
         assert_eq!(pool.reserved(), 0);
+    }
+
+    /// Overlap repair accounts for nested `FixedSizeBinary(1)` -> `Binary`
+    /// storage-schema offset expansion inside `List<FixedSizeBinary(1)>`, so
+    /// `VortexRunCursor::open` pre-reserves the expanded storage+cast bound
+    /// and refuses on a constrained pool before Vortex decode/cast allocates.
+    #[test]
+    fn vortex_overlap_repair_nested_fixed_size_binary_refuses_pre_decode_on_constrained_pool() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir.path()).expect("local store"),
+        );
+
+        let wire = PhysicalLayoutWire {
+            time_column: None,
+            partition_by: vec![PartitionFieldWire {
+                column: WYRD_INGESTED_AT.to_owned(),
+                transform: PartitionTransformWire::Day,
+                buckets: None,
+                width: None,
+            }],
+            sort_keys: vec![SortKeyWire {
+                column: "group_key".to_owned(),
+                direction: SortDirectionWire::Asc,
+                null_order: NullOrderWire::Last,
+            }],
+            bloom_columns: Vec::new(),
+        };
+        let element_field = Arc::new(Field::new("element", DataType::FixedSizeBinary(1), false));
+        let payload_field =
+            Field::new("payload", DataType::List(Arc::clone(&element_field)), false);
+        let iceberg_schema = Arc::new(
+            crate::tables::iceberg_schema_for(&Schema::new(
+                crate::tables::managed_columns::ensure_managed_columns(vec![
+                    Field::new("group_key", DataType::Int64, false),
+                    payload_field.clone(),
+                ]),
+            ))
+            .expect("build iceberg schema"),
+        );
+        let arrow_schema =
+            iceberg::arrow::schema_to_arrow_schema(&iceberg_schema).expect("arrow schema");
+        let layout = PhysicalLayout::resolve(
+            "bifrost.datasets.nested_fsb_pre_decode",
+            &arrow_schema,
+            Some(&wire),
+        )
+        .expect("resolve layout");
+        let partition_scheme = PartitionScheme::of_wire(&wire, 0).expect("partition scheme");
+        let definition = Arc::new(TableDefinition {
+            table_version: TableVersion::INITIAL,
+            spec_id: 0,
+            sort_order_id: 1,
+            schema: iceberg_schema,
+            layout,
+            partition_scheme,
+        });
+        let user_schema = Arc::new(Schema::new(vec![
+            Field::new("group_key", DataType::Int64, false),
+            payload_field,
+        ]));
+
+        let stage_pool = crate::resources::bounded_memory_pool(64 << 20);
+        let uploaded_keys = Arc::new(Mutex::new(Vec::new()));
+        let warehouse = format!("file://{}", dir.path().display());
+
+        let params = BulkWriterParams {
+            tenant: DataTenantId::new_v7(),
+            table_fqn: "bifrost.datasets.nested_fsb_pre_decode".to_owned(),
+            table_location: format!("{warehouse}/tables/nested_fsb_pre_decode"),
+            warehouse_prefix: warehouse,
+            definition,
+            bulk_op_id: Uuid::now_v7(),
+            attribution: Attribution::unresolved(),
+            workload: None,
+            request_id: RequestId::now_v7(),
+            receipt_micros: 1_700_000_000_000_000,
+            roll_target_bytes: 1,
+            max_open_partitions: 8,
+            objects: Arc::clone(&store),
+            runtime: rt.handle().clone(),
+            memory_pool: Arc::clone(&stage_pool),
+            uploaded_keys: Arc::clone(&uploaded_keys),
+            cancel: CancellationToken::new(),
+            effective_cpu: 2,
+        };
+
+        // 16 rows x 32,768 1-byte FixedSizeBinary items = 512 KiB logical
+        // payload per batch, but storage_schema widens the child to Binary,
+        // adding (524,288 + 1) * 4 = ~2 MiB of i32 offsets (~5x logical).
+        let items_per_row = 32_768_usize;
+        let rows_per_batch = 16_usize;
+        let child_count = rows_per_batch * items_per_row;
+        let expected_offset_expansion = (child_count + 1) * std::mem::size_of::<i32>();
+
+        let mut writer = BulkWriterState::new(params);
+        let mut logical_batch_bytes = 0_usize;
+        for range in [0_i64..16, 8_i64..24] {
+            let keys: Vec<i64> = range.collect();
+            let values = arrow::array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                std::iter::repeat_n(Some([0xAB_u8]), child_count),
+                1,
+            )
+            .expect("build FixedSizeBinary(1) child array");
+            let offsets: Vec<i32> = (0..=keys.len())
+                .map(|idx| i32::try_from(idx * items_per_row).expect("offset fits i32"))
+                .collect();
+            let list = arrow::array::ListArray::new(
+                Arc::clone(&element_field),
+                arrow::buffer::OffsetBuffer::new(offsets.into()),
+                Arc::new(values),
+                None,
+            );
+            let batch = RecordBatch::try_new(
+                Arc::clone(&user_schema),
+                vec![
+                    Arc::new(arrow::array::Int64Array::from(keys)),
+                    Arc::new(list),
+                ],
+            )
+            .expect("build nested List<FixedSizeBinary(1)> batch");
+            logical_batch_bytes = logical_batch_bytes
+                .max(batch_buffer_bytes(&batch).max(batch.get_array_memory_size()));
+            let reserved =
+                ReservedBatch::try_new(batch, &stage_pool, "stage-nested-fsb").expect("reserve");
+            writer.write_batch(reserved).expect("stage nested batch");
+        }
+
+        let partition = writer
+            .sorted_partitions
+            .keys()
+            .next()
+            .expect("sorted partition present")
+            .clone();
+        writer
+            .retire_sorted_sealer(&partition)
+            .expect("retire active sealer");
+        writer
+            .drain_staged_sealing_handles(0)
+            .expect("drain staged sealers");
+
+        let state = writer
+            .sorted_partitions
+            .remove(&partition)
+            .expect("sorted partition state");
+        assert_eq!(state.staged_files.len(), 2);
+        let min_decoded_bound = state
+            .staged_files
+            .iter()
+            .map(|f| f.max_chunk_decoded_bytes)
+            .min()
+            .expect("staged files non-empty");
+        assert!(
+            min_decoded_bound >= logical_batch_bytes + expected_offset_expansion,
+            "max_chunk_decoded_bytes ({min_decoded_bound}) must include nested FixedSizeBinary->Binary offset expansion ({expected_offset_expansion}) above logical bytes ({logical_batch_bytes})"
+        );
+
+        // Choose a pool limit that is strictly larger than the old 3x logical
+        // bound + top-level offset headroom (~1.7 MiB), yet smaller than the
+        // true 3x storage-expanded decode+cast workspace (~7.5 MiB), proving
+        // pre-decode refusal before Vortex decode/cast allocates.
+        let tight_pool_limit = logical_batch_bytes * 4;
+        assert!(
+            tight_pool_limit < min_decoded_bound * 3,
+            "tight_pool_limit ({tight_pool_limit}) must sit below 3x storage-expanded bound ({})",
+            min_decoded_bound * 3
+        );
+        let tight_pool = crate::resources::bounded_memory_pool(tight_pool_limit);
+        let inputs: Vec<OverlapMergeInput> = state
+            .staged_files
+            .into_iter()
+            .map(|staged| {
+                OverlapMergeInput::Vortex(VortexMergeInput {
+                    objects: Arc::clone(&store),
+                    runtime: rt.handle().clone(),
+                    object_key: staged.object_key,
+                    file_size: staged.file_size,
+                    min_key: staged.min_key,
+                    max_key: staged.max_key,
+                    max_chunk_decoded_bytes: staged.max_chunk_decoded_bytes,
+                })
+            })
+            .collect();
+
+        let err = merge_overlap_inputs(
+            inputs,
+            &state.spec,
+            &state.schema,
+            &tight_pool,
+            tight_pool_limit * 16,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+        .expect_err(
+            "nested FixedSizeBinary pre-decode reservation must refuse on constrained pool",
+        );
+        assert!(
+            matches!(err, BulkIngestError::CapacityExceeded { .. }),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert_eq!(
+            tight_pool.reserved(),
+            0,
+            "tight pool reservations must unwind cleanly on refusal"
+        );
     }
 }

@@ -35,6 +35,18 @@ pub(crate) const PREPARED_TILES_CONSUMED_METRIC: &str = "prepared_tiles_consumed
 /// unsupported encodings or old editions.
 pub(crate) const GENERIC_DECODE_SPANS_METRIC: &str = "generic_decode_spans";
 
+/// Pinned work-diagnostic counter name for selected rows processed in the
+/// dictionary code domain without per-row full-string decoding.
+pub(crate) const CODE_DOMAIN_ROWS_METRIC: &str = "code_domain_rows";
+
+/// Pinned work-diagnostic counter name for deferred dictionary-entry
+/// materializations (live-code transforms and deferred `MIN`/`MAX` output).
+pub(crate) const DEFERRED_MATERIALIZATIONS_METRIC: &str = "deferred_materializations";
+
+/// Pinned work-diagnostic counter name for selected rows that fell back to
+/// full-string processing on non-dictionary or ineligible inputs.
+pub(crate) const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_rows";
+
 /// Process-launch environment variable that opts into Oracle query work
 /// diagnostics capture.
 const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
@@ -127,7 +139,11 @@ pub(crate) fn work_diagnostics_enabled() -> bool {
 /// diagnostic counter names.
 #[inline]
 fn is_work_diagnostic_metric(name: &str) -> bool {
-    name == PREPARED_TILES_CONSUMED_METRIC || name == GENERIC_DECODE_SPANS_METRIC
+    name == PREPARED_TILES_CONSUMED_METRIC
+        || name == GENERIC_DECODE_SPANS_METRIC
+        || name == CODE_DOMAIN_ROWS_METRIC
+        || name == DEFERRED_MATERIALIZATIONS_METRIC
+        || name == FULL_STRING_FALLBACK_ROWS_METRIC
 }
 
 /// Returns `true` when an operator-qualified profile event key
@@ -162,6 +178,15 @@ struct WorkDiagnostics {
     /// Total `generic_decode_spans` folded from the executed physical plan,
     /// including remote stages folded once on the leader.
     generic_decode_spans: AtomicU64,
+    /// Total `code_domain_rows` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    code_domain_rows: AtomicU64,
+    /// Total `deferred_materializations` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    deferred_materializations: AtomicU64,
+    /// Total `full_string_fallback_rows` folded from the executed physical plan,
+    /// including remote stages folded once on the leader.
+    full_string_fallback_rows: AtomicU64,
 }
 
 impl WorkDiagnostics {
@@ -172,6 +197,9 @@ impl WorkDiagnostics {
             trace_id: current_trace_id(),
             prepared_tiles_consumed: AtomicU64::new(0),
             generic_decode_spans: AtomicU64::new(0),
+            code_domain_rows: AtomicU64::new(0),
+            deferred_materializations: AtomicU64::new(0),
+            full_string_fallback_rows: AtomicU64::new(0),
         }
     }
 
@@ -189,6 +217,26 @@ impl WorkDiagnostics {
             .fetch_add(amount, Ordering::Relaxed);
     }
 
+    /// Adds one executed-plan `code_domain_rows` count.
+    #[inline]
+    fn add_code_domain_rows(&self, amount: u64) {
+        self.code_domain_rows.fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `deferred_materializations` count.
+    #[inline]
+    fn add_deferred_materializations(&self, amount: u64) {
+        self.deferred_materializations
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
+    /// Adds one executed-plan `full_string_fallback_rows` count.
+    #[inline]
+    fn add_full_string_fallback_rows(&self, amount: u64) {
+        self.full_string_fallback_rows
+            .fetch_add(amount, Ordering::Relaxed);
+    }
+
     /// Returns the folded `prepared_tiles_consumed` total.
     #[inline]
     fn prepared_tiles(&self) -> u64 {
@@ -199,6 +247,24 @@ impl WorkDiagnostics {
     #[inline]
     fn generic_spans(&self) -> u64 {
         self.generic_decode_spans.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `code_domain_rows` total.
+    #[inline]
+    fn code_domain_rows(&self) -> u64 {
+        self.code_domain_rows.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `deferred_materializations` total.
+    #[inline]
+    fn deferred_materializations(&self) -> u64 {
+        self.deferred_materializations.load(Ordering::Relaxed)
+    }
+
+    /// Returns the folded `full_string_fallback_rows` total.
+    #[inline]
+    fn full_string_fallback_rows(&self) -> u64 {
+        self.full_string_fallback_rows.load(Ordering::Relaxed)
     }
 }
 
@@ -503,6 +569,12 @@ impl QueryProfile {
                             diag.add_prepared_tiles(amount);
                         } else if name.as_ref() == GENERIC_DECODE_SPANS_METRIC {
                             diag.add_generic_decode_spans(amount);
+                        } else if name.as_ref() == CODE_DOMAIN_ROWS_METRIC {
+                            diag.add_code_domain_rows(amount);
+                        } else if name.as_ref() == DEFERRED_MATERIALIZATIONS_METRIC {
+                            diag.add_deferred_materializations(amount);
+                        } else if name.as_ref() == FULL_STRING_FALLBACK_ROWS_METRIC {
+                            diag.add_full_string_fallback_rows(amount);
                         }
                     }
                 }
@@ -528,9 +600,15 @@ impl Drop for QueryProfile {
         if let Some(diag) = self.work_diagnostics.as_deref() {
             let prepared_tiles = diag.prepared_tiles();
             let generic_spans = diag.generic_spans();
+            let code_domain_rows = diag.code_domain_rows();
+            let deferred_materializations = diag.deferred_materializations();
+            let full_string_fallback_rows = diag.full_string_fallback_rows();
             let span = tracing::Span::current();
             span.record(PREPARED_TILES_CONSUMED_METRIC, prepared_tiles);
             span.record(GENERIC_DECODE_SPANS_METRIC, generic_spans);
+            span.record(CODE_DOMAIN_ROWS_METRIC, code_domain_rows);
+            span.record(DEFERRED_MATERIALIZATIONS_METRIC, deferred_materializations);
+            span.record(FULL_STRING_FALLBACK_ROWS_METRIC, full_string_fallback_rows);
             let trace_id = diag
                 .trace_id
                 .as_deref()
@@ -542,6 +620,9 @@ impl Drop for QueryProfile {
                 trace_id = %trace_id,
                 prepared_tiles_consumed = prepared_tiles,
                 generic_decode_spans = generic_spans,
+                code_domain_rows = code_domain_rows,
+                deferred_materializations = deferred_materializations,
+                full_string_fallback_rows = full_string_fallback_rows,
                 "Oracle query work diagnostics"
             );
         }

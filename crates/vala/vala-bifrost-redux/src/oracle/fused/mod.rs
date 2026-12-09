@@ -8,6 +8,8 @@
 
 pub(crate) mod aggregate;
 pub(crate) mod aggregate_exec;
+pub(crate) mod dictionary;
+pub(crate) mod grouped_exec;
 pub(crate) mod keys;
 pub(crate) mod memory;
 pub(crate) mod planner;
@@ -15,6 +17,7 @@ pub(crate) mod scan;
 pub(crate) mod spec;
 
 pub(crate) use self::aggregate_exec::FusedScalarAggregateExec;
+pub(crate) use self::grouped_exec::FusedDictGroupExec;
 pub(crate) use self::planner::{fuse_vortex_plans, fuse_worker_vortex_plans};
 
 /// Pinned DataFusion `MetricValue::Count` name for `<=1,024`-value prepared
@@ -26,6 +29,18 @@ pub(crate) const PREPARED_TILES_CONSUMED_METRIC: &str = "prepared_tiles_consumed
 /// spans on unsupported encodings or legacy editions when work diagnostics are
 /// explicitly enabled.
 pub(crate) const GENERIC_DECODE_SPANS_METRIC: &str = "generic_decode_spans";
+
+/// Pinned DataFusion `MetricValue::Count` name for selected rows processed in
+/// the dictionary code domain when work diagnostics are explicitly enabled.
+pub(crate) const CODE_DOMAIN_ROWS_METRIC: &str = "code_domain_rows";
+
+/// Pinned DataFusion `MetricValue::Count` name for deferred dictionary-entry
+/// materializations when work diagnostics are explicitly enabled.
+pub(crate) const DEFERRED_MATERIALIZATIONS_METRIC: &str = "deferred_materializations";
+
+/// Pinned DataFusion `MetricValue::Count` name for selected rows that fell back
+/// to full-string processing when work diagnostics are explicitly enabled.
+pub(crate) const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_rows";
 
 /// Returns `true` when Oracle query work diagnostics are explicitly opted in
 /// via `WYRD_ORACLE_WORK_DIAGNOSTICS=1`.

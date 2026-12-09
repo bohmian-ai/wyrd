@@ -14,7 +14,7 @@
 //! warm query execution pays zero clock reads, zero mutex locks, and zero heap
 //! allocations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -179,6 +179,48 @@ fn is_work_diagnostic_metric(name: &str) -> bool {
     )
 }
 
+/// Returns `true` when `operator_name` is an execution-plan operator expected
+/// to emit REQ-011 work-diagnostic counters whenever
+/// [`work_diagnostics_enabled`] is `true` on the executing node.
+#[inline]
+fn is_work_diagnostic_operator(operator_name: &str) -> bool {
+    matches!(
+        operator_name,
+        "FusedScalarAggregateExec"
+            | "FusedDictGroupExec"
+            | "FusedDistinctRidersExec"
+            | "FusedTwoPassTopKExec"
+            | "TwoPassDeclinedMarkerExec"
+            | "VortexTopKScanExec"
+            | "FusedUnorderedLimitExec"
+    ) || (cfg!(test) && operator_name == "SyntheticWorkPlan")
+}
+
+/// Completeness status emitted on settled REQ-011 work-diagnostic records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkEvidenceStatus {
+    /// Every participating work-diagnostic operator/partition reported counters.
+    Complete,
+    /// At least one participating work-diagnostic operator/partition reported
+    /// counters, while at least one other lacked work-diagnostic counters.
+    Partial,
+    /// No participating work-diagnostic operator reported counters (for
+    /// example, remote workers ran without capture or no root was folded).
+    Unavailable,
+}
+
+impl WorkEvidenceStatus {
+    /// Returns the canonical lowercase status string emitted to logs and spans.
+    #[inline]
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
 /// Returns `true` when an operator-qualified profile event key
 /// (`<operator>.<metric>`) belongs to an opt-in query work diagnostic counter.
 #[inline]
@@ -238,6 +280,12 @@ struct WorkDiagnostics {
     /// Total `unordered_limit_locked_groups` folded from the executed physical
     /// plan, including remote stages folded once on the leader.
     unordered_limit_locked_groups: AtomicU64,
+    /// Number of participating work-diagnostic operator/partition contributions
+    /// that reported at least one REQ-011 work-diagnostic counter.
+    observed_work_contributions: AtomicU64,
+    /// Number of participating work-diagnostic operator/partition contributions
+    /// that executed without reporting any REQ-011 work-diagnostic counter.
+    missing_work_contributions: AtomicU64,
 }
 
 impl WorkDiagnostics {
@@ -257,6 +305,8 @@ impl WorkDiagnostics {
             two_pass_declined: AtomicU64::new(0),
             topk_payload_rows_gathered: AtomicU64::new(0),
             unordered_limit_locked_groups: AtomicU64::new(0),
+            observed_work_contributions: AtomicU64::new(0),
+            missing_work_contributions: AtomicU64::new(0),
         }
     }
 
@@ -399,6 +449,35 @@ impl WorkDiagnostics {
     #[inline]
     fn unordered_limit_locked_groups(&self) -> u64 {
         self.unordered_limit_locked_groups.load(Ordering::Relaxed)
+    }
+
+    /// Records observed and missing work-diagnostic operator/partition
+    /// contributions discovered while folding one executed plan node.
+    #[inline]
+    fn record_work_observations(&self, observed: u64, missing: u64) {
+        if observed > 0 {
+            self.observed_work_contributions
+                .fetch_add(observed, Ordering::Relaxed);
+        }
+        if missing > 0 {
+            self.missing_work_contributions
+                .fetch_add(missing, Ordering::Relaxed);
+        }
+    }
+
+    /// Derives the settled evidence completeness status from observed versus
+    /// missing work-diagnostic contributions.
+    #[inline]
+    fn evidence_status(&self) -> WorkEvidenceStatus {
+        let observed = self.observed_work_contributions.load(Ordering::Relaxed);
+        let missing = self.missing_work_contributions.load(Ordering::Relaxed);
+        if observed == 0 {
+            WorkEvidenceStatus::Unavailable
+        } else if missing > 0 {
+            WorkEvidenceStatus::Partial
+        } else {
+            WorkEvidenceStatus::Complete
+        }
     }
 }
 
@@ -696,40 +775,94 @@ impl QueryProfile {
         if let Some(metrics) = plan.metrics() {
             ProfileValue::fold(plan.name(), &metrics, events);
             if let Some(diag) = work_diagnostics {
+                let mut executed_partitions = BTreeSet::new();
+                let mut observed_partitions = BTreeSet::new();
+                let mut has_global_work_metric = false;
                 for metric in metrics.iter() {
+                    if let Some(partition) = metric.partition() {
+                        executed_partitions.insert(partition);
+                    }
                     if let MetricValue::Count { name, count } = metric.value() {
                         let amount = u64::try_from(count.value()).unwrap_or(u64::MAX);
-                        match name.as_ref() {
-                            PREPARED_TILES_CONSUMED_METRIC => diag.add_prepared_tiles(amount),
-                            GENERIC_DECODE_SPANS_METRIC => diag.add_generic_decode_spans(amount),
-                            CODE_DOMAIN_ROWS_METRIC => diag.add_code_domain_rows(amount),
+                        let matched = match name.as_ref() {
+                            PREPARED_TILES_CONSUMED_METRIC => {
+                                diag.add_prepared_tiles(amount);
+                                true
+                            }
+                            GENERIC_DECODE_SPANS_METRIC => {
+                                diag.add_generic_decode_spans(amount);
+                                true
+                            }
+                            CODE_DOMAIN_ROWS_METRIC => {
+                                diag.add_code_domain_rows(amount);
+                                true
+                            }
                             DEFERRED_MATERIALIZATIONS_METRIC => {
                                 diag.add_deferred_materializations(amount);
+                                true
                             }
                             FULL_STRING_FALLBACK_ROWS_METRIC => {
                                 diag.add_full_string_fallback_rows(amount);
+                                true
                             }
                             FUSED_DISTINCT_RIDER_ROWS_METRIC => {
                                 diag.add_fused_distinct_rider_rows(amount);
+                                true
                             }
                             TWO_PASS_ADMITTED_KEYS_METRIC => {
                                 diag.add_two_pass_admitted_keys(amount);
+                                true
                             }
                             TWO_PASS_ELIMINATED_ROWS_METRIC => {
                                 diag.add_two_pass_eliminated_rows(amount);
+                                true
                             }
-                            TWO_PASS_DECLINED_METRIC => diag.add_two_pass_declined(amount),
+                            TWO_PASS_DECLINED_METRIC => {
+                                diag.add_two_pass_declined(amount);
+                                true
+                            }
                             TOPK_PAYLOAD_ROWS_GATHERED_METRIC => {
                                 diag.add_topk_payload_rows_gathered(amount);
+                                true
                             }
                             UNORDERED_LIMIT_LOCKED_GROUPS_METRIC => {
                                 diag.add_unordered_limit_locked_groups(amount);
+                                true
                             }
-                            _ => {}
+                            _ => false,
+                        };
+                        if matched {
+                            if let Some(partition) = metric.partition() {
+                                observed_partitions.insert(partition);
+                            } else {
+                                has_global_work_metric = true;
+                            }
                         }
                     }
                 }
+                if !observed_partitions.is_empty() || has_global_work_metric {
+                    let observed = if observed_partitions.is_empty() {
+                        1
+                    } else {
+                        u64::try_from(observed_partitions.len()).unwrap_or(u64::MAX)
+                    };
+                    let missing = if has_global_work_metric {
+                        0
+                    } else {
+                        u64::try_from(executed_partitions.difference(&observed_partitions).count())
+                            .unwrap_or(u64::MAX)
+                    };
+                    diag.record_work_observations(observed, missing);
+                } else if is_work_diagnostic_operator(plan.name()) {
+                    let missing =
+                        u64::try_from(executed_partitions.len().max(1)).unwrap_or(u64::MAX);
+                    diag.record_work_observations(0, missing);
+                }
             }
+        } else if let Some(diag) = work_diagnostics
+            && is_work_diagnostic_operator(plan.name())
+        {
+            diag.record_work_observations(0, 1);
         }
         for child in plan.children() {
             Self::fold_plan(child.as_ref(), events, work_diagnostics);
@@ -749,57 +882,69 @@ impl Drop for QueryProfile {
             return;
         }
         if let Some(diag) = self.work_diagnostics.as_deref() {
-            let prepared_tiles = diag.prepared_tiles();
-            let generic_spans = diag.generic_spans();
-            let code_domain_rows = diag.code_domain_rows();
-            let deferred_materializations = diag.deferred_materializations();
-            let full_string_fallback_rows = diag.full_string_fallback_rows();
-            let fused_distinct_rider_rows = diag.fused_distinct_rider_rows();
-            let two_pass_admitted_keys = diag.two_pass_admitted_keys();
-            let two_pass_eliminated_rows = diag.two_pass_eliminated_rows();
-            let two_pass_declined = diag.two_pass_declined();
-            let topk_payload_rows_gathered = diag.topk_payload_rows_gathered();
-            let unordered_limit_locked_groups = diag.unordered_limit_locked_groups();
+            let evidence_status = diag.evidence_status();
             let span = tracing::Span::current();
-            span.record(PREPARED_TILES_CONSUMED_METRIC, prepared_tiles);
-            span.record(GENERIC_DECODE_SPANS_METRIC, generic_spans);
-            span.record(CODE_DOMAIN_ROWS_METRIC, code_domain_rows);
-            span.record(DEFERRED_MATERIALIZATIONS_METRIC, deferred_materializations);
-            span.record(FULL_STRING_FALLBACK_ROWS_METRIC, full_string_fallback_rows);
-            span.record(FUSED_DISTINCT_RIDER_ROWS_METRIC, fused_distinct_rider_rows);
-            span.record(TWO_PASS_ADMITTED_KEYS_METRIC, two_pass_admitted_keys);
-            span.record(TWO_PASS_ELIMINATED_ROWS_METRIC, two_pass_eliminated_rows);
-            span.record(TWO_PASS_DECLINED_METRIC, two_pass_declined);
-            span.record(
-                TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
-                topk_payload_rows_gathered,
-            );
-            span.record(
-                UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
-                unordered_limit_locked_groups,
-            );
+            span.record("evidence_status", evidence_status.as_str());
             let trace_id = diag
                 .trace_id
                 .as_deref()
                 .map(str::to_owned)
                 .or_else(current_trace_id)
                 .unwrap_or_default();
-            tracing::info!(
-                target: "vala_bifrost_redux::oracle::profile",
-                trace_id = %trace_id,
-                prepared_tiles_consumed = prepared_tiles,
-                generic_decode_spans = generic_spans,
-                code_domain_rows = code_domain_rows,
-                deferred_materializations = deferred_materializations,
-                full_string_fallback_rows = full_string_fallback_rows,
-                fused_distinct_rider_rows = fused_distinct_rider_rows,
-                two_pass_admitted_keys = two_pass_admitted_keys,
-                two_pass_eliminated_rows = two_pass_eliminated_rows,
-                two_pass_declined = two_pass_declined,
-                topk_payload_rows_gathered = topk_payload_rows_gathered,
-                unordered_limit_locked_groups = unordered_limit_locked_groups,
-                "Oracle query work diagnostics"
-            );
+            if evidence_status == WorkEvidenceStatus::Unavailable {
+                tracing::info!(
+                    target: "vala_bifrost_redux::oracle::profile",
+                    trace_id = %trace_id,
+                    evidence_status = %evidence_status.as_str(),
+                    "Oracle query work diagnostics"
+                );
+            } else {
+                let prepared_tiles = diag.prepared_tiles();
+                let generic_spans = diag.generic_spans();
+                let code_domain_rows = diag.code_domain_rows();
+                let deferred_materializations = diag.deferred_materializations();
+                let full_string_fallback_rows = diag.full_string_fallback_rows();
+                let fused_distinct_rider_rows = diag.fused_distinct_rider_rows();
+                let two_pass_admitted_keys = diag.two_pass_admitted_keys();
+                let two_pass_eliminated_rows = diag.two_pass_eliminated_rows();
+                let two_pass_declined = diag.two_pass_declined();
+                let topk_payload_rows_gathered = diag.topk_payload_rows_gathered();
+                let unordered_limit_locked_groups = diag.unordered_limit_locked_groups();
+                span.record(PREPARED_TILES_CONSUMED_METRIC, prepared_tiles);
+                span.record(GENERIC_DECODE_SPANS_METRIC, generic_spans);
+                span.record(CODE_DOMAIN_ROWS_METRIC, code_domain_rows);
+                span.record(DEFERRED_MATERIALIZATIONS_METRIC, deferred_materializations);
+                span.record(FULL_STRING_FALLBACK_ROWS_METRIC, full_string_fallback_rows);
+                span.record(FUSED_DISTINCT_RIDER_ROWS_METRIC, fused_distinct_rider_rows);
+                span.record(TWO_PASS_ADMITTED_KEYS_METRIC, two_pass_admitted_keys);
+                span.record(TWO_PASS_ELIMINATED_ROWS_METRIC, two_pass_eliminated_rows);
+                span.record(TWO_PASS_DECLINED_METRIC, two_pass_declined);
+                span.record(
+                    TOPK_PAYLOAD_ROWS_GATHERED_METRIC,
+                    topk_payload_rows_gathered,
+                );
+                span.record(
+                    UNORDERED_LIMIT_LOCKED_GROUPS_METRIC,
+                    unordered_limit_locked_groups,
+                );
+                tracing::info!(
+                    target: "vala_bifrost_redux::oracle::profile",
+                    trace_id = %trace_id,
+                    evidence_status = %evidence_status.as_str(),
+                    prepared_tiles_consumed = prepared_tiles,
+                    generic_decode_spans = generic_spans,
+                    code_domain_rows = code_domain_rows,
+                    deferred_materializations = deferred_materializations,
+                    full_string_fallback_rows = full_string_fallback_rows,
+                    fused_distinct_rider_rows = fused_distinct_rider_rows,
+                    two_pass_admitted_keys = two_pass_admitted_keys,
+                    two_pass_eliminated_rows = two_pass_eliminated_rows,
+                    two_pass_declined = two_pass_declined,
+                    topk_payload_rows_gathered = topk_payload_rows_gathered,
+                    unordered_limit_locked_groups = unordered_limit_locked_groups,
+                    "Oracle query work diagnostics"
+                );
+            }
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
             ProfileFamily::ORACLE_QUERY.emit(&self.events());
@@ -1214,6 +1359,68 @@ mod tests {
                 children,
             })
         }
+
+        /// Builds a synthetic plan node simulating a worker that executed with
+        /// work-diagnostic capture disabled (baseline `output_rows` only, zero
+        /// work-diagnostic counters).
+        fn without_work_metrics(children: Vec<Arc<dyn ExecutionPlan>>) -> Arc<Self> {
+            use datafusion::physical_expr::EquivalenceProperties;
+            use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+            use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+            use datafusion::physical_plan::{Partitioning, PlanProperties};
+
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(1),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            let metrics = ExecutionPlanMetricsSet::new();
+            let rows = MetricBuilder::new(&metrics).output_rows(0);
+            rows.add(1);
+            Arc::new(Self {
+                schema,
+                properties,
+                metrics,
+                children,
+            })
+        }
+
+        /// Builds a two-partition synthetic plan node simulating a distributed
+        /// stage where partition 0 executed with work-diagnostic capture
+        /// enabled and partition 1 executed on a remote worker without capture.
+        fn with_mixed_worker_partitions(captured_counts: SyntheticWorkCounts) -> Arc<Self> {
+            use datafusion::physical_expr::EquivalenceProperties;
+            use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+            use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
+            use datafusion::physical_plan::{Partitioning, PlanProperties};
+
+            let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+            let properties = Arc::new(PlanProperties::new(
+                EquivalenceProperties::new(Arc::clone(&schema)),
+                Partitioning::UnknownPartitioning(2),
+                EmissionType::Final,
+                Boundedness::Bounded,
+            ));
+            let metrics = ExecutionPlanMetricsSet::new();
+            // Partition 0: capture enabled.
+            MetricBuilder::new(&metrics)
+                .counter(super::PREPARED_TILES_CONSUMED_METRIC, 0)
+                .add(captured_counts.prepared_tiles);
+            MetricBuilder::new(&metrics)
+                .counter(super::GENERIC_DECODE_SPANS_METRIC, 0)
+                .add(captured_counts.generic_spans);
+            MetricBuilder::new(&metrics).output_rows(0).add(10);
+            // Partition 1: capture disabled (baseline metrics only).
+            MetricBuilder::new(&metrics).output_rows(1).add(10);
+            Arc::new(Self {
+                schema,
+                properties,
+                metrics,
+                children: Vec::new(),
+            })
+        }
     }
 
     impl datafusion::physical_plan::DisplayAs for SyntheticWorkPlan {
@@ -1454,5 +1661,378 @@ mod tests {
                 "{metric} must be summed across children once: {emitted:?}"
             );
         }
+    }
+
+    /// Captured `INFO "Oracle query work diagnostics"` event fields emitted by
+    /// [`QueryProfile::drop`].
+    #[derive(Debug, Default, Clone)]
+    struct CapturedWorkEvent {
+        /// Event target (`vala_bifrost_redux::oracle::profile`).
+        target: String,
+        /// Event message (`Oracle query work diagnostics`).
+        message: String,
+        /// Captured string fields (`trace_id`, `evidence_status`).
+        strings: BTreeMap<String, String>,
+        /// Captured `u64` work counter fields.
+        counts: BTreeMap<String, u64>,
+    }
+
+    /// Field visitor collecting string and `u64` fields from one tracing event.
+    struct WorkEventVisitor<'a> {
+        /// Destination record being populated.
+        event: &'a mut CapturedWorkEvent,
+    }
+
+    impl tracing::field::Visit for WorkEventVisitor<'_> {
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.event.counts.insert(field.name().to_owned(), value);
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.event.message = value.to_owned();
+            } else {
+                self.event
+                    .strings
+                    .insert(field.name().to_owned(), value.to_owned());
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            let formatted = format!("{value:?}");
+            let trimmed = formatted.trim_matches('"').to_owned();
+            if field.name() == "message" {
+                self.event.message = trimmed;
+            } else {
+                self.event.strings.insert(field.name().to_owned(), trimmed);
+            }
+        }
+    }
+
+    /// Minimal thread-local [`tracing::Subscriber`] capturing `INFO` work
+    /// diagnostic events emitted by [`QueryProfile::drop`] without modifying
+    /// global subscriber state.
+    struct WorkEventCaptureSubscriber {
+        /// Captured events in emission order.
+        events: Arc<std::sync::Mutex<Vec<CapturedWorkEvent>>>,
+        /// Monotonic span ID generator.
+        next_id: std::sync::atomic::AtomicU64,
+    }
+
+    impl WorkEventCaptureSubscriber {
+        /// Creates a new capture subscriber and returns its shared event log.
+        fn new() -> (Self, Arc<std::sync::Mutex<Vec<CapturedWorkEvent>>>) {
+            let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    events: Arc::clone(&events),
+                    next_id: std::sync::atomic::AtomicU64::new(1),
+                },
+                events,
+            )
+        }
+    }
+
+    impl tracing::Subscriber for WorkEventCaptureSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::INFO
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::span::Id::from_u64(id)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut captured = CapturedWorkEvent {
+                target: event.metadata().target().to_owned(),
+                ..CapturedWorkEvent::default()
+            };
+            let mut visitor = WorkEventVisitor {
+                event: &mut captured,
+            };
+            event.record(&mut visitor);
+            if captured.target == "vala_bifrost_redux::oracle::profile"
+                && captured.message == "Oracle query work diagnostics"
+            {
+                self.events.lock().expect("events lock").push(captured);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// When a remote worker lacks work-diagnostic capture (either as a missing
+    /// child stage or as an uncaptured partition on a distributed stage),
+    /// [`QueryProfile`] emits `evidence_status = "partial"` instead of
+    /// `"complete"`. When no worker reports work counters or no root was
+    /// folded, [`QueryProfile`] emits `evidence_status = "unavailable"` without
+    /// zero-initialized numeric totals.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `evidence_status` is misclassified as `"complete"` or if
+    /// unavailable emissions include zero-initialized counter fields.
+    #[test]
+    fn work_diagnostics_emits_partial_and_unavailable_when_remote_workers_lack_capture() {
+        let (subscriber, captured) = WorkEventCaptureSubscriber::new();
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. Partial across child stages: worker A captured, worker B lacked capture.
+            let captured_stage: Arc<dyn ExecutionPlan> = SyntheticWorkPlan::new(
+                SyntheticWorkCounts {
+                    prepared_tiles: 4,
+                    generic_spans: 1,
+                    ..SyntheticWorkCounts::default()
+                },
+                Vec::new(),
+            );
+            let uncaptured_stage: Arc<dyn ExecutionPlan> =
+                SyntheticWorkPlan::without_work_metrics(Vec::new());
+            let partial_root = SyntheticWorkPlan::new(
+                SyntheticWorkCounts::default(),
+                vec![captured_stage, uncaptured_stage],
+            );
+            let mut partial_profile = QueryProfile::with_options(true, true);
+            partial_profile
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics allocated")
+                .trace_id = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned());
+            partial_profile.fold_root(partial_root.as_ref());
+            assert_eq!(
+                partial_profile
+                    .work_diagnostics
+                    .as_deref()
+                    .expect("work diagnostics")
+                    .evidence_status(),
+                super::WorkEvidenceStatus::Partial
+            );
+            drop(partial_profile);
+
+            // 2. Partial across partitions within one distributed operator:
+            //    partition 0 captured, partition 1 lacked capture.
+            let mixed_partition_root =
+                SyntheticWorkPlan::with_mixed_worker_partitions(SyntheticWorkCounts {
+                    prepared_tiles: 3,
+                    generic_spans: 0,
+                    ..SyntheticWorkCounts::default()
+                });
+            let mut mixed_profile = QueryProfile::with_options(true, true);
+            mixed_profile
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics allocated")
+                .trace_id = Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned());
+            mixed_profile.fold_root(mixed_partition_root.as_ref());
+            assert_eq!(
+                mixed_profile
+                    .work_diagnostics
+                    .as_deref()
+                    .expect("work diagnostics")
+                    .evidence_status(),
+                super::WorkEvidenceStatus::Partial
+            );
+            drop(mixed_profile);
+
+            // 3. Unavailable: no worker had capture enabled.
+            let no_capture_root = SyntheticWorkPlan::without_work_metrics(Vec::new());
+            let mut unavailable_profile = QueryProfile::with_options(true, true);
+            unavailable_profile
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics allocated")
+                .trace_id = Some("cccccccccccccccccccccccccccccccc".to_owned());
+            unavailable_profile.fold_root(no_capture_root.as_ref());
+            assert_eq!(
+                unavailable_profile
+                    .work_diagnostics
+                    .as_deref()
+                    .expect("work diagnostics")
+                    .evidence_status(),
+                super::WorkEvidenceStatus::Unavailable
+            );
+            drop(unavailable_profile);
+
+            // 4. Unavailable: profile dropped without folding any executed root.
+            let mut unfolded_profile = QueryProfile::with_options(true, true);
+            unfolded_profile
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics allocated")
+                .trace_id = Some("dddddddddddddddddddddddddddddddd".to_owned());
+            drop(unfolded_profile);
+        });
+
+        let events = captured.lock().expect("events lock");
+        assert_eq!(
+            events.len(),
+            4,
+            "expected 4 work-diagnostic events: {events:?}"
+        );
+
+        assert_eq!(
+            events[0].strings.get("trace_id").map(String::as_str),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            events[0].strings.get("evidence_status").map(String::as_str),
+            Some("partial")
+        );
+        assert_eq!(
+            events[0].counts.get(super::PREPARED_TILES_CONSUMED_METRIC),
+            Some(&4)
+        );
+        assert_eq!(
+            events[0].counts.get(super::GENERIC_DECODE_SPANS_METRIC),
+            Some(&1)
+        );
+
+        assert_eq!(
+            events[1].strings.get("trace_id").map(String::as_str),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            events[1].strings.get("evidence_status").map(String::as_str),
+            Some("partial")
+        );
+        assert_eq!(
+            events[1].counts.get(super::PREPARED_TILES_CONSUMED_METRIC),
+            Some(&3)
+        );
+        assert_eq!(
+            events[1].counts.get(super::GENERIC_DECODE_SPANS_METRIC),
+            Some(&0)
+        );
+
+        for (idx, expected_trace) in [
+            (2, "cccccccccccccccccccccccccccccccc"),
+            (3, "dddddddddddddddddddddddddddddddd"),
+        ] {
+            assert_eq!(
+                events[idx].strings.get("trace_id").map(String::as_str),
+                Some(expected_trace)
+            );
+            assert_eq!(
+                events[idx]
+                    .strings
+                    .get("evidence_status")
+                    .map(String::as_str),
+                Some("unavailable")
+            );
+            assert!(
+                events[idx].counts.is_empty(),
+                "unavailable work-diagnostic emission must omit zero-initialized counters: {:?}",
+                events[idx]
+            );
+        }
+    }
+
+    /// Two traced [`QueryProfile`] instances with distinct `trace_id`s and
+    /// distinct known work counts settled in reversed order emit distinct
+    /// `INFO "Oracle query work diagnostics"` events carrying exact
+    /// `trace_id`, `evidence_status = "complete"`, and per-execution totals.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either emission loses its `trace_id`, misattributes work
+    /// counts, or omits `evidence_status = "complete"`.
+    #[test]
+    fn work_diagnostics_emits_distinct_trace_ids_out_of_order_on_drop() {
+        let (subscriber, captured) = WorkEventCaptureSubscriber::new();
+        tracing::subscriber::with_default(subscriber, || {
+            let plan_run_0 = SyntheticWorkPlan::new(
+                SyntheticWorkCounts {
+                    prepared_tiles: 2,
+                    generic_spans: 1,
+                    code_domain_rows: 110,
+                    ..SyntheticWorkCounts::default()
+                },
+                Vec::new(),
+            );
+            let plan_run_1 = SyntheticWorkPlan::new(
+                SyntheticWorkCounts {
+                    prepared_tiles: 7,
+                    generic_spans: 0,
+                    code_domain_rows: 420,
+                    ..SyntheticWorkCounts::default()
+                },
+                Vec::new(),
+            );
+
+            let mut profile_0 = QueryProfile::with_options(true, true);
+            profile_0
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics")
+                .trace_id = Some("00000000000000000000000000000001".to_owned());
+            profile_0.fold_root(plan_run_0.as_ref());
+
+            let mut profile_1 = QueryProfile::with_options(true, true);
+            profile_1
+                .work_diagnostics
+                .as_deref_mut()
+                .expect("work diagnostics")
+                .trace_id = Some("00000000000000000000000000000002".to_owned());
+            profile_1.fold_root(plan_run_1.as_ref());
+
+            // Settle in REVERSED order: run 1 settles before run 0.
+            drop(profile_1);
+            drop(profile_0);
+        });
+
+        let events = captured.lock().expect("events lock");
+        assert_eq!(events.len(), 2, "expected 2 settled events: {events:?}");
+
+        // First emitted event is run 1.
+        assert_eq!(
+            events[0].strings.get("trace_id").map(String::as_str),
+            Some("00000000000000000000000000000002")
+        );
+        assert_eq!(
+            events[0].strings.get("evidence_status").map(String::as_str),
+            Some("complete")
+        );
+        assert_eq!(
+            events[0].counts.get(super::PREPARED_TILES_CONSUMED_METRIC),
+            Some(&7)
+        );
+        assert_eq!(
+            events[0].counts.get(super::GENERIC_DECODE_SPANS_METRIC),
+            Some(&0)
+        );
+        assert_eq!(
+            events[0].counts.get(super::CODE_DOMAIN_ROWS_METRIC),
+            Some(&420)
+        );
+
+        // Second emitted event is run 0.
+        assert_eq!(
+            events[1].strings.get("trace_id").map(String::as_str),
+            Some("00000000000000000000000000000001")
+        );
+        assert_eq!(
+            events[1].strings.get("evidence_status").map(String::as_str),
+            Some("complete")
+        );
+        assert_eq!(
+            events[1].counts.get(super::PREPARED_TILES_CONSUMED_METRIC),
+            Some(&2)
+        );
+        assert_eq!(
+            events[1].counts.get(super::GENERIC_DECODE_SPANS_METRIC),
+            Some(&1)
+        );
+        assert_eq!(
+            events[1].counts.get(super::CODE_DOMAIN_ROWS_METRIC),
+            Some(&110)
+        );
     }
 }

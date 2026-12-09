@@ -601,3 +601,266 @@ fn work_diagnostics_parses_joins_and_renders_all_eleven_phase3_counters() {
         "markdown:\n{md}"
     );
 }
+
+/// Verifies that `WorkDiagnosticsCollector` parses and honors explicit
+/// `evidence_status=partial` and `evidence_status=unavailable` on settled
+/// `QueryProfile` log lines (in both plain-text and JSON formats, regardless
+/// of field order or secondary profile lines sharing the same `trace_id`) and
+/// never upgrades `"partial"` or `"unavailable"` to `EvidenceStatus::Complete`.
+#[test]
+fn work_diagnostics_honors_settled_partial_and_unavailable_evidence_status() {
+    use super::work_diagnostics::{EvidenceStatus, WorkDiagnosticsCollector};
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    let trace_partial_text = "10101010101010101010101010101010".to_owned();
+    let trace_unavailable_before_zeros = "20202020202020202020202020202020".to_owned();
+    let trace_unavailable_omitted = "30303030303030303030303030303030".to_owned();
+    let trace_partial_json = "40404040404040404040404040404040".to_owned();
+    let trace_unavailable_merged = "50505050505050505050505050505050".to_owned();
+
+    collector.register_repetition(0, 0, trace_partial_text.clone());
+    collector.register_repetition(0, 1, trace_unavailable_before_zeros.clone());
+    collector.register_repetition(0, 2, trace_unavailable_omitted.clone());
+    collector.register_repetition(1, 0, trace_partial_json.clone());
+    collector.register_repetition(1, 1, trace_unavailable_merged.clone());
+
+    let log_lines = [
+        // 1. Plain-text partial with all baseline counters present: must stay Partial (never Complete).
+        format!(
+            "2026-12-09T20:15:00.001Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_partial_text} evidence_status=partial prepared_tiles_consumed=4 generic_decode_spans=1"
+        ),
+        // 2. Plain-text unavailable appearing BEFORE numeric zero counters: must stay Unavailable with None counts.
+        format!(
+            "2026-12-09T20:15:00.002Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_before_zeros} evidence_status=unavailable prepared_tiles_consumed=0 generic_decode_spans=0"
+        ),
+        // 3. Plain-text unavailable omitting numeric counters (canonical QueryProfile::drop emission).
+        format!(
+            "2026-12-09T20:15:00.003Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_omitted} evidence_status=unavailable"
+        ),
+        // 4. JSON partial with baseline counters present: must stay Partial (never Complete).
+        format!(
+            "{{\"target\":\"vala_bifrost_redux::oracle::profile\",\"fields\":{{\"message\":\"Oracle query work diagnostics\",\"trace_id\":\"{trace_partial_json}\",\"evidence_status\":\"partial\",\"prepared_tiles_consumed\":3,\"generic_decode_spans\":0}}}}"
+        ),
+        // 5. Multi-line merge for same trace_id: DEBUG profile line with zeros followed by INFO unavailable.
+        format!(
+            "2026-12-09T20:15:00.004Z DEBUG vala_bifrost_redux::oracle::profile: Oracle query profile trace_id={trace_unavailable_merged} profile=\"FusedScalarAggregateExec.prepared_tiles_consumed=0 FusedScalarAggregateExec.generic_decode_spans=0\""
+        ),
+        format!(
+            "2026-12-09T20:15:00.005Z  INFO vala_bifrost_redux::oracle::profile: Oracle query work diagnostics trace_id={trace_unavailable_merged} evidence_status=unavailable"
+        ),
+    ];
+
+    collector.ingest_log_lines(log_lines.iter().map(String::as_str));
+    let report = collector.finalize();
+    assert_eq!(report.unmatched_profile_records, 0);
+    assert_eq!(report.repetitions.len(), 5);
+
+    // 0: Partial (never Complete)
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Partial);
+    assert_eq!(
+        report.repetitions[0].counts.prepared_tiles_consumed,
+        Some(4)
+    );
+    assert_eq!(report.repetitions[0].counts.generic_decode_spans, Some(1));
+
+    // 1: Unavailable with None counts (never Complete, never Some(0))
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Unavailable);
+    assert_eq!(report.repetitions[1].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[1].counts.generic_decode_spans, None);
+
+    // 2: Unavailable with None counts
+    assert_eq!(report.repetitions[2].status, EvidenceStatus::Unavailable);
+    assert_eq!(report.repetitions[2].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[2].counts.generic_decode_spans, None);
+
+    // 3: JSON Partial (never Complete)
+    assert_eq!(report.repetitions[3].status, EvidenceStatus::Partial);
+    assert_eq!(
+        report.repetitions[3].counts.prepared_tiles_consumed,
+        Some(3)
+    );
+    assert_eq!(report.repetitions[3].counts.generic_decode_spans, Some(0));
+
+    // 4: Merged DEBUG zeros + INFO unavailable stays Unavailable with None counts
+    assert_eq!(report.repetitions[4].status, EvidenceStatus::Unavailable);
+    assert_eq!(report.repetitions[4].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[4].counts.generic_decode_spans, None);
+}
+
+/// Captures real `tracing_subscriber::fmt` output emitted with the exact
+/// `QueryProfile::drop` `tracing::info!` schema for two traced executions with
+/// distinct `trace_id`s and distinct known work counts delivered in REVERSED
+/// order (plus partial and unavailable executions), and feeds those captured
+/// lines directly into [`WorkDiagnosticsCollector::ingest_log_lines`].
+#[test]
+fn work_diagnostics_correlates_real_tracing_subscriber_output_out_of_order() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::work_diagnostics::{
+        EvidenceStatus, WorkDiagnosticsCollector, generate_trace_context,
+    };
+
+    /// Shared in-memory `MakeWriter` capturing `tracing_subscriber::fmt` lines.
+    #[derive(Clone, Default)]
+    struct SharedBufWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct GuardWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for GuardWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buf lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBufWriter {
+        type Writer = GuardWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            GuardWriter(Arc::clone(&self.0))
+        }
+    }
+
+    let emit_query_profile_events =
+        |trace_run_0: &str, trace_run_1: &str, trace_partial: &str, trace_unavailable: &str| {
+            // Emit run 1 BEFORE run 0 (reversed settlement order).
+            tracing::info!(
+                target: "vala_bifrost_redux::oracle::profile",
+                trace_id = %trace_run_1,
+                evidence_status = %"complete",
+                prepared_tiles_consumed = 7_u64,
+                generic_decode_spans = 0_u64,
+                code_domain_rows = 420_u64,
+                deferred_materializations = 12_u64,
+                full_string_fallback_rows = 0_u64,
+                fused_distinct_rider_rows = 80_u64,
+                two_pass_admitted_keys = 10_u64,
+                two_pass_eliminated_rows = 500_u64,
+                two_pass_declined = 0_u64,
+                topk_payload_rows_gathered = 5_u64,
+                unordered_limit_locked_groups = 0_u64,
+                "Oracle query work diagnostics"
+            );
+            tracing::info!(
+                target: "vala_bifrost_redux::oracle::profile",
+                trace_id = %trace_run_0,
+                evidence_status = %"complete",
+                prepared_tiles_consumed = 2_u64,
+                generic_decode_spans = 1_u64,
+                code_domain_rows = 110_u64,
+                deferred_materializations = 3_u64,
+                full_string_fallback_rows = 4_u64,
+                fused_distinct_rider_rows = 15_u64,
+                two_pass_admitted_keys = 6_u64,
+                two_pass_eliminated_rows = 40_u64,
+                two_pass_declined = 1_u64,
+                topk_payload_rows_gathered = 2_u64,
+                unordered_limit_locked_groups = 9_u64,
+                "Oracle query work diagnostics"
+            );
+            tracing::info!(
+                target: "vala_bifrost_redux::oracle::profile",
+                trace_id = %trace_partial,
+                evidence_status = %"partial",
+                prepared_tiles_consumed = 3_u64,
+                generic_decode_spans = 0_u64,
+                code_domain_rows = 0_u64,
+                deferred_materializations = 0_u64,
+                full_string_fallback_rows = 0_u64,
+                fused_distinct_rider_rows = 0_u64,
+                two_pass_admitted_keys = 0_u64,
+                two_pass_eliminated_rows = 0_u64,
+                two_pass_declined = 0_u64,
+                topk_payload_rows_gathered = 0_u64,
+                unordered_limit_locked_groups = 0_u64,
+                "Oracle query work diagnostics"
+            );
+            tracing::info!(
+                target: "vala_bifrost_redux::oracle::profile",
+                trace_id = %trace_unavailable,
+                evidence_status = %"unavailable",
+                "Oracle query work diagnostics"
+            );
+        };
+
+    let trace_run_0 = generate_trace_context().trace_id;
+    let trace_run_1 = generate_trace_context().trace_id;
+    let trace_partial = generate_trace_context().trace_id;
+    let trace_unavailable = generate_trace_context().trace_id;
+
+    let buf = SharedBufWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(buf.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        emit_query_profile_events(
+            &trace_run_0,
+            &trace_run_1,
+            &trace_partial,
+            &trace_unavailable,
+        );
+    });
+
+    let captured = String::from_utf8(buf.0.lock().expect("buf lock").clone())
+        .expect("captured tracing output is UTF-8");
+    assert!(
+        !captured.trim().is_empty(),
+        "tracing_subscriber must capture emitted QueryProfile lines"
+    );
+
+    let mut collector = WorkDiagnosticsCollector::new();
+    collector.register_repetition(0, 0, trace_run_0.clone());
+    collector.register_repetition(0, 1, trace_run_1.clone());
+    collector.register_repetition(1, 0, trace_partial.clone());
+    collector.register_repetition(1, 1, trace_unavailable.clone());
+    collector.ingest_log_lines(captured.lines());
+    let report = collector.finalize();
+
+    assert_eq!(report.unmatched_profile_records, 0, "captured:\n{captured}");
+    assert_eq!(report.repetitions.len(), 4);
+
+    // Run 0 received its own counts despite settling AFTER run 1.
+    assert_eq!(report.repetitions[0].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[0].counts.prepared_tiles_consumed,
+        Some(2)
+    );
+    assert_eq!(report.repetitions[0].counts.generic_decode_spans, Some(1));
+    assert_eq!(report.repetitions[0].counts.code_domain_rows, Some(110));
+    assert_eq!(
+        report.repetitions[0].counts.unordered_limit_locked_groups,
+        Some(9)
+    );
+
+    // Run 1 received its own counts despite settling BEFORE run 0.
+    assert_eq!(report.repetitions[1].status, EvidenceStatus::Complete);
+    assert_eq!(
+        report.repetitions[1].counts.prepared_tiles_consumed,
+        Some(7)
+    );
+    assert_eq!(report.repetitions[1].counts.generic_decode_spans, Some(0));
+    assert_eq!(report.repetitions[1].counts.code_domain_rows, Some(420));
+    assert_eq!(
+        report.repetitions[1].counts.topk_payload_rows_gathered,
+        Some(5)
+    );
+
+    // Partial remote capture stays Partial (never Complete).
+    assert_eq!(report.repetitions[2].status, EvidenceStatus::Partial);
+    assert_eq!(
+        report.repetitions[2].counts.prepared_tiles_consumed,
+        Some(3)
+    );
+
+    // Unavailable stays Unavailable with None counts (never Complete or 0).
+    assert_eq!(report.repetitions[3].status, EvidenceStatus::Unavailable);
+    assert_eq!(report.repetitions[3].counts.prepared_tiles_consumed, None);
+    assert_eq!(report.repetitions[3].counts.generic_decode_spans, None);
+}

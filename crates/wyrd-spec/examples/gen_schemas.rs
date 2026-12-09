@@ -64,7 +64,7 @@ use wyrd_spec::envelope::{Card, CardKind};
 use wyrd_spec::error::WyrdError;
 use wyrd_spec::experiment::{
     ExperimentSource, MetricHistoryQuery, MetricPoint, RunArtifact, RunArtifactsQuery, RunFile,
-    RunFilesQuery, RunQuery, RunRecord, RunSummary, RunTableOutput,
+    RunFilesQuery, RunQuery, RunRecord, RunSummary,
 };
 use wyrd_spec::gateway::{
     GatewayAccountingEntryV1, GatewayAttemptSpanFieldsV1, GatewayCallPayloadV1,
@@ -436,7 +436,6 @@ fn contracts() -> Value {
         ExperimentSource,
         RunSummary,
         RunRecord,
-        RunTableOutput,
         RunArtifact,
         MetricPoint,
         RunQuery,

@@ -3,12 +3,11 @@
 //!
 //! An Experiment Card is the versioned comparison group; a Run is one trial
 //! inside it. Clients start or resume a Run, record typed [`Metric`] and
-//! [`Parameter`] values and exact Card associations in batches, and end it
-//! with a terminal [`RunStatus`]. Reads return [`RunRecord`], [`RunSummary`],
-//! and bounded [`Page`]s, each reporting whether its history is still
-//! [`Recording::Pending`]. Every value is validated here once, so the client
-//! refuses an invalid record before queueing it and the server refuses the
-//! same record from any other surface.
+//! [`Parameter`] values, output artifacts, and exact registered Cards in
+//! batches, and end it with a terminal [`RunStatus`]. Reads return
+//! [`RunRecord`], [`RunSummary`], and bounded [`Page`]s. Every value is
+//! validated here once, so the client refuses an invalid record before
+//! queueing it and the server refuses the same record from any other surface.
 
 use std::collections::BTreeMap;
 
@@ -24,14 +23,14 @@ use crate::metadata::{LabelKey, LabelValue, Labels};
 use crate::reference::CardRef;
 use crate::vala::ids::RunId;
 
-/// Most characters a metric, parameter, or Run name, an association context,
-/// or a source commit may hold.
+/// Most characters a metric, parameter, or Run name or a source commit may
+/// hold.
 pub const MAX_NAME_CHARS: usize = 256;
 /// Most characters a Run description or source URI may hold.
 pub const MAX_TEXT_CHARS: usize = 4_096;
 /// Most metrics one recording batch may carry.
 pub const MAX_BATCH_METRICS: usize = 1_000;
-/// Most parameters, associations, or label changes one recording batch may
+/// Most parameters, cards, artifacts, or label changes one recording batch may
 /// carry.
 pub const MAX_BATCH_ITEMS: usize = 200;
 /// Page size used when a read names none.
@@ -96,19 +95,7 @@ impl RunStatus {
     }
 }
 
-/// Whether a read reflects every record its Run accepted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Recording {
-    /// The Run is still running, or accepted records are not all visible
-    /// yet; the history is usable for progress and may grow.
-    Pending,
-    /// The Run is terminal and every record it accepted is visible.
-    Complete,
-}
-
-/// Role of a Card associated with a Run.
+/// Kind of output recorded in `bifrost.experiments.artifacts`.
 #[derive(
     Debug,
     Clone,
@@ -124,29 +111,29 @@ pub enum Recording {
 )]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
-pub enum CardRole {
-    /// The Run consumed the Card.
-    Input,
-    /// The Run produced the Card.
-    Output,
+pub enum RunArtifactKind {
+    /// A file or plot stored in object storage.
+    File,
+    /// A native Bifrost analytical table reference.
+    Table,
 }
 
-impl CardRole {
-    /// Wire spelling of this role.
+impl RunArtifactKind {
+    /// Wire spelling of this artifact kind.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Input => "input",
-            Self::Output => "output",
+            Self::File => "file",
+            Self::Table => "table",
         }
     }
 
     /// Parse a stored wire spelling; `None` for any other text.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        [Self::Input, Self::Output]
+        [Self::File, Self::Table]
             .into_iter()
-            .find(|role| role.as_str() == value)
+            .find(|kind| kind.as_str() == value)
     }
 }
 
@@ -382,55 +369,93 @@ impl Metric {
     }
 }
 
-/// One exact Card to associate with a Run.
+/// One named output to record in `bifrost.experiments.artifacts`.
+///
+/// Internally tagged by `kind` (`file` or `table`), so cross-kind field
+/// combinations are unrepresentable by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct CardAssociation {
-    /// Exact associated Card.
-    pub card: CardRef,
-    /// Whether the Run consumed or produced the Card.
-    pub role: CardRole,
-    /// User-chosen purpose such as `training` or `evaluation`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    /// Run-relative logical path of a named Artifact output.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RecordArtifact {
+    /// A file or plot stored in object storage.
+    File {
+        /// Run-relative logical output path.
+        path: String,
+        /// Physical storage path of the uploaded file.
+        storage_path: String,
+    },
+    /// A native Bifrost analytical table reference.
+    Table {
+        /// Run-relative logical output name.
+        path: String,
+        /// Resolved Bifrost table identity.
+        table_uid: String,
+        /// Resolved Bifrost table name (`<namespace>.<name>`).
+        table_name: String,
+    },
 }
 
-impl CardAssociation {
-    /// Check the association against the published contract.
+impl RecordArtifact {
+    /// Run-relative logical output path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::File { path, .. } | Self::Table { path, .. } => path,
+        }
+    }
+
+    /// Artifact kind discriminator.
+    #[must_use]
+    pub const fn kind(&self) -> RunArtifactKind {
+        match self {
+            Self::File { .. } => RunArtifactKind::File,
+            Self::Table { .. } => RunArtifactKind::Table,
+        }
+    }
+
+    /// Check the artifact reference against the published contract.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the context is empty
-    /// or too long, or the path is not a relative `/`-separated path of
-    /// non-empty segments without traversal on an Artifact association.
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the path is unsafe or
+    /// any reference field is empty or too long.
     pub fn validate(&self) -> Result<(), WyrdError> {
-        if let Some(context) = &self.context {
-            bounded("association.context", context, MAX_NAME_CHARS)?;
-        }
-        if let Some(path) = &self.path {
-            if self.card.kind != CardKind::Artifact {
-                return Err(WyrdError::experiment_invalid_input(
-                    "association.path",
-                    "only an Artifact association has a logical path",
-                ));
+        validate_logical_path(self.path())?;
+        match self {
+            Self::File { storage_path, .. } => {
+                bounded("artifacts.storage_path", storage_path, MAX_TEXT_CHARS)?;
             }
-            validate_logical_path(path)?;
+            Self::Table {
+                path,
+                table_uid,
+                table_name,
+            } => {
+                validate_table_output_name(path)?;
+                bounded("artifacts.table_uid", table_uid, MAX_NAME_CHARS)?;
+                bounded("artifacts.table_name", table_name, MAX_NAME_CHARS)?;
+            }
         }
         Ok(())
     }
 }
 
-/// Check an association's purpose context such as `training`: non-empty and
-/// within the name limit.
+/// Check a native table output name: 1 to 63 ASCII letters, digits, `_` or
+/// `-`.
 ///
 /// # Errors
-/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `association.context`
-/// for any other context.
-pub fn validate_context(context: &str) -> Result<(), WyrdError> {
-    bounded("association.context", context, MAX_NAME_CHARS)
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for any other name.
+pub fn validate_table_output_name(name: &str) -> Result<(), WyrdError> {
+    let valid = (1..=63).contains(&name.len())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if valid {
+        Ok(())
+    } else {
+        Err(WyrdError::experiment_invalid_input(
+            "artifacts.path",
+            "a table output name is 1 to 63 ASCII letters, digits, '_' or '-'",
+        ))
+    }
 }
 
 /// Check a Run-relative logical output path such as `plots/roc.png`: at most
@@ -438,17 +463,17 @@ pub fn validate_context(context: &str) -> Result<(), WyrdError> {
 /// backslash, so it never names a location outside the Run's outputs.
 ///
 /// # Errors
-/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `association.path` for
+/// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` naming `artifacts.path` for
 /// any other path.
 pub fn validate_logical_path(path: &str) -> Result<(), WyrdError> {
-    bounded("association.path", path, MAX_TEXT_CHARS)?;
+    bounded("artifacts.path", path, MAX_TEXT_CHARS)?;
     if path.contains('\\')
         || path
             .split('/')
             .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
         return Err(WyrdError::experiment_invalid_input(
-            "association.path",
+            "artifacts.path",
             "a logical path is relative, uses /, and has no empty or traversal segment",
         ));
     }
@@ -488,107 +513,33 @@ pub struct HardwareRecording {
     pub limitations: Vec<HardwareLimitation>,
 }
 
-/// What one hardware measurement describes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum HardwareScope {
-    /// The producing host as a whole.
-    Host,
-    /// The producing process.
-    Process,
-    /// One CPU core, named by `resource_key`.
-    Core,
-    /// One network interface, named by `resource_key`.
-    Interface,
-}
-
-impl HardwareScope {
-    /// The scope's wire name.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Host => "host",
-            Self::Process => "process",
-            Self::Core => "core",
-            Self::Interface => "interface",
-        }
-    }
-}
-
 /// One hardware sample of a Run's producer, kept apart from user metrics.
 ///
-/// A series is the producer, name, scope, resource and unit, so samples of
-/// different hosts, cores or interfaces never merge. `sample_interval_ms`
-/// is the elapsed interval an interval measurement such as received bytes
-/// covers.
+/// Measurement names retain their host, core, interface, or process meaning.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct HardwareMeasurement {
-    /// Producer that took the sample.
-    pub producer_id: String,
     /// Measurement name.
     pub name: String,
     /// Finite measured value.
     pub value: f64,
     /// When the producer observed the sample.
     pub observed_at: DateTime<Utc>,
-    /// Unit of `value`, such as `percent` or `bytes`.
-    pub unit: String,
-    /// What the sample describes.
-    pub scope: HardwareScope,
-    /// Core or interface the sample describes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource_key: Option<String>,
-    /// Positive elapsed interval the sample covers, in milliseconds.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sample_interval_ms: Option<i64>,
 }
 
 impl HardwareMeasurement {
     /// Check the sample against the published contract.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when a name is empty or
-    /// too long, the value is not finite, a core or interface sample names
-    /// no resource, or the interval is not positive.
+    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` when the name is empty or
+    /// too long or the value is not finite.
     pub fn validate(&self) -> Result<(), WyrdError> {
-        bounded(
-            "hardware_measurements.producer_id",
-            &self.producer_id,
-            MAX_NAME_CHARS,
-        )?;
         bounded("hardware_measurements.name", &self.name, MAX_NAME_CHARS)?;
-        bounded("hardware_measurements.unit", &self.unit, MAX_NAME_CHARS)?;
-        if let Some(resource) = &self.resource_key {
-            bounded(
-                "hardware_measurements.resource_key",
-                resource,
-                MAX_NAME_CHARS,
-            )?;
-        }
         if !self.value.is_finite() {
             return Err(WyrdError::experiment_invalid_input(
                 "hardware_measurements.value",
                 "a hardware value must be finite",
-            ));
-        }
-        if matches!(self.scope, HardwareScope::Core | HardwareScope::Interface)
-            && self.resource_key.is_none()
-        {
-            return Err(WyrdError::experiment_invalid_input(
-                "hardware_measurements.resource_key",
-                "a core or interface sample names its resource",
-            ));
-        }
-        if self
-            .sample_interval_ms
-            .is_some_and(|interval| interval <= 0)
-        {
-            return Err(WyrdError::experiment_invalid_input(
-                "hardware_measurements.sample_interval_ms",
-                "a sample interval is positive",
             ));
         }
         Ok(())
@@ -733,19 +684,18 @@ pub struct RecordRunRequest {
     #[schemars(with = "Option<String>")]
     #[cfg_attr(feature = "server", schema(value_type = Option<String>))]
     pub description: DescriptionChange,
-    /// Exact Cards to associate with the Run.
+    /// Exact registered Cards to link to the Run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub associations: Vec<CardAssociation>,
+    pub cards: Vec<CardRef>,
+    /// File/plot or native table references to record for the Run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<RecordArtifact>,
     /// New hardware recording state, when the producer's changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<HardwareRecording>,
     /// Hardware samples of the producer, in observation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hardware_measurements: Vec<HardwareMeasurement>,
-    /// Native table outputs this batch binds, each with the rows Bifrost
-    /// acknowledged for it since the last report.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub table_outputs: Vec<TableOutputRows>,
 }
 
 /// Columns every native table output row carries to identify its Run;
@@ -758,66 +708,6 @@ pub const TABLE_OUTPUT_IDENTITY_COLUMNS: [&str; 4] = [
     "run_sequence",
 ];
 
-/// One native table output of a Run and the rows Bifrost acknowledged for
-/// it in one delivery.
-///
-/// Reporting an output binds its logical name to its resolved table for
-/// the Run; the reported rows add to the output's accepted total, which the
-/// Run's terminal revision retains. Zero rows binds without adding any.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct TableOutputRows {
-    /// Logical output name.
-    pub name: String,
-    /// Resolved Bifrost table identity.
-    pub table_uid: String,
-    /// Resolved Bifrost table name, `<namespace>.<name>`.
-    pub table_name: String,
-    /// Rows Bifrost acknowledged since the last report; nonnegative.
-    pub rows: i64,
-}
-
-impl TableOutputRows {
-    /// Check a logical output name: 1 to 63 ASCII letters, digits, `_` or
-    /// `-`.
-    ///
-    /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for any other name.
-    pub fn validate_name(name: &str) -> Result<(), WyrdError> {
-        let valid = (1..=63).contains(&name.len())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-        if valid {
-            Ok(())
-        } else {
-            Err(WyrdError::experiment_invalid_input(
-                "table_outputs.name",
-                "an output name is 1 to 63 ASCII letters, digits, '_' or '-'",
-            ))
-        }
-    }
-
-    /// Check the report against the published contract.
-    ///
-    /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid name, an
-    /// empty table identity, or negative rows.
-    pub fn validate(&self) -> Result<(), WyrdError> {
-        Self::validate_name(&self.name)?;
-        bounded("table_outputs.table_uid", &self.table_uid, MAX_NAME_CHARS)?;
-        bounded("table_outputs.table_name", &self.table_name, MAX_NAME_CHARS)?;
-        if self.rows < 0 {
-            return Err(WyrdError::experiment_invalid_input(
-                "table_outputs.rows",
-                "acknowledged rows are nonnegative",
-            ));
-        }
-        Ok(())
-    }
-}
-
 impl RecordRunRequest {
     /// An empty batch under `idempotency_key`.
     #[must_use]
@@ -828,10 +718,10 @@ impl RecordRunRequest {
             parameters: Vec::new(),
             labels: BTreeMap::new(),
             description: DescriptionChange::Keep,
-            associations: Vec::new(),
+            cards: Vec::new(),
+            artifacts: Vec::new(),
             hardware: None,
             hardware_measurements: Vec::new(),
-            table_outputs: Vec::new(),
         }
     }
 
@@ -842,10 +732,10 @@ impl RecordRunRequest {
             && self.parameters.is_empty()
             && self.labels.is_empty()
             && self.description.is_keep()
-            && self.associations.is_empty()
+            && self.cards.is_empty()
+            && self.artifacts.is_empty()
             && self.hardware.is_none()
             && self.hardware_measurements.is_empty()
-            && self.table_outputs.is_empty()
     }
 
     /// Check every record of the batch against the published contract.
@@ -865,9 +755,9 @@ impl RecordRunRequest {
                 MAX_BATCH_METRICS,
             ),
             ("parameters", self.parameters.len(), MAX_BATCH_ITEMS),
-            ("associations", self.associations.len(), MAX_BATCH_ITEMS),
+            ("cards", self.cards.len(), MAX_BATCH_ITEMS),
+            ("artifacts", self.artifacts.len(), MAX_BATCH_ITEMS),
             ("labels", self.labels.len(), MAX_BATCH_ITEMS),
-            ("table_outputs", self.table_outputs.len(), MAX_BATCH_ITEMS),
         ] {
             if len > max {
                 return Err(WyrdError::experiment_invalid_input(
@@ -899,21 +789,11 @@ impl RecordRunRequest {
         }
         user_labels(&self.labels)?;
         self.description.validate()?;
-        for association in &self.associations {
-            association.validate()?;
+        for artifact in &self.artifacts {
+            artifact.validate()?;
         }
         for measurement in &self.hardware_measurements {
             measurement.validate()?;
-        }
-        let mut outputs = std::collections::BTreeSet::new();
-        for output in &self.table_outputs {
-            output.validate()?;
-            if !outputs.insert(output.name.as_str()) {
-                return Err(WyrdError::experiment_invalid_input(
-                    "table_outputs.name",
-                    format!("output {} appears twice", output.name),
-                ));
-            }
         }
         for limitation in self.hardware.iter().flat_map(|state| &state.limitations) {
             bounded(
@@ -992,49 +872,82 @@ pub struct MetricPoint {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// One exact Card associated with a Run, deduplicated by its three fields.
+/// One exact registered Card linked to a Run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct RunCardAssociation {
-    /// Exact associated Card.
+    /// Exact registered Card.
     pub card: CardRef,
-    /// Whether the Run consumed or produced the Card.
-    pub role: CardRole,
-    /// User-chosen purpose of the association.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "crate::schema::skipped_option::<String>")]
-    pub context: Option<String>,
 }
 
-/// One native table output a Run has bound: its logical name and the
-/// resolved Bifrost table its rows are appended to.
+/// One named output of a Run: a stored file reference or a native Bifrost
+/// table reference.
+///
+/// Internally tagged by `kind` (`file` or `table`), so cross-kind field
+/// combinations are unrepresentable by construction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct RunTableOutput {
-    /// Logical output name.
-    pub name: String,
-    /// Resolved Bifrost table identity.
-    pub table_uid: String,
-    /// Resolved Bifrost table name.
-    pub table_name: String,
-    /// Rows the Run's accepted writes appended; known once the Run ended.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "crate::schema::skipped_option::<i64>")]
-    pub expected_rows: Option<i64>,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunArtifact {
+    /// A file or plot stored in object storage.
+    File {
+        /// Run-relative logical path.
+        path: String,
+        /// Physical storage path in `bifrost.storage.objects`.
+        storage_path: String,
+        /// When the server recorded the artifact reference.
+        recorded_at: DateTime<Utc>,
+        /// Whether this is the path's current selection.
+        current: bool,
+    },
+    /// A native Bifrost analytical table reference.
+    Table {
+        /// Run-relative logical path.
+        path: String,
+        /// Resolved Bifrost table identity.
+        table_uid: String,
+        /// Resolved Bifrost table name (`<namespace>.<name>`).
+        table_name: String,
+        /// When the server recorded the artifact reference.
+        recorded_at: DateTime<Utc>,
+        /// Whether this is the path's current selection.
+        current: bool,
+    },
 }
 
-/// One named Artifact output of a Run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
-pub struct RunArtifact {
-    /// Run-relative logical path.
-    pub path: String,
-    /// Exact Artifact Card holding the output.
-    pub card: CardRef,
-    /// When the server recorded the association.
-    pub recorded_at: DateTime<Utc>,
+impl RunArtifact {
+    /// Run-relative logical output path.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::File { path, .. } | Self::Table { path, .. } => path,
+        }
+    }
+
+    /// Artifact kind discriminator.
+    #[must_use]
+    pub const fn kind(&self) -> RunArtifactKind {
+        match self {
+            Self::File { .. } => RunArtifactKind::File,
+            Self::Table { .. } => RunArtifactKind::Table,
+        }
+    }
+
+    /// When the server recorded the artifact reference.
+    #[must_use]
+    pub const fn recorded_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::File { recorded_at, .. } | Self::Table { recorded_at, .. } => *recorded_at,
+        }
+    }
+
     /// Whether this is the path's current selection.
-    pub current: bool,
+    #[must_use]
+    pub const fn current(&self) -> bool {
+        match self {
+            Self::File { current, .. } | Self::Table { current, .. } => *current,
+        }
+    }
 }
 
 /// One stored file of a Run's current Artifact outputs, as the completed
@@ -1108,29 +1021,23 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "crate::schema::skipped_option::<ExperimentSource>")]
     pub source: Option<ExperimentSource>,
-    /// Whether every accepted record of the Run is visible.
-    pub recording: Recording,
 }
 
-/// One Run in full: its summary, associated Cards, hardware state and table
-/// outputs.
+/// One Run in full: its summary, registered Cards, and hardware state.
 ///
-/// Metric history and output files are read as separate bounded pages.
+/// Metric history and output artifacts are read as separate bounded pages.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 pub struct RunRecord {
     /// The Run's summary fields.
     #[serde(flatten)]
     pub summary: RunSummary,
-    /// Exact Cards associated with the Run.
+    /// Exact registered Cards linked to the Run.
     #[serde(default)]
     pub cards: Vec<RunCardAssociation>,
     /// Recorded hardware state.
     #[serde(default)]
     pub hardware: HardwareRecording,
-    /// Native table outputs the Run bound.
-    #[serde(default)]
-    pub table_outputs: Vec<RunTableOutput>,
 }
 
 /// One bounded page of a tracking read.
@@ -1142,9 +1049,6 @@ pub struct Page<T> {
     /// Continuation of the same read; absent on the last page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
-    /// Whether the selected history is complete, independent of whether
-    /// another page exists.
-    pub recording: Recording,
 }
 
 /// Paging of a tracking read.
@@ -1229,19 +1133,13 @@ pub struct MetricPredicate {
     pub value: f64,
 }
 
-/// A filter on a Run's associated Cards.
+/// A filter on a Run's registered Cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "server", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CardFilter {
-    /// Exact associated Model or Data Card.
+    /// Exact registered Model or Data Card.
     pub card: CardRef,
-    /// Role the association must have.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub role: Option<CardRole>,
-    /// Context the association must have.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
 }
 
 /// A filter on a Run's producing source.
@@ -1345,9 +1243,6 @@ pub struct RunQuery {
     /// Metric observation those reads precede, exclusive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_observed_before: Option<DateTime<Utc>>,
-    /// Whether Runs whose recording is still pending are included.
-    #[serde(default = "include_pending")]
-    pub include_pending: bool,
     /// Order; latest ended first when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<RunSort>,
@@ -1360,7 +1255,7 @@ pub struct RunQuery {
 }
 
 impl Default for RunQuery {
-    /// Every readable Run, pending recording included, latest ended first.
+    /// Every readable Run, latest ended first.
     fn default() -> Self {
         Self {
             experiment: None,
@@ -1378,7 +1273,6 @@ impl Default for RunQuery {
             ended_before: None,
             metric_observed_from: None,
             metric_observed_before: None,
-            include_pending: true,
             sort: None,
             cursor: None,
             limit: None,
@@ -1568,11 +1462,6 @@ fn ordered(
     }
 }
 
-/// Serde default of [`RunQuery::include_pending`].
-const fn include_pending() -> bool {
-    true
-}
-
 /// Refuse `value` for `field` when it is empty or longer than `max`
 /// characters.
 fn bounded(field: &str, value: &str, max: usize) -> Result<(), WyrdError> {
@@ -1622,54 +1511,70 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        CardAssociation, CardRole, Comparison, DescriptionChange, EndRunRequest, ExperimentSource,
-        HardwareMeasurement, HardwareScope, Metric, Parameter, RecordRunRequest, RunQuery,
-        RunStatus, TableOutputRows,
+        Comparison, DescriptionChange, EndRunRequest, ExperimentSource, HardwareMeasurement,
+        Metric, Parameter, RecordArtifact, RecordRunRequest, RunQuery, RunStatus,
     };
     use crate::card::common::ParameterValue;
-    use crate::reference::CardRef;
 
     /// The stable code every refused tracking value carries.
     const INVALID: &str = "WYRD_EXPERIMENT_422_INVALID_INPUT";
 
-    /// An exact reference of `kind`.
-    fn card(kind: &str) -> CardRef {
-        format!("{kind}/churn@1.0.0")
-            .parse()
-            .expect("a canonical reference parses")
-    }
-
-    /// A table output report names a valid output once, with nonnegative
-    /// rows; anything else is refused before it binds.
+    /// Artifact references validate exact kind fields: `file` sets
+    /// `storage_path` only, `table` sets `table_uid` and `table_name` only,
+    /// and wire decoding rejects cross-kind or missing fields.
     ///
     /// # Panics
-    /// Panics when a valid report is refused or an invalid one accepted.
+    /// Panics when a valid artifact is refused or an invalid one accepted.
     #[test]
-    fn table_output_reports_validate_names_and_rows() {
-        let output = |name: &str, rows: i64| TableOutputRows {
-            name: name.to_owned(),
+    fn artifact_references_validate_exact_kind_fields() {
+        let file = RecordArtifact::File {
+            path: "plots/roc.png".to_owned(),
+            storage_path: "tenants/t/cards/c/files/roc.png".to_owned(),
+        };
+        let table = RecordArtifact::Table {
+            path: "predictions".to_owned(),
             table_uid: "0123".to_owned(),
             table_name: "bifrost.datasets.scores".to_owned(),
-            rows,
         };
-        let batch = |outputs: Vec<TableOutputRows>| RecordRunRequest {
-            table_outputs: outputs,
+        let batch = |artifacts: Vec<RecordArtifact>| RecordRunRequest {
+            artifacts,
             ..RecordRunRequest::new(Uuid::now_v7())
         };
-        let valid = batch(vec![output("predictions", 0), output("eval-set_2", 3)]);
+        let valid = batch(vec![file, table]);
         assert!(valid.validate().is_ok());
         assert!(!valid.is_empty());
+        for bad_wire in [
+            serde_json::json!({"path": "plots/roc.png", "kind": "file"}),
+            serde_json::json!({"path": "plots/roc.png", "kind": "file", "storage_path": "a", "table_uid": "0123"}),
+            serde_json::json!({"path": "predictions", "kind": "table", "storage_path": "a", "table_uid": "0123", "table_name": "bifrost.datasets.scores"}),
+            serde_json::json!({"path": "predictions", "kind": "table", "table_name": "bifrost.datasets.scores"}),
+            serde_json::json!({"path": "predictions", "kind": "table", "table_uid": "0123"}),
+        ] {
+            assert!(
+                serde_json::from_value::<RecordArtifact>(bad_wire).is_err(),
+                "cross-kind or incomplete artifact wire payload is refused at decode"
+            );
+        }
         for refused in [
-            batch(vec![output("", 1)]),
-            batch(vec![output("has space", 1)]),
-            batch(vec![output(&"a".repeat(64), 1)]),
-            batch(vec![output("predictions", -1)]),
-            batch(vec![output("predictions", 1), output("predictions", 2)]),
+            batch(vec![RecordArtifact::File {
+                path: "plots/roc.png".to_owned(),
+                storage_path: String::new(),
+            }]),
+            batch(vec![RecordArtifact::Table {
+                path: "has space".to_owned(),
+                table_uid: "0123".to_owned(),
+                table_name: "bifrost.datasets.scores".to_owned(),
+            }]),
+            batch(vec![RecordArtifact::Table {
+                path: "a".repeat(64),
+                table_uid: "0123".to_owned(),
+                table_name: "bifrost.datasets.scores".to_owned(),
+            }]),
         ] {
             assert_eq!(
                 refused
                     .validate()
-                    .expect_err("an invalid report is refused")
+                    .expect_err("an invalid artifact is refused")
                     .code(),
                 INVALID
             );
@@ -1703,14 +1608,9 @@ mod tests {
             );
         }
         let sample = HardwareMeasurement {
-            producer_id: "host-a".to_owned(),
-            name: "cpu_percent_per_core".to_owned(),
+            name: "cpu.cpu_percent_per_core.0".to_owned(),
             value: 12.5,
             observed_at: Utc::now(),
-            unit: "percent".to_owned(),
-            scope: HardwareScope::Core,
-            resource_key: Some("0".to_owned()),
-            sample_interval_ms: Some(1_000),
         };
         assert!(sample.validate().is_ok());
         for refused in [
@@ -1719,15 +1619,7 @@ mod tests {
                 ..sample.clone()
             },
             HardwareMeasurement {
-                resource_key: None,
-                ..sample.clone()
-            },
-            HardwareMeasurement {
-                sample_interval_ms: Some(0),
-                ..sample.clone()
-            },
-            HardwareMeasurement {
-                producer_id: String::new(),
+                name: String::new(),
                 ..sample.clone()
             },
         ] {
@@ -1838,14 +1730,12 @@ mod tests {
             INVALID
         );
         for path in ["/abs", "a//b", "../up", "a/./b"] {
-            let association = CardAssociation {
-                card: card("Artifact"),
-                role: CardRole::Output,
-                context: None,
-                path: Some(path.to_owned()),
+            let artifact = RecordArtifact::File {
+                path: path.to_owned(),
+                storage_path: "tenants/t/cards/c/files/a".to_owned(),
             };
             assert_eq!(
-                association
+                artifact
                     .validate()
                     .expect_err("an unsafe path is refused")
                     .code(),
@@ -1868,10 +1758,10 @@ mod tests {
             query.validate().expect_err("the page is bounded").code(),
             INVALID
         );
+        assert!(serde_json::from_str::<RunQuery>("{}").is_ok());
         assert!(
-            serde_json::from_str::<RunQuery>("{}")
-                .expect("an empty query decodes")
-                .include_pending
+            serde_json::from_str::<RunQuery>(r#"{"include_pending":false}"#).is_err(),
+            "include_pending is removed"
         );
         assert!(Comparison::Ne.holds(1.0, 2.0) && !Comparison::Lt.holds(2.0, 1.0));
     }

@@ -126,11 +126,10 @@ pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
             GET_RUN,
             "Read an Experiment Run",
             "Read one Run: its exact Experiment, status, labels, parameters, the latest point \
-             of each metric series, producing source and associated Cards. recording is \
-             complete only once a finished Run's whole history is readable; pending means \
-             values may still arrive, so poll again. A Run becomes readable shortly after its \
-             start is accepted; until then the read answers 404 run not found, so retry. \
-             Reading never starts or resumes a Run. Requires cards:read.",
+             of each metric series, producing source, registered Cards and hardware state. \
+             A Run becomes readable shortly after its start is accepted; until then the read \
+             answers 404 run not found, so retry. Reading never starts or resumes a Run. \
+             Requires cards:read.",
             true,
         ),
         tool::<RunQuery, Page<RunSummary>>(
@@ -138,13 +137,12 @@ pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
             "Search Experiment Runs",
             "Find Runs where every given filter holds: experiment (a name or exact reference), \
              statuses, labels and parameters by equality, metrics by comparison (eq, ne, lt, \
-             le, gt, ge) of each series' latest value, associated cards with optional role and context, source repository and \
+             le, gt, ge) of each series' latest value, registered cards, source repository and \
              commit, and parent_run_id. A Run without a metric satisfies no comparison on it. \
              The latest finished Run comes first unless sort orders by started_at, ended_at \
              or a metric with a direction; missing values sort last. For the latest finished \
-             result pass statuses [finished] and include_pending false. Pass next_cursor back \
-             as cursor with the same query to continue; limit defaults to 50, at most 200. \
-             Requires cards:read.",
+             result pass statuses [finished]. Pass next_cursor back as cursor with the same \
+             query to continue; limit defaults to 50, at most 200. Requires cards:read.",
             true,
         ),
         tool::<MetricHistoryArgs, Page<MetricPoint>>(
@@ -159,10 +157,11 @@ pub(crate) fn descriptors_unscoped() -> Vec<Tool> {
         tool::<ForRun<RunArtifactsQuery>, Page<RunArtifact>>(
             LIST_ARTIFACTS,
             "List a Run's outputs",
-            "Page the Cards a Run recorded as outputs under logical paths, the current \
-             selection of each path first; path narrows to a prefix and history also lists \
-             earlier selections. Each item names the exact Card to read with cards.get; no \
-             bytes are returned. Requires cards:read.",
+            "Page the file/plot and native table output references a Run recorded under \
+             logical paths, the current selection of each path first; path narrows to a \
+             prefix and history also lists earlier selections. File items carry storage_path; \
+             table items carry table_uid and table_name. No bytes are returned. Requires \
+             cards:read.",
             true,
         ),
     ]
@@ -200,12 +199,11 @@ pub(super) fn write_descriptors() -> Vec<Tool> {
             "Record on a running Run",
             "Record one batch on a running Run: metrics (each with its observation timestamp), \
              hardware_measurements, parameters (each value typed, as {type: int, value: 8}), \
-             labels, a description change and Card associations, accepted as a whole or not at \
-             all. A parameter keeps its first value (409 parameter conflict otherwise). \
-             idempotency_key is a UUID \
-             you choose per batch: repeating the same batch records nothing twice, and the \
-             same key with other content is refused (409 request conflict). Accepted records \
-             are durable and become readable shortly after. Requires cards:write.",
+             labels, a description change, registered Cards and output artifact references, \
+             accepted as a whole or not at all. idempotency_key is a UUID you choose per \
+             batch: repeating the same batch records nothing twice, and the same key with \
+             other content is refused (409 request conflict). Accepted records are durable \
+             and become readable shortly after. Requires cards:write.",
             false,
         ),
         tool::<ForRun<EndRunRequest>, RunSummary>(

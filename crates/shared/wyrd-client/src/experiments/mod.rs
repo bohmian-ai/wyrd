@@ -8,19 +8,20 @@
 //! the server holds it: delivery failures surface on a later logging call and
 //! on `end`, and a full queue refuses the record instead of dropping it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Formatter, Result as FmtResult};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::cards::CardSelector;
 use arrow::array::{Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::ipc::reader::StreamReader;
 use arrow::record_batch::RecordBatch;
 use chrono::Utc;
 use reqwest::Method;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -30,20 +31,20 @@ use uuid::Uuid;
 pub use wyrd_spec::card::common::ParameterValue;
 use wyrd_spec::error::WyrdError;
 pub use wyrd_spec::experiment::{
-    CardAssociation, CardFilter, CardRole, Comparison, ExperimentSelector, ExperimentSource,
-    HardwareLimitation, HardwareMeasurement, HardwareRecording, HardwareScope, Metric,
-    MetricHistoryOrder, MetricHistoryQuery, MetricPoint, MetricPredicate, Page, Parameter,
-    Recording, RunArtifact, RunArtifactsQuery, RunCardAssociation, RunQuery, RunRecord, RunSort,
-    RunStatus, RunSummary, RunTableOutput, SortDirection, SourceFilter,
+    CardFilter, Comparison, ExperimentSelector, ExperimentSource, HardwareLimitation,
+    HardwareMeasurement, HardwareRecording, Metric, MetricHistoryOrder, MetricHistoryQuery,
+    MetricPoint, MetricPredicate, Page, Parameter, RecordArtifact, RunArtifact, RunArtifactKind,
+    RunArtifactsQuery, RunCardAssociation, RunFile, RunFilesQuery, RunQuery, RunRecord, RunSort,
+    RunStatus, RunSummary, SortDirection, SourceFilter,
 };
 use wyrd_spec::experiment::{
     DescriptionChange, MAX_BATCH_ITEMS, MAX_BATCH_METRICS, TABLE_OUTPUT_IDENTITY_COLUMNS,
-    TableOutputRows,
+    validate_table_output_name,
 };
 pub use wyrd_spec::experiment::{
     EndRunRequest, RecordRunRequest, RecordRunResponse, StartRunRequest,
 };
-use wyrd_spec::ids::CardName;
+use wyrd_spec::ids::{CardName, CardUid};
 use wyrd_spec::metadata::{LabelKey, LabelValue, Labels};
 use wyrd_spec::reference::CardRef;
 use wyrd_spec::vala::api::PhysicalLayoutWire;
@@ -60,6 +61,18 @@ pub use crate::storage::DownloadOutcome;
 
 use crate::bifrost::{Bifrost, BifrostOptions, TableConfig};
 use crate::client::WyrdClient;
+
+/// Resolved Bifrost table reference returned by [`ExperimentRun::log_table`],
+/// [`ExperimentRun::log_table_ipc`], and [`ExperimentRun::log_table_batches`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTableOutput {
+    /// Logical output name within the Run.
+    pub name: String,
+    /// Resolved Bifrost table identity.
+    pub table_uid: String,
+    /// Resolved Bifrost table name (`<namespace>.<name>`).
+    pub table_name: String,
+}
 
 /// Collection path of the tracking Run resource.
 const RUNS: &str = "/v1/experiments/runs";
@@ -144,7 +157,7 @@ impl Experiments {
     pub async fn start_run(&self, start: StartRun) -> Result<ExperimentRun, WyrdError> {
         let summary = self.start(&start.request).await?;
         let hardware = start.record_hardware.then(HardwareRecording::default);
-        Ok(self.recording(&summary, false, hardware))
+        Ok(self.recording(&summary, ResumeState::default(), hardware))
     }
 
     /// Send one start request and return the started Run, without opening a
@@ -233,25 +246,142 @@ impl Experiments {
     /// handle samples its own producer and keeps every limitation the Run
     /// already recorded; without it, nothing the Run recorded about hardware
     /// changes. Records an earlier handle accepted locally but never delivered
-    /// are not recovered. The table outputs the Run already bound are read back
-    /// on the handle's first unbound output, so an append continues the bound
-    /// table without restating its schema or layout.
+    /// are not recovered.
+    ///
+    /// Before returning, the handle seeds its local parameter cache, uploaded
+    /// file reference cache, and bound native table outputs from existing Run
+    /// reads (`get_run`, `list_artifacts`, and `list_files`). Read failures are
+    /// returned explicitly; the accepted read-visibility gap remains.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
-    /// unreadable Run and `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one.
+    /// unreadable Run, `WYRD_EXPERIMENT_409_RUN_CLOSED` for a terminal one,
+    /// and any error returned by the Run readback queries.
     pub async fn resume_run(
         &self,
         run_id: &RunId,
         options: ResumeRun,
     ) -> Result<ExperimentRun, WyrdError> {
         let resumed = self.resume(run_id).await?;
-        let hardware = if options.record_hardware {
-            Some(self.get_run(run_id).await?.hardware)
+        let record = self.get_run(run_id).await?;
+        let hardware = options.record_hardware.then_some(record.hardware);
+
+        let mut parameters = HashMap::new();
+        for (name, value) in &resumed.parameters {
+            parameters.insert(name.clone(), value.clone());
+        }
+        for (name, value) in record.summary.parameters {
+            parameters.insert(name, value);
+        }
+
+        let (file_storage_paths, bound_tables) = self.current_artifact_state(run_id).await?;
+        let uploaded = if file_storage_paths.is_empty() {
+            HashMap::new()
         } else {
-            None
+            self.restore_uploaded_files(run_id, &file_storage_paths)
+                .await?
         };
-        Ok(self.recording(&resumed, true, hardware))
+
+        Ok(self.recording(
+            &resumed,
+            ResumeState {
+                parameters,
+                uploaded,
+                bound_tables,
+            },
+            hardware,
+        ))
+    }
+
+    /// Read all current `list_artifacts` entries for `run_id`, splitting file
+    /// storage paths and bound native table outputs.
+    async fn current_artifact_state(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(HashMap<String, String>, BTreeMap<String, RunTableOutput>), WyrdError> {
+        let mut file_storage_paths = HashMap::new();
+        let mut bound_tables = BTreeMap::new();
+        let mut query = RunArtifactsQuery {
+            path: String::new(),
+            history: false,
+            cursor: None,
+            limit: Some(200),
+        };
+        loop {
+            let page = self.list_artifacts(run_id, &query).await?;
+            for item in page.items {
+                match item {
+                    RunArtifact::File {
+                        path,
+                        storage_path,
+                        current: true,
+                        ..
+                    } => {
+                        file_storage_paths.insert(path, storage_path);
+                    }
+                    RunArtifact::Table {
+                        path,
+                        table_uid,
+                        table_name,
+                        current: true,
+                        ..
+                    } => {
+                        bound_tables.insert(
+                            path.clone(),
+                            RunTableOutput {
+                                name: path,
+                                table_uid,
+                                table_name,
+                            },
+                        );
+                    }
+                    RunArtifact::File { current: false, .. }
+                    | RunArtifact::Table { current: false, .. } => {}
+                }
+            }
+            match page.next_cursor {
+                Some(cursor) => query.cursor = Some(cursor),
+                None => break,
+            }
+        }
+        Ok((file_storage_paths, bound_tables))
+    }
+
+    /// Read current stored files for `run_id` and match them with
+    /// `file_storage_paths` to seed the handle's upload cache on resume.
+    async fn restore_uploaded_files(
+        &self,
+        run_id: &RunId,
+        file_storage_paths: &HashMap<String, String>,
+    ) -> Result<HashMap<String, UploadedArtifact>, WyrdError> {
+        let mut uploaded = HashMap::new();
+        let mut query = RunFilesQuery {
+            limit: Some(200),
+            ..RunFilesQuery::default()
+        };
+        loop {
+            let page = self.list_files(run_id, &query).await?;
+            for file in page.items {
+                if let Some(storage_path) = file_storage_paths
+                    .get(&file.path)
+                    .or_else(|| file_storage_paths.get(&file.output_path))
+                {
+                    uploaded.insert(
+                        file.path,
+                        UploadedArtifact {
+                            sha256: file.sha256,
+                            card: file.artifact,
+                            storage_path: storage_path.clone(),
+                        },
+                    );
+                }
+            }
+            match page.next_cursor {
+                Some(cursor) => query.cursor = Some(cursor),
+                None => break,
+            }
+        }
+        Ok(uploaded)
     }
 
     /// Read one Run in full. A started Run becomes readable shortly after
@@ -306,6 +436,21 @@ impl Experiments {
             .await
     }
 
+    /// Read one page of the stored files of a Run's current file outputs.
+    ///
+    /// # Errors
+    /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
+    /// unreadable Run and `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid
+    /// cursor or page size.
+    pub async fn list_files(
+        &self,
+        run_id: &RunId,
+        query: &RunFilesQuery,
+    ) -> Result<Page<RunFile>, WyrdError> {
+        self.get(&with_query(&run_path(run_id, "/files"), query))
+            .await
+    }
+
     /// Download and verify the Artifact a Run recorded at the logical `path`
     /// into the directory `destination`: the path's current selection, or
     /// with `artifact`, that exact earlier or current snapshot of it. A file
@@ -316,8 +461,9 @@ impl Experiments {
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_404_RUN_NOT_FOUND` for an unknown or
     /// unreadable Run, `WYRD_EXPERIMENT_422_INVALID_INPUT` for a path the
-    /// Run has no output at or an `artifact` it never recorded there, and
-    /// the Cards download's authorization, transfer and integrity errors.
+    /// Run has no file output at, a native table output, or an `artifact` it
+    /// never recorded there, and the Cards download's authorization, transfer
+    /// and integrity errors.
     pub async fn download_artifact(
         &self,
         run_id: &RunId,
@@ -325,56 +471,78 @@ impl Experiments {
         destination: impl AsRef<std::path::Path>,
         artifact: Option<&CardRef>,
     ) -> Result<DownloadOutcome, WyrdError> {
-        let selected = self.recorded_artifact(run_id, path, artifact).await?;
-        let uid = selected
-            .card
-            .uid
-            .ok_or_else(|| WyrdError::internal("a recorded Artifact carries its UID"))?;
-        crate::cards::Cards::connect_with(&self.client)
-            .await?
+        let cards = crate::cards::Cards::connect_with(&self.client).await?;
+        let wanted_uid = match artifact {
+            None => None,
+            Some(wanted) => match &wanted.uid {
+                Some(uid) => Some(uid.clone()),
+                None => Some(
+                    cards
+                        .get(CardSelector::exact(wanted.clone()))
+                        .await?
+                        .metadata
+                        .uid
+                        .ok_or_else(|| WyrdError::internal("resolved Artifact Card has no UID"))?,
+                ),
+            },
+        };
+        let uid = self
+            .recorded_artifact_uid(run_id, path, artifact, wanted_uid.as_ref())
+            .await?;
+        cards
             .download_card_artifacts(&uid, destination.as_ref())
             .await
     }
 
-    /// The association a Run recorded at exactly `path`: its current one, or
-    /// the one of `artifact`, whose UID, when given, must match too.
+    /// The owning Artifact Card UID a Run recorded at `path` (single file or
+    /// directory prefix): its current one, or the one matching `wanted_uid`.
     ///
     /// # Errors
     /// As [`Self::download_artifact`], for the selection.
-    async fn recorded_artifact(
+    async fn recorded_artifact_uid(
         &self,
         run_id: &RunId,
         path: &str,
         artifact: Option<&CardRef>,
-    ) -> Result<RunArtifact, WyrdError> {
+        wanted_uid: Option<&CardUid>,
+    ) -> Result<CardUid, WyrdError> {
         let mut query = RunArtifactsQuery {
             path: path.to_owned(),
             history: artifact.is_some(),
             cursor: None,
             limit: Some(200),
         };
+        let dir_prefix = format!("{path}/");
         let mut found_path = false;
+        let mut found_table = false;
         loop {
             let page = self.list_artifacts(run_id, &query).await?;
             for item in page.items {
-                if item.path != path {
+                let item_path = item.path();
+                if item_path != path && !item_path.starts_with(&dir_prefix) {
                     continue;
                 }
-                found_path = true;
-                let chosen = match artifact {
-                    None => item.current,
-                    Some(wanted) => {
-                        item.card.kind == wanted.kind
-                            && item.card.name == wanted.name
-                            && item.card.version == wanted.version
-                            && wanted
-                                .uid
-                                .as_ref()
-                                .is_none_or(|uid| item.card.uid.as_ref() == Some(uid))
+                match item {
+                    RunArtifact::Table { .. } => {
+                        found_table = true;
                     }
-                };
-                if chosen {
-                    return Ok(item);
+                    RunArtifact::File {
+                        storage_path,
+                        current,
+                        ..
+                    } => {
+                        found_path = true;
+                        let Some(uid) = card_uid_from_storage_path(&storage_path) else {
+                            continue;
+                        };
+                        let chosen = match wanted_uid {
+                            None => current,
+                            Some(wanted) => &uid == wanted,
+                        };
+                        if chosen {
+                            return Ok(uid);
+                        }
+                    }
                 }
             }
             match page.next_cursor {
@@ -382,10 +550,16 @@ impl Experiments {
                 None => break,
             }
         }
-        Err(match (found_path, artifact) {
-            (true, Some(wanted)) => WyrdError::experiment_invalid_input(
+        Err(match (found_path, found_table, artifact) {
+            (true, _, Some(wanted)) => WyrdError::experiment_invalid_input(
                 "artifact",
                 format!("{wanted} is not an output this Run recorded at {path}"),
+            ),
+            (false, true, _) => WyrdError::experiment_invalid_input(
+                "path",
+                format!(
+                    "{path} is a native table output; query it through Bifrost rather than downloading it"
+                ),
             ),
             _ => WyrdError::experiment_invalid_input(
                 "path",
@@ -394,13 +568,12 @@ impl Experiments {
         })
     }
 
-    /// The recording handle of the Run `summary` describes; `resumed` when
-    /// an earlier handle may have bound table outputs, and `hardware` the
-    /// Run's recorded hardware state when this handle samples hardware.
+    /// The recording handle of the Run `summary` describes, seeded with
+    /// `state` (empty on fresh start, restored on resume) and `hardware`.
     fn recording(
         &self,
         summary: &RunSummary,
-        resumed: bool,
+        state: ResumeState,
         hardware: Option<HardwareRecording>,
     ) -> ExperimentRun {
         ExperimentRun::open(
@@ -408,7 +581,7 @@ impl Experiments {
             summary,
             DELIVERY_INTERVAL,
             QUEUE_CAPACITY,
-            resumed,
+            state,
             hardware,
         )
     }
@@ -432,6 +605,19 @@ impl Experiments {
             .request_json(Method::GET, path, None::<&()>)
             .await
     }
+}
+
+/// Parse the owning Card UID from a tenant-scoped object path
+/// `<tenant_id>/cards/<card_uid>/<relative_path>`.
+fn card_uid_from_storage_path(storage_path: &str) -> Option<CardUid> {
+    let mut parts = storage_path.split('/');
+    let _tenant = parts.next()?;
+    if parts.next()? != "cards" {
+        return None;
+    }
+    let uid = parts.next()?;
+    let _rel = parts.next()?;
+    CardUid::new(uid).ok()
 }
 
 /// Path of `run_id`'s resource followed by `suffix`.
@@ -623,6 +809,29 @@ fn label(key: &str, value: &str) -> Result<(LabelKey, LabelValue), WyrdError> {
     ))
 }
 
+/// One uploaded file snapshot remembered by an [`ExperimentRun`] handle so
+/// unchanged repeats avoid re-uploading and re-enqueuing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UploadedArtifact {
+    /// Lowercase hex SHA-256 of the uploaded bytes.
+    pub(super) sha256: String,
+    /// Exact Artifact Card returned when published or restored on resume.
+    pub(super) card: CardRef,
+    /// Physical tenant-scoped storage path in `bifrost.storage.objects`.
+    pub(super) storage_path: String,
+}
+
+/// Client-side state seeded into an [`ExperimentRun`] handle on resume.
+#[derive(Default)]
+struct ResumeState {
+    /// Accepted parameter values read back from the Run.
+    parameters: HashMap<String, ParameterValue>,
+    /// Current uploaded file references read back from the Run.
+    uploaded: HashMap<String, UploadedArtifact>,
+    /// Bound native table outputs read back from the Run.
+    bound_tables: BTreeMap<String, RunTableOutput>,
+}
+
 /// The recording handle of one running Run.
 ///
 /// Logging calls are synchronous and fallible: each validates its records
@@ -647,6 +856,8 @@ pub struct ExperimentRun {
     delivery: Option<JoinHandle<()>>,
     /// Native table outputs, held across one `log_table` call at a time.
     outputs: tokio::sync::Mutex<Outputs>,
+    /// Uploaded file snapshots remembered by Run-relative logical path.
+    uploaded: Mutex<HashMap<String, UploadedArtifact>>,
     /// The registry handle outputs publish through, connected on first use.
     cards: tokio::sync::OnceCell<crate::cards::Cards>,
     /// The hardware sampler task and its stop signal, when this handle
@@ -661,12 +872,9 @@ struct Outputs {
     bifrost: Option<Bifrost>,
     /// Bound outputs by logical name.
     bound: BTreeMap<String, RunTableOutput>,
-    /// The last Run sequence that accepted an output report; rows written
-    /// next are stamped with it.
+    /// The last Run sequence that accepted an output registration; rows
+    /// written next are stamped with it.
     sequence: i64,
-    /// Whether `bound` holds every output the Run bound: false for a
-    /// resumed handle until it reads the Run's bindings back.
-    restored: bool,
 }
 
 /// The Bifrost table of output `output` of the Experiment named
@@ -713,10 +921,10 @@ impl ExperimentRun {
         summary: &RunSummary,
         interval: Duration,
         capacity: usize,
-        resumed: bool,
+        state: ResumeState,
         hardware: Option<HardwareRecording>,
     ) -> Self {
-        let writer = Arc::new(Writer::new(capacity));
+        let writer = Arc::new(Writer::with_parameters(capacity, state.parameters));
         let delivery = tokio::spawn(Arc::clone(&writer).deliver(
             Arc::clone(&client),
             run_path(&summary.run_id, "/records"),
@@ -743,9 +951,10 @@ impl ExperimentRun {
             writer,
             delivery: Some(delivery),
             outputs: tokio::sync::Mutex::new(Outputs {
-                restored: !resumed,
+                bound: state.bound_tables,
                 ..Outputs::default()
             }),
+            uploaded: Mutex::new(state.uploaded),
             cards: tokio::sync::OnceCell::new(),
             sampler,
         }
@@ -838,30 +1047,31 @@ impl ExperimentRun {
         })
     }
 
-    /// Queue one parameter. Its first value is fixed for the Run.
+    /// Queue one parameter. Its first typed value is fixed for this handle:
+    /// repeating the exact same typed value succeeds without enqueueing again,
+    /// and a different value fails locally with
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` before enqueueing.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid parameter,
-    /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
-    /// stopped an earlier delivery.
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` when the name was already
+    /// logged with a different typed value, `WYRD_CLIENT_429_QUEUE_FULL` when
+    /// the queue is full, or the error that stopped an earlier delivery.
     pub fn log_parameter(&self, parameter: Parameter) -> Result<(), WyrdError> {
-        parameter.validate()?;
-        self.writer.enqueue(1, |queue| {
-            queue.parameters.push(parameter);
-            Ok(())
-        })
+        self.log_parameters(std::slice::from_ref(&parameter))
     }
 
-    /// Queue parameters; all are queued or none. The caller keeps its batch.
+    /// Queue parameters atomically: every parameter is validated against both
+    /// remembered values and earlier entries in `parameters` before the cache
+    /// or queue changes. Identical typed repeats are skipped without
+    /// enqueueing; a conflict or queue refusal leaves both cache and queue
+    /// unchanged.
     ///
     /// # Errors
     /// As [`Self::log_parameter`].
     pub fn log_parameters(&self, parameters: &[Parameter]) -> Result<(), WyrdError> {
         parameters.iter().try_for_each(Parameter::validate)?;
-        self.writer.enqueue(parameters.len(), |queue| {
-            queue.parameters.extend_from_slice(parameters);
-            Ok(())
-        })
+        self.writer.enqueue_parameters(parameters)
     }
 
     /// Queue one label; a repeated key replaces its current value.
@@ -1008,7 +1218,7 @@ impl ExperimentRun {
         I: IntoIterator<Item = Result<RecordBatch, WyrdError>>,
         I::IntoIter: Send + 'static,
     {
-        TableOutputRows::validate_name(name)?;
+        validate_table_output_name(name)?;
         for column in TABLE_OUTPUT_IDENTITY_COLUMNS {
             if schema.field_with_name(column).is_ok() {
                 return Err(WyrdError::experiment_invalid_input(
@@ -1021,8 +1231,8 @@ impl ExperimentRun {
         if let Some(error) = self.writer.lock().failed.clone() {
             return Err(error);
         }
-        // The output reports below are recording requests of this Run, so a
-        // deferred batch is settled first and periodic delivery waits.
+        // The output registration below is a recording request of this Run, so
+        // a deferred batch is settled first and periodic delivery waits.
         let mut sending = self.writer.sending.lock().await;
         self.writer
             .settle(
@@ -1031,35 +1241,20 @@ impl ExperimentRun {
                 &mut sending,
             )
             .await?;
-        if !outputs.restored && !outputs.bound.contains_key(name) {
-            // A resumed Run continues the outputs an earlier handle bound,
-            // under the definition they were registered with.
-            let record: RunRecord = self
-                .client
-                .http
-                .request_json(Method::GET, &run_path(&self.run_id, ""), None::<&()>)
-                .await?;
-            outputs.bound.extend(
-                record
-                    .table_outputs
-                    .into_iter()
-                    .map(|output| (output.name.clone(), output)),
-            );
-            outputs.restored = true;
-            self.connected(&mut outputs).await?;
-        }
         let output = if let Some(output) = outputs.bound.get(name).cloned() {
             if layout.is_some() {
                 // Registration is idempotent, so restating a definition checks it.
                 self.register_output(&mut outputs, name, &schema, layout)
                     .await?;
+            } else {
+                self.connected(&mut outputs).await?;
             }
             output
         } else {
             let output = self
                 .register_output(&mut outputs, name, &schema, layout)
                 .await?;
-            outputs.sequence = self.report(&output, 0).await?;
+            outputs.sequence = self.report_table(&output).await?;
             outputs.bound.insert(name.to_owned(), output.clone());
             output
         };
@@ -1120,13 +1315,6 @@ impl ExperimentRun {
                 };
                 call.accepted = true;
                 offset += written;
-                match self
-                    .report(&output, i64::try_from(written).unwrap_or(i64::MAX))
-                    .await
-                {
-                    Ok(sequence) => outputs.sequence = sequence,
-                    Err(error) => return Err(call.stop(error)),
-                }
                 call.sending = false;
             }
         }
@@ -1186,7 +1374,6 @@ impl ExperimentRun {
             name: name.to_owned(),
             table_uid,
             table_name,
-            expected_rows: None,
         })
     }
 
@@ -1205,19 +1392,18 @@ impl ExperimentRun {
             .expect("the Bifrost writer was just connected"))
     }
 
-    /// Record that `rows` more rows of `output` are durable, binding it to
-    /// the Run, and return the sequence the Run accepted it at. The caller
-    /// holds the writer's sending slot with no batch deferred.
+    /// Record the native table reference `output` in `experiments.artifacts`
+    /// and return the sequence the Run accepted it at. The caller holds the
+    /// writer's sending slot with no batch deferred.
     ///
     /// # Errors
     /// Returns the server's stable refusal of the record.
-    async fn report(&self, output: &RunTableOutput, rows: i64) -> Result<i64, WyrdError> {
+    async fn report_table(&self, output: &RunTableOutput) -> Result<i64, WyrdError> {
         let mut request = RecordRunRequest::new(Uuid::now_v7());
-        request.table_outputs.push(TableOutputRows {
-            name: output.name.clone(),
+        request.artifacts.push(RecordArtifact::Table {
+            path: output.name.clone(),
             table_uid: output.table_uid.clone(),
             table_name: output.table_name.clone(),
-            rows,
         });
         let response: RecordRunResponse = self
             .client
@@ -1302,12 +1488,17 @@ struct Queue {
     metrics: Vec<Metric>,
     /// Queued parameters.
     parameters: Vec<Parameter>,
+    /// Accepted typed parameter values remembered by name for local conflict
+    /// detection and unchanged-repeat deduplication.
+    parameters_seen: HashMap<String, ParameterValue>,
     /// Queued label changes.
     labels: Labels,
     /// Queued description change.
     description: DescriptionChange,
-    /// Queued Card associations.
-    associations: Vec<CardAssociation>,
+    /// Queued registered Card links.
+    cards: Vec<CardRef>,
+    /// Queued output artifact references.
+    artifacts: Vec<RecordArtifact>,
     /// Queued hardware samples, in observation order.
     hardware: Vec<HardwareMeasurement>,
     /// Queued hardware state, replacing the Run's when delivered.
@@ -1315,8 +1506,8 @@ struct Queue {
     /// Records of the batch being delivered, which still count against the
     /// writer's capacity until the server accepts them.
     in_flight: usize,
-    /// Associations held for publications still uploading, counted against
-    /// the capacity so the association of a published Card always queues.
+    /// Records held for publications still uploading, counted against the
+    /// capacity so the reference of a published Card always queues.
     reserved: usize,
     /// The error that stopped delivery; every later call returns it.
     failed: Option<WyrdError>,
@@ -1329,7 +1520,8 @@ impl Queue {
     fn waiting(&self) -> usize {
         self.metrics.len()
             + self.parameters.len()
-            + self.associations.len()
+            + self.cards.len()
+            + self.artifacts.len()
             + self.labels.len()
             + usize::from(!self.description.is_keep())
             + self.hardware.len()
@@ -1340,7 +1532,8 @@ impl Queue {
     /// retry identity, or `None` when nothing is queued.
     fn take_batch(&mut self) -> Option<RecordRunRequest> {
         let mut batch = RecordRunRequest::new(Uuid::now_v7());
-        batch.associations = drain_front(&mut self.associations, MAX_BATCH_ITEMS);
+        batch.cards = drain_front(&mut self.cards, MAX_BATCH_ITEMS);
+        batch.artifacts = drain_front(&mut self.artifacts, MAX_BATCH_ITEMS);
         batch.parameters = drain_front(&mut self.parameters, MAX_BATCH_ITEMS);
         batch.description = std::mem::take(&mut self.description);
         while batch.labels.len() < MAX_BATCH_ITEMS
@@ -1366,7 +1559,8 @@ fn drain_front<T>(items: &mut Vec<T>, max: usize) -> Vec<T> {
 fn batch_len(batch: &RecordRunRequest) -> usize {
     batch.metrics.len()
         + batch.parameters.len()
-        + batch.associations.len()
+        + batch.cards.len()
+        + batch.artifacts.len()
         + batch.labels.len()
         + usize::from(!batch.description.is_keep())
         + batch.hardware_measurements.len()
@@ -1471,9 +1665,19 @@ struct Writer {
 
 impl Writer {
     /// An empty writer holding at most `capacity` records.
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_parameters(capacity, HashMap::new())
+    }
+
+    /// A writer holding at most `capacity` records, seeded with previously
+    /// accepted `parameters`.
+    fn with_parameters(capacity: usize, parameters: HashMap<String, ParameterValue>) -> Self {
         Self {
-            queue: Mutex::new(Queue::default()),
+            queue: Mutex::new(Queue {
+                parameters_seen: parameters,
+                ..Queue::default()
+            }),
             sending: tokio::sync::Mutex::new(None),
             wake: Notify::new(),
             capacity,
@@ -1484,6 +1688,71 @@ impl Writer {
     /// mutation is a single push, insert, or assignment.
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Return the error that stopped delivery, when delivery has failed.
+    fn check_failed(&self) -> Result<(), WyrdError> {
+        if let Some(error) = &self.lock().failed {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    /// Validate `parameters` atomically against remembered values and earlier
+    /// items in the same call, then admit and enqueue only genuinely new
+    /// parameters. If any check or queue admission fails, both the cache and
+    /// queue remain unchanged.
+    ///
+    /// # Errors
+    /// Returns the error that stopped delivery,
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` when a parameter conflicts with
+    /// an accepted or earlier in-call value, or `WYRD_CLIENT_429_QUEUE_FULL`.
+    fn enqueue_parameters(&self, parameters: &[Parameter]) -> Result<(), WyrdError> {
+        let mut queue = self.lock();
+        if let Some(error) = &queue.failed {
+            return Err(error.clone());
+        }
+        let mut in_call: HashMap<&str, &ParameterValue> = HashMap::new();
+        let mut to_enqueue: Vec<Parameter> = Vec::new();
+        for parameter in parameters {
+            let name = parameter.name();
+            let value = parameter.value();
+            if let Some(existing) = queue.parameters_seen.get(name) {
+                if existing != value {
+                    return Err(WyrdError::ExperimentParameterConflict {
+                        message: format!(
+                            "parameter {name} already has a different value on this Run"
+                        ),
+                        details: serde_json::json!({ "name": name }),
+                    });
+                }
+                continue;
+            }
+            if let Some(earlier) = in_call.get(name) {
+                if *earlier != value {
+                    return Err(WyrdError::ExperimentParameterConflict {
+                        message: format!(
+                            "parameter {name} appears with two different values in one call"
+                        ),
+                        details: serde_json::json!({ "name": name }),
+                    });
+                }
+                continue;
+            }
+            in_call.insert(name, value);
+            to_enqueue.push(parameter.clone());
+        }
+        if to_enqueue.is_empty() {
+            return Ok(());
+        }
+        self.admit(&queue, to_enqueue.len())?;
+        for parameter in &to_enqueue {
+            queue
+                .parameters_seen
+                .insert(parameter.name().to_owned(), parameter.value().clone());
+        }
+        queue.parameters.extend(to_enqueue);
+        Ok(())
     }
 
     /// Add `records` records with `add` unless delivery failed, they would
@@ -1548,21 +1817,30 @@ impl Writer {
         }
     }
 
-    /// Hold room for one association before its Card is published, unless
+    /// Hold room for one link or artifact before its Card is published, unless
     /// delivery failed or the queue is full, so publishing never ends in a
-    /// published Card whose association could not queue.
+    /// published Card whose reference could not queue.
     ///
     /// # Errors
     /// Returns the error that stopped delivery or `WYRD_CLIENT_429_QUEUE_FULL`.
     fn reserve(self: &Arc<Self>) -> Result<Reservation, WyrdError> {
+        self.reserve_n(1)
+    }
+
+    /// Hold room for `count` records before publication starts.
+    ///
+    /// # Errors
+    /// Returns the error that stopped delivery or `WYRD_CLIENT_429_QUEUE_FULL`.
+    fn reserve_n(self: &Arc<Self>, count: usize) -> Result<Reservation, WyrdError> {
         let mut queue = self.lock();
         if let Some(error) = &queue.failed {
             return Err(error.clone());
         }
-        self.admit(&queue, 1)?;
-        queue.reserved += 1;
+        self.admit(&queue, count)?;
+        queue.reserved += count;
         Ok(Reservation {
             writer: Some(Arc::clone(self)),
+            count,
         })
     }
 
@@ -1662,48 +1940,71 @@ impl Writer {
     }
 }
 
-/// Room for one association, held while its Card publishes. Dropping it
+/// Room for one or more records, held while a Card publishes. Dropping it
 /// unused, as a failed or abandoned publication does, releases the room.
 struct Reservation {
-    /// The writer the room is held in, until the association is queued.
+    /// The writer the room is held in, until the records are queued.
     writer: Option<Arc<Writer>>,
+    /// Number of reserved slots.
+    count: usize,
 }
 
 impl Reservation {
-    /// Queue `association` in the held room. A delivery that failed while
-    /// the Card published reports that failure on the next call and on `end`.
-    fn queue(mut self, association: CardAssociation) {
+    /// Queue `card` in the held room. A delivery that failed while the Card
+    /// published reports that failure on the next call and on `end`.
+    fn queue_card(mut self, card: CardRef) {
         if let Some(writer) = self.writer.take() {
             let mut queue = writer.lock();
-            queue.reserved -= 1;
-            queue.associations.push(association);
+            queue.reserved -= self.count;
+            queue.cards.push(card);
+        }
+    }
+
+    /// Queue one `artifact` reference in the held room.
+    fn queue_artifact(mut self, artifact: RecordArtifact) {
+        if let Some(writer) = self.writer.take() {
+            let mut queue = writer.lock();
+            queue.reserved -= self.count;
+            queue.artifacts.push(artifact);
+        }
+    }
+
+    /// Queue `artifacts` in the held room.
+    fn queue_artifacts(mut self, artifacts: Vec<RecordArtifact>) {
+        if let Some(writer) = self.writer.take() {
+            let mut queue = writer.lock();
+            queue.reserved -= self.count;
+            queue.artifacts.extend(artifacts);
         }
     }
 }
 
 impl Drop for Reservation {
-    /// Release the room when no association was queued in it.
+    /// Release the room when no records were queued in it.
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
-            writer.lock().reserved -= 1;
+            writer.lock().reserved -= self.count;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
 
     use secrecy::SecretString;
     use serde_json::{Value, json};
+    use sha2::{Digest as _, Sha256};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
     use wyrd_spec::experiment::{
-        CardRole, HardwareRecording, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
+        HardwareRecording, MAX_TEXT_CHARS, Metric, Parameter, RunStatus, RunSummary,
     };
+    use wyrd_spec::reference::CardRef;
 
-    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS};
+    use super::{ExperimentRun, FINAL_ATTEMPTS, RUNS, ResumeRun, ResumeState, UploadedArtifact};
 
     /// Run id every test records into.
     const RUN: &str = "01a1fbca-1a7f-7903-b019-f43880cc4523";
@@ -1722,7 +2023,6 @@ mod tests {
             "experiment_ref": { "kind": "Experiment", "name": "churn", "version": "1.0.0" },
             "status": status,
             "started_at": "2026-01-01T00:00:00Z",
-            "recording": "pending",
         }))
         .expect("the fixture is a Run summary")
     }
@@ -1737,7 +2037,7 @@ mod tests {
             &summary("running"),
             interval,
             capacity,
-            false,
+            ResumeState::default(),
             None,
         )
     }
@@ -2043,9 +2343,7 @@ mod tests {
             run.log_artifact(weights.clone(), Some("../weights"))
                 .await
                 .map(drop),
-            run.log_card(weights, CardRole::Output, Some(""))
-                .await
-                .map(drop),
+            run.log_data(weights).await.map(drop),
         ] {
             let refused = refused.expect_err("an invalid record is refused");
             assert_eq!(refused.code(), "WYRD_EXPERIMENT_422_INVALID_INPUT");
@@ -2093,7 +2391,7 @@ mod tests {
             &summary("running"),
             NEVER,
             1_000,
-            false,
+            ResumeState::default(),
             Some(HardwareRecording::default()),
         )
     }
@@ -2184,5 +2482,341 @@ mod tests {
                 "{batch}"
             );
         }
+    }
+
+    /// REQ-004: First parameter log enqueues, identical typed repeat is a
+    /// no-op without enqueueing, and a changed value (including type mismatch
+    /// like Int vs Float vs Str) fails locally with
+    /// `WYRD_EXPERIMENT_409_PARAMETER_CONFLICT` before enqueueing.
+    #[tokio::test]
+    async fn parameter_cache_deduplicates_repeats_and_rejects_changes_locally() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        ends(&server).await;
+        let run = recording(&server, NEVER, 16);
+
+        run.log_parameter(Parameter::new("lr", 0.01_f64).expect("valid"))
+            .expect("first log queues");
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("first int queues");
+        // Identical typed repeats must not enqueue again.
+        run.log_parameter(Parameter::new("lr", 0.01_f64).expect("valid"))
+            .expect("identical float repeat succeeds");
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("identical int repeat succeeds");
+        assert_eq!(run.writer.lock().parameters.len(), 2);
+
+        // Changed value or changed type fails locally before enqueueing.
+        for conflicting in [
+            Parameter::new("lr", 0.02_f64).expect("valid"),
+            Parameter::new("depth", 16_i64).expect("valid"),
+            Parameter::new("depth", 8.0_f64).expect("valid"),
+            Parameter::new("depth", "8").expect("valid"),
+        ] {
+            let err = run
+                .log_parameter(conflicting)
+                .expect_err("changed parameter conflicts locally");
+            assert_eq!(err.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+        }
+        assert_eq!(run.writer.lock().parameters.len(), 2);
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        let batches = received(&server, "/records").await;
+        assert_eq!(batches.len(), 1);
+        let sent = batches[0]["parameters"].as_array().expect("parameters");
+        assert_eq!(sent.len(), 2);
+    }
+
+    /// REQ-004: A plural `log_parameters` call with a conflict (against cached
+    /// values or within the same call) or queue refusal leaves BOTH the cache
+    /// and the queue completely unchanged.
+    #[tokio::test]
+    async fn plural_parameter_conflict_or_queue_full_leaves_cache_and_queue_unchanged() {
+        let server = MockServer::start().await;
+        records(
+            &server,
+            ResponseTemplate::new(200).set_body_json(json!({ "run_id": RUN, "sequence": 1 })),
+        )
+        .await;
+        ends(&server).await;
+        let run = recording(&server, NEVER, 2);
+
+        run.log_parameter(Parameter::new("a", 1_i64).expect("valid"))
+            .expect("first queues");
+
+        // Conflict against remembered value: new parameter "b" must NOT enter
+        // the cache or queue.
+        let conflict_cached = run
+            .log_parameters(&[
+                Parameter::new("b", 2_i64).expect("valid"),
+                Parameter::new("a", 99_i64).expect("valid"),
+            ])
+            .expect_err("conflict against cached fails whole call");
+        assert_eq!(
+            conflict_cached.code(),
+            "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+        );
+        assert!(!run.writer.lock().parameters_seen.contains_key("b"));
+        assert_eq!(run.writer.lock().parameters.len(), 1);
+
+        // Conflict within the same plural call: "b" must NOT enter cache/queue.
+        let conflict_in_call = run
+            .log_parameters(&[
+                Parameter::new("b", 2_i64).expect("valid"),
+                Parameter::new("b", 3_i64).expect("valid"),
+            ])
+            .expect_err("within-call conflict fails whole call");
+        assert_eq!(
+            conflict_in_call.code(),
+            "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT"
+        );
+        assert!(!run.writer.lock().parameters_seen.contains_key("b"));
+        assert_eq!(run.writer.lock().parameters.len(), 1);
+
+        // Queue full (capacity 2, 1 already queued, trying to add 2 new):
+        // neither "b" nor "c" may enter the cache or queue.
+        let full = run
+            .log_parameters(&[
+                Parameter::new("b", 2_i64).expect("valid"),
+                Parameter::new("c", 3_i64).expect("valid"),
+            ])
+            .expect_err("exceeds queue capacity");
+        assert_eq!(full.code(), "WYRD_CLIENT_429_QUEUE_FULL");
+        assert!(!run.writer.lock().parameters_seen.contains_key("b"));
+        assert!(!run.writer.lock().parameters_seen.contains_key("c"));
+        assert_eq!(run.writer.lock().parameters.len(), 1);
+
+        // Because "b" was not remembered on refusal, logging "b" with a
+        // different value (1 slot left) succeeds.
+        run.log_parameters(&[
+            Parameter::new("a", 1_i64).expect("valid"),
+            Parameter::new("b", 42_i64).expect("valid"),
+            Parameter::new("b", 42_i64).expect("valid"),
+        ])
+        .expect("identical repeats take 0 slots; one new parameter fits");
+        assert_eq!(run.writer.lock().parameters.len(), 2);
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        let batches = received(&server, "/records").await;
+        assert_eq!(batches.len(), 1);
+        let sent = batches[0]["parameters"].as_array().expect("parameters");
+        assert_eq!(sent.len(), 2);
+    }
+
+    /// REQ-004: A failed writer surfaces its error even when repeating an
+    /// already-cached parameter.
+    #[tokio::test]
+    async fn failed_writer_surfaces_error_even_for_cached_parameter_repeat() {
+        let server = MockServer::start().await;
+        records(&server, problem(409, "WYRD_EXPERIMENT_409_RUN_CLOSED")).await;
+        let run = recording(&server, SOON, 16);
+
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("initial parameter queues");
+        stopped(&run).await;
+
+        let err = run
+            .log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect_err("failed writer surfaces error before cache hit");
+        assert_eq!(err.code(), "WYRD_EXPERIMENT_409_RUN_CLOSED");
+    }
+
+    /// REQ-004 & REQ-006: `resume_run` seeds both the parameter cache and the
+    /// uploaded-file cache from existing Run reads (`get_run`,
+    /// `list_artifacts`, `list_files`), and fails explicitly when readback
+    /// fails.
+    #[tokio::test]
+    async fn resume_run_seeds_parameter_and_upload_caches_from_readback() {
+        let server = MockServer::start().await;
+        let run_id = wyrd_spec::vala::ids::RunId::from_string(RUN.to_owned());
+        let text = "hello resumed world";
+        let digest = hex::encode(Sha256::digest(text.as_bytes()));
+        let artifact_card: CardRef = serde_json::from_value(json!({
+            "kind": "Artifact",
+            "name": "run-abc-notes-summary-txt",
+            "version": "1.0.0",
+            "uid": "01950000-0000-7000-8000-000000000001",
+        }))
+        .expect("valid card ref");
+        let storage_path = "01950000-0000-7000-8000-0000000000aa/cards/01950000-0000-7000-8000-000000000001/summary.txt";
+
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/resume")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("running")))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{RUNS}/{RUN}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "run_id": RUN,
+                "experiment_ref": { "kind": "Experiment", "name": "churn", "version": "1.0.0" },
+                "status": "running",
+                "started_at": "2026-01-01T00:00:00Z",
+                "parameters": {
+                    "depth": { "type": "int", "value": 8 }
+                },
+                "cards": [],
+                "hardware": { "enabled": false }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{RUNS}/{RUN}/artifacts")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{
+                    "kind": "file",
+                    "path": "notes/summary.txt",
+                    "storage_path": storage_path,
+                    "recorded_at": "2026-01-01T00:00:01Z",
+                    "current": true
+                }]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{RUNS}/{RUN}/files")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "items": [{
+                    "path": "notes/summary.txt",
+                    "output_path": "notes/summary.txt",
+                    "artifact": artifact_card,
+                    "relative_path": "summary.txt",
+                    "size_bytes": text.len(),
+                    "sha256": digest,
+                    "recorded_at": "2026-01-01T00:00:01Z"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        ends(&server).await;
+
+        let experiments = client(&server).experiments();
+        let run = experiments
+            .resume_run(&run_id, ResumeRun::default())
+            .await
+            .expect("resume succeeds");
+
+        // Identical parameter repeat is a no-op; changed value conflicts locally.
+        run.log_parameter(Parameter::new("depth", 8_i64).expect("valid"))
+            .expect("seeded repeat is a no-op");
+        let conflict = run
+            .log_parameter(Parameter::new("depth", 16_i64).expect("valid"))
+            .expect_err("seeded change conflicts locally");
+        assert_eq!(conflict.code(), "WYRD_EXPERIMENT_409_PARAMETER_CONFLICT");
+
+        // Unchanged upload hits the restored upload cache without calling
+        // declaration/upload endpoints or enqueueing a record.
+        let reused = run
+            .log_text(text, "notes/summary.txt")
+            .await
+            .expect("unchanged upload reuses restored reference");
+        assert_eq!(reused, artifact_card);
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert!(
+            received(&server, "/records").await.is_empty(),
+            "neither repeated parameter nor unchanged upload was enqueued"
+        );
+    }
+
+    /// REQ-004: `resume_run` surfaces readback failures explicitly rather than
+    /// silently seeding an empty cache.
+    #[tokio::test]
+    async fn resume_run_surfaces_readback_failure_explicitly() {
+        let server = MockServer::start().await;
+        let run_id = wyrd_spec::vala::ids::RunId::from_string(RUN.to_owned());
+        Mock::given(method("POST"))
+            .and(path(format!("{RUNS}/{RUN}/resume")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(summary("running")))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("{RUNS}/{RUN}")))
+            .respond_with(problem(503, "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE"))
+            .mount(&server)
+            .await;
+
+        let experiments = client(&server).experiments();
+        let err = experiments
+            .resume_run(&run_id, ResumeRun::default())
+            .await
+            .expect_err("failed get_run is returned explicitly");
+        assert_eq!(err.code(), "WYRD_VALA_503_QUERY_VISIBILITY_UNAVAILABLE");
+    }
+
+    /// REQ-006: Repeating an unchanged upload on the same handle returns the
+    /// remembered reference without uploading or enqueueing, while changed
+    /// content attempts a new publication.
+    #[tokio::test]
+    async fn upload_cache_reuses_unchanged_and_republishes_changed_content() {
+        let server = MockServer::start().await;
+        ends(&server).await;
+        let initial = "snapshot v1";
+        let card_v1: CardRef = serde_json::from_value(json!({
+            "kind": "Artifact",
+            "name": "run-abc-notes-v1",
+            "version": "1.0.0",
+            "uid": "01950000-0000-7000-8000-000000000002",
+        }))
+        .expect("valid card ref");
+        let mut uploaded = HashMap::new();
+        uploaded.insert(
+            "notes/v1.txt".to_owned(),
+            UploadedArtifact {
+                sha256: hex::encode(Sha256::digest(initial.as_bytes())),
+                card: card_v1.clone(),
+                storage_path:
+                    "01950000-0000-7000-8000-0000000000aa/cards/01950000-0000-7000-8000-000000000002/v1.txt"
+                        .to_owned(),
+            },
+        );
+        let run = ExperimentRun::open(
+            Arc::new(client(&server)),
+            &summary("running"),
+            NEVER,
+            16,
+            ResumeState {
+                uploaded,
+                ..ResumeState::default()
+            },
+            None,
+        );
+
+        // Unchanged text returns remembered CardRef with zero HTTP calls.
+        let reused = run
+            .log_text(initial, "notes/v1.txt")
+            .await
+            .expect("unchanged text hits cache");
+        assert_eq!(reused, card_v1);
+        assert!(
+            server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+
+        // Changed text misses the cache and attempts declaration against the
+        // server (which is unmounted here, proving it attempted upload).
+        let changed = run.log_text("snapshot v2", "notes/v1.txt").await;
+        assert!(
+            changed.is_err(),
+            "changed content bypasses cache and attempts publication"
+        );
+        assert!(
+            !server
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .is_empty(),
+            "changed content contacted the server for a new snapshot"
+        );
+
+        run.end(RunStatus::Finished).await.expect("the Run ends");
+        assert!(received(&server, "/records").await.is_empty());
     }
 }

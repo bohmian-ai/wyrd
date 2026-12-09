@@ -87,7 +87,7 @@ use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::dispatcher::BifrostPeerTls;
 use vala_bifrost_redux::tables::audit::projection::stage_audit_event;
 use vala_bifrost_redux::tables::experiments::{
-    AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable,
+    ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
 };
 use vala_bifrost_redux::tables::gateway::CallsTable;
 use vala_bifrost_redux::tables::staged::{Cell, StagedRow};
@@ -841,8 +841,10 @@ pub enum ScribeTable {
     ExperimentMetrics,
     /// `bifrost.experiments.hardware`, one row per hardware measurement.
     ExperimentHardware,
-    /// `bifrost.experiments.associations`, one row per associated Card.
-    ExperimentAssociations,
+    /// `bifrost.experiments.artifacts`, one row per file/plot or native table output reference.
+    ExperimentArtifacts,
+    /// `bifrost.experiments.run_cards`, one row per registered Card linked to a Run.
+    ExperimentRunCards,
     /// `bifrost.rum.events`, one row per accepted browser event.
     RumEvents,
     /// `bifrost.system.usage_hourly`, one row per tenant, ingestion hour,
@@ -858,7 +860,7 @@ pub enum ScribeTable {
 
 impl ScribeTable {
     /// Every destination, in a fixed order.
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::AuditLog,
         Self::QueryProfiles,
         Self::Calls,
@@ -874,7 +876,8 @@ impl ScribeTable {
         Self::ExperimentParameters,
         Self::ExperimentMetrics,
         Self::ExperimentHardware,
-        Self::ExperimentAssociations,
+        Self::ExperimentArtifacts,
+        Self::ExperimentRunCards,
         Self::RumEvents,
         Self::UsageHourly,
         Self::StorageHourly,
@@ -900,7 +903,8 @@ impl ScribeTable {
             Self::ExperimentParameters => "bifrost.experiments.parameters",
             Self::ExperimentMetrics => "bifrost.experiments.metrics",
             Self::ExperimentHardware => "bifrost.experiments.hardware",
-            Self::ExperimentAssociations => "bifrost.experiments.associations",
+            Self::ExperimentArtifacts => "bifrost.experiments.artifacts",
+            Self::ExperimentRunCards => "bifrost.experiments.run_cards",
             Self::RumEvents => "bifrost.rum.events",
             Self::UsageHourly => wyrd_spec::usage::USAGE_HOURLY_TABLE,
             Self::StorageHourly => wyrd_spec::usage::STORAGE_HOURLY_TABLE,
@@ -949,8 +953,11 @@ impl ScribeTable {
             Self::ExperimentHardware => {
                 TableRef::new(BifrostNamespace::Experiments, HardwareTable::NAME)
             }
-            Self::ExperimentAssociations => {
-                TableRef::new(BifrostNamespace::Experiments, AssociationsTable::NAME)
+            Self::ExperimentArtifacts => {
+                TableRef::new(BifrostNamespace::Experiments, ArtifactsTable::NAME)
+            }
+            Self::ExperimentRunCards => {
+                TableRef::new(BifrostNamespace::Experiments, RunCardsTable::NAME)
             }
             Self::RumEvents => TableRef::new(BifrostNamespace::Rum, RumEventsTable::NAME),
             Self::UsageHourly => TableRef::new(BifrostNamespace::Audit, UsageHourlyTable::NAME),

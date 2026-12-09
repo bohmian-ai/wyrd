@@ -48,7 +48,9 @@ pub use audit::{
 };
 pub use drift::ObservationsTable;
 pub use drift::ObservationsTable as DriftObservationsTable;
-pub use experiments::{AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable};
+pub use experiments::{
+    ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
+};
 pub use gateway::CallsTable;
 pub use github::PullRequestReviewsTable;
 pub use logs::RecordsTable;
@@ -1295,8 +1297,8 @@ const fn definition<T: DomainTable>() -> BuiltinTableDefinition {
     }
 }
 
-/// The single canonical list of twenty-four server-owned built-in tables.
-pub static BUILTIN_TABLES: [BuiltinTableDefinition; 24] = [
+/// The single canonical list of twenty-five server-owned built-in tables.
+pub static BUILTIN_TABLES: [BuiltinTableDefinition; 25] = [
     definition::<SpansTable>(),
     definition::<PointsTable>(),
     definition::<SeriesTable>(),
@@ -1316,7 +1318,8 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 24] = [
     definition::<ParametersTable>(),
     definition::<MetricsTable>(),
     definition::<HardwareTable>(),
-    definition::<AssociationsTable>(),
+    definition::<ArtifactsTable>(),
+    definition::<RunCardsTable>(),
     definition::<RumEventsTable>(),
     definition::<UsageHourlyTable>(),
     definition::<StorageHourlyTable>(),
@@ -1325,7 +1328,7 @@ pub static BUILTIN_TABLES: [BuiltinTableDefinition; 24] = [
 
 /// Return all immutable built-in definitions.
 #[must_use]
-pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 24] {
+pub const fn builtin_tables() -> &'static [BuiltinTableDefinition; 25] {
     &BUILTIN_TABLES
 }
 
@@ -1679,7 +1682,7 @@ mod tests {
                         &["storage_path", "sha256"],
                     ),
                     ("experiments", "runs") => ("started_at", PartitionTransformWire::Day, &[]),
-                    ("experiments", "parameters" | "associations") => {
+                    ("experiments", "parameters" | "artifacts" | "run_cards") => {
                         ("run_started_at", PartitionTransformWire::Day, &[])
                     }
                     ("experiments", "metrics" | "hardware") => {

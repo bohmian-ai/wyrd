@@ -17,6 +17,7 @@ use wyrd_spec::error::WyrdError;
 use wyrd_spec::registry::{
     CardLifecycleStatus, CardUploadEntry, DeclareCardResponse, RelativeArtifactPath,
 };
+use wyrd_spec::storage::StoredObjectRef;
 
 use crate::cards::error::RegistryEngineError;
 use crate::cards::progress::{DeclarationProgressEvent, DeclarationProgressSink};
@@ -43,7 +44,7 @@ pub(crate) async fn upload_artifacts(
     sources: &BTreeMap<RelativeArtifactPath, PathBuf>,
     idempotency_key: &str,
     progress: Option<DeclarationProgressSink>,
-) -> Result<(), RegistryEngineError> {
+) -> Result<Vec<(RelativeArtifactPath, StoredObjectRef)>, RegistryEngineError> {
     let entries = collect_upload_entries(response);
     if entries.is_empty()
         && !response.outcomes.is_empty()
@@ -52,7 +53,7 @@ pub(crate) async fn upload_artifacts(
             .iter()
             .all(|outcome| outcome.status == CardLifecycleStatus::Active)
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     validate_artifact_sources(&entries, sources)?;
 
@@ -77,16 +78,17 @@ pub(crate) async fn upload_artifacts(
                         success: result.is_ok(),
                     });
                 }
-                result
+                result.map(|stored| (entry.relative_path, stored))
             }
         })
         .buffer_unordered(4)
         .collect::<Vec<_>>()
         .await;
+    let mut uploaded = Vec::with_capacity(results.len());
     for result in results {
-        result?;
+        uploaded.push(result?);
     }
-    Ok(())
+    Ok(uploaded)
 }
 
 /// Flatten server upload plans into their typed upload entries.
@@ -146,7 +148,7 @@ async fn upload_artifact_entry(
     source: &Path,
     idempotency_key: &str,
     progress: Option<DeclarationProgressSink>,
-) -> Result<(), RegistryEngineError> {
+) -> Result<StoredObjectRef, RegistryEngineError> {
     let source = FileSource::open(source).await?;
     let total_bytes = source.size_hint();
     if let Some(progress) = &progress {
@@ -166,7 +168,7 @@ async fn upload_artifact_entry(
         }) as UploadProgressSink
     });
     storage
-        .upload_artifact_with_progress(
+        .upload_artifact_stored(
             &entry.upload_id,
             &entry.plan,
             source,

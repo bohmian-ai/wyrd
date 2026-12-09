@@ -165,7 +165,7 @@ async fn resume_run_http(
     responses(
         (status = 200, description = "The batch is recorded", body = RecordRunResponse),
         (status = 404, description = "The Run or an associated Card does not exist (WYRD_EXPERIMENT_404_RUN_NOT_FOUND, WYRD_REGISTRY_404_CARD_NOT_FOUND)", body = WyrdProblem),
-        (status = 409, description = "The Run ended, a fixed parameter was given another value, or the idempotency key was used with other content (WYRD_EXPERIMENT_409_RUN_CLOSED, WYRD_EXPERIMENT_409_PARAMETER_CONFLICT, WYRD_EXPERIMENT_409_REQUEST_CONFLICT)", body = WyrdProblem),
+        (status = 409, description = "The Run ended or the idempotency key was used with other content (WYRD_EXPERIMENT_409_RUN_CLOSED, WYRD_EXPERIMENT_409_REQUEST_CONFLICT)", body = WyrdProblem),
         (status = 400, description = "The request is outside the operation's closed shape: an unknown, missing, or mistyped field (WYRD_SPEC_400_VALIDATION)", body = WyrdProblem),
         (status = 422, description = "The request is not valid tracking input (WYRD_EXPERIMENT_422_INVALID_INPUT)", body = WyrdProblem),
         (status = 401, description = "The request carried no usable access token (WYRD_AUTH_401_UNAUTHENTICATED, WYRD_AUTH_401_INVALID_TOKEN, WYRD_AUTH_401_TOKEN_EXPIRED)", body = WyrdProblem),

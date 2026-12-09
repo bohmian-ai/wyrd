@@ -1,13 +1,12 @@
 //! Experiment tracking write coordination in `wyrd.experiment_runs`.
 //!
 //! One row per Run is the authority for its lifecycle and for what its
-//! single writer may record next; no recorded read, search or completeness
-//! decision consults it. Each statement runs on the caller's RLS
-//! [`TenantConn`] and never commits; the caller locks the Run, decides, and
-//! writes in one transaction. Tracking history is never stored here: the
-//! server stages it to the `bifrost.experiments` tables after the
-//! registration commits. Lifecycle timestamps come from
-//! `statement_timestamp()`.
+//! single writer may record next; no recorded read or search consults it.
+//! Each statement runs on the caller's RLS [`TenantConn`] and never commits;
+//! the caller locks the Run, decides, and writes in one transaction. Tracking
+//! history is never stored here: the server stages it to the six
+//! `bifrost.experiments` tables after the registration commits. Lifecycle
+//! timestamps come from `statement_timestamp()`.
 // raw-query grep allowlist: the Run registration table post-dates the sqlx offline cache; run `mise run sqlx:prepare` to promote to macros.
 
 use chrono::{DateTime, Utc};
@@ -20,8 +19,9 @@ use crate::{SqlError, TenantConn};
 macro_rules! columns {
     () => {
         "run_id, start_key, experiment_card_uid, parent_run_id, status, started_at, ended_at, \
-         run_sequence, closed_sequence, last_request_key, last_request_hash, state, \
-         metric_rows, hardware_rows, association_rows"
+         run_sequence, closed_sequence, last_request_key, last_request_hash, \
+         run_name, description, labels, source_repository_uid, source_commit, source_uri, \
+         source_dirty, hardware_enabled, hardware_limitations, start_hash"
     };
 }
 
@@ -29,9 +29,11 @@ macro_rules! columns {
 const REGISTER_SQL: &str = concat!(
     "INSERT INTO wyrd.experiment_runs (
          data_tenant_id, run_id, start_key, experiment_card_uid, parent_run_id, status,
-         started_at, last_request_key, last_request_hash, state
+         started_at, last_request_key, last_request_hash,
+         run_name, description, labels, source_repository_uid, source_commit, source_uri,
+         source_dirty, hardware_enabled, hardware_limitations, start_hash
      ) VALUES (wyrd.current_tenant(), $1, $2, $3, $4, 'running', statement_timestamp(),
-               $2, $5, $6)
+               $2, $5, $6, $7, $8, $9, $10, $11, $12, false, '[]'::jsonb, $5)
      ON CONFLICT (data_tenant_id, start_key) DO UPDATE SET start_key = EXCLUDED.start_key
      RETURNING ",
     columns!()
@@ -64,10 +66,10 @@ const ACCEPT_SQL: &str = concat!(
         SET run_sequence = run_sequence + 1,
             last_request_key = $2,
             last_request_hash = $3,
-            state = $4,
-            metric_rows = metric_rows + $5,
-            hardware_rows = hardware_rows + $6,
-            association_rows = association_rows + $7,
+            description = $4,
+            labels = $5,
+            hardware_enabled = $6,
+            hardware_limitations = $7,
             status = COALESCE($8, status),
             ended_at = CASE WHEN $8::text IS NULL THEN NULL ELSE statement_timestamp() END,
             closed_sequence = CASE WHEN $8::text IS NULL THEN NULL ELSE run_sequence + 1 END
@@ -101,14 +103,26 @@ pub struct ExperimentRunRow {
     pub last_request_key: Uuid,
     /// Content hash of the last accepted operation.
     pub last_request_hash: String,
-    /// The server's serialized current Run state.
-    pub state: Value,
-    /// Metric rows the accepted operations recorded.
-    pub metric_rows: i64,
-    /// Hardware rows the accepted operations recorded.
-    pub hardware_rows: i64,
-    /// Association rows the accepted operations recorded.
-    pub association_rows: i64,
+    /// Display name of the Run.
+    pub run_name: Option<String>,
+    /// Current description.
+    pub description: Option<String>,
+    /// Current labels JSON object.
+    pub labels: Value,
+    /// Exact producing Repository Card UID.
+    pub source_repository_uid: Option<String>,
+    /// Producing commit.
+    pub source_commit: Option<String>,
+    /// Producing source URI.
+    pub source_uri: Option<String>,
+    /// Whether the producing checkout was dirty.
+    pub source_dirty: Option<bool>,
+    /// Whether hardware recording was enabled for the Run.
+    pub hardware_enabled: bool,
+    /// Recorded hardware limitations JSON array.
+    pub hardware_limitations: Value,
+    /// Content hash of the start request.
+    pub start_hash: String,
 }
 
 /// One Run to register.
@@ -124,8 +138,20 @@ pub struct NewExperimentRun<'a> {
     pub experiment_card_uid: &'a str,
     /// Parent Run, for a child trial.
     pub parent_run_id: Option<Uuid>,
-    /// The server's serialized initial Run state.
-    pub state: &'a Value,
+    /// Display name.
+    pub run_name: Option<&'a str>,
+    /// Initial description.
+    pub description: Option<&'a str>,
+    /// Initial labels JSON object.
+    pub labels: &'a Value,
+    /// Exact producing Repository Card UID.
+    pub source_repository_uid: Option<&'a str>,
+    /// Producing commit.
+    pub source_commit: Option<&'a str>,
+    /// Producing source URI.
+    pub source_uri: Option<&'a str>,
+    /// Whether the producing checkout was dirty.
+    pub source_dirty: Option<bool>,
 }
 
 /// One accepted operation of a running Run.
@@ -135,14 +161,14 @@ pub struct ExperimentRunOperation<'a> {
     pub key: Uuid,
     /// Content hash of the operation.
     pub hash: &'a str,
-    /// The server's serialized Run state after the operation.
-    pub state: &'a Value,
-    /// Metric rows the operation records.
-    pub metric_rows: i64,
-    /// Hardware rows the operation records.
-    pub hardware_rows: i64,
-    /// Association rows the operation records.
-    pub association_rows: i64,
+    /// Description after the operation.
+    pub description: Option<&'a str>,
+    /// Labels JSON object after the operation.
+    pub labels: &'a Value,
+    /// Hardware enabled flag after the operation.
+    pub hardware_enabled: bool,
+    /// Hardware limitations JSON array after the operation.
+    pub hardware_limitations: &'a Value,
     /// Terminal status the operation ends the Run with, if it ends it.
     pub ended: Option<&'a str>,
 }
@@ -164,7 +190,13 @@ pub async fn register_experiment_run(
         .bind(run.experiment_card_uid)
         .bind(run.parent_run_id)
         .bind(run.start_hash)
-        .bind(run.state)
+        .bind(run.run_name)
+        .bind(run.description)
+        .bind(run.labels)
+        .bind(run.source_repository_uid)
+        .bind(run.source_commit)
+        .bind(run.source_uri)
+        .bind(run.source_dirty)
         .fetch_one(&mut **conn.transaction())
         .await?;
     let registered = row.run_id == run.run_id;
@@ -216,10 +248,10 @@ pub async fn accept_experiment_run_operation(
         .bind(run_id)
         .bind(operation.key)
         .bind(operation.hash)
-        .bind(operation.state)
-        .bind(operation.metric_rows)
-        .bind(operation.hardware_rows)
-        .bind(operation.association_rows)
+        .bind(operation.description)
+        .bind(operation.labels)
+        .bind(operation.hardware_enabled)
+        .bind(operation.hardware_limitations)
         .bind(operation.ended)
         .fetch_optional(&mut **conn.transaction())
         .await?)

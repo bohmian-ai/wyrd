@@ -17,7 +17,7 @@ use sysinfo::{
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use wyrd_spec::experiment::{
-    HardwareLimitation, HardwareMeasurement, HardwareRecording, HardwareScope,
+    HardwareLimitation, HardwareMeasurement, HardwareRecording, MAX_NAME_CHARS,
 };
 
 use super::Writer;
@@ -123,25 +123,12 @@ impl Sampler {
 
         self.system.refresh_cpu_usage();
         match interval.filter(|_| elapsed >= MINIMUM_CPU_UPDATE_INTERVAL) {
-            Some(ms) => {
+            Some(_) => {
                 let usage = f64::from(self.system.global_cpu_usage());
-                sample.push(
-                    CPU[0],
-                    usage,
-                    "percent",
-                    HardwareScope::Host,
-                    None,
-                    Some(ms),
-                );
+                sample.push(CPU[0], usage);
                 for cpu in self.system.cpus() {
-                    sample.push(
-                        CPU[1],
-                        f64::from(cpu.cpu_usage()),
-                        "percent",
-                        HardwareScope::Core,
-                        Some(cpu.name().to_owned()),
-                        Some(ms),
-                    );
+                    let core = qualified_name(CPU[1], cpu.name());
+                    sample.push(&core, f64::from(cpu.cpu_usage()));
                 }
             }
             None => sample.limit(
@@ -162,21 +149,14 @@ impl Sampler {
                 (MEMORY[2], used),
                 (MEMORY[3], self.system.available_memory()),
             ] {
-                sample.push(name, value as f64, "bytes", HardwareScope::Host, None, None);
+                sample.push(name, value as f64);
             }
             let percent = used as f64 / total as f64 * 100.0;
-            sample.push(
-                MEMORY[4],
-                percent,
-                "percent",
-                HardwareScope::Host,
-                None,
-                None,
-            );
+            sample.push(MEMORY[4], percent);
         }
 
         let mut host = None;
-        if let Some(ms) = interval {
+        if interval.is_some() {
             for (name, now) in &interfaces {
                 let Some(delta) = self
                     .interfaces
@@ -186,30 +166,17 @@ impl Sampler {
                     continue;
                 };
                 for (measurement, value) in NETWORK.into_iter().zip([delta.0, delta.1]) {
-                    sample.push(
-                        measurement,
-                        value as f64,
-                        "bytes",
-                        HardwareScope::Interface,
-                        Some(name.clone()),
-                        Some(ms),
-                    );
+                    let iface = qualified_name(measurement, name);
+                    sample.push(&iface, value as f64);
                 }
                 let (received, sent) = host.unwrap_or((0, 0));
                 host = Some((received + delta.0, sent + delta.1));
             }
         }
         match (host, interval) {
-            (Some((received, sent)), Some(ms)) => {
+            (Some((received, sent)), Some(_)) => {
                 for (measurement, value) in NETWORK.into_iter().zip([received, sent]) {
-                    sample.push(
-                        measurement,
-                        value as f64,
-                        "bytes",
-                        HardwareScope::Host,
-                        None,
-                        Some(ms),
-                    );
+                    sample.push(measurement, value as f64);
                 }
             }
             _ => sample.limit(
@@ -220,28 +187,14 @@ impl Sampler {
         self.interfaces = interfaces;
 
         if let Some(process) = self.pid.and_then(|pid| self.system.process(pid)) {
-            sample.push(
-                RESIDENT,
-                process.memory() as f64,
-                "bytes",
-                HardwareScope::Process,
-                None,
-                None,
-            );
+            sample.push(RESIDENT, process.memory() as f64);
             match (
                 self.disk.zip(disk).and_then(|(then, now)| delta(then, now)),
                 interval,
             ) {
-                (Some((read, written)), Some(ms)) => {
+                (Some((read, written)), Some(_)) => {
                     for (measurement, value) in DISK.into_iter().zip([read, written]) {
-                        sample.push(
-                            measurement,
-                            value as f64,
-                            "bytes",
-                            HardwareScope::Process,
-                            None,
-                            Some(ms),
-                        );
+                        sample.push(measurement, value as f64);
                     }
                 }
                 _ => sample.limit(
@@ -318,7 +271,7 @@ impl Sampler {
             );
             for sample in measurements {
                 changed |= self.note(HardwareLimitation {
-                    producer_id: Some(sample.producer_id),
+                    producer_id: Some(self.producer.clone()),
                     measurement: sample.name,
                     reason: QUEUE_FULL.to_owned(),
                     observed_at: sample.observed_at,
@@ -391,28 +344,15 @@ struct Sample<'s> {
 
 impl Sample<'_> {
     /// Add one measurement; a value that is not finite is unavailable.
-    fn push(
-        &mut self,
-        name: &str,
-        value: f64,
-        unit: &str,
-        scope: HardwareScope,
-        resource_key: Option<String>,
-        sample_interval_ms: Option<i64>,
-    ) {
+    fn push(&mut self, name: &str, value: f64) {
         if !value.is_finite() {
             self.limit(&[name], "the host reported a value that is not finite");
             return;
         }
         self.measurements.push(HardwareMeasurement {
-            producer_id: self.producer.to_owned(),
             name: name.to_owned(),
             value,
             observed_at: self.observed_at,
-            unit: unit.to_owned(),
-            scope,
-            resource_key,
-            sample_interval_ms,
         });
     }
 
@@ -429,6 +369,15 @@ impl Sample<'_> {
     }
 }
 
+/// Qualify `base` with a core or interface `qualifier` within `MAX_NAME_CHARS`.
+fn qualified_name(base: &str, qualifier: &str) -> String {
+    let mut name = format!("{base}.{qualifier}");
+    if name.chars().count() > MAX_NAME_CHARS {
+        name = name.chars().take(MAX_NAME_CHARS).collect();
+    }
+    name
+}
+
 /// Growth of a pair of monotonic counters from `then` to `now`, or `None`
 /// when either went backwards, as a reset counter does.
 fn delta(then: (u64, u64), now: (u64, u64)) -> Option<(u64, u64)> {
@@ -441,7 +390,7 @@ mod tests {
 
     use chrono::Utc;
     use sysinfo::MINIMUM_CPU_UPDATE_INTERVAL;
-    use wyrd_spec::experiment::{HardwareLimitation, HardwareRecording, HardwareScope};
+    use wyrd_spec::experiment::{HardwareLimitation, HardwareRecording};
 
     use super::{CPU, DISK, MEMORY, NETWORK, RESIDENT, Sampler, delta};
     use crate::experiments::{Metric, Writer};
@@ -533,9 +482,8 @@ mod tests {
     }
 
     /// A sample over a real interval accounts for every portable field: it
-    /// is measured with its unit, scope and interval, all within the
-    /// published contract, or, when this host cannot observe it, reported as
-    /// a limitation instead of a value.
+    /// is measured within the simplified contract, or, when this host cannot
+    /// observe it, reported as a limitation instead of a value.
     #[test]
     fn a_sample_over_an_interval_accounts_for_every_portable_field() {
         let mut sampler = Sampler::new(HardwareRecording::default());
@@ -546,7 +494,6 @@ mod tests {
 
         for sample in &measurements {
             sample.validate().expect("every sample is valid");
-            assert_eq!(sample.producer_id, sampler.producer);
         }
         let limited = |name: &str| {
             sampler
@@ -555,42 +502,37 @@ mod tests {
                 .iter()
                 .any(|limitation| limitation.measurement == name)
         };
-        let accounted = |name: &str, scope: HardwareScope, unit: &str, interval: bool| {
-            let sample = measurements
-                .iter()
-                .find(|sample| sample.name == name && sample.scope == scope);
+        let accounted_exact = |name: &str| {
+            let sample = measurements.iter().find(|sample| sample.name == name);
             match sample {
-                Some(sample) => {
-                    assert!(!limited(name), "{name} is measured and unavailable");
-                    assert_eq!(sample.unit, unit, "{name}");
-                    assert_eq!(
-                        sample.sample_interval_ms.is_some_and(|ms| ms > 0),
-                        interval,
-                        "{name}"
-                    );
-                    if scope == HardwareScope::Core {
-                        assert!(sample.resource_key.is_some(), "{name} names its core");
-                    }
-                }
+                Some(_) => assert!(!limited(name), "{name} is measured and unavailable"),
                 None => assert!(limited(name), "{name} is neither measured nor unavailable"),
             }
         };
-        accounted(CPU[0], HardwareScope::Host, "percent", true);
-        accounted(CPU[1], HardwareScope::Core, "percent", true);
+        let accounted_prefix = |prefix: &str| {
+            let with_dot = format!("{prefix}.");
+            let sample = measurements
+                .iter()
+                .find(|sample| sample.name.starts_with(&with_dot));
+            match sample {
+                Some(_) => assert!(!limited(prefix), "{prefix} is measured and unavailable"),
+                None => assert!(
+                    limited(prefix),
+                    "{prefix} is neither measured nor unavailable"
+                ),
+            }
+        };
+        accounted_exact(CPU[0]);
+        accounted_prefix(CPU[1]);
         for name in NETWORK {
-            accounted(name, HardwareScope::Host, "bytes", true);
+            accounted_exact(name);
         }
         for name in DISK {
-            accounted(name, HardwareScope::Process, "bytes", true);
+            accounted_exact(name);
         }
-        accounted(RESIDENT, HardwareScope::Process, "bytes", false);
+        accounted_exact(RESIDENT);
         for name in MEMORY {
-            let unit = if name == MEMORY[4] {
-                "percent"
-            } else {
-                "bytes"
-            };
-            accounted(name, HardwareScope::Host, unit, false);
+            accounted_exact(name);
         }
     }
 

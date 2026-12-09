@@ -1,24 +1,31 @@
 //! Run output publication: files, plots, text and JSON become ordinary
-//! Artifact Cards, and declarable Cards become exact Run associations.
+//! Artifact Cards, and declarable Cards become exact Run Card links.
 //!
 //! Every helper publishes through the shared [`Cards`] declaration path and
-//! then queues the Run association. Queue capacity is reserved before
+//! then queues the Run artifact reference (`storage_path`) or Card link.
+//! Uploaded logical paths and their SHA-256 digests are remembered on the
+//! handle so repeating an unchanged upload returns the remembered reference
+//! without uploading or re-enqueuing again. Queue capacity is reserved before
 //! anything is published, so a published Card's exact reference is always
 //! returned: a later delivery failure surfaces on the next call and on
 //! `end`, and the returned reference attaches again without republishing.
 
+use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use crate::cards::CardSelector;
+use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use wyrd_spec::card::artifact::ArtifactSpec;
 use wyrd_spec::envelope::{CardKind, Metadata};
 use wyrd_spec::error::WyrdError;
-use wyrd_spec::experiment::{validate_context, validate_logical_path};
+use wyrd_spec::experiment::{RecordArtifact, validate_logical_path};
 use wyrd_spec::ids::CardName;
 use wyrd_spec::metadata::{Annotations, Labels};
 use wyrd_spec::reference::CardRef;
 
-use super::{CardAssociation, CardRole, ExperimentRun, RunId};
+use super::{ExperimentRun, RunId, UploadedArtifact};
 use crate::authoring::CardDefinition;
 use crate::cards::Cards;
 
@@ -85,12 +92,11 @@ impl ExperimentRun {
     /// A local file or directory is published as an ordinary Artifact Card
     /// named for this Run and `path`; `path` defaults to its basename. A
     /// directory is one collection that keeps each file's path relative to
-    /// it. Publishing the same content at the same path again declares
-    /// nothing new and returns the snapshot already published; changed
-    /// content is a new version, and earlier snapshots stay associated. An
-    /// exact Artifact reference is attached as is, without uploading it
-    /// again; `path` defaults to its Card name. The association is queued
-    /// once the Artifact is Active and delivered like any record.
+    /// it. Repeating an unchanged upload at the same logical path on this
+    /// handle returns the remembered reference without uploading or
+    /// re-enqueuing; changed content publishes a new snapshot and updates the
+    /// remembered reference. An exact Artifact reference is attached as is,
+    /// without uploading it again; `path` defaults to its Card name.
     ///
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an unsafe path, a
@@ -113,7 +119,10 @@ impl ExperimentRun {
                 }
                 let path = path.unwrap_or_else(|| card.name.as_str()).to_owned();
                 validate_logical_path(&path)?;
-                self.writer.reserve()?.queue(output(card.clone(), path));
+                self.writer.check_failed()?;
+                let resolved = self.resolve_card_storage_paths(&card, &path).await?;
+                let reservation = self.writer.reserve_n(resolved.len())?;
+                reservation.queue_artifacts(resolved);
                 Ok(card)
             }
             ArtifactSource::Path(source) => {
@@ -232,26 +241,20 @@ impl ExperimentRun {
         self.publish_bytes(&document, path, "json").await
     }
 
-    /// Link a Card to the Run as an `input` or `output` for the optional
-    /// purpose `context`, and return its exact reference.
+    /// Link a registered or authored Card to the Run and return its exact
+    /// reference.
     ///
     /// An exact reference is linked as is. An authored Card is declared
     /// first through the ordinary Cards path, under the registry's version
-    /// rules, and the reference it registered as is linked. The association
-    /// is queued and delivered like any record.
+    /// rules, and the reference it registered as is linked. The link is
+    /// queued and delivered like any record.
     ///
     /// # Errors
-    /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for an invalid context,
-    /// `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the error that
-    /// stopped an earlier delivery, before anything is declared; and the
-    /// declaration's own errors.
-    pub async fn log_card(
-        &self,
-        card: impl Into<LoggedCard>,
-        role: CardRole,
-        context: Option<&str>,
-    ) -> Result<CardRef, WyrdError> {
-        self.link(card.into(), None, role, context).await
+    /// Returns `WYRD_CLIENT_429_QUEUE_FULL` when the queue is full, or the
+    /// error that stopped an earlier delivery, before anything is declared;
+    /// and the declaration's own errors.
+    pub async fn log_card(&self, card: impl Into<LoggedCard>) -> Result<CardRef, WyrdError> {
+        self.link(card.into(), None).await
     }
 
     /// Link a Data Card to the Run, as [`Self::log_card`] does.
@@ -259,27 +262,15 @@ impl ExperimentRun {
     /// # Errors
     /// Returns `WYRD_EXPERIMENT_422_INVALID_INPUT` for a Card of another
     /// kind; otherwise as [`Self::log_card`].
-    pub async fn log_data(
-        &self,
-        card: impl Into<LoggedCard>,
-        role: CardRole,
-        context: Option<&str>,
-    ) -> Result<CardRef, WyrdError> {
-        self.link(card.into(), Some(CardKind::Data), role, context)
-            .await
+    pub async fn log_data(&self, card: impl Into<LoggedCard>) -> Result<CardRef, WyrdError> {
+        self.link(card.into(), Some(CardKind::Data)).await
     }
 
     /// Link `card`, refused unless it is a `kind` Card when one is named.
     ///
     /// # Errors
     /// As [`Self::log_data`].
-    async fn link(
-        &self,
-        card: LoggedCard,
-        kind: Option<CardKind>,
-        role: CardRole,
-        context: Option<&str>,
-    ) -> Result<CardRef, WyrdError> {
+    async fn link(&self, card: LoggedCard, kind: Option<CardKind>) -> Result<CardRef, WyrdError> {
         let actual = match &card {
             LoggedCard::Exact(card) => &card.kind,
             LoggedCard::Card(card) => card.kind(),
@@ -296,25 +287,17 @@ impl ExperimentRun {
                 ),
             ));
         }
-        if let Some(context) = context {
-            validate_context(context)?;
-        }
         let reservation = self.writer.reserve()?;
         let card = match card {
             LoggedCard::Exact(card) => card,
             LoggedCard::Card(card) => self.cards().await?.declare(*card).await?.root,
         };
-        reservation.queue(CardAssociation {
-            card: card.clone(),
-            role,
-            context: context.map(str::to_owned),
-            path: None,
-        });
+        reservation.queue_card(card.clone());
         Ok(card)
     }
 
-    /// Write `content` to a scratch file named for `path`'s last segment and
-    /// publish it as [`Self::publish`] does.
+    /// Hash `content`, return the remembered reference if unchanged at `path`,
+    /// or write `content` to a scratch file and publish it.
     ///
     /// # Errors
     /// As [`Self::publish`], and an internal error when the scratch file
@@ -325,6 +308,11 @@ impl ExperimentRun {
         path: &str,
         kind: &str,
     ) -> Result<CardRef, WyrdError> {
+        self.writer.check_failed()?;
+        let digest = hex::encode(Sha256::digest(content));
+        if let Some(card) = self.cached_upload(path, &digest) {
+            return Ok(card);
+        }
         let scratch = tempfile::tempdir()
             .map_err(|error| WyrdError::internal(format!("output scratch directory: {error}")))?;
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -332,18 +320,155 @@ impl ExperimentRun {
         tokio::fs::write(&file, content)
             .await
             .map_err(|error| WyrdError::internal(format!("output scratch file: {error}")))?;
-        self.publish(&file, path, kind).await
+        self.publish_single_file(&file, path, kind, digest).await
     }
 
-    /// Publish `source` as the Artifact this Run names for `path`, then
-    /// queue its output association at `path`. Room for the association is
-    /// held first, so a published Artifact's reference is always returned.
+    /// Publish `source` as the Artifact this Run names for `path`, skipping
+    /// unchanged uploads remembered on this handle, then queue its artifact
+    /// reference(s).
     ///
     /// # Errors
     /// Returns the queue's refusal before anything is published, and the
     /// Cards path's upload errors.
     async fn publish(&self, source: &Path, path: &str, kind: &str) -> Result<CardRef, WyrdError> {
+        self.writer.check_failed()?;
+        if source.is_dir() {
+            self.publish_directory(source, path, kind).await
+        } else {
+            let owned = source.to_path_buf();
+            let digest = tokio::task::spawn_blocking(move || sha256_file(&owned))
+                .await
+                .map_err(|error| WyrdError::internal(format!("artifact hashing stopped: {error}")))?
+                .map_err(|error| {
+                    WyrdError::experiment_invalid_input(
+                        "artifact",
+                        format!("{} cannot be read: {error}", source.display()),
+                    )
+                })?;
+            if let Some(card) = self.cached_upload(path, &digest) {
+                return Ok(card);
+            }
+            self.publish_single_file(source, path, kind, digest).await
+        }
+    }
+
+    /// Publish one single file at `source` for logical `path` with precomputed
+    /// lowercase hex `digest`.
+    ///
+    /// # Errors
+    /// Returns the queue's refusal before anything is published, and the
+    /// Cards path's upload errors.
+    async fn publish_single_file(
+        &self,
+        source: &Path,
+        path: &str,
+        kind: &str,
+        digest: String,
+    ) -> Result<CardRef, WyrdError> {
         let reservation = self.writer.reserve()?;
+        let (metadata, spec) = self.artifact_declaration(path, kind);
+        let (card, objects) = self
+            .cards()
+            .await?
+            .upload_artifact_with_objects(source, metadata, spec, false)
+            .await?;
+        let storage_path = if let Some((_, stored)) = objects.into_iter().next() {
+            stored.storage_path
+        } else {
+            let resolved = self.resolve_card_storage_paths(&card, path).await?;
+            match resolved.into_iter().next() {
+                Some(RecordArtifact::File { storage_path, .. }) => storage_path,
+                _ => {
+                    return Err(WyrdError::internal(
+                        "published artifact returned no stored object path",
+                    ));
+                }
+            }
+        };
+        reservation.queue_artifact(RecordArtifact::File {
+            path: path.to_owned(),
+            storage_path: storage_path.clone(),
+        });
+        self.remember_upload(
+            path.to_owned(),
+            UploadedArtifact {
+                sha256: digest,
+                card: card.clone(),
+                storage_path,
+            },
+        );
+        Ok(card)
+    }
+
+    /// Publish a directory `source` at logical prefix `path`, skipping the
+    /// upload when every file in `source` matches the remembered cache.
+    ///
+    /// # Errors
+    /// Returns the queue's refusal before anything is published, and the
+    /// Cards path's upload errors.
+    async fn publish_directory(
+        &self,
+        source: &Path,
+        path: &str,
+        kind: &str,
+    ) -> Result<CardRef, WyrdError> {
+        let owned = source.to_path_buf();
+        let files = tokio::task::spawn_blocking(move || hash_directory(&owned))
+            .await
+            .map_err(|error| WyrdError::internal(format!("directory hashing stopped: {error}")))?
+            .map_err(|error| {
+                WyrdError::experiment_invalid_input(
+                    "artifact",
+                    format!("{} cannot be read: {error}", source.display()),
+                )
+            })?;
+        if !files.is_empty()
+            && let Some(card) = self.cached_directory_upload(path, &files)
+        {
+            return Ok(card);
+        }
+        let reservation = self.writer.reserve_n(files.len().max(1))?;
+        let (metadata, spec) = self.artifact_declaration(path, kind);
+        let (card, objects) = self
+            .cards()
+            .await?
+            .upload_artifact_with_objects(source, metadata, spec, false)
+            .await?;
+        let artifacts: Vec<RecordArtifact> = if objects.is_empty() {
+            self.resolve_card_storage_paths(&card, path).await?
+        } else {
+            objects
+                .into_iter()
+                .map(|(rel, stored)| RecordArtifact::File {
+                    path: format!("{path}/{}", rel.as_str()),
+                    storage_path: stored.storage_path,
+                })
+                .collect()
+        };
+        for artifact in &artifacts {
+            if let RecordArtifact::File {
+                path: logical_path,
+                storage_path,
+            } = artifact
+                && let Some(rel) = logical_path.strip_prefix(&format!("{path}/"))
+                && let Some(digest) = files.get(rel)
+            {
+                self.remember_upload(
+                    logical_path.clone(),
+                    UploadedArtifact {
+                        sha256: digest.clone(),
+                        card: card.clone(),
+                        storage_path: storage_path.clone(),
+                    },
+                );
+            }
+        }
+        reservation.queue_artifacts(artifacts);
+        Ok(card)
+    }
+
+    /// Build the Artifact Card metadata and spec for `path` and `kind`.
+    fn artifact_declaration(&self, path: &str, kind: &str) -> (Metadata, ArtifactSpec) {
         let metadata = Metadata {
             name: artifact_name(&self.run_id, path),
             version: None,
@@ -359,13 +484,135 @@ impl ExperimentRun {
             artifact_kind: kind.to_owned(),
             ..ArtifactSpec::default()
         };
-        let card = self
-            .cards()
-            .await?
-            .upload_artifact(source, metadata, spec, false)
+        (metadata, spec)
+    }
+
+    /// Return the cached Artifact reference if `path` was already uploaded with
+    /// the exact same `sha256`.
+    fn cached_upload(&self, path: &str, sha256: &str) -> Option<CardRef> {
+        let cache = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(path)
+            .filter(|entry| entry.sha256 == sha256)
+            .map(|entry| entry.card.clone())
+    }
+
+    /// Return the cached Artifact reference if every file in `files` matches
+    /// the remembered upload cache under `prefix/` for one consistent Card.
+    fn cached_directory_upload(
+        &self,
+        prefix: &str,
+        files: &BTreeMap<String, String>,
+    ) -> Option<CardRef> {
+        let cache = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut shared_card: Option<&CardRef> = None;
+        for (rel, digest) in files {
+            let logical = format!("{prefix}/{rel}");
+            let entry = cache.get(&logical)?;
+            if entry.sha256 != *digest {
+                return None;
+            }
+            match shared_card {
+                None => shared_card = Some(&entry.card),
+                Some(card) if card == &entry.card => {}
+                Some(_) => return None,
+            }
+        }
+        let card = shared_card?.clone();
+        let dir_prefix = format!("{prefix}/");
+        let cached_under_prefix = cache
+            .keys()
+            .filter(|key| key.starts_with(&dir_prefix))
+            .count();
+        if cached_under_prefix != files.len() {
+            return None;
+        }
+        Some(card)
+    }
+
+    /// Remember an uploaded file snapshot in this handle's local cache.
+    fn remember_upload(&self, path: String, uploaded: UploadedArtifact) {
+        let mut cache = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.insert(path, uploaded);
+    }
+
+    /// Resolve an already-published Artifact Card's file(s) into
+    /// [`RecordArtifact::File`] entries under `logical_path`.
+    ///
+    /// # Errors
+    /// Returns the registry read error or an internal error when the tenant
+    /// identity or file inventory cannot be resolved.
+    async fn resolve_card_storage_paths(
+        &self,
+        card: &CardRef,
+        logical_path: &str,
+    ) -> Result<Vec<RecordArtifact>, WyrdError> {
+        let cards = self.cards().await?;
+        let uid = match &card.uid {
+            Some(uid) => uid.clone(),
+            None => cards
+                .get(CardSelector::exact(card.clone()))
+                .await?
+                .metadata
+                .uid
+                .ok_or_else(|| WyrdError::internal("resolved Artifact Card has no UID"))?,
+        };
+        let inventory = cards
+            .list_artifacts(CardSelector::exact(card.clone()))
             .await?;
-        reservation.queue(output(card.clone(), path.to_owned()));
-        Ok(card)
+        if inventory.artifacts.is_empty() {
+            return Err(WyrdError::experiment_invalid_input(
+                "artifact",
+                format!("{card} has no stored files to attach"),
+            ));
+        }
+        let tenant_id = self.tenant_id_for_storage_path().await?;
+        let single = inventory.artifacts.len() == 1;
+        let mut resolved = Vec::with_capacity(inventory.artifacts.len());
+        for entry in inventory.artifacts {
+            let rel = entry.relative_path.as_str();
+            let path = if single {
+                logical_path.to_owned()
+            } else {
+                format!("{logical_path}/{rel}")
+            };
+            validate_logical_path(&path)?;
+            let storage_path = format!("{tenant_id}/cards/{uid}/{rel}");
+            resolved.push(RecordArtifact::File { path, storage_path });
+        }
+        Ok(resolved)
+    }
+
+    /// Derive the caller's data tenant id from the active access token JWT
+    /// payload or a previously observed tenant-scoped `storage_path`.
+    ///
+    /// # Errors
+    /// Returns an internal error when neither yields a tenant id.
+    async fn tenant_id_for_storage_path(&self) -> Result<String, WyrdError> {
+        if let Some(tenant) = self
+            .uploaded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find_map(|entry| entry.storage_path.split('/').next().map(str::to_owned))
+        {
+            return Ok(tenant);
+        }
+        let token = self.client.access_token().await?;
+        jwt_tenant_id(token.expose()).ok_or_else(|| {
+            WyrdError::internal(
+                "cannot resolve tenant storage path for attached Artifact from access token",
+            )
+        })
     }
 
     /// The registry handle, connected through this Run's client on first use.
@@ -379,14 +626,60 @@ impl ExperimentRun {
     }
 }
 
-/// The output association of the Artifact `card` at `path`.
-fn output(card: CardRef, path: String) -> CardAssociation {
-    CardAssociation {
-        card,
-        role: CardRole::Output,
-        context: None,
-        path: Some(path),
+/// Extract `principal.tenant_id` from a JWT access token without verifying its
+/// signature (the server verifies the token on every request).
+fn jwt_tenant_id(token: &str) -> Option<String> {
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    value
+        .get("principal")
+        .and_then(|principal| principal.get("tenant_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Compute lowercase hex SHA-256 of one regular file using a fixed 64 KiB
+/// read buffer.
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
     }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Walk `root` and return `(relative_path, lowercase_hex_sha256)` for every
+/// regular file beneath it.
+fn hash_directory(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    let mut files = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(std::io::Error::other)?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(rel, sha256_file(&path)?);
+            }
+        }
+    }
+    Ok(files)
 }
 
 /// The Artifact name of output `path` of Run `run_id`: a digest of the

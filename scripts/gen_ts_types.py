@@ -159,7 +159,6 @@ WIRE_ROOTS = [
     "RunQuery",
     "RunRecord",
     "RunSummary",
-    "RunTableOutput",
     # Browser RUM.
     "RumApplication",
     "RumApplicationList",

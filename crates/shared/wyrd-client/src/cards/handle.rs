@@ -403,6 +403,40 @@ impl Cards {
         Ok(receipt.root)
     }
 
+    /// Publish one Artifact as [`Self::upload_artifact`] does and also return
+    /// each uploaded file's server-verified [`wyrd_spec::storage::StoredObjectRef`].
+    ///
+    /// # Errors
+    /// As [`Self::upload_artifact`].
+    pub(crate) async fn upload_artifact_with_objects(
+        &self,
+        source: impl AsRef<Path>,
+        metadata: crate::cards::Metadata,
+        spec: crate::cards::ArtifactSpec,
+        extract: bool,
+    ) -> Result<
+        (
+            CardRef,
+            Vec<(
+                wyrd_spec::registry::RelativeArtifactPath,
+                wyrd_spec::storage::StoredObjectRef,
+            )>,
+        ),
+        WyrdError,
+    > {
+        let source = source.as_ref().to_path_buf();
+        let upload = tokio::task::spawn_blocking(move || {
+            wyrd_loader::ArtifactUpload::prepare(&source, metadata, spec, extract)
+        })
+        .await
+        .map_err(|error| WyrdError::internal(format!("artifact preparation stopped: {error}")))??;
+        let (receipt, objects) =
+            crate::cards::saga::declare_with_objects(&self.engine, &upload.input, None)
+                .await
+                .map_err(WyrdError::from)?;
+        Ok((receipt.root, objects))
+    }
+
     /// Prepare and declare one Artifact upload, returning the ordinary
     /// declaration receipt; the work of [`Self::upload_artifact`].
     ///

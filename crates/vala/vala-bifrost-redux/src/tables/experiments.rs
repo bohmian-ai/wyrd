@@ -1,13 +1,14 @@
 //! `bifrost.experiments.*` — Experiment tracking history.
 //!
-//! Five append-only tables hold what Runs record: lifecycle and metadata
-//! revisions, immutable parameters, user metric observations, hardware
-//! measurements, and Card associations. This module owns their authored schemas and physical
+//! Six append-only tables hold what Runs record: lifecycle and metadata
+//! revisions (`runs`), parameters (`parameters`), user metric observations
+//! (`metrics`), simplified hardware measurements (`hardware`), file/plot and
+//! native table output references (`artifacts`), and registered Card links
+//! (`run_cards`). This module owns their authored schemas and physical
 //! layouts only; the server stages every row through Scribe under a durable
 //! batch fence and reads them back through Oracle. Every row names its exact
 //! Experiment in `experiment_card_uid` and its Run in the managed `run_id`;
-//! every child row also carries its Run's `run_started_at`, so a Run-start
-//! cohort predicate applies to children without a join.
+//! child tables that partition on Run start also carry `run_started_at`.
 
 use std::sync::Arc;
 
@@ -25,11 +26,13 @@ pub const EXPERIMENT_CARD_UID: &str = "experiment_card_uid";
 pub const RUN_SEQUENCE: &str = "run_sequence";
 /// Column holding a row's stable position within its operation.
 pub const RECORD_ORDINAL: &str = "record_ordinal";
-/// Column on every child row holding its Run's server start instant.
+/// Column on Run-start-partitioned child rows holding the Run's server start
+/// instant.
 pub const RUN_STARTED_AT: &str = "run_started_at";
 
-/// Columns every child table declares first: the exact Experiment, the
-/// Run's start instant, and the accepted operation that recorded the row.
+/// Columns Run-start-partitioned child tables declare first: the exact
+/// Experiment, the Run's start instant, and the accepted operation that
+/// recorded the row.
 fn child_fields(own: Vec<Field>) -> Vec<Field> {
     let mut fields = vec![
         utf8(EXPERIMENT_CARD_UID, false),
@@ -48,18 +51,11 @@ fn child_fields(own: Vec<Field>) -> Vec<Field> {
 /// `experiment_version` are the readable identity of `experiment_card_uid`
 /// and the `source_repository_*` columns that of the producing Repository
 /// Card. `status` is `running`, `finished`, `failed`, or `killed`;
-/// `started_at` and `ended_at` are server instants. `closed_sequence` is
-/// set on the terminal revision and names the last operation the Run
-/// accepted. The terminal revision also carries what that history holds:
-/// `expected_parameter_count` distinct parameter names and
-/// `expected_metric_rows`, `expected_hardware_rows` and
-/// `expected_association_rows` child rows, each null while the Run runs and
-/// nonnegative, zero included, once it ended. `table_outputs` lists the
-/// native table outputs the Run has bound, with each one's accepted row
-/// total in `expected_rows` once it ended. A reader holds the complete
-/// history only when the rows visible through `closed_sequence` match every
-/// total. `labels` is the current label map. `hardware_enabled` and
-/// `hardware_limitations` record the producer's sampler state.
+/// `started_at` and `ended_at` are server instants; `recorded_at` is when the
+/// revision was recorded. `closed_sequence` is set on the terminal revision
+/// and names the last operation the Run accepted. `labels` is the current
+/// label map. `hardware_enabled` and `hardware_limitations` record the
+/// producer's sampler state.
 pub struct RunsTable;
 
 impl RunsTable {
@@ -74,22 +70,6 @@ impl RunsTable {
                 utf8("measurement", false),
                 utf8("reason", false),
                 ts_us_utc("observed_at", false),
-            ])),
-            false,
-        )))
-    }
-
-    /// Arrow type of the `table_outputs` column: one element per native table
-    /// output the Run has bound.
-    #[must_use]
-    pub fn table_outputs_type() -> DataType {
-        DataType::List(Arc::new(Field::new(
-            iceberg::spec::LIST_FIELD_NAME,
-            DataType::Struct(Fields::from(vec![
-                utf8("name", false),
-                utf8("table_uid", false),
-                utf8("table_name", false),
-                int64("expected_rows", true),
             ])),
             false,
         )))
@@ -129,11 +109,7 @@ impl DomainTable for RunsTable {
                 false,
             ),
             int64("closed_sequence", true),
-            int64("expected_parameter_count", true),
-            int64("expected_metric_rows", true),
-            int64("expected_hardware_rows", true),
-            int64("expected_association_rows", true),
-            Field::new("table_outputs", Self::table_outputs_type(), false),
+            ts_us_utc("recorded_at", false),
         ])
     }
 
@@ -161,14 +137,13 @@ impl DomainTable for RunsTable {
     }
 }
 
-/// `bifrost.experiments.parameters` — one row per parameter a Run fixed.
+/// `bifrost.experiments.parameters` — one row per parameter a Run recorded.
 ///
-/// Logical identity is the Run and `name`. `value_type` is the parameter's
+/// Logical identity is the Run and `name`; the earliest recorded row
+/// (lowest `run_sequence`) wins on read. `value_type` is the parameter's
 /// wire discriminator (`int`, `float`, `str`, `bool` or `json`) and
 /// exactly its slot is set: integers keep their full Int64 range, and a JSON
-/// value, JSON null included, is held structured in `value_json`. The server
-/// refuses a different value for a recorded name before staging, so this
-/// table holds accepted facts only.
+/// value, JSON null included, is held structured in `value_json`.
 pub struct ParametersTable;
 
 impl DomainTable for ParametersTable {
@@ -233,8 +208,9 @@ impl DomainTable for MetricsTable {
     }
 
     /// Daily partitions on `observed_at`, sorted so one Experiment's named
-    /// series is adjacent across its Runs, newest step first; Blooms on the
-    /// Experiment, Run and metric name a history or ranking selects.
+    /// series is adjacent across its Runs, newest step and observation first;
+    /// Blooms on the Experiment, Run and metric name a history or ranking
+    /// selects.
     fn physical_layout() -> PhysicalLayoutWire {
         daily_layout(
             "observed_at",
@@ -243,6 +219,7 @@ impl DomainTable for MetricsTable {
                 sort_asc("name"),
                 sort_asc(RUN_ID),
                 sort_desc("step"),
+                sort_desc("observed_at"),
             ],
             &[EXPERIMENT_CARD_UID, RUN_ID, "name"],
         )
@@ -251,11 +228,10 @@ impl DomainTable for MetricsTable {
 
 /// `bifrost.experiments.hardware` — one row per hardware measurement.
 ///
-/// Retry identity is the Run, `run_sequence`, and `record_ordinal`. A series
-/// is the Run, `producer_id`, `name`, `scope` (`host`, `process`, `core` or
-/// `interface`), `resource_key` and `unit`, so different producers, cores
-/// and interfaces never merge. `sample_interval_ms`, when set, is positive.
-/// Hardware never appears in user metric history or ranking.
+/// Retry identity and stable pagination tie are the Run, `run_sequence`, and
+/// `record_ordinal`. Measurement names preserve host, process, core, and
+/// interface identity without separate metadata columns. Hardware never
+/// appears in user metric history or ranking.
 pub struct HardwareTable;
 
 impl DomainTable for HardwareTable {
@@ -266,92 +242,104 @@ impl DomainTable for HardwareTable {
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
-        child_fields(vec![
+        with_shared_dimensions(vec![
+            utf8(EXPERIMENT_CARD_UID, false),
+            int64(RUN_SEQUENCE, false),
             int64(RECORD_ORDINAL, false),
-            utf8("producer_id", false),
             utf8("name", false),
             float64("value", false),
             ts_us_utc("observed_at", false),
-            utf8("unit", false),
-            utf8("scope", false),
-            utf8("resource_key", true),
-            int64("sample_interval_ms", true),
         ])
     }
 
-    /// Daily partitions on `observed_at`, sorted so one Run's producer
-    /// series is adjacent in observation order; Blooms on the Experiment,
-    /// Run and series identities a chart selects.
+    /// Daily partitions on `observed_at`, sorted so one Run's samples are
+    /// adjacent in observation order; Blooms on the Experiment, Run, and
+    /// measurement name a chart selects.
     fn physical_layout() -> PhysicalLayoutWire {
         daily_layout(
             "observed_at",
-            vec![
-                sort_asc(EXPERIMENT_CARD_UID),
-                sort_asc(RUN_ID),
-                sort_asc("producer_id"),
-                sort_asc("observed_at"),
-            ],
-            &[
-                EXPERIMENT_CARD_UID,
-                RUN_ID,
-                "name",
-                "producer_id",
-                "resource_key",
-            ],
+            vec![sort_asc(RUN_ID), sort_asc("observed_at")],
+            &[EXPERIMENT_CARD_UID, RUN_ID, "name"],
         )
     }
 }
 
-/// `bifrost.experiments.associations` — one row per Card a Run consumed or
-/// produced.
+/// `bifrost.experiments.artifacts` — one row per file/plot or native table
+/// output reference recorded by a Run.
 ///
-/// `associated_card_uid` is the exact associated version and `card_kind`, `card_name`
-/// and `card_version` its readable identity;
-/// `role` is `input` or `output`, `context` the user's purpose, and
-/// `logical_path` the Run-relative path of a named Artifact output. Reusing a
-/// path keeps the earlier rows: the row with the highest `run_sequence` and
-/// `record_ordinal` is the path's current selection.
-pub struct AssociationsTable;
+/// `path` is the Run-relative logical output name and `kind` is `file` or
+/// `table`. File rows populate `storage_path` (joining
+/// `bifrost.storage.objects.storage_path`); table rows populate `table_uid`
+/// and `table_name`. The other kind's reference fields are null. Reusing a
+/// path keeps earlier rows: the row with the greatest `(run_sequence,
+/// record_ordinal)` is the path's current selection.
+pub struct ArtifactsTable;
 
-impl DomainTable for AssociationsTable {
+impl DomainTable for ArtifactsTable {
     /// Lives in `bifrost.experiments`.
     const NAMESPACE: &'static str = "experiments";
-    /// Table segment of the fixed `bifrost.experiments.associations` FQN.
-    const NAME: &'static str = "associations";
+    /// Table segment of the fixed `bifrost.experiments.artifacts` FQN.
+    const NAME: &'static str = "artifacts";
 
     /// Authored columns in order; managed columns are appended by the catalog.
     fn arrow_fields() -> Vec<Field> {
         child_fields(vec![
             int64(RECORD_ORDINAL, false),
-            utf8("associated_card_uid", false),
-            utf8("card_kind", false),
-            utf8("card_name", false),
-            utf8("card_version", false),
-            utf8("role", false),
-            utf8("context", true),
-            utf8("logical_path", true),
+            utf8("path", false),
+            utf8("kind", false),
+            utf8("storage_path", true),
+            utf8("table_uid", true),
+            utf8("table_name", true),
+            ts_us_utc("recorded_at", false),
         ])
     }
 
     /// Daily partitions on the Run's start, sorted so one Run's output paths
-    /// are adjacent, newest revision first; Blooms on the Experiment, Run and
-    /// associated Card identities a search filters by.
+    /// are adjacent; Blooms on the Run and physical storage path.
     fn physical_layout() -> PhysicalLayoutWire {
         daily_layout(
             RUN_STARTED_AT,
             vec![
                 sort_asc(EXPERIMENT_CARD_UID),
                 sort_asc(RUN_ID),
-                sort_asc("logical_path"),
-                sort_desc(RUN_SEQUENCE),
+                sort_asc("path"),
             ],
-            &[
-                EXPERIMENT_CARD_UID,
-                RUN_ID,
-                "associated_card_uid",
-                "card_name",
-                "logical_path",
-            ],
+            &[RUN_ID, "storage_path"],
+        )
+    }
+}
+
+/// `bifrost.experiments.run_cards` — one row per registered Card linked to a
+/// Run.
+///
+/// `card_uid` is the exact registered version and `card_kind`, `card_name`,
+/// and `card_version` its readable identity.
+pub struct RunCardsTable;
+
+impl DomainTable for RunCardsTable {
+    /// Lives in `bifrost.experiments`.
+    const NAMESPACE: &'static str = "experiments";
+    /// Table segment of the fixed `bifrost.experiments.run_cards` FQN.
+    const NAME: &'static str = "run_cards";
+
+    /// Authored columns in order; managed columns are appended by the catalog.
+    fn arrow_fields() -> Vec<Field> {
+        child_fields(vec![
+            utf8("card_uid", false),
+            utf8("card_kind", false),
+            utf8("card_name", false),
+            utf8("card_version", false),
+            ts_us_utc("recorded_at", false),
+        ])
+    }
+
+    /// Daily partitions on the Run's start, sorted by Experiment and Run;
+    /// Blooms on the Run and linked Card UID.
+    fn physical_layout() -> PhysicalLayoutWire {
+        daily_layout(
+            RUN_STARTED_AT,
+            vec![sort_asc(EXPERIMENT_CARD_UID), sort_asc(RUN_ID)],
+            &[RUN_ID, "card_uid"],
         )
     }
 }
@@ -361,11 +349,12 @@ mod tests {
     use std::collections::BTreeSet;
 
     use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+    use wyrd_spec::vala::api::NullOrderWire;
     use wyrd_types::variant::is_variant;
 
-    use wyrd_spec::vala::api::NullOrderWire;
-
-    use super::{AssociationsTable, HardwareTable, MetricsTable, ParametersTable, RunsTable};
+    use super::{
+        ArtifactsTable, HardwareTable, MetricsTable, ParametersTable, RunCardsTable, RunsTable,
+    };
     use crate::tables::{DomainTable, SHARED_DIMENSIONS, builtin_table};
 
     /// Spell one column as `name: type` with `?` when nullable.
@@ -471,14 +460,19 @@ mod tests {
             .collect()
     }
 
-    /// The five tracking tables are registered built-ins with exactly the
+    /// The six tracking tables are registered built-ins with exactly the
     /// approved columns, types, nullability and physical layouts, and inherit
-    /// the shared dimensions and managed columns once.
+    /// the shared dimensions and managed columns once. The retired
+    /// `associations` table is absent.
     ///
     /// # Panics
     /// Panics when a table drifts from the approved schema or layout.
     #[test]
     fn tracking_tables_match_the_approved_schema() {
+        assert!(
+            builtin_table("experiments", "associations").is_none(),
+            "associations table is retired"
+        );
         assert_schema::<RunsTable>(&[
             "experiment_card_uid: Utf8",
             "experiment_name: Utf8",
@@ -500,19 +494,11 @@ mod tests {
             "hardware_enabled: Boolean",
             "hardware_limitations: List",
             "closed_sequence: Int64?",
-            "expected_parameter_count: Int64?",
-            "expected_metric_rows: Int64?",
-            "expected_hardware_rows: Int64?",
-            "expected_association_rows: Int64?",
-            "table_outputs: List",
+            "recorded_at: Timestamp",
         ]);
         assert_eq!(
             elements(&RunsTable::hardware_limitations_type()),
             ["producer_id?", "measurement", "reason", "observed_at"]
-        );
-        assert_eq!(
-            elements(&RunsTable::table_outputs_type()),
-            ["name", "table_uid", "table_name", "expected_rows?"]
         );
         let child = [
             "experiment_card_uid: Utf8",
@@ -536,26 +522,29 @@ mod tests {
             "step: Int64",
             "observed_at: Timestamp",
         ]));
-        assert_schema::<HardwareTable>(&with_child(&[
+        assert_schema::<HardwareTable>(&[
+            "experiment_card_uid: Utf8",
+            "run_sequence: Int64",
             "record_ordinal: Int64",
-            "producer_id: Utf8",
             "name: Utf8",
             "value: Float64",
             "observed_at: Timestamp",
-            "unit: Utf8",
-            "scope: Utf8",
-            "resource_key: Utf8?",
-            "sample_interval_ms: Int64?",
-        ]));
-        assert_schema::<AssociationsTable>(&with_child(&[
+        ]);
+        assert_schema::<ArtifactsTable>(&with_child(&[
             "record_ordinal: Int64",
-            "associated_card_uid: Utf8",
+            "path: Utf8",
+            "kind: Utf8",
+            "storage_path: Utf8?",
+            "table_uid: Utf8?",
+            "table_name: Utf8?",
+            "recorded_at: Timestamp",
+        ]));
+        assert_schema::<RunCardsTable>(&with_child(&[
+            "card_uid: Utf8",
             "card_kind: Utf8",
             "card_name: Utf8",
             "card_version: Utf8",
-            "role: Utf8",
-            "context: Utf8?",
-            "logical_path: Utf8?",
+            "recorded_at: Timestamp",
         ]));
     }
 
@@ -580,25 +569,29 @@ mod tests {
         );
         assert_eq!(
             layout::<MetricsTable>(),
-            "Day(observed_at) | experiment_card_uid Asc, name Asc, run_id Asc, step Desc | \
-             experiment_card_uid, run_id, name"
+            "Day(observed_at) | experiment_card_uid Asc, name Asc, run_id Asc, step Desc, \
+             observed_at Desc | experiment_card_uid, run_id, name"
         );
         assert_eq!(
             layout::<HardwareTable>(),
-            "Day(observed_at) | experiment_card_uid Asc, run_id Asc, producer_id Asc, \
-             observed_at Asc | experiment_card_uid, run_id, name, producer_id, resource_key"
+            "Day(observed_at) | run_id Asc, observed_at Asc | experiment_card_uid, run_id, name"
         );
         assert_eq!(
-            layout::<AssociationsTable>(),
-            "Day(run_started_at) | experiment_card_uid Asc, run_id Asc, logical_path Asc, \
-             run_sequence Desc | experiment_card_uid, run_id, associated_card_uid, card_name, logical_path"
+            layout::<ArtifactsTable>(),
+            "Day(run_started_at) | experiment_card_uid Asc, run_id Asc, path Asc | \
+             run_id, storage_path"
+        );
+        assert_eq!(
+            layout::<RunCardsTable>(),
+            "Day(run_started_at) | experiment_card_uid Asc, run_id Asc | run_id, card_uid"
         );
         for (name, layout) in [
             ("runs", RunsTable::physical_layout()),
             ("parameters", ParametersTable::physical_layout()),
             ("metrics", MetricsTable::physical_layout()),
             ("hardware", HardwareTable::physical_layout()),
-            ("associations", AssociationsTable::physical_layout()),
+            ("artifacts", ArtifactsTable::physical_layout()),
+            ("run_cards", RunCardsTable::physical_layout()),
         ] {
             assert!(
                 layout

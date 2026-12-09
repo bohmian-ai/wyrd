@@ -22,8 +22,7 @@ use wyrd_client::error::WyrdClientError;
 use wyrd_client::transport::HttpTransport;
 use wyrd_client::{
     Analytics, Evidence, Experiments, GithubConnection, GlobalConfig, OperatorConnections,
-    Principals, Rum,
-    WyrdClient,
+    Principals, Rum, WyrdClient,
 };
 
 use crate::error::WyrdCliError;

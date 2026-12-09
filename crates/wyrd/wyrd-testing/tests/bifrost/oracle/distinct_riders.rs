@@ -12,7 +12,6 @@ use std::sync::Arc;
 use arrow::array::{Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use datafusion::execution::cache::Cache as _;
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
@@ -210,6 +209,9 @@ async fn run_distinct_rider_query(
     Ok((terminal.query_class, batches))
 }
 
+/// Grouped `(count_distinct_k, sum_v, count_star, avg_v)` aggregate tuple.
+type DistinctRiderAgg = (i64, i64, i64, f64);
+
 /// Extracts `(g -> (count_distinct_k, sum_v, count_star, avg_v))` from grouped
 /// distinct+rider result batches, asserting exact Arrow types and unique group
 /// keys.
@@ -220,7 +222,7 @@ async fn run_distinct_rider_query(
 /// repeats across output rows.
 fn collect_distinct_rider_rows(
     batches: &[RecordBatch],
-) -> Result<BTreeMap<String, (i64, i64, i64, f64)>, JourneyError> {
+) -> Result<BTreeMap<String, DistinctRiderAgg>, JourneyError> {
     let mut rows = BTreeMap::new();
     for batch in batches {
         let g_col = batch

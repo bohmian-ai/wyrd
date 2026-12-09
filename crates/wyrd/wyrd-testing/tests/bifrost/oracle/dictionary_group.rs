@@ -12,14 +12,14 @@ use arrow::array::{Array, Int64Array, LargeStringArray, StringArray, StringViewA
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use futures_util::TryStreamExt as _;
-use iceberg::Catalog as _;
-use vala_bifrost_redux::catalog::TenantTableBinding;
+use vala_bifrost_redux::catalog::{TableRef, TenantTableBinding};
+use vala_bifrost_redux::namespaces::BifrostNamespace;
 use vala_bifrost_redux::oracle::{
     enable_work_diagnostics_for_test, inspect_persisted_vortex_dict_values,
 };
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
-use wyrd_spec::vala::api::{BifrostNamespace, BifrostQueryRequest, QueryClass, TableRef};
+use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
 use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta};
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
 
@@ -216,15 +216,16 @@ fn opt_str_at(col: &dyn Array, row: usize) -> Result<Option<String>, JourneyErro
     Err(format!("expected UTF-8 string column, got {:?}", col.data_type()).into())
 }
 
+/// One `(key, count, min_val)` row produced by dictionary-domain grouped queries.
+type DictGroupRow = (Option<String>, i64, Option<String>);
+
 /// Collects `(key, count, min_val)` rows across `batches` and sorts them for
 /// unordered multiset comparison.
 ///
 /// # Errors
 ///
 /// Returns an error when any column type does not match `(Utf8, Int64, Utf8)`.
-fn collect_sorted_group_rows(
-    batches: &[RecordBatch],
-) -> Result<Vec<(Option<String>, i64, Option<String>)>, JourneyError> {
+fn collect_sorted_group_rows(batches: &[RecordBatch]) -> Result<Vec<DictGroupRow>, JourneyError> {
     let mut rows = Vec::new();
     for batch in batches {
         let counts = batch

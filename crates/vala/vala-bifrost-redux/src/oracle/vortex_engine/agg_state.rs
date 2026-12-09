@@ -48,8 +48,6 @@ use super::vector::{
 /// out-of-band `resolved_ready: bool` flags.
 #[derive(Clone, Copy)]
 pub(crate) struct ResolvedSegment<'a> {
-    /// Underlying peeled segment (used for `COUNT(DISTINCT)` column access and `len`).
-    pub(crate) seg: &'a DecodedSegment,
     /// Segment-resolved scatter columns indexed by scatter column index.
     pub(crate) cols: &'a [ResolvedScatterCol],
     /// Mapping from aggregate index `0..aggs.len()` to scatter column index.
@@ -58,11 +56,10 @@ pub(crate) struct ResolvedSegment<'a> {
 
 impl<'a> ResolvedSegment<'a> {
     /// Returns an empty [`ResolvedSegment`] for aggregate plans with no scatter
-    /// columns (`COUNT(*)` / `COUNT(DISTINCT)` only).
+    /// columns (`COUNT(*)` only).
     #[inline]
-    pub(crate) fn empty(seg: &'a DecodedSegment, agg_to_col: &'a [Option<usize>]) -> Self {
+    pub(crate) fn empty(agg_to_col: &'a [Option<usize>]) -> Self {
         Self {
-            seg,
             cols: &[],
             agg_to_col,
         }
@@ -234,13 +231,6 @@ pub(crate) enum AggKind {
         /// Input/output column data type.
         data_type: DataType,
     },
-    /// `COUNT(DISTINCT col)` over `Int32`, `Int64`, or string/binary columns.
-    CountDistinct {
-        /// Column index in the scan's needed-column projection.
-        proj_col: usize,
-        /// Input column data type.
-        input_type: DataType,
-    },
 }
 
 impl AggKind {
@@ -271,12 +261,6 @@ impl AggKind {
         }
     }
 
-    /// Returns `true` when this aggregate is `COUNT(DISTINCT col)`.
-    #[inline]
-    pub(crate) const fn is_count_distinct(&self) -> bool {
-        matches!(self, Self::CountDistinct { .. })
-    }
-
     /// Returns the projected input column index for this aggregate, or `None`
     /// for `COUNT(*)`.
     #[inline]
@@ -289,18 +273,17 @@ impl AggKind {
             | Self::Min { proj_col, .. }
             | Self::Max { proj_col, .. }
             | Self::MinBytes { proj_col, .. }
-            | Self::MaxBytes { proj_col, .. }
-            | Self::CountDistinct { proj_col, .. } => Some(*proj_col),
+            | Self::MaxBytes { proj_col, .. } => Some(*proj_col),
         }
     }
 
     /// Returns the number of 64-bit state words required by this aggregate in
-    /// compact word-packed Phase 2 storage (`1` = 8 B for `CountStar`/`Count`/
-    /// `CountDistinct`; `2` = 16 B for `Sum`/`Avg`/`Min`/`Max`/`MinBytes`/`MaxBytes`).
+    /// compact word-packed Phase 2 storage (`1` = 8 B for `CountStar`/`Count`;
+    /// `2` = 16 B for `Sum`/`Avg`/`Min`/`Max`/`MinBytes`/`MaxBytes`).
     #[inline]
     pub(crate) const fn word_count(&self) -> usize {
         match self {
-            Self::CountStar | Self::Count { .. } | Self::CountDistinct { .. } => 1,
+            Self::CountStar | Self::Count { .. } => 1,
             Self::Sum { .. }
             | Self::Avg { .. }
             | Self::Min { .. }
@@ -323,9 +306,7 @@ impl AggKind {
     /// [`AggregateOutputMode::Partial`], used by the planner to validate schema compatibility.
     pub(crate) fn partial_state_types(&self) -> Vec<DataType> {
         match self {
-            Self::CountStar | Self::Count { .. } | Self::CountDistinct { .. } => {
-                vec![DataType::Int64]
-            }
+            Self::CountStar | Self::Count { .. } => vec![DataType::Int64],
             Self::Sum { output_type, .. } => vec![output_type.clone()],
             Self::Avg { .. } => vec![DataType::UInt64, DataType::Float64],
             Self::Min { data_type, .. }
@@ -336,10 +317,10 @@ impl AggKind {
     }
 
     /// Returns the referenced `proj_col` and its [`ScatterColKind`], or `None`
-    /// when this aggregate requires no scattered input column (`CountStar` or `CountDistinct`).
+    /// when this aggregate requires no scattered input column (`CountStar`).
     pub(crate) fn scatter_requirement(&self) -> Option<(usize, ScatterColKind)> {
         match self {
-            Self::CountStar | Self::CountDistinct { .. } => None,
+            Self::CountStar => None,
             Self::Count { proj_col, .. } => Some((*proj_col, ScatterColKind::Bool)),
             Self::Sum {
                 proj_col,
@@ -376,7 +357,7 @@ impl AggKind {
     /// consume a scattered input column, or `None` for `CountStar`/`CountDistinct`.
     pub(crate) fn inline_payload_input(&self) -> Option<(usize, &DataType, bool)> {
         match self {
-            Self::CountStar | Self::CountDistinct { .. } => None,
+            Self::CountStar => None,
             Self::Count {
                 proj_col,
                 input_type,
@@ -586,7 +567,6 @@ impl AccWordLayout {
                     group_words[offset] = group_words[offset].wrapping_add(run_len);
                 }
             }
-            AggKind::CountDistinct { .. } => {}
             _ => {
                 let mut slot = AccSlot {
                     lo: group_words[offset],
@@ -597,12 +577,6 @@ impl AccWordLayout {
                 group_words[offset + 1] = slot.hi;
             }
         }
-    }
-
-    /// Adds `delta` to a 1-word count accumulator (`CountStar`/`Count`/`CountDistinct`).
-    #[inline]
-    pub(crate) fn add_count(group_words: &mut [u64], offset: usize, delta: u64) {
-        group_words[offset] = group_words[offset].wrapping_add(delta);
     }
 
     /// Unpacks one group's `stride`-word slice into `dst` (reusing `dst`'s capacity).
@@ -691,8 +665,6 @@ pub(crate) enum PreResolvedDictAgg {
         /// Per-active-code [`GermanStr`] handles.
         vals: Vec<GermanStr>,
     },
-    /// Aggregate handled outside the dict co-pre-agg path (`CountDistinct`).
-    NoOp,
 }
 
 impl PreResolvedDictAgg {
@@ -700,7 +672,7 @@ impl PreResolvedDictAgg {
     #[must_use]
     pub(crate) fn allocated_bytes(&self) -> usize {
         match self {
-            Self::CountStar | Self::NoOp => 0,
+            Self::CountStar => 0,
             Self::CountValid(v) => v.capacity(),
             Self::SumI64(v) | Self::MinMaxI64 { vals: v, .. } => {
                 v.capacity() * size_of::<Option<i64>>()
@@ -721,7 +693,6 @@ impl PreResolvedDictAgg {
     pub(crate) fn new_for_kind(kind: &AggKind) -> Self {
         match kind {
             AggKind::CountStar => Self::CountStar,
-            AggKind::CountDistinct { .. } => Self::NoOp,
             AggKind::Count { .. } => Self::CountValid(Vec::new()),
             AggKind::Sum { output_type, .. } => match output_type {
                 DataType::Float32 | DataType::Float64 => Self::SumF64(Vec::new()),
@@ -769,9 +740,7 @@ impl PreResolvedDictAgg {
     ) -> DataFusionResult<()> {
         let k = active_codes.len();
         match (self, kind) {
-            (Self::CountStar, AggKind::CountStar) | (Self::NoOp, AggKind::CountDistinct { .. }) => {
-                Ok(())
-            }
+            (Self::CountStar, AggKind::CountStar) => Ok(()),
             (Self::CountValid(valid), AggKind::Count { .. }) => {
                 valid.clear();
                 let Some(values) = values_opt else {
@@ -1123,7 +1092,6 @@ impl AccSlot {
                     }
                 }
             }
-            AggKind::CountDistinct { .. } => {}
         }
         Ok(())
     }
@@ -1195,7 +1163,6 @@ impl AccSlot {
                     self.update_minmax_bytes(gs, store, *is_min);
                 }
             }
-            PreResolvedDictAgg::NoOp => {}
         }
     }
 
@@ -1319,7 +1286,6 @@ impl AccSlot {
                     self.update_minmax_bytes(gs, &store, is_min);
                 }
             }
-            AggKind::CountDistinct { .. } => {}
         }
         Ok(())
     }
@@ -1409,7 +1375,6 @@ impl AccSlot {
                     self.update_minmax_bytes(gs, store, is_min);
                 }
             }
-            AggKind::CountDistinct { .. } => {}
         }
     }
 
@@ -1492,7 +1457,6 @@ impl AccSlot {
                     self.update_minmax_bytes(gs, store, is_min);
                 }
             }
-            AggKind::CountDistinct { .. } => {}
         }
     }
 
@@ -1500,7 +1464,7 @@ impl AccSlot {
     #[inline]
     pub(crate) fn merge(&mut self, kind: &AggKind, other: Self, store: &StrStore<'_>) {
         match kind {
-            AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+            AggKind::CountStar | AggKind::Count { .. } => {
                 self.lo = self.lo.wrapping_add(other.lo);
             }
             AggKind::Sum { output_type, .. } => {
@@ -1573,9 +1537,6 @@ impl AccSlot {
     ) {
         let num_aggs = aggs.len();
         for (agg_idx, kind) in aggs.iter().enumerate() {
-            if kind.is_count_distinct() {
-                continue;
-            }
             let resolved_col = resolved.col_for_agg(agg_idx);
             Self::update_l2_single_agg_from_resolved(
                 l2_accs,
@@ -1853,7 +1814,6 @@ impl AccSlot {
                     });
                 }
             }
-            AggKind::CountDistinct { .. } => {}
         }
     }
 
@@ -1980,9 +1940,7 @@ impl AccSlot {
     #[inline]
     pub(crate) fn final_i64_opt(self, kind: &AggKind) -> Option<i64> {
         match kind {
-            AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
-                Some(self.lo.cast_signed())
-            }
+            AggKind::CountStar | AggKind::Count { .. } => Some(self.lo.cast_signed()),
             AggKind::Sum { .. } | AggKind::Min { .. } | AggKind::Max { .. } => {
                 (self.hi != 0).then_some(self.lo.cast_signed())
             }
@@ -2035,7 +1993,7 @@ pub(crate) fn emit_agg_arrays(
 ) -> DataFusionResult<Vec<ArrayRef>> {
     let get = |g: usize| slots[g * num_aggs + agg_idx];
     match kind {
-        AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+        AggKind::CountStar | AggKind::Count { .. } => {
             let mut b = Int64Builder::with_capacity(num_groups);
             for g in 0..num_groups {
                 b.append_value(get(g).lo.cast_signed());
@@ -2747,10 +2705,7 @@ impl InlinePayloadSpec {
                     gw[off] = slot.lo;
                     gw[off + 1] = slot.hi;
                 }
-                AggKind::Count { .. }
-                | AggKind::MinBytes { .. }
-                | AggKind::MaxBytes { .. }
-                | AggKind::CountDistinct { .. } => {}
+                AggKind::Count { .. } | AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => {}
             }
         }
     }

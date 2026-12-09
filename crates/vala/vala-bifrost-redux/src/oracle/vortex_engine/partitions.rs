@@ -3,7 +3,6 @@
 use std::sync::{Arc, Mutex};
 
 use super::agg_state::{AccSlot, ScatterSpec, TypedScatterCol};
-use super::count_distinct::{DISTINCT_PARTITIONS, DistinctPartitionChunks};
 use super::german_str::{HashedGermanStr, SharedBorrowedDicts};
 use super::key_layout::{
     FixedKeySchema, FixedPlusStrSchema, GroupKey, KeyLayout, RowBytesKeySchema, StrKeySchema,
@@ -12,7 +11,7 @@ use super::memory::IngestReservationPool;
 use super::unordered_limit::LockedKeys;
 
 /// Number of ingest L1/TLB-resident radix partitions.
-pub(crate) const NUM_PARTITIONS: usize = DISTINCT_PARTITIONS;
+pub(crate) const NUM_PARTITIONS: usize = 32;
 
 /// Fixed block capacity for zero-realloc ingest chunked scatter buffers.
 pub(crate) const SCATTER_BLOCK_CAP: usize = 8_192;
@@ -39,9 +38,6 @@ impl RadixSplitSpec {
 
 /// Per-partition mutex slot for one key type `K` handed from ingest to merge.
 pub(crate) type PartitionSlot<K> = Mutex<Option<PartitionInput<K>>>;
-
-/// Global `COUNT(DISTINCT)` partition slot handed from ingest to merge.
-pub(crate) type GlobalDistinctSlot = Mutex<Option<Vec<(usize, DistinctPartitionChunks<()>)>>>;
 
 /// Pre-aggregated `(keys, accs)` chunk flushed from a worker's L2 table.
 pub(crate) struct FlushedPart<K: GroupKey> {
@@ -145,16 +141,9 @@ pub(crate) struct PartitionInput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Raw scattered chunks from workers that overflowed L2.
     pub(crate) scattered: Vec<PartitionScatter<K>>,
-    /// Grouped `COUNT(DISTINCT)` chunks routed to this partition by
-    /// `group_hash & (NUM_PARTITIONS - 1)`, paired with
-    /// `(agg_idx, chunks, total_pairs_across_all_parts)`.
-    pub(crate) distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
     /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed
     /// keys (`FixedU32`/`FixedU64`), populated only on partition `0`.
     pub(crate) null_acc: Option<Vec<AccSlot>>,
-    /// Optional `COUNT(DISTINCT)` chunks for the single-column `NULL` side group,
-    /// populated only on partition `0`.
-    pub(crate) null_distinct: Vec<(usize, DistinctPartitionChunks<()>)>,
 }
 
 impl<K: GroupKey> Default for PartitionInput<K> {
@@ -162,9 +151,7 @@ impl<K: GroupKey> Default for PartitionInput<K> {
         Self {
             flushed: Vec::new(),
             scattered: Vec::new(),
-            distinct: Vec::new(),
             null_acc: None,
-            null_distinct: Vec::new(),
         }
     }
 }
@@ -203,13 +190,10 @@ pub(crate) struct IngestOutput {
 /// partition array with its owning key schema so merge dispatch cannot
 /// encounter a layout/data mismatch.
 pub(crate) enum IngestPartitions {
-    /// Global aggregation (`Empty` key): merged non-distinct slots +
-    /// `NUM_PARTITIONS` global distinct partitions.
+    /// Global aggregation (`Empty` key): merged accumulator slots.
     Empty {
-        /// Merged non-distinct accumulator slots across all workers.
+        /// Merged accumulator slots across all workers.
         accs: Vec<AccSlot>,
-        /// Per-partition global `COUNT(DISTINCT)` chunks.
-        distinct_parts: [GlobalDistinctSlot; NUM_PARTITIONS],
     },
     /// `NUM_PARTITIONS` partitions of `u32` keys.
     FixedU32 {

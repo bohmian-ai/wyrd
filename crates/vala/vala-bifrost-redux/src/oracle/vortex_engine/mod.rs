@@ -20,7 +20,6 @@
 //!   `MemoryPool` accounting across both stages.
 
 pub(crate) mod agg_state;
-pub(crate) mod count_distinct;
 pub(crate) mod dict_eval;
 pub(crate) mod german_str;
 pub(crate) mod having;
@@ -63,7 +62,6 @@ use vortex::array::VortexSessionExecute as _;
 use vortex_datafusion::{VortexScanBatch, VortexSource};
 
 use self::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
-use self::count_distinct::DistinctPartitionChunks;
 use self::dict_eval::{
     ComputedColSpec, DictEvalCache, DictEvalCtx, SharedDictEvalRegistry, materialize_computed_cols,
 };
@@ -598,7 +596,6 @@ impl VortexAggregateExec {
             assemble_locked_data(locked, &spec.layout, worker_states, &spec.aggs, &store)
         } else {
             assemble_ingest_partitions(worker_states, &spec.layout, &spec.aggs, &store)
-                .map_err(IngestError::from_df)?
         };
 
         Ok(Arc::new(IngestOutput {
@@ -653,42 +650,19 @@ fn assemble_locked_data(
 }
 
 /// Finishes one worker's [`WorkerKeyState`] into the `NUM_PARTITIONS` accumulator array.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if distinct chunk variants disagree across workers.
 fn finish_into_parts<K: GroupKey>(
     state: WorkerKeyState<K>,
     worker_idx: u16,
     aggs: &[AggKind],
     store: &StrStore<'_>,
     parts: &mut [PartitionInput<K>; NUM_PARTITIONS],
-) -> DataFusionResult<()> {
+) {
     let finished = state.finish(worker_idx, aggs);
     for (p, fl_vec) in finished.flushed.into_iter().enumerate() {
         parts[p].flushed.extend(fl_vec);
     }
     for (p, sp_vec) in finished.scattered.into_iter().enumerate() {
         parts[p].scattered.extend(sp_vec);
-    }
-    for (agg_idx, d_parts) in finished.distinct {
-        for (p, chunk) in d_parts.into_iter().enumerate() {
-            if !chunk.is_empty() {
-                if let Some((_, existing, _)) = parts[p]
-                    .distinct
-                    .iter_mut()
-                    .find(|(idx, _, _)| *idx == agg_idx)
-                {
-                    existing.try_push_chunk(chunk)?;
-                } else {
-                    parts[p].distinct.push((
-                        agg_idx,
-                        DistinctPartitionChunks::from_chunk(chunk),
-                        0,
-                    ));
-                }
-            }
-        }
     }
     if let Some(w_null_accs) = finished.null_acc {
         if let Some(merged) = parts[0].null_acc.as_mut() {
@@ -699,119 +673,48 @@ fn finish_into_parts<K: GroupKey>(
             parts[0].null_acc = Some(w_null_accs);
         }
     }
-    for (agg_idx, d_parts) in finished.null_distinct {
-        for chunk in d_parts {
-            if !chunk.is_empty() {
-                if let Some((_, existing)) = parts[0]
-                    .null_distinct
-                    .iter_mut()
-                    .find(|(idx, _)| *idx == agg_idx)
-                {
-                    existing.try_push_chunk(chunk)?;
-                } else {
-                    parts[0]
-                        .null_distinct
-                        .push((agg_idx, DistinctPartitionChunks::from_chunk(chunk)));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Computes total distinct pair counts per aggregate across all `NUM_PARTITIONS`
-/// partitions and stores them alongside each partition's [`DistinctPartitionChunks`]
-/// so merge enables inner parallel sub-bucket dedup only on mathematically skewed
-/// partitions (`part_pairs * NUM_PARTITIONS > total_pairs * 2`).
-fn attach_distinct_totals<K: GroupKey>(
-    parts: &mut [PartitionInput<K>; NUM_PARTITIONS],
-    num_aggs: usize,
-) {
-    let mut totals = vec![0usize; num_aggs];
-    for part in parts.iter() {
-        for (agg_idx, dchunks, _) in &part.distinct {
-            totals[*agg_idx] = totals[*agg_idx].saturating_add(dchunks.total_pairs());
-        }
-    }
-    for part in parts.iter_mut() {
-        for (agg_idx, _, total_pairs) in &mut part.distinct {
-            *total_pairs = totals[*agg_idx];
-        }
-    }
 }
 
 /// Generic ingest partition assembly helper deduplicating all fixed/string layouts.
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if distinct chunk variants disagree across workers.
 fn assemble_parts<K: GroupKey>(
     worker_states: Vec<WorkerState>,
     aggs: &[AggKind],
     store: &StrStore<'_>,
     extract: impl Fn(WorkerState) -> Option<WorkerKeyState<K>>,
-) -> DataFusionResult<[PartitionSlot<K>; NUM_PARTITIONS]> {
+) -> [PartitionSlot<K>; NUM_PARTITIONS] {
     let mut parts: [PartitionInput<K>; NUM_PARTITIONS] =
         std::array::from_fn(|_| PartitionInput::default());
     for (w_idx, st) in worker_states.into_iter().enumerate() {
         if let Some(ks) = extract(st) {
             let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-            finish_into_parts(ks, w16, aggs, store, &mut parts)?;
+            finish_into_parts(ks, w16, aggs, store, &mut parts);
         }
     }
-    attach_distinct_totals(&mut parts, aggs.len());
-    Ok(parts.map(|p| Mutex::new(Some(p))))
+    parts.map(|p| Mutex::new(Some(p)))
 }
 
 /// Collates all workers' ingest states into the `NUM_PARTITIONS`-way [`IngestPartitions`].
-///
-/// # Errors
-///
-/// Returns a [`DataFusionError`] if distinct chunk variants disagree across workers.
 fn assemble_ingest_partitions(
     worker_states: Vec<WorkerState>,
     layout: &KeyLayout,
     aggs: &[AggKind],
     store: &StrStore<'_>,
-) -> DataFusionResult<IngestPartitions> {
+) -> IngestPartitions {
     match layout {
         KeyLayout::Empty => {
             let mut merged_accs: Vec<AccSlot> = aggs.iter().map(AccSlot::init).collect();
-            let mut distinct_parts: [Vec<(usize, DistinctPartitionChunks<()>)>; NUM_PARTITIONS] =
-                std::array::from_fn(|_| Vec::new());
             for (w_idx, st) in worker_states.into_iter().enumerate() {
-                if let WorkerState::Empty { mut accs, distinct } = st {
+                if let WorkerState::Empty { mut accs } = st {
                     let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
                     for (ai, kind) in aggs.iter().enumerate() {
                         accs[ai].tag_arena_id(kind, w16);
                         merged_accs[ai].merge(kind, accs[ai], store);
                     }
-                    for ds in distinct {
-                        let (agg_idx, d_parts) = ds.finish(w16);
-                        for (p, chunk) in d_parts.into_iter().enumerate() {
-                            if !chunk.is_empty() {
-                                if let Some((_, existing)) = distinct_parts[p]
-                                    .iter_mut()
-                                    .find(|(idx, _)| *idx == agg_idx)
-                                {
-                                    existing.try_push_chunk(chunk)?;
-                                } else {
-                                    distinct_parts[p].push((
-                                        agg_idx,
-                                        DistinctPartitionChunks::from_chunk(chunk),
-                                    ));
-                                }
-                            }
-                        }
-                    }
                 }
             }
-            Ok(IngestPartitions::Empty {
-                accs: merged_accs,
-                distinct_parts: distinct_parts.map(|v| Mutex::new(Some(v))),
-            })
+            IngestPartitions::Empty { accs: merged_accs }
         }
-        KeyLayout::FixedU32(schema) => Ok(IngestPartitions::FixedU32 {
+        KeyLayout::FixedU32(schema) => IngestPartitions::FixedU32 {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU32 {
@@ -823,36 +726,36 @@ fn assemble_ingest_partitions(
                     Some(state)
                 }
                 _ => None,
-            })?,
-        }),
-        KeyLayout::FixedU64(schema) => Ok(IngestPartitions::FixedU64 {
+            }),
+        },
+        KeyLayout::FixedU64(schema) => IngestPartitions::FixedU64 {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU64 { state, .. } => Some(state),
                 _ => None,
-            })?,
-        }),
-        KeyLayout::FixedU128(schema) => Ok(IngestPartitions::FixedU128 {
+            }),
+        },
+        KeyLayout::FixedU128(schema) => IngestPartitions::FixedU128 {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::FixedU128 { state, .. } => Some(state),
                 _ => None,
-            })?,
-        }),
-        KeyLayout::GermanStr(schema) => Ok(IngestPartitions::GermanStr {
+            }),
+        },
+        KeyLayout::GermanStr(schema) => IngestPartitions::GermanStr {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::GermanStr { state, .. } => Some(state),
                 _ => None,
-            })?,
-        }),
-        KeyLayout::RowBytes(schema) => Ok(IngestPartitions::RowBytes {
+            }),
+        },
+        KeyLayout::RowBytes(schema) => IngestPartitions::RowBytes {
             schema: schema.clone(),
             parts: assemble_parts(worker_states, aggs, store, |st| match st {
                 WorkerState::RowBytes { state, .. } => Some(state),
                 _ => None,
-            })?,
-        }),
+            }),
+        },
         KeyLayout::FixedPlusStr(schema) => {
             let mut main_parts: [PartitionInput<(u128, german_str::HashedGermanStr)>;
                 NUM_PARTITIONS] = std::array::from_fn(|_| PartitionInput::default());
@@ -863,10 +766,10 @@ fn assemble_ingest_partitions(
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts)?;
+                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts);
                         match fps.empty_str {
                             EmptyStrKeyState::U64(Some(s)) => {
-                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts)?;
+                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
                             }
                             EmptyStrKeyState::U64(None) => {}
                             EmptyStrKeyState::U128(_) => {
@@ -875,25 +778,23 @@ fn assemble_ingest_partitions(
                         }
                     }
                 }
-                attach_distinct_totals(&mut main_parts, aggs.len());
-                attach_distinct_totals(&mut empty_parts, aggs.len());
-                Ok(IngestPartitions::FixedPlusStr {
+                IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
                     main: main_parts.map(|p| Mutex::new(Some(p))),
                     empty_str: EmptyStrPartitions::U64(Box::new(
                         empty_parts.map(|p| Mutex::new(Some(p))),
                     )),
-                })
+                }
             } else {
                 let mut empty_parts: [PartitionInput<u128>; NUM_PARTITIONS] =
                     std::array::from_fn(|_| PartitionInput::default());
                 for (w_idx, st) in worker_states.into_iter().enumerate() {
                     if let WorkerState::FixedPlusStr(fps) = st {
                         let w16 = u16::try_from(w_idx).expect("worker_idx fits in u16");
-                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts)?;
+                        finish_into_parts(fps.main, w16, aggs, store, &mut main_parts);
                         match fps.empty_str {
                             EmptyStrKeyState::U128(Some(s)) => {
-                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts)?;
+                                finish_into_parts(*s, w16, aggs, store, &mut empty_parts);
                             }
                             EmptyStrKeyState::U128(None) => {}
                             EmptyStrKeyState::U64(_) => {
@@ -902,15 +803,13 @@ fn assemble_ingest_partitions(
                         }
                     }
                 }
-                attach_distinct_totals(&mut main_parts, aggs.len());
-                attach_distinct_totals(&mut empty_parts, aggs.len());
-                Ok(IngestPartitions::FixedPlusStr {
+                IngestPartitions::FixedPlusStr {
                     schema: schema.clone(),
                     main: main_parts.map(|p| Mutex::new(Some(p))),
                     empty_str: EmptyStrPartitions::U128(Box::new(
                         empty_parts.map(|p| Mutex::new(Some(p))),
                     )),
-                })
+                }
             }
         }
     }

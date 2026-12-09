@@ -7,7 +7,6 @@ use datafusion::physical_expr_common::binary_view_map::FlatTagTable;
 use super::super::agg_state::{
     AccSlot, AggKind, PreResolvedDictAgg, ResolvedSegment, RowSelection, ScatterSpec,
 };
-use super::super::count_distinct::{DistinctChunkAny, DistinctStreamAny, DistinctValKind};
 use super::super::german_str::{BorrowedDict, StrArena, StrStore, mix_u64, mix_u128, table_hash};
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
@@ -244,12 +243,8 @@ pub(crate) struct FinishedWorkerParts<K: GroupKey> {
     pub(crate) flushed: [Vec<FlushedPart<K>>; NUM_PARTITIONS],
     /// Raw scattered chunks per radix partition.
     pub(crate) scattered: [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
-    /// Grouped `COUNT(DISTINCT)` chunks per aggregate index.
-    pub(crate) distinct: Vec<(usize, [DistinctChunkAny<K>; NUM_PARTITIONS])>,
     /// Optional 1-slot `NULL` side accumulator for single-column nullable fixed keys.
     pub(crate) null_acc: Option<Vec<AccSlot>>,
-    /// Optional global `COUNT(DISTINCT)` chunks for the single-column `NULL` side group.
-    pub(crate) null_distinct: Vec<(usize, [DistinctChunkAny<()>; NUM_PARTITIONS])>,
 }
 
 /// Worker-local ingest state for a generic [`GroupKey`] `K`.
@@ -277,32 +272,15 @@ pub(crate) struct WorkerKeyState<K: GroupKey> {
     completed_scatter_parts: [Vec<PartitionScatter<K>>; NUM_PARTITIONS],
     /// Active scatter block per radix partition.
     scatter_parts: [PartitionScatter<K>; NUM_PARTITIONS],
-    /// Isolated grouped `COUNT(DISTINCT)` streams.
-    distinct_streams: Vec<DistinctStreamAny<K>>,
     /// Dedicated 1-slot `NULL` side accumulator for single-column nullable fixed keys.
     null_acc: Option<Vec<AccSlot>>,
-    /// Dedicated `COUNT(DISTINCT)` streams for the single-column `NULL` side group.
-    null_distinct: Vec<DistinctStreamAny<()>>,
     /// Number of aggregate expressions per group (`aggs.len()`).
     num_aggs: usize,
 }
 
 impl<K: GroupKey> WorkerKeyState<K> {
     /// Creates a new [`WorkerKeyState`] for `aggs` and `scatter_spec`.
-    pub(crate) fn new(aggs: &[AggKind], scatter_spec: &ScatterSpec, is_global: bool) -> Self {
-        let mut distinct_streams = Vec::new();
-        for (agg_idx, agg) in aggs.iter().enumerate() {
-            if let AggKind::CountDistinct {
-                proj_col,
-                input_type,
-            } = agg
-                && let Some(val_kind) = DistinctValKind::from_data_type(input_type)
-            {
-                distinct_streams.push(DistinctStreamAny::new(
-                    agg_idx, *proj_col, val_kind, is_global,
-                ));
-            }
-        }
+    pub(crate) fn new(aggs: &[AggKind], scatter_spec: &ScatterSpec) -> Self {
         Self {
             l2_table: FlatTagTable::new(),
             l2_keys: Vec::new(),
@@ -313,9 +291,7 @@ impl<K: GroupKey> WorkerKeyState<K> {
             flushed_parts: std::array::from_fn(|_| Vec::new()),
             completed_scatter_parts: std::array::from_fn(|_| Vec::new()),
             scatter_parts: std::array::from_fn(|_| PartitionScatter::new(scatter_spec)),
-            distinct_streams,
             null_acc: None,
-            null_distinct: Vec::new(),
             num_aggs: aggs.len(),
         }
     }
@@ -327,12 +303,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
         self.scattered_mode
     }
 
-    /// Returns `true` when this worker has no `COUNT(DISTINCT)` streams.
-    #[inline]
-    pub(crate) fn has_no_distinct_streams(&self) -> bool {
-        self.distinct_streams.is_empty()
-    }
-
     /// Appends pre-partitioned [`FlushedPart`] chunks (e.g. flushed from a
     /// `DenseU32Table`) into this worker's `flushed_parts`.
     pub(crate) fn push_flushed_parts(&mut self, by_part: [FlushedPart<K>; NUM_PARTITIONS]) {
@@ -341,38 +311,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 self.flushed_parts[p].push(chunk);
             }
         }
-    }
-
-    /// Releases worker-local dedup caches on all grouped and `NULL`-side
-    /// `COUNT(DISTINCT)` streams so merge handoff carries zero dead cache bytes.
-    pub(crate) fn clear_distinct_dedup_caches(&mut self) {
-        for ds in &mut self.distinct_streams {
-            ds.clear_dedup_cache();
-        }
-        for ds in &mut self.null_distinct {
-            ds.clear_dedup_cache();
-        }
-    }
-
-    /// Feeds all grouped `COUNT(DISTINCT)` streams for a segment whose
-    /// non-distinct aggregates are handled externally (e.g. by `DenseU32Table`).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
-    /// ingestion or dictionary decoding fails.
-    pub(crate) fn ingest_distinct_streams(
-        &mut self,
-        keys_and_hashes: &[(K, u64)],
-        selection: RowSelection<'_>,
-        seg: &super::super::vector::DecodedSegment,
-        scratch: &mut WorkerScratch<'_>,
-        work: &mut SegmentWorkBufs,
-    ) -> DataFusionResult<()> {
-        for ds in &mut self.distinct_streams {
-            ds.ingest_segment_grouped(keys_and_hashes, selection, seg, scratch, work, None)?;
-        }
-        Ok(())
     }
 
     /// Flushes the L2 table into per-partition [`FlushedPart`] chunks and
@@ -523,101 +461,31 @@ impl<K: GroupKey> WorkerKeyState<K> {
             .iter()
             .map(PartitionScatter::allocated_bytes)
             .sum();
-        let distinct: usize = self
-            .distinct_streams
-            .iter()
-            .map(DistinctStreamAny::allocated_bytes)
-            .sum();
         let null_side: usize = self
             .null_acc
             .as_ref()
-            .map_or(0, |v| v.capacity() * size_of::<AccSlot>())
-            .saturating_add(
-                self.null_distinct
-                    .iter()
-                    .map(DistinctStreamAny::allocated_bytes)
-                    .sum::<usize>(),
-            );
+            .map_or(0, |v| v.capacity() * size_of::<AccSlot>());
         l2.saturating_add(flushed)
             .saturating_add(completed_scatter)
             .saturating_add(active_scatter)
-            .saturating_add(distinct)
             .saturating_add(null_side)
     }
 
-    /// Registers a group key whose only aggregates are `COUNT(DISTINCT)` and
-    /// whose distinct input was SQL `NULL`, ensuring all-NULL groups still emit
-    /// `COUNT(DISTINCT) = 0` without mutating any accumulator slots.
-    #[inline]
-    fn register_distinct_null_group_key(
-        &mut self,
-        key: K,
-        hash: u64,
-        aggs: &[AggKind],
-        local_dicts: &[BorrowedDict],
-        arena: &StrArena,
-    ) {
-        if !self.scattered_mode {
-            let _ = self.l2_get_or_insert(key, hash, aggs, local_dicts, arena);
-            if self.l2_keys.len() >= INGEST_L2_MAX_ENTRIES {
-                self.enter_scatter_mode();
-            }
-            return;
-        }
-        let store = StrStore::single(local_dicts, arena.as_slice());
-        self.scatter_count_only_row(key, hash, &store);
-    }
-
-    /// Runs Phase 1 distinct-stream ingestion and L2 pre-aggregation over
-    /// `keys_and_hashes`, returning the first row index `start_pos` that must
-    /// be scattered (or `keys_and_hashes.len()` when all rows were consumed in
-    /// L2 or `distinct_only` mode).
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
-    /// ingestion or dictionary decoding fails.
-    pub(crate) fn ingest_segment_l2_and_distinct(
+    /// Runs Phase 1 L2 pre-aggregation over `keys_and_hashes`, returning the
+    /// first row index `start_pos` that must be scattered (or
+    /// `keys_and_hashes.len()` when all rows were consumed in L2).
+    pub(crate) fn ingest_segment_l2(
         &mut self,
         keys_and_hashes: &[(K, u64)],
         selection: RowSelection<'_>,
         resolved: ResolvedSegment<'_>,
         aggs: &[AggKind],
-        scratch: &mut WorkerScratch<'_>,
+        scratch: &WorkerScratch<'_>,
         work: &mut SegmentWorkBufs,
-    ) -> DataFusionResult<usize> {
+    ) -> usize {
         if keys_and_hashes.is_empty() {
-            return Ok(0);
+            return 0;
         }
-        let distinct_only = !aggs.is_empty() && aggs.iter().all(AggKind::is_count_distinct);
-        let mut null_positions: Vec<usize> = Vec::new();
-        // 1. Feed isolated COUNT(DISTINCT) streams in one segment-level pass.
-        for (idx, ds) in self.distinct_streams.iter_mut().enumerate() {
-            let track = (distinct_only && idx == 0).then_some(&mut null_positions);
-            ds.ingest_segment_grouped(
-                keys_and_hashes,
-                selection,
-                resolved.seg,
-                scratch,
-                work,
-                track,
-            )?;
-        }
-        if distinct_only {
-            for pos in null_positions {
-                let (key, hash) = keys_and_hashes[pos];
-                self.register_distinct_null_group_key(
-                    key,
-                    hash,
-                    aggs,
-                    scratch.local_dicts,
-                    scratch.arena,
-                );
-            }
-            return Ok(keys_and_hashes.len());
-        }
-
-        // 2. Process rows in L2 mode until selection ends or L2 overflows.
         let mut start_pos = 0usize;
         if !self.scattered_mode {
             if self.num_aggs > 1 {
@@ -669,10 +537,10 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
             if !self.scattered_mode || start_pos >= keys_and_hashes.len() {
-                return Ok(keys_and_hashes.len());
+                return keys_and_hashes.len();
             }
         }
-        Ok(start_pos)
+        start_pos
     }
 
     /// Unified segment ingestion core parameterized by [`RowSelection`] (dense
@@ -681,30 +549,19 @@ impl<K: GroupKey> WorkerKeyState<K> {
     ///
     /// Preserves specialized contiguous vs selected scatter column operations
     /// and uses stack-resident [`IngestRleSwwcStage`] for count-only RLE scatter.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if distinct stream
-    /// ingestion or dictionary decoding fails.
     pub(crate) fn ingest_segment_selection(
         &mut self,
         keys_and_hashes: &[(K, u64)],
         selection: RowSelection<'_>,
         resolved: ResolvedSegment<'_>,
         aggs: &[AggKind],
-        scratch: &mut WorkerScratch<'_>,
+        scratch: &WorkerScratch<'_>,
         work: &mut SegmentWorkBufs,
-    ) -> DataFusionResult<()> {
-        let start_pos = self.ingest_segment_l2_and_distinct(
-            keys_and_hashes,
-            selection,
-            resolved,
-            aggs,
-            scratch,
-            work,
-        )?;
+    ) {
+        let start_pos =
+            self.ingest_segment_l2(keys_and_hashes, selection, resolved, aggs, scratch, work);
         if start_pos >= keys_and_hashes.len() {
-            return Ok(());
+            return;
         }
 
         // 3. Scattered mode: stack-staged count-only RLE or hoisted SoA column scatter.
@@ -751,41 +608,22 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 }
             }
         }
-        Ok(())
     }
 
     /// Accumulates `NULL`-key rows for single-column nullable fixed keys into the
-    /// dedicated 1-slot `null_acc` (and optional `null_distinct` streams) using
-    /// the borrowed [`ResolvedSegment`] view.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if reading distinct
-    /// inputs or dictionary decoding fails.
+    /// dedicated 1-slot `null_acc` using the borrowed [`ResolvedSegment`] view.
     pub(crate) fn ingest_null_rows(
         &mut self,
         null_rows: &[u32],
         resolved: ResolvedSegment<'_>,
         aggs: &[AggKind],
-        scratch: &mut WorkerScratch<'_>,
-        work: &mut SegmentWorkBufs,
-    ) -> DataFusionResult<()> {
+        scratch: &WorkerScratch<'_>,
+    ) {
         if null_rows.is_empty() {
-            return Ok(());
+            return;
         }
         if self.null_acc.is_none() {
             self.null_acc = Some(aggs.iter().map(AccSlot::init).collect());
-            for (agg_idx, agg) in aggs.iter().enumerate() {
-                if let AggKind::CountDistinct {
-                    proj_col,
-                    input_type,
-                } = agg
-                    && let Some(val_kind) = DistinctValKind::from_data_type(input_type)
-                {
-                    self.null_distinct
-                        .push(DistinctStreamAny::new(agg_idx, *proj_col, val_kind, true));
-                }
-            }
         }
         let accs = self.null_acc.as_mut().expect("null_acc initialized");
         let store = StrStore::single(scratch.local_dicts, scratch.arena.as_slice());
@@ -796,10 +634,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 accs[ai].update_from_resolved(kind, col, r, &store);
             }
         }
-        for ds in &mut self.null_distinct {
-            ds.ingest_segment_global_subset(null_rows, resolved.seg, scratch, work)?;
-        }
-        Ok(())
     }
 
     /// Ingests one pre-aggregated dictionary code run `(key, hash)` with
@@ -1128,37 +962,6 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 .saturating_add(extra_base_bytes),
         )?;
 
-        // 3. Grouped COUNT(DISTINCT) streams (syncing incrementally per stream).
-        let ds_count = self.distinct_streams.len();
-        for di in 0..ds_count {
-            self.distinct_streams[di].redecode_compressed(
-                ctx.store,
-                ctx.decoder,
-                ctx.arena,
-                ctx.arena_id,
-                ctx.hasher,
-            )?;
-            tracked.sync(
-                self.allocated_bytes()
-                    .saturating_add(ctx.arena.allocated_bytes())
-                    .saturating_add(extra_base_bytes),
-            )?;
-        }
-        let nd_count = self.null_distinct.len();
-        for di in 0..nd_count {
-            self.null_distinct[di].redecode_compressed_global(
-                ctx.store,
-                ctx.decoder,
-                ctx.arena,
-                ctx.arena_id,
-                ctx.hasher,
-            )?;
-            tracked.sync(
-                self.allocated_bytes()
-                    .saturating_add(ctx.arena.allocated_bytes())
-                    .saturating_add(extra_base_bytes),
-            )?;
-        }
         tracked.sync_exact(
             self.allocated_bytes()
                 .saturating_add(ctx.arena.allocated_bytes())
@@ -1195,27 +998,15 @@ impl<K: GroupKey> WorkerKeyState<K> {
                 self.completed_scatter_parts[p].push(active);
             }
         }
-        let distinct_out = self
-            .distinct_streams
-            .into_iter()
-            .map(|ds| ds.finish(worker_idx))
-            .collect();
         if let Some(accs) = self.null_acc.as_mut() {
             for (ai, kind) in aggs.iter().enumerate() {
                 accs[ai].tag_arena_id(kind, worker_idx);
             }
         }
-        let null_distinct_out = self
-            .null_distinct
-            .into_iter()
-            .map(|ds| ds.finish(worker_idx))
-            .collect();
         FinishedWorkerParts {
             flushed: self.flushed_parts,
             scattered: self.completed_scatter_parts,
-            distinct: distinct_out,
             null_acc: self.null_acc,
-            null_distinct: null_distinct_out,
         }
     }
 }

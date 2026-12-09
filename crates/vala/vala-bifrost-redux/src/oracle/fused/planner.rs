@@ -41,7 +41,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMergeExec;
-use datafusion_distributed::NetworkBoundaryExt as _;
+use datafusion_distributed::{DistributedExec, NetworkBoundaryExt as _};
 use vortex_datafusion::VortexSource;
 
 use super::admission::{
@@ -70,6 +70,10 @@ use super::work_diagnostics_enabled;
 #[must_use]
 pub(crate) fn fuse_vortex_plans(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let fused = rewrite_fused_plans(plan, false);
+    if fused.downcast_ref::<DistributedExec>().is_some() || passes_through_network_boundary(&fused)
+    {
+        return fused;
+    }
     crate::oracle::vortex_engine::planner::fuse_vortex_plans(fused)
 }
 
@@ -88,6 +92,13 @@ fn rewrite_fused_plans(
     node: Arc<dyn ExecutionPlan>,
     preserve_metric_topology: bool,
 ) -> Arc<dyn ExecutionPlan> {
+    // Never descend into a distributed remote stage (`NetworkBoundary`). Remote
+    // stages are serialized over `vortex_stage_codec` and fused on workers via
+    // `fuse_worker_vortex_plans`.
+    if node.is_network_boundary() {
+        return node;
+    }
+
     // Journey 3.6a: ordered row Top-K with late payload gather (supported on
     // both local plans and distributed workers via `metric_topology_child`).
     if let Some(rewritten) = try_fuse_ordered_top_k_scan(&node, preserve_metric_topology) {
@@ -775,10 +786,7 @@ fn build_fused_distinct_exec(
                         expected_types.push(DataType::Float64);
                     }
                 }
-                RiderKind::Min { data_type }
-                | RiderKind::Max { data_type }
-                | RiderKind::MinBytes { data_type }
-                | RiderKind::MaxBytes { data_type } => {
+                RiderKind::Min { data_type } | RiderKind::Max { data_type } => {
                     output_col_remap.push(start);
                     expected_types.push(data_type.clone());
                 }
@@ -1090,6 +1098,9 @@ struct MatchedTopKSortRoot<'a> {
     outer_proj_map: Option<Vec<usize>>,
     /// Exact output schema of the matched root node.
     out_schema: SchemaRef,
+    /// Whether matching peeked across a `NetworkBoundary` into a remote stage
+    /// (read-only inspection for leader-side two-pass decline markers).
+    crossed_network_boundary: bool,
 }
 
 /// Extracts [`MatchedTopKSortRoot`] from a Top-K root (`GlobalLimitExec`,
@@ -1118,49 +1129,61 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
         }
     }
 
-    // Match `SortPreservingMergeExec` -> `[ProjectionExec]` -> `SortExec` or direct `SortExec`.
-    let (sort_exprs, sort_fetch, sort_input, inner_proj) = if let Some(spm) =
-        cur.downcast_ref::<SortPreservingMergeExec>()
-    {
-        let (spm_child, inner_map) = if let Some(p) = spm.input().downcast_ref::<ProjectionExec>() {
-            (p.input(), Some(extract_simple_column_projection(p)?))
-        } else {
-            (spm.input(), None)
-        };
-        let sort = spm_child.downcast_ref::<SortExec>()?;
-        if spm.expr().len() != sort.expr().len() {
-            return None;
-        }
-        for (spm_se, sort_se) in spm.expr().iter().zip(sort.expr().iter()) {
-            if spm_se.options != sort_se.options {
-                return None;
-            }
-            let spm_col = (spm_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let sort_col = (sort_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let mapped = match &inner_map {
-                Some(m) => *m.get(spm_col.index())?,
-                None => spm_col.index(),
+    // Match `SortPreservingMergeExec` -> `[NetworkBoundary]` -> `[SortPreservingMergeExec]`
+    // -> `[ProjectionExec]` -> `SortExec` or direct `SortExec`.
+    let (sort_exprs, sort_fetch, sort_input, inner_proj, crossed_network_boundary) =
+        if let Some(spm) = cur.downcast_ref::<SortPreservingMergeExec>() {
+            let (mut spm_input, crossed) = if spm.input().is_network_boundary() {
+                let stage_plan = spm.input().children().into_iter().next()?;
+                (stage_plan, true)
+            } else {
+                (spm.input(), false)
             };
-            if mapped != sort_col.index() {
+            if crossed && let Some(inner_spm) = spm_input.downcast_ref::<SortPreservingMergeExec>()
+            {
+                spm_input = inner_spm.input();
+            }
+            let (spm_child, inner_map) = if let Some(p) = spm_input.downcast_ref::<ProjectionExec>()
+            {
+                (p.input(), Some(extract_simple_column_projection(p)?))
+            } else {
+                (spm_input, None)
+            };
+            let sort = spm_child.downcast_ref::<SortExec>()?;
+            if spm.expr().len() != sort.expr().len() {
                 return None;
             }
-        }
-        let effective_fetch = match (spm.fetch(), sort.fetch()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
+            for (spm_se, sort_se) in spm.expr().iter().zip(sort.expr().iter()) {
+                if spm_se.options != sort_se.options {
+                    return None;
+                }
+                let spm_col = (spm_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                let sort_col = (sort_se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
+                let mapped = match &inner_map {
+                    Some(m) => *m.get(spm_col.index())?,
+                    None => spm_col.index(),
+                };
+                if mapped != sort_col.index() {
+                    return None;
+                }
+            }
+            let effective_fetch = match (spm.fetch(), sort.fetch()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            (
+                sort.expr().clone(),
+                effective_fetch,
+                sort.input(),
+                inner_map,
+                crossed,
+            )
+        } else {
+            let sort = cur.downcast_ref::<SortExec>()?;
+            (sort.expr().clone(), sort.fetch(), sort.input(), None, false)
         };
-        (
-            sort.expr().clone(),
-            effective_fetch,
-            sort.input(),
-            inner_map,
-        )
-    } else {
-        let sort = cur.downcast_ref::<SortExec>()?;
-        (sort.expr().clone(), sort.fetch(), sort.input(), None)
-    };
 
     let (skip, fetch) = match (global_limit, sort_fetch) {
         (Some((g_skip, g_fetch)), Some(s_fetch)) => {
@@ -1188,6 +1211,7 @@ fn match_top_k_sort_root(node: &Arc<dyn ExecutionPlan>) -> Option<MatchedTopKSor
         sort_input,
         outer_proj_map: combined_proj,
         out_schema,
+        crossed_network_boundary,
     })
 }
 
@@ -1215,11 +1239,16 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
         sort_input,
         outer_proj_map,
         out_schema,
+        mut crossed_network_boundary,
     } = match_top_k_sort_root(node)?;
 
-    // Peel optional CoalescePartitionsExec / ProjectionExec / FilterExec (HAVING)
-    // between SortExec and AggregateExec.
+    // Peel optional CoalescePartitionsExec / NetworkBoundary (read-only) /
+    // ProjectionExec / FilterExec (HAVING) between SortExec and AggregateExec.
     let mut cur = peel_exchange(sort_input);
+    if cur.is_network_boundary() {
+        cur = peel_exchange(cur.children().into_iter().next()?);
+        crossed_network_boundary = true;
+    }
     let mut between_proj: Option<Vec<usize>> = None;
     if let Some(proj) = cur.downcast_ref::<ProjectionExec>() {
         between_proj = Some(extract_simple_column_projection(proj)?);
@@ -1308,13 +1337,7 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
     // lacks complete-domain coverage and must explicitly decline two-pass).
     let (output_mode, bottom_agg) = match outer_agg.mode() {
         AggregateMode::Final | AggregateMode::FinalPartitioned => {
-            let child = peel_exchange(outer_agg.input());
-            if let Some(partial) = child.downcast_ref::<AggregateExec>() {
-                if *partial.mode() != AggregateMode::Partial {
-                    return None;
-                }
-                (AggregateOutputMode::Final, partial)
-            } else if passes_through_network_boundary(outer_agg.input()) {
+            if crossed_network_boundary || passes_through_network_boundary(outer_agg.input()) {
                 if is_single_count_star_agg(outer_agg)
                     && primary_order == PrimaryOrderKind::CountStarDesc
                     && secondary_scalar_order.is_some()
@@ -1322,9 +1345,13 @@ fn try_fuse_two_pass_top_k(node: &Arc<dyn ExecutionPlan>) -> Option<Arc<dyn Exec
                     return decline();
                 }
                 return None;
-            } else {
+            }
+            let child = peel_exchange(outer_agg.input());
+            let partial = child.downcast_ref::<AggregateExec>()?;
+            if *partial.mode() != AggregateMode::Partial {
                 return None;
             }
+            (AggregateOutputMode::Final, partial)
         }
         AggregateMode::Single | AggregateMode::SinglePartitioned => {
             (AggregateOutputMode::Single, outer_agg)
@@ -1474,7 +1501,11 @@ fn try_fuse_ordered_top_k_scan(
         sort_input,
         outer_proj_map,
         out_schema,
+        crossed_network_boundary,
     } = match_top_k_sort_root(node)?;
+    if crossed_network_boundary {
+        return None;
+    }
 
     let leaf = match_vortex_leaf(sort_input)?;
 
@@ -2028,6 +2059,116 @@ mod tests {
                 .downcast_ref::<TwoPassDeclinedMarkerExec>()
                 .is_some(),
             "distributed split-worker grouped Top-K must emit TwoPassDeclinedMarkerExec when work diagnostics are enabled"
+        );
+    }
+
+    /// Proves that `fuse_vortex_plans` keeps `DistributedExec` at the root,
+    /// places `TwoPassDeclinedMarkerExec` only on Stage 0 (above any
+    /// `NetworkBoundary`) when work diagnostics are enabled, and NEVER mutates
+    /// any remote stage below a `NetworkBoundary`.
+    #[tokio::test]
+    async fn distributed_exec_keeps_root_and_never_mutates_remote_stages() {
+        fn contains_declined_marker(plan: &Arc<dyn ExecutionPlan>) -> bool {
+            if plan.downcast_ref::<TwoPassDeclinedMarkerExec>().is_some() {
+                return true;
+            }
+            plan.children().into_iter().any(contains_declined_marker)
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k1", DataType::Utf8, false),
+            Field::new("k2", DataType::Utf8, false),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["a", "a", "b"])),
+                Arc::new(StringArray::from(vec!["x", "x", "y"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .expect("batch");
+        let ctx = SessionContext::new();
+        let mem = Arc::new(MemTable::try_new(schema, vec![vec![batch]]).expect("mem"));
+        ctx.register_table("t", mem).expect("register");
+
+        let baseline = ctx
+            .sql("SELECT k1, k2, COUNT(*) AS c FROM t GROUP BY k1, k2 ORDER BY c DESC, k1 ASC LIMIT 2")
+            .await
+            .expect("sql")
+            .create_physical_plan()
+            .await
+            .expect("plan");
+
+        // Build a 3-stage plan:
+        //   DistributedExec
+        //     -> SortPreservingMergeExec(fetch=2)
+        //       -> NetworkCoalesceExec (stage boundary)
+        //         -> SortExec(fetch=2) -> AggregateExec(Final) -> NetworkCoalesceExec -> Partial
+        let remote_stage2 = baseline
+            .transform_up(|node| {
+                if let Some(agg) = node.downcast_ref::<AggregateExec>()
+                    && matches!(
+                        agg.mode(),
+                        AggregateMode::Final | AggregateMode::FinalPartitioned
+                    )
+                {
+                    let partial_stage = Arc::clone(peel_exchange(agg.input()));
+                    let net: Arc<dyn ExecutionPlan> =
+                        Arc::new(NetworkCoalesceExec::try_new(partial_stage, 2, 1).expect("net"));
+                    let replaced = node
+                        .clone()
+                        .replace_children(
+                            vec![net],
+                            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                        )
+                        .expect("replace child");
+                    return Ok(Transformed::yes(replaced));
+                }
+                Ok(Transformed::no(node))
+            })
+            .expect("transform")
+            .data;
+
+        let sort_exprs = remote_stage2
+            .downcast_ref::<SortExec>()
+            .map(|s| s.expr().clone())
+            .or_else(|| {
+                remote_stage2
+                    .downcast_ref::<SortPreservingMergeExec>()
+                    .map(|s| s.expr().clone())
+            })
+            .expect("root sort");
+        let net_stage0: Arc<dyn ExecutionPlan> =
+            Arc::new(NetworkCoalesceExec::try_new(remote_stage2, 2, 1).expect("net0"));
+        let spm_stage0: Arc<dyn ExecutionPlan> =
+            Arc::new(SortPreservingMergeExec::new(sort_exprs, net_stage0).with_fetch(Some(2)));
+        let dist_root: Arc<dyn ExecutionPlan> = Arc::new(DistributedExec::new(spm_stage0));
+
+        // Diagnostics OFF: DistributedExec stays at root, no marker anywhere.
+        let fused_off = fuse_vortex_plans(Arc::clone(&dist_root));
+        assert!(fused_off.downcast_ref::<DistributedExec>().is_some());
+        assert!(!contains_declined_marker(&fused_off));
+
+        // Diagnostics ON: DistributedExec stays at root, Stage 0 child is wrapped
+        // in TwoPassDeclinedMarkerExec, and remote stage below NetworkBoundary is untouched.
+        let _diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
+        let fused_on = fuse_vortex_plans(dist_root);
+        let dist = fused_on
+            .downcast_ref::<DistributedExec>()
+            .expect("DistributedExec must remain at root");
+        let stage0 = dist.children()[0];
+        let marker = stage0
+            .downcast_ref::<TwoPassDeclinedMarkerExec>()
+            .expect("Stage 0 must be wrapped in TwoPassDeclinedMarkerExec");
+        // Verify nothing inside or below the NetworkBoundary was wrapped.
+        let spm = marker.children()[0];
+        let net = spm.children()[0];
+        assert!(net.is_network_boundary());
+        assert!(
+            !contains_declined_marker(net),
+            "remote stages below NetworkBoundary must never contain TwoPassDeclinedMarkerExec"
         );
     }
 }

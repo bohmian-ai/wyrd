@@ -18,7 +18,6 @@
 mod radix;
 mod table;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::array::ArrayRef;
@@ -29,12 +28,11 @@ use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::memory_pool::MemoryPool;
 
 use self::radix::{
-    DistinctBucketList, RadixScatterDst, RadixScatterInput, ScatteredSlice, scatter_into_flat_slab,
+    RadixScatterDst, RadixScatterInput, ScatteredSlice, scatter_into_flat_slab,
     scatter_into_owned_buckets, scatter_into_radix_buckets_in_place, scatter_slice_into_flat_slab,
 };
 use self::table::{MergeScratch, MergeTable};
 use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec};
-use super::count_distinct::DistinctPartitionChunks;
 use super::german_str::{BYTE_HASHER_SEED, GermanStr, StrStore};
 use super::having::{HavingPredicate, matches_all_having};
 use super::key_layout::{FixedPlusStrOutputSlot, GroupKey};
@@ -114,8 +112,6 @@ pub(crate) struct MergeContext<'a> {
     pub(crate) hasher: &'a LocalByteHasher,
     /// Output `RecordBatch` schema.
     pub(crate) output_schema: &'a SchemaRef,
-    /// Task memory pool for child reservations (e.g. `COUNT(DISTINCT)` dedup).
-    pub(crate) memory_pool: &'a Arc<dyn MemoryPool>,
     /// Ingest reservation pool shrunk as merge drains worker chunks.
     pub(crate) ingest_res: &'a IngestReservationPool,
 }
@@ -182,7 +178,6 @@ pub(crate) fn aggregate_output_partition(
         store: &store,
         hasher: &hasher,
         output_schema,
-        memory_pool,
         ingest_res: &ingest.ingest_reservations,
     };
 
@@ -191,124 +186,17 @@ pub(crate) fn aggregate_output_partition(
         .collect();
 
     match &ingest.data {
-        IngestPartitions::Empty {
-            accs,
-            distinct_parts,
-        } => {
+        IngestPartitions::Empty { accs } => {
             if out_part != 0 {
                 return Ok(Vec::new());
             }
             if ingest.total_rows == 0 && mode == AggregateOutputMode::Partial {
                 return Ok(Vec::new());
             }
-            let mut final_accs = accs.clone();
-            let mut work_items: Vec<(usize, DistinctPartitionChunks<()>)> = Vec::new();
-            for slot in distinct_parts {
-                if let Some(agg_chunks) = take_slot(slot)? {
-                    work_items.extend(agg_chunks);
-                }
-            }
-            if work_items.len() <= 1 {
-                for (agg_idx, chunks) in work_items {
-                    let mut uniq = 0u64;
-                    chunks.dedup(
-                        &store,
-                        &hasher,
-                        memory_pool,
-                        Some(&ingest.ingest_reservations),
-                        |(), delta| {
-                            uniq += delta;
-                            Ok(())
-                        },
-                    )?;
-                    final_accs[agg_idx].add_count(uniq);
-                }
-            } else {
-                type GlobalDistinctWorkItem = (usize, DistinctPartitionChunks<()>);
-                let avail =
-                    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-                let num_threads = work_items.len().min(avail).clamp(1, NUM_PARTITIONS);
-                let slots: Vec<Mutex<Option<GlobalDistinctWorkItem>>> = work_items
-                    .into_iter()
-                    .map(|item| Mutex::new(Some(item)))
-                    .collect();
-                let next_idx = AtomicUsize::new(0);
-                let store_ref = &store;
-                let hasher_ref = &hasher;
-                let ingest_res_ref = &ingest.ingest_reservations;
-                let thread_results: Vec<DataFusionResult<Vec<(usize, u64)>>> =
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = (0..num_threads)
-                            .map(|_| {
-                                let slots = &slots;
-                                let next_idx = &next_idx;
-                                s.spawn(move || -> DataFusionResult<Vec<(usize, u64)>> {
-                                    let mut local = Vec::new();
-                                    loop {
-                                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                                        if idx >= slots.len() {
-                                            break;
-                                        }
-                                        let taken = {
-                                            let mut guard = slots[idx].lock().map_err(|_| {
-                                                DataFusionError::Execution(
-                                                    "global distinct slot lock poisoned".to_owned(),
-                                                )
-                                            })?;
-                                            guard.take()
-                                        };
-                                        if let Some((agg_idx, chunks)) = taken {
-                                            let mut uniq = 0u64;
-                                            // Outer loop already parallelizes across the
-                                            // `NUM_PARTITIONS` value-hash partitions; disable
-                                            // inner sub-bucket threads to avoid oversubscription.
-                                            chunks.dedup_with_threshold(
-                                                store_ref,
-                                                hasher_ref,
-                                                memory_pool,
-                                                Some(ingest_res_ref),
-                                                usize::MAX,
-                                                |(), delta| {
-                                                    uniq += delta;
-                                                    Ok(())
-                                                },
-                                            )?;
-                                            local.push((agg_idx, uniq));
-                                        }
-                                    }
-                                    Ok(local)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| {
-                                h.join().map_err(|_| {
-                                    DataFusionError::Execution(
-                                        "global distinct thread panicked".to_owned(),
-                                    )
-                                })?
-                            })
-                            .collect()
-                    });
-                for res in thread_results {
-                    for (agg_idx, uniq) in res? {
-                        final_accs[agg_idx].add_count(uniq);
-                    }
-                }
-            }
-            if !matches_all_having(having, &final_accs, aggs) {
+            if !matches_all_having(having, accs, aggs) {
                 return Ok(Vec::new());
             }
-            build_output_batches(
-                output_schema,
-                Vec::new(),
-                aggs,
-                mode,
-                &final_accs,
-                1,
-                &store,
-            )
+            build_output_batches(output_schema, Vec::new(), aggs, mode, accs, 1, &store)
         }
         IngestPartitions::Locked {
             locked,
@@ -557,11 +445,7 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
     /// decoding, or batch construction fails.
     fn process_leaf(
         &mut self,
-        bucket: (
-            &FlushedPart<K>,
-            ScatteredSlice<'_, K>,
-            DistinctBucketList<K>,
-        ),
+        bucket: (&FlushedPart<K>, ScatteredSlice<'_, K>),
         row_scratch: &mut Vec<AccSlot>,
         ctx: &MergeContext<'_>,
         tracked: &mut TrackedReservation,
@@ -571,7 +455,7 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
             &impl Fn(&[Option<K>]) -> DataFusionResult<Vec<ArrayRef>>,
         ),
     ) -> DataFusionResult<()> {
-        let (flushed, scattered, distinct) = bucket;
+        let (flushed, scattered) = bucket;
         let (key_sort_val, decode_keys) = callbacks;
         let MergeContext {
             aggs,
@@ -581,7 +465,7 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
             output_schema,
             ..
         } = *ctx;
-        if flushed.keys.is_empty() && scattered.is_empty() && distinct.is_empty() {
+        if flushed.keys.is_empty() && scattered.is_empty() {
             return Ok(());
         }
         self.table.clear();
@@ -601,13 +485,7 @@ impl<'a, K: GroupKey> LeafBucketExecutor<'a, K> {
                 &mut prev_alloc,
             )?;
         }
-        let distinct_bytes: usize = distinct.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
-        if !distinct.is_empty() {
-            self.table
-                .apply_distinct(distinct, ctx, tracked, merge_base, false)?;
-        }
-        let retained_after_distinct = retained_bytes.saturating_sub(distinct_bytes);
-        let merge_table_base = retained_after_distinct.saturating_add(self.table.allocated_bytes());
+        let merge_table_base = retained_bytes.saturating_add(self.table.allocated_bytes());
         tracked.sync(merge_table_base.saturating_add(topk_bytes))?;
 
         let stride = self.table.word_layout.stride;
@@ -794,32 +672,20 @@ fn execute_merge_partition_inner<K: GroupKey>(
         mode,
         having,
         store,
-        hasher,
         output_schema,
-        memory_pool,
-        ingest_res,
         ..
     } = *ctx;
     let total_rows: usize = inp.flushed.iter().map(|f| f.keys.len()).sum::<usize>()
         + inp.scattered.iter().map(|s| s.keys.len()).sum::<usize>();
-    if total_rows == 0 && inp.distinct.is_empty() && inp.null_acc.is_none() {
+    if total_rows == 0 && inp.null_acc.is_none() {
         return Ok(Vec::new());
     }
 
     // Finalize optional single-column `NULL` side accumulator (partition 0 only).
-    let null_group: Option<Vec<AccSlot>> = if let Some(mut null_accs) = inp.null_acc.take() {
-        for (agg_idx, dchunks) in inp.null_distinct.drain(..) {
-            let mut uniq = 0u64;
-            dchunks.dedup(store, hasher, memory_pool, Some(ingest_res), |(), delta| {
-                uniq += delta;
-                Ok(())
-            })?;
-            null_accs[agg_idx].add_count(uniq);
-        }
-        matches_all_having(having, &null_accs, aggs).then_some(null_accs)
-    } else {
-        None
-    };
+    let null_group: Option<Vec<AccSlot>> = inp
+        .null_acc
+        .take()
+        .filter(|null_accs| matches_all_having(having, null_accs, aggs));
 
     // Direct path for small partitions: single L2-resident table.
     if total_rows <= thresholds.direct {
@@ -834,7 +700,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             scratch_bytes,
             true,
         )?;
-        table.apply_distinct(inp.distinct, ctx, tracked, scratch_bytes, true)?;
         let base_bytes = table.allocated_bytes().saturating_add(scratch_bytes);
         let res = table.emit_results(
             null_group,
@@ -887,7 +752,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             RadixScatterInput {
                 flushed: inp.flushed,
                 scattered: inp.scattered,
-                distinct: inp.distinct,
                 spec: RadixSplitSpec {
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
@@ -907,13 +771,10 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     accs: Vec::new(),
                 },
             );
-            let mid_dist = std::mem::take(&mut mid.distinct[m]);
             let mid_sc = mid.slab.bucket(m);
             let mid_fl_bytes = mid_fl.allocated_bytes();
-            let mid_dist_bytes: usize = mid_dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
-            if mid_fl.keys.is_empty() && mid_sc.is_empty() && mid_dist.is_empty() {
-                mid_retained =
-                    mid_retained.saturating_sub(mid_fl_bytes.saturating_add(mid_dist_bytes));
+            if mid_fl.keys.is_empty() && mid_sc.is_empty() {
+                mid_retained = mid_retained.saturating_sub(mid_fl_bytes);
                 continue;
             }
             let topk_bytes = executor.topk_bytes();
@@ -924,7 +785,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             let mut leaf = scatter_slice_into_flat_slab(
                 Some(mid_fl),
                 mid_sc,
-                mid_dist,
                 RadixSplitSpec {
                     num_buckets: pass2_fanout,
                     shift: MERGE_PASS2_SHIFT,
@@ -933,8 +793,8 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 ctx,
                 tracked,
             )?;
-            mid_retained = mid_retained.saturating_sub(mid_fl_bytes.saturating_add(mid_dist_bytes));
-            let mut leaf_retained = leaf.total_bytes;
+            mid_retained = mid_retained.saturating_sub(mid_fl_bytes);
+            let leaf_retained = leaf.total_bytes;
             tracked.sync(
                 mid_retained
                     .saturating_add(leaf_retained)
@@ -942,13 +802,12 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     .saturating_add(scratch.allocated_bytes())
                     .saturating_add(topk_bytes),
             )?;
-            for (b, dist) in leaf.distinct.into_iter().enumerate() {
-                let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+            for b in 0..pass2_fanout {
                 let retained = mid_retained
                     .saturating_add(leaf_retained)
                     .saturating_add(scratch.allocated_bytes());
                 executor.process_leaf(
-                    (&leaf.flushed[b], leaf.slab.bucket(b), dist),
+                    (&leaf.flushed[b], leaf.slab.bucket(b)),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -956,7 +815,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
                     (key_sort_val, decode_keys),
                 )?;
                 leaf.flushed[b].clear();
-                leaf_retained = leaf_retained.saturating_sub(this_dist_bytes);
             }
             drop(leaf.flushed);
             drop(leaf.slab);
@@ -970,7 +828,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             RadixScatterInput {
                 flushed: inp.flushed,
                 scattered: inp.scattered,
-                distinct: inp.distinct,
                 spec: RadixSplitSpec {
                     num_buckets: MERGE_TWO_LEVEL_FANOUT,
                     shift: MERGE_RADIX_SHIFT,
@@ -1008,7 +865,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 RadixScatterInput {
                     flushed: mid_flushed,
                     scattered: mid_scattered,
-                    distinct: mid.distinct,
                     spec: RadixSplitSpec {
                         num_buckets: MERGE_TWO_LEVEL_FANOUT,
                         shift: MERGE_PASS2_SHIFT,
@@ -1032,11 +888,7 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 let leaf_bytes_this = leaf.allocated_bytes();
                 let retained = outer_bytes.saturating_add(scratch.allocated_bytes());
                 executor.process_leaf(
-                    (
-                        &leaf.flushed,
-                        ScatteredSlice::from_scatter(&leaf.scattered),
-                        leaf.distinct,
-                    ),
+                    (&leaf.flushed, ScatteredSlice::from_scatter(&leaf.scattered)),
                     &mut scratch.row_scratch,
                     ctx,
                     tracked,
@@ -1056,7 +908,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             RadixScatterInput {
                 flushed: inp.flushed,
                 scattered: inp.scattered,
-                distinct: inp.distinct,
                 spec: RadixSplitSpec {
                     num_buckets: MERGE_SUB_BUCKETS_NARROW,
                     shift: MERGE_RADIX_SHIFT,
@@ -1067,12 +918,11 @@ fn execute_merge_partition_inner<K: GroupKey>(
             ctx,
             tracked,
         )?;
-        let mut flat_retained = flat.total_bytes;
-        for (sb, dist) in flat.distinct.into_iter().enumerate() {
-            let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
+        let flat_retained = flat.total_bytes;
+        for sb in 0..MERGE_SUB_BUCKETS_NARROW {
             let retained = flat_retained.saturating_add(scratch.allocated_bytes());
             executor.process_leaf(
-                (&flat.flushed[sb], flat.slab.bucket(sb), dist),
+                (&flat.flushed[sb], flat.slab.bucket(sb)),
                 &mut scratch.row_scratch,
                 ctx,
                 tracked,
@@ -1080,7 +930,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
                 (key_sort_val, decode_keys),
             )?;
             flat.flushed[sb].clear();
-            flat_retained = flat_retained.saturating_sub(this_dist_bytes);
         }
         drop(flat.flushed);
         drop(flat.slab);
@@ -1098,11 +947,10 @@ fn execute_merge_partition_inner<K: GroupKey>(
             .row_scratch
             .capacity()
             .saturating_mul(size_of::<AccSlot>());
-        let (sb_distinct, _sb_bytes) = scatter_into_radix_buckets_in_place(
+        let _sb_bytes = scatter_into_radix_buckets_in_place(
             RadixScatterInput {
                 flushed: inp.flushed,
                 scattered: inp.scattered,
-                distinct: inp.distinct,
                 spec: RadixSplitSpec {
                     num_buckets: num_sb,
                     shift: MERGE_RADIX_SHIFT,
@@ -1118,18 +966,12 @@ fn execute_merge_partition_inner<K: GroupKey>(
             ctx,
             tracked,
         )?;
-        let mut dist_bytes: usize = sb_distinct
-            .iter()
-            .flat_map(|v| v.iter())
-            .map(|(_, d, _)| d.allocated_bytes())
-            .sum();
-        for (sb, dist) in sb_distinct.into_iter().enumerate() {
-            let this_dist_bytes: usize = dist.iter().map(|(_, d, _)| d.allocated_bytes()).sum();
-            let retained = scratch.allocated_bytes().saturating_add(dist_bytes);
+        for sb in 0..num_sb {
+            let retained = scratch.allocated_bytes();
             let fl = &scratch.sb_flushed[sb];
             let sp = ScatteredSlice::from_scatter(&scratch.sb_scattered[sb]);
             executor.process_leaf(
-                (fl, sp, dist),
+                (fl, sp),
                 &mut scratch.row_scratch,
                 ctx,
                 tracked,
@@ -1138,7 +980,6 @@ fn execute_merge_partition_inner<K: GroupKey>(
             )?;
             scratch.sb_flushed[sb].clear();
             scratch.sb_scattered[sb].clear();
-            dist_bytes = dist_bytes.saturating_sub(this_dist_bytes);
         }
     }
 

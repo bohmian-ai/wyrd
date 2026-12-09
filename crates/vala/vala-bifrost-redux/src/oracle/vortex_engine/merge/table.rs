@@ -10,13 +10,12 @@ use datafusion::physical_expr_common::binary_view_map::{FlatTagTable, prefetch_s
 use super::super::agg_state::{
     AccSlot, AccWordLayout, AggKind, InlineFastPlan, InlinePayloadSpec, ScatterSpec,
 };
-use super::super::count_distinct::{DISTINCT_PARALLEL_THRESHOLD, DistinctPartitionChunks};
 use super::super::german_str::{StrStore, table_hash};
 use super::super::having::matches_all_having;
 use super::super::key_layout::GroupKey;
 use super::super::memory::TrackedReservation;
 use super::super::output::build_output_batches;
-use super::super::partitions::{FlushedPart, NUM_PARTITIONS, PartitionScatter};
+use super::super::partitions::{FlushedPart, PartitionScatter};
 use super::super::top_k::{BorrowedSortVal, StreamingTopK};
 use super::MergeContext;
 use super::radix::{ScatteredSlice, estimate_sb_bytes};
@@ -553,63 +552,6 @@ impl<K: GroupKey> MergeTable<K> {
             if release_ingest {
                 ctx.ingest_res.release(freed);
             }
-        }
-        Ok(())
-    }
-
-    /// Deduplicates grouped `COUNT(DISTINCT)` chunks into `self`, enabling
-    /// inner 64-sub-bucket parallelism only when this partition/bucket is
-    /// mathematically skewed (`part_pairs >= 512K && part_pairs * NUM_PARTITIONS > total_pairs * 2`)
-    /// so uniform queries never oversubscribe OS threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`datafusion::error::DataFusionError`] if memory reservation
-    /// hits the task pool limit.
-    pub(crate) fn apply_distinct(
-        &mut self,
-        distinct: Vec<(usize, DistinctPartitionChunks<K>, usize)>,
-        ctx: &MergeContext<'_>,
-        tracked: &mut TrackedReservation,
-        base_bytes: usize,
-        release_ingest: bool,
-    ) -> DataFusionResult<()> {
-        let ingest_opt = release_ingest.then_some(ctx.ingest_res);
-        let stride = self.word_layout.stride;
-        for (agg_idx, dchunks, total_distinct_pairs) in distinct {
-            let part_pairs = dchunks.total_pairs();
-            let is_skewed = part_pairs >= DISTINCT_PARALLEL_THRESHOLD
-                && part_pairs.saturating_mul(NUM_PARTITIONS)
-                    > total_distinct_pairs.saturating_mul(2);
-            let parallel_threshold = if is_skewed {
-                DISTINCT_PARALLEL_THRESHOLD
-            } else {
-                usize::MAX
-            };
-            let agg_off = self.word_layout.offsets[agg_idx];
-            let mut prev_alloc = self.allocated_bytes();
-            dchunks.dedup_with_threshold(
-                ctx.store,
-                ctx.hasher,
-                ctx.memory_pool,
-                ingest_opt,
-                parallel_threshold,
-                |k, delta| {
-                    let h = k.hash_key(ctx.store, ctx.hasher);
-                    let (slot, inserted) =
-                        self.probe_or_insert(k, h, ctx.aggs, ctx.store, ctx.hasher);
-                    let gw = &mut self.acc_words[slot * stride..(slot + 1) * stride];
-                    AccWordLayout::add_count(gw, agg_off, delta);
-                    if inserted {
-                        let cur_alloc = self.allocated_bytes();
-                        if cur_alloc > prev_alloc {
-                            prev_alloc = cur_alloc;
-                            tracked.sync(base_bytes.saturating_add(cur_alloc))?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
         }
         Ok(())
     }

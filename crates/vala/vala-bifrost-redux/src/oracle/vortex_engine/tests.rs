@@ -1132,82 +1132,6 @@ async fn topk_unordered_limit_int16_scatter_and_dict_distinct_parity() {
         "top_k=5",
     )
     .await;
-
-    // 4. Q05-style `COUNT(DISTINCT dict_str)` L1 code dedup over Vortex DictArray.
-    let session =
-        crate::vortex::bifrost_session(vortex::io::runtime::tokio::TokioRuntime::current());
-    let mut vx_ctx = session.create_execution_ctx();
-    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
-    let shared_dicts = SharedBorrowedDictRegistry::new(&pool, false);
-    let dict_vals: Vec<Option<&str>> = vec![
-        Some(""),
-        Some("https://example.com/repeated/url/alpha/001"),
-        Some("https://example.com/repeated/url/beta/002"),
-        None,
-    ];
-    let vbv = VarBinViewArray::from_iter_nullable_str(dict_vals).into_array();
-    // 100 rows heavily repeating code 0 ("") and code 3 (NULL) -> only 3 non-null distinct values!
-    let codes = PrimitiveArray::from_iter((0u16..100).map(|i| match i % 10 {
-        0..=6 => 0u16,
-        7 => 1u16,
-        8 => 2u16,
-        _ => 3u16,
-    }))
-    .into_array();
-    let dict_arr = DictArray::try_new(codes, vbv).expect("dict").into_array();
-    let struct_arr = StructArray::try_new(
-        FieldNames::from(["s"]),
-        vec![dict_arr],
-        100,
-        Validity::NonNullable,
-    )
-    .expect("struct")
-    .into_array();
-    let segs =
-        peel_scan_batch(VortexScanBatch::Vortex(struct_arr), &[0], &mut vx_ctx).expect("peel");
-
-    let aggs = vec![AggKind::CountDistinct {
-        proj_col: 0,
-        input_type: DataType::Utf8View,
-    }];
-    let scatter_spec = ScatterSpec::build(&aggs);
-    let mut state = WorkerState::new(&KeyLayout::Empty, &aggs, &scatter_spec, None);
-    let mut dict_cache = DictValuesCache::default();
-    let mut local_dicts = shared_dicts.snapshot();
-    let mut arena = StrArena::new();
-    let mut bufs = SegmentScratchBufs::default();
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut scratch = WorkerScratch {
-        dict_cache: &mut dict_cache,
-        shared_dicts: &shared_dicts,
-        shared_eval: None,
-        local_dicts: &mut local_dicts,
-        arena: &mut arena,
-        hasher: &hasher,
-        ctx: &mut vx_ctx,
-    };
-    for seg in &segs {
-        state
-            .ingest_segment(seg, &aggs, &scatter_spec, &mut scratch, &mut bufs)
-            .expect("ingest");
-    }
-    if let WorkerState::Empty { distinct, .. } = state {
-        assert_eq!(distinct.len(), 1);
-        let (_, parts) = distinct.into_iter().next().unwrap().finish(0);
-        let emitted_pairs: usize = parts
-            .iter()
-            .map(|c| match c {
-                super::count_distinct::DistinctChunkAny::Str(v) => v.len(),
-                _ => 0,
-            })
-            .sum();
-        assert_eq!(
-            emitted_pairs, 3,
-            "L1 dict-code dedup must collapse 100 rows to exactly 3 non-null unique dict entries"
-        );
-    } else {
-        panic!("expected Empty WorkerState");
-    }
 }
 
 #[tokio::test]
@@ -1600,8 +1524,7 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
     let arenas = vec![arena.into_vec()];
     let store = StrStore::new(frozen_dicts.as_slice(), &arenas);
     let p1_res = super::memory::IngestReservationPool::new(Vec::new());
-    let data = super::assemble_ingest_partitions(vec![state], &layout, &aggs, &store)
-        .expect("assemble ingest");
+    let data = super::assemble_ingest_partitions(vec![state], &layout, &aggs, &store);
     let out_schema = Arc::new(Schema::new(vec![
         Field::new("url", DataType::Utf8View, true),
         Field::new("c", DataType::Int64, false),
@@ -1800,7 +1723,6 @@ async fn compressed_onpair_shared_dict_zero_decompression_and_mixed_dict_parity(
     let data_m = {
         let store_m = StrStore::new(frozen_m.as_slice(), &arenas_m);
         super::assemble_ingest_partitions(worker_states_m, &layout, &aggs, &store_m)
-            .expect("assemble mixed ingest")
     };
     let ingest_m = Arc::new(super::partitions::IngestOutput {
         borrowed_dicts: frozen_m,
@@ -2040,77 +1962,6 @@ async fn parallel_count_distinct_global_and_skewed_grouped_parity() {
         "layout=FixedU32",
     )
     .await;
-
-    // 2. Deterministic parallel 64-sub-bucket dedup via `dedup_with_threshold(..., 1_024, ...)`
-    //    covering skewed grouped (u32, i64) and (u32, HashedGermanStr) pairs.
-    let pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool> =
-        Arc::new(datafusion::execution::memory_pool::UnboundedMemoryPool::default());
-    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
-    let mut i64_pairs: Vec<(u32, i64)> = Vec::with_capacity(40_000);
-    let mut expected_i64: std::collections::BTreeMap<u32, std::collections::HashSet<i64>> =
-        std::collections::BTreeMap::new();
-    for i in 0u32..40_000 {
-        let g = if i % 4 != 0 { 0u32 } else { i % 8 };
-        let v = (i64::from(i) * 17) % 12_345;
-        i64_pairs.push((g, v));
-        expected_i64.entry(g).or_default().insert(v);
-    }
-    let chunks_i64 = super::count_distinct::DistinctPartitionChunks::I64(vec![i64_pairs]);
-    let empty_store = StrStore::new(&[], &[]);
-    let mut actual_i64: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
-    chunks_i64
-        .dedup_with_threshold(&empty_store, &hasher, &pool, None, 1_024, |k, delta| {
-            *actual_i64.entry(k).or_insert(0) += delta;
-            Ok(())
-        })
-        .expect("parallel i64 dedup");
-    let expected_i64_counts: std::collections::BTreeMap<u32, u64> = expected_i64
-        .into_iter()
-        .map(|(k, s)| (k, s.len() as u64))
-        .collect();
-    assert_eq!(
-        actual_i64, expected_i64_counts,
-        "parallel 64-sub-bucket i64 distinct counts mismatch"
-    );
-
-    let mut arena = StrArena::new();
-    let mut str_pairs: Vec<(u32, super::german_str::HashedGermanStr)> = Vec::with_capacity(36_000);
-    let mut expected_str: std::collections::BTreeMap<u32, std::collections::HashSet<String>> =
-        std::collections::BTreeMap::new();
-    for i in 0i32..36_000 {
-        let g = if i % 3 != 0 {
-            0u32
-        } else {
-            u32::try_from(i % 6).expect("non-negative")
-        };
-        let s = if i % 100 == 0 {
-            String::new()
-        } else {
-            format!("https://distinct.example.org/p/{}", (i * 13) % 9_001)
-        };
-        let gs = GermanStr::from_bytes_in_arena(s.as_bytes(), &mut arena);
-        let h = super::german_str::hash_opt_bytes(&hasher, Some(s.as_bytes()));
-        str_pairs.push((g, super::german_str::HashedGermanStr::new(gs, h)));
-        expected_str.entry(g).or_default().insert(s);
-    }
-    let arenas = vec![arena.into_vec()];
-    let str_store = StrStore::new(&[], &arenas);
-    let chunks_str = super::count_distinct::DistinctPartitionChunks::Str(vec![str_pairs]);
-    let mut actual_str: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
-    chunks_str
-        .dedup_with_threshold(&str_store, &hasher, &pool, None, 1_024, |k, delta| {
-            *actual_str.entry(k).or_insert(0) += delta;
-            Ok(())
-        })
-        .expect("parallel str dedup");
-    let expected_str_counts: std::collections::BTreeMap<u32, u64> = expected_str
-        .into_iter()
-        .map(|(k, s)| (k, s.len() as u64))
-        .collect();
-    assert_eq!(
-        actual_str, expected_str_counts,
-        "parallel 64-sub-bucket str distinct counts mismatch"
-    );
 }
 
 /// Verifies hoisted same-dict co-pre-aggregation and L2 buffer reuse across
@@ -2907,7 +2758,6 @@ fn two_pass_16x16_merge_radix_parity() {
     use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
     use super::agg_state::{AccSlot, AggKind, AggregateOutputMode, ScatterSpec, TypedScatterCol};
-    use super::count_distinct::{DistinctChunkAny, DistinctPartitionChunks};
     use super::german_str::{BYTE_HASHER_SEED, StrStore};
     use super::having::{HavingOp, HavingPredicate, HavingThreshold};
     use super::memory::{IngestReservationPool, TrackedReservation};
@@ -2923,17 +2773,12 @@ fn two_pass_16x16_merge_radix_parity() {
             output_type: DataType::Int64,
             input_nullable: true,
         },
-        AggKind::CountDistinct {
-            proj_col: 2,
-            input_type: DataType::Int32,
-        },
     ];
     let scatter_spec = ScatterSpec::build(&aggs);
     let output_schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
         Field::new("cnt", DataType::Int64, false),
         Field::new("sum_v", DataType::Int64, true),
-        Field::new("dist_v", DataType::Int64, false),
     ]));
     let having = vec![HavingPredicate {
         agg_idx: 0,
@@ -2970,7 +2815,6 @@ fn two_pass_16x16_merge_radix_parity() {
             s.hi = 1;
             fl.accs.push(c);
             fl.accs.push(s);
-            fl.accs.push(AccSlot::init(&aggs[2]));
         }
         let mut sp = PartitionScatter::new(&scatter_spec);
         for i in 0u32..600 {
@@ -2980,21 +2824,10 @@ fn two_pass_16x16_merge_radix_parity() {
                 nv.push_opt(Some(i64::from((i % 7) + 1)));
             }
         }
-        let mut d_pairs: Vec<(u32, i32)> = Vec::new();
-        for i in 0u32..900 {
-            d_pairs.push((i % 150, i32::try_from(i % 29).expect("fits")));
-        }
-        let total_d = d_pairs.len();
         PartitionInput {
             flushed: vec![fl],
             scattered: vec![sp],
-            distinct: vec![(
-                2,
-                DistinctPartitionChunks::from_chunk(DistinctChunkAny::I32(vec![d_pairs])),
-                total_d,
-            )],
             null_acc: None,
-            null_distinct: Vec::new(),
         }
     };
 
@@ -3012,7 +2845,6 @@ fn two_pass_16x16_merge_radix_parity() {
         store: &store,
         hasher: &hasher,
         output_schema: &output_schema,
-        memory_pool: &pool,
         ingest_res: &p1_res,
     };
 
@@ -3104,16 +2936,12 @@ async fn compact_acc_words_all_aggs_final_and_partial_parity() {
             proj_col: 3,
             data_type: DataType::Utf8View,
         },
-        AggKind::CountDistinct {
-            proj_col: 4,
-            input_type: DataType::Int32,
-        },
     ];
     let wl = AccWordLayout::new(&sample_aggs);
-    assert_eq!(wl.offsets, vec![0, 1, 2, 4, 6, 8, 10, 12, 14]);
+    assert_eq!(wl.offsets, vec![0, 1, 2, 4, 6, 8, 10, 12]);
     assert_eq!(
-        wl.stride, 15,
-        "3x 1-word + 6x 2-word = 15 words (120 B vs 144 B)"
+        wl.stride, 14,
+        "2x 1-word + 6x 2-word = 14 words (112 B vs 128 B)"
     );
 
     let schema = Arc::new(Schema::new(vec![
@@ -3477,7 +3305,6 @@ fn sparse_dict_active_code_take_parity() {
 #[tokio::test]
 async fn num_partitions_32_and_merge_shift5_parity() {
     assert_eq!(super::partitions::NUM_PARTITIONS, 32);
-    assert_eq!(super::count_distinct::DISTINCT_PARTITIONS, 32);
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int32, false),
@@ -6011,8 +5838,7 @@ async fn hashed_german_str_scatter_redecode_and_sql_parity() {
     let mut arena = StrArena::new();
     let aggs = vec![AggKind::CountStar];
     let scatter_spec = ScatterSpec::build(&aggs);
-    let mut state: WorkerKeyState<HashedGermanStr> =
-        WorkerKeyState::new(&aggs, &scatter_spec, false);
+    let mut state: WorkerKeyState<HashedGermanStr> = WorkerKeyState::new(&aggs, &scatter_spec);
     let mut expected_counts: HashMap<String, u64> = HashMap::new();
 
     // 1a. Ingest all 9,032 entries from dict1 to overflow L2 into scattered_mode.
@@ -6669,7 +6495,6 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
         store: &store,
         hasher: &hasher,
         output_schema: &output_schema,
-        memory_pool: &pool,
         ingest_res: &ingest_res,
     };
     let (inp, expected) = build_input();
@@ -6739,15 +6564,11 @@ fn merge_128_leaf_path_parity_and_memory_accounting() {
 
     // 2. OOM on tiny pool must return Err(ResourcesExhausted) and leave pool.reserved() == 0.
     let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4_096));
-    let ctx_oom = MergeContext {
-        memory_pool: &tiny_pool,
-        ..ctx
-    };
     let (inp_oom, _) = build_input();
     let mut tracked_oom = TrackedReservation::new("test_128_leaf_oom".to_owned(), &tiny_pool);
     let err = execute_merge_partition_with_all_thresholds(
         inp_oom,
-        &ctx_oom,
+        &ctx,
         &mut tracked_oom,
         (32, 100, usize::MAX),
         &|k_opt, ci| match k_opt {
@@ -6787,7 +6608,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
 
     // 1. Non-RLE IngestSwwcStage across tricky row counts (1, 2, 3, 5, 13, 127, 257).
     for total in [1usize, 2, 3, 5, 13, 127, 257] {
-        let mut state = WorkerKeyState::<u128>::new(&aggs, &spec, false);
+        let mut state = WorkerKeyState::<u128>::new(&aggs, &spec);
         let mut stage = IngestSwwcStage::<u128>::new();
         let mut expected_keys = Vec::with_capacity(total);
         for i in 0..total {
@@ -6818,7 +6639,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
 
     // 2. RLE IngestRleSwwcStage with consecutive duplicates + partial bursts.
     let store = StrStore::new(&[], &[]);
-    let mut state = WorkerKeyState::<u128>::new(&aggs, &spec, false);
+    let mut state = WorkerKeyState::<u128>::new(&aggs, &spec);
     let mut rle_stage = IngestRleSwwcStage::<u128>::new();
     let mut expected_counts: std::collections::HashMap<u128, u64> =
         std::collections::HashMap::new();
@@ -6850,7 +6671,7 @@ fn ingest_swwc_stage_flush_completeness_with_partial_bursts() {
     );
 
     // 3. Pre-collapsed IngestSwwcRunStage with 1-register RLE + partial bursts.
-    let mut run_state = WorkerKeyState::<u128>::new(&aggs, &spec, false);
+    let mut run_state = WorkerKeyState::<u128>::new(&aggs, &spec);
     let mut run_stage = IngestSwwcRunStage::<u128>::new();
     let mut prev_k: Option<(u128, u64)> = None;
     let mut run_len = 0u16;
@@ -7668,7 +7489,7 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
         assert_eq!(pool.reserved(), grown_bytes);
 
         // Flush into WorkerKeyState<u32> and verify dense bytes are released.
-        let mut wks = WorkerKeyState::<u32>::new(&aggs, &scatter_spec, false);
+        let mut wks = WorkerKeyState::<u32>::new(&aggs, &scatter_spec);
         tbl.flush_into_parts(&mut wks);
         tracked
             .sync_exact(wks.allocated_bytes())
@@ -7714,65 +7535,6 @@ async fn dense_u32_memory_accounting_drop_and_oom() {
         ctx.runtime_env().memory_pool.reserved(),
         0,
         "pool.reserved() must be 0 after OOM"
-    );
-}
-
-/// Verifies `DistinctWorkerStream` 1-register consecutive-run dedup and
-/// stack-resident `DistinctSwwcStage` partial-burst flush completeness.
-#[test]
-fn distinct_worker_stream_consecutive_dedup_and_swwc_flush_completeness() {
-    use std::collections::HashSet;
-
-    use super::count_distinct::{DistinctSwwcStage, DistinctWorkerStream};
-    use super::german_str::{StrStore, mix_u64};
-
-    let empty_store = StrStore::new(&[], &[]);
-    let mut stream = DistinctWorkerStream::<u32, i64>::new(false);
-    assert_eq!(stream.allocated_bytes(), 0);
-
-    // Push 1..=5 distinct pairs per group across 64 groups, repeating each
-    // pair consecutively 4 times so both partial SWWC bursts (1, 2, 3, 4, 5)
-    // and 1-register consecutive-run deduplication are exercised.
-    let mut expected: HashSet<(u32, i64)> = HashSet::new();
-    let mut total_pushes = 0usize;
-    {
-        let mut stage = DistinctSwwcStage::<u32, i64>::new();
-        for g in 0u32..64 {
-            let gh = mix_u64(u64::from(g));
-            let vals_for_g = (g % 5) + 1; // 1, 2, 3, 4, 5 distinct values
-            for v_off in 0..vals_for_g {
-                let val = i64::from(g) * 100 + i64::from(v_off);
-                for _ in 0..4 {
-                    stage.push(g, gh, val, 0, &empty_store, &mut stream);
-                    total_pushes += 1;
-                }
-                expected.insert((g, val));
-            }
-        }
-        stage.flush(&mut stream);
-    }
-
-    assert!(stream.allocated_bytes() > 0);
-    stream.clear_dedup_cache();
-
-    let finished = stream.finish(0);
-    let mut actual_pairs = Vec::new();
-    for blocks in finished {
-        for block in blocks {
-            actual_pairs.extend(block);
-        }
-    }
-    assert_eq!(
-        actual_pairs.len(),
-        expected.len(),
-        "1-register consecutive dedup must collapse consecutive duplicates: emitted={} vs pushes={}",
-        actual_pairs.len(),
-        total_pushes
-    );
-    let actual_set: HashSet<(u32, i64)> = actual_pairs.into_iter().collect();
-    assert_eq!(
-        actual_set, expected,
-        "SWWC flush + consecutive dedup must preserve every unique (K, V) pair"
     );
 }
 

@@ -1,6 +1,6 @@
 # Phase 3 proposal: prepared execution through the real Oracle path
 
-Execution handoff: [TASK-003 — phase 3](../tasks/TASK-003-phase-3.md), proposed against approved spec revision 2.
+Execution handoff: [TASK-003 — phase 3](../tasks/TASK-003-phase-3.md), proposed against draft spec revision 4.
 The design-stage status below records its original context; this supplement is not a second task plan.
 
 Status: design proposal. Depends on accepted phases 1–2 remediation, a finalized

@@ -1,6 +1,6 @@
 # Phase 5 proposal: retirement, qualification and durable research evidence
 
-Execution handoff: [TASK-005 — phase 5](../tasks/TASK-005-phase-5.md), proposed against approved spec revision 2.
+Execution handoff: [TASK-005 — phase 5](../tasks/TASK-005-phase-5.md), proposed against draft spec revision 4.
 The design-stage status below records its original context; this supplement is not a second task plan.
 
 Status: design proposal. Depends on accepted phase 3/4 outcomes and their
@@ -75,7 +75,9 @@ hot repetitions, not a fabricated whole-run time assembled across different
 candidates. Meeting the intermediate target but missing final targets is
 still incomplete; report the shortfall and return for a maintainer decision.
 
-Run the required full read/write sweeps:
+Run the required full read/write sweeps on the final Vortex candidate, with
+evidence that the write sweep produced Vortex objects and the read sweep
+consumed persisted Vortex objects:
 
 ```sh
 mise run benchmark:l1:bifrost-reads

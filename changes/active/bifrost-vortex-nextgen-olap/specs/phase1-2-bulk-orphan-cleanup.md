@@ -14,10 +14,9 @@ publish through a short catalog transaction, retain authoritative references,
 and reclaim sufficiently old unreferenced output through existing maintenance.
 There is no operation lock or database connection held while uploading.
 
-The mechanism is selected; the policy values and exact authority changes below
-form the concrete specification draft for approval with the
-[complete remediation packet](../review/phase1-2-decision-complete-remediation/phase1-2-R2-complete-remediation.md).
-The rejected session proposal and its readiness verdict are not operative.
+The maintainer approved a 12-hour publication deadline and a minimum 24-hour
+grace for unreferenced bulk output. The bounded writer and cleanup ship
+together. Existing Forge maintenance schedules bulk cleanup automatically.
 
 ## Reference baseline and repository fit
 
@@ -86,15 +85,11 @@ existing definite-conflict and indeterminate-commit handling. Any retry on a
 new ordinary connection uses the same original deadline; no physical-session
 continuity requirement is added.
 
-The existing SQL publication function only checks maintenance authority; it
-does not currently acquire this serialization. The implementation therefore
-includes a **new forward Vala SQL migration and its Rust bindings** to add
-the ordered lock acquisition/expiry predicate at the existing publication
-owner (`olap_catalog::publish_snapshot` /
-`vala.bifrost_publish_table_snapshot`). Do not edit the applied migration or
-duplicate the catalog transaction. Bulk must not omit its deadline; non-bulk
-publication retains its existing behavior. No new table, per-frame SQL,
-upload-held transaction or query-path statement is authorized.
+Implement the ordered lock acquisition and expiry predicate at the existing
+publication owner (`olap_catalog::publish_snapshot` /
+`vala.bifrost_publish_table_snapshot`) and its Rust binding. Bulk must supply
+its deadline. Other publication callers keep their existing behavior. Use the
+existing catalog transaction and keep the upload outside it.
 
 ## Maintenance and crash recovery
 
@@ -145,17 +140,10 @@ without stopping unrelated queries. Existing Forge ownership/recovery and
 maintenance deployment supply the cleanup duty; no long-lived per-load SQL
 session or new coordination service is introduced.
 
-**OC-6 — Enable cleanup only after the writer bound applies.** Existing
-pre-policy binaries can stream indefinitely and have no final expiry check.
-Stop admission on the old writers and drain or abort their in-flight loads.
-Keep bulk orphan planning and execution inactive until those writers have
-settled and the workers consuming the tasks have been upgraded. Apply the same
-ordering in reverse for rollback, stopping and settling bulk orphan tasks
-before restoring an unbounded writer. For this fresh-storage experiment, qualification
-starts with the revised writer/collector pair and no old in-flight loads.
-For deployment, the owning rollout instructions must keep bulk deletion
-inactive until the old writer cohort is drained; no new distributed runtime
-version-negotiation or lease service is required.
+**OC-6 — Schedule bulk cleanup with ordinary Forge maintenance.** Use the
+same Forge lifecycle, scheduler and worker for bulk and ordinary orphan
+cleanup. No bulk-specific enable flag or pause controller is needed. Use the
+existing maintenance stop and settlement procedure during a clock incident.
 
 ## Authority changes and scope
 
@@ -163,16 +151,12 @@ On approval, amend Bifrost Design's BulkIngest durability/cleanup paragraphs to
 state OC-1–OC-6, the 12-hour admitted lifetime and short final database fence.
 Amend orphan-maintenance ownership to admit the explicit canonical bulk
 candidate class and its grace/protection rules, preserving the Forge identity
-grammar and existing resource/tenant boundaries. Record the finite rollout
-precondition in the owning deployment instructions. This is an explicit
-extension of the former Forge-only orphan-candidate scope, not an unannounced
-generic table-prefix deletion permission.
+grammar and existing resource/tenant boundaries. The maintenance owner also
+recognizes the canonical bulk class for scheduled orphan cleanup.
 
 All changes remain owned by existing BulkIngest, Vala SQL/catalog publication,
-Forge maintenance and operations components. The forward publication-function
-migration is required and specified; no new operation registry, public source
-mode, database connection pin, clock lease or external maintenance framework
-belongs in this amendment. All original Phase 1–2 and final targets remain.
+Forge maintenance and operations components. All original Phase 1–2 and final
+targets remain.
 
 ## Falsifiable closure
 
@@ -191,9 +175,9 @@ belongs in this amendment. All original Phase 1–2 and final targets remain.
 - Verify the original deadline survives definite-CAS retries, reconnects and
   client replay rules. Preserve landed-unacknowledged/indeterminate commits,
   historical roots, late PUTs, unknown timestamps and uncertain deletes.
-- Verify malformed/cross-tenant prefixes are never candidates; bounded listing
-  and delete work survives restart/dependency failure; old writers must be
-  drained before bulk task activation.
+- Verify default Forge maintenance reclaims eligible bulk objects and preserves
+  malformed and cross-tenant keys. Verify bounded listing and delete work
+  survives restart and dependency failure.
 - Exercise the age cutoff with a conservatively backdated object inside the
   supported clock margin and an unexpired writer. Its file must survive.
   Verify the documented pause and resume sequence for bulk deletion after a

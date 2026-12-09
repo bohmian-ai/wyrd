@@ -85,6 +85,8 @@ pub use live::live_source_batches_for_test;
 mod participant_cut;
 pub mod peer;
 pub mod planner;
+#[cfg(test)]
+mod prepared_scalar_tests;
 mod profile;
 mod query_stream;
 mod running;

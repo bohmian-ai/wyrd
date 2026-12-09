@@ -420,6 +420,7 @@ fn collect_distinct_rider_rows(batches: &[RecordBatch]) -> BTreeMap<String, (i64
 /// missing or inaccurate.
 #[tokio::test]
 async fn distinct_with_riders_two_real_files_consumes_fused_state() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let (schema, input_1, input_2) = build_acceptance_3_4_inputs();
@@ -496,6 +497,7 @@ async fn distinct_with_riders_two_real_files_consumes_fused_state() {
 /// rider consumption is nonzero on the declined shape.
 #[tokio::test]
 async fn distinct_with_riders_declined_shape_falls_back_to_ordinary_datafusion() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let (schema, input_1, input_2) = build_acceptance_3_4_inputs();

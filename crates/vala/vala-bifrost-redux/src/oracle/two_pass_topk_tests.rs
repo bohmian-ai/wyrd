@@ -388,6 +388,7 @@ fn singleton_losers(start: usize, end: usize) -> Vec<String> {
 /// diagnostics do not fire.
 #[tokio::test]
 async fn two_pass_topk_complete_domain_multi_file_admits_winner_and_eliminates_singletons() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = TwoPassFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -470,6 +471,7 @@ async fn two_pass_topk_complete_domain_multi_file_admits_winner_and_eliminates_s
 /// does not activate on the profitable singleton-tie fixture.
 #[tokio::test]
 async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = TwoPassFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -596,6 +598,7 @@ async fn two_pass_topk_singleton_tie_offset_reverse_file_order() {
 /// Panics if `NULL` is dropped, miscounted, or two-pass fails to activate.
 #[tokio::test]
 async fn two_pass_topk_null_scalar_is_conservatively_admitted() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = TwoPassFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -677,6 +680,7 @@ async fn two_pass_topk_null_scalar_is_conservatively_admitted() {
 /// metric, or returns an incorrect SQL result.
 #[tokio::test]
 async fn two_pass_topk_declines_non_eligible_having_and_order() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = TwoPassFixture::new();
     let tenant = DataTenantId::new_v7();
 

@@ -216,6 +216,146 @@ fn sum_recorder_profile_metric(
         .sum()
 }
 
+/// Finds the first `Dict` layout node inside a column layout tree.
+///
+/// # Errors
+///
+/// Returns a `VortexError` when layout traversal fails.
+fn find_dict_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
+    if layout.is::<vortex::layout::layouts::dict::Dict>() {
+        return Ok(Some(layout.clone()));
+    }
+    for child in layout.children()? {
+        if let Some(found) = find_dict_layout(&child)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects all `Flat` data leaves under `layout` in row order, descending
+/// into `Zoned` data children while skipping zone-map statistics subtrees.
+///
+/// # Errors
+///
+/// Returns a `VortexError` when layout traversal fails.
+fn collect_data_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> VortexResult<()> {
+    if layout.is::<vortex::layout::layouts::flat::Flat>() {
+        flats.push(layout.clone());
+        return Ok(());
+    }
+    let children = layout.children()?;
+    if layout.is::<Zoned>() {
+        if let Some(data_child) = children.first() {
+            collect_data_flats(data_child, flats)?;
+        }
+        return Ok(());
+    }
+    for child in children {
+        collect_data_flats(&child, flats)?;
+    }
+    Ok(())
+}
+
+/// Decodes the persisted `DictLayout` `U32` codes across all data leaves of
+/// column `col_idx` in `file_bytes`.
+///
+/// # Panics
+///
+/// Panics if the Vortex file cannot be opened, column `col_idx` is not a
+/// `DictLayout` with `U32` codes, or decoding any code leaf fails.
+async fn inspect_persisted_vortex_dict_codes(
+    file_bytes: &[u8],
+    col_idx: usize,
+) -> Vec<Option<u32>> {
+    use vortex::array::VortexSessionExecute as _;
+    use vortex::array::arrays::PrimitiveArray;
+    use vortex::array::dtype::PType;
+    use vortex::array::serde::SerializedArray;
+    use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
+    use vortex::mask::Mask;
+
+    let opened = oracle_vortex_session()
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
+        .expect("open persisted Vortex file for dict codes");
+    let root_children = opened
+        .footer()
+        .layout()
+        .children()
+        .expect("root layout children");
+    let dict_layout = find_dict_layout(&root_children[col_idx])
+        .expect("search DictLayout")
+        .expect("persisted column must use DictLayout");
+    let dict_children = dict_layout.children().expect("DictLayout children");
+    let mut flats = Vec::new();
+    collect_data_flats(&dict_children[1], &mut flats).expect("collect dict code leaves");
+    assert!(
+        !flats.is_empty(),
+        "persisted DictLayout must have at least one code leaf"
+    );
+
+    let mut exec_ctx = opened.session().create_execution_ctx();
+    let mut codes = Vec::new();
+    for node in flats {
+        let flat = node.as_::<Flat>();
+        let raw_segment = opened
+            .segment_source()
+            .request(flat.segment_id())
+            .await
+            .expect("read dict codes segment");
+        let layer1_segment = if let Some(raw_len) = flat.zstd_uncompressed_len() {
+            unwrap_flat_segment(raw_segment, raw_len, opened.session())
+                .expect("unwrap zstd dict codes segment")
+        } else {
+            raw_segment
+        };
+        let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+            SerializedArray::from_flatbuffer_and_segment(array_tree, layer1_segment)
+                .expect("parse flatbuffer dict codes")
+        } else {
+            SerializedArray::try_from(layer1_segment).expect("parse serialized dict codes")
+        };
+        let leaf = parts
+            .decode(
+                flat.dtype(),
+                usize::try_from(flat.row_count()).expect("flat row_count fits usize"),
+                flat.array_ctx(),
+                opened.session(),
+            )
+            .expect("decode dict codes leaf");
+        let len = leaf.len();
+        let prim = leaf
+            .execute::<PrimitiveArray>(&mut exec_ctx)
+            .expect("execute dict codes to PrimitiveArray");
+        let mask = prim
+            .validity()
+            .and_then(|v| v.execute_mask(len, &mut exec_ctx))
+            .expect("execute dict codes validity mask");
+        let all_valid = matches!(mask, Mask::AllTrue(_));
+        match prim.ptype() {
+            PType::U32 => {
+                for (i, &v) in prim.as_slice::<u32>().iter().enumerate() {
+                    codes.push((all_valid || mask.value(i)).then_some(v));
+                }
+            }
+            PType::U16 => {
+                for (i, &v) in prim.as_slice::<u16>().iter().enumerate() {
+                    codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+                }
+            }
+            PType::U8 => {
+                for (i, &v) in prim.as_slice::<u8>().iter().enumerate() {
+                    codes.push((all_valid || mask.value(i)).then_some(u32::from(v)));
+                }
+            }
+            other => panic!("unexpected persisted dict codes ptype: {other:?}"),
+        }
+    }
+    codes
+}
+
 /// Finds the first `Zoned` layout node inside a column layout tree and returns
 /// `(zone_len, zone_count)`.
 ///
@@ -436,6 +576,7 @@ fn collect_group_counts(batches: &[RecordBatch]) -> Vec<(String, i64)> {
 /// fail.
 #[tokio::test]
 async fn ordered_topk_real_file_late_payload_gather_across_spans() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
 
@@ -485,7 +626,10 @@ async fn ordered_topk_real_file_late_payload_gather_across_spans() {
     let file_bytes =
         write_and_store_vortex_part(&fixture, tenant, rel_path, &batch, &sort_keys).await;
 
-    // Assert actual persisted Vortex Zoned span layout on the `key` column.
+    // Assert actual persisted Vortex Zoned span layout AND persisted sorted
+    // front-coded DictLayout values/codes on the `key` column, verifying
+    // repeated occurrences of the leading dictionary code ("a") in both the
+    // earlier span and the last span.
     let opened = oracle_vortex_session()
         .open_options()
         .include_metadata()
@@ -506,6 +650,49 @@ async fn ordered_topk_real_file_late_payload_gather_across_spans() {
     assert!(
         zone_count >= 2,
         "ordered Top-K fixture must span at least 2 persisted granules, got {zone_count}"
+    );
+    let dict_values = crate::oracle::inspect_persisted_vortex_dict_values(&file_bytes, "key")
+        .await
+        .expect("persisted key column must be a sorted front-coded U32 DictLayout");
+    let non_null_dict: Vec<&str> = dict_values.iter().filter_map(Option::as_deref).collect();
+    assert_eq!(
+        non_null_dict,
+        vec!["a", "b", "c"],
+        "persisted key DictLayout must hold sorted values [\"a\", \"b\", \"c\"], got {dict_values:?}"
+    );
+    let code_a = u32::try_from(
+        dict_values
+            .iter()
+            .position(|v| v.as_deref() == Some("a"))
+            .expect("\"a\" must exist in persisted key DictLayout"),
+    )
+    .expect("dict code fits u32");
+    let persisted_codes = inspect_persisted_vortex_dict_codes(&file_bytes, 1).await;
+    assert_eq!(
+        persisted_codes.len(),
+        rows.len(),
+        "persisted dict code length must match written row count"
+    );
+    assert!(
+        persisted_codes.windows(2).all(|w| w[0] <= w[1]),
+        "persisted key DictLayout codes must be sorted non-decreasing"
+    );
+    let earlier_span_a_count = persisted_codes[..zone_len]
+        .iter()
+        .filter(|&&code| code == Some(code_a))
+        .count();
+    let last_span_start = (zone_count - 1) * zone_len;
+    let last_span_a_count = persisted_codes[last_span_start..]
+        .iter()
+        .filter(|&&code| code == Some(code_a))
+        .count();
+    assert!(
+        earlier_span_a_count >= 2,
+        "earlier persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {earlier_span_a_count}"
+    );
+    assert!(
+        last_span_a_count >= 2,
+        "last persisted granule must repeat leading dict code {code_a} (\"a\") at least twice, got {last_span_a_count}"
     );
 
     let sql = "SELECT id FROM t WHERE keep = true ORDER BY key ASC, secondary ASC LIMIT 2 OFFSET 1";
@@ -561,6 +748,7 @@ async fn ordered_topk_real_file_late_payload_gather_across_spans() {
 /// sorted parts.
 #[tokio::test]
 async fn ordered_topk_overlapping_sorted_parts_option_a() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let sort_keys = vec!["key".to_owned()];
@@ -638,6 +826,7 @@ async fn ordered_topk_overlapping_sorted_parts_option_a() {
 /// violates late payload gather bounds.
 #[tokio::test]
 async fn ordered_topk_limit_zero_and_null_order() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
     let sort_keys = vec!["key".to_owned()];
@@ -736,6 +925,7 @@ async fn ordered_topk_limit_zero_and_null_order() {
 /// `unordered_limit_locked_groups` is missing or not folded.
 #[tokio::test]
 async fn unordered_grouped_limit_completes_locked_group_across_spans_and_files() {
+    let _work_diag = crate::oracle::profile::enable_work_diagnostics_for_test().await;
     let fixture = RealFileFixture::new();
     let tenant = DataTenantId::new_v7();
 

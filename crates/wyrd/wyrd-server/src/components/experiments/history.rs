@@ -11,7 +11,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arrow::array::{
@@ -816,8 +815,6 @@ pub(super) struct HistoryReader {
     query: ScheduledQueryCaller,
     /// Longest one query may run.
     budget: Duration,
-    /// Whether a query of this reader ran without one of its sources.
-    degraded: AtomicBool,
 }
 
 impl HistoryReader {
@@ -859,7 +856,6 @@ impl HistoryReader {
                 CancellationToken::new(),
             ),
             budget: state.settings.limits.timeout / 2,
-            degraded: AtomicBool::new(false),
         })
     }
 
@@ -900,17 +896,11 @@ impl HistoryReader {
             Err(error) if error.code() == TABLE_NOT_FOUND => return Ok(None),
             Err(error) => return Err(error),
             Ok(outcome) if outcome.terminal.outcome == QueryTerminalOutcome::Degraded => {
-                self.degraded.store(true, Ordering::Relaxed);
+                return Err(WyrdError::from(BifrostError::QueryVisibilityUnavailable));
             }
             Ok(_) => {}
         }
         Ok(Some(batches))
-    }
-
-    /// Whether a query of this reader ran without one of its sources, so
-    /// an empty read cannot prove a Run absent.
-    pub(super) fn degraded(&self) -> bool {
-        self.degraded.load(Ordering::Relaxed)
     }
 
     /// Each of `runs` Bifrost shows a revision of, as recorded; a Run with

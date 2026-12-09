@@ -487,7 +487,7 @@ impl Experiments {
             },
         };
         let uid = self
-            .recorded_artifact_uid(run_id, path, artifact, wanted_uid.as_ref())
+            .recorded_artifact_uid(&cards, run_id, path, artifact, wanted_uid.as_ref())
             .await?;
         cards
             .download_card_artifacts(&uid, destination.as_ref())
@@ -501,6 +501,7 @@ impl Experiments {
     /// As [`Self::download_artifact`], for the selection.
     async fn recorded_artifact_uid(
         &self,
+        cards: &crate::cards::Cards,
         run_id: &RunId,
         path: &str,
         artifact: Option<&CardRef>,
@@ -573,12 +574,24 @@ impl Experiments {
         // Distinguish a directory collection from an unrelated single file like
         // `notes/summary.txt` when the caller asks for prefix `notes`: a
         // directory collection either holds multiple files / nested subpaths
-        // under one Artifact Card or its Card name matches `artifact_name(run_id, path)`.
+        // under one Artifact Card, matches an explicit `artifact` reference,
+        // or its Card name equals `artifact_name(run_id, path)`.
+        let expected_dir_name = publish::artifact_name(run_id, path);
         for uid in prefix_order {
-            if let Some(&(count, nested)) = prefix_counts.get(&uid)
-                && (count > 1 || nested)
-            {
-                return Ok(uid);
+            if let Some(&(count, nested)) = prefix_counts.get(&uid) {
+                if count > 1 || nested || wanted_uid == Some(&uid) {
+                    return Ok(uid);
+                }
+                if let Ok(card) = cards
+                    .get(CardSelector::uid(
+                        wyrd_spec::envelope::CardKind::Artifact,
+                        uid.clone(),
+                    ))
+                    .await
+                    && card.metadata.name == expected_dir_name
+                {
+                    return Ok(uid);
+                }
             }
         }
         Err(match (found_path, found_table, artifact) {
@@ -889,6 +902,9 @@ pub struct ExperimentRun {
     outputs: tokio::sync::Mutex<Outputs>,
     /// Uploaded file snapshots remembered by Run-relative logical path.
     uploaded: Mutex<HashMap<String, UploadedArtifact>>,
+    /// Complete immutable `(relative_path, storage_path)` inventories for
+    /// Artifact Cards published by this handle, keyed by `CardUid`.
+    uploaded_cards: Mutex<HashMap<CardUid, Vec<(String, String)>>>,
     /// The registry handle outputs publish through, connected on first use.
     cards: tokio::sync::OnceCell<crate::cards::Cards>,
     /// The hardware sampler task and its stop signal, when this handle
@@ -986,6 +1002,7 @@ impl ExperimentRun {
                 ..Outputs::default()
             }),
             uploaded: Mutex::new(state.uploaded),
+            uploaded_cards: Mutex::new(HashMap::new()),
             cards: tokio::sync::OnceCell::new(),
             sampler,
         }

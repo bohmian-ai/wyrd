@@ -372,12 +372,14 @@ impl ExperimentRun {
             .await?
             .upload_artifact_with_objects(source, metadata, spec, false)
             .await?;
-        let storage_path = if let Some((_, stored)) = objects.into_iter().next() {
-            stored.storage_path
+        let (storage_path, card_inventory) = if let Some((rel, stored)) = objects.into_iter().next()
+        {
+            let sp = stored.storage_path;
+            (sp.clone(), Some(vec![(rel.as_str().to_owned(), sp)]))
         } else {
             let resolved = self.resolve_card_storage_paths(&card, path).await?;
             match resolved.into_iter().next() {
-                Some(RecordArtifact::File { storage_path, .. }) => storage_path,
+                Some(RecordArtifact::File { storage_path, .. }) => (storage_path, None),
                 _ => {
                     return Err(WyrdError::internal(
                         "published artifact returned no stored object path",
@@ -385,6 +387,12 @@ impl ExperimentRun {
                 }
             }
         };
+        if let (Some(uid), Some(inventory)) = (card.uid.clone(), card_inventory) {
+            self.uploaded_cards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(uid, inventory);
+        }
         reservation.queue_artifact(RecordArtifact::File {
             path: path.to_owned(),
             storage_path: storage_path.clone(),
@@ -437,13 +445,22 @@ impl ExperimentRun {
         let artifacts: Vec<RecordArtifact> = if objects.is_empty() {
             self.resolve_card_storage_paths(&card, path).await?
         } else {
-            objects
-                .into_iter()
-                .map(|(rel, stored)| RecordArtifact::File {
+            let mut inventory = Vec::with_capacity(objects.len());
+            let mut records = Vec::with_capacity(objects.len());
+            for (rel, stored) in objects {
+                inventory.push((rel.as_str().to_owned(), stored.storage_path.clone()));
+                records.push(RecordArtifact::File {
                     path: format!("{path}/{}", rel.as_str()),
                     storage_path: stored.storage_path,
-                })
-                .collect()
+                });
+            }
+            if let Some(uid) = card.uid.clone() {
+                self.uploaded_cards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(uid, inventory);
+            }
+            records
         };
         for artifact in &artifacts {
             if let RecordArtifact::File {
@@ -557,24 +574,21 @@ impl ExperimentRun {
         logical_path: &str,
     ) -> Result<Vec<RecordArtifact>, WyrdError> {
         if let Some(uid) = &card.uid {
-            let cached: Vec<String> = self
-                .uploaded
+            let cached = self
+                .uploaded_cards
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .values()
-                .filter(|entry| entry.card.uid.as_ref() == Some(uid))
-                .map(|entry| entry.storage_path.clone())
-                .collect();
-            if !cached.is_empty() {
-                let single = cached.len() == 1;
-                let mut resolved = Vec::with_capacity(cached.len());
-                for storage_path in cached {
+                .get(uid)
+                .cloned();
+            if let Some(entries) = cached
+                && !entries.is_empty()
+            {
+                let single = entries.len() == 1;
+                let mut resolved = Vec::with_capacity(entries.len());
+                for (rel, storage_path) in entries {
                     let path = if single {
                         logical_path.to_owned()
                     } else {
-                        let rel = storage_path
-                            .split_once(&format!("/cards/{uid}/"))
-                            .map_or(storage_path.as_str(), |(_, rest)| rest);
                         format!("{logical_path}/{rel}")
                     };
                     validate_logical_path(&path)?;
@@ -713,7 +727,7 @@ fn hash_directory(root: &Path) -> std::io::Result<BTreeMap<String, String>> {
 /// pair, so distinct Runs and paths never share a name and repeated
 /// snapshots of one path are versions of one Card, then a readable form of
 /// the path, within the 64-character name limit.
-fn artifact_name(run_id: &RunId, path: &str) -> CardName {
+pub(super) fn artifact_name(run_id: &RunId, path: &str) -> CardName {
     let digest = hex::encode(Sha256::digest(format!("{run_id}/{path}")));
     let readable: String = path
         .chars()

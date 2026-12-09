@@ -1189,13 +1189,11 @@ impl<'a> Tracking<'a> {
         )?;
         let run = run_uuid(run_id)?;
         let reader = HistoryReader::open(self.state, self.caller.data_tenant_id).await?;
-        let recorded = reader.recorded(&[run]).await?.pop().ok_or_else(|| {
-            if reader.degraded() {
-                BifrostError::QueryVisibilityUnavailable.into()
-            } else {
-                WyrdError::experiment_run_not_found(run_id.as_str())
-            }
-        })?;
+        let recorded = reader
+            .recorded(&[run])
+            .await?
+            .pop()
+            .ok_or_else(|| WyrdError::experiment_run_not_found(run_id.as_str()))?;
         Ok((reader, recorded))
     }
 

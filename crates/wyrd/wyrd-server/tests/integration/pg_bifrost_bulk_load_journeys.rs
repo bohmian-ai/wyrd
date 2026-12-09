@@ -2026,28 +2026,25 @@ async fn bulk_load_fault_injected_landed_unacked_and_indeterminate_commit_journe
     server.shutdown().await.expect("server shuts down cleanly");
 }
 
-/// Reads every `.vortex` file in `paths` directly via [`SealedRun`] and asserts:
-/// 1. Every file is non-empty and its physical rows are strictly non-decreasing
-///    in `(group_key ASC, seq ASC)` order.
-/// 2. Equal `(group_key, seq)` keys never split across sibling files (every key
-///    appears in exactly one file).
-/// 3. Across all sibling files ordered by their minimum key, every adjacent
-///    pair satisfies `file[i].max_key < file[i + 1].min_key` (strictly disjoint).
+/// Reads every `.vortex` file in `paths` directly via [`SealedRun`] and asserts
+/// that every committed part is non-empty and its physical rows are strictly
+/// non-decreasing in `(group_key ASC, seq ASC)` order.
+///
+/// Under Option A, each committed Vortex file is an independently sorted
+/// immutable part stamped with Iceberg `sort_order_id`; sibling parts may have
+/// overlapping key ranges (cross-part consolidation is independent Forge
+/// maintenance).
 ///
 /// Returns the total decoded row count across all files.
 ///
 /// # Panics
 ///
-/// Panics if any `.vortex` file fails to decode, is empty, is physically out
-/// of order, splits an equal key across files, or overlaps a sibling file's
-/// `[min_key, max_key]` range.
-fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
-    type KeyPair = (i64, i64);
-    let mut file_ranges: Vec<(KeyPair, KeyPair, PathBuf)> = Vec::with_capacity(paths.len());
-    let mut key_files: HashMap<KeyPair, usize> = HashMap::new();
+/// Panics if any `.vortex` file fails to decode, is empty, or has physical rows
+/// out of declared `sort_keys` order.
+fn assert_vortex_files_internally_sorted(paths: &[PathBuf]) -> u64 {
     let mut total_rows: u64 = 0;
 
-    for (file_idx, path) in paths.iter().enumerate() {
+    for path in paths {
         let run = vala_bifrost_redux::vortex::SealedRun::open_recovered(path)
             .expect("open committed bulk Vortex file");
         let mut keys: Vec<(i64, i64)> = Vec::new();
@@ -2069,19 +2066,7 @@ fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
                 .downcast_ref::<Int64Array>()
                 .expect("seq is Int64");
             for i in 0..batch.num_rows() {
-                let k = (groups.value(i), seqs.value(i));
-                if let Some(&prev_file) = key_files.get(&k) {
-                    assert_eq!(
-                        prev_file,
-                        file_idx,
-                        "equal key {k:?} split across files {} and {}",
-                        paths[prev_file].display(),
-                        path.display()
-                    );
-                } else {
-                    key_files.insert(k, file_idx);
-                }
-                keys.push(k);
+                keys.push((groups.value(i), seqs.value(i)));
             }
         }
         assert!(
@@ -2099,24 +2084,6 @@ fn assert_vortex_files_sorted_and_strictly_disjoint(paths: &[PathBuf]) -> u64 {
             );
         }
         total_rows = total_rows.saturating_add(u64::try_from(keys.len()).expect("len fits u64"));
-        file_ranges.push((
-            *keys.first().expect("non-empty"),
-            *keys.last().expect("non-empty"),
-            path.clone(),
-        ));
-    }
-
-    file_ranges.sort_by_key(|(min_k, _, _)| *min_k);
-    for pair in file_ranges.windows(2) {
-        assert!(
-            pair[0].1 < pair[1].0,
-            "sibling Vortex files must have strictly disjoint [min_key, max_key] ranges \
-             (equal keys must not split across files): {} max={:?} vs {} min={:?}",
-            pair[0].2.display(),
-            pair[0].1,
-            pair[1].2.display(),
-            pair[1].0
-        );
     }
 
     total_rows
@@ -2208,21 +2175,21 @@ async fn assert_committed_iceberg_sort_order(table: &Table, expected_files: &[Pa
     );
 }
 
-/// Physical sort-order and strict sibling file-disjointness journey test.
+/// Physical sort-order and stamped Iceberg `SortOrder` journey test across
+/// multi-part monotonic and unsorted bulk loads.
 ///
-/// Ingests both multi-batch already-sorted data (exercising the `Direct` sorted
-/// path with equal-key runs spanning file roll boundaries) and multi-batch
-/// unsorted data (with repeated equal-key groups across batches) into tables
-/// declaring `sort_keys = [group_key ASC, seq ASC]`, reads back every committed
-/// `.vortex` file directly from storage, and verifies:
+/// Ingests both multi-batch already-sorted data and multi-batch unsorted data
+/// into tables declaring `sort_keys = [group_key ASC, seq ASC]`, reads back
+/// every committed `.vortex` file directly from storage, and verifies:
+/// - Multiple independently sorted immutable Vortex parts are committed.
 /// - Every file's physical rows are strictly sorted in declared `sort_keys` order.
-/// - Sibling files have strictly disjoint `[min_key, max_key]` ranges
-///   (`file[i].max_key < file[i + 1].min_key`).
+/// - Every committed manifest `DataFile` stamps the table's Iceberg `sort_order_id`
+///   and preserves exact total row counts.
 ///
 /// # Panics
 ///
-/// Panics if bulk load fails, fewer than 2 files roll on the equal-key boundary
-/// load, any physical file is unsorted, or any sibling files overlap.
+/// Panics if bulk load fails, fewer than 2 files roll, any physical file is
+/// unsorted, or the committed Iceberg `SortOrder` metadata disagrees.
 #[tokio::test]
 async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
     use iceberg::spec::TableProperties;
@@ -2384,8 +2351,7 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
         "expected multiple rolled Vortex files on sorted equal-key load, got {}",
         sorted_vortex_files.len()
     );
-    let sorted_decoded_rows =
-        assert_vortex_files_sorted_and_strictly_disjoint(&sorted_vortex_files);
+    let sorted_decoded_rows = assert_vortex_files_internally_sorted(&sorted_vortex_files);
     assert_eq!(sorted_decoded_rows, sorted_receipt.rows_loaded);
     let committed_sorted_table = iceberg_cat
         .load_table(&sorted_binding.table_ident())
@@ -2474,11 +2440,10 @@ async fn bulk_load_physical_sort_order_and_strict_file_disjointness() {
             .collect();
     assert!(
         unsorted_vortex_files.len() >= 2,
-        "expected at least two committed Vortex files on unsorted load for non-vacuous sibling disjointness, got {}",
+        "expected at least two committed Vortex files on unsorted load, got {}",
         unsorted_vortex_files.len()
     );
-    let unsorted_decoded_rows =
-        assert_vortex_files_sorted_and_strictly_disjoint(&unsorted_vortex_files);
+    let unsorted_decoded_rows = assert_vortex_files_internally_sorted(&unsorted_vortex_files);
     assert_eq!(unsorted_decoded_rows, unsorted_receipt.rows_loaded);
     let committed_unsorted_table = iceberg_cat
         .load_table(&unsorted_binding.table_ident())

@@ -40,8 +40,8 @@ use crate::vortex::{
 
 use super::BulkIngestError;
 use super::cluster_sort::{
-    DEFAULT_SORT_BUFFER_BYTES, KeyRangeShard, PartitionFinishPlan, PartitionSortBuffer,
-    ReservedKey, SPILL_BLOCK_ROWS, SortKeySpec, SpilledBlockRun, merge_key_range,
+    KeyRangeShard, PartitionFinishPlan, PartitionSortBuffer, ReservedKey, SPILL_BLOCK_ROWS,
+    SortKeySpec, SpilledBlockRun, merge_key_range,
 };
 use super::ipc::{
     ReservedBatch, batch_buffer_bytes, govern_batch_from_workspace, reserve_pool_bytes,
@@ -202,11 +202,12 @@ pub(crate) struct BulkWriteOutput {
 /// Bounded channel depth feeding one background [`StreamingSealer`] worker.
 const SEALER_CHANNEL_CAPACITY: usize = 16;
 
-/// Returns the core-scaled concurrent Vortex file sealer count (`[2, 8]`).
+/// Returns the core-scaled concurrent Vortex file sealer count
+/// (`(cores / 2).max(2)`).
 #[must_use]
 fn max_concurrent_sealers() -> usize {
     let cores = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    (cores / 4).clamp(2, 8)
+    (cores / 2).max(2)
 }
 
 /// Completed file result returned by a background Vortex sealer worker.
@@ -637,6 +638,9 @@ struct BulkWriterState {
     /// Per-partition sort verifiers / run-merge buffers when the table
     /// declares non-trivial `sort_keys`.
     sort_buffers: BTreeMap<PhysicalPartition, PartitionSortBuffer>,
+    /// Async-to-atomic cancellation bridge shared with per-partition
+    /// background spill workers and finish-time reduction loops.
+    cancel_bridge: CancelBridge,
     /// Next sequential file ordinal per physical partition.
     next_ordinals: BTreeMap<PhysicalPartition, u32>,
     /// Completed Iceberg `DataFile` entries keyed by `(partition, ordinal)`
@@ -651,6 +655,7 @@ struct BulkWriterState {
 impl BulkWriterState {
     /// Initializes an empty writer state for `params`.
     fn new(params: BulkWriterParams) -> Self {
+        let cancel_bridge = CancelBridge::new(params.cancel.clone(), &params.runtime);
         Self {
             params: Arc::new(params),
             sealer_limit: max_concurrent_sealers(),
@@ -658,6 +663,7 @@ impl BulkWriterState {
             open_sealers: BTreeMap::new(),
             sealing_handles: Vec::new(),
             sort_buffers: BTreeMap::new(),
+            cancel_bridge,
             next_ordinals: BTreeMap::new(),
             completed_files: Vec::new(),
             total_rows: 0,
@@ -1018,11 +1024,11 @@ impl BulkWriterState {
                     )?;
                     self.sort_buffers.insert(
                         partition.clone(),
-                        PartitionSortBuffer::new(
+                        PartitionSortBuffer::for_memory_pool(
                             spec,
                             slice.batch.schema(),
                             Arc::clone(&self.params.memory_pool),
-                            DEFAULT_SORT_BUFFER_BYTES,
+                            Arc::clone(&self.cancel_bridge.flag),
                         ),
                     );
                 }
@@ -1049,14 +1055,12 @@ impl BulkWriterState {
     /// [`BulkIngestError::Internal`] when sorting or sealing fails.
     fn finish(mut self) -> Result<BulkWriteOutput, BulkIngestError> {
         let sort_buffers = std::mem::take(&mut self.sort_buffers);
-        let plan_cancel_bridge =
-            CancelBridge::new(self.params.cancel.clone(), &self.params.runtime);
         for (partition, buffer) in sort_buffers {
             if self.params.cancel.is_cancelled() {
-                plan_cancel_bridge.flag.store(true, Ordering::Release);
+                self.cancel_bridge.flag.store(true, Ordering::Release);
                 return Err(BulkIngestError::ShuttingDown);
             }
-            match buffer.into_finish_plan(self.sealer_limit, &plan_cancel_bridge.flag)? {
+            match buffer.into_finish_plan(self.sealer_limit, &self.cancel_bridge.flag)? {
                 PartitionFinishPlan::Direct { spec, batches } => {
                     self.write_direct_sorted_batches(&partition, &spec, batches)?;
                 }
@@ -1145,6 +1149,10 @@ impl BulkWriterState {
 
 impl Drop for BulkWriterState {
     fn drop(&mut self) {
+        if !self.sort_buffers.is_empty() {
+            self.cancel_bridge.flag.store(true, Ordering::Release);
+            self.sort_buffers.clear();
+        }
         if !self.open_sealers.is_empty() || !self.sealing_handles.is_empty() {
             self.params.cancel.cancel();
             let open = std::mem::take(&mut self.open_sealers);

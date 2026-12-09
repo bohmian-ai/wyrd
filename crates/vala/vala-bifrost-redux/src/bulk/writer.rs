@@ -45,7 +45,7 @@ use super::cluster_sort::{
     SortKeySpec, SpilledBlockRun, merge_key_range,
 };
 use super::ipc::{
-    ReservedBatch, batch_buffer_bytes, govern_batch_with_size_from_workspace, reserve_pool_bytes,
+    ReservedBatch, batch_buffer_bytes, govern_batch_preserving_governed_columns, reserve_pool_bytes,
 };
 
 /// Computes the sequential file-rolling threshold (`target * 7 / 8`), keeping
@@ -348,19 +348,19 @@ fn spawn_streaming_sealer(
     let handle = std::thread::Builder::new()
         .name(format!("bifrost-sealer-{ordinal}"))
         .spawn(move || {
-            let mut open_writer = match open_partition_writer(&params, &partition, ordinal, schema)
-            {
-                Ok(writer) => {
-                    let _ = open_tx.send(Ok(()));
-                    writer
-                }
-                Err(error) => {
-                    let _ = open_tx.send(Err(error));
-                    return Err(BulkIngestError::Internal {
-                        detail: "sealer open failed".to_owned(),
-                    });
-                }
-            };
+            let mut open_writer =
+                match open_partition_writer(&params, &partition, ordinal, schema, true) {
+                    Ok(writer) => {
+                        let _ = open_tx.send(Ok(()));
+                        writer
+                    }
+                    Err(error) => {
+                        let _ = open_tx.send(Err(error));
+                        return Err(BulkIngestError::Internal {
+                            detail: "sealer open failed".to_owned(),
+                        });
+                    }
+                };
             // Arm abnormal-exit cancellation only AFTER `open_partition_writer`
             // succeeds so recoverable `CapacityExceeded` backpressure during
             // `open_with_pool` (handled by draining `sealing_handles`) never
@@ -540,6 +540,10 @@ struct ParallelMergeWorkerArgs {
     shard: KeyRangeShard,
     /// Shared cancellation flag owned by [`MergeWorkerGuard`].
     worker_cancel: Arc<AtomicBool>,
+    /// Whether this sealer should use the shared column-parallel Vortex encode
+    /// pool (`true` when few concurrent shards run) or an isolated
+    /// per-sealer `CurrentThreadRuntime` (`false` when shard-parallel).
+    parallel_encode: bool,
 }
 
 /// RAII guard ensuring the inner `merge_key_range` producer thread is always
@@ -608,6 +612,7 @@ fn spawn_parallel_merge_sealer(
         runs,
         shard,
         worker_cancel,
+        parallel_encode,
     } = args;
     std::thread::Builder::new()
         .name(format!("bifrost-merge-sealer-{ordinal}"))
@@ -688,6 +693,7 @@ fn spawn_parallel_merge_sealer(
                             &partition,
                             ordinal,
                             Arc::clone(&schema),
+                            parallel_encode,
                         ) {
                             Ok(opened) => open_writer.insert(opened),
                             Err(error) => {
@@ -1106,11 +1112,13 @@ impl BulkWriterState {
                 .map_err(|_| BulkIngestError::SchemaMismatch {
                     table: self.params.table_fqn.clone(),
                 })?;
-        // Attach governed charges to newly allocated transform/stamping buffers
-        // (reusing existing charges on zero-copy caller columns) and release
-        // unused workspace plus the original input batch wrapper.
-        let (stamped, stamped_backing_bytes) = govern_batch_with_size_from_workspace(
+        // Attach governed charges to newly allocated transform/stamping columns
+        // while preserving already-governed zero-copy caller columns without
+        // double wrapping or re-validation, then release unused workspace and
+        // the original input batch wrapper.
+        let (stamped, stamped_backing_bytes) = govern_batch_preserving_governed_columns(
             stamped,
+            &reserved,
             &self.params.memory_pool,
             "bifrost-bulk-writer-stamped",
             Some(transform_ws),
@@ -1238,6 +1246,7 @@ impl BulkWriterState {
                     );
                     self.retire_streaming_sealer(&partition)?;
 
+                    let parallel_encode = shards.len() < (self.sealer_limit / 2).max(2);
                     let mut merge_guard = MergeWorkerGuard::with_runtime(
                         self.params.cancel.clone(),
                         &self.params.runtime,
@@ -1261,6 +1270,7 @@ impl BulkWriterState {
                             runs: runs.clone(),
                             shard,
                             worker_cancel: merge_guard.cancel_flag(),
+                            parallel_encode,
                         })?;
                         merge_guard.push(handle);
 
@@ -1529,6 +1539,7 @@ fn open_partition_writer(
     partition: &PhysicalPartition,
     ordinal: u32,
     schema: arrow::datatypes::SchemaRef,
+    parallel_encode: bool,
 ) -> Result<OpenPartitionWriter, BulkIngestError> {
     let file_uuid = Uuid::now_v7();
     let uri = bulk_object_uri(
@@ -1572,7 +1583,7 @@ fn open_partition_writer(
             bloom_columns: params.definition.layout.bloom_columns(),
             row_block_size: Some(BULK_ROW_BLOCK_SIZE),
             compression_preset: None,
-            parallel_encode: true,
+            parallel_encode,
             shared_onpair_parsers: None,
             two_layer_compact: true,
         },
@@ -2885,6 +2896,7 @@ mod tests {
                     runs: runs.clone(),
                     shard,
                     worker_cancel: guard.cancel_flag(),
+                    parallel_encode: false,
                 })
                 .expect("spawn merge sealer");
                 guard.push(handle);

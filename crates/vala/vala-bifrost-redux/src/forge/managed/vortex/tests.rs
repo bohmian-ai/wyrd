@@ -210,6 +210,7 @@ fn vortex_scan_task(
 /// output backpressure must never deadlock while returning Forge scratch to zero.
 #[tokio::test]
 async fn vortex_rewrite_wide_batch_rolling_and_cancellation_do_not_deadlock() {
+    /// Test [`RewriteObserver`] that cancels its token on the first opened output file.
     #[derive(Debug)]
     struct CancelOnFirstOpen(CancellationToken);
     impl RewriteObserver for CancelOnFirstOpen {

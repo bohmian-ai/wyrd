@@ -2045,7 +2045,7 @@ async fn r4_bulk_cleanup_runs_on_normal_forge_schedule() {
 /// path enters the delete set.
 #[tokio::test]
 async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
-    let mut promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_elig").await;
+    let promoted = PromotedRewriteFixture::start_unpromoted("r3_bulk_elig").await;
     let store = CountingObjectStore::new(&promoted.fixture.storage);
     let catalog = PromotionCatalogSeam::new(
         promoted.fixture.catalog.iceberg_catalog(),
@@ -2224,7 +2224,7 @@ async fn r3_bulk_eligibility_uses_postgres_age_and_exact_keys() {
     let older_than_original_mtime =
         std::time::SystemTime::now() - std::time::Duration::from_hours(26);
     let between_cutoffs_mtime =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600 + 30 * 60);
+        std::time::SystemTime::now() - std::time::Duration::from_mins(24 * 60 + 30);
 
     let interrupted_between_bulk = seed_object(
         &promoted.fixture,

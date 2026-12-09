@@ -414,7 +414,9 @@ fn pin_charged_unwrapped_segment(
 /// segment charged against the executing query's [`MemoryPool`] on cache
 /// namespace refusal until the last segment handle drops.
 struct UnwrappedPoolReservation {
+    /// Unwrapped segment bytes kept alive for the lifetime of this owner.
     bytes: ByteBuffer,
+    /// Query memory-pool reservation released when this owner drops.
     _reservation: MemoryReservation,
 }
 
@@ -786,7 +788,10 @@ fn estimate_front_coded_expanded_payload_bytes(
 /// Internal classification for front-coded [`FlatDict`] construction failures
 /// separating recoverable null/overflow fallbacks from actual corrupt streams.
 enum FrontCodedDecodeErr {
+    /// Dictionary cannot use the flat path (NULLs or `u32` offset overflow);
+    /// fall back to legacy `VarBinView` decoding.
     FallbackToDefault,
+    /// Corrupt or unreadable front-coded Vortex stream error.
     Vortex(vortex::error::VortexError),
 }
 
@@ -1811,6 +1816,7 @@ impl OpenedVortexFileCache {
 
 /// Returns the process-level bounded cross-query [`OpenedVortexFileCache`].
 fn opened_vortex_file_cache() -> &'static OpenedVortexFileCache {
+    /// Process-wide singleton backing [`opened_vortex_file_cache`].
     static CACHE: OnceLock<OpenedVortexFileCache> = OnceLock::new();
     CACHE.get_or_init(OpenedVortexFileCache::new)
 }
@@ -2037,6 +2043,8 @@ fn collect_dict_slice_coords(
 ) -> Vec<DictSliceCoordEntry> {
     use vortex::layout::layouts::dict::Dict;
 
+    /// Recursively walks a column layout tree and records `(object, segment_id)`
+    /// coordinates for every leaf segment under each `Dict` values child.
     fn walk_col(
         layout: &vortex::layout::LayoutRef,
         col_id: u32,
@@ -2438,7 +2446,7 @@ pub(super) fn vortex_source(
     vortex_source_with_options(objects, tenant, schema, true, None)
 }
 
-/// Like [`vortex_source`], with explicit control over whether warehouse
+/// Like `vortex_source`, with explicit control over whether warehouse
 /// segment cache misses are admitted into the node's [`RangeCache`] and
 /// per-file `VortexTableOptions::scan_concurrency`.
 ///
@@ -2481,7 +2489,7 @@ pub(super) fn vortex_stage_codec() -> VortexPhysicalCodec {
 ///
 /// The wire carries the scan, never its process-local reads, as it carries a
 /// Parquet scan without its reader factory; this installs the same reads
-/// [`vortex_source`] composes. The decoded files, byte ranges, predicates,
+/// [`vortex_source_with_options`] composes. The decoded files, byte ranges, predicates,
 /// projection and options are kept.
 pub(super) fn bind_warehouse_source(
     source: &VortexSource,
@@ -3253,12 +3261,17 @@ async fn map_dict_code_ranges_by_parent_rows(
     use vortex::layout::layouts::zoned::Zoned;
     use vortex::mask::Mask;
 
+    /// Row range and codes layout for one `Dict` slice within a column layout.
     struct DictSliceSpan {
+        /// Inclusive starting row index of this dictionary slice.
         row_start: u64,
+        /// Exclusive ending row index of this dictionary slice.
         row_end: u64,
+        /// Codes child layout paired with this dictionary slice.
         codes_layout: vortex::layout::LayoutRef,
     }
 
+    /// Recursively collects every [`DictSliceSpan`] in layout row order.
     fn collect_dict_slices(
         layout: &vortex::layout::LayoutRef,
         row_cursor: u64,
@@ -5315,7 +5328,9 @@ pub(crate) mod tests {
 
         /// Minimal `SegmentSource` performing a single aligned read via `reads`.
         struct SingleReadSegmentSource {
+            /// Underlying reader queried from offset `0` on every segment request.
             reads: Arc<dyn VortexReadAt>,
+            /// Byte length requested by each aligned segment read.
             length: usize,
         }
         impl SegmentSource for SingleReadSegmentSource {
@@ -5722,6 +5737,13 @@ pub(crate) mod tests {
         use crate::tables::fields::PARQUET_FIELD_ID;
         use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
 
+        /// Writes `batches` into a sealed two-layer Zstd-wrapped Vortex file
+        /// configured with explicit dictionary slice row and byte bounds.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `batches` is empty, `dict_max_rows` overflows `u32`, or
+        /// Arrow-to-Vortex encoding or sealing fails.
         async fn write_sealed_two_layer_sliced(
             batches: &[RecordBatch],
             dict_max_rows: usize,

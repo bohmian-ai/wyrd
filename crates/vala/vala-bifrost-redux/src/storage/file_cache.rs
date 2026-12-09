@@ -786,8 +786,11 @@ impl CacheStats {
 /// and prefix-scan activity on [`ImmutableFileCache`].
 #[derive(Debug, Default)]
 struct DictHotPathStats {
+    /// Total [`FlatDict`] constructions executed (front-coded or `VarBinView`).
     flat_dict_builds: AtomicU64,
+    /// Total fallbacks to legacy `VarBinView` decoding.
     legacy_dict_fallbacks: AtomicU64,
+    /// Total front-coded dictionary prefix scans performed for payload estimation.
     prefix_scans: AtomicU64,
 }
 
@@ -1925,6 +1928,7 @@ pub struct ImmutableFileCache {
     flat_dicts: ShardedLru<FlatDictKey, FlatDict>,
     dict_filters: ShardedLru<DictFilterKey, DictEvalEntry>,
     conditions: ShardedLru<ConditionKey, ConditionEntry>,
+    /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
     dict_hot_path_stats: DictHotPathStats,
 }
 

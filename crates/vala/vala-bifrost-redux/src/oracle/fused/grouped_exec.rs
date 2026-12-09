@@ -352,6 +352,7 @@ async fn scan_one_file(
             ctx: &mut ctx,
             cancel: cancel.as_ref(),
             work_diag: work_diag.as_ref(),
+            reservation: &mut reservation,
         };
         consume_dict_scan_batch(batch, &mut scan_ctx)?;
         reservation.sync_exact(

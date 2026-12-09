@@ -580,7 +580,7 @@ async fn execute_two_pass_top_k(
     // Pass 2: aggregate ALL rows belonging to admitted scalar keys into full
     // composite groups while keeping `admission` (and its Pass-1 candidate-set
     // reservation) live throughout Pass 2.
-    let (mut composite_counts, _pass2_reservation) = run_pass2_composite_agg(
+    let (mut composite_counts, mut pass2_reservation) = run_pass2_composite_agg(
         &spec,
         &files,
         &object_store,
@@ -591,8 +591,16 @@ async fn execute_two_pass_top_k(
     .await?;
 
     // Pass 2 is complete; drop the Pass-1 candidate set and release its
-    // reservation before sorting and emitting the output batch.
+    // reservation before reserving sort scratch and output-batch buffers.
     drop(admission);
+
+    // Reserve worst-case `slice::sort_by` merge scratch before sorting while
+    // `composite_counts` remains live.
+    let live_vec_bytes = pass2_reservation.reserved();
+    let sort_scratch_bytes = composite_counts
+        .len()
+        .saturating_mul(std::mem::size_of::<(Vec<CompositeKeyVal>, i64)>());
+    pass2_reservation.sync_exact(live_vec_bytes.saturating_add(sort_scratch_bytes))?;
 
     let scalar_pos = spec.scalar_group_pos;
     let secondary = spec.admission_spec.secondary_order();
@@ -611,6 +619,8 @@ async fn execute_two_pass_top_k(
             .then_with(|| a_key.cmp(b_key))
     });
 
+    // Sort scratch is freed; release it and reserve the Arrow output buffers
+    // before materializing the winning slice.
     let offset = spec.admission_spec.offset();
     let limit = spec.admission_spec.limit();
     if offset >= composite_counts.len() {
@@ -618,6 +628,16 @@ async fn execute_two_pass_top_k(
     }
     let end = offset.saturating_add(limit).min(composite_counts.len());
     let winners = &composite_counts[offset..end];
+    let output_batch_bytes: usize = winners
+        .iter()
+        .map(|(keys, _)| {
+            keys.len()
+                .saturating_mul(std::mem::size_of::<i64>().saturating_add(16))
+                .saturating_add(keys.iter().map(CompositeKeyVal::heap_bytes).sum::<usize>())
+                .saturating_add(std::mem::size_of::<i64>())
+        })
+        .sum();
+    pass2_reservation.sync_exact(live_vec_bytes.saturating_add(output_batch_bytes))?;
 
     // `_pass2_reservation` remains held through sorting and output batch
     // emission, settling back to zero when `composite_counts` and this future

@@ -67,6 +67,27 @@ pub(crate) struct DictScanBatchCtx<'a> {
     pub(crate) cancel: Option<&'a CancellationToken>,
     /// Optional REQ-011 work-diagnostic counters.
     pub(crate) work_diag: Option<&'a DictWorkDiagnosticCounts>,
+    /// Query-owned memory reservation charged BEFORE allocating temporary
+    /// countwalk buffers, dictionary entries, or key-arena growth.
+    pub(crate) reservation: &'a mut crate::oracle::fused::memory::FusedReservation,
+}
+
+impl DictScanBatchCtx<'_> {
+    /// Syncs the query-owned reservation to the current live scratch and
+    /// accumulator bytes plus `extra_bytes` of pre-admitted headroom.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if the query memory pool
+    /// cannot admit the requested byte total.
+    fn sync_reservation(&mut self, extra_bytes: usize) -> DataFusionResult<()> {
+        let target = self
+            .scratch
+            .reserved_bytes()
+            .saturating_add(self.acc.allocated_bytes())
+            .saturating_add(extra_bytes);
+        self.reservation.sync_exact(target)
+    }
 }
 
 /// Checks `cancel` and returns a cancellation execution error if triggered.
@@ -167,13 +188,19 @@ pub(crate) fn consume_dict_scan_batch(
                 return Ok(());
             }
             let col = rb.column(scan_ctx.source_scan_col);
-            scan_ctx.acc.consume_fallback_arrow(
+            let fallback_headroom = col
+                .get_array_memory_size()
+                .saturating_add(rb.num_rows().saturating_mul(64));
+            scan_ctx.sync_reservation(fallback_headroom)?;
+            let res = scan_ctx.acc.consume_fallback_arrow(
                 col,
                 None,
                 scan_ctx.source_field,
                 scan_ctx.key_expr,
                 scan_ctx.work_diag,
-            )
+            );
+            scan_ctx.sync_reservation(0)?;
+            res
         }
         VortexScanBatch::Vortex(chunk) => {
             if chunk.is_empty() {
@@ -267,6 +294,23 @@ pub(crate) fn consume_dict_scan_batch(
                                     .slice(span_off..span_off + span_len)
                                     .map_err(|e| DataFusionError::External(Box::new(e)))?
                             };
+                            // Pre-admit temporary SliceCodeCounter buffers and
+                            // key/arena growth headroom BEFORE allocating them.
+                            let counter_bytes = dict_slice
+                                .len()
+                                .saturating_mul(std::mem::size_of::<u64>())
+                                .saturating_add(
+                                    dict_slice
+                                        .len()
+                                        .min(span_len)
+                                        .saturating_mul(std::mem::size_of::<u32>()),
+                                );
+                            let growth_headroom = dict_slice
+                                .len()
+                                .min(span_len)
+                                .saturating_mul(std::mem::size_of::<u64>().saturating_add(64));
+                            scan_ctx
+                                .sync_reservation(counter_bytes.saturating_add(growth_headroom))?;
                             let mut counter = SliceCodeCounter::new(dict_slice.len(), span_len);
                             let used_prepared = count_prepared_dict_codes(
                                 &codes_span,
@@ -289,6 +333,10 @@ pub(crate) fn consume_dict_scan_batch(
                                     scan_ctx.key_expr,
                                     scan_ctx.work_diag,
                                 )?;
+                            }
+                            drop(counter);
+                            scan_ctx.sync_reservation(0)?;
+                            if used_prepared {
                                 continue;
                             }
                         }
@@ -308,6 +356,7 @@ pub(crate) fn consume_dict_scan_batch(
                             .slice(span_off..span_off + span_len)
                             .map_err(|e| DataFusionError::External(Box::new(e)))?
                     };
+                    scan_ctx.sync_reservation(span_len.saturating_mul(128))?;
                     let arrow_arr = span_arr
                         .execute_arrow(Some(scan_ctx.source_field.as_ref()), scan_ctx.ctx)
                         .map_err(|e| DataFusionError::External(Box::new(e)))?;
@@ -320,6 +369,11 @@ pub(crate) fn consume_dict_scan_batch(
                                 .map_err(|e| DataFusionError::External(Box::new(e)))?,
                         ),
                     };
+                    scan_ctx.sync_reservation(
+                        arrow_arr
+                            .get_array_memory_size()
+                            .saturating_add(span_len.saturating_mul(64)),
+                    )?;
                     scan_ctx.acc.consume_fallback_arrow(
                         &arrow_arr,
                         ancestor_mask.as_ref(),
@@ -327,6 +381,8 @@ pub(crate) fn consume_dict_scan_batch(
                         scan_ctx.key_expr,
                         scan_ctx.work_diag,
                     )?;
+                    drop(arrow_arr);
+                    scan_ctx.sync_reservation(0)?;
                 }
             }
             Ok(())

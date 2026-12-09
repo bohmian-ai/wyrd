@@ -1,7 +1,7 @@
 ---
 id: SPEC-bifrost-vortex-nextgen-olap
-revision: 2
-status: approved
+revision: 4
+status: draft
 ---
 
 # Bifrost Vortex: prepared execution, reuse and retirement
@@ -33,9 +33,8 @@ waived here.
 The agreed solution and rationale are in the finalized
 [design](design/notes.md) and [competitor research](design/competitor-grounded-conflicts.md).
 The [structural plan](structural-plan.md) remains the selected roadmap over
-older plans. On approval, this revision becomes the single behavioral contract
-for phases 3–5, including the agreed corrections to their unversioned companion
-documents. Those documents remain research provenance, not competing
+older plans. This revision records the Vortex-only decision and the agreed
+corrections to the older phase documents. Those documents remain research provenance, not competing
 requirements. No draft document overrides repository architecture.
 
 The corrections carried into this revision are explicit: preserve SQL
@@ -158,18 +157,20 @@ dictionary slice and bound expression semantics, including relevant options.
 Only evaluations safe to reuse without changing volatility or error semantics
 are eligible. Condition entries distinguish Unknown, None, All and Mixed;
 interrupted or unexamined coverage is never published as a negative result.
-A part total is available only after complete coverage. Apply query visibility
-and deletes before returning rows or using a count; physical predicate masks
-may be reused separately from visibility when the existing source owner
-supports it. Bloom evidence contributes only what it proves for that predicate.
+A part total is available only after complete coverage. Apply visibility the
+source supports before returning rows or using a count. Physical predicate
+masks may be reused separately when that source owner supports it. Oracle
+continues to refuse published snapshots carrying Iceberg delete files before
+mask or metadata reuse. Bloom evidence contributes only what it proves for
+that predicate.
 Concurrent misses coalesce, and cancelling one waiter does not cancel other
 queries. Cache predicate intermediates, never final SELECT results.
 
 **REQ-006 — Metadata contributes only a proven typed answer.** For a pinned
 file/granule, exact counts and aggregate evidence may replace decoding when
 they reproduce the scan's result and partial state. Unknown/inexact evidence,
-unaccounted visibility/deletes, schema incompatibility or ancestor validity
-falls back to scanning the affected contribution. Integer SUM uses actual
+unaccounted supported visibility, schema incompatibility or ancestor validity
+falls back to scanning the affected contribution on a readable source. Integer SUM uses actual
 persisted wide-sum/overflow evidence and composes metadata/scanned contributions
 with DataFusion's null and wrapping behavior, including cross-contribution
 overflow. AVG uses sum/count metadata only under a whole-aggregate proof of
@@ -187,9 +188,9 @@ old-edition reads, nested/Variant types and field-ID evolution. General joins,
 windows and unsupported shapes retain DataFusion behavior. Add no new hot-path
 coordination/recording wait, per-query PostgreSQL statement, platform gate,
 caller-selected engine/format mode or benchmark-specific production branch.
-This remains the nextgen experiment over its authorized storage scope, not
-production format adoption. Required owner-document updates must reflect this
-scope before affected implementation proceeds; they cannot weaken these rules.
+Vortex is Bifrost’s only persisted data-file format. Preserve supported older
+Vortex editions. Iceberg v3 remains the publication authority. Migration of an
+existing Parquet warehouse requires a separate decision.
 
 **REQ-008 — Retire replaced responsibilities once.** Each delivered replacement
 retires its superseded production responsibility and callers together. During
@@ -267,6 +268,33 @@ owner; large disposable captures remain outside Git under benchmark policy.
 Agent execution stops at local phase-5 closeout. AWS E5 and submission remain
 manual maintainer work.
 
+**REQ-011 — Diagnostic work evidence identifies the execution that produced
+the result.** In scoped tests and ClickBench CPU diagnostics, collect work
+observations through the existing Oracle execution profile and executed-plan
+metrics. Count work at its consumer and fold applicable remote observations
+once after execution settles. Capacity associates the settled profile to the
+exact query repetition by the propagated trace identity. Report evidence as
+complete, partial, unavailable, or not applicable. In a complete observation,
+a zero count means no work was observed for that counter. Missing work
+evidence never becomes zero. Capture failure may limit the diagnosis but does
+not alter query results or terminal behavior.
+
+The observations establish prepared and fused work, candidate elimination or
+decline, payload gathering, predicate reuse and mixed metadata/scan execution
+at their applicable scope. Tests distinguish eligible, mixed and declined
+paths. Compare work only across matched diagnostic runs, with unavailable
+counts disclosed. Operator measurements and CPU samples aid diagnosis of
+elapsed time and do not partition wall time.
+
+Tests and the CPU diagnostic runner explicitly opt in participating processes.
+An ordinary metrics recorder alone cannot enable these observations. Disabled
+execution adds no diagnostic state allocation, per-unit update, lock, clock
+or emission. Instrumentation changes neither execution eligibility nor public
+or peer contracts, adds no query delivery wait, and leaves official ClickBench
+result JSON intact. Scope Phase 5 format proof to Bifrost's physical storage
+paths. See the [finalized design](design/query-work-diagnostics.md) for owner
+boundaries and the specific work observations.
+
 ## Validation sequence and acceptance observations
 
 Each experimental implementation milestone follows the maintainer's sequence:
@@ -275,22 +303,24 @@ Each experimental implementation milestone follows the maintainer's sequence:
 |---|---|
 | Gate 1 | Format, lints and affected tests pass. Exercise SQL parity, real reader/consumer wiring, tenant/resource isolation and applicable lifecycle/follower behavior at their owning tiers. |
 | Gate 2A | One-file mini ClickBench executes all 43 queries with result verification; missing activation, wrong results or failure prevents advancement. |
-| Gate 2B | Five-file mini ClickBench executes all 43 queries with verification, with CPU profile evidence for the implemented path. Keep unprofiled timings separate from the diagnostic capture. |
-| Codex diagnostician | A read-only diagnostician examines the implementation against the task/plan and approved spec, together with Gate 1/2 results and profile evidence. It determines whether the intended implementation actually ran correctly; explain absent activation, wrong ownership or remaining costs and remediate/recheck before Gate 3. |
-| Gate 3 | Quiet-host dist 100M ClickBench, three repetitions per query and full result verification. Record the actual multi-axis outcome against the fixed control and milestone hypothesis. |
+| Gate 2B | Five-file mini ClickBench executes all 43 queries with verification, with CPU and per-repetition work evidence for the implemented path. Compare with a matched diagnostic control for work deltas. Keep unprofiled timings separate from the diagnostic capture. |
+| Codex diagnostician | A read-only diagnostician examines the implementation against the task/plan and approved spec, together with Gate 1/2 results, work observations and CPU profile evidence. It determines whether the intended implementation actually ran correctly; explain absent activation, wrong ownership or remaining costs and remediate/recheck before Gate 3. |
+| Gate 3 | Quiet-host dist 100M ClickBench, three repetitions per query and full result verification. Record the actual multi-axis outcome against the fixed control and milestone hypothesis with the new work capture off. |
 
 The existing ClickBench task owns `bench:build` and dist binaries, including
 mini runs. These gates change dataset scale, not the repository's build
 contract; no ad hoc debug runner is required. Gate 3 is the full benchmark,
 not the diagnostician. Its unprofiled record supplies performance evidence;
-profiles diagnose execution and never qualify timings.
+profiles diagnose execution and never qualify timings. A separate 100-file
+diagnostic replay may answer a documented question that depends on scale.
 
 The maintainer runs `$wyrd-task-review` with Codex at the end of each individual
 phase plan. That review is separate from the pre-Gate-3 diagnostician. Neither
 this specification nor implementation completion automatically launches a review.
 Final local closeout also owes `verify:bifrost` and the complete current
-Parquet L1 read/write sweeps required by the structural plan. Report their
-actual cases and validity, not stale coverage labels. Use current L1 report
+L1 read/write sweeps on the exact final Vortex candidate. Record the actual
+cases, validity and physical-format evidence from the storage owners showing
+that the sweeps read and write Vortex. Use current L1 report
 semantics and disclose its lack of a quantitative comparison reader; do not
 invent an unapproved regression tolerance or call VALID a speedup.
 
@@ -302,10 +332,11 @@ The eventual plans carry one scenario/evidence list against these obligations:
 | REQ-002 | Real writer/file/cache/prepared-reader flow yields reference-equal values and validity for tiles, wrappers, patches and trailing rows; supported tile decoding allocates no heap per tile. |
 | REQ-003 | Reference and fused execution agree on collisions, duplicate strings, nulls, ties, offsets, HAVING, rider multiplicity and Single/Partial→Final states; unsupported shapes remain correct through general execution. |
 | REQ-004, 005 | Actual consumers retain backing charges through sharing/eviction; refusal remains correct, incomplete/cancelled population cannot create false warm answers, and tenant/semantic/visibility changes cannot reuse an invalid selection. |
-| REQ-006 | Mixed metadata/scanned contributions reproduce the ordinary accumulator for overflow, empty/all-null, deletes and nullable ancestors; proven-domain AVG qualifies while unproven domains and excluded aggregates scan correctly. |
+| REQ-006 | Mixed metadata/scanned contributions reproduce the ordinary accumulator for overflow, empty/all-null and nullable ancestors. Metadata never bypasses the existing refusal of Iceberg delete files. Proven-domain AVG qualifies while unproven domains and excluded aggregates scan correctly. |
 | REQ-008 | Current caller inventory closes, the legacy directory is absent, and preserved old-edition/fallback/query journeys still pass. |
 | REQ-009 | The valid full-scale unprofiled candidate record satisfies all global targets, with the required functional and complete L1 evidence. |
 | REQ-010 | Every phase/plan part has an updated log entry linking its hypothesis or purpose, planned test, actual outcomes, verdict, learning and next step; a reader can reproduce measured candidates, identify missing evidence and retained failures, render supported records and follow links after packet completion. |
+| REQ-011 | A local and real remote query prove exact work counts and one matched settled record. Missing evidence remains explicit, and an ordinary recorder leaves collection disabled. Gate 2B keeps work/CPU evidence separate from qualifying timings. Applicable L1 evidence identifies actual Vortex publication and decoder consumption. |
 
 Use existing mise owners: `fmt`, `lints`, `test:vala`, affected
 `test:bifrost:integration:redux` and `test:bifrost:journey:{sdk,oracle}` lanes,
@@ -317,16 +348,10 @@ CPU evidence. No gate or experiment is executed by this specification step.
 
 ## Approval and handoff
 
-Revision 2 is **approved** by the maintainer in this conversation on 2026-12-08.
-Approval accepts the remaining-phase behavior,
-boundaries, fixed global targets and validation sequence above. It does not
-claim achieved performance, close phases 1–2, authorize production format
-adoption, create phase plans or grant commit/push/AWS permission.
-
-Create one execution plan for each phase against this
-revision and the finalized design. The existing phase proposal documents are
-design supplements only; do not mark them ready or treat them as task packets.
-
-Revision 2 makes per-phase/per-part experiment-log updates explicit at the
-maintainer's request. It preserves the accepted technical design, targets and
-validation sequence.
+Revision 2 was approved by the maintainer. Revision 3 records the maintainer’s
+decision to use Vortex as Bifrost’s only persisted data-file format and
+qualify that format in the complete L1 sweeps. Revision 4 incorporates the
+maintainer’s agreement to opt-in query work diagnostics and their proof
+boundaries. Revision 4 is **draft** pending approval of the revised text. Existing gates, numerical targets and experiment
+recording continue to apply. Phase 1–2 acceptance remains a prerequisite,
+and AWS qualification remains manual.

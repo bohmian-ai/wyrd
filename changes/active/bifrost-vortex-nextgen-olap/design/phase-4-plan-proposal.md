@@ -1,6 +1,6 @@
 # Phase 4 proposal: reusable selections and proven metadata contributions
 
-Execution handoff: [TASK-004 — phase 4](../tasks/TASK-004-phase-4.md), proposed against approved spec revision 2.
+Execution handoff: [TASK-004 — phase 4](../tasks/TASK-004-phase-4.md), proposed against draft spec revision 4.
 The design-stage status below records its original context; this supplement is not a second task plan.
 
 Status: design proposal, dependent on phase 3's accepted execution path and
@@ -133,8 +133,8 @@ proposed sufficient bound and competitor evidence are in
 [the AVG recommendation](competitor-grounded-conflicts.md#1-avg-metadata-arithmetic-versus-datafusion-semantics).
 Float/decimal SUM and COUNT(DISTINCT) remain scan based under the proposal.
 
-Journey: a caller aggregates data split across an exact granule and a partial,
-deleted or inexact granule. The combined answer equals scanning, through both
+Journey: a caller aggregates data split across an exact granule and a partial or
+inexact granule. The combined answer equals scanning, through both
 Single and real Partial→Final execution. Distinct cases protect positive/
 negative/unsigned wrap across contributions, empty/all-null input, nullable
 struct ancestors, old-edition absent stats, field-ID changes, exact bounded

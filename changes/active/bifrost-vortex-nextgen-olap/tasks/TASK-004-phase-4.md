@@ -3,8 +3,8 @@ id: TASK-004
 kind: implementation
 status: proposed
 spec: SPEC-bifrost-vortex-nextgen-olap
-spec_revision: 2
-requirements: [REQ-001, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010]
+spec_revision: 4
+requirements: [REQ-001, REQ-003, REQ-004, REQ-005, REQ-006, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011]
 depends_on: [TASK-003]
 parent_task:
 remediates: []
@@ -13,7 +13,7 @@ remediates: []
 # Phase 4 — Reuse predicates and exact metadata through fused execution
 
 This is the single implementation task/plan for phase 4. Contract:
-[approved revision 2](../spec.md). Approach:
+[revision 4, pending approval](../spec.md). Approach:
 [phase-4 design](../design/phase-4-plan-proposal.md) §§4.1–4.3 and the
 [accepted competitor choices](../design/competitor-grounded-conflicts.md).
 
@@ -71,8 +71,34 @@ proves the cached representation reaches the fused consumer. Tier-1 Oracle
 SDK → WyrdTestServer + Postgres → SDK proves cold/warm answers and changed
 literal/schema/tenant isolation, with actual reuse evidence. Expected RED is
 missing shared evaluation consumption or an actual demonstrated identity/error
-bug; correct old answers alone do not prove reuse. New capability-only work
-may report NOT_APPLICABLE rather than fake RED.
+bug; correct old answers alone do not prove reuse. Apply the shared RED rule to the reuse assertion.
+
+**Required acceptance 4.1**
+
+Use separately written tenant-bound Vortex inputs with equal dictionary
+values and identical SQL. Assert no cross-tenant reuse, then warm reuse
+within each tenant. At the dictionary-expression cache owner, hold the
+object identity, field, schema, slice and expression key components fixed,
+and vary only the tenant. Prime tenant A's entry. Tenant B must miss that
+entry and consume its own build. A repeat by B must hit B's own entry.
+Distinct sealed objects in the SDK case also vary object identity, so keep
+this owner case to detect a missing tenant key component. For a same-tenant
+literal change, use dictionary values
+`red` and `blue` at row IDs 11 and 31. Bind equality first to `red`, then to
+`blue`. Require row ID 11 followed by 31, a miss for the new binding, and a
+hit on its repeat. For overlapping same-key requests, pause actual admitted
+construction at a barrier. Once a second request is attached, cancel the
+initiating request. Assert exactly one build and a correct result for the
+surviving query. If initiating and joining requests have different lifecycle
+paths, also cancel the joining request in a separate attempt. A failed builder
+publishes no reusable entry. At the cache owner, keep a borrower across eviction and verify exact
+backing charge before and after its final release. Execute the same query
+with cache admission refused and require correct uncached output.
+
+REQ-011. Record actual dictionary-expression hits, builds and refusals in
+the corresponding fixtures. Warm reuse consumes the intended entry without
+a new build. Use owner charge and lifetime evidence across eviction rather
+than comparing pointer addresses alone.
 
 ### 2. A caller repeats a row predicate after partial and complete population
 
@@ -89,8 +115,10 @@ The SDK caller repeats a filter, interrupts a population, then reissues it
 and queries after visibility/schema/source or bound-literal changes. Returned
 rows/counts equal a fresh scan. Where the existing source owner supports it,
 keep immutable physical predicate masks separate from visibility; apply current
-query deletes/visibility before rows or counts. Otherwise leave eligibility
-unknown instead of inventing a visibility service. Cache pressure still permits
+supported query visibility before rows or counts. Leave eligibility unknown
+where visibility cannot be proven. Published snapshots with Iceberg delete
+files retain Oracle’s existing refusal in both cold and warm SDK queries.
+Assert that populated masks or metadata cannot bypass source refusal. Cache pressure still permits
 correct uncached execution. Include a generic predicate, not only ClickBench.
 
 Focused coverage-owner tests prove partial coverage/count/Bloom logic and
@@ -100,11 +128,36 @@ source authority; applicable follower execution preserves the same behavior.
 Expected RED is missing reuse or a demonstrated incomplete/visibility-wrong
 answer. Require consumption evidence even if ordinary scanning already passes.
 
+**Required acceptance 4.2**
+
+Use a real Vortex file with an early mixed granule containing matching ID 11,
+a no-match granule, and a last mixed granule containing matching ID 31. Give
+all padding rows distinct IDs that do not match the predicate. Assert the
+actual granule placement. Exercise fully covered All at the coverage owner
+with an independent exact count assertion for an all-match granule.
+Pause the real SDK query after recorded coverage and before the last granule
+is visited. Assert that boundary first. Cancel through the normal query owner
+and require the existing terminal, no complete part total, and Unknown for
+the unexamined granule. Resume with a new query and require matching IDs 11
+and 31 and count 2. Repeat warm and require the completed mask to be consumed
+without predicate re-evaluation for covered granules. Include an OR whose
+Bloom-negative arm cannot hide a match on the other arm. For the delete case,
+first prove reuse on a readable cut, then advance to a delete-bearing cut.
+On the same process, repeat identical SQL and assert the newly pinned cut
+is refused before prior masks or metadata can contribute and before any
+rows are returned. Separately assert the same refusal from a cold process
+on the delete-bearing cut.
+
+REQ-011. Observe predicate granules evaluated, reused, or answered by
+complete None/All coverage. Check the interrupted path cannot count the
+unvisited granule as known. The warm fixture must show actual reuse without
+re-evaluating the covered granules.
+
 ### 3. A caller combines metadata and scanned contributions exactly
 
 REQ-001, REQ-003, REQ-004, REQ-006, REQ-007, REQ-008. An SDK caller aggregates
-real persisted files spanning exact complete granules and partial/inexact or
-deleted contributions. Phase-2 evidence and journey 2's masks, when available,
+real persisted files spanning exact complete granules and partial/inexact
+contributions. Phase-2 evidence and journey 2's masks, when available,
 feed TASK-003's existing typed accumulator; cold/no-cache execution must also
 work. Consult exact eligible evidence before decoding, fold eligible
 contributions and scan the rest into the same Single or Partial→Final state.
@@ -125,12 +178,41 @@ COUNT(DISTINCT) scan. Mixed queries may fold eligible SUM while scanning AVG.
 Cases: signed/unsigned and cross-contribution wrap, empty/all-null input,
 nullable ancestors, field-ID evolution, old-edition absent metadata, exact
 bounded integral AVG, unproven AVG and scan-only floating NaN/Inf inputs.
-Arithmetic/state-owner tests protect distinct type rules cheaply; a real
+At the evidence owner, reject metadata folding when delete evidence cannot
+be accounted for. Arithmetic/state-owner tests protect distinct type rules; a real
 writer/file/evidence seam proves persisted witnesses reach the accumulator;
-tier-1 local and follower SDK journeys prove mixed contributions/results and
-terminal behavior. Expected gap is missing legal metadata consumption or an
+tier-1 local and remote Oracle SDK journeys prove mixed contributions/results
+and terminal behavior. Use TASK-003’s authenticated post-bind worker path
+and assert actual metadata consumption plus Partial→Final parity. Expected gap is missing legal metadata consumption or an
 actual arithmetic defect. Do not manufacture RED for already-correct scans,
 nor count scan-only success as metadata activation.
+
+**Required acceptance 4.3**
+
+For a pinned i64 SUM/COUNT query, include a selected exact
+contribution containing `i64::MAX` and a partially selected contribution
+with selected `1` and at least one excluded nonzero value. Use NULL as the
+aggregate input for any extra selected rows needed by the physical fixture. Assert
+`COUNT(n) = 2` and `SUM(n) = i64::MIN` with the pinned output types. On the
+same execution, at the evidence-to-accumulator seam, trace the exact
+granule's `i64::MAX` metadata contribution and the partial granule's selected
+`1` scan contribution into the same SUM state. Assert that SUM does not decode
+the exact granule's input to supply that same contribution and that each
+contribution is consumed once. A fold counter followed by discarding its
+state and scanning both granules must fail. Reads required by other
+aggregates or source authority can still occur. In the remote case prove
+these mixed states reach real Partial→Final consumption. For AVG, use a fully covered positive input of 2 and 6 with
+expected 4.0 and metadata activation. For the decline case put `2^52` and
+`2^52 + 1` on separate workers. Assert
+that the individual bounds qualify, the combined absolute bound exceeds
+`2^53`, and the query uses ordinary AVG with pinned DataFusion parity.
+Separate metadata-only and scan-only queries cannot prove the mixed case.
+
+REQ-011. Record metadata folds and scans for the asserted aggregate on
+the same execution, and observe the AVG proof decline on its negative case.
+Keep aggregate scope explicit because a granule can be folded for one
+aggregate and scanned for another. Use the shared five-file diagnostic
+capture to compare the affected work with the matched control.
 
 ## Experiments, intermediate gate and phase exit
 

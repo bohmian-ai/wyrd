@@ -3,8 +3,8 @@ id: TASK-003
 kind: implementation
 status: proposed
 spec: SPEC-bifrost-vortex-nextgen-olap
-spec_revision: 2
-requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-007, REQ-008, REQ-009, REQ-010]
+spec_revision: 4
+requirements: [REQ-001, REQ-002, REQ-003, REQ-004, REQ-007, REQ-008, REQ-009, REQ-010, REQ-011]
 depends_on: []
 parent_task:
 remediates: []
@@ -13,7 +13,7 @@ remediates: []
 # Phase 3 — Prepared execution through real Oracle consumers
 
 This is the single implementation task/plan for phase 3. Its parts are ordered
-journeys and experiments, not separate tasks. Contract: [approved revision 2](../spec.md).
+journeys and experiments, not separate tasks. Contract: [revision 4, pending approval](../spec.md).
 Approach: [phase-3 design](../design/phase-3-plan-proposal.md) §§3.1–3.5 and
 [competitor-grounded decisions](../design/competitor-grounded-conflicts.md).
 
@@ -45,15 +45,21 @@ integration. Reuse correct safe aggregate/radix/distinct/Top-K support.
 
 Carry each replacement through cold planning, `oracle/mod.rs` cached-leaf
 collection/restoration/source rebinding, `oracle/exec.rs` recognition,
-`oracle/follower.rs` fusion and applicable codec/state consumers. Retire that
+the Scribe hot-provider path in `oracle/follower.rs` where applicable, and the
+persisted Oracle worker path. On the Oracle worker, use the existing Vortex
+stage codec and fuse in `TenantWarehouseReads::rewrite_worker_plan` after
+authenticated tenant/source rebinding. Keep the existing serialized stage
+contract and partitioning/partial-state semantics. The PeerCluster SDK
+journey must show a remote Oracle worker consuming a real prepared persisted
+file and its output reaching finalization. Scribe follower evidence is
+separate. Retire that
 responsibility's old callers with it; distinct unreplaced capabilities can
 remain temporarily. No second source reader, scheduler, SQL/expression engine,
 JIT, persisted-layout rewrite, benchmark branch or caller engine switch.
 Representation kernels stay in Vortex; SQL eligibility/aggregate semantics
 stay at the Bifrost–DataFusion boundary. Reuse leader algorithms with their
 proof conditions; clean-room algorithm precedent only
-source. Update the owning architecture's experiment scope as required by
-REQ-007 before affected implementation; do not broaden production adoption.
+source. Preserve the Vortex-only storage boundary in REQ-007.
 
 ## Ordered journeys and live evidence
 
@@ -87,6 +93,17 @@ that environment rather than create another framework. This reporting part
 records purpose/tests/learning; engine Gate 2/3 are not applicable to it.
 Complete it before the first official-score comparison in this program.
 
+**Required acceptance 3.1**
+
+At the reader CLI, create records A, B and C with 43 query slots. All valid
+hot times on 42 slots are 10 ms. On the remaining slot, A's hot repetitions
+are 0 and 12 ms, B's are 10 and 15 ms, and C has a failed hot repetition.
+Give A and B different cold times. Assert that C is excluded and disclosed,
+A's hot score is 1, and B's is `2^(1/43)`, within the reader's declared
+numeric or display precision. At the computation boundary assert A's selected
+hot time is zero and its raw hot sum is 420 ms. The old scoring code must
+fail the score or zero-preservation assertion.
+
 ### 2. A caller executes and repeats prepared scalar SQL
 
 REQ-001, REQ-002, REQ-004, REQ-007, REQ-008. A tenant SDK caller loads real
@@ -109,8 +126,56 @@ results, fresh execution state and cancellation/deadline/pressure terminal
 behavior. Inspect retained charges while aliases/async work live, not just a
 final zero. Reuse cache-owner proofs instead of repeating LRU tests. Existing
 SQL may already return correct answers; missing prepared activation or repeated
-tile allocation is the expected gap, not an invented wrong SQL result. New
-capability-only checks may record TDD NOT_APPLICABLE.
+tile allocation is the expected gap, not an invented wrong SQL result. Apply the shared RED rule to the activation assertion.
+
+**Required acceptance 3.2**
+
+At the encoding owner, use an offset-3 slice of 1,025 logical rows. For the
+patched fixture use source value 7 except at physical indices 1,026 and 1,027,
+which are 41 and 43. Assert the decoded patches are at logical offsets 1,023
+and 1,024 and that the final tile contains exactly one row. Put an ancestor
+null at logical offset 1,022 and assert validity independently of value bits.
+For each required width/encoding, assert the actual representation and use
+representable values, including extrema where applicable. Check no heap
+allocation per tile after admitted scratch setup. The real-file seam asserts
+the written edition/encoding and actual consumption of the retained prepared
+representation.
+
+At the SDK boundary, use non-null values 2 and 6 plus one null, and check
+COUNT(column), SUM, AVG, MIN and MAX return `(2, 8, 4, 2, 6)` with the expected
+types. Publish a new eligible source containing 10 and repeat identical SQL
+after the cut becomes authoritative. Assert the cached template was rebound
+and the result is `(3, 18, 6, 2, 10)`. In the applicable PeerCluster case,
+use the existing analytical test setup to make the remote stage eligible.
+Assert a remote Oracle worker actually reads prepared persisted input and its
+partial state reaches finalization. For cancellation, hold a real query read
+in flight before cancelling via its production owner and assert the stable
+terminal, charge retention while borrowed, and eventual settlement. A passing
+fallback result or cancellation before the read starts cannot pass the case.
+In the production SDK streaming journey, consume a known first batch and
+confirm the replacement path produced it on that execution. Then trigger
+a read failure on a later input through the existing failure seam. Assert that the client saw the first batch, receives the existing
+error terminal exactly once, and observes no subsequent or duplicate rows.
+Observe that execution does not restart on the ordinary path after output
+has escaped. A failure before the first batch cannot pass this assertion.
+
+REQ-011. In this first instrumented milestone, extend the existing
+QueryProfile and executed-plan count owners. Pin exact local and remote work
+counts for the fixture. Require prepared tiles consumed and zero generic
+decode for the fully eligible input, and observe generic decode on a separate
+unsupported input. Run identical SQL twice under different
+trace identities and arrange distinct, known work counts by changing the
+eligible input between invocations. Hold the first profile's settlement or
+delivery to the diagnostic collector until the second record arrives. Assert
+in the actual capacity diagnostic consumer that each repetition has exactly
+one record with its own counts, including the first record when it arrives
+after response delivery. In the remote fixture, assert a known nonzero
+worker contribution reaches the leader total exactly once. Arrival-order
+matching, leader-only totals, or counting a remote contribution twice must
+fail. A missing remote contribution or unmatched identity shows as partial
+or unavailable in the capacity evidence. Assert the ordinary metrics
+recorder alone leaves capture off. The scoped test and CPU diagnostic launch
+enable observation only. Preserve the no-allocation tile assertion separately.
 
 ### 3. A caller groups strings without processing full values per row
 
@@ -132,6 +197,27 @@ identity/state; real dictionary seam plus tier-1 Oracle cold/warm/follower
 journeys prove consumption. Missing code-domain activation/deferred work is
 the expected gap even if the old engine answers correctly.
 
+**Required acceptance 3.3**
+
+Use real written dictionary slices with values `[A,a]` and `[a,b]` in their
+actual code orders. Before querying, assert that `a` has different codes and
+that one code denotes different values across slices. Use filtered-out
+repeats of those values to make the real writer admit both dictionaries if
+needed. On the selected input
+`A,a,a,b` plus one NULL, group by the eligible lowercase transform and
+assert grouped counts `(a,3),(b,1),(NULL,1)`, comparing unordered results as
+a multiset. For the `a` group, assert MIN of the original strings is `A`.
+Use selected and unselected fallible values to pin the existing DataFusion
+error versus success behavior with the same predicate/operation. Assert live
+code processing and deferred materialization on the real query. Force a hash
+collision at the value-identity owner and require distinct values to stay
+distinct. A fixture that never creates two real dictionaries fails setup.
+
+REQ-011. On the exact cross-slice fixture, observe selected code-domain
+rows and actual deferred materializations. Distinguish full-string fallback
+work at the same query scope. Any extra prefix-scan count needs a diagnostic
+question that the existing counts cannot distinguish.
+
 ### 4. A caller combines exact distinct with ordinary aggregate riders
 
 REQ-003, REQ-004, REQ-007, REQ-008. Journey 2's selected tiles and journey 3's
@@ -150,6 +236,20 @@ missing replacement execution or wrong rider multiplicity, whichever the
 current path actually exhibits; do not manufacture RED for already-correct
 semantics.
 
+**Required acceptance 3.4**
+
+Make two real inputs with rows `(a,x,10),(a,x,20)` and
+`(a,y,30),(a,NULL,40),(b,NULL,5)`. Group by the first column and select
+COUNT(DISTINCT key), SUM(value), COUNT(*), AVG(value). Assert typed results
+`(a,2,100,4,25)` and `(b,0,5,1,5)`. Require both input contributions and actual
+fused state consumption, including applicable remote Partial→Final. A replay
+that counts distinct correctly but drops repeated or NULL-key rider rows
+must fail.
+
+REQ-011. Bind the distinct and rider result assertions to selected rows
+actually consumed by fused state. Use a declined shape to prove the
+ordinary path at its actual scope.
+
 ### 5. A caller gets exact grouped Top-K through restricted two-pass admission
 
 REQ-003, REQ-004, REQ-007, REQ-008. Journey 2's ordinary exact aggregate and all
@@ -160,17 +260,40 @@ all repeated scalar keys plus enough singleton keys in the applicable tie order,
 conservatively admit NULL, and aggregate **all** rows of admitted groups. Write
 the adapted proof before enabling elimination. Estimates choose profitability,
 never candidate correctness. HAVING/errors/order/aggregate shapes without the
-proof use ordinary aggregation before elimination.
+proof use ordinary aggregation before elimination. Enable elimination only
+when a single admission owner can prove its first pass covers the complete
+selected domain. Decline on split worker input without that proof. No new
+cross-worker candidate exchange or coordinated second read is in scope.
 
 The SDK caller requests composite grouped Top-K over adversarial splitting,
 all-singleton input, boundary ties, secondary order, NULLs, filters, OFFSET and
 cross-file/partition counts. Expected output is a SQL-permitted exact result;
 no possible winner is lost. Focused admission-owner tests prove candidate
-supersets and decline conditions; real-file and tier-1 local/follower journeys
-prove the second pass consumes the same selection and complete contributions.
+supersets and decline conditions. Real-file and tier-1 journeys prove active
+second-pass execution on eligible multi-partition input and ordinary
+aggregation for split Oracle workers when coverage cannot be proven. In the
+split case, put the same scalar key once on each worker, each alongside a
+different earlier singleton, and assert that the globally repeated key wins.
 Cancellation/pressure settle retained first-pass state. Expected gap: missing
 proven replacement activation or a demonstrated admission defect; ordinary
 fallback for all eligible cases does not deliver the optimization.
+
+**Required acceptance 3.5**
+
+For `GROUP BY scalar, composite ORDER BY COUNT(*) DESC, scalar ASC LIMIT 1`,
+put `(X,p),(A,p)` on one Oracle worker and `(X,p),(B,p)` on another. Assert
+the actual worker split, ordinary aggregation, and winner `(X,p,2)`. In the
+eligible complete-domain case, keep these rows under one admission owner
+across files, with enough additional singleton losers to make the path
+profitable. Require the same winner, an observed eliminated singleton, and
+both X contributions in the second pass. For a singleton tie, use
+`(A,p),(B,p),(C,p)` and `LIMIT 1 OFFSET 1` with the same order, requiring
+`(B,p,1)` even when files are visited in reverse order. The complete-domain
+and split-worker checks are both required.
+
+REQ-011. On the eligible fixture observe admitted keys and eliminated
+selected rows. Observe a decline on the split-worker fixture and prove the
+same global winner through ordinary aggregation.
 
 ### 6. A caller receives the right ordered rows and complete limited groups
 
@@ -193,6 +316,24 @@ Oracle local/follower journeys prove legality and late gathers. Missing
 activation or premature stopping/gathering is the expected gap, not a renamed
 operator. General joins/windows/grouping sets/volatile or unsupported nested
 shapes remain outside fused eligibility.
+
+**Required acceptance 3.6**
+
+For row Top-K, put `(a,4,40),(a,3,30)` in an earlier span and
+`(a,1,11),(a,2,20),(b,1,10)` in the last span of a file sorted on the
+leading key alone, with a separate filtered-out
+`(a,0,99)` row. For `ORDER BY key, secondary LIMIT 2 OFFSET 1` require payload
+IDs `[20,30]` in that order. Assert the actual span layout, repeated leading
+code occurrences, and payload work limited to the admitted Top-K locators
+including any locators needed for OFFSET. For unordered grouped LIMIT, give
+each of two pilot groups one early row and two later rows, and use
+`SELECT key, COUNT(*) ... GROUP BY key LIMIT 1`. Accept either group paired
+with count 3 and require observed completion of that chosen group's
+contributions. A test that permits a first-span count of 1 fails.
+
+REQ-011. Count actual payload rows gathered for the ordered fixture. Verify
+that the gather consumes only admitted locators, including those needed for
+OFFSET. A correct output after decoding all payloads fails this work assertion.
 
 ## Experiments and phase exit
 
@@ -217,12 +358,62 @@ commit, push or next-phase execution is authorized by planning.
 ## Shared execution protocol
 
 
-This section applies to all tasks in the three phase plans. Each task's
-ordered scenario list is also its live evidence record: add assertion locations,
-actual focused commands, expected/observed RED, GREEN and limitations there.
-Record actual new test selectors before RED; do not invent historical failures.
-For new capabilities or static work use `NOT_APPLICABLE` where appropriate.
-Existing correct behavior needs proof, not churn to manufacture RED.
+This section applies to all three phase tasks.
+
+### Review the required tests before production changes
+
+For each implementation milestone, prepare a test-only diff on the accepted
+baseline for that milestone. The required acceptance cases in these tasks
+are the minimum proof, including their fixture preconditions and path
+assertions. Keep the other listed scenario variants. Record the exact fixture
+or seed, SQL and parameters, physical preconditions, expected typed results or
+error, required execution/ownership evidence, assertion locations, exact
+positive selectors with managed setup, and what would fail on the baseline.
+Use the existing journey entries as the evidence record.
+
+First run each changed-behavior test on the baseline and record its
+meaningful RED. For optimization of existing behavior, require RED on the
+missing work or path assertion when observable, even if SQL parity is already
+green. A setup or compile failure, a skipped test or a zero-selected command
+does not count. Existing correct regression behavior may be green and
+identified as such. Use the repository's `NOT_APPLICABLE` rule for genuinely
+new work or static proof, with the reason recorded and the required acceptance
+assertions still present. Test-only instrumentation must observe exercised
+behavior and cannot force the implementation to pass.
+
+Then have a maintainer-designated reviewer, independent of production
+implementation, accept the test-only handoff before production changes for
+that milestone begin. Record who accepted which test diff and when, with
+the baseline Wyrd and resolved fork identities and selected-test output.
+The reviewer checks that each fixture reaches the named production path and
+that the assertion rejects the specified shortcut. Tests may share an accepted
+handoff across milestones whose fixtures are already executable. Author
+dependent tests against the accepted predecessor when its production behavior
+is needed. This handoff is distinct from the pre-Gate-3 diagnostician and
+the maintainer's end-of-phase task review.
+
+After implementation, run the same accepted tests and affected owner lanes
+on the exact Wyrd/fork candidate. Record GREEN and selected case counts. If
+the test or fixture needs a material change, have the independent reviewer
+accept the new proof and record the reason before relying on it. Preserve
+prior evidence and repeat the meaningful RED where applicable. Report TDD
+compliance separately from behavioral results. No after-the-fact run can
+establish historical RED. If a required case is missing, skips, selects no
+tests, fails its fixture precondition, or permits the stated shortcut, the
+journey cannot be accepted. The implementer submits evidence. The
+maintainer's independent task review decides completion.
+
+### Capture query work in the existing diagnostic run
+
+Use the [finalized diagnostics design](../design/query-work-diagnostics.md)
+and REQ-011. The existing capacity ClickBench runner opts its local server
+into capture for CPU diagnostics. Managed peer tests opt in each participating
+Oracle at startup. Reuse SDK trace propagation and the settled profile to join
+each record to query index and repetition. Save typed work counts and evidence
+status in the diagnostic artifacts and summarize them through the existing
+ClickBench owner. Keep the official result JSON intact. Zero fallback applies
+only to the operation and input scope proven fully eligible. Mixed cases need
+positive evidence for both paths.
 
 Before **each bounded part**, including a distinct ablation or remediation,
 update [experiment-log.md](../experiment-log.md) with hypothesis, expected result,
@@ -250,21 +441,29 @@ For every experimental implementation milestone, in order:
    Run `check:deps` / `check:tenant-isolation` for affected boundaries;
    generated projections change only if their source contract actually changes.
 2. **Gate 2A:** `mise run benchmark:bifrost:clickbench -- --files 1 --runs 3 --verify`.
-   Verify all 43 queries and establish actual activation of the delivered path.
+   Verify all 43 queries. Establish activation through Gate 1 path assertions
+   and existing Gate 2A evidence where available. New work capture stays off
+   in this unprofiled run.
 3. **Gate 2B:** `mise run benchmark:bifrost:clickbench -- --files 5 --runs 3 --verify`;
    separately capture the same candidate/workload with
    `mise run benchmark:bifrost:clickbench -- --files 5 --runs 3 --verify --profile cpu`.
    Verify all 43. Keep unprofiled timings separate from diagnostic timings.
+   Compare work in matched five-file diagnostic runs at the same query and
+   repetition. Record comparable candidate/control identities, settings and
+   workload state. Mark unsupported or older control observations unavailable.
+   A 100-file CPU diagnostic replay is separate and only serves a documented
+   question that cannot be answered at five-file scale.
    Read CPU captures with the documented `capacity profile` reader through
    `mise exec`, following [benchmark profiling](../../../../benchmarks/README.md#profiling).
 4. **Read-only Codex diagnostician:** examine implementation against task,
-   plan and approved spec, Gate 1/2 results and CPU profile. Establish real
+   plan and approved spec, Gate 1/2 results, work records and CPU profile. Establish real
    activation, ownership, allocation/resource behavior and remaining costs.
    Missing activation or incorrect behavior requires remediation and affected
    rechecks before Gate 3. This is not the end-of-plan task review.
 5. **Gate 3:** on a quiet host,
    `mise run benchmark:bifrost:clickbench -- --runs 3 --verify` for the official
    100-file corpus, all 43 queries, three repetitions and full verification.
+   Leave the new work capture off in this qualifying run.
    Record correctness and actual cold/hot, storage/load and hypothesis outcome
    against the fixed control, including counterexamples and interactions.
 

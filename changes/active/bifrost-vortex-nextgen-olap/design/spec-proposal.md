@@ -1,7 +1,7 @@
 # Specification proposal handoff
 
 The proposal has been incorporated into
-[SPEC-bifrost-vortex-nextgen-olap, revision 2](../spec.md), **approved** by the maintainer on 2026-12-08.
+[SPEC-bifrost-vortex-nextgen-olap, revision 4](../spec.md), **draft** pending approval of the revised qualification and diagnostics text.
 The [design](notes.md) is finalized at the maintainer’s request.
 
 The versioned spec is the approval artifact. This file defines no parallel

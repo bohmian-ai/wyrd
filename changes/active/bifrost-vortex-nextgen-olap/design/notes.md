@@ -3,7 +3,8 @@
 Status: finalized
 
 Finalized at the maintainer's request on 2026-12-08. The resulting
-[specification](../spec.md) is revision 2, approved by the maintainer on 2026-12-08.
+[specification](../spec.md) revision 4 records Vortex-only storage and the
+agreed query work diagnostics. The revised specification text is draft.
 
 ## Problem
 
@@ -38,7 +39,7 @@ future paper. Local performance targets do not establish a public rank.
 
 Keep one shared behavioral contract and one plan for each remaining phase:
 
-- [Draft specification](../spec.md): observable behavior, expensive
+- [Specification](../spec.md): observable behavior, expensive
   boundaries, local acceptance and research custody.
 - [Phase 3 plan proposal](phase-3-plan-proposal.md): prepared scalar execution,
   dictionary work, exact distinct/riders, proven candidate admission, and
@@ -181,10 +182,10 @@ The structural plan supersedes older plans, not owning architecture or the
 repository workflow. [Research](research-phases-3-5.md#conflicts-to-resolve-at-their-owners)
 identifies experiment-authorization, stale-object, debug-vs-dist, commit,
 profile-reader, runtime-eligibility and evidence-retention conflicts. Preserve
-current Wyrd invariants. Carry needed experiment-scope/owner-document updates
-into the later tasks before affected implementation; this design does not
-authorize production adoption, another persisted format rewrite, new hot-path
-waits or weaker stale-object behavior. No standards were edited here.
+current Wyrd invariants. The owning Bifrost architecture defines Vortex as the sole persisted data-file
+format. Retain supported older Vortex editions, existing stale-object behavior
+and the existing hot-path boundaries. Migration of existing Parquet warehouses
+requires a separate decision.
 
 The maintainer's validation sequence below replaces conflicting gate names
 and ordering in the older experimental material for this remaining-phase
@@ -214,13 +215,21 @@ each individual phase plan, separately from the pre-Gate-3 diagnostician.
 Neither reviews nor benchmarks are launched by this design/spec authoring.
 
 Final phase-5 closeout retains the structural plan's `verify:bifrost` and full
-current Parquet L1 read/write sweeps. Report actual case coverage and validity
-through existing readers. No new numerical L1 regression margin is invented;
+current L1 read/write sweeps on the final Vortex candidate. Report actual case
+coverage, physical format evidence and validity through existing readers. No new numerical L1 regression margin is invented;
 VALID alone is not a measured performance improvement.
+
+## Query work diagnostics
+
+The [query work diagnostics proposal](query-work-diagnostics.md) extends the
+existing Oracle and capacity owners to prove actual path activation and
+compare work on matched diagnostic runs. It specifies capture, disabled
+behavior, per-phase assertions and evidence boundaries. The maintainer accepted this addition and its diagnostic/qualification
+boundary. Revision 4 and the three phase tasks carry that agreement forward.
 
 ## Remaining boundaries
 
-No material decision remains open for this phases 3–5 design. The upstream
+The base phases 3–5 decisions remain settled. The diagnostics proposal is awaiting agreement. The upstream
 phase 1–2 coherence design and required acceptance remain prerequisites, not
 decisions this design silently settles. AWS cohort/rank evidence is later
 manual work and does not change local acceptance.
@@ -233,8 +242,10 @@ specification step.
 
 ## Handoff
 
-The design is finalized and [SPEC-bifrost-vortex-nextgen-olap revision 2](../spec.md)
-is approved. The maintainer requested exactly one task per remaining phase:
+The finalized base design is recorded in the draft
+[SPEC-bifrost-vortex-nextgen-olap revision 4](../spec.md), including the
+maintainer’s Vortex-only and query work diagnostics decisions. The maintainer requested exactly one task
+per remaining phase:
 [phase 3](../tasks/TASK-003-phase-3.md), [phase 4](../tasks/TASK-004-phase-4.md)
 and [phase 5](../tasks/TASK-005-phase-5.md). These are the individual phase
 plans; their ordered parts are scenarios/experiments within each task.
@@ -261,6 +272,6 @@ is an existing concurrent supplement for the phase 1–2 coherence decision.
 Its proposal remains exploring; this remaining-phase design neither replaces
 it nor grants approval to its new coordination boundary.
 
-This planning handoff records spec approval and creates three proposed phase
-tasks. It does not implement production or reader fixes, change forks, run
+This planning handoff records the revised spec and updates the three proposed
+phase tasks. It does not implement production or reader fixes, change forks, run
 experiments, commit, push or initiate implementation review.

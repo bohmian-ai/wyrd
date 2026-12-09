@@ -2,6 +2,18 @@
 
 **Version:** v1
 
+> [!IMPORTANT]
+> **Active Redesign Notice (`bifrost-vortex-nextgen-olap`):** Bifrost's
+> internal architecture — including `BulkIngest` layout/sorting/publication,
+> Oracle caching/execution, Forge compaction/retention, and resource sizing —
+> is **actively open for redesign** during the
+> `changes/active/bifrost-vortex-nextgen-olap/` work. Do **not** reject
+> architectural proposals, trade-offs, or implementations solely because they
+> contradict current prose in this document; revise this document to match the
+> chosen design once settled. Non-negotiable invariants that remain locked are
+> tenant isolation, durability/fenced publication, Vortex-only storage, and
+> Wyrd doctrine in `architecture/wyrd-design.md`.
+
 Bifrost is Wyrd's high-throughput distributed OLAP warehouse. It is both the
 public analytical surface and the storage substrate Vala uses for Wyrd
 observations. This document is the authority for Bifrost internals: physical
@@ -12,20 +24,19 @@ resource ownership, durability, recovery, and public analytical behavior.
 cross-service contracts. Bifrost is infrastructure, never a Card kind. Decision
 history lives in git; this document states one architecture.
 
-## Persisted-format experiment authorization
+## Persisted data format
 
-The approved `bifrost-vortex-comparison` experiment may replace staged/final
-Parquet encoding and corresponding Oracle scans with its specified Vortex
-candidate, including unchanged-object Iceberg promotion, on fresh experiment
-storage. This narrow exception applies to the format-specific provisions in
-System boundary, Table and row identity, Storage format and Variant,
-Assembly and publication, Oracle scans, and Scribe hot promotion.
+Vortex is Bifrost's only persisted data-file format. Scribe stages and
+publishes Vortex data, BulkIngest writes Vortex data, Forge promotes or
+rewrites Vortex data, and Oracle reads Vortex data under the pinned Iceberg
+cut. Iceberg v3 remains the metadata and publication authority. Supported
+older Vortex editions remain readable. A deployment must use a Vortex
+warehouse. Converting an existing Parquet warehouse requires a separate
+migration decision before deployment.
 
-The replacement preserves tenant/schema identity, logical/Variant semantics,
-declared pruning policies, resource bounds, durability and fenced authority
-transitions. It adds no production format option or data-rewriting compaction
-support and does not authorize production adoption. The Parquet contract below
-continues to govern outside this experiment.
+Tenant and schema identity, Variant semantics, declared pruning, resource
+bounds, durability and fenced publication apply to every edition. The caller
+has no storage-format selector.
 
 ## System boundary
 
@@ -52,7 +63,7 @@ the Bifrost engine and its three cohesive subsystems:
   resource and lease fencing, compaction publication, reconciliation,
   retention, and garbage collection.
 
-Apache Iceberg-managed Parquet in object storage is the analytical system of
+Apache Iceberg-managed Vortex in object storage is the analytical system of
 record. Each node reaches it through one `object_store` client for the
 configured backend behind one node-wide request limit; Scribe, Oracle, Forge,
 and the Iceberg catalog all use it, and timeouts and retries are the cloud
@@ -201,7 +212,7 @@ same version; Oracle pins and Forge resolve it through the existing native
 metadata cache and writer owners. Promotion records and file lineage retain
 the selected version beside exact native `DataFile` evidence. No hot-ingest
 PostgreSQL lookup is added.
-Scribe stamps its definition's field IDs (`PARQUET:field_id`); readers resolve
+Scribe carries its definition's Iceberg field IDs; readers resolve
 by field ID so renames retain values and a column a source predates reads null.
 The current definition and every rooted older definition remain resolvable
 under Forge's retention rules below, independently of metadata-log rollover.
@@ -230,7 +241,7 @@ version/definition evidence; otherwise refuse it, never infer from current
 schema, IDs or Bloom properties.
 
 The tenant is not a row column. It is a property of the physical table, of
-each Parquet file, and of each in-memory Scribe bucket, all bound from the
+each Vortex file, and of each in-memory Scribe bucket, all bound from the
 authenticated principal.
 
 Nullable `workload_card_uid`, `subject_card_uid` and `run_id` provide
@@ -305,14 +316,14 @@ These limits do not expire stored rows or permanent application decisions.
 
 One authenticated tenant and logical `TableRef` bind exactly one physical
 Iceberg table, namespace, and object-store prefix. Callers never choose another
-tenant's physical identity. Every staged and published Parquet file records
-its tenant once, in the `wyrd.bifrost.tenant` footer key-value, taken from the
+tenant's physical identity. Every staged and published Vortex file records
+its tenant once in its file seal, taken from the
 authenticated binding that wrote it; Forge rewrites carry the same value
 forward. In-memory Scribe rows are bound by their seal key's tenant. Postgres
 RLS, object prefixes, Scribe ownership, Oracle source binding, and the footer
-proof enforce the same tenant. Oracle compares a file's footer tenant with the
+proof enforce the same tenant. Oracle compares a file's sealed tenant with the
 authenticated binding once when it opens the file, before decoding any row; a
-missing, duplicated, or foreign footer tenant, or an encrypted file whose
+missing, duplicated, or foreign sealed tenant, or an encrypted file whose
 footer the reader cannot prove, fails the query closed with
 `WYRD_VALA_500_QUERY_TENANT_INVARIANT` and one leader security audit event.
 There is no per-row tenant column and no per-row tenant check.
@@ -341,7 +352,8 @@ result, and a Forge rewrite preserves both for every surviving row.
 Variant is a canonical column type (`DataTypeSpec::Variant`) for open,
 self-describing values. On the Arrow wire a Variant column is the
 `arrow.parquet.variant` extension over the unshredded `metadata`/`value`
-binary Struct; Iceberg and Parquet store it as the v3 Variant type. A field
+binary Struct. Iceberg declares the v3 Variant type and Vortex retains the
+logical Variant semantics. A field
 declared Variant must carry that extension at every nesting level: missing or
 foreign extension metadata is `WYRD_VALA_400_BIFROST_UNSUPPORTED_TYPE`, even
 when the storage Struct matches. Different file-specific shredding results
@@ -611,9 +623,8 @@ typed columns:
   holds it; the queue only learns that the execution is due.
 
 - Every nullable built-in Struct — the `bifrost.metrics.points` bucket sets and
-  `bifrost.gateway.calls` `resolved_model` — has nullable children, because a
-  required Parquet leaf under a null parent reads back as another row's value
-  through a field query. The Struct is whole or absent: a present one sets every child its
+  `bifrost.gateway.calls` `resolved_model` — has nullable children so
+  that field reads preserve absent-parent null semantics. The Struct is whole or absent: a present one sets every child its
   shape requires and an absent one nulls every child, so `s['child']` reads
   SQL null for an absent Struct on hot and published data alike. Admission
   refuses a batch with a partial Struct before ACK with
@@ -627,7 +638,7 @@ typed columns:
 ### Variant shredding
 
 Every Variant field — a table column, a Struct child, or a child of a List
-element's Struct — is stored in the standard Parquet shredded layout:
+element's Struct — uses the Variant shredded layout in Vortex:
 `metadata`, a residual `value`, and `typed_value` leaves for the keys the file
 chose. The footer records that file-specific shredding result; Wyrd keeps no
 parallel shredding recipe blob. Files with different adaptive results can
@@ -722,7 +733,7 @@ source shape; do not hash layout JSON or resolve current metadata per batch.
 A canonical signal table's physical Arrow schema carries no field-class
 label. The ledger owns each column's projection and permission class, and
 payload authorization reads table and column policy, never Arrow metadata.
-Without the label, sealed Parquet field metadata equals the registered Iceberg
+Without the label, sealed Vortex field metadata equals the registered Iceberg
 schema, so filters reach statistics and Bloom filters uncast. The version-3
 canonical physical fingerprint commits names, types, nullability, nested
 children and semantic metadata other than field ids and extension keys; it
@@ -771,7 +782,7 @@ accepted append
 
 An append acknowledgement means the WAL append and batch fence are durable and
 the exact rows and their recorded table version are authoritative in Scribe.
-It does not wait for local Parquet, object publication, Iceberg promotion, or compaction.
+It does not wait for local Vortex staging, object publication, Iceberg promotion, or compaction.
 Frozen keys of at least a quarter of the hot object target publish directly
 without a local run; their WAL remains recoverable until publication commits or
 is reconciled.
@@ -970,7 +981,6 @@ The principal size boundaries are independent:
 | Active key | flushes at the hot object target, its own dwell, largest-first memory pressure, or WAL-cap pressure; a key selected by size or memory pressure freezes when a persistence worker can take it |
 | Ingest request | one `scribe.ingest_request_bytes` wire ceiling, 16 MiB default |
 | Ingest expanded data | derived 4x the wire ceiling (64 MiB default), enforced before WAL; no row cap |
-| Parquet row group | soft 128 MiB encoded target; a single large accepted row fits a group of its own |
 | Scribe hot object | `min(512 MiB, Forge target)`, independent of the WAL cap: a frozen key of at least a quarter of it uploads directly; smaller ready members drain once their summed raw (uncompressed Arrow) bytes reach it, or at dwell, with bounded residue; output objects roll at the same value in encoded bytes, except that a direct claim publishes exactly one object |
 | Forge rewrite output | the target the table's definition stores: its registered compaction target, else the deployment default of approximately 2 GiB (`WYRD_BIFROST_FORGE_TARGET_FILE_SIZE_BYTES`) resolved at creation |
 
@@ -1110,7 +1120,7 @@ A frozen key of at least a quarter of the hot object target is encoded and
 uploaded as its own claim without a local run or merge; Forge compaction later
 merges such smaller objects. Smaller members pass from immutable
 Arrow through local-run preparation to Ready. `ScribeHotStage` bounded-sorts
-each member into one immutable Parquet run: each bounded candidate's order is
+each member into one immutable Vortex run: each bounded candidate's order is
 computed from its sort-key columns alone, and each payload column is gathered
 once from the candidate's source batches into the sorted output, so the
 unsorted payload is never concatenated first.
@@ -1152,18 +1162,16 @@ join an existing claim. The same record is written and synced at commit;
 member lifecycle transitions do not rewrite durable per-member state. A direct
 claim encodes and uploads its key without a local run or merge.
 
-`ParquetBatchEncoder` performs a bounded external merge in canonical
+The Scribe persistence writer performs a bounded external merge in canonical
 `PhysicalLayout` order; rows that tie on every layout key keep claim-member
 order, then their position within the staged run, so the merged order is
-deterministic without a per-row tie-breaker column. It writes Parquet row groups toward a soft 128 MiB target and
-closes immutable hot objects around the 512 MiB whole-file target. The claim
+deterministic without a per-row tie-breaker column. It closes immutable Vortex hot objects around the 512 MiB whole-file target. The claim
 trigger counts raw bytes: each staged member records the uncompressed Arrow
 bytes its frozen bucket held, and a key is claimed once those sum to the target,
 matching how per-key flush measures size. Counting encoded bytes instead
-would hold a well-compressing table until dwell. A completed row group is
-indivisible, and a smaller object is valid for dwell, partition close,
+would hold a well-compressing table until dwell. A smaller object is valid for dwell, partition close,
 pressure, drain, or final residue. The 512 MiB target is independent of WAL,
-active-memory, row-group, and Forge output geometry.
+active-memory and Forge output geometry.
 
 `ScribePersistence` derives deterministic object identities and streams each
 final object from the encoder into a bounded multipart upload, hashing it as it
@@ -1325,7 +1333,7 @@ admits resources, and streams one terminal-safe result. DataFusion providers
 receive the pinned files and selected Scribe live sources. Tenant authority is
 installed before plan decode or source IO. Every source is read under its own
 metadata and projected onto the table's current schema by field id: the
-Iceberg scan binds the current schema rather than the snapshot's, Parquet
+Iceberg scan binds the current schema rather than the snapshot's, Vortex
 columns resolve by field id, file pruning is re-planned against each file's own
 schema, and the live tail carries the required fields so memtable rows admitted
 under an earlier table version project by id. A column a source predates reads
@@ -1389,22 +1397,19 @@ filter is a literal path — `s['a']['b']`, `v -> 'a' ->> 'k'`,
 `l[i]['f'] ->> 'k'`, or such a path on an `unnest(l)` output — each Oracle
 reader decodes only that path's leaves. A Struct path reads its field's leaves; a shredded Variant path reads its
 `typed_value` subtree, omitting `metadata` and its path-local residual `value`
-when every row group in the file proves the residual is all-null (and reading
+when file evidence proves the residual is all-null for every selected span (and reading
 `metadata` and `value` otherwise); a List element path reads those leaves of
 every element. Sibling leaves are not decoded. A query
 that uses the whole column, or a path a file did not shred, reads the whole
 root, with the same result.
 
 Hot objects and published files read through one per-file read plan built on
-the `DataFusion` fork's nested projection, decoder filter, and statistics
-pruning, so leader, follower, interactive, and analytical scans cannot drift.
+Vortex nested projection, predicate evaluation and statistics pruning, so leader, follower, interactive, and analytical scans cannot drift.
 Struct access stays exact `get_field` and Variant access stays semantic
 `variant_get`. A literal comparison, `IN`, or null test on such a path filters
-while decoding. It skips row groups or pages only when a Variant path's
+while decoding. It skips spans only when a Variant path's
 residual is all-null and its type matches, or a Struct field's statistics are
 complete; otherwise the predicate is evaluated on the decoded values.
-Unshredded against shredded Variant reads are DataFusion's behavior, timed by
-DataFusion's `parquet_variant_query` benchmark.
 
 ### Distributed analytical execution
 
@@ -1538,8 +1543,8 @@ root, never an independently sized pool: the view refuses growth past that
 query's own ceiling, and the root's single tracked spill-fair pool, bounded by
 the shared Bifrost memory cap that Scribe, Forge, and in-flight transport also
 charge, arbitrates what all live queries hold together. No role holds a fixed
-share or a precharge. An Oracle-serving node's Parquet footer cache and
-Parquet byte-range cache have byte ceilings, `metadata_cache_bytes` and
+share or a precharge. An Oracle-serving node's Vortex metadata cache and
+warehouse byte-range cache have byte ceilings, `metadata_cache_bytes` and
 `data_cache_bytes`, not reservations: each cached entry is charged to the
 Oracle memory root at its retained size while anyone holds it, so an empty
 cache withholds nothing, and an evicted footer or range a scan still holds
@@ -1629,8 +1634,8 @@ partition per started `WYRD_BIFROST_ORACLE_PARTITION_SCAN_BYTES` (24 MiB by
 default), at least one. Scanned bytes are measured by one owner,
 `scan_sizing::ScanSizer`, on every tier: the query's projected columns in the
 units its filters cannot rule out by their recorded bounds, counted in decoded
-bytes. A Parquet unit is a row group of a published file, hot file, or staged
-run, counted by its uncompressed column chunks from the footer (a file whose
+bytes. A Vortex unit is a prunable span of a published file, hot file, or staged
+run, counted by its recorded uncompressed column sizes (a file whose
 footer cannot be read counts its size on disk); a memtable unit is an append
 batch, counted by each column's Arrow data, recorded once at append so sizing
 adds stored numbers. Oracle sizes published and hot
@@ -1639,7 +1644,7 @@ columns and filters, and its follower sizes its memtable leaf from the batches
 it actually keeps. Neither the grant nor the pinned file count changes it.
 Where the rule cannot apply (a filter conjunct that does not plan, a footer
 not read, a batch column without a recorded size) sizing counts it in
-`bifrost_scan_sizing_fallback_total{reason}`; Oracle counts the row groups it
+`bifrost_scan_sizing_fallback_total{reason}`; Oracle counts the scan units it
 sized in `oracle_query_row_groups_sized_total`, read beside
 `oracle_query_row_groups_scanned_total`, and the query capacity benchmark
 flags a window where either diverges.
@@ -1659,10 +1664,8 @@ the physical plan.
 
 Pinned published and hot scan leaves honor that partition count. The pinned
 files are laid end to end and cut into equal contiguous byte ranges, one per
-partition; a row group belongs to the partition whose range holds its
-midpoint, which is the same rule Iceberg's reader applies to a split
-`FileScanTask`. One large file and many small files therefore both use every
-partition, and each row group is read exactly once.
+partition. The Vortex scan uses the assigned file ranges to cover each pinned
+row exactly once across all partitions.
 
 Operators and exchange consumers share that issued query ceiling without
 separate sublimits. Admission refuses before dispatch when checked graph counts
@@ -2041,7 +2044,7 @@ Attempt output paths are table-bound and identify the selected output table
 version:
 
 ```text
-{table}/data/forge/{table_version}/{attempt_uuidv7}-{writer_ordinal:05}-{writer_uuidv7}.parquet
+{table}/data/forge/{table_version}/{attempt_uuidv7}-{writer_ordinal:05}-{writer_uuidv7}.vortex
 ```
 
 The version segment is the canonical decimal table version, not a second
@@ -2259,7 +2262,7 @@ across a restart; durable batch, file, and task rows answer that question.
   `forge`. A file with no Variant bytes records nothing. A rising share means layouts are missing keys. Forge
   reads each output footer once after the rewrite and logs, never fails on, a
   footer it cannot read. Recovery-stage runs are not measured.
-- **Storage.** Parquet footers are cached in `DataFusion`'s node-wide metadata
+- **Storage.** Vortex file metadata is cached in the node-wide metadata
   cache and warehouse byte ranges in the node's byte-range cache, each charged
   in whole to the Oracle memory root at composition.
   `bifrost_footer_cache_{hits,misses}_total` and
@@ -2454,7 +2457,7 @@ never replace owning workload_uid, subject, Verifier or principal/actor identity
 
 Oracle installs managed-row visibility at the source boundary before user
 expressions, aggregates, counts, search or pagination. Apply it identically to
-memtables, Parquet, joins, views, subqueries, live fragments and peer execution.
+memtables, Vortex, joins, views, subqueries, live fragments and peer execution.
 Family grants cover retained history; exact grants follow only their validated
 UID. Unknown/unprovable parents are hidden, including from admin reads, rather
 than guessed. Fixed internal statements returning caller-visible data preserve

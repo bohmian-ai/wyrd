@@ -82,22 +82,22 @@ task's output. State which output a dependency supplies; do not add placeholder
 tasks for capabilities that already exist or fabricate inputs to hide a gap.
 
 Organize behavioral acceptance scenarios to explain the delivered flow and its
-required variants and failure cases. For each scenario, reference its approved
-requirement or governing authority and state the starting state, real input
-and source, actor or trigger, expected result or state transition, and required absence of side
-effects. Identify the test tier, actual consumer path, and assertions that
-distinguish correct from missing or incorrect behavior. Group
-equivalent cases without hiding required negative, concurrency, tenancy or
-lifecycle coverage. Scenarios define coverage, not separate implementation
-cycles. Implementation may batch related scenarios around a cohesive change.
+required variants and failure cases. Map every assigned obligation to proof in
+the existing acceptance list. Each scenario identifies the obligation, starting
+state and real input source, actual entry point and trigger, and required
+observations, including prohibited side effects. For runtime cases, name the
+proof tier and runner and exercise the real consumer path. For structural
+outcomes, identify the artifact and the property to inspect. Group equivalent
+cases while preserving required negative, concurrency, tenancy and lifecycle
+coverage. Implementation may batch related scenarios around a cohesive change.
 Do not prescribe private implementation steps or predict refactoring. For
 static or already-correct behavior, name the appropriate proof without
 manufacturing tests or production changes.
 
-This list is also the implementation evidence record: the implementer adds
-actual assertion locations, focused commands, execution results, and material
-limitations in place. Record observed pre-fix failures when available; a RED
-result is not required for every scenario. The expected behavior stays fixed.
+The implementer uses the same list to record evidence. Add
+actual assertion locations, focused commands, execution results, the tested
+revision, and material limitations in place. Record observed pre-fix failures
+when available. The expected behavior stays fixed.
 Do not create a second obligations ledger or repeat the scenarios in a
 separate verification table. An outcome label or test name alone is not a
 scenario; a build or disconnected fixture cannot prove a delivered flow.
@@ -107,10 +107,11 @@ outputs. At connected boundaries, establish that the downstream consumer uses
 the predecessor's output through the agreed path. Preserve the end-to-end
 acceptance journey; disconnected fixtures alone do not prove the delivered flow.
 
-Identify the test owner, tier and existing runner. Include exact focused
-commands for existing tests named in the task. Do not invent names or selectors
-for tests that do not exist; the implementer records their actual focused
-commands after adding them. Related named tests may share one exact selection.
+Identify the test owner. For each existing test named in the task, give the exact
+focused command and name the assertions the scenario relies on. For new tests,
+name the existing harness and what the assertions must distinguish. The
+implementer records actual selectors and focused commands after adding tests.
+Related named tests may share one exact selection.
 List only the owner lanes, boundary checks and format/lint checks needed for
 proof not already covered by focused tests. Integrated change review
 owns full journey lanes for shipped surfaces and any required broad aggregate.
@@ -132,6 +133,9 @@ Stop elaborating when the outcome, affected owner, material constraints and cred
 are clear. A conceivable failure mode alone does not authorize another requirement.
 
 Complete the shared independent comprehension pass over the spec and tasks.
+Ask whether a plausible incomplete implementation or a test that bypasses the
+required boundary could still pass the scenario. If it could, tighten the
+scenario around the required observation.
 Repair explanations without expanding approved semantics. Planning does not
 implement, approve, merge or issue a separate readiness verdict.
 

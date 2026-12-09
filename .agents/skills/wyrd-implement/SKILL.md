@@ -29,8 +29,11 @@ instructions and inspect the nearest owner, callers, consumers, tests,
 manifests, generated projections, and `mise.toml`.
 
 Use the task's existing acceptance list as the working checklist and evidence
-record. Do not append a separate obligations ledger, invent another ID family,
-or restate the contract. Preserve scenario expectations while adding evidence.
+record. Before editing, reconcile it with the approved obligations and the
+affected behavior that must carry forward. Identify what changes, what must
+still hold, and which consumer path or artifact proves each outcome. Preserve
+the scenario's expected behavior, required observation boundary, and assertions
+while adding evidence in place.
 For an older task, annotate its existing proof rows or
 bullets in place; no packet rewrite is required. Keep required negative,
 concurrency, tenancy and lifecycle cases visible. Add a missing required case
@@ -155,16 +158,19 @@ applicable boundary, format and lint checks, `git diff --check`, and a final
 tracked and untracked diff audit. Reuse passing results while their relevant
 inputs remain unchanged; do not add overlapping lanes or repeat checks as a
 checklist. Do not run full user-journey suites or broad aggregates for a task or
-remediation; they run once at change review. Derive corrected commands when
-task text is stale, without substituting weaker proof.
+remediation; they run once at change review. A corrected command, test, or
+fixture may stand in only if it preserves the required consumer path or artifact,
+dependency boundary, and assertions, including relevant refusal paths and side
+effects. Record why the substitute is equivalent under
+[equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
 
-Update the existing acceptance entries in place with actual assertion locations,
-execution results, observed pre-fix failures when available, material limitations,
-and behavioral verification status. Record each exact command once; entries
-may refer to it. Do not append a second evidence table or
-an implementation narrative. Already-correct behavior may use existing proof;
-documentation and structural constraints need appropriate proof, not artificial
-RED failures.
+Update the existing acceptance entries with actual assertion or observation
+locations, results, the tested revision or working-tree reference, and material
+limitations. Record observed pre-fix failures when available. Record each exact
+command once and refer to it from the entries it covers. Leave a required case
+open if its proof cannot run, and record the specific impediment. Already-correct
+behavior may use existing proof. For documentation and structural outcomes,
+inspect the required content or artifact and cite the observation.
 
 Report required behavioral proof, not a per-scenario TDD compliance verdict.
 Production preceding a failing test is not itself a violation under this
@@ -188,6 +194,8 @@ changed. Record commands and material limits without narrating implementation.
 
 Before returning `IMPLEMENTED`, inspect your own diff and reconcile the assigned
 spec requirements, task scenarios, assertions, and recorded execution results.
+Check whether a plausible incomplete implementation could pass the recorded
+checks. If it could, strengthen the proof at the required boundary.
 Resolve or mark `FAIL` every unproven requirement or case. This self-check does
 not grant independent acceptance and must not spawn a checker or reviewer.
 

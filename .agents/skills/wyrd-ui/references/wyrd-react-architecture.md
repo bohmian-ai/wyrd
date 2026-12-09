@@ -8,10 +8,11 @@ TanStack Table, Shiki, Zod, and `@fontsource` fonts.
 
 - The host is a BFF. Route `loader`s and `action`s call the server through the
   `wyrd-ai` SDK via `wyrd-ai-ui/node`, as the signed-in session.
-- The browser calls only host routes. A resource route (a route module with a loader or
-  action and no component) answers each browser-called read or write and forwards the
-  session cookie. The browser never holds a token or an API key: refresh tokens and API
-  keys live in HttpOnly cookies, and access tokens stay in server memory.
+- The browser calls host resource routes for reads and writes. The BFF forwards
+  the selected session cookie and trusted public origin to Rust. The host-only
+  HttpOnly session cookie contains only an opaque session ID. Rust creates,
+  validates, expires, and revokes browser sessions.
+  [First-party browser sessions](../../../../architecture/wyrd-security-posture.md#first-party-browser-sessions)
 - Tenant comes from the `:tenantKey` route param and the session's memberships, never
   from the request body. A route that cannot prove the tenant refuses the request.
 - `wyrd-ai` is SSR-external and `wyrd-ai-ui` is bundled into the server build

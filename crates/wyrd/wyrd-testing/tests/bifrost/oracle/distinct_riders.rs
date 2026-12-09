@@ -5,12 +5,14 @@
 //! Module of the `oracle` binary; see `main.rs` for the capability it proves
 //! and `support.rs` for the fixtures it shares.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Float64Array, Int64Array, StringArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
+use datafusion::execution::cache::Cache as _;
 use wyrd_client::WyrdClient;
 use wyrd_server::config::ServerTarget;
 use wyrd_spec::vala::api::{BifrostQueryRequest, QueryClass};
@@ -62,6 +64,105 @@ async fn register_distinct_rider_table(
         .map(|field| field.as_ref().clone())
         .collect();
     register_table_with(server, tenant, table, fields).await
+}
+
+/// Walks `root` and returns the set of relative `.vortex` data-object paths
+/// belonging to `table` (excluding `metadata/` directories).
+///
+/// # Errors
+///
+/// Returns any filesystem traversal or path-stripping error.
+pub(crate) fn table_vortex_objects(
+    root: &Path,
+    table: &str,
+) -> Result<BTreeSet<String>, JourneyError> {
+    let mut found = BTreeSet::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(root)?.to_string_lossy().into_owned();
+            let is_metadata = Path::new(&relative)
+                .components()
+                .any(|component| component.as_os_str() == "metadata");
+            if !is_metadata && relative.contains(table) && relative.ends_with(".vortex") {
+                found.insert(relative);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Returns the subset of `expected_paths` present in `server`'s node-local
+/// `metadata_cache()`, proving this pod directly opened those persisted Vortex
+/// objects during scan execution.
+///
+/// # Errors
+///
+/// Returns an error if `server` has no Bifrost storage or metadata cache.
+pub(crate) fn follower_cached_objects(
+    server: &wyrd_testing::WyrdTestServer,
+    expected_paths: &[&str],
+) -> Result<BTreeSet<String>, JourneyError> {
+    let cache = server
+        .state()
+        .bifrost_storage()
+        .ok_or("follower missing Bifrost storage")?
+        .metadata_cache()
+        .ok_or("follower missing metadata cache")?;
+    let mut owned = BTreeSet::new();
+    for &rel in expected_paths {
+        let obj_path = object_store::path::Path::from(rel);
+        if cache.contains_key(&obj_path) {
+            owned.insert(rel.to_owned());
+        }
+    }
+    Ok(owned)
+}
+
+/// Sums every `oracle_query_profile_count_total` counter sample in `delta`
+/// whose `event` label equals `exact_event`.
+fn exact_profile_count_metric(delta: &BifrostTelemetryDelta, exact_event: &str) -> f64 {
+    delta
+        .metrics
+        .iter()
+        .filter(|sample| {
+            sample.family == "oracle_query_profile_count_total"
+                && sample.kind == BifrostMetricKind::Counter
+                && sample
+                    .labels
+                    .get("event")
+                    .is_some_and(|event| event == exact_event)
+        })
+        .map(|sample| sample.value)
+        .sum()
+}
+
+/// Returns the distinct operator prefixes `<Op>` that emitted
+/// `oracle_query_profile_count_total{event="<Op>.<metric_name>"}` with value
+/// `> 0.0` in `delta`.
+fn profile_metric_operators(delta: &BifrostTelemetryDelta, metric_name: &str) -> BTreeSet<String> {
+    let suffix = format!(".{metric_name}");
+    delta
+        .metrics
+        .iter()
+        .filter(|sample| {
+            sample.family == "oracle_query_profile_count_total"
+                && sample.kind == BifrostMetricKind::Counter
+                && sample.value > 0.0
+        })
+        .filter_map(|sample| {
+            sample
+                .labels
+                .get("event")
+                .and_then(|event| event.strip_suffix(&suffix))
+                .map(str::to_owned)
+        })
+        .collect()
 }
 
 /// Sums every `oracle_query_profile_count_total` counter sample in `delta`
@@ -232,6 +333,7 @@ async fn distinct_with_riders_local_sdk_and_declined_shape() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_local_sdk_and_declined_shape() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -418,6 +520,7 @@ async fn distinct_with_riders_peer_cluster_partial_to_final() {
 ///
 /// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
 async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
     let cluster = PeerCluster::start(&[
         ServerTarget::BifrostQuery,
         ServerTarget::BifrostQuery,
@@ -445,6 +548,17 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
     )
     .await?;
     ingest.flush_bifrost().await?;
+    let objects_after_1 = table_vortex_objects(cluster.storage_root(), &table)?;
+    assert_eq!(
+        objects_after_1.len(),
+        1,
+        "Input 1 flush must persist exactly one Vortex object for {table}, saw {objects_after_1:?}"
+    );
+    let obj_1 = objects_after_1
+        .iter()
+        .next()
+        .ok_or("missing Input 1 Vortex object")?
+        .clone();
 
     // Input 2: second flushed object distributed across remote workers.
     rw.write(
@@ -458,6 +572,18 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
     )
     .await?;
     ingest.flush_bifrost().await?;
+    let objects_after_2 = table_vortex_objects(cluster.storage_root(), &table)?;
+    let new_objects_2: Vec<String> = objects_after_2
+        .difference(&objects_after_1)
+        .cloned()
+        .collect();
+    assert_eq!(
+        new_objects_2.len(),
+        1,
+        "Input 2 flush must persist one distinct Vortex object for {table}, saw {new_objects_2:?}"
+    );
+    let obj_2 = new_objects_2[0].clone();
+    assert_ne!(obj_1, obj_2, "Input 1 and Input 2 must be distinct objects");
 
     for index in [
         COORDINATOR,
@@ -468,6 +594,10 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
         cluster.refresh_snapshot(index).await?;
     }
 
+    let follower_reads_before: Vec<usize> = PEER_FOLLOWERS
+        .iter()
+        .map(|&idx| Ok(cluster.server(idx)?.object_reads_for_test().ranged_reads()))
+        .collect::<Result<_, JourneyError>>()?;
     let remote_before = RemoteWork::observe(&cluster)?;
     let telemetry = cluster.telemetry();
     let cp = telemetry.checkpoint()?;
@@ -488,13 +618,90 @@ async fn prove_peer_cluster_partial_to_final() -> Result<(), JourneyError> {
 
     remote_before.expect_advanced(&cluster, "distinct riders peer cluster")?;
 
+    // Worker-attributed object ownership: prove both remote followers actually
+    // read distinct persisted objects (one owning Input 1 and the other owning
+    // Input 2) rather than leader-only scanning.
+    let mut follower_owned_sets = Vec::with_capacity(PEER_FOLLOWERS.len());
+    for (offset, &idx) in PEER_FOLLOWERS.iter().enumerate() {
+        let server = cluster.server(idx)?;
+        let reads_after = server.object_reads_for_test().ranged_reads();
+        assert!(
+            reads_after > follower_reads_before[offset],
+            "follower {idx} must perform ranged object reads for its assigned Vortex input \
+             (before={}, after={reads_after})",
+            follower_reads_before[offset]
+        );
+        let owned = follower_cached_objects(server, &[obj_1.as_str(), obj_2.as_str()])?;
+        assert_eq!(
+            owned.len(),
+            1,
+            "follower {idx} must own exactly one of the two persisted inputs, got {owned:?}"
+        );
+        follower_owned_sets.push(owned);
+    }
+    let union_owned: BTreeSet<String> = follower_owned_sets
+        .iter()
+        .flat_map(|set| set.iter().cloned())
+        .collect();
+    assert_eq!(
+        union_owned,
+        BTreeSet::from([obj_1.clone(), obj_2.clone()]),
+        "remote followers must cover disjoint halves of {{obj_1, obj_2}}, got {follower_owned_sets:?}"
+    );
+
     wait_for_spans(
         telemetry,
         &cp,
-        &["bifrost.gate.query.stream", "bifrost.oracle.stream"],
+        &[
+            "bifrost.gate.query.stream",
+            "bifrost.oracle.stream",
+            "bifrost.oracle.analytical.stage",
+        ],
     )
     .await?;
     let delta = telemetry.delta_since(&cp)?;
+    for &idx in &PEER_FOLLOWERS {
+        let expected_node = cluster.node_id(idx).as_uuid().to_string();
+        let executed_stage = delta.spans.iter().any(|span| {
+            span.name == "bifrost.oracle.analytical.stage"
+                && span.attributes.get("node_id").map(String::as_str)
+                    == Some(expected_node.as_str())
+                && span.attributes.get("operation").map(String::as_str) == Some("execute_task")
+                && span.attributes.get("outcome").map(String::as_str) == Some("authorized")
+        });
+        assert!(
+            executed_stage,
+            "follower {idx} ({expected_node}) must execute an authorized remote ExecuteTask stage"
+        );
+    }
+
+    // Reject remote ordinary scans + leader-only fusion:
+    // 1. No ordinary un-fused DataSourceExec scan ran on the workers.
+    // 2. The fused leaf operator(s) that reported fused_distinct_rider_rows == 5
+    //    emitted exactly 3 partial-state rows across the two workers (1 for group
+    //    "a" from Input 1 + 2 for groups "a" and "b" from Input 2), strictly less
+    //    than the 5 raw rows and distinct from a leader-only 2-row Final emit.
+    let ordinary_scan_rows = exact_profile_count_metric(&delta, "DataSourceExec.output_rows");
+    assert_eq!(
+        ordinary_scan_rows, 0.0,
+        "remote Partial->Final distinct+riders must not fall back to ordinary DataSourceExec \
+         scans (DataSourceExec.output_rows == 0.0), got {ordinary_scan_rows}"
+    );
+    let fused_ops = profile_metric_operators(&delta, FUSED_DISTINCT_RIDER_ROWS_METRIC);
+    assert!(
+        !fused_ops.is_empty(),
+        "leader QueryProfile must attribute {FUSED_DISTINCT_RIDER_ROWS_METRIC} to a fused operator"
+    );
+    let partial_state_rows: f64 = fused_ops
+        .iter()
+        .map(|op| exact_profile_count_metric(&delta, &format!("{op}.output_rows")))
+        .sum();
+    assert_eq!(
+        partial_state_rows, 3.0,
+        "remote fused Partial stages over Input 1 (1 group) and Input 2 (2 groups) must emit \
+         exactly 3 partial-state rows folded into the leader (rejecting 5 raw scan rows or \
+         2 leader-only final rows), got {partial_state_rows} from ops={fused_ops:?}"
+    );
     assert_eq!(
         metric_value(
             &delta,

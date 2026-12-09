@@ -6,6 +6,7 @@
 //! Module of the `oracle` binary; see `main.rs` for the capability it proves
 //! and `support.rs` for the fixtures it shares.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow::array::{Array, Int64Array, StringArray, StringViewArray};
@@ -18,6 +19,7 @@ use wyrd_testing::bifrost::telemetry::{BifrostMetricKind, BifrostTelemetryDelta}
 use wyrd_testing::bifrost::{BifrostClusterSpec, ScribeCacheMode, WyrdTestCluster};
 
 use crate::analytical_activation::{COORDINATOR, PEER_FOLLOWERS, PEER_SCRIBE, RemoteWork};
+use crate::distinct_riders::{follower_cached_objects, table_vortex_objects};
 use crate::peer_cluster::PeerCluster;
 use crate::support::*;
 
@@ -205,6 +207,7 @@ async fn two_pass_topk_complete_domain_multi_file_and_singleton_tie() {
 ///
 /// Returns cluster, ingest, compaction, SDK, or telemetry errors.
 async fn prove_complete_domain_and_singleton_tie() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
     let cluster = WyrdTestCluster::start_spec_with_forge_completion_observer(
         BifrostClusterSpec::one_mixed().with_metadata_cache_mode(ScribeCacheMode::Enabled),
     )
@@ -373,6 +376,7 @@ async fn two_pass_topk_split_worker_peer_cluster_declines_and_wins_globally() {
 ///
 /// Returns cluster, ingest, SDK, remote-work, or telemetry errors.
 async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
+    let _work_diag = vala_bifrost_redux::oracle::enable_work_diagnostics_for_test().await;
     let cluster = PeerCluster::start(&[
         ServerTarget::BifrostQuery,
         ServerTarget::BifrostQuery,
@@ -395,11 +399,37 @@ async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
     obj_1.extend(loser_rows(1, 100));
     rw.write(&fqn, &two_pass_schema(), obj_1).await?;
     ingest.flush_bifrost().await?;
+    let objects_after_1 = table_vortex_objects(cluster.storage_root(), &table)?;
+    assert_eq!(
+        objects_after_1.len(),
+        1,
+        "Object 1 flush ((X,p),(A,p)) must persist one Vortex object for {table}, saw {objects_after_1:?}"
+    );
+    let obj_1_path = objects_after_1
+        .iter()
+        .next()
+        .ok_or("missing Object 1 Vortex path")?
+        .clone();
 
     let mut obj_2 = vec![two_pass_row(Some("X"), "p"), two_pass_row(Some("B"), "p")];
     obj_2.extend(loser_rows(101, 200));
     rw.write(&fqn, &two_pass_schema(), obj_2).await?;
     ingest.flush_bifrost().await?;
+    let objects_after_2 = table_vortex_objects(cluster.storage_root(), &table)?;
+    let new_objects_2: Vec<String> = objects_after_2
+        .difference(&objects_after_1)
+        .cloned()
+        .collect();
+    assert_eq!(
+        new_objects_2.len(),
+        1,
+        "Object 2 flush ((X,p),(B,p)) must persist one distinct Vortex object for {table}, saw {new_objects_2:?}"
+    );
+    let obj_2_path = new_objects_2[0].clone();
+    assert_ne!(
+        obj_1_path, obj_2_path,
+        "Object 1 and Object 2 must have distinct persisted paths"
+    );
 
     for index in [
         COORDINATOR,
@@ -410,6 +440,10 @@ async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
         cluster.refresh_snapshot(index).await?;
     }
 
+    let follower_reads_before: Vec<usize> = PEER_FOLLOWERS
+        .iter()
+        .map(|&idx| Ok(cluster.server(idx)?.object_reads_for_test().ranged_reads()))
+        .collect::<Result<_, JourneyError>>()?;
     let remote_before = RemoteWork::observe(&cluster)?;
     let telemetry = cluster.telemetry();
     let cp = telemetry.checkpoint()?;
@@ -437,13 +471,64 @@ async fn prove_split_worker_peer_cluster_decline() -> Result<(), JourneyError> {
 
     remote_before.expect_advanced(&cluster, "two-pass top-k split worker")?;
 
+    // Worker-specific input ownership proof: confirm one Oracle follower
+    // directly opened and read Object 1 ((X,p),(A,p)) while the other follower
+    // directly opened and read Object 2 ((X,p),(B,p)), with disjoint per-pod
+    // object ownership across the two followers.
+    let mut follower_owned_sets = Vec::with_capacity(PEER_FOLLOWERS.len());
+    for (offset, &idx) in PEER_FOLLOWERS.iter().enumerate() {
+        let server = cluster.server(idx)?;
+        let reads_after = server.object_reads_for_test().ranged_reads();
+        assert!(
+            reads_after > follower_reads_before[offset],
+            "follower {idx} must perform ranged object reads on its assigned split object \
+             (before={}, after={reads_after})",
+            follower_reads_before[offset]
+        );
+        let owned = follower_cached_objects(server, &[obj_1_path.as_str(), obj_2_path.as_str()])?;
+        assert_eq!(
+            owned.len(),
+            1,
+            "follower {idx} must consume exclusively one of {{obj_1, obj_2}}, got {owned:?}"
+        );
+        follower_owned_sets.push(owned);
+    }
+    let union_owned: BTreeSet<String> = follower_owned_sets
+        .iter()
+        .flat_map(|set| set.iter().cloned())
+        .collect();
+    assert_eq!(
+        union_owned,
+        BTreeSet::from([obj_1_path.clone(), obj_2_path.clone()]),
+        "one follower must consume Object 1 ((X,p),(A,p)) and the other must consume \
+         Object 2 ((X,p),(B,p)); got per-follower ownership {follower_owned_sets:?}"
+    );
+
     wait_for_spans(
         telemetry,
         &cp,
-        &["bifrost.gate.query.stream", "bifrost.oracle.stream"],
+        &[
+            "bifrost.gate.query.stream",
+            "bifrost.oracle.stream",
+            "bifrost.oracle.analytical.stage",
+        ],
     )
     .await?;
     let delta = telemetry.delta_since(&cp)?;
+    for &idx in &PEER_FOLLOWERS {
+        let expected_node = cluster.node_id(idx).as_uuid().to_string();
+        let executed_stage = delta.spans.iter().any(|span| {
+            span.name == "bifrost.oracle.analytical.stage"
+                && span.attributes.get("node_id").map(String::as_str)
+                    == Some(expected_node.as_str())
+                && span.attributes.get("operation").map(String::as_str) == Some("execute_task")
+                && span.attributes.get("outcome").map(String::as_str) == Some("authorized")
+        });
+        assert!(
+            executed_stage,
+            "follower {idx} ({expected_node}) must execute an authorized remote ExecuteTask stage"
+        );
+    }
     assert_eq!(
         metric_value(
             &delta,

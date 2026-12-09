@@ -1,8 +1,9 @@
 /**
  * The Experiment workspace's reads: a closed set a browser may name, each
  * planned here into one existing executor read. Tracking reads go to the
- * Run owner's own paging; hardware samples, verification judgments and a
- * native output's rows are bounded Bifrost queries whose SQL is built here
+ * Run owner's own paging; hardware samples, verification judgments, a Run's
+ * native table references and a native output's rows are bounded Bifrost
+ * queries whose SQL is built here
  * from validated identities, never taken from the browser.
  */
 import { z } from 'zod';
@@ -16,6 +17,8 @@ export const HARDWARE_PAGE = 2000;
 export const JUDGMENT_PAGE = 50;
 /** Native output rows one preview reads; the table is never read whole. */
 export const OUTPUT_ROWS = 50;
+/** Native table references one Artifacts page lists. */
+export const TABLE_PAGE = 50;
 
 /** A hardware page's continuation: the last sample's observed instant, Run sequence and record ordinal. */
 const HardwareAfterSchema = z.tuple([z.iso.datetime({ offset: true }), z.union([z.number().int(), z.string().regex(/^\d+$/)]), z.union([z.number().int(), z.string().regex(/^\d+$/)])]);
@@ -41,6 +44,7 @@ export const ExperimentReadSchema = z.discriminatedUnion('read', [
   z.object({ read: z.literal('preview'), card_uid: uid, relative_path: z.string().min(1).max(4096), selection: z.unknown() }).strict(),
   z.object({ read: z.literal('hardware'), experiment_uid: uid, run_id: id, after: HardwareAfterSchema.optional() }).strict(),
   z.object({ read: z.literal('judgments'), models: z.array(uid).min(1).max(20), since: z.iso.datetime({ offset: true }), after: JudgmentAfterSchema.optional() }).strict(),
+  z.object({ read: z.literal('tables'), experiment_uid: uid, run_id: id, after: z.string().min(1).max(4096).optional() }).strict(),
   z.object({ read: z.literal('output'), table_name: tableName, run_id: id }).strict()
 ]);
 
@@ -57,11 +61,23 @@ const HARDWARE =
 const HARDWARE_ORDER = ` ORDER BY observed_at, run_sequence, record_ordinal LIMIT ${HARDWARE_PAGE}`;
 
 /**
+ * A Run's recorded output references, each path's current selection (the
+ * greatest Run sequence and record ordinal) first; a path whose current
+ * selection is a file is not a native table.
+ */
+const OUTPUTS =
+  'SELECT path, table_uid, table_name, recorded_at FROM (SELECT path, kind, table_uid, table_name, recorded_at, ' +
+  'row_number() OVER (PARTITION BY path ORDER BY run_sequence DESC, record_ordinal DESC) AS selection ' +
+  'FROM bifrost.experiments.artifacts WHERE experiment_card_uid = $1 AND run_id = $2) AS outputs ' +
+  "WHERE selection = 1 AND kind = 'table'";
+
+/**
  * The executor read `read` names. A hardware page continues strictly after
  * its last sample in the owner's (observed instant, Run sequence, record
  * ordinal) order, so pages never repeat or skip a sample. Judgments are each
  * exact Model version's executions recorded since `since`, with the result
- * each execution's latest checkpoint selected, newest first.
+ * each execution's latest checkpoint selected, newest first. Native table
+ * references page in path order, continuing strictly after the last path.
  */
 export function planExperimentRead(read: ExperimentRead): WireRequest {
   switch (read.read) {
@@ -93,6 +109,11 @@ export function planExperimentRead(read: ExperimentRead): WireRequest {
         `ORDER BY recorded_at DESC, execution_id DESC LIMIT ${JUDGMENT_PAGE}`;
       return { op: 'bifrost.query', sql, params: [read.since, ...read.models, ...(read.after ?? [])], max_rows: JUDGMENT_PAGE };
     }
+    case 'tables': {
+      const params = [read.experiment_uid, read.run_id, ...(read.after === undefined ? [] : [read.after])];
+      const sql = `${OUTPUTS}${read.after === undefined ? '' : ' AND path > $3'} ORDER BY path LIMIT ${TABLE_PAGE}`;
+      return { op: 'bifrost.query', sql, params, max_rows: TABLE_PAGE };
+    }
     case 'output':
       return { op: 'bifrost.query', sql: `SELECT * FROM ${read.table_name} WHERE run_id = $1 LIMIT ${OUTPUT_ROWS}`, params: [read.run_id], max_rows: OUTPUT_ROWS };
   }
@@ -119,6 +140,12 @@ export function hardwareAfter(page: QueryResult): HardwareAfter | undefined {
   if (page.rows.length < HARDWARE_PAGE) return undefined;
   const last = page.rows[page.rows.length - 1];
   return [String(last[2]), last[3] as number | string, last[4] as number | string];
+}
+
+/** The last path of a full native table reference page as its continuation, or `undefined` when the page was not full. */
+export function tablesAfter(page: QueryResult): string | undefined {
+  if (page.rows.length < TABLE_PAGE) return undefined;
+  return String(page.rows[page.rows.length - 1][0]);
 }
 
 /** A recorded parameter's type label. */

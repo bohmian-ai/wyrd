@@ -31,12 +31,14 @@ use futures_util::stream;
 use object_store::ObjectStore;
 use tokio_util::sync::CancellationToken;
 use vortex::array::VortexSessionExecute as _;
+use vortex::encodings::fastlanes::PrimitiveTileScratch;
 use vortex_datafusion::VortexSource;
 
 use super::dictionary::countwalk::{DictGroupAccumulator, DictGroupAggKind};
 use super::dictionary::front_light::CodeTileScratch;
 use super::dictionary::{DictScanBatchCtx, DictWorkDiagnosticCounts, consume_dict_scan_batch};
 use super::memory::FusedReservation;
+use super::scan::MIN_SCRATCH_RESERVATION_BYTES;
 use super::spec::AggregateOutputMode;
 use super::{
     CODE_DOMAIN_ROWS_METRIC, DEFERRED_MATERIALIZATIONS_METRIC, FULL_STRING_FALLBACK_ROWS_METRIC,
@@ -282,8 +284,8 @@ impl ExecutionPlan for FusedDictGroupExec {
 }
 
 /// Scans one `(group_idx, file)` pair into a fresh [`DictGroupAccumulator`],
-/// holding a query-owned [`FusedReservation`] across the entire async read and
-/// decode lifecycle.
+/// holding a query-owned [`FusedReservation`] across the entire async read,
+/// decode, and accumulator handoff lifecycle.
 async fn scan_one_file(
     spec: Arc<FusedDictGroupSpec>,
     object_store: Arc<dyn ObjectStore>,
@@ -292,16 +294,14 @@ async fn scan_one_file(
     cancel: Option<CancellationToken>,
     work_diag: Option<DictWorkDiagnosticCounts>,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> DataFusionResult<DictGroupAccumulator> {
+) -> DataFusionResult<(DictGroupAccumulator, FusedReservation)> {
     let mut acc = DictGroupAccumulator::new(&spec.aggs);
-    let mut scratch = CodeTileScratch::new_u32();
     let mut reservation =
         FusedReservation::new(format!("FusedDictGroupExec[file:{group_idx}]"), &pool);
-    reservation.sync_exact(
-        scratch
-            .reserved_bytes()
-            .saturating_add(acc.allocated_bytes()),
-    )?;
+    let required_scratch =
+        size_of::<PrimitiveTileScratch<u32>>().max(MIN_SCRATCH_RESERVATION_BYTES);
+    reservation.sync_exact(required_scratch.saturating_add(acc.allocated_bytes()))?;
+    let mut scratch = CodeTileScratch::new_u32();
 
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -354,14 +354,16 @@ async fn scan_one_file(
             work_diag: work_diag.as_ref(),
         };
         consume_dict_scan_batch(batch, &mut scan_ctx)?;
-        reservation.sync(
+        reservation.sync_exact(
             scratch
                 .reserved_bytes()
                 .saturating_add(acc.allocated_bytes()),
         )?;
     }
 
-    Ok(acc)
+    drop(scratch);
+    reservation.sync_exact(acc.allocated_bytes())?;
+    Ok((acc, reservation))
 }
 
 /// Runs the dictionary-domain grouped scan across all files (or only
@@ -412,7 +414,7 @@ async fn execute_dict_group_scan(
             .into_iter()
             .next()
             .expect("single-file branch has one element");
-        let acc = scan_one_file(
+        let (acc, _acc_reservation) = scan_one_file(
             Arc::clone(&spec),
             object_store,
             group_idx,
@@ -436,6 +438,9 @@ async fn execute_dict_group_scan(
         .max(1)
         .min(files.len());
     let mut final_acc = DictGroupAccumulator::new(&spec.aggs);
+    let mut final_reservation = FusedReservation::new("FusedDictGroupExec[final]", &pool);
+    final_reservation.sync_exact(final_acc.allocated_bytes())?;
+
     let mut tasks = stream::iter(files.into_iter().map(|(group_idx, file)| {
         scan_one_file(
             Arc::clone(&spec),
@@ -450,8 +455,14 @@ async fn execute_dict_group_scan(
     .buffer_unordered(concurrency);
 
     while let Some(res) = tasks.next().await {
-        let partial = res?;
+        let (partial, partial_reservation) = res?;
+        let merge_budget = final_acc
+            .allocated_bytes()
+            .saturating_add(partial.allocated_bytes());
+        final_reservation.sync_exact(merge_budget)?;
         final_acc.merge_from(partial)?;
+        drop(partial_reservation);
+        final_reservation.sync_exact(final_acc.allocated_bytes())?;
     }
 
     final_acc.emit_batch(

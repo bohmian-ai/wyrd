@@ -35,7 +35,7 @@ use vortex_datafusion::VortexSource;
 use super::aggregate::ScalarAggAccumulator;
 use super::aggregate::output::emit_scalar_batch;
 use super::memory::FusedReservation;
-use super::scan::{TypedTileScratch, WorkDiagnosticCounts, consume_scan_batch};
+use super::scan::{ScalarScanBatchCtx, TypedTileScratch, WorkDiagnosticCounts, consume_scan_batch};
 use super::spec::{AggregateOutputMode, FusedScalarSpec};
 use super::{
     GENERIC_DECODE_SPANS_METRIC, PREPARED_TILES_CONSUMED_METRIC, work_diagnostics_enabled,
@@ -248,8 +248,8 @@ impl ExecutionPlan for FusedScalarAggregateExec {
 }
 
 /// Scans one `(group_idx, file)` pair into a fresh [`ScalarAggAccumulator`],
-/// holding a query-owned [`FusedReservation`] across the entire async read and
-/// decode lifecycle.
+/// holding a query-owned [`FusedReservation`] across the entire async read,
+/// decode, and accumulator handoff lifecycle.
 async fn scan_one_file(
     spec: Arc<FusedScalarSpec>,
     object_store: Arc<dyn ObjectStore>,
@@ -258,16 +258,13 @@ async fn scan_one_file(
     cancel: Option<CancellationToken>,
     work_diag: Option<WorkDiagnosticCounts>,
     pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
-) -> DataFusionResult<ScalarAggAccumulator> {
+) -> DataFusionResult<(ScalarAggAccumulator, FusedReservation)> {
     let mut acc = ScalarAggAccumulator::new(&spec.aggs);
-    let mut scratch = TypedTileScratch::for_aggs(&spec.aggs);
     let mut reservation =
         FusedReservation::new(format!("FusedScalarAggregateExec[file:{group_idx}]"), &pool);
-    reservation.sync_exact(
-        scratch
-            .reserved_bytes()
-            .saturating_add(acc.allocated_bytes()),
-    )?;
+    let required_scratch = TypedTileScratch::required_bytes_for_aggs(&spec.aggs);
+    reservation.sync_exact(required_scratch.saturating_add(acc.allocated_bytes()))?;
+    let mut scratch = TypedTileScratch::for_aggs(&spec.aggs);
 
     if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
         return Err(DataFusionError::Execution("query cancelled".to_owned()));
@@ -309,23 +306,25 @@ async fn scan_one_file(
             break;
         };
         let batch = item?;
-        consume_scan_batch(
-            batch,
-            &spec,
-            &mut acc,
-            &mut scratch,
-            &mut ctx,
-            cancel.as_ref(),
-            work_diag.as_ref(),
-        )?;
-        reservation.sync(
+        let mut scan_ctx = ScalarScanBatchCtx {
+            acc: &mut acc,
+            scratch: &mut scratch,
+            reservation: &mut reservation,
+            ctx: &mut ctx,
+            cancel: cancel.as_ref(),
+            work_diag: work_diag.as_ref(),
+        };
+        consume_scan_batch(batch, &spec, &mut scan_ctx)?;
+        reservation.sync_exact(
             scratch
                 .reserved_bytes()
                 .saturating_add(acc.allocated_bytes()),
         )?;
     }
 
-    Ok(acc)
+    drop(scratch);
+    reservation.sync_exact(acc.allocated_bytes())?;
+    Ok((acc, reservation))
 }
 
 /// Runs the scalar scan across all files (or only `partition_filter`'s file group
@@ -364,6 +363,8 @@ async fn execute_scalar_scan(
 
     if files.is_empty() {
         let empty_acc = ScalarAggAccumulator::new(&spec.aggs);
+        let mut empty_reservation = FusedReservation::new("FusedScalarAggregateExec[empty]", &pool);
+        empty_reservation.sync_exact(empty_acc.allocated_bytes())?;
         return emit_scalar_batch(
             &spec.output_schema,
             &spec.aggs,
@@ -381,7 +382,7 @@ async fn execute_scalar_scan(
             .into_iter()
             .next()
             .expect("single-file branch has one element");
-        let acc = scan_one_file(
+        let (acc, _acc_reservation) = scan_one_file(
             Arc::clone(&spec),
             object_store,
             group_idx,
@@ -405,6 +406,9 @@ async fn execute_scalar_scan(
         .max(1)
         .min(files.len());
     let mut final_acc = ScalarAggAccumulator::new(&spec.aggs);
+    let mut final_reservation = FusedReservation::new("FusedScalarAggregateExec[final]", &pool);
+    final_reservation.sync_exact(final_acc.allocated_bytes())?;
+
     let mut tasks = stream::iter(files.into_iter().map(|(group_idx, file)| {
         scan_one_file(
             Arc::clone(&spec),
@@ -419,8 +423,15 @@ async fn execute_scalar_scan(
     .buffer_unordered(concurrency);
 
     while let Some(res) = tasks.next().await {
-        let partial = res?;
+        let (partial, partial_reservation) = res?;
+        let merge_budget = final_acc
+            .allocated_bytes()
+            .saturating_add(partial.allocated_bytes());
+        final_reservation.sync_exact(merge_budget)?;
         final_acc.merge_from(&partial);
+        drop(partial);
+        drop(partial_reservation);
+        final_reservation.sync_exact(final_acc.allocated_bytes())?;
     }
 
     emit_scalar_batch(

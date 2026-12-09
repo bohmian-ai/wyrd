@@ -1,0 +1,1134 @@
+//! Real-file seam, value-identity, and REQ-011 work-diagnostic tests for
+//! Journey 3.3 (string dictionary-domain grouped counts, live-code transforms,
+//! deferred `MIN`, and cross-file value identity).
+//!
+//! These tests exercise the real production Vortex writer
+//! (`BifrostVortexWriter`), persisted `DictLayout`/`FlatDict` inspection, the
+//! unified `ImmutableFileCache` reader path (`vortex_source_with_options`),
+//! `fuse_vortex_plans`, `MergeTable<GermanStr>`, and `QueryProfile` folding.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, BooleanArray, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, TimestampMicrosecondArray,
+};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use bytes::Bytes;
+use datafusion::catalog::Session;
+use datafusion::common::hash_utils::LocalByteHasher;
+use datafusion::datasource::{TableProvider, TableType};
+use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::physical_plan::metrics::MetricValue;
+use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::prelude::{Expr, SessionConfig, SessionContext};
+use object_store::ObjectStoreExt as _;
+use object_store::path::Path as ObjectPath;
+use vortex::array::arrays::VarBinView;
+use vortex::array::serde::SerializedArray;
+use vortex::array::{ArrayRef as VortexArrayRef, VortexSessionExecute as _};
+use vortex::buffer::ByteBuffer;
+use vortex::dtype::{DType, PType};
+use vortex::error::VortexResult;
+use vortex::file::OpenOptionsSessionExt as _;
+use vortex::layout::LayoutRef;
+use vortex::layout::layouts::dict::{Dict, decode_front_coded_utf8_default};
+use vortex::layout::layouts::flat::{Flat, unwrap_flat_segment};
+use vortex::layout::layouts::zoned::Zoned;
+use wyrd_spec::DataTenantId;
+use wyrd_spec::vala::api::QueryClass;
+
+use super::bindings::{OracleExecutionGrant, bind_test_session};
+use super::exec::{HotFileSource, HotObjects, hot_file_scan};
+use super::profile::QueryProfile;
+use super::vortex_engine::fuse_vortex_plans;
+use super::vortex_engine::german_str::{
+    BYTE_HASHER_SEED, GermanStr, HashedGermanStr, StrArena, StrStore,
+};
+use super::vortex_engine::key_layout::GroupKey;
+use super::vortex_scan::{
+    bind_plan_attempt_context, oracle_vortex_session, vortex_source_with_options,
+};
+use crate::catalog::event_time::{EventTimeBoundsDefect, EventTimeStatistics};
+use crate::catalog::iceberg_storage::BifrostIcebergStorage;
+use crate::resources::{OracleResources, OracleSessionShape};
+use crate::storage::{BifrostStorage, BifrostStorageConfig, BifrostStoragePolicy};
+use crate::vortex::{BifrostVortexWriter, VortexWriterOptions};
+
+/// Pinned REQ-011 work-diagnostic counter name for selected rows processed in
+/// the dictionary code domain without per-row full-string decoding.
+pub(crate) const CODE_DOMAIN_ROWS_METRIC: &str = "code_domain_rows";
+
+/// Pinned REQ-011 work-diagnostic counter name for deferred dictionary-entry
+/// materializations (e.g. `LOWER(val)` / `MIN(val)` evaluated on live codes).
+pub(crate) const DEFERRED_MATERIALIZATIONS_METRIC: &str = "deferred_materializations";
+
+/// Pinned REQ-011 work-diagnostic counter name for selected rows that fell back
+/// to full-string processing on non-dictionary or ineligible inputs.
+pub(crate) const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_rows";
+
+/// Local warehouse fixture pairing an `OracleResources` governor, a local
+/// `BifrostStorage` with `ImmutableFileCache`, and a `BifrostIcebergStorage`.
+struct RealFileFixture {
+    /// Temp directory backing the local object store.
+    _dir: tempfile::TempDir,
+    /// Production warehouse wrapper owning `ImmutableFileCache`.
+    warehouse: Arc<BifrostIcebergStorage>,
+}
+
+impl RealFileFixture {
+    /// Creates a fresh local warehouse fixture with `ImmutableFileCache` wired
+    /// to `OracleResources::for_test()`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the temp directory, storage policy, or local storage fails to
+    /// initialize.
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir for dictionary-group fixture");
+        let oracle = OracleResources::for_test();
+        let managed_bytes = oracle
+            .snapshot()
+            .expect("oracle resource snapshot")
+            .plan
+            .managed_memory_bytes as u64;
+        let policy =
+            BifrostStoragePolicy::resolve(BifrostStorageConfig::default(), managed_bytes, true)
+                .expect("resolve storage policy");
+        let storage = BifrostStorage::new(
+            &wyrd_storage::BackendConfig::Local {
+                root: dir.path().to_path_buf(),
+            },
+            policy,
+        )
+        .expect("create local BifrostStorage")
+        .with_oracle_caches(&oracle.metadata())
+        .expect("wire oracle caches");
+        let warehouse = Arc::new(BifrostIcebergStorage::new(
+            Arc::new(storage),
+            &format!("file://{}", dir.path().display()),
+        ));
+        Self {
+            _dir: dir,
+            warehouse,
+        }
+    }
+}
+
+/// Thin `TableProvider` serving one or more real Vortex files through the
+/// production `vortex_source_with_options` + `hot_file_scan` seam.
+#[derive(Debug)]
+struct RealHotVortexMultiTable {
+    /// Table Arrow schema.
+    schema: SchemaRef,
+    /// Production warehouse owning the object store and `ImmutableFileCache`.
+    warehouse: Arc<BifrostIcebergStorage>,
+    /// Owning tenant identity for cache keying and seal validation.
+    tenant: DataTenantId,
+    /// Persisted `(location, size_bytes)` pairs backing this table.
+    files: Vec<(String, usize)>,
+    /// Whether cache misses admit unwrapped segments into `ImmutableFileCache`.
+    cache_writes: bool,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for RealHotVortexMultiTable {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let source = vortex_source_with_options(
+            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+            self.tenant,
+            &self.schema,
+            self.cache_writes,
+            None,
+        );
+        let hot_files = self
+            .files
+            .iter()
+            .map(|(location, size_bytes)| HotFileSource {
+                location: location.clone(),
+                size_bytes: *size_bytes,
+                row_count: None,
+                event_time: EventTimeStatistics::Unusable(EventTimeBoundsDefect::Missing),
+            })
+            .collect();
+        let plan = hot_file_scan(
+            source,
+            hot_files,
+            &HotObjects::Warehouse(Arc::clone(&self.warehouse)),
+            &self.schema,
+            Some("wyrd_ingested_at"),
+            &Arc::new(OracleSessionShape::for_test().config_options()),
+            None,
+        )?;
+        if let Some(indices) = projection {
+            let exprs: Vec<(Arc<dyn datafusion::physical_expr::PhysicalExpr>, String)> = indices
+                .iter()
+                .map(|&idx| {
+                    let field = self.schema.field(idx);
+                    (
+                        Arc::new(datafusion::physical_expr::expressions::Column::new(
+                            field.name(),
+                            idx,
+                        ))
+                            as Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+                        field.name().clone(),
+                    )
+                })
+                .collect();
+            return Ok(Arc::new(
+                datafusion::physical_plan::projection::ProjectionExec::try_new(exprs, plan)?,
+            ));
+        }
+        Ok(plan)
+    }
+}
+
+/// Recursively locates the first `Dict` layout node under `layout`.
+///
+/// # Errors
+///
+/// Returns a `VortexError` if reading layout children from the footer fails.
+fn find_dict_layout(layout: &LayoutRef) -> VortexResult<Option<LayoutRef>> {
+    if layout.is::<Dict>() {
+        return Ok(Some(layout.clone()));
+    }
+    for child in layout.children()? {
+        if let Some(found) = find_dict_layout(&child)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+/// Collects persisted data `Flat` leaf arrays from a Vortex layout, skipping
+/// `Zoned` stats.
+///
+/// # Errors
+///
+/// Returns a `VortexError` when layout traversal, segment decoding, or Zstd
+/// unwrapping fails.
+async fn collect_persisted_flat_leaves(
+    file: &vortex::file::VortexFile,
+    layout: &LayoutRef,
+) -> VortexResult<Vec<VortexArrayRef>> {
+    /// Recursively collects data `Flat` nodes while skipping `Zoned` stats.
+    fn collect_data_flats(layout: &LayoutRef, flats: &mut Vec<LayoutRef>) -> VortexResult<()> {
+        if layout.is::<Flat>() {
+            flats.push(layout.clone());
+            return Ok(());
+        }
+        let children = layout.children()?;
+        if layout.is::<Zoned>() {
+            if let Some(data_child) = children.first() {
+                collect_data_flats(data_child, flats)?;
+            }
+            return Ok(());
+        }
+        for child in children {
+            collect_data_flats(&child, flats)?;
+        }
+        Ok(())
+    }
+
+    let mut flats = Vec::new();
+    collect_data_flats(layout, &mut flats)?;
+    let mut out = Vec::with_capacity(flats.len());
+    for node in flats {
+        let flat = node.as_::<Flat>();
+        let raw_segment = file.segment_source().request(flat.segment_id()).await?;
+        let layer1_segment = if let Some(raw_len) = flat.zstd_uncompressed_len() {
+            unwrap_flat_segment(raw_segment, raw_len, file.session())?
+        } else {
+            raw_segment
+        };
+        let parts = if let Some(array_tree) = flat.array_tree().cloned() {
+            SerializedArray::from_flatbuffer_and_segment(array_tree, layer1_segment)?
+        } else {
+            SerializedArray::try_from(layer1_segment)?
+        };
+        let array = parts.decode(
+            flat.dtype(),
+            usize::try_from(flat.row_count()).expect("row count fits usize"),
+            flat.array_ctx(),
+            file.session(),
+        )?;
+        out.push(array);
+    }
+    Ok(out)
+}
+
+/// Inspects a real written Vortex file's `col_idx` column and returns the
+/// decoded dictionary values in exact code order (`code 0, code 1, ...`).
+///
+/// Fails the test immediately if the column was not persisted as a sorted
+/// front-coded `DictLayout` with logical `U32` codes.
+///
+/// # Panics
+///
+/// Panics if the file cannot be opened, does not contain a `DictLayout` on
+/// `col_idx`, is not sorted/front-coded with `U32` codes, or cannot decode its
+/// persisted dictionary values.
+async fn inspect_real_dict_values(
+    file_bytes: &Bytes,
+    col_idx: usize,
+    label: &str,
+) -> Vec<Option<String>> {
+    let opened = oracle_vortex_session()
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
+        .expect("open written Vortex file");
+    let root_children = opened
+        .footer()
+        .layout()
+        .children()
+        .expect("root layout children");
+    let dict_layout = find_dict_layout(&root_children[col_idx])
+        .expect("traverse column layout")
+        .unwrap_or_else(|| {
+            panic!(
+                "{label}: expected real DictLayout on col {col_idx}, but writer emitted flat layout"
+            )
+        });
+    let dict = dict_layout.as_::<Dict>();
+    assert!(dict.is_sorted(), "{label}: DictLayout must be sorted");
+    assert!(
+        dict.is_front_coded(),
+        "{label}: DictLayout must be front-coded"
+    );
+
+    let dict_children = dict_layout.children().expect("dict layout children");
+    let codes_dtype = dict_children[1].dtype();
+    assert!(
+        matches!(codes_dtype, DType::Primitive(PType::U32, _)),
+        "{label}: DictLayout codes must be logical U32, got {codes_dtype:?}"
+    );
+
+    let values_leaves = collect_persisted_flat_leaves(&opened, &dict_children[0])
+        .await
+        .expect("collect dict values flat leaves");
+    assert!(
+        !values_leaves.is_empty(),
+        "{label}: DictLayout must have at least one persisted values leaf"
+    );
+
+    let mut exec_ctx = opened.session().create_execution_ctx();
+    let mut values = Vec::new();
+    for leaf in values_leaves {
+        let decoded = decode_front_coded_utf8_default(leaf, &mut exec_ctx)
+            .expect("decode front-coded dictionary values");
+        let vbv = decoded
+            .as_opt::<VarBinView>()
+            .expect("decoded dictionary values must be VarBinView");
+        let mask = vbv
+            .validity()
+            .and_then(|v| v.execute_mask(vbv.len(), &mut exec_ctx))
+            .expect("execute dictionary values validity mask");
+        for i in 0..vbv.len() {
+            if mask.value(i) {
+                let s = std::str::from_utf8(vbv.bytes_at(i).as_slice())
+                    .expect("dictionary value is valid UTF-8")
+                    .to_owned();
+                values.push(Some(s));
+            } else {
+                values.push(None);
+            }
+        }
+    }
+    values
+}
+
+/// Writes one `RecordBatch` to a real `WYRD_2026_12_0` two-layer compacted
+/// Vortex file via `BifrostVortexWriter`.
+///
+/// # Panics
+///
+/// Panics if writing or finishing the Vortex file fails.
+fn write_two_layer_vortex(batch: &RecordBatch, tenant: DataTenantId, label: &str) -> Bytes {
+    let mut writer = BifrostVortexWriter::try_new_with_options(
+        Vec::new(),
+        batch.schema_ref(),
+        label,
+        VortexWriterOptions {
+            time_column: Some("wyrd_ingested_at"),
+            two_layer_compact: true,
+            ..VortexWriterOptions::default()
+        },
+    )
+    .expect("open two-layer BifrostVortexWriter");
+    writer.write(batch).expect("write batch");
+    let (_, _, raw_bytes) = writer.finish(tenant, None).expect("finish two-layer file");
+    Bytes::from(raw_bytes)
+}
+
+/// Builds a `RecordBatch` with schema `(wyrd_ingested_at, keep, val)`.
+///
+/// # Panics
+///
+/// Panics if `RecordBatch::try_new` fails.
+fn build_keep_val_batch(
+    base_ts: i64,
+    rows: &[(bool, Option<&str>)],
+    keep_name: &str,
+    val_name: &str,
+) -> RecordBatch {
+    let ts: Vec<i64> = (0..rows.len())
+        .map(|i| base_ts + i64::try_from(i).expect("fits i64"))
+        .collect();
+    let keeps: Vec<bool> = rows.iter().map(|(keep, _)| *keep).collect();
+    let vals: Vec<Option<&str>> = rows.iter().map(|(_, val)| *val).collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "wyrd_ingested_at",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new(keep_name, DataType::Boolean, false),
+        Field::new(val_name, DataType::Utf8, true),
+    ]));
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
+            Arc::new(BooleanArray::from(keeps)),
+            Arc::new(StringArray::from(vals)),
+        ],
+    )
+    .expect("build keep/val batch")
+}
+
+/// Executes `sql` against a `RealHotVortexMultiTable`, optionally applying
+/// `fuse_vortex_plans`, and returns `(executed_plan, batches)`.
+///
+/// # Errors
+///
+/// Returns any planning or execution `DataFusionError`.
+async fn execute_multi_file_sql(
+    warehouse: Arc<BifrostIcebergStorage>,
+    tenant: DataTenantId,
+    schema: SchemaRef,
+    files: Vec<(String, usize)>,
+    sql: &str,
+    fuse: bool,
+) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Vec<RecordBatch>)> {
+    let ctx = SessionContext::new();
+    let table = Arc::new(RealHotVortexMultiTable {
+        schema,
+        warehouse,
+        tenant,
+        files,
+        cache_writes: true,
+    });
+    ctx.register_table("t", table)?;
+    let df = ctx.sql(sql).await?;
+    let baseline_plan = df.create_physical_plan().await?;
+    let plan = if fuse {
+        fuse_vortex_plans(baseline_plan)
+    } else {
+        baseline_plan
+    };
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let grant = OracleExecutionGrant::for_test(QueryClass::Analytical);
+    bind_plan_attempt_context(
+        plan.as_ref(),
+        Some(grant.cancellation.clone()),
+        Some(Arc::clone(&pool)),
+    );
+    let task_ctx = bind_test_session(SessionConfig::new(), pool, grant);
+    let batches = collect(Arc::clone(&plan), task_ctx).await?;
+    Ok((plan, batches))
+}
+
+/// Extracts an optional UTF-8 string at `row` from any Arrow UTF-8 column
+/// (`StringArray`, `LargeStringArray`, or `StringViewArray`).
+///
+/// # Panics
+///
+/// Panics if `col` is not a supported Arrow UTF-8 array type.
+fn opt_str_at(col: &dyn Array, row: usize) -> Option<String> {
+    if col.is_null(row) {
+        return None;
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        return Some(arr.value(row).to_owned());
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<StringViewArray>() {
+        return Some(arr.value(row).to_owned());
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(arr.value(row).to_owned());
+    }
+    panic!("expected UTF-8 string array, got {:?}", col.data_type());
+}
+
+/// Collects `(key, count, min_val)` rows across `batches` and sorts them for
+/// unordered multiset comparison.
+///
+/// # Panics
+///
+/// Panics if any column has an unexpected Arrow type.
+fn collect_sorted_key_count_min(
+    batches: &[RecordBatch],
+) -> Vec<(Option<String>, i64, Option<String>)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(*) must be Int64");
+        for row in 0..batch.num_rows() {
+            rows.push((
+                opt_str_at(batch.column(0).as_ref(), row),
+                counts.value(row),
+                opt_str_at(batch.column(2).as_ref(), row),
+            ));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Collects `(int_key, count)` rows across `batches` and sorts them for
+/// unordered multiset comparison.
+///
+/// # Panics
+///
+/// Panics if any column has an unexpected Arrow type.
+fn collect_sorted_int_count(batches: &[RecordBatch]) -> Vec<(Option<i32>, i64)> {
+    let mut rows = Vec::new();
+    for batch in batches {
+        let keys = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .expect("CAST(val AS INT) must be Int32");
+        let counts = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("COUNT(*) must be Int64");
+        for row in 0..batch.num_rows() {
+            let key = if keys.is_null(row) {
+                None
+            } else {
+                Some(keys.value(row))
+            };
+            rows.push((key, counts.value(row)));
+        }
+    }
+    rows.sort();
+    rows
+}
+
+/// Sums every `MetricValue::Count` matching `metric_name` across an executed
+/// physical plan tree.
+fn sum_plan_count_metric(plan: &dyn ExecutionPlan, metric_name: &str) -> u64 {
+    let mut total = 0_u64;
+    if let Some(metrics) = plan.metrics() {
+        for metric in metrics.iter() {
+            if let MetricValue::Count { name, count } = metric.value()
+                && name.as_ref() == metric_name
+            {
+                total = total.saturating_add(count.value() as u64);
+            }
+        }
+    }
+    for child in plan.children() {
+        total = total.saturating_add(sum_plan_count_metric(child.as_ref(), metric_name));
+    }
+    total
+}
+
+/// Sums every recorded `oracle_query_profile_count_total` counter whose `event`
+/// label ends with `.<metric_name>`.
+fn sum_recorder_profile_metric(counters: &HashMap<String, u64>, metric_name: &str) -> u64 {
+    let suffix = format!(".{metric_name}\"}}");
+    counters
+        .iter()
+        .filter(|(key, _)| {
+            key.starts_with("oracle_query_profile_count_total{") && key.ends_with(&suffix)
+        })
+        .map(|(_, value)| *value)
+        .sum()
+}
+
+/// Real-file seam proof for Acceptance 3.3 and REQ-011:
+///
+/// 1. Writes two real `WYRD_2026_12_0` Vortex files with filtered-out repeats
+///    so both admit sorted front-coded `DictLayout`s:
+///    - File 1: `["A", "a"]` (selected: `A`, `a`, `NULL`).
+///    - File 2: `["a", "b"]` (selected: `a`, `b`).
+/// 2. Pre-query asserts both files' real dictionary value orders, that `"a"`
+///    has different codes across slices (`1` vs `0`), and that code `0` denotes
+///    different values across slices (`"A"` vs `"a"`).
+/// 3. Executes `SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t
+///    WHERE keep = true GROUP BY LOWER(val)` through `fuse_vortex_plans` and
+///    asserts exact multiset `{(NULL, 1, NULL), ("a", 3, "A"), ("b", 1, "b")}`.
+/// 4. Asserts REQ-011 work counts: `code_domain_rows > 0`,
+///    `deferred_materializations > 0`, and `full_string_fallback_rows == 0`,
+///    folded faithfully through `QueryProfile`.
+/// 5. Repeats with a different eligible expression (`UPPER(val)`) to prove
+///    typed lowering rather than SQL-string matching.
+///
+/// # Panics
+///
+/// Panics if either file fails to emit a real dictionary, if cross-slice code
+/// order invariants do not hold, if SQL results diverge, or if REQ-011
+/// code-domain / deferred-materialization work counts are missing.
+#[tokio::test]
+async fn dictionary_group_cross_slice_lower_count_min_and_work_counts() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    // File 1: selected (A, a, NULL) + 4 unselected repeats -> NDV = 2/7 <= 0.65 -> ["A", "a"].
+    let batch1 = build_keep_val_batch(
+        1_700_000_000_000_000,
+        &[
+            (true, Some("A")),
+            (true, Some("a")),
+            (true, None),
+            (false, Some("A")),
+            (false, Some("A")),
+            (false, Some("a")),
+            (false, Some("a")),
+        ],
+        "keep",
+        "val",
+    );
+    // File 2: selected (a, b) + 4 unselected repeats -> NDV = 2/6 <= 0.65 -> ["a", "b"].
+    let batch2 = build_keep_val_batch(
+        1_700_000_001_000_000,
+        &[
+            (true, Some("a")),
+            (true, Some("b")),
+            (false, Some("a")),
+            (false, Some("a")),
+            (false, Some("b")),
+            (false, Some("b")),
+        ],
+        "keep",
+        "val",
+    );
+
+    let file1_bytes = write_two_layer_vortex(&batch1, tenant, "dict-group-slice-1");
+    let file2_bytes = write_two_layer_vortex(&batch2, tenant, "dict-group-slice-2");
+
+    // Pre-query assertion (REQUIRED): inspect both real written DictLayouts/FlatDicts.
+    let dict1 = inspect_real_dict_values(&file1_bytes, 2, "file1").await;
+    let dict2 = inspect_real_dict_values(&file2_bytes, 2, "file2").await;
+    let dict1_non_null: Vec<&str> = dict1.iter().filter_map(Option::as_deref).collect();
+    let dict2_non_null: Vec<&str> = dict2.iter().filter_map(Option::as_deref).collect();
+    assert_eq!(
+        dict1_non_null,
+        vec!["A", "a"],
+        "file1 must persist sorted FlatDict [\"A\", \"a\"] (full={dict1:?})"
+    );
+    assert_eq!(
+        dict2_non_null,
+        vec!["a", "b"],
+        "file2 must persist sorted FlatDict [\"a\", \"b\"] (full={dict2:?})"
+    );
+    let code_a_file1 = dict1
+        .iter()
+        .position(|v| v.as_deref() == Some("a"))
+        .expect("\"a\" must exist in file1 dict");
+    let code_a_file2 = dict2
+        .iter()
+        .position(|v| v.as_deref() == Some("a"))
+        .expect("\"a\" must exist in file2 dict");
+    assert_ne!(
+        code_a_file1, code_a_file2,
+        "\"a\" must have different local codes across slices (file1={code_a_file1}, file2={code_a_file2})"
+    );
+    assert_ne!(
+        dict1[0], dict2[0],
+        "code 0 must denote different values across slices (file1={:?}, file2={:?})",
+        dict1[0], dict2[0]
+    );
+
+    let rel1 = "tenant/dict_group_slice_1.vortex";
+    let rel2 = "tenant/dict_group_slice_2.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel1), file1_bytes.clone().into())
+        .await
+        .expect("put file1");
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel2), file2_bytes.clone().into())
+        .await
+        .expect("put file2");
+
+    let files = vec![
+        (rel1.to_owned(), file1_bytes.len()),
+        (rel2.to_owned(), file2_bytes.len()),
+    ];
+    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
+
+    let (_baseline_plan, baseline_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect("execute baseline DataFusion plan");
+    let (fused_plan, fused_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        files.clone(),
+        sql,
+        true,
+    )
+    .await
+    .expect("execute fused dictionary-group plan");
+
+    let expected = vec![
+        (None, 1, None),
+        (Some("a".to_owned()), 3, Some("A".to_owned())),
+        (Some("b".to_owned()), 1, Some("b".to_owned())),
+    ];
+    assert_eq!(
+        collect_sorted_key_count_min(&baseline_batches),
+        expected,
+        "DataFusion baseline must produce expected multiset"
+    );
+    assert_eq!(
+        collect_sorted_key_count_min(&fused_batches),
+        expected,
+        "fused dictionary-domain execution must match expected multiset"
+    );
+
+    // Assert REQ-011 work counts on executed plan.
+    let code_domain_rows = sum_plan_count_metric(fused_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
+    let deferred_mats =
+        sum_plan_count_metric(fused_plan.as_ref(), DEFERRED_MATERIALIZATIONS_METRIC);
+    let fallback_rows =
+        sum_plan_count_metric(fused_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC);
+    assert!(
+        code_domain_rows > 0,
+        "eligible dictionary-domain group-by must report {CODE_DOMAIN_ROWS_METRIC} > 0, got {code_domain_rows}"
+    );
+    assert!(
+        deferred_mats > 0,
+        "eligible dictionary-domain group-by with LOWER+MIN must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0, got {deferred_mats}"
+    );
+    assert_eq!(
+        fallback_rows, 0,
+        "fully eligible dictionary-domain group-by must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0, got {fallback_rows}"
+    );
+
+    // Verify QueryProfile folds the pinned REQ-011 counters faithfully.
+    let recorder = wyrd_bench::BenchmarkRecorder::default();
+    metrics::with_local_recorder(&recorder, || {
+        let profile = QueryProfile::new();
+        profile.fold_root(fused_plan.as_ref());
+        drop(profile);
+    });
+    let counters = recorder.snapshot().counters;
+    assert_eq!(
+        sum_recorder_profile_metric(&counters, CODE_DOMAIN_ROWS_METRIC),
+        code_domain_rows,
+        "QueryProfile must fold {CODE_DOMAIN_ROWS_METRIC} faithfully: {counters:?}"
+    );
+    assert_eq!(
+        sum_recorder_profile_metric(&counters, DEFERRED_MATERIALIZATIONS_METRIC),
+        deferred_mats,
+        "QueryProfile must fold {DEFERRED_MATERIALIZATIONS_METRIC} faithfully: {counters:?}"
+    );
+
+    // Typed lowering check: different eligible transform (`UPPER(val)`) on the
+    // same two real dictionaries must also activate code-domain + deferred work.
+    let upper_sql = "SELECT UPPER(val) AS uk, COUNT(*) AS cnt, MIN(val) AS min_raw FROM t WHERE keep = true GROUP BY UPPER(val)";
+    let (upper_plan, upper_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch1.schema(),
+        files,
+        upper_sql,
+        true,
+    )
+    .await
+    .expect("execute fused UPPER dictionary-group plan");
+    assert_eq!(
+        collect_sorted_key_count_min(&upper_batches),
+        vec![
+            (None, 1, None),
+            (Some("A".to_owned()), 3, Some("A".to_owned())),
+            (Some("B".to_owned()), 1, Some("b".to_owned())),
+        ],
+        "UPPER(val) grouped query must produce exact multiset"
+    );
+    assert!(
+        sum_plan_count_metric(upper_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC) > 0,
+        "UPPER(val) typed lowering must report {CODE_DOMAIN_ROWS_METRIC} > 0"
+    );
+    assert!(
+        sum_plan_count_metric(upper_plan.as_ref(), DEFERRED_MATERIALIZATIONS_METRIC) > 0,
+        "UPPER(val) typed lowering must report {DEFERRED_MATERIALIZATIONS_METRIC} > 0"
+    );
+    assert_eq!(
+        sum_plan_count_metric(upper_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC),
+        0,
+        "UPPER(val) on eligible dictionaries must report {FULL_STRING_FALLBACK_ROWS_METRIC} == 0"
+    );
+}
+
+/// Real-file seam proof for REQ-011 full-string fallback accounting:
+///
+/// Writes a high-NDV string column (`NDV/rows = 1.0 > 0.65`) that the real
+/// writer persists as flat strings (no `DictLayout`), executes the same
+/// `LOWER(val)` + `COUNT(*)` + `MIN(val)` query, asserts exact parity with
+/// DataFusion baseline, and asserts `full_string_fallback_rows > 0` with
+/// `code_domain_rows == 0`.
+///
+/// # Panics
+///
+/// Panics if the high-NDV fixture unexpectedly emits a `DictLayout`, if SQL
+/// results disagree, or if `full_string_fallback_rows` is not recorded.
+#[tokio::test]
+async fn dictionary_group_flat_string_fallback_reports_fallback_rows() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+
+    let owned_strings: Vec<String> = (0..24).map(|i| format!("UniqueVal_{i:02}")).collect();
+    let rows: Vec<(bool, Option<&str>)> = owned_strings
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i % 2 == 0, Some(s.as_str())))
+        .collect();
+    let batch = build_keep_val_batch(1_700_000_010_000_000, &rows, "keep", "val");
+    let file_bytes = write_two_layer_vortex(&batch, tenant, "dict-group-flat-fallback");
+
+    // Pre-query assertion: high-NDV file must NOT be dictionary-encoded.
+    let opened = oracle_vortex_session()
+        .open_options()
+        .include_metadata()
+        .open_buffer(ByteBuffer::from(file_bytes.to_vec()))
+        .expect("open high-NDV Vortex file");
+    let root_children = opened
+        .footer()
+        .layout()
+        .children()
+        .expect("root layout children");
+    assert!(
+        find_dict_layout(&root_children[2])
+            .expect("traverse col layout")
+            .is_none(),
+        "high-NDV fixture (NDV/rows == 1.0) must persist as flat strings, not DictLayout"
+    );
+
+    let rel = "tenant/dict_group_flat_fallback.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(&ObjectPath::from(rel), file_bytes.clone().into())
+        .await
+        .expect("put flat fallback file");
+    let files = vec![(rel.to_owned(), file_bytes.len())];
+    let sql = "SELECT LOWER(val) AS k, COUNT(*) AS c, MIN(val) AS m FROM t WHERE keep = true GROUP BY LOWER(val)";
+
+    let (_baseline_plan, baseline_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch.schema(),
+        files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect("execute baseline on flat strings");
+    let (fused_plan, fused_batches) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        batch.schema(),
+        files,
+        sql,
+        true,
+    )
+    .await
+    .expect("execute fused on flat strings");
+
+    assert_eq!(
+        collect_sorted_key_count_min(&fused_batches),
+        collect_sorted_key_count_min(&baseline_batches),
+        "flat-string fallback must match DataFusion baseline"
+    );
+    let fallback_rows =
+        sum_plan_count_metric(fused_plan.as_ref(), FULL_STRING_FALLBACK_ROWS_METRIC);
+    let code_domain_rows = sum_plan_count_metric(fused_plan.as_ref(), CODE_DOMAIN_ROWS_METRIC);
+    assert!(
+        fallback_rows > 0,
+        "non-dictionary flat-string input must report {FULL_STRING_FALLBACK_ROWS_METRIC} > 0, got {fallback_rows}"
+    );
+    assert_eq!(
+        code_domain_rows, 0,
+        "non-dictionary flat-string input must report {CODE_DOMAIN_ROWS_METRIC} == 0, got {code_domain_rows}"
+    );
+}
+
+/// Real-file seam proof for Acceptance 3.3 fallible-expression semantics:
+///
+/// Uses the same predicate (`WHERE keep = true`) and fallible operation
+/// (`CAST(val AS INT)` in `GROUP BY`) across two real dictionary-encoded files:
+/// - **Unselected invalid**: `"not_an_int"` appears in the real `DictLayout`
+///   only on rows where `keep = false`. Both DataFusion baseline and
+///   `fuse_vortex_plans` MUST succeed with identical multiset results (proving
+///   dictionary transforms evaluate only live/selected codes).
+/// - **Selected invalid**: `"not_an_int"` appears on a row where `keep = true`.
+///   Both DataFusion baseline and `fuse_vortex_plans` MUST fail with the
+///   DataFusion cast error (proving deferral never hides a required error).
+///
+/// # Panics
+///
+/// Panics if either fixture fails to create a real `DictLayout`, if unselected
+/// invalid rows fail, or if selected invalid rows succeed or diverge from
+/// DataFusion's error behavior.
+#[tokio::test]
+async fn dictionary_group_fallible_expression_unselected_succeeds_selected_errors() {
+    let fixture = RealFileFixture::new();
+    let tenant = DataTenantId::new_v7();
+    let sql = "SELECT CAST(val AS INT) AS k, COUNT(*) AS c FROM t WHERE keep = true GROUP BY CAST(val AS INT)";
+
+    // Case A: invalid string "not_an_int" is in the real dictionary, but only
+    // on filtered-out (`keep = false`) rows.
+    let unselected_batch = build_keep_val_batch(
+        1_700_000_020_000_000,
+        &[
+            (true, Some("10")),
+            (true, Some("20")),
+            (true, Some("10")),
+            (false, Some("not_an_int")),
+            (false, Some("not_an_int")),
+            (false, Some("10")),
+            (false, Some("20")),
+        ],
+        "keep",
+        "val",
+    );
+    let unselected_bytes =
+        write_two_layer_vortex(&unselected_batch, tenant, "dict-fallible-unselected");
+    let unselected_dict =
+        inspect_real_dict_values(&unselected_bytes, 2, "fallible-unselected").await;
+    assert!(
+        unselected_dict
+            .iter()
+            .any(|v| v.as_deref() == Some("not_an_int")),
+        "unselected fallible value must reside in the real DictLayout: {unselected_dict:?}"
+    );
+    let unselected_rel = "tenant/dict_fallible_unselected.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(
+            &ObjectPath::from(unselected_rel),
+            unselected_bytes.clone().into(),
+        )
+        .await
+        .expect("put unselected fallible file");
+    let unselected_files = vec![(unselected_rel.to_owned(), unselected_bytes.len())];
+
+    let (_, baseline_ok) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        unselected_batch.schema(),
+        unselected_files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect("baseline DataFusion must succeed when fallible value is unselected");
+    let (_, fused_ok) = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        unselected_batch.schema(),
+        unselected_files,
+        sql,
+        true,
+    )
+    .await
+    .expect("fused dictionary-domain plan must succeed when fallible value is unselected");
+    let expected_ok = vec![(Some(10), 2), (Some(20), 1)];
+    assert_eq!(collect_sorted_int_count(&baseline_ok), expected_ok);
+    assert_eq!(collect_sorted_int_count(&fused_ok), expected_ok);
+
+    // Case B: invalid string "not_an_int" is selected (`keep = true`).
+    let selected_batch = build_keep_val_batch(
+        1_700_000_030_000_000,
+        &[
+            (true, Some("10")),
+            (true, Some("not_an_int")),
+            (false, Some("10")),
+            (false, Some("10")),
+            (false, Some("not_an_int")),
+            (false, Some("not_an_int")),
+        ],
+        "keep",
+        "val",
+    );
+    let selected_bytes = write_two_layer_vortex(&selected_batch, tenant, "dict-fallible-selected");
+    let selected_dict = inspect_real_dict_values(&selected_bytes, 2, "fallible-selected").await;
+    assert!(
+        selected_dict
+            .iter()
+            .any(|v| v.as_deref() == Some("not_an_int")),
+        "selected fallible value must reside in the real DictLayout: {selected_dict:?}"
+    );
+    let selected_rel = "tenant/dict_fallible_selected.vortex";
+    fixture
+        .warehouse
+        .storage()
+        .objects()
+        .put(
+            &ObjectPath::from(selected_rel),
+            selected_bytes.clone().into(),
+        )
+        .await
+        .expect("put selected fallible file");
+    let selected_files = vec![(selected_rel.to_owned(), selected_bytes.len())];
+
+    let baseline_err = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        selected_batch.schema(),
+        selected_files.clone(),
+        sql,
+        false,
+    )
+    .await
+    .expect_err("baseline DataFusion must fail when fallible value is selected");
+    let fused_err = execute_multi_file_sql(
+        Arc::clone(&fixture.warehouse),
+        tenant,
+        selected_batch.schema(),
+        selected_files,
+        sql,
+        true,
+    )
+    .await
+    .expect_err("fused dictionary-domain plan must fail when fallible value is selected");
+
+    let baseline_msg = baseline_err.to_string();
+    let fused_msg = fused_err.to_string();
+    assert!(
+        baseline_msg.contains("not_an_int") && fused_msg.contains("not_an_int"),
+        "both baseline and fused errors must report the invalid cast value: baseline={baseline_msg:?} fused={fused_msg:?}"
+    );
+}
+
+/// Unit proof for Acceptance 3.3 value-identity collision safety:
+///
+/// Constructs distinct inline (`<= 12 B`) and out-of-line arena (`> 12 B`,
+/// identical 4-byte prefix and identical byte length) `HashedGermanStr` keys
+/// with an identical forced 64-bit hash and verifies that `GroupKey::hash_key`,
+/// `GroupKey::eq_key`, and a hash-bucketed `HashTable`-style lookup keep every
+/// distinct byte string in its own slot under exact byte comparison.
+///
+/// # Panics
+///
+/// Panics if a forced 64-bit hash collision treats distinct byte strings as
+/// equal or merges them into the same slot.
+#[test]
+fn dictionary_group_value_identity_forced_hash_collision_stays_distinct() {
+    const FORCED_HASH: u64 = 0xdead_beef_cafe_babe;
+
+    let mut arena = StrArena::default();
+    let hasher = LocalByteHasher::with_seed(BYTE_HASHER_SEED);
+
+    let inline_a = HashedGermanStr::new(
+        GermanStr::from_bytes_in_arena(b"alpha", &mut arena),
+        FORCED_HASH,
+    );
+    let inline_b = HashedGermanStr::new(
+        GermanStr::from_bytes_in_arena(b"beta", &mut arena),
+        FORCED_HASH,
+    );
+    // Same 4-byte prefix ("same") and same byte length (23) so `len` and
+    // `prefix4` fast-paths both match and exact byte equality decides.
+    let long_a = HashedGermanStr::new(
+        GermanStr::from_bytes_in_arena(b"same_prefix_collision_A", &mut arena),
+        FORCED_HASH,
+    );
+    let long_b = HashedGermanStr::new(
+        GermanStr::from_bytes_in_arena(b"same_prefix_collision_B", &mut arena),
+        FORCED_HASH,
+    );
+
+    let store = StrStore::single(&[], arena.as_slice());
+
+    // All four keys report the identical forced 64-bit hash.
+    for key in [inline_a, inline_b, long_a, long_b] {
+        assert_eq!(key.hash_key(&store, &hasher), FORCED_HASH);
+        assert!(key.eq_key(key, &store), "key must equal itself");
+    }
+
+    // Distinct byte strings MUST stay distinct under exact byte comparison
+    // despite identical forced 64-bit hash.
+    assert!(!inline_a.eq_key(inline_b, &store));
+    assert!(!long_a.eq_key(long_b, &store));
+    assert!(!inline_a.eq_key(long_a, &store));
+    assert!(!inline_b.eq_key(long_b, &store));
+
+    // Hash-indexed group table probing by `(hash_key, eq_key)` must assign
+    // four distinct slots and resolve re-probes back to their exact slot.
+    let mut keys: Vec<HashedGermanStr> = Vec::new();
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut probe_or_insert = |key: HashedGermanStr| -> (usize, bool) {
+        let h = key.hash_key(&store, &hasher);
+        let entry = buckets.entry(h).or_default();
+        if let Some(&slot) = entry.iter().find(|&&slot| keys[slot].eq_key(key, &store)) {
+            return (slot, false);
+        }
+        let slot = keys.len();
+        keys.push(key);
+        entry.push(slot);
+        (slot, true)
+    };
+
+    let (slot_ia, ins_ia) = probe_or_insert(inline_a);
+    let (slot_ib, ins_ib) = probe_or_insert(inline_b);
+    let (slot_la, ins_la) = probe_or_insert(long_a);
+    let (slot_lb, ins_lb) = probe_or_insert(long_b);
+    assert!(ins_ia && ins_ib && ins_la && ins_lb);
+
+    // Re-probing each colliding key must hit its exact original slot.
+    assert_eq!(probe_or_insert(inline_a), (slot_ia, false));
+    assert_eq!(probe_or_insert(inline_b), (slot_ib, false));
+    assert_eq!(probe_or_insert(long_a), (slot_la, false));
+    assert_eq!(probe_or_insert(long_b), (slot_lb, false));
+
+    drop(probe_or_insert);
+    assert_eq!(
+        keys.len(),
+        4,
+        "all four distinct strings must remain distinct despite identical 64-bit hash"
+    );
+    assert_eq!(buckets[&FORCED_HASH].len(), 4);
+}

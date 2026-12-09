@@ -292,6 +292,21 @@ async function appendLiveMetric(runId: string, apiKey: string, step: number, val
   expect(recordRes.ok).toBe(true);
 }
 
+/** Count upstream requests matching `predicate` since `mark`. */
+function upstreamSince(mark: number, predicate: (call: UpstreamCall) => boolean): UpstreamCall[] {
+  return proxy.seen.slice(mark).filter(predicate);
+}
+
+/** Whether an upstream path is a single-Run metadata fetch (`GET /v1/experiments/runs/:id`). */
+function isGetRunPath(call: UpstreamCall): boolean {
+  return call.method === 'GET' && /^\/v1\/experiments\/runs\/[^/?]+(?:\?.*)?$/.test(call.path);
+}
+
+/** Whether an upstream path is a Run search/list request. */
+function isSearchRunsPath(call: UpstreamCall): boolean {
+  return /^\/v1\/experiments\/runs(?:\/search)?(?:\?.*)?$/.test(call.path);
+}
+
 /** Collect all BFF read names issued since `mark`. */
 function readKindsSince(session: Session, mark: number): string[] {
   return session.bffCalls.slice(mark).flatMap((call) => call.reads.map((read) => read.read));
@@ -505,8 +520,10 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
   const session = await signIn([{ key: A.key, apiKey: A.adminKey }]);
   const { page } = session;
   try {
-    // Hidden tabs and unselected files do not eagerly fetch on initial Runs load.
+    // Hidden tabs and unselected files do not eagerly fetch on initial Runs load,
+    // and O(1) upstream requests prevent any N+1 per-row get_run fan-out.
     const initialMark = session.bffCalls.length;
+    const initialUpstreamMark = proxy.seen.length;
     await open(session, experimentUrl(A.key, A.experiment));
     await eventually(() => page.locator('main').innerText()).toContain(A.trialAlpha.runName);
     const initialReads = readKindsSince(session, initialMark);
@@ -515,6 +532,9 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     expect(initialReads).not.toContain('hardware');
     expect(initialReads).not.toContain('judgments');
     expect(initialReads).not.toContain('output');
+    // At most 1 get_run for the selected Run (never N+1 across 50 table rows).
+    expect(upstreamSince(initialUpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
+    expect(upstreamSince(initialUpstreamMark, isSearchRunsPath).length).toBeLessThanOrEqual(2);
 
     // Runs page 1 is bounded (<= 50 rows, fewer than total seeded runs).
     const page1Rows = await page.locator('tbody tr').count();
@@ -523,11 +543,14 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     expect(page1Rows).toBeLessThan(A.totalRuns);
     const page1Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
 
-    // Next page continues without repeating page 1 Run IDs and reaches needle-beyond-page-one.
+    // Next page continues with O(1) search request (no cursor loop) and reaches needle-beyond-page-one.
+    const page2UpstreamMark = proxy.seen.length;
     const nextBtn = page.getByRole('button', { name: /next/i }).or(page.getByRole('link', { name: /next/i })).first();
     await nextBtn.click();
     await session.idle();
     await eventually(() => page.locator('main').innerText()).toContain(A.needleRun.runName);
+    expect(upstreamSince(page2UpstreamMark, isSearchRunsPath).length).toBe(1);
+    expect(upstreamSince(page2UpstreamMark, isGetRunPath).length).toBeLessThanOrEqual(1);
     const page2Ids = await page.locator('tbody tr[data-run]').evaluateAll((rows) => rows.map((r) => r.getAttribute('data-run') ?? ''));
     for (const id of page2Ids) {
       if (id) expect(page1Ids).not.toContain(id);
@@ -548,21 +571,43 @@ test('Scenario 3: bounded loading, lazy tabs, metadata reuse, multipage continua
     await searchInput.fill('');
     await session.idle();
 
-    // Cross-tab Run metadata reuse: switching from Runs to Parameters does not re-fetch already-loaded Run metadata.
+    // Cross-tab Run metadata reuse: switching from Runs to Parameters issues 0 get_run requests.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'runs', run: A.trialAlpha.runId }));
     const switchMark = session.bffCalls.length;
+    const switchUpstreamMark = proxy.seen.length;
     await openTab(session, 'Parameters');
     await eventually(() => page.locator('main').innerText()).toContain('adamw');
     const switchReads = readKindsSince(session, switchMark);
     expect(switchReads.filter((kind) => kind === 'run').length).toBe(0);
+    expect(upstreamSince(switchUpstreamMark, isGetRunPath).length).toBe(0);
 
-    // Opening Artifacts without a selected file lists files without eagerly fetching file previews.
+    // Opening Artifacts without a selected file issues O(1) files/tables reads and 0 preview/output reads.
     const artifactsMark = session.bffCalls.length;
+    const artifactsUpstreamMark = proxy.seen.length;
     await openTab(session, 'Artifacts');
     await eventually(() => page.locator('main').innerText()).toContain('batch');
     const artifactsReads = readKindsSince(session, artifactsMark);
     expect(artifactsReads).toContain('files');
     expect(artifactsReads).not.toContain('preview');
+    expect(artifactsReads).not.toContain('output');
+    expect(upstreamSince(artifactsUpstreamMark, (call) => call.path.includes('/preview')).length).toBe(0);
+    expect(upstreamSince(artifactsUpstreamMark, isGetRunPath).length).toBe(0);
+
+    // Opening Hardware issues at most 1 bounded Bifrost hardware query and 0 get_run calls.
+    const hwMark = session.bffCalls.length;
+    const hwUpstreamMark = proxy.seen.length;
+    await openTab(session, 'Hardware');
+    await session.idle();
+    expect(readKindsSince(session, hwMark).filter((kind) => kind === 'hardware').length).toBeLessThanOrEqual(1);
+    expect(upstreamSince(hwUpstreamMark, isGetRunPath).length).toBe(0);
+
+    // Opening Lineage issues at most 1 bounded judgments query and 0 get_run calls.
+    const lineageMark = session.bffCalls.length;
+    const lineageUpstreamMark = proxy.seen.length;
+    await openTab(session, 'Lineage');
+    await session.idle();
+    expect(readKindsSince(session, lineageMark).filter((kind) => kind === 'judgments').length).toBeLessThanOrEqual(1);
+    expect(upstreamSince(lineageUpstreamMark, isGetRunPath).length).toBe(0);
 
     // Direct link, reload, Back, and Forward preserve exact URL state and rendered Run.
     await open(session, experimentUrl(A.key, A.experiment, { tab: 'parameters', run: A.trialBeta.runId }));
@@ -628,7 +673,9 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
     expect(deniedBody).not.toContain('alpha-0000');
     expect(deniedBody).not.toContain('adamw');
     if (bffDenied.ok()) {
-      const outcomes = JSON.parse(deniedBody) as Array<{ ok: boolean; problem?: { status?: number } }>;
+      const parsed = JSON.parse(deniedBody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
+      const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
+      expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
       expect([401, 403]).toContain(bffDenied.status());
@@ -660,7 +707,9 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
     expect(crossFromBBody).not.toContain('alpha-0000');
     expect(crossFromBBody).not.toContain('adamw');
     if (crossFromB.ok()) {
-      const outcomes = JSON.parse(crossFromBBody) as Array<{ ok: boolean }>;
+      const parsed = JSON.parse(crossFromBBody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
+      const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
+      expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
       expect([401, 403, 404]).toContain(crossFromB.status());
@@ -690,7 +739,9 @@ test('Scenario 4: unauthorized scoped principal and second tenant cannot read an
     expect(crossFromABody).not.toContain('TENANT_B_CONFIDENTIAL_BYTES');
     expect(crossFromABody).not.toContain('beta-secret-0000');
     if (crossFromA.ok()) {
-      const outcomes = JSON.parse(crossFromABody) as Array<{ ok: boolean }>;
+      const parsed = JSON.parse(crossFromABody) as { results?: Array<{ ok: boolean }> } | Array<{ ok: boolean }>;
+      const outcomes = Array.isArray(parsed) ? parsed : (parsed.results ?? []);
+      expect(outcomes.length).toBeGreaterThan(0);
       expect(outcomes.every((outcome) => outcome.ok === false)).toBe(true);
     } else {
       expect([401, 403, 404]).toContain(crossFromA.status());

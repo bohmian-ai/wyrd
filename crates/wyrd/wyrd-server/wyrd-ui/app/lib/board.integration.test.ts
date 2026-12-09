@@ -182,8 +182,12 @@ async function holding({ page, held: all, forget }: Board, pattern: RegExp) {
   };
 }
 
-/** Navigate within the loaded document, as an in-app link does. */
-const route = (page: Page, to: string) => page.evaluate((path) => (window as unknown as { __reactRouterDataRouter: { navigate: (to: string) => Promise<void> } }).__reactRouterDataRouter.navigate(path), to);
+/** Add `to` as a new entry of the loaded document's history and move to it, as Forward does: the app follows it without loading a document. */
+const route = (page: Page, to: string) =>
+  page.evaluate((path) => {
+    history.pushState(null, '', path);
+    dispatchEvent(new PopStateEvent('popstate', { state: null }));
+  }, to);
 
 /** The record IDs (`<service>-NNN`) the main region shows, in order. */
 async function shownIds(page: Page, service: string): Promise<string[]> {
@@ -219,8 +223,7 @@ async function drag(page: Page, start: number, end: number) {
 
 /** Load `path` as a new document and wait until it is hydrated and its board reads have settled. */
 async function open({ page, idle }: Board, path: string) {
-  await page.goto(`${fixture.origin}${path}`);
-  await page.waitForFunction(() => '__reactRouterDataRouter' in window);
+  await page.goto(`${fixture.origin}${path}`, { waitUntil: 'load' });
   await idle();
 }
 
@@ -768,8 +771,7 @@ test('13: narrow reading follows saved positions; Escape keeps the saved bounds 
     await page.getByRole('button', { name: 'Save', exact: true }).click();
     await eventually(() => new URL(page.url()).searchParams.get('edit')).toBeNull();
     expect(upstreamSince(mark, 'PUT', asset)).toHaveLength(1);
-    await page.reload();
-    await page.waitForFunction(() => '__reactRouterDataRouter' in window);
+    await page.reload({ waitUntil: 'load' });
     await eventually(() => bounds(page)).toEqual({ ...saved, 'panel-trend': '1 / span 12 | 7 / span 7' });
     await expect(page.locator('body').innerText()).resolves.toMatch(/\br2\b/);
   } finally {
@@ -863,7 +865,7 @@ test('06: Live holds an investigated list across ticks, counts distinct arrivals
     await open(board, logs(A, '&live=1'));
     const list = await holding(board, /\/observe\.data\?/);
     await eventually(() => list.held.length, { timeout: 2 * LIVE_MS }).toBe(1);
-    await route(page, `/t/${A.key}`);
+    await page.locator(`a[href="/t/${A.key}"]`).first().click();
     await eventually(() => new URL(page.url()).pathname).toBe(`/t/${A.key}`);
     await list.stop();
     await list.release(0);

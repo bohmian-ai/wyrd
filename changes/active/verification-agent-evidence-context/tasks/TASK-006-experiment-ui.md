@@ -119,3 +119,29 @@ remediated outputs through the merged host.
 Run `codegen:check` if generated view contracts/examples change; backend/SDK
 checks only for changed owners. No mock restart, paid provider run, unrelated
 UI redesign, separate ingestion implementation or query-performance task.
+
+## Recorded implementation evidence
+
+- **Base -> Head:** `a3968e483a..53132c15c` (plus this evidence record).
+- **Delivered owners:**
+  - `crates/wyrd/wyrd-server/wyrd-ui/packages/ui/src/lib/experiment.ts` + `experiment.test.ts` (closed Experiment workspace reads including bounded `tables` read over `bifrost.experiments.artifacts`, `hardware`, `judgments`, `output`, `runs`, `run`, `metric`, `files`, `preview`).
+  - `crates/wyrd/wyrd-server/wyrd-ui/app/routes/tenant-cards-experiment.tsx` + `app/routes.ts` (authenticated `POST /t/:tenantKey/cards/experiment` BFF resource route with JSON CSRF check, validation before read, `untilDeparted` abort propagation, and positional `{ results }` envelope).
+  - `crates/wyrd/wyrd-server/wyrd-ui/app/lib/experiment-host.ts` + `experiment-host.test.ts` (URL state round-trip, `experimentExecutor`, `latestRequest` race guard, cross-tab `RunCache`, `hardwareSeries`, `alignMetrics`, `fileTree`, `parameterRows`).
+  - `crates/wyrd/wyrd-server/wyrd-ui/app/components/experiments/` (`ExperimentWorkspace.tsx`, `RunsView.tsx`, `MetricsView.tsx`, `ParametersView.tsx`, `ArtifactsView.tsx`, `FileView.tsx`, `PlotsView.tsx`, `HardwareView.tsx`, `LineageView.tsx`, `LineChart.tsx`, `metrics.ts`, `parts.tsx`, `types.ts`, `useReads.ts`, `experiments.css`, `experiments.dom.test.tsx`).
+  - `crates/wyrd/wyrd-server/wyrd-ui/app/routes/tenant-cards-detail.tsx` (`ExperimentWorkspace` wiring + `shouldRevalidate` preventing redundant Card detail loader re-runs during Experiment navigation).
+  - `crates/shared/wyrd-loader/src/manifest.rs` (`infer_content_type` so uploaded artifact manifests carry standard media types for server-side `PlotsView` `content_type: 'image/'` filtering).
+  - `crates/wyrd/wyrd-server/tests/integration/pg_experiment_ui_e2e.rs` + `crates/wyrd/wyrd-server/wyrd-ui/app/lib/experiment.integration.test.ts` (real-SDK Rust seeder + Playwright/Chromium journey with recording-proxy O(1) upstream request-count assertions across all 4 acceptance scenarios).
+- **Scenario assertion locations:**
+  1. Browse & compare recorded Runs across all 7 tabs + live active Run refresh: `experiment.integration.test.ts` (`Scenario 1`) + `experiments.dom.test.tsx` (row pointer/Enter/Space, checkbox/link independence, `LineChart` hover/keyboard/gaps).
+  2. Inspect actual files (image/PDF/CSV/text/JSON/HTML sandbox+Source/unsupported binary), byte-exact downloads, and populated + empty native Bifrost tables: `experiment.integration.test.ts` (`Scenario 2`) + `experiments.dom.test.tsx`.
+  3. Bounded loading, lazy tabs, Run metadata reuse, multipage continuation, server sort/status filter, direct link/reload/Back/Forward, stale response protection, and O(1) upstream request-count assertions: `experiment.integration.test.ts` (`Scenario 3`) + `experiment-host.test.ts` + `experiments.dom.test.tsx`.
+  4. Denied bare-principal access and bidirectional Tenant A/B isolation: `experiment.integration.test.ts` (`Scenario 4`).
+- **Verification commands & results (on `53132c15c`):**
+  - `mise run ui:check`: PASS — `pnpm check` (0 errors) + Vitest 19/19 files, 111/111 tests passed (`packages/ui/src/lib/experiment.test.ts`: 11/11; `app/lib/experiment-host.test.ts`: 15/15; `app/components/experiments/experiments.dom.test.tsx`: 5/5).
+  - `mise exec -C crates/wyrd/wyrd-server/wyrd-ui -- pnpm build`: PASS (`build/index.js` emitted).
+  - `mise exec -- cargo nextest run --locked -p wyrd-loader --lib`: PASS.
+  - `mise exec -- cargo clippy --locked -p wyrd-loader --lib -- -D warnings && mise exec -- cargo clippy --locked -p wyrd-server --test integration -- -D warnings`: PASS (0 warnings).
+  - `scripts/postgres/with-test-postgres.sh -- bash -lc 'set -e; mise run db:migrate:inner; WYRD_UI_INTEGRATION=1 mise exec -- cargo nextest run --locked -p wyrd-server --test integration --run-ignored=all --no-capture -E "test(=pg_experiment_ui_e2e::experiment_ui_journey)"'`: PASS (1/1 Rust harness, 4/4 Playwright scenarios passed in 36.2s / 67.6s total).
+- **Limitations:**
+  - `pg_experiment_ui_e2e.rs` omits a `Repository` Card because `WyrdTestServer` has no GitHub App configured; provenance is verified via `source.uri` and `source.dirty`.
+  - No `codegen:check` was required because no generated view contracts or examples changed.

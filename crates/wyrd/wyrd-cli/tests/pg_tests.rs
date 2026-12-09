@@ -400,7 +400,11 @@ impl LocalDev {
             .post(format!("{origin}/t/local/login"))
             .header("origin", &origin)
             .header("accept", "text/html")
-            .form(&[("intent", "password"), ("username", "admin"), ("password", password)])
+            .form(&[
+                ("intent", "password"),
+                ("username", "admin"),
+                ("password", password),
+            ])
             .send()
             .await
             .expect("password sign-in");

@@ -710,7 +710,6 @@ impl std::fmt::Debug for ClaimPublisher {
     }
 }
 
-
 /// Checks every publication row's promotion evidence against the live object.
 ///
 /// The verifying upload re-stats and re-digests each object after writing it,

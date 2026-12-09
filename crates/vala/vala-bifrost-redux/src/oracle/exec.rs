@@ -63,9 +63,9 @@ use datafusion_distributed::{
 };
 #[cfg(test)]
 use futures_util::FutureExt;
-use futures_util::{StreamExt as _, TryStreamExt as _};
 #[cfg(test)]
 use futures_util::future::BoxFuture;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use iceberg::scan::FileScanTask;
 use iceberg_datafusion::IcebergStaticTableProvider;
 use iceberg_datafusion::physical_plan::IcebergTableScan;

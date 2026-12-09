@@ -338,7 +338,6 @@ impl StagedMemberFacts {
             ),
         ))
     }
-
 }
 
 /// One complete staged member and where its runs live.

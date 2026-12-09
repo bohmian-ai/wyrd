@@ -374,7 +374,7 @@ async fn server_install_preserves_previous_on_failure() {
     };
     let no_server_bundle = |release: &mut MockRelease| {
         signed_payload(release, &|content| {
-            remove(content, "ui/build/server/index.js")
+            remove(content, "ui/build/server/index.js");
         });
     };
     let empty_server_bundle = |release: &mut MockRelease| {
@@ -385,7 +385,7 @@ async fn server_install_preserves_previous_on_failure() {
     };
     let no_client_assets = |release: &mut MockRelease| {
         signed_payload(release, &|content| {
-            remove(content, "ui/build/client/assets")
+            remove(content, "ui/build/client/assets");
         });
     };
     let no_dependency = |release: &mut MockRelease| {

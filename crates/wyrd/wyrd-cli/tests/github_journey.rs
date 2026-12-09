@@ -56,7 +56,8 @@ mod pg_tests {
 
     /// The "Connect GitHub" guide, which embeds the `examples/connect-github`
     /// scripts.
-    const GUIDE: &str = include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
+    const GUIDE: &str =
+        include_str!("../../../../docs/src/content/docs/operate/connect-github.mdx");
 
     /// Run the guide's embedded `examples/connect-github/<name>` script as a
     /// reader would: the shipped `wyrd` on `PATH`, `base` in place of the

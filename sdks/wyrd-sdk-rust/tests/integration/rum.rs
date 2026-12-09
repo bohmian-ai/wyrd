@@ -220,7 +220,7 @@ async fn registered() -> (Deployment, Rum, String) {
 /// # Panics
 /// Panics when the application cannot register.
 async fn registered_with(builder: WyrdTestServerBuilder) -> (Deployment, Rum, String) {
-    let deployment = Deployment::start_with(builder).await;
+    let deployment = Box::pin(Deployment::start_with(builder)).await;
     let rum = Rum::connect_with(&deployment.admin())
         .await
         .expect("handle connects");

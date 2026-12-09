@@ -2050,9 +2050,8 @@ impl BifrostCatalog {
     ) -> Result<SchemaRef, BifrostCatalogError> {
         self.registration(table, tenant).await?;
         let definition = self.current_definition(table, tenant).await?;
-        let schema: SchemaRef = Arc::new(iceberg::arrow::schema_to_arrow_schema(
-            &definition.schema,
-        )?);
+        let schema: SchemaRef =
+            Arc::new(iceberg::arrow::schema_to_arrow_schema(&definition.schema)?);
         Ok(crate::oracle::exec::promote_utf8_to_view(&schema))
     }
 

@@ -56,6 +56,10 @@ An outcome explains why the change matters; requirements define how the
 system behaves. For each behavioral promise, state the relevant starting
 conditions, actor or trigger, and observable result or state transition.
 Include agreed failure behavior and prohibited side effects where relevant.
+Name the consumer or observation boundary whenever it affects what counts as
+success. For structural outcomes, state the property and the artifact where it
+can be checked. Identify the affected guarantees that carry forward and link to
+their governing source.
 Define material terms; "supports retries" or "completes successfully" alone
 does not establish a falsifiable requirement. Resolve inferred behavioral
 promises here before approval, never during implementation.

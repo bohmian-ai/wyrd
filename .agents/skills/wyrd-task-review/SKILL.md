@@ -96,16 +96,20 @@ acceptance matrix. The validator reconciles the primary report and specialist
 evidence into the final verdict record.
 
 1. **Establish requirements.** Read the assigned approved requirements and
-   relevant authority independently of the task scenarios. Check mapping and
-   exclusions. A broad outcome such as "complete support" does not authorize
+   relevant authority independently of the task scenarios. Identify what changes
+   and which affected caller guarantees, invariants, and exclusions carry
+   forward. A broad outcome such as "complete support" does not authorize
    additional promises. A discovered obligation needs an existing spec or
    authority reference, or evidence of a supported-use regression.
 2. **Check scenario coverage.** For each assigned promise, determine whether
    scenarios exercise the relevant starting state, real input, trigger,
    expected result, failure behavior, and prohibited side effects. Follow the
-   actual consumer path across task seams. Passing the listed scenarios cannot
-   excuse a requirement they omit. Group equivalent cases without concealing
-   required variants, negative paths, tenancy, concurrency, or lifecycle cases.
+   actual consumer path across task seams, or name the artifact for a structural
+   or documentation claim. Ask whether a plausible incomplete implementation or
+   a test that skips the required boundary could pass. Passing the listed
+   scenarios cannot excuse an omitted requirement. Group equivalent cases while
+   preserving required variants, negative paths, tenancy, concurrency, and
+   lifecycle cases.
 3. **Check implementation.** Trace caller-to-result behavior and state from
    producer to every active consumer across all touched repositories, including
    sibling callers, all live reader paths (legacy and current, local and
@@ -116,14 +120,17 @@ evidence into the final verdict record.
    through a realistic supported scenario. Check affected repository rules,
    generated projections, rustdoc, and shipped language surfaces; one surface
    cannot stand in for another.
-4. **Check evidence.** Inspect actual assertions and execution results bound
-   to the candidate, not test names or completion summaries. Establish that
-   fixtures use the required dependency boundary and downstream consumers use
-   predecessor outputs. Runtime behavior needs executable proof at the required
-   tier; builds, plausible code, and disconnected mocks are insufficient.
-   Source inspection can establish structural constraints, content review can
-   establish documentation claims, and generated-output checks can establish
-   projection parity. Record missing or stale execution evidence honestly.
+4. **Check evidence.** Compare the planned case with the actual assertion or
+   observation location, exact command where applicable, result, and tested
+   revision. Trace the real entry point or delivered artifact. Confirm fixtures
+   cross the required dependency boundary and downstream consumers use
+   predecessor outputs. Require executable proof for runtime behavior at the
+   assigned tier. Verify structural properties, documentation claims, and
+   generated projections at the artifact or surface where each is observable.
+   Accept substitute proof only after checking that it preserves the required
+   boundaries and assertions under
+   [equivalent verification](../../../changes/implementation-execution.md#equivalent-verification).
+   Leave cases with missing, stale, or inadequate proof open in the verdict.
 5. **Check scope and correction.** Compare new machinery with existing owners
    and complete workflows. Prefer deletion, reuse, standard-library or native
    platform behavior, installed dependencies, then minimal new code. A coherent

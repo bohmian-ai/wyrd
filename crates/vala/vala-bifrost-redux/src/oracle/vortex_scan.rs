@@ -7525,14 +7525,14 @@ pub(crate) mod tests {
         let (_, in_flight_done) = file_cache.unwrapped_segments_accounted_bytes();
         assert_eq!(in_flight_done, 0);
 
-        // R4 FIND-R12-02: Same-shard resident + in-flight admission bound under tight shard cap.
-        // Populate resident bytes across shards, hold one admitted build live with resident
-        // bytes, start distinct keys targeting constrained shards, and verify resident +
-        // in-flight stays strictly under cap with reconciled charge and full release.
+        // R4 FIND-R12-02: Unified resident + in-flight admission bound under tight cap.
+        // Populate resident bytes, hold one admitted build live with resident
+        // bytes, start a distinct oversized key, and verify resident + in-flight
+        // stays strictly under cap with reconciled charge and full release.
         file_cache.clear();
-        let tight_shard_cap = 5_120_usize;
+        let tight_cap = 5_120_usize;
         let entry_bytes = 2_048_usize;
-        file_cache.set_unwrapped_segments_cap_for_test(Some(tight_shard_cap));
+        file_cache.set_unwrapped_segments_cap_for_test(Some(tight_cap));
         for sid in 0..96_u32 {
             let k = UnwrappedSegmentKey {
                 tenant_id: *FIXTURE_TENANT,
@@ -7548,7 +7548,7 @@ pub(crate) mod tests {
         let (res_before_flight, _) = file_cache.unwrapped_segments_accounted_bytes();
         assert!(
             res_before_flight > 0,
-            "same-shard fixture must hold live resident bytes"
+            "tight-cap fixture must hold live resident bytes"
         );
         let shard_pause = crate::storage::file_cache::TestFlightPause::new();
         file_cache.set_unwrapped_segment_pause(Some(Arc::clone(&shard_pause)));
@@ -7569,14 +7569,14 @@ pub(crate) mod tests {
             }
         });
         shard_pause.wait_leader_entered().await;
-        // Start a 2nd distinct key in the constrained shards while 1st build + resident bytes are live.
+        // Start a 2nd distinct oversized key while 1st build + resident bytes are live.
         let second_key = UnwrappedSegmentKey {
             tenant_id: *FIXTURE_TENANT,
             object: ObjectIdentity::from_path("tenant/r4_same_shard_second.vortex", None),
             segment_id: 2_000,
         };
         let second_outcome = file_cache
-            .get_or_insert_unwrapped_segment(second_key, tight_shard_cap + 1, || {
+            .get_or_insert_unwrapped_segment(second_key, tight_cap + 1, || {
                 Ok::<_, ()>(UnwrappedSegment {
                     bytes: ByteBuffer::copy_from(vec![0xEF_u8; 64]),
                 })
@@ -7589,8 +7589,8 @@ pub(crate) mod tests {
         let (res_mid, inf_mid) = file_cache.unwrapped_segments_accounted_bytes();
         assert!(res_mid > 0 && inf_mid == entry_bytes);
         assert!(
-            res_mid + inf_mid <= tight_shard_cap * 32,
-            "resident ({res_mid}) + in_flight ({inf_mid}) must remain bounded under shard cap"
+            res_mid + inf_mid <= tight_cap,
+            "resident ({res_mid}) + in_flight ({inf_mid}) must remain bounded under cap ({tight_cap})"
         );
         shard_pause.release();
         file_cache.set_unwrapped_segment_pause(None);

@@ -8,28 +8,32 @@
 //!
 //! # Memory and Concurrency Guarantees
 //!
-//! - **32-shard LRU:** Each namespace is partitioned across 32 independent LRU
-//!   shards (`SHARD_COUNT = 32`) so concurrent query workers avoid a global
-//!   mutex bottleneck.
+//! - **Single unified CLOCK cache:** All five immutable-file entry classes
+//!   share one byte budget (`managed_memory_bytes / 2` by default) with zero
+//!   static percentage splits and zero per-shard byte walls, so large `68 MiB`
+//!   dictionaries, `30 MiB` prepared indexes, and `100 KiB` unwrapped segments
+//!   share the full ceiling seamlessly. Warm hits take a shared `RwLock` read
+//!   lock and flip an atomic reference bit without write-lock contention.
 //! - **Reserve before allocate:** Admission acquires a fallible
 //!   [`MetadataReservation`] from [`OracleMetadataResources::try_reserve_metadata`]
 //!   *before* allocating the cached payload (never an infallible `grow`). On
 //!   refusal after cold eviction, callers fall back cleanly to uncached
 //!   execution.
 //! - **Borrower-held reservations:** Every cached value lives inside
-//!   `Arc<ChargedEntry<V>>` together with its [`MetadataReservation`]. LRU
+//!   `Arc<ChargedEntry<V>>` together with its [`MetadataReservation`]. Cache
 //!   eviction drops only the cache's `Arc`, so the pool charge stays accounted
-//!   until the last active borrower drops its handle.
+//!   until the last active borrower (including any zero-copy `VarBinArray` or
+//!   Arrow buffer view) drops its handle.
 //! - **Single-flight coalescing:** Concurrent misses for the same key share
-//!   one in-flight computation without holding any shard lock across IO or CPU
+//!   one in-flight computation without holding any cache lock across IO or CPU
 //!   work, and a drop guard guarantees waiters wake even if the leader fails
 //!   or panics.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
-use std::hash::{BuildHasher as _, Hash};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use datafusion::execution::memory_pool::MemoryReservation;
@@ -37,7 +41,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
 use vortex::array::arrays::{PrimitiveArray, VarBinArray};
-use vortex::array::dtype::DType;
+use vortex::array::dtype::{DType, Nullability};
 use vortex::array::validity::Validity;
 use vortex::array::{ArrayRef as VortexArrayRef, IntoArray as _, VortexSessionExecute as _};
 use vortex::buffer::{Alignment, ByteBuffer};
@@ -48,28 +52,24 @@ use crate::resources::{MetadataReservation, OracleMetadataResources};
 /// Bounded poll interval for synchronous cancellation-aware single-flight waits.
 const SYNC_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 
+/// Maximum eviction rounds attempted when retrying `MemoryPool::try_reserve_metadata`
+/// against an exhausted shared pool.
+const MAX_POOL_EVICTION_ROUNDS: usize = 4;
+
+/// Number of logical entry classes tracked in [`ImmutableFileCache`].
+const CACHE_KIND_COUNT: usize = 5;
+
+/// Test-only counter tracking how many times [`build_varbin_array_from_retained`]
+/// runs `VarBinArray::new` validation (UTF-8 + monotonic offsets).
+#[cfg(test)]
+static VARBIN_ARRAY_BUILD_COUNT: AtomicU64 = AtomicU64::new(0);
+
 /// Internal trait computing exact retained heap bytes for a cached value so
 /// admission always charges actual retained memory rather than caller estimates.
 trait RetainedBytes {
     /// Returns the retained heap byte size of this entry.
     fn retained_bytes(&self) -> usize;
 }
-
-/// Number of independent LRU shards per hot per-segment/per-dict cache namespace.
-const SHARD_COUNT: usize = 32;
-
-/// Number of LRU shards for the whole-file `prepared_indexes` namespace.
-///
-/// `prepared_indexes` holds whole-file metadata (dozens of files rather than
-/// millions of segments), so using a single shard avoids dividing the
-/// namespace budget by 32 and artificially rejecting wide multi-million-row
-/// file indexes while staying strictly bounded by `prepared_indexes_bytes` and
-/// the shared `MemoryPool`.
-const PREPARED_INDEX_SHARD_COUNT: usize = 1;
-
-/// Maximum cold entries evicted per admission attempt when reclaiming room
-/// for a new entry.
-const MAX_EVICTIONS_PER_ADMIT: usize = 64;
 
 /// Immutable 32-byte identity of one warehouse object (BLAKE3 digest of its
 /// canonical path and optional version/ETag).
@@ -353,9 +353,9 @@ pub fn path_hash_of(path: &str) -> [u8; 32] {
 /// query-execution [`MemoryReservation`] on cache refusal.
 #[derive(Clone)]
 pub enum RetainedFlatDict {
-    /// Borrower-pinned entry inside [`ImmutableFileCache`] (`flat_dicts`).
+    /// Borrower-pinned entry inside [`ImmutableFileCache`].
     Cached(Arc<ChargedEntry<FlatDict>>),
-    /// Namespace-refused uncached [`FlatDict`] governed by query memory when
+    /// Cache-refused uncached [`FlatDict`] governed by query memory when
     /// a `MemoryPool` was bound.
     Uncached(Arc<UncachedFlatDictReservation>),
 }
@@ -394,7 +394,7 @@ impl RetainedFlatDict {
 }
 
 /// Uncached [`FlatDict`] paired with its optional query-execution
-/// [`MemoryReservation`] on cache namespace refusal.
+/// [`MemoryReservation`] on cache admission refusal.
 pub struct UncachedFlatDictReservation {
     /// Contiguous decoded flat dictionary.
     pub flat: FlatDict,
@@ -413,10 +413,30 @@ impl AsRef<[u8]> for FlatDictBytesOwner {
     }
 }
 
-/// Constructs a zero-copy Vortex `VarBinArray` directly over `retained`'s
+/// Builds and validates one zero-copy Vortex `VarBinArray` over `retained`.
+fn build_varbin_array_from_retained(retained: RetainedFlatDict, dtype: DType) -> VortexArrayRef {
+    #[cfg(test)]
+    VARBIN_ARRAY_BUILD_COUNT.fetch_add(1, Ordering::Relaxed);
+    let offsets_buf = retained.flat().offsets.clone();
+    let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
+    let bytes_buf =
+        ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
+    let validity = Validity::from(dtype.nullability());
+    let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
+    VarBinArray::new(offsets_arr, bytes_buf, dtype, validity, &mut ctx).into_array()
+}
+
+/// Returns a zero-copy Vortex `VarBinArray` directly over `retained`'s
 /// contiguous [`FlatDict`] (`Buffer<u32>` offsets via `Arc` clone and
-/// `FlatDictBytesOwner` payload) without copying offsets or rebuilding
+/// [`FlatDictBytesOwner`] payload) without copying offsets or rebuilding
 /// `VarBinViewArray`.
+///
+/// For cache-resident [`RetainedFlatDict::Cached`] entries whose [`DType`]
+/// matches [`FlatDict::is_binary`], validated non-nullable and nullable
+/// `VarBinArray` views are built once per entry and reused via cheap `Arc`
+/// clone on warm hits — avoiding `VortexSession::empty()`, `simdutf8`, and
+/// monotonic-offset re-validation on every hit while keeping the underlying
+/// [`MetadataReservation`] alive for as long as any borrower holds the array.
 ///
 /// Pairs `dtype`'s nullability with matching [`Validity`] (`Validity::AllValid`
 /// when nullable, `Validity::NonNullable` otherwise) because every [`FlatDict`]
@@ -426,13 +446,29 @@ pub fn varbin_array_from_retained_flat_dict(
     retained: RetainedFlatDict,
     dtype: DType,
 ) -> VortexArrayRef {
-    let offsets_buf = retained.flat().offsets.clone();
-    let offsets_arr = PrimitiveArray::new(offsets_buf, Validity::NonNullable).into_array();
-    let bytes_buf =
-        ByteBuffer::from_external_owner(FlatDictBytesOwner(retained), Alignment::new(1));
-    let validity = Validity::from(dtype.nullability());
-    let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
-    VarBinArray::new(offsets_arr, bytes_buf, dtype, validity, &mut ctx).into_array()
+    if let RetainedFlatDict::Cached(ref entry) = retained {
+        let flat = entry.value();
+        let dtype_matches = matches!(
+            (&dtype, flat.is_binary),
+            (DType::Binary(_), true) | (DType::Utf8(_), false)
+        );
+        if dtype_matches {
+            let slot = match dtype.nullability() {
+                Nullability::NonNullable => &entry.flat_dict_views.non_nullable,
+                Nullability::Nullable => &entry.flat_dict_views.nullable,
+            };
+            return slot
+                .get_or_init(|| {
+                    let leaf_owner = Arc::new(ChargedEntry {
+                        core: Arc::clone(&entry.core),
+                        flat_dict_views: FlatDictVarBinViews::default(),
+                    });
+                    build_varbin_array_from_retained(RetainedFlatDict::Cached(leaf_owner), dtype)
+                })
+                .clone();
+        }
+    }
+    build_varbin_array_from_retained(retained, dtype)
 }
 
 /// Extracts the [`RetainedFlatDict`] owner from `array` in O(1) when `array`
@@ -667,38 +703,75 @@ impl RetainedBytes for ConditionEntry {
     }
 }
 
-/// Cached payload coupled with its borrower-held [`MetadataReservation`].
-///
-/// Evicting an entry from the LRU map drops only the cache's `Arc`; the
-/// underlying [`MetadataReservation`] remains charged to the Oracle memory
-/// root until every active borrower drops its `Arc<ChargedEntry<V>>`.
+/// Lazily validated zero-copy `VarBinArray` views cached on a [`ChargedEntry`].
+#[derive(Debug, Default)]
+struct FlatDictVarBinViews {
+    /// Pre-validated non-nullable `VarBinArray` (`Utf8` or `Binary`).
+    non_nullable: OnceLock<VortexArrayRef>,
+    /// Pre-validated nullable `VarBinArray` (`Utf8?` or `Binary?`).
+    nullable: OnceLock<VortexArrayRef>,
+}
+
+/// Immutable payload and borrower-held [`MetadataReservation`] shared between
+/// a [`ChargedEntry`] and any zero-copy cached views derived from it.
 #[derive(Debug)]
-pub struct ChargedEntry<V> {
+struct ChargedEntryCore<V> {
     /// Immutable cached value.
     value: V,
-    /// Exact bytes charged to the LRU budget and memory reservation.
+    /// Exact bytes charged to the cache budget and memory reservation.
     retained_bytes: usize,
     /// Pool reservation released only when the final `Arc` drops.
     reservation: Option<MetadataReservation>,
 }
 
+/// Cached payload coupled with its borrower-held [`MetadataReservation`].
+///
+/// Evicting an entry from the cache drops only the cache's `Arc`; the
+/// underlying [`MetadataReservation`] remains charged to the Oracle memory
+/// root until every active borrower (including any zero-copy `VarBinArray` or
+/// Arrow buffer view) drops its handle.
+#[derive(Debug)]
+pub struct ChargedEntry<V> {
+    /// Shared immutable value and pool reservation.
+    core: Arc<ChargedEntryCore<V>>,
+    /// Lazily populated zero-copy validated `VarBinArray` views for
+    /// [`FlatDict`] entries.
+    ///
+    /// Views hold a leaf `Arc<ChargedEntry<V>>` with an empty `flat_dict_views`
+    /// pointing to `core`, forming a strict DAG with zero reference cycles.
+    flat_dict_views: FlatDictVarBinViews,
+}
+
 impl<V> ChargedEntry<V> {
+    /// Creates a new [`ChargedEntry`] owning `value` and its optional
+    /// [`MetadataReservation`].
+    fn new(value: V, retained_bytes: usize, reservation: Option<MetadataReservation>) -> Self {
+        Self {
+            core: Arc::new(ChargedEntryCore {
+                value,
+                retained_bytes,
+                reservation,
+            }),
+            flat_dict_views: FlatDictVarBinViews::default(),
+        }
+    }
+
     /// Returns a shared reference to the cached payload.
     #[must_use]
-    pub const fn value(&self) -> &V {
-        &self.value
+    pub fn value(&self) -> &V {
+        &self.core.value
     }
 
     /// Returns the retained byte charge owned by this entry.
     #[must_use]
-    pub const fn retained_bytes(&self) -> usize {
-        self.retained_bytes
+    pub fn retained_bytes(&self) -> usize {
+        self.core.retained_bytes
     }
 
     /// Returns whether this entry holds an active pool reservation.
     #[must_use]
-    pub const fn is_reserved(&self) -> bool {
-        self.reservation.is_some()
+    pub fn is_reserved(&self) -> bool {
+        self.core.reservation.is_some()
     }
 }
 
@@ -729,7 +802,7 @@ impl<V> CacheOutcome<V> {
 }
 
 /// Outcome of a pre-allocation cache lookup or admission that returns
-/// [`Self::Refused`] **before** invoking `build` when namespace admission is
+/// [`Self::Refused`] **before** invoking `build` when cache admission is
 /// denied.
 ///
 /// Consumers with an execution `MemoryPool` (such as Layer-1 segment unwrap
@@ -737,12 +810,12 @@ impl<V> CacheOutcome<V> {
 /// [`Self::Refused`] prior to running any codec or expansion allocation.
 #[derive(Debug)]
 pub enum CacheAdmissionOutcome<V> {
-    /// Served from cache (hit or newly admitted under namespace reservation).
+    /// Served from cache (hit or newly admitted under pool reservation).
     Cached(Arc<ChargedEntry<V>>),
     /// Built after pre-allocation admission, then refused during post-build
     /// size reconciliation; caller must account `V` against its execution pool.
     Uncached(V),
-    /// Namespace budget or shared metadata pool refused pre-allocation
+    /// Unified cache budget or shared metadata pool refused pre-allocation
     /// admission **before** `build` ran; caller must obtain execution admission
     /// before running any allocation.
     Refused,
@@ -752,23 +825,28 @@ pub enum CacheAdmissionOutcome<V> {
 /// evictions, and pool refusals.
 #[derive(Debug, Default)]
 pub struct CacheStats {
+    /// Direct cache hits.
     hits: AtomicU64,
+    /// Leader misses that executed the builder.
     misses: AtomicU64,
+    /// Concurrent misses coalesced onto an in-flight leader.
     coalesced: AtomicU64,
+    /// Entries evicted by CLOCK pressure or explicit `evict_bytes`.
     evictions: AtomicU64,
+    /// Admissions refused by budget or `MemoryPool::try_grow` (fell back uncached).
     refusals: AtomicU64,
 }
 
 /// Point-in-time snapshot of [`CacheStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheStatsSnapshot {
-    /// Direct LRU hits.
+    /// Direct cache hits.
     pub hits: u64,
     /// Leader misses that executed the builder.
     pub misses: u64,
     /// Concurrent misses coalesced onto an in-flight leader.
     pub coalesced: u64,
-    /// Entries evicted by LRU pressure.
+    /// Entries evicted by CLOCK pressure or explicit `evict_bytes`.
     pub evictions: u64,
     /// Admissions refused by budget or `MemoryPool::try_grow` (fell back uncached).
     pub refusals: u64,
@@ -806,7 +884,7 @@ struct DictHotPathStats {
 pub struct DictHotPathStatsSnapshot {
     /// Total [`FlatDict`] constructions executed (front-coded or `VarBinView`).
     pub flat_dict_builds: u64,
-    /// Total [`FlatDict`] cache hits served from `flat_dicts`.
+    /// Total [`FlatDict`] cache hits served from the unified cache.
     pub flat_dict_hits: u64,
     /// Total fallbacks to legacy `VarBinView` decoding (NULLs, `>4 GiB`, or
     /// missing `SegmentIdentity`).
@@ -826,10 +904,195 @@ pub enum CacheAdmissionError<E> {
     Build(E),
 }
 
+/// Discriminant identifying which logical entry class a [`UnifiedCacheKey`]
+/// or [`UnifiedCacheValue`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+enum CacheKind {
+    /// Layer-1 post-Zstd-unwrap logically-encoded Vortex segment.
+    UnwrappedSegment = 0,
+    /// Decoded per-file footer and `8,192`-row granule statistics index.
+    PreparedIndex = 1,
+    /// Contiguous decoded string/binary dictionary slice.
+    FlatDict = 2,
+    /// Infallible dictionary predicate bitset or code transform table.
+    DictFilter = 3,
+    /// Per-file granule predicate match mask.
+    Condition = 4,
+}
+
+impl CacheKind {
+    /// Returns the `[0..5)` stats/accounting array index for this entry class.
+    const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Unified tenant-scoped key across all five immutable-file entry classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum UnifiedCacheKey {
+    /// Layer-1 unwrapped segment key.
+    UnwrappedSegment(UnwrappedSegmentKey),
+    /// Prepared file/granule stats index key.
+    PreparedIndex(PreparedIndexKey),
+    /// Contiguous flat dictionary key.
+    FlatDict(FlatDictKey),
+    /// Dictionary filter/transform key.
+    DictFilter(DictFilterKey),
+    /// Per-file granule condition key.
+    Condition(ConditionKey),
+}
+
+impl UnifiedCacheKey {
+    /// Returns the [`CacheKind`] of this key.
+    const fn kind(self) -> CacheKind {
+        match self {
+            Self::UnwrappedSegment(_) => CacheKind::UnwrappedSegment,
+            Self::PreparedIndex(_) => CacheKind::PreparedIndex,
+            Self::FlatDict(_) => CacheKind::FlatDict,
+            Self::DictFilter(_) => CacheKind::DictFilter,
+            Self::Condition(_) => CacheKind::Condition,
+        }
+    }
+}
+
+/// Unified type-safe resident value stored inside [`ImmutableFileCache`].
+#[derive(Debug, Clone)]
+enum UnifiedCacheValue {
+    /// Layer-1 unwrapped segment entry.
+    UnwrappedSegment(Arc<ChargedEntry<UnwrappedSegment>>),
+    /// Prepared file/granule stats index entry.
+    PreparedIndex(Arc<ChargedEntry<PreparedFileIndex>>),
+    /// Contiguous flat dictionary entry.
+    FlatDict(Arc<ChargedEntry<FlatDict>>),
+    /// Dictionary filter/transform entry.
+    DictFilter(Arc<ChargedEntry<DictEvalEntry>>),
+    /// Per-file granule condition entry.
+    Condition(Arc<ChargedEntry<ConditionEntry>>),
+}
+
+/// Internal trait mapping each strongly-typed cached value to its
+/// [`UnifiedCacheKey`] and [`UnifiedCacheValue`] variants.
+trait CacheEntryValue: RetainedBytes + Sized {
+    /// Strongly-typed key for this value class.
+    type Key: Copy + Eq + Hash;
+    /// Logical entry class discriminant.
+    const KIND: CacheKind;
+
+    /// Wraps a typed key into [`UnifiedCacheKey`].
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey;
+
+    /// Wraps a charged entry into [`UnifiedCacheValue`].
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue;
+
+    /// Extracts a typed charged entry from [`UnifiedCacheValue`].
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>>;
+}
+
+impl CacheEntryValue for UnwrappedSegment {
+    type Key = UnwrappedSegmentKey;
+    const KIND: CacheKind = CacheKind::UnwrappedSegment;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::UnwrappedSegment(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::UnwrappedSegment(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::UnwrappedSegment(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+impl CacheEntryValue for PreparedFileIndex {
+    type Key = PreparedIndexKey;
+    const KIND: CacheKind = CacheKind::PreparedIndex;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::PreparedIndex(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::PreparedIndex(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::PreparedIndex(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+impl CacheEntryValue for FlatDict {
+    type Key = FlatDictKey;
+    const KIND: CacheKind = CacheKind::FlatDict;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::FlatDict(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::FlatDict(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::FlatDict(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+impl CacheEntryValue for DictEvalEntry {
+    type Key = DictFilterKey;
+    const KIND: CacheKind = CacheKind::DictFilter;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::DictFilter(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::DictFilter(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::DictFilter(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+impl CacheEntryValue for ConditionEntry {
+    type Key = ConditionKey;
+    const KIND: CacheKind = CacheKind::Condition;
+
+    fn into_unified_key(key: Self::Key) -> UnifiedCacheKey {
+        UnifiedCacheKey::Condition(key)
+    }
+
+    fn into_unified_value(entry: Arc<ChargedEntry<Self>>) -> UnifiedCacheValue {
+        UnifiedCacheValue::Condition(entry)
+    }
+
+    fn from_unified_value(value: UnifiedCacheValue) -> Option<Arc<ChargedEntry<Self>>> {
+        match value {
+            UnifiedCacheValue::Condition(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
 /// Internal outcome of waiting on an [`InFlightSlot`].
-enum SingleFlightWaitOutcome<V> {
+enum SingleFlightWaitOutcome {
     /// Leader admitted an entry into the cache.
-    Cached(Arc<ChargedEntry<V>>),
+    Cached(UnifiedCacheValue),
     /// Leader aborted, failed, or fell back uncached.
     Aborted,
     /// Caller's cancellation token fired before the leader settled.
@@ -837,10 +1100,10 @@ enum SingleFlightWaitOutcome<V> {
 }
 
 /// Shared synchronization slot for single-flight coalescing of one key.
-struct InFlightSlot<V> {
+struct InFlightSlot {
     /// State protected by `state` mutex and signalled via `ready_condvar` and
     /// `ready_notify`.
-    state: Mutex<InFlightState<V>>,
+    state: Mutex<InFlightState>,
     /// Condition variable woken for synchronous waiters when the leader
     /// settles or aborts.
     ready_condvar: Condvar,
@@ -850,16 +1113,16 @@ struct InFlightSlot<V> {
 }
 
 /// Lifecycle state of an in-flight single-flight computation.
-enum InFlightState<V> {
+enum InFlightState {
     /// Leader is actively reserving/computing.
     Pending,
     /// Leader admitted an entry into the cache.
-    Cached(Arc<ChargedEntry<V>>),
+    Cached(UnifiedCacheValue),
     /// Leader fell back to uncached or failed; waiter should retry or compute.
     Aborted,
 }
 
-impl<V> InFlightSlot<V> {
+impl InFlightSlot {
     /// Creates a new pending slot.
     fn new() -> Self {
         Self {
@@ -871,7 +1134,7 @@ impl<V> InFlightSlot<V> {
 
     /// Resolves the slot with a cached entry and wakes all sync and async
     /// waiters.
-    fn finish_cached(&self, entry: Arc<ChargedEntry<V>>) {
+    fn finish_cached(&self, entry: UnifiedCacheValue) {
         let mut guard = self
             .state
             .lock()
@@ -901,7 +1164,7 @@ impl<V> InFlightSlot<V> {
     /// [`SYNC_CANCEL_POLL_INTERVAL`] so an aborted query wakes promptly without
     /// hanging on a slow leader while still waking immediately on leader
     /// completion.
-    fn wait_sync(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome<V> {
+    fn wait_sync(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome {
         let mut guard = self
             .state
             .lock()
@@ -926,7 +1189,7 @@ impl<V> InFlightSlot<V> {
                     }
                 }
                 InFlightState::Cached(entry) => {
-                    return SingleFlightWaitOutcome::Cached(Arc::clone(entry));
+                    return SingleFlightWaitOutcome::Cached(entry.clone());
                 }
                 InFlightState::Aborted => return SingleFlightWaitOutcome::Aborted,
             }
@@ -937,7 +1200,7 @@ impl<V> InFlightSlot<V> {
     ///
     /// Enables the [`Notify`] registration before inspecting `self.state` so
     /// no leader wakeup can be lost between state check and await.
-    async fn wait_async(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome<V> {
+    async fn wait_async(&self, cancel: Option<&CancellationToken>) -> SingleFlightWaitOutcome {
         loop {
             let notified = self.ready_notify.notified();
             tokio::pin!(notified);
@@ -949,7 +1212,7 @@ impl<V> InFlightSlot<V> {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match &*guard {
                     InFlightState::Cached(entry) => {
-                        return SingleFlightWaitOutcome::Cached(Arc::clone(entry));
+                        return SingleFlightWaitOutcome::Cached(entry.clone());
                     }
                     InFlightState::Aborted => return SingleFlightWaitOutcome::Aborted,
                     InFlightState::Pending => {}
@@ -972,44 +1235,55 @@ impl<V> InFlightSlot<V> {
 }
 
 /// RAII drop guard ensuring an in-flight key and its reserved `in_flight_bytes`
-/// are always removed from their shard and waiters are always woken, even if
-/// the leader returns `Err`, is cancelled, or panics.
-struct InFlightGuard<'a, K: Eq + Hash + Clone, V> {
-    shard: &'a Mutex<ShardState<K, V>>,
-    key: K,
-    slot: Arc<InFlightSlot<V>>,
+/// are always removed from the unified cache and waiters are always woken, even
+/// if the leader returns `Err`, is cancelled, or panics.
+struct InFlightGuard<'a> {
+    /// Unified cache state lock.
+    state: &'a RwLock<UnifiedCacheState>,
+    /// Key owned by this single-flight leader.
+    key: UnifiedCacheKey,
+    /// Shared synchronization slot for followers.
+    slot: Arc<InFlightSlot>,
+    /// Pre-build byte reservation currently counted in `in_flight_bytes`.
     reserved_in_flight_bytes: usize,
+    /// Whether `settle_cached` has already resolved this leader.
     settled: bool,
 }
 
-impl<K: Eq + Hash + Clone, V> InFlightGuard<'_, K, V> {
-    /// Releases any `reserved_in_flight_bytes` back to the shard immediately.
+impl InFlightGuard<'_> {
+    /// Releases any `reserved_in_flight_bytes` back to the cache immediately.
     fn release_in_flight_bytes(&mut self) {
         if self.reserved_in_flight_bytes > 0 {
             let mut state = self
-                .shard
-                .lock()
+                .state
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let kind_idx = self.key.kind().index();
             state.in_flight_bytes = state
                 .in_flight_bytes
                 .saturating_sub(self.reserved_in_flight_bytes);
+            state.kind_in_flight_bytes[kind_idx] =
+                state.kind_in_flight_bytes[kind_idx].saturating_sub(self.reserved_in_flight_bytes);
             self.reserved_in_flight_bytes = 0;
         }
     }
 
     /// Marks the leader finished with a cached entry, clears `in_flight`, and
     /// releases any remaining `reserved_in_flight_bytes`.
-    fn settle_cached(mut self, entry: Arc<ChargedEntry<V>>) {
+    fn settle_cached(mut self, entry: UnifiedCacheValue) {
         self.settled = true;
         {
             let mut state = self
-                .shard
-                .lock()
+                .state
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.in_flight.remove(&self.key);
             if self.reserved_in_flight_bytes > 0 {
+                let kind_idx = self.key.kind().index();
                 state.in_flight_bytes = state
                     .in_flight_bytes
+                    .saturating_sub(self.reserved_in_flight_bytes);
+                state.kind_in_flight_bytes[kind_idx] = state.kind_in_flight_bytes[kind_idx]
                     .saturating_sub(self.reserved_in_flight_bytes);
                 self.reserved_in_flight_bytes = 0;
             }
@@ -1018,18 +1292,21 @@ impl<K: Eq + Hash + Clone, V> InFlightGuard<'_, K, V> {
     }
 }
 
-impl<K: Eq + Hash + Clone, V> Drop for InFlightGuard<'_, K, V> {
+impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if !self.settled {
             {
                 let mut state = self
-                    .shard
-                    .lock()
+                    .state
+                    .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.in_flight.remove(&self.key);
                 if self.reserved_in_flight_bytes > 0 {
+                    let kind_idx = self.key.kind().index();
                     state.in_flight_bytes = state
                         .in_flight_bytes
+                        .saturating_sub(self.reserved_in_flight_bytes);
+                    state.kind_in_flight_bytes[kind_idx] = state.kind_in_flight_bytes[kind_idx]
                         .saturating_sub(self.reserved_in_flight_bytes);
                     self.reserved_in_flight_bytes = 0;
                 }
@@ -1039,93 +1316,181 @@ impl<K: Eq + Hash + Clone, V> Drop for InFlightGuard<'_, K, V> {
     }
 }
 
-/// One shard's LRU map, recency queue, byte counters, and in-flight table.
-struct ShardState<K, V> {
-    /// Resident entries keyed by `K`.
-    entries: HashMap<K, (u64, Arc<ChargedEntry<V>>)>,
-    /// Monotonic recency queue (`(key, access_stamp)`); stale stamps are
-    /// skipped lazily on eviction.
-    lru: VecDeque<(K, u64)>,
-    /// Next recency stamp.
-    clock: u64,
-    /// Resident bytes currently indexed by this shard.
+/// One resident entry in the unified CLOCK cache.
+struct UnifiedResidentEntry {
+    /// Typed `Arc<ChargedEntry<T>>` payload.
+    value: UnifiedCacheValue,
+    /// Exact retained byte charge accounted in `resident_bytes`.
+    retained_bytes: usize,
+    /// CLOCK second-chance reference bit set atomically on shared-read hits.
+    referenced: AtomicBool,
+    /// Current index in [`UnifiedCacheState::ring`] for O(1) swap-remove.
+    ring_index: usize,
+}
+
+/// Mutable state of the unified single-budget CLOCK cache.
+#[derive(Default)]
+struct UnifiedCacheState {
+    /// Resident entries across all five classes, keyed by tenant-scoped key.
+    entries: HashMap<UnifiedCacheKey, UnifiedResidentEntry>,
+    /// Compact CLOCK ring of resident keys (`ring.len() == entries.len()`).
+    ring: Vec<UnifiedCacheKey>,
+    /// Current CLOCK hand cursor into `ring`.
+    clock_hand: usize,
+    /// Total resident bytes across all entry classes.
     resident_bytes: usize,
-    /// Bytes reserved by active single-flight leaders in this shard before
-    /// insertion so `resident_bytes + in_flight_bytes <= shard_cap_bytes`.
+    /// Total bytes reserved by active single-flight leaders across all classes.
     in_flight_bytes: usize,
-    /// Active single-flight computations keyed by `K`.
-    in_flight: HashMap<K, Arc<InFlightSlot<V>>>,
+    /// Per-kind resident bytes (`[segments, indexes, flat_dicts, filters, conditions]`).
+    kind_resident_bytes: [usize; CACHE_KIND_COUNT],
+    /// Per-kind in-flight bytes (`[segments, indexes, flat_dicts, filters, conditions]`).
+    kind_in_flight_bytes: [usize; CACHE_KIND_COUNT],
+    /// Active single-flight computations keyed by [`UnifiedCacheKey`].
+    in_flight: HashMap<UnifiedCacheKey, Arc<InFlightSlot>>,
 }
 
-impl<K, V> Default for ShardState<K, V> {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            lru: VecDeque::new(),
-            clock: 0,
-            resident_bytes: 0,
-            in_flight_bytes: 0,
-            in_flight: HashMap::new(),
+impl UnifiedCacheState {
+    /// Removes the entry at `ring_idx` in O(1) using swap-remove and returns
+    /// `(kind, retained_bytes, value)`.
+    fn remove_at_ring_index(
+        &mut self,
+        ring_idx: usize,
+    ) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        if ring_idx >= self.ring.len() {
+            return None;
         }
+        let removed_key = self.ring.swap_remove(ring_idx);
+        if ring_idx < self.ring.len() {
+            let moved_key = self.ring[ring_idx];
+            if let Some(moved) = self.entries.get_mut(&moved_key) {
+                moved.ring_index = ring_idx;
+            }
+        }
+        if self.clock_hand >= self.ring.len() {
+            self.clock_hand = 0;
+        }
+        let removed = self.entries.remove(&removed_key)?;
+        let kind = removed_key.kind();
+        let kind_idx = kind.index();
+        self.resident_bytes = self.resident_bytes.saturating_sub(removed.retained_bytes);
+        self.kind_resident_bytes[kind_idx] =
+            self.kind_resident_bytes[kind_idx].saturating_sub(removed.retained_bytes);
+        Some((kind, removed.retained_bytes, removed.value))
     }
-}
 
-impl<K: Eq + Hash + Clone, V> ShardState<K, V> {
-    /// Pops the coldest live entry from this shard, returning its `Arc` so the
-    /// caller can drop it outside the shard lock.
-    fn pop_coldest(&mut self) -> Option<Arc<ChargedEntry<V>>> {
-        while let Some((key, stamp)) = self.lru.pop_front() {
-            let is_live = self
+    /// Evicts one cold entry via the CLOCK second-chance sweep, returning its
+    /// `(kind, retained_bytes, value)` so the caller can drop the `Arc` outside
+    /// the write lock.
+    fn pop_coldest(&mut self) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        let len = self.ring.len();
+        if len == 0 {
+            return None;
+        }
+        // At most `2 * len` steps: pass 1 clears all `referenced = true` bits,
+        // pass 2 evicts the first unreferenced entry.
+        for _ in 0..len.saturating_mul(2) {
+            if self.clock_hand >= self.ring.len() {
+                self.clock_hand = 0;
+            }
+            let key = self.ring[self.clock_hand];
+            let was_referenced = self
                 .entries
                 .get(&key)
-                .is_some_and(|(cur_stamp, _)| *cur_stamp == stamp);
-            if is_live && let Some((_, evicted)) = self.entries.remove(&key) {
-                self.resident_bytes = self.resident_bytes.saturating_sub(evicted.retained_bytes);
-                return Some(evicted);
+                .is_some_and(|entry| entry.referenced.swap(false, Ordering::Relaxed));
+            if was_referenced {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+            } else {
+                let victim_idx = self.clock_hand;
+                return self.remove_at_ring_index(victim_idx);
+            }
+        }
+        self.remove_at_ring_index(0)
+    }
+
+    /// Test-only helper evicting one cold entry belonging to `target_kind`
+    /// when a per-kind test cap override is active.
+    #[cfg(test)]
+    fn pop_coldest_of_kind(
+        &mut self,
+        target_kind: CacheKind,
+    ) -> Option<(CacheKind, usize, UnifiedCacheValue)> {
+        let len = self.ring.len();
+        if len == 0 {
+            return None;
+        }
+        for _ in 0..len.saturating_mul(2) {
+            if self.clock_hand >= self.ring.len() {
+                self.clock_hand = 0;
+            }
+            let key = self.ring[self.clock_hand];
+            if key.kind() != target_kind {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+                continue;
+            }
+            let was_referenced = self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.referenced.swap(false, Ordering::Relaxed));
+            if was_referenced {
+                self.clock_hand += 1;
+                if self.clock_hand >= self.ring.len() {
+                    self.clock_hand = 0;
+                }
+            } else {
+                let victim_idx = self.clock_hand;
+                return self.remove_at_ring_index(victim_idx);
             }
         }
         None
     }
 
-    /// Touches `key` in the recency queue, compacting `lru` if stale stamps
-    /// exceed `4 * entries.len()`.
-    fn touch(&mut self, key: &K) {
-        self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
-        if let Some((cur_stamp, _)) = self.entries.get_mut(key) {
-            *cur_stamp = stamp;
-            self.lru.push_back((key.clone(), stamp));
-            if self.lru.len() > self.entries.len().saturating_mul(4).max(64) {
-                self.lru.retain(|(k, s)| {
-                    self.entries
-                        .get(k)
-                        .is_some_and(|(live_stamp, _)| *live_stamp == *s)
-                });
-            }
+    /// Inserts or replaces `key` with `value` and updates resident byte
+    /// accounting, returning any replaced previous entry to drop outside the
+    /// lock.
+    fn insert_entry(
+        &mut self,
+        key: UnifiedCacheKey,
+        value: UnifiedCacheValue,
+        retained_bytes: usize,
+    ) -> Option<UnifiedCacheValue> {
+        let kind_idx = key.kind().index();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            let old_bytes = existing.retained_bytes;
+            let old_value = std::mem::replace(&mut existing.value, value);
+            existing.retained_bytes = retained_bytes;
+            existing.referenced.store(true, Ordering::Relaxed);
+            self.resident_bytes = self
+                .resident_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(retained_bytes);
+            self.kind_resident_bytes[kind_idx] = self.kind_resident_bytes[kind_idx]
+                .saturating_sub(old_bytes)
+                .saturating_add(retained_bytes);
+            Some(old_value)
+        } else {
+            let ring_index = self.ring.len();
+            self.ring.push(key);
+            self.entries.insert(
+                key,
+                UnifiedResidentEntry {
+                    value,
+                    retained_bytes,
+                    referenced: AtomicBool::new(true),
+                    ring_index,
+                },
+            );
+            self.resident_bytes = self.resident_bytes.saturating_add(retained_bytes);
+            self.kind_resident_bytes[kind_idx] =
+                self.kind_resident_bytes[kind_idx].saturating_add(retained_bytes);
+            None
         }
     }
-}
-
-/// Sharded LRU cache with reserve-before-allocate admission, borrower-held
-/// reservations, and single-flight miss coalescing.
-struct ShardedLru<K, V, const SHARDS: usize = SHARD_COUNT> {
-    /// Independent LRU shards.
-    shards: [Mutex<ShardState<K, V>>; SHARDS],
-    /// Maximum resident bytes per shard.
-    shard_cap_bytes: usize,
-    /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
-    resources: Option<OracleMetadataResources>,
-    /// Fixed hasher seed for deterministic shard routing.
-    hasher_builder: std::collections::hash_map::RandomState,
-    /// Cache telemetry counters.
-    stats: CacheStats,
-    /// Optional test-only hook pausing the single-flight leader after entering
-    /// `in_flight` and signalling waiter arrival without sleeping.
-    #[cfg(test)]
-    flight_pause: Mutex<Option<Arc<TestFlightPause>>>,
-    /// Optional test-only per-shard cap override (`usize::MAX` means inactive).
-    #[cfg(test)]
-    shard_cap_override_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// Deterministic test-only synchronization fixture pausing a single-flight
@@ -1138,14 +1503,14 @@ pub(crate) struct TestFlightPause {
     release_async: Notify,
     /// Sync release condition variable for blocking leaders.
     release_sync: Condvar,
-    /// Release flag guarded by `release_mutex`.
+    /// Release flag guarded by `release_flag`.
     release_flag: Mutex<bool>,
     /// Notified when any follower enters a wait on an in-flight slot.
     waiter_entered: Notify,
     /// Total waiters that have entered a wait on an in-flight slot.
     waiters: std::sync::atomic::AtomicUsize,
     /// Whether the leader pause has already been claimed by one leader.
-    leader_claimed: std::sync::atomic::AtomicBool,
+    leader_claimed: AtomicBool,
 }
 
 #[cfg(test)]
@@ -1160,7 +1525,7 @@ impl TestFlightPause {
             release_flag: Mutex::new(false),
             waiter_entered: Notify::new(),
             waiters: std::sync::atomic::AtomicUsize::new(0),
-            leader_claimed: std::sync::atomic::AtomicBool::new(false),
+            leader_claimed: AtomicBool::new(false),
         })
     }
 
@@ -1254,130 +1619,160 @@ impl TestFlightPause {
     }
 }
 
-impl<K: Eq + Hash + Clone, V, const SHARDS: usize> std::fmt::Debug for ShardedLru<K, V, SHARDS> {
+/// Result of reserving cache + pool headroom before allocating a cached value.
+enum ReserveOutcome {
+    /// Admission approved (with pool reservation when a pool is attached).
+    Admitted(Option<MetadataReservation>),
+    /// Admission refused by budget or pool cap; caller falls back uncached.
+    Refused,
+}
+
+/// Unified tenant-isolated, `MemoryPool`-bounded cache owner for immutable
+/// warehouse files.
+///
+/// Stores all five immutable-file entry classes inside one shared CLOCK table
+/// governed by one unified byte ceiling (`budget_bytes`) and one optional
+/// [`OracleMetadataResources`] pool issuer — with zero static percentage splits
+/// and zero per-shard byte caps:
+/// 1. Layer-1 unwrapped Vortex segments ([`UnwrappedSegment`])
+/// 2. Prepared footer & `8,192`-row granule stats ([`PreparedFileIndex`])
+/// 3. Contiguous flat string/binary dictionaries ([`FlatDict`])
+/// 4. Infallible dictionary predicate bitsets/transforms ([`DictEvalEntry`])
+/// 5. Per-file granule condition masks ([`ConditionEntry`])
+pub struct ImmutableFileCache {
+    /// Unified CLOCK cache state (`RwLock` allows concurrent lock-free warm hits).
+    state: RwLock<UnifiedCacheState>,
+    /// Single shared byte budget across all five entry classes.
+    budget_bytes: usize,
+    /// Shared Oracle memory pool issuer (strictly fallible `try_reserve_metadata`).
+    resources: Option<OracleMetadataResources>,
+    /// Per-class telemetry counters (`[segments, indexes, flat_dicts, filters, conditions]`).
+    stats: [CacheStats; CACHE_KIND_COUNT],
+    /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
+    dict_hot_path_stats: DictHotPathStats,
+    /// Optional test-only per-class pause hooks for deterministic single-flight tests.
+    #[cfg(test)]
+    flight_pause: [Mutex<Option<Arc<TestFlightPause>>>; CACHE_KIND_COUNT],
+    /// Optional test-only per-class capacity overrides (`usize::MAX` means inactive).
+    #[cfg(test)]
+    kind_cap_override_bytes: [std::sync::atomic::AtomicUsize; CACHE_KIND_COUNT],
+}
+
+impl std::fmt::Debug for ImmutableFileCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShardedLru")
-            .field("shard_cap_bytes", &self.shard_cap_bytes)
-            .field("stats", &self.stats.snapshot())
+        f.debug_struct("ImmutableFileCache")
+            .field("budget_bytes", &self.budget_bytes)
+            .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
 }
 
-/// Result of reserving shard + pool headroom before allocating a cached value.
-enum ReserveOutcome {
-    /// Admission approved (with pool reservation when a pool is attached).
-    Admitted(Option<MetadataReservation>),
-    /// Admission refused by shard budget or pool cap; caller falls back uncached.
-    Refused,
-}
-
-impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, V, SHARDS> {
-    /// Builds a `SHARDS`-shard LRU bounded by `total_budget_bytes` and `resources`.
-    fn new(total_budget_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
-        const {
-            assert!(
-                SHARDS.is_power_of_two(),
-                "shard count must be a power of two"
-            );
-        }
-        let shard_cap_bytes = if total_budget_bytes == 0 {
-            0
-        } else {
-            (total_budget_bytes / SHARDS).max(1)
-        };
+impl ImmutableFileCache {
+    /// Builds a unified [`ImmutableFileCache`] bounded by a single shared
+    /// `budget_bytes` ceiling and an optional [`OracleMetadataResources`] pool
+    /// issuer.
+    #[must_use]
+    pub fn new(budget_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(ShardState::default())),
-            shard_cap_bytes,
+            state: RwLock::new(UnifiedCacheState::default()),
+            budget_bytes,
             resources,
-            hasher_builder: std::collections::hash_map::RandomState::new(),
-            stats: CacheStats::default(),
+            stats: std::array::from_fn(|_| CacheStats::default()),
+            dict_hot_path_stats: DictHotPathStats::default(),
             #[cfg(test)]
-            flight_pause: Mutex::new(None),
+            flight_pause: std::array::from_fn(|_| Mutex::new(None)),
             #[cfg(test)]
-            shard_cap_override_bytes: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            kind_cap_override_bytes: std::array::from_fn(|_| {
+                std::sync::atomic::AtomicUsize::new(usize::MAX)
+            }),
         }
     }
 
-    /// Returns the active per-shard cap, respecting any test-only override.
-    fn effective_shard_cap_bytes(&self) -> usize {
-        #[cfg(test)]
+    /// Returns the unified byte ceiling configured for this cache.
+    #[must_use]
+    pub const fn limit_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    /// Evicts cold entries via the unified CLOCK hand until at least
+    /// `target_bytes` have been reclaimed (or the cache is empty), dropping
+    /// evicted entries outside the write lock, and returns the exact byte count
+    /// evicted.
+    pub fn evict_bytes(&self, target_bytes: usize) -> usize {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let mut evicted_batch = Vec::new();
+        let mut freed = 0_usize;
         {
-            let override_bytes = self.shard_cap_override_bytes.load(Ordering::Acquire);
-            if override_bytes != usize::MAX {
-                return override_bytes;
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while freed < target_bytes {
+                let Some((kind, bytes, value)) = state.pop_coldest() else {
+                    break;
+                };
+                self.stats[kind.index()]
+                    .evictions
+                    .fetch_add(1, Ordering::Relaxed);
+                freed = freed.saturating_add(bytes);
+                evicted_batch.push(value);
             }
         }
-        self.shard_cap_bytes
+        drop(evicted_batch);
+        freed
     }
 
-    /// Overrides the per-shard capacity ceiling for tests (`None` restores normal cap).
+    /// Returns the test-only per-class capacity override for `kind`, if active.
     #[cfg(test)]
-    fn set_shard_cap_bytes_for_test(&self, cap: Option<usize>) {
-        self.shard_cap_override_bytes
-            .store(cap.unwrap_or(usize::MAX), Ordering::Release);
+    fn kind_cap_override(&self, kind: CacheKind) -> Option<usize> {
+        let cap = self.kind_cap_override_bytes[kind.index()].load(Ordering::Acquire);
+        (cap != usize::MAX).then_some(cap)
     }
 
-    /// Installs or clears the test-only [`TestFlightPause`] hook.
+    /// Returns the test-only [`TestFlightPause`] hook for `kind`, if installed.
     #[cfg(test)]
-    fn set_flight_pause(&self, hook: Option<Arc<TestFlightPause>>) {
-        *self
-            .flight_pause
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
-    }
-
-    /// Returns the currently installed test-only [`TestFlightPause`] hook.
-    #[cfg(test)]
-    fn flight_pause(&self) -> Option<Arc<TestFlightPause>> {
-        self.flight_pause
+    fn flight_pause(&self, kind: CacheKind) -> Option<Arc<TestFlightPause>> {
+        self.flight_pause[kind.index()]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    /// Selects the shard index for `key`.
-    fn shard_index(&self, key: &K) -> usize {
-        if SHARDS == 1 {
-            return 0;
-        }
-        usize::try_from(self.hasher_builder.hash_one(key) & ((SHARDS - 1) as u64)).unwrap_or(0)
-    }
-
-    /// Looks up `key` without triggering computation.
-    fn get(&self, key: &K) -> Option<Arc<ChargedEntry<V>>> {
-        let idx = self.shard_index(key);
-        let mut state = self.shards[idx]
-            .lock()
+    /// Looks up a strongly-typed key using a shared read lock without
+    /// triggering computation.
+    fn get_typed<V: CacheEntryValue>(&self, key: V::Key) -> Option<Arc<ChargedEntry<V>>> {
+        let unified_key = V::into_unified_key(key);
+        let state = self
+            .state
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = state.entries.get(key).map(|(_, e)| Arc::clone(e))?;
-        state.touch(key);
-        self.stats.hits.fetch_add(1, Ordering::Relaxed);
-        Some(entry)
+        let resident = state.entries.get(&unified_key)?;
+        let typed = V::from_unified_value(resident.value.clone())?;
+        if !resident.referenced.load(Ordering::Relaxed) {
+            resident.referenced.store(true, Ordering::Relaxed);
+        }
+        self.stats[V::KIND.index()]
+            .hits
+            .fetch_add(1, Ordering::Relaxed);
+        Some(typed)
     }
 
     /// Attempts to reserve `bytes` from the shared pool, evicting cold entries
-    /// from `shard_idx` if needed to free pool headroom.
-    fn try_reserve_pool_with_eviction(&self, shard_idx: usize, bytes: usize) -> ReserveOutcome {
+    /// from the unified CLOCK ring if needed to free pool headroom.
+    fn try_reserve_pool_with_eviction(&self, bytes: usize) -> ReserveOutcome {
         let Some(resources) = &self.resources else {
             return ReserveOutcome::Admitted(None);
         };
         if let Ok(reservation) = resources.try_reserve_metadata(bytes) {
             return ReserveOutcome::Admitted(Some(reservation));
         }
-        // Pool refused: evict cold entries from this shard to free pool room
-        // and retry strictly via fallible `try_reserve_metadata`.
-        for _ in 0..MAX_EVICTIONS_PER_ADMIT {
-            let evicted = {
-                let mut state = self.shards[shard_idx]
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.pop_coldest()
-            };
-            let Some(evicted) = evicted else {
+        for _ in 0..MAX_POOL_EVICTION_ROUNDS {
+            let freed = self.evict_bytes(bytes);
+            if freed == 0 {
                 break;
-            };
-            self.stats.evictions.fetch_add(1, Ordering::Relaxed);
-            drop(evicted);
+            }
             if let Ok(reservation) = resources.try_reserve_metadata(bytes) {
                 return ReserveOutcome::Admitted(Some(reservation));
             }
@@ -1385,63 +1780,93 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
         ReserveOutcome::Refused
     }
 
-    /// Attempts to reserve `bytes` in `shard_idx` (atomically accounting for
-    /// `resident_bytes + in_flight_bytes <= shard_cap_bytes`) and from the
-    /// shared pool before allocation, evicting cold LRU entries if needed.
+    /// Attempts to reserve `bytes` against the unified budget
+    /// (`resident_bytes + in_flight_bytes <= budget_bytes`) and shared
+    /// `MemoryPool` before allocation, evicting cold CLOCK entries if needed.
     fn try_reserve_before_alloc(
         &self,
-        shard_idx: usize,
+        kind: CacheKind,
         bytes: usize,
-        guard: &mut InFlightGuard<'_, K, V>,
+        guard: &mut InFlightGuard<'_>,
     ) -> ReserveOutcome {
-        let cap = self.effective_shard_cap_bytes();
-        if cap == 0 || bytes > cap {
+        if self.budget_bytes == 0 || bytes > self.budget_bytes {
             return ReserveOutcome::Refused;
         }
-        // 1. Evict cold entries if needed and atomically claim `in_flight_bytes`
-        //    under the shard lock so concurrent distinct keys cannot exceed
-        //    `shard_cap_bytes`.
+        #[cfg(test)]
+        let kind_override = self.kind_cap_override(kind);
+        #[cfg(test)]
+        if let Some(cap) = kind_override
+            && (cap == 0 || bytes > cap)
+        {
+            return ReserveOutcome::Refused;
+        }
+
         let mut evicted_batch = Vec::new();
         {
-            let mut state = self.shards[shard_idx]
-                .lock()
+            let mut state = self
+                .state
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut evictions = 0_usize;
+            let kind_idx = kind.index();
+
+            #[cfg(test)]
+            if let Some(cap) = kind_override {
+                while state.kind_resident_bytes[kind_idx]
+                    .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                    .saturating_add(bytes)
+                    > cap
+                {
+                    let Some((ev_kind, _, evicted)) = state.pop_coldest_of_kind(kind) else {
+                        break;
+                    };
+                    self.stats[ev_kind.index()]
+                        .evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    evicted_batch.push(evicted);
+                }
+                if state.kind_resident_bytes[kind_idx]
+                    .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                    .saturating_add(bytes)
+                    > cap
+                {
+                    drop(state);
+                    drop(evicted_batch);
+                    return ReserveOutcome::Refused;
+                }
+            }
+
             while state
                 .resident_bytes
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(bytes)
-                > cap
-                && evictions < MAX_EVICTIONS_PER_ADMIT
+                > self.budget_bytes
             {
-                let Some(evicted) = state.pop_coldest() else {
+                let Some((ev_kind, _, evicted)) = state.pop_coldest() else {
                     break;
                 };
+                self.stats[ev_kind.index()]
+                    .evictions
+                    .fetch_add(1, Ordering::Relaxed);
                 evicted_batch.push(evicted);
-                evictions += 1;
             }
             if state
                 .resident_bytes
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(bytes)
-                > cap
+                > self.budget_bytes
             {
                 drop(state);
                 drop(evicted_batch);
                 return ReserveOutcome::Refused;
             }
             state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
+            state.kind_in_flight_bytes[kind_idx] =
+                state.kind_in_flight_bytes[kind_idx].saturating_add(bytes);
             guard.reserved_in_flight_bytes = bytes;
         }
-        if !evicted_batch.is_empty() {
-            self.stats
-                .evictions
-                .fetch_add(evicted_batch.len() as u64, Ordering::Relaxed);
-            drop(evicted_batch);
-        }
+        drop(evicted_batch);
 
-        // 2. Reserve against the shared Oracle MemoryPool BEFORE allocation.
-        match self.try_reserve_pool_with_eviction(shard_idx, bytes) {
+        match self.try_reserve_pool_with_eviction(bytes) {
             ReserveOutcome::Admitted(res) => ReserveOutcome::Admitted(res),
             ReserveOutcome::Refused => {
                 guard.release_in_flight_bytes();
@@ -1450,37 +1875,44 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
         }
     }
 
-    /// Reconciles the built `value`'s actual retained bytes against both the
-    /// shard ceiling (`resident_bytes + in_flight_bytes <= shard_cap_bytes`)
-    /// and the shared `MemoryPool`, admitting the entry on success or falling
-    /// back to [`CacheOutcome::Uncached`] on refusal.
-    fn commit_entry(
+    /// Reconciles `value`'s actual retained bytes against both the unified
+    /// budget and the shared `MemoryPool`, admitting the entry on success or
+    /// falling back to [`CacheOutcome::Uncached`] on refusal.
+    fn commit_entry<V: CacheEntryValue>(
         &self,
-        idx: usize,
-        key: K,
+        key: UnifiedCacheKey,
         estimated_charge: usize,
         mut reservation: Option<MetadataReservation>,
         value: V,
-        mut guard: InFlightGuard<'_, K, V>,
+        mut guard: InFlightGuard<'_>,
     ) -> CacheOutcome<V> {
-        let cap = self.effective_shard_cap_bytes();
+        let kind = V::KIND;
+        let kind_idx = kind.index();
         let actual_bytes = value.retained_bytes().max(1);
-        if cap == 0 || actual_bytes > cap {
+        #[cfg(test)]
+        let kind_override = self.kind_cap_override(kind);
+        #[cfg(test)]
+        let kind_exceeds = kind_override.is_some_and(|cap| cap == 0 || actual_bytes > cap);
+        #[cfg(not(test))]
+        let kind_exceeds = false;
+
+        if self.budget_bytes == 0 || actual_bytes > self.budget_bytes || kind_exceeds {
             drop(reservation);
-            self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
             drop(guard);
             return CacheOutcome::Uncached(value);
         }
 
-        // Reconcile the pool reservation when actual retained size differs from
-        // the pre-build estimate so the Oracle ledger reflects exact retained
-        // memory.
         if actual_bytes != estimated_charge && self.resources.is_some() {
             drop(reservation.take());
-            match self.try_reserve_pool_with_eviction(idx, actual_bytes) {
+            match self.try_reserve_pool_with_eviction(actual_bytes) {
                 ReserveOutcome::Admitted(exact_res) => reservation = exact_res,
                 ReserveOutcome::Refused => {
-                    self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+                    self.stats[kind_idx]
+                        .refusals
+                        .fetch_add(1, Ordering::Relaxed);
                     drop(guard);
                     return CacheOutcome::Uncached(value);
                 }
@@ -1488,85 +1920,108 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
         }
 
         let mut evicted_batch = Vec::new();
-        let entry = Arc::new(ChargedEntry {
-            value,
-            retained_bytes: actual_bytes,
-            reservation,
-        });
+        let entry = Arc::new(ChargedEntry::new(value, actual_bytes, reservation));
+        let unified_value = V::into_unified_value(Arc::clone(&entry));
         let admitted = {
-            let mut state = self.shards[idx]
-                .lock()
+            let mut state = self
+                .state
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Release this leader's pre-build in-flight reservation before
-            // checking whether `actual_bytes` fits.
             if guard.reserved_in_flight_bytes > 0 {
                 state.in_flight_bytes = state
                     .in_flight_bytes
                     .saturating_sub(guard.reserved_in_flight_bytes);
+                state.kind_in_flight_bytes[kind_idx] = state.kind_in_flight_bytes[kind_idx]
+                    .saturating_sub(guard.reserved_in_flight_bytes);
                 guard.reserved_in_flight_bytes = 0;
             }
-            let existing_bytes = state
-                .entries
-                .get(&key)
-                .map_or(0, |(_, existing)| existing.retained_bytes);
-            let mut evictions = 0_usize;
+
+            #[cfg(test)]
+            if let Some(cap) = kind_override {
+                let existing_bytes = state.entries.get(&key).map_or(0, |e| e.retained_bytes);
+                while state.kind_resident_bytes[kind_idx]
+                    .saturating_sub(existing_bytes)
+                    .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                    .saturating_add(actual_bytes)
+                    > cap
+                {
+                    let Some((ev_kind, _, evicted)) = state.pop_coldest_of_kind(kind) else {
+                        break;
+                    };
+                    self.stats[ev_kind.index()]
+                        .evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    evicted_batch.push(evicted);
+                }
+            }
+
+            let existing_bytes = state.entries.get(&key).map_or(0, |e| e.retained_bytes);
             while state
                 .resident_bytes
                 .saturating_sub(existing_bytes)
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(actual_bytes)
-                > cap
-                && evictions < MAX_EVICTIONS_PER_ADMIT
+                > self.budget_bytes
             {
-                let Some(evicted) = state.pop_coldest() else {
+                let Some((ev_kind, _, evicted)) = state.pop_coldest() else {
                     break;
                 };
+                self.stats[ev_kind.index()]
+                    .evictions
+                    .fetch_add(1, Ordering::Relaxed);
                 evicted_batch.push(evicted);
-                evictions += 1;
             }
-            let existing_bytes_after = state
-                .entries
-                .get(&key)
-                .map_or(0, |(_, existing)| existing.retained_bytes);
-            if state
+
+            let existing_after = state.entries.get(&key).map_or(0, |e| e.retained_bytes);
+            let fits_total = state
                 .resident_bytes
-                .saturating_sub(existing_bytes_after)
+                .saturating_sub(existing_after)
                 .saturating_add(state.in_flight_bytes)
                 .saturating_add(actual_bytes)
-                > cap
-            {
-                None
-            } else {
-                state.clock = state.clock.wrapping_add(1);
-                let stamp = state.clock;
-                let prev = state
-                    .entries
-                    .insert(key.clone(), (stamp, Arc::clone(&entry)));
-                state.lru.push_back((key, stamp));
-                state.resident_bytes = state.resident_bytes.saturating_add(actual_bytes);
-                if let Some((_, old)) = prev {
-                    state.resident_bytes = state.resident_bytes.saturating_sub(old.retained_bytes);
-                    evicted_batch.push(old);
+                <= self.budget_bytes;
+            #[cfg(test)]
+            let fits_kind = kind_override.is_none_or(|cap| {
+                state.kind_resident_bytes[kind_idx]
+                    .saturating_sub(existing_after)
+                    .saturating_add(state.kind_in_flight_bytes[kind_idx])
+                    .saturating_add(actual_bytes)
+                    <= cap
+            });
+            #[cfg(not(test))]
+            let fits_kind = true;
+
+            if fits_total && fits_kind {
+                if let Some(replaced) = state.insert_entry(key, unified_value.clone(), actual_bytes)
+                {
+                    self.stats[kind_idx]
+                        .evictions
+                        .fetch_add(1, Ordering::Relaxed);
+                    evicted_batch.push(replaced);
                 }
-                Some(Arc::clone(&entry))
+                true
+            } else {
+                false
             }
         };
-        if !evicted_batch.is_empty() {
-            self.stats
-                .evictions
-                .fetch_add(evicted_batch.len() as u64, Ordering::Relaxed);
-            drop(evicted_batch);
-        }
-        if let Some(cached) = admitted {
-            guard.settle_cached(Arc::clone(&cached));
-            CacheOutcome::Cached(cached)
+        drop(evicted_batch);
+
+        if admitted {
+            guard.settle_cached(unified_value);
+            CacheOutcome::Cached(entry)
         } else {
-            self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+            drop(unified_value);
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
             drop(guard);
-            // `entry` is uniquely owned here because it was never inserted into
-            // the shard map; unwrap it cleanly to return `Uncached(value)`.
             match Arc::try_unwrap(entry) {
-                Ok(charged) => CacheOutcome::Uncached(charged.value),
+                Ok(charged) => match Arc::try_unwrap(charged.core) {
+                    Ok(core) => CacheOutcome::Uncached(core.value),
+                    Err(core) => CacheOutcome::Cached(Arc::new(ChargedEntry {
+                        core,
+                        flat_dict_views: FlatDictVarBinViews::default(),
+                    })),
+                },
                 Err(shared) => CacheOutcome::Cached(shared),
             }
         }
@@ -1575,43 +2030,54 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
     /// Looks up `key` or coalesces concurrent misses onto a single leader with
     /// optional cancellation support, returning
     /// [`CacheAdmissionOutcome::Refused`] **before** invoking `build` when
-    /// namespace pre-allocation admission fails.
+    /// pre-allocation admission fails.
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    fn try_get_or_insert_cancellable<E>(
+    fn try_get_or_insert_cancellable<V: CacheEntryValue, E>(
         &self,
-        key: K,
+        key: V::Key,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<V, E>,
     ) -> Result<CacheAdmissionOutcome<V>, CacheAdmissionError<E>> {
-        let idx = self.shard_index(&key);
+        let unified_key = V::into_unified_key(key);
+        let kind = V::KIND;
+        let kind_idx = kind.index();
+
         let mut guard = loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CacheAdmissionError::Cancelled);
             }
+            // Fast path: shared read lock for warm hits.
+            if let Some(hit) = self.get_typed::<V>(key) {
+                return Ok(CacheAdmissionOutcome::Cached(hit));
+            }
             let wait_slot = {
-                let mut state = self.shards[idx]
-                    .lock()
+                let mut state = self
+                    .state
+                    .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some((_, existing)) = state.entries.get(&key) {
-                    let entry = Arc::clone(existing);
-                    state.touch(&key);
-                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(CacheAdmissionOutcome::Cached(entry));
+                if let Some(resident) = state.entries.get(&unified_key)
+                    && let Some(typed) = V::from_unified_value(resident.value.clone())
+                {
+                    if !resident.referenced.load(Ordering::Relaxed) {
+                        resident.referenced.store(true, Ordering::Relaxed);
+                    }
+                    self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(CacheAdmissionOutcome::Cached(typed));
                 }
-                if let Some(slot) = state.in_flight.get(&key) {
+                if let Some(slot) = state.in_flight.get(&unified_key) {
                     Some(Arc::clone(slot))
                 } else {
                     let slot = Arc::new(InFlightSlot::new());
-                    state.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    state.in_flight.insert(unified_key, Arc::clone(&slot));
                     break InFlightGuard {
-                        shard: &self.shards[idx],
-                        key: key.clone(),
+                        state: &self.state,
+                        key: unified_key,
                         slot,
                         reserved_in_flight_bytes: 0,
                         settled: false,
@@ -1619,18 +2085,20 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
                 }
             };
             if let Some(slot) = wait_slot {
-                self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+                self.stats[kind_idx]
+                    .coalesced
+                    .fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
-                if let Some(hook) = self.flight_pause() {
+                if let Some(hook) = self.flight_pause(kind) {
                     hook.record_waiter();
                 }
                 match slot.wait_sync(cancel) {
-                    SingleFlightWaitOutcome::Cached(entry) => {
-                        return Ok(CacheAdmissionOutcome::Cached(entry));
+                    SingleFlightWaitOutcome::Cached(val) => {
+                        if let Some(typed) = V::from_unified_value(val) {
+                            return Ok(CacheAdmissionOutcome::Cached(typed));
+                        }
                     }
-                    SingleFlightWaitOutcome::Aborted => {
-                        // Leader aborted or fell back uncached: loop to re-check or lead.
-                    }
+                    SingleFlightWaitOutcome::Aborted => {}
                     SingleFlightWaitOutcome::Cancelled => {
                         return Err(CacheAdmissionError::Cancelled);
                     }
@@ -1638,43 +2106,41 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
             }
         };
 
-        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
         let charge = estimated_bytes.max(1);
         let ReserveOutcome::Admitted(reservation) =
-            self.try_reserve_before_alloc(idx, charge, &mut guard)
+            self.try_reserve_before_alloc(kind, charge, &mut guard)
         else {
-            self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
             drop(guard);
             return Ok(CacheAdmissionOutcome::Refused);
         };
 
         #[cfg(test)]
-        if let Some(hook) = self.flight_pause() {
+        if let Some(hook) = self.flight_pause(kind) {
             hook.pause_leader_sync();
         }
         let value = build().map_err(CacheAdmissionError::Build)?;
-        match self.commit_entry(idx, key, charge, reservation, value, guard) {
+        match self.commit_entry(unified_key, charge, reservation, value, guard) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
         }
     }
 
     /// Looks up `key` or coalesces concurrent misses onto a single leader with
-    /// optional cancellation support.
-    ///
-    /// `estimated_bytes` is reserved against both `in_flight_bytes` and the
-    /// shared `MemoryPool` **before** `build` is invoked, then reconciled
-    /// against `value.retained_bytes()` on insert. On pre-allocation refusal,
-    /// invokes `build` directly and returns [`CacheOutcome::Uncached`].
+    /// optional cancellation support, falling back to `build` uncached on
+    /// pre-allocation refusal.
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    fn get_or_try_insert_cancellable<E>(
+    fn get_or_try_insert_cancellable<V: CacheEntryValue, E>(
         &self,
-        key: K,
+        key: V::Key,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<V, E>,
@@ -1698,19 +2164,17 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
         }
     }
 
-    /// Async counterpart to [`Self::try_get_or_insert_cancellable`] that uses
-    /// [`tokio::sync::Notify`] + `tokio::select!` so waiters never block a
-    /// worker thread and returns [`CacheAdmissionOutcome::Refused`] **before**
-    /// invoking `build` when namespace admission is denied.
+    /// Async counterpart to [`Self::try_get_or_insert_cancellable`] using
+    /// [`tokio::sync::Notify`] + `tokio::select!`.
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    async fn try_get_or_insert_async<E, Fut>(
+    async fn try_get_or_insert_async<V: CacheEntryValue, E, Fut>(
         &self,
-        key: K,
+        key: V::Key,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Fut,
@@ -1718,29 +2182,39 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
     where
         Fut: Future<Output = Result<V, E>>,
     {
-        let idx = self.shard_index(&key);
+        let unified_key = V::into_unified_key(key);
+        let kind = V::KIND;
+        let kind_idx = kind.index();
+
         let mut guard = loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CacheAdmissionError::Cancelled);
             }
+            if let Some(hit) = self.get_typed::<V>(key) {
+                return Ok(CacheAdmissionOutcome::Cached(hit));
+            }
             let wait_slot = {
-                let mut state = self.shards[idx]
-                    .lock()
+                let mut state = self
+                    .state
+                    .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some((_, existing)) = state.entries.get(&key) {
-                    let entry = Arc::clone(existing);
-                    state.touch(&key);
-                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(CacheAdmissionOutcome::Cached(entry));
+                if let Some(resident) = state.entries.get(&unified_key)
+                    && let Some(typed) = V::from_unified_value(resident.value.clone())
+                {
+                    if !resident.referenced.load(Ordering::Relaxed) {
+                        resident.referenced.store(true, Ordering::Relaxed);
+                    }
+                    self.stats[kind_idx].hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok(CacheAdmissionOutcome::Cached(typed));
                 }
-                if let Some(slot) = state.in_flight.get(&key) {
+                if let Some(slot) = state.in_flight.get(&unified_key) {
                     Some(Arc::clone(slot))
                 } else {
                     let slot = Arc::new(InFlightSlot::new());
-                    state.in_flight.insert(key.clone(), Arc::clone(&slot));
+                    state.in_flight.insert(unified_key, Arc::clone(&slot));
                     break InFlightGuard {
-                        shard: &self.shards[idx],
-                        key: key.clone(),
+                        state: &self.state,
+                        key: unified_key,
                         slot,
                         reserved_in_flight_bytes: 0,
                         settled: false,
@@ -1748,14 +2222,18 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
                 }
             };
             if let Some(slot) = wait_slot {
-                self.stats.coalesced.fetch_add(1, Ordering::Relaxed);
+                self.stats[kind_idx]
+                    .coalesced
+                    .fetch_add(1, Ordering::Relaxed);
                 #[cfg(test)]
-                if let Some(hook) = self.flight_pause() {
+                if let Some(hook) = self.flight_pause(kind) {
                     hook.record_waiter();
                 }
                 match slot.wait_async(cancel).await {
-                    SingleFlightWaitOutcome::Cached(entry) => {
-                        return Ok(CacheAdmissionOutcome::Cached(entry));
+                    SingleFlightWaitOutcome::Cached(val) => {
+                        if let Some(typed) = V::from_unified_value(val) {
+                            return Ok(CacheAdmissionOutcome::Cached(typed));
+                        }
                     }
                     SingleFlightWaitOutcome::Aborted => {}
                     SingleFlightWaitOutcome::Cancelled => {
@@ -1765,39 +2243,39 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
             }
         };
 
-        self.stats.misses.fetch_add(1, Ordering::Relaxed);
+        self.stats[kind_idx].misses.fetch_add(1, Ordering::Relaxed);
         let charge = estimated_bytes.max(1);
         let ReserveOutcome::Admitted(reservation) =
-            self.try_reserve_before_alloc(idx, charge, &mut guard)
+            self.try_reserve_before_alloc(kind, charge, &mut guard)
         else {
-            self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+            self.stats[kind_idx]
+                .refusals
+                .fetch_add(1, Ordering::Relaxed);
             drop(guard);
             return Ok(CacheAdmissionOutcome::Refused);
         };
 
         #[cfg(test)]
-        if let Some(hook) = self.flight_pause() {
+        if let Some(hook) = self.flight_pause(kind) {
             hook.pause_leader_async().await;
         }
         let value = build().await.map_err(CacheAdmissionError::Build)?;
-        match self.commit_entry(idx, key, charge, reservation, value, guard) {
+        match self.commit_entry(unified_key, charge, reservation, value, guard) {
             CacheOutcome::Cached(entry) => Ok(CacheAdmissionOutcome::Cached(entry)),
             CacheOutcome::Uncached(val) => Ok(CacheAdmissionOutcome::Uncached(val)),
         }
     }
 
-    /// Async counterpart to [`Self::get_or_try_insert_cancellable`] that uses
-    /// [`tokio::sync::Notify`] + `tokio::select!` so waiters never block a
-    /// worker thread and wake immediately on cancellation or leader completion.
+    /// Async counterpart to [`Self::get_or_try_insert_cancellable`].
     ///
     /// # Errors
     ///
     /// Returns [`CacheAdmissionError::Cancelled`] if `cancel` fires while
     /// waiting on a leader or before running `build`, or
     /// [`CacheAdmissionError::Build`] if `build` fails.
-    async fn get_or_try_insert_async<E, Fut>(
+    async fn get_or_try_insert_async<V: CacheEntryValue, E, Fut>(
         &self,
-        key: K,
+        key: V::Key,
         estimated_bytes: usize,
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Fut,
@@ -1832,9 +2310,9 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
     /// # Errors
     ///
     /// Propagates any error returned by `build`.
-    fn get_or_try_insert<E>(
+    fn get_or_try_insert<V: CacheEntryValue, E>(
         &self,
-        key: K,
+        key: V::Key,
         estimated_bytes: usize,
         build: impl FnOnce() -> Result<V, E>,
     ) -> Result<CacheOutcome<V>, E> {
@@ -1847,146 +2325,13 @@ impl<K: Eq + Hash + Clone, V: RetainedBytes, const SHARDS: usize> ShardedLru<K, 
         }
     }
 
-    /// Returns `(total_resident_bytes, total_in_flight_bytes)` across all 32
-    /// shards for test assertions.
-    #[cfg(test)]
-    fn accounted_bytes(&self) -> (usize, usize) {
-        let mut resident = 0_usize;
-        let mut in_flight = 0_usize;
-        for shard in &self.shards {
-            let state = shard
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            resident = resident.saturating_add(state.resident_bytes);
-            in_flight = in_flight.saturating_add(state.in_flight_bytes);
-        }
-        (resident, in_flight)
-    }
-
-    /// Drops every resident entry across all 32 shards.
-    fn clear(&self) {
-        for shard in &self.shards {
-            let drained: Vec<Arc<ChargedEntry<V>>> = {
-                let mut state = shard
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.lru.clear();
-                state.resident_bytes = 0;
-                state.entries.drain().map(|(_, (_, entry))| entry).collect()
-            };
-            drop(drained);
-        }
-    }
-
-    /// Returns a snapshot of this namespace's telemetry counters.
-    #[must_use]
-    fn stats(&self) -> CacheStatsSnapshot {
-        self.stats.snapshot()
-    }
-}
-
-/// Budget split across the five namespaces of [`ImmutableFileCache`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImmutableFileCacheBudgets {
-    /// Budget for Layer-1 post-Zstd-unwrap segments.
-    pub unwrapped_segments_bytes: usize,
-    /// Budget for prepared file/granule statistics indexes.
-    pub prepared_indexes_bytes: usize,
-    /// Budget for contiguous `FlatDict` caches.
-    pub flat_dicts_bytes: usize,
-    /// Budget for `dict_filter_cache` bitsets and transform tables.
-    pub dict_filters_bytes: usize,
-    /// Budget for `condition_cache` per-file granule match entries.
-    pub conditions_bytes: usize,
-}
-
-impl ImmutableFileCacheBudgets {
-    /// Derives default namespace ceilings from one total immutable-file cache
-    /// budget (`~60%` unwrapped segments, `~22%` flat dicts, `~8%` prepared
-    /// indexes, `~5%` dict filters, `~5%` condition masks).
-    #[must_use]
-    pub const fn from_total(total_bytes: usize) -> Self {
-        let unwrapped_segments_bytes = total_bytes.saturating_mul(60) / 100;
-        let flat_dicts_bytes = total_bytes.saturating_mul(22) / 100;
-        let prepared_indexes_bytes = total_bytes.saturating_mul(8) / 100;
-        let dict_filters_bytes = total_bytes.saturating_mul(5) / 100;
-        let conditions_bytes = total_bytes.saturating_sub(
-            unwrapped_segments_bytes
-                .saturating_add(flat_dicts_bytes)
-                .saturating_add(prepared_indexes_bytes)
-                .saturating_add(dict_filters_bytes),
-        );
-        Self {
-            unwrapped_segments_bytes,
-            prepared_indexes_bytes,
-            flat_dicts_bytes,
-            dict_filters_bytes,
-            conditions_bytes,
-        }
-    }
-}
-
-/// Unified tenant-isolated, `MemoryPool`-bounded cache owner for immutable
-/// warehouse files.
-///
-/// Owns five LRU namespaces under one [`OracleMetadataResources`] issuer
-/// (32 shards for hot per-segment/per-dictionary namespaces, 1 shard for
-/// whole-file `prepared_indexes`):
-/// 1. Layer-1 unwrapped Vortex segments ([`UnwrappedSegment`])
-/// 2. Prepared footer & `8,192`-row granule stats ([`PreparedFileIndex`])
-/// 3. Contiguous flat string dictionaries ([`FlatDict`])
-/// 4. Infallible dictionary predicate bitsets/transforms ([`DictEvalEntry`])
-/// 5. Per-file granule condition masks ([`ConditionEntry`])
-#[derive(Debug)]
-pub struct ImmutableFileCache {
-    unwrapped_segments: ShardedLru<UnwrappedSegmentKey, UnwrappedSegment>,
-    /// Layer-2 prepared footer and `8,192`-row granule index cache.
-    prepared_indexes: ShardedLru<PreparedIndexKey, PreparedFileIndex, PREPARED_INDEX_SHARD_COUNT>,
-    flat_dicts: ShardedLru<FlatDictKey, FlatDict>,
-    dict_filters: ShardedLru<DictFilterKey, DictEvalEntry>,
-    conditions: ShardedLru<ConditionKey, ConditionEntry>,
-    /// Atomic counters tracking hot-path dictionary build, fallback, and prefix-scan activity.
-    dict_hot_path_stats: DictHotPathStats,
-}
-
-impl ImmutableFileCache {
-    /// Builds an [`ImmutableFileCache`] with explicit per-namespace ceilings
-    /// and an optional shared [`OracleMetadataResources`] pool issuer.
-    #[must_use]
-    pub fn with_budgets(
-        budgets: ImmutableFileCacheBudgets,
-        resources: Option<OracleMetadataResources>,
-    ) -> Self {
-        Self {
-            unwrapped_segments: ShardedLru::new(
-                budgets.unwrapped_segments_bytes,
-                resources.clone(),
-            ),
-            prepared_indexes: ShardedLru::new(budgets.prepared_indexes_bytes, resources.clone()),
-            flat_dicts: ShardedLru::new(budgets.flat_dicts_bytes, resources.clone()),
-            dict_filters: ShardedLru::new(budgets.dict_filters_bytes, resources.clone()),
-            conditions: ShardedLru::new(budgets.conditions_bytes, resources),
-            dict_hot_path_stats: DictHotPathStats::default(),
-        }
-    }
-
-    /// Builds an [`ImmutableFileCache`] splitting `total_bytes` across all
-    /// five namespaces.
-    #[must_use]
-    pub fn new(total_bytes: usize, resources: Option<OracleMetadataResources>) -> Self {
-        Self::with_budgets(
-            ImmutableFileCacheBudgets::from_total(total_bytes),
-            resources,
-        )
-    }
-
     /// Looks up a Layer-1 unwrapped segment if resident.
     #[must_use]
     pub fn get_unwrapped_segment(
         &self,
         key: &UnwrappedSegmentKey,
     ) -> Option<Arc<ChargedEntry<UnwrappedSegment>>> {
-        self.unwrapped_segments.get(key)
+        self.get_typed::<UnwrappedSegment>(*key)
     }
 
     /// Looks up or admits a Layer-1 unwrapped segment, reserving
@@ -2002,8 +2347,7 @@ impl ImmutableFileCache {
         estimated_bytes: usize,
         build: impl FnOnce() -> Result<UnwrappedSegment, E>,
     ) -> Result<CacheOutcome<UnwrappedSegment>, E> {
-        self.unwrapped_segments
-            .get_or_try_insert(key, estimated_bytes, build)
+        self.get_or_try_insert(key, estimated_bytes, build)
     }
 
     /// Cancellation-aware synchronous lookup/admission for a Layer-1 unwrapped
@@ -2020,17 +2364,12 @@ impl ImmutableFileCache {
         cancel: &CancellationToken,
         build: impl FnOnce() -> Result<UnwrappedSegment, E>,
     ) -> Result<CacheOutcome<UnwrappedSegment>, CacheAdmissionError<E>> {
-        self.unwrapped_segments.get_or_try_insert_cancellable(
-            key,
-            estimated_bytes,
-            Some(cancel),
-            build,
-        )
+        self.get_or_try_insert_cancellable(key, estimated_bytes, Some(cancel), build)
     }
 
     /// Cancellation-aware synchronous lookup/admission for a Layer-1 unwrapped
     /// segment that returns [`CacheAdmissionOutcome::Refused`] **before**
-    /// invoking `build` when namespace pre-allocation admission is denied.
+    /// invoking `build` when cache pre-allocation admission is denied.
     ///
     /// # Errors
     ///
@@ -2043,17 +2382,12 @@ impl ImmutableFileCache {
         cancel: &CancellationToken,
         build: impl FnOnce() -> Result<UnwrappedSegment, E>,
     ) -> Result<CacheAdmissionOutcome<UnwrappedSegment>, CacheAdmissionError<E>> {
-        self.unwrapped_segments.try_get_or_insert_cancellable(
-            key,
-            estimated_bytes,
-            Some(cancel),
-            build,
-        )
+        self.try_get_or_insert_cancellable(key, estimated_bytes, Some(cancel), build)
     }
 
     /// Cancellation-aware async lookup/admission for a Layer-1 unwrapped
     /// segment that returns [`CacheAdmissionOutcome::Refused`] **before**
-    /// invoking `build` when namespace pre-allocation admission is denied.
+    /// invoking `build` when cache pre-allocation admission is denied.
     ///
     /// # Errors
     ///
@@ -2069,8 +2403,7 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<UnwrappedSegment, E>>,
     {
-        self.unwrapped_segments
-            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
+        self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
@@ -2091,8 +2424,7 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<UnwrappedSegment, E>>,
     {
-        self.unwrapped_segments
-            .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
@@ -2102,7 +2434,7 @@ impl ImmutableFileCache {
         &self,
         key: &PreparedIndexKey,
     ) -> Option<Arc<ChargedEntry<PreparedFileIndex>>> {
-        self.prepared_indexes.get(key)
+        self.get_typed::<PreparedFileIndex>(*key)
     }
 
     /// Looks up or admits a prepared file/granule stats index.
@@ -2116,8 +2448,7 @@ impl ImmutableFileCache {
         estimated_bytes: usize,
         build: impl FnOnce() -> Result<PreparedFileIndex, E>,
     ) -> Result<CacheOutcome<PreparedFileIndex>, E> {
-        self.prepared_indexes
-            .get_or_try_insert(key, estimated_bytes, build)
+        self.get_or_try_insert(key, estimated_bytes, build)
     }
 
     /// Looks up or admits a prepared file/granule stats index, cancelling a
@@ -2133,8 +2464,7 @@ impl ImmutableFileCache {
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<PreparedFileIndex, E>,
     ) -> Result<CacheOutcome<PreparedFileIndex>, CacheAdmissionError<E>> {
-        self.prepared_indexes
-            .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
+        self.get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
     }
 
     /// Async single-flight lookup or admission for a prepared file/granule
@@ -2155,18 +2485,16 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<PreparedFileIndex, E>>,
     {
-        self.prepared_indexes
-            .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
     /// Cancellation-aware async lookup/admission for a prepared file/granule
     /// stats index that returns [`CacheAdmissionOutcome::Refused`] **before**
-    /// invoking `build` when namespace pre-allocation admission is denied.
+    /// invoking `build` when pre-allocation admission is denied.
     ///
     /// Callers that discard uncached prepared indexes must use this method so
-    /// namespace refusal never triggers wasted metadata segment reads or CPU
-    /// work.
+    /// refusal never triggers wasted metadata segment reads or CPU work.
     ///
     /// # Errors
     ///
@@ -2182,15 +2510,14 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<PreparedFileIndex, E>>,
     {
-        self.prepared_indexes
-            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
+        self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
     /// Looks up a contiguous [`FlatDict`] if resident.
     #[must_use]
     pub fn get_flat_dict(&self, key: &FlatDictKey) -> Option<Arc<ChargedEntry<FlatDict>>> {
-        self.flat_dicts.get(key)
+        self.get_typed::<FlatDict>(*key)
     }
 
     /// Looks up or admits a contiguous [`FlatDict`].
@@ -2204,8 +2531,7 @@ impl ImmutableFileCache {
         estimated_bytes: usize,
         build: impl FnOnce() -> Result<FlatDict, E>,
     ) -> Result<CacheOutcome<FlatDict>, E> {
-        self.flat_dicts
-            .get_or_try_insert(key, estimated_bytes, build)
+        self.get_or_try_insert(key, estimated_bytes, build)
     }
 
     /// Looks up or admits a contiguous [`FlatDict`], cancelling a waiting
@@ -2221,13 +2547,12 @@ impl ImmutableFileCache {
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<FlatDict, E>,
     ) -> Result<CacheOutcome<FlatDict>, CacheAdmissionError<E>> {
-        self.flat_dicts
-            .get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
+        self.get_or_try_insert_cancellable(key, estimated_bytes, cancel, build)
     }
 
     /// Cancellation-aware synchronous lookup/admission for a contiguous
     /// [`FlatDict`] that returns [`CacheAdmissionOutcome::Refused`] **before**
-    /// invoking `build` when namespace pre-allocation admission is denied.
+    /// invoking `build` when pre-allocation admission is denied.
     ///
     /// # Errors
     ///
@@ -2240,13 +2565,12 @@ impl ImmutableFileCache {
         cancel: Option<&CancellationToken>,
         build: impl FnOnce() -> Result<FlatDict, E>,
     ) -> Result<CacheAdmissionOutcome<FlatDict>, CacheAdmissionError<E>> {
-        self.flat_dicts
-            .try_get_or_insert_cancellable(key, estimated_bytes, cancel, build)
+        self.try_get_or_insert_cancellable(key, estimated_bytes, cancel, build)
     }
 
     /// Cancellation-aware async lookup/admission for a contiguous [`FlatDict`]
     /// that returns [`CacheAdmissionOutcome::Refused`] **before** invoking
-    /// `build` when namespace pre-allocation admission is denied.
+    /// `build` when pre-allocation admission is denied.
     ///
     /// # Errors
     ///
@@ -2262,8 +2586,7 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<FlatDict, E>>,
     {
-        self.flat_dicts
-            .try_get_or_insert_async(key, estimated_bytes, cancel, build)
+        self.try_get_or_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
@@ -2285,15 +2608,14 @@ impl ImmutableFileCache {
     where
         Fut: Future<Output = Result<FlatDict, E>>,
     {
-        self.flat_dicts
-            .get_or_try_insert_async(key, estimated_bytes, cancel, build)
+        self.get_or_try_insert_async(key, estimated_bytes, cancel, build)
             .await
     }
 
     /// Looks up a cached dictionary filter/transform entry if resident.
     #[must_use]
     pub fn get_dict_filter(&self, key: &DictFilterKey) -> Option<Arc<ChargedEntry<DictEvalEntry>>> {
-        self.dict_filters.get(key)
+        self.get_typed::<DictEvalEntry>(*key)
     }
 
     /// Looks up or admits a dictionary filter/transform entry.
@@ -2315,15 +2637,14 @@ impl ImmutableFileCache {
         if fallibility == ExprFallibility::Fallible {
             return Ok(None);
         }
-        self.dict_filters
-            .get_or_try_insert(key, estimated_bytes, build)
+        self.get_or_try_insert(key, estimated_bytes, build)
             .map(Some)
     }
 
     /// Looks up a cached per-file condition entry if resident.
     #[must_use]
     pub fn get_condition(&self, key: &ConditionKey) -> Option<Arc<ChargedEntry<ConditionEntry>>> {
-        self.conditions.get(key)
+        self.get_typed::<ConditionEntry>(*key)
     }
 
     /// Looks up or admits a per-file condition entry (including all-zero
@@ -2338,20 +2659,13 @@ impl ImmutableFileCache {
         estimated_bytes: usize,
         build: impl FnOnce() -> Result<ConditionEntry, E>,
     ) -> Result<CacheOutcome<ConditionEntry>, E> {
-        self.conditions
-            .get_or_try_insert(key, estimated_bytes, build)
+        self.get_or_try_insert(key, estimated_bytes, build)
     }
 
     /// Returns telemetry snapshots for `(segments, indexes, flat_dicts, dict_filters, conditions)`.
     #[must_use]
-    pub fn stats(&self) -> [CacheStatsSnapshot; 5] {
-        [
-            self.unwrapped_segments.stats(),
-            self.prepared_indexes.stats(),
-            self.flat_dicts.stats(),
-            self.dict_filters.stats(),
-            self.conditions.stats(),
-        ]
+    pub fn stats(&self) -> [CacheStatsSnapshot; CACHE_KIND_COUNT] {
+        std::array::from_fn(|idx| self.stats[idx].snapshot())
     }
 
     /// Records one [`FlatDict`] construction (front-coded or `VarBinView`).
@@ -2385,7 +2699,7 @@ impl ImmutableFileCache {
                 .dict_hot_path_stats
                 .flat_dict_builds
                 .load(Ordering::Relaxed),
-            flat_dict_hits: self.flat_dicts.stats().hits,
+            flat_dict_hits: self.stats[CacheKind::FlatDict.index()].snapshot().hits,
             legacy_dict_fallbacks: self
                 .dict_hot_path_stats
                 .legacy_dict_fallbacks
@@ -2397,65 +2711,116 @@ impl ImmutableFileCache {
         }
     }
 
-    /// Drops every cached entry across all five namespaces.
+    /// Drops every cached entry across all entry classes.
     pub fn clear(&self) {
-        self.unwrapped_segments.clear();
-        self.prepared_indexes.clear();
-        self.flat_dicts.clear();
-        self.dict_filters.clear();
-        self.conditions.clear();
+        let drained: Vec<UnifiedCacheValue> = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.ring.clear();
+            state.clock_hand = 0;
+            state.resident_bytes = 0;
+            state.kind_resident_bytes = [0; CACHE_KIND_COUNT];
+            state
+                .entries
+                .drain()
+                .map(|(_, resident)| resident.value)
+                .collect()
+        };
+        drop(drained);
     }
 
-    /// Installs a test-only [`TestFlightPause`] hook on `unwrapped_segments`.
+    /// Installs a test-only [`TestFlightPause`] hook for `UnwrappedSegment`.
     #[cfg(test)]
     pub(crate) fn set_unwrapped_segment_pause(&self, hook: Option<Arc<TestFlightPause>>) {
-        self.unwrapped_segments.set_flight_pause(hook);
+        *self.flight_pause[CacheKind::UnwrappedSegment.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
-    /// Installs a test-only [`TestFlightPause`] hook on `prepared_indexes`.
+    /// Installs a test-only [`TestFlightPause`] hook for `PreparedFileIndex`.
     #[cfg(test)]
     pub(crate) fn set_prepared_index_pause(&self, hook: Option<Arc<TestFlightPause>>) {
-        self.prepared_indexes.set_flight_pause(hook);
+        *self.flight_pause[CacheKind::PreparedIndex.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
-    /// Installs a test-only [`TestFlightPause`] hook on `flat_dicts`.
+    /// Installs a test-only [`TestFlightPause`] hook for `FlatDict`.
     #[cfg(test)]
     pub(crate) fn set_flat_dict_pause(&self, hook: Option<Arc<TestFlightPause>>) {
-        self.flat_dicts.set_flight_pause(hook);
+        *self.flight_pause[CacheKind::FlatDict.index()]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
-    /// Returns `(resident_bytes, in_flight_bytes)` accounted in
-    /// `unwrapped_segments` for test assertions.
+    /// Returns `(total_resident_bytes, total_in_flight_bytes)` across all
+    /// entry classes for test assertions.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn accounted_bytes(&self) -> (usize, usize) {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (state.resident_bytes, state.in_flight_bytes)
+    }
+
+    /// Returns `(resident_bytes, in_flight_bytes)` accounted for
+    /// `UnwrappedSegment` entries for test assertions.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn unwrapped_segments_accounted_bytes(&self) -> (usize, usize) {
-        self.unwrapped_segments.accounted_bytes()
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = CacheKind::UnwrappedSegment.index();
+        (
+            state.kind_resident_bytes[idx],
+            state.kind_in_flight_bytes[idx],
+        )
     }
 
-    /// Returns `(resident_bytes, in_flight_bytes)` accounted in `flat_dicts` for
-    /// test assertions.
+    /// Returns `(resident_bytes, in_flight_bytes)` accounted for `FlatDict`
+    /// entries for test assertions.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn flat_dicts_accounted_bytes(&self) -> (usize, usize) {
-        self.flat_dicts.accounted_bytes()
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = CacheKind::FlatDict.index();
+        (
+            state.kind_resident_bytes[idx],
+            state.kind_in_flight_bytes[idx],
+        )
     }
 
-    /// Overrides the `unwrapped_segments` per-shard capacity ceiling for tests.
+    /// Overrides the `UnwrappedSegment` admission ceiling for targeted refusal
+    /// tests (`None` restores the unified ceiling).
     #[cfg(test)]
     pub(crate) fn set_unwrapped_segments_cap_for_test(&self, cap: Option<usize>) {
-        self.unwrapped_segments.set_shard_cap_bytes_for_test(cap);
+        self.kind_cap_override_bytes[CacheKind::UnwrappedSegment.index()]
+            .store(cap.unwrap_or(usize::MAX), Ordering::Release);
     }
 
-    /// Overrides the `prepared_indexes` per-shard capacity ceiling for tests.
+    /// Overrides the `PreparedFileIndex` admission ceiling for targeted refusal
+    /// tests (`None` restores the unified ceiling).
     #[cfg(test)]
     pub(crate) fn set_prepared_indexes_cap_for_test(&self, cap: Option<usize>) {
-        self.prepared_indexes.set_shard_cap_bytes_for_test(cap);
+        self.kind_cap_override_bytes[CacheKind::PreparedIndex.index()]
+            .store(cap.unwrap_or(usize::MAX), Ordering::Release);
     }
 
-    /// Overrides the `flat_dicts` per-shard capacity ceiling for tests.
+    /// Overrides the `FlatDict` admission ceiling for targeted refusal tests
+    /// (`None` restores the unified ceiling).
     #[cfg(test)]
     pub(crate) fn set_flat_dicts_cap_for_test(&self, cap: Option<usize>) {
-        self.flat_dicts.set_shard_cap_bytes_for_test(cap);
+        self.kind_cap_override_bytes[CacheKind::FlatDict.index()]
+            .store(cap.unwrap_or(usize::MAX), Ordering::Release);
     }
 }
 
@@ -2469,25 +2834,27 @@ mod tests {
     use wyrd_spec::DataTenantId;
 
     use super::{
-        CacheOutcome, ConditionEntry, ConditionKey, DictEvalEntry, DictFilterKey, ExprFallibility,
-        FlatDict, FlatDictKey, GranuleMatch, GranuleStats, ImmutableFileCache,
-        ImmutableFileCacheBudgets, ObjectIdentity, PreparedColumnStats, PreparedFileIndex,
+        CacheAdmissionOutcome, CacheOutcome, ConditionEntry, ConditionKey, DictEvalEntry,
+        DictFilterKey, ExprFallibility, FlatDict, FlatDictKey, GranuleMatch, GranuleStats,
+        ImmutableFileCache, ObjectIdentity, PreparedColumnStats, PreparedFileIndex,
         PreparedIndexKey, StatScalar, UnwrappedSegment, UnwrappedSegmentKey,
+        VARBIN_ARRAY_BUILD_COUNT,
     };
 
-    fn tenant(_n: u128) -> DataTenantId {
+    /// Creates a fresh synthetic tenant identifier for unit tests.
+    fn tenant() -> DataTenantId {
         DataTenantId::new(Uuid::now_v7()).expect("valid tenant id")
     }
 
     /// Verifies that two tenants with identical object identities, segment ids,
     /// column ids, expression hashes, and predicate hashes never share or see
-    /// one another's cached entries across all five namespaces.
+    /// one another's cached entries across all five entry classes.
     #[test]
-    fn two_tenant_cache_isolation_across_all_five_namespaces() {
+    fn two_tenant_cache_isolation_across_all_five_entry_classes() {
         let oracle = crate::resources::OracleResources::for_test();
         let cache = ImmutableFileCache::new(8 << 20, Some(oracle.metadata()));
-        let tenant_a = tenant(0xA001);
-        let tenant_b = tenant(0xB002);
+        let tenant_a = tenant();
+        let tenant_b = tenant();
         let obj = ObjectIdentity::from_path("warehouse/hits/part-000.vortex", Some("v1"));
         let expr_hash = *blake3::hash(b"like:%google%").as_bytes();
 
@@ -2669,7 +3036,7 @@ mod tests {
     }
 
     /// Verifies reserve-before-allocate OOM refusal falls back cleanly to
-    /// uncached execution, borrower-held reservations stay charged across LRU
+    /// uncached execution, borrower-held reservations stay charged across
     /// eviction, and pool reserved bytes return strictly to idle (`0` delta)
     /// once cleared and all borrowers drop.
     #[test]
@@ -2683,21 +3050,11 @@ mod tests {
         };
         let idle = used();
 
-        // Give unwrapped segments a tight budget (`32 * 1024 = 32 KiB`, i.e., `1 KiB` per shard).
-        let cache = ImmutableFileCache::with_budgets(
-            ImmutableFileCacheBudgets {
-                unwrapped_segments_bytes: 32 * 1024,
-                prepared_indexes_bytes: 32 * 1024,
-                flat_dicts_bytes: 32 * 1024,
-                dict_filters_bytes: 32 * 1024,
-                conditions_bytes: 32 * 1024,
-            },
-            Some(oracle.metadata()),
-        );
-        let t = tenant(0xC003);
+        let cache = ImmutableFileCache::new(1_024, Some(oracle.metadata()));
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/oom/part-000.vortex", None);
 
-        // 1. Entry larger than per-shard ceiling is refused and falls back uncached
+        // 1. Entry larger than unified budget is refused and falls back uncached
         //    without leaking any pool reservation.
         let oversized = cache
             .get_or_insert_unwrapped_segment(
@@ -2811,7 +3168,7 @@ mod tests {
     fn concurrent_single_flight_coalesces_misses_and_recovers_on_error() {
         let oracle = crate::resources::OracleResources::for_test();
         let cache = Arc::new(ImmutableFileCache::new(8 << 20, Some(oracle.metadata())));
-        let t = tenant(0xD004);
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/sf/part-000.vortex", None);
         let key = UnwrappedSegmentKey {
             tenant_id: t,
@@ -2890,7 +3247,7 @@ mod tests {
     #[test]
     fn dict_filter_rejects_fallible_and_condition_cache_tracks_bloom_misses() {
         let cache = ImmutableFileCache::new(4 << 20, None);
-        let t = tenant(0xE005);
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/cond/part-000.vortex", None);
         let expr_hash = *blake3::hash(b"cast_int_div").as_bytes();
         let mut called = false;
@@ -2932,53 +3289,28 @@ mod tests {
         assert!(cache.get_condition(&bloom_key).is_some());
     }
 
-    /// Proves that concurrent distinct keys landing on the same shard cannot
-    /// exceed the shard/namespace ceiling because `in_flight_bytes +
-    /// resident_bytes` is reserved atomically before starting each build and
-    /// decremented via RAII on completion or failure.
+    /// Proves that concurrent distinct keys cannot exceed the unified cache
+    /// ceiling because `in_flight_bytes + resident_bytes` is reserved
+    /// atomically before starting each build and decremented via RAII on
+    /// completion or failure.
     #[test]
-    fn concurrent_distinct_keys_never_exceed_namespace_ceiling() {
+    fn concurrent_distinct_keys_never_exceed_unified_ceiling() {
         let oracle = crate::resources::OracleResources::for_test();
-        // 32 shards * 1024 B = 32 KiB namespace ceiling (`1024 B` per shard).
-        let shard_cap = 1_024_usize;
-        let namespace_cap = shard_cap * super::SHARD_COUNT;
-        let cache = Arc::new(ImmutableFileCache::with_budgets(
-            ImmutableFileCacheBudgets {
-                unwrapped_segments_bytes: namespace_cap,
-                prepared_indexes_bytes: namespace_cap,
-                flat_dicts_bytes: namespace_cap,
-                dict_filters_bytes: namespace_cap,
-                conditions_bytes: namespace_cap,
-            },
-            Some(oracle.metadata()),
-        ));
-        let t = tenant(0xF006);
+        let budget_cap = 1_024_usize;
+        let cache = Arc::new(ImmutableFileCache::new(budget_cap, Some(oracle.metadata())));
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/inflight/part-000.vortex", None);
 
-        // Find 6 distinct keys that hash to the exact same shard.
-        let target_shard = cache.unwrapped_segments.shard_index(&UnwrappedSegmentKey {
-            tenant_id: t,
-            object: obj,
-            segment_id: 0,
-        });
-        let mut keys = Vec::new();
-        for seg in 0_u32..10_000 {
-            let key = UnwrappedSegmentKey {
+        let keys: Vec<UnwrappedSegmentKey> = (0_u32..6)
+            .map(|seg| UnwrappedSegmentKey {
                 tenant_id: t,
                 object: obj,
                 segment_id: seg,
-            };
-            if cache.unwrapped_segments.shard_index(&key) == target_shard {
-                keys.push(key);
-                if keys.len() == 6 {
-                    break;
-                }
-            }
-        }
-        assert_eq!(keys.len(), 6, "must find 6 keys sharing one shard");
+            })
+            .collect();
 
-        // Each key estimates 600 B (> half of 1024 B shard cap), so at most 1
-        // concurrent leader can be admitted into the shard at a time.
+        // Each key estimates 600 B (> half of 1024 B budget), so at most 1
+        // concurrent leader can be admitted into the cache at a time.
         let barrier = Arc::new(Barrier::new(keys.len()));
         let max_observed = Arc::new(AtomicUsize::new(0));
         let mut handles = Vec::with_capacity(keys.len());
@@ -2990,7 +3322,7 @@ mod tests {
                 barrier.wait();
                 let outcome = cache
                     .get_or_insert_unwrapped_segment(key, 600, || -> Result<_, ()> {
-                        let (resident, in_flight) = cache.unwrapped_segments.accounted_bytes();
+                        let (resident, in_flight) = cache.accounted_bytes();
                         max_observed.fetch_max(resident + in_flight, Ordering::SeqCst);
                         thread::sleep(std::time::Duration::from_millis(15));
                         Ok(UnwrappedSegment {
@@ -3014,21 +3346,21 @@ mod tests {
         assert!(cached_count >= 1, "at least one leader must be admitted");
         assert!(
             uncached_count >= 1,
-            "concurrent distinct keys exceeding shard cap must fall back uncached"
+            "concurrent distinct keys exceeding budget must fall back uncached"
         );
         assert!(
-            max_observed.load(Ordering::SeqCst) <= shard_cap,
-            "in_flight + resident ({}) must never exceed shard ceiling ({shard_cap})",
+            max_observed.load(Ordering::SeqCst) <= budget_cap,
+            "in_flight + resident ({}) must never exceed unified ceiling ({budget_cap})",
             max_observed.load(Ordering::SeqCst)
         );
-        let (resident_after, in_flight_after) = cache.unwrapped_segments.accounted_bytes();
+        let (resident_after, in_flight_after) = cache.accounted_bytes();
         assert_eq!(in_flight_after, 0, "in_flight_bytes must return to 0");
-        assert!(resident_after <= shard_cap);
+        assert!(resident_after <= budget_cap);
     }
 
     /// Proves that actual retained bytes are reconciled on insert: under-estimated
     /// payloads are charged at their true retained size, and payloads whose actual
-    /// size exceeds the shard ceiling are refused cleanly with zero pool leak.
+    /// size exceeds the unified ceiling are refused cleanly with zero pool leak.
     #[test]
     fn actual_retained_bytes_reconciled_on_insert_and_oversized_refused() {
         let oracle = crate::resources::OracleResources::for_test();
@@ -3039,18 +3371,9 @@ mod tests {
                 .oracle_memory_used_bytes
         };
         let idle = used();
-        let shard_cap = 1_024_usize;
-        let cache = ImmutableFileCache::with_budgets(
-            ImmutableFileCacheBudgets {
-                unwrapped_segments_bytes: shard_cap * super::SHARD_COUNT,
-                prepared_indexes_bytes: shard_cap * super::SHARD_COUNT,
-                flat_dicts_bytes: shard_cap * super::SHARD_COUNT,
-                dict_filters_bytes: shard_cap * super::SHARD_COUNT,
-                conditions_bytes: shard_cap * super::SHARD_COUNT,
-            },
-            Some(oracle.metadata()),
-        );
-        let t = tenant(0xF007);
+        let budget_cap = 1_024_usize;
+        let cache = ImmutableFileCache::new(budget_cap, Some(oracle.metadata()));
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/reconcile/part-000.vortex", None);
 
         // 1. Estimate 64 B, actually build 400 B payload -> charged exact retained_bytes().
@@ -3068,17 +3391,17 @@ mod tests {
             .expect("admitted");
         let entry = match outcome {
             CacheOutcome::Cached(e) => e,
-            CacheOutcome::Uncached(_) => panic!("400B segment must fit 1024B shard"),
+            CacheOutcome::Uncached(_) => panic!("400B segment must fit 1024B budget"),
         };
         let expected_actual = entry.value().retained_bytes();
         assert!(expected_actual >= 400);
         assert_eq!(entry.retained_bytes(), expected_actual);
         assert_eq!(used(), idle + expected_actual);
-        let (resident, in_flight) = cache.unwrapped_segments.accounted_bytes();
+        let (resident, in_flight) = cache.accounted_bytes();
         assert_eq!(resident, expected_actual);
         assert_eq!(in_flight, 0);
 
-        // 2. Estimate 64 B, actually build 2048 B (> 1024 B shard cap) -> refused uncached!
+        // 2. Estimate 64 B, actually build 2048 B (> 1024 B budget) -> refused uncached.
         let key2 = UnwrappedSegmentKey {
             tenant_id: t,
             object: obj,
@@ -3093,7 +3416,7 @@ mod tests {
             .expect("uncached fallback succeeds");
         assert!(
             matches!(oversized, CacheOutcome::Uncached(_)),
-            "actual size exceeding shard cap must be refused uncached"
+            "actual size exceeding unified budget must be refused uncached"
         );
         assert_eq!(used(), idle + expected_actual);
 
@@ -3111,7 +3434,7 @@ mod tests {
         use tokio_util::sync::CancellationToken;
 
         let cache = Arc::new(ImmutableFileCache::new(4 << 20, None));
-        let t = tenant(0xF008);
+        let t = tenant();
         let obj = ObjectIdentity::from_path("warehouse/cancel/part-000.vortex", None);
         let key = UnwrappedSegmentKey {
             tenant_id: t,
@@ -3119,7 +3442,6 @@ mod tests {
             segment_id: 77,
         };
 
-        // Start a leader that blocks until `release_leader` is signalled.
         let leader_entered = Arc::new(tokio::sync::Notify::new());
         let release_leader = Arc::new(tokio::sync::Notify::new());
         let leader_cache = Arc::clone(&cache);
@@ -3190,7 +3512,6 @@ mod tests {
             "sync waiter must wake promptly on cancellation"
         );
 
-        // Release the leader and confirm it still completes cleanly.
         release_leader.notify_one();
         let leader_res = leader_task
             .await
@@ -3264,7 +3585,6 @@ mod tests {
             retained.clone(),
             DType::Utf8(Nullability::NonNullable),
         );
-        // Zero-copy pointer identity on both bytes and Buffer<u32> offsets.
         let vb = arr.as_opt::<VarBin>().expect("VarBin array");
         assert_eq!(
             vb.bytes().as_ptr(),
@@ -3285,15 +3605,12 @@ mod tests {
             "unsliced all-valid VarBin must extract RetainedFlatDict"
         );
 
-        // Sliced VarBin (len < flat.len()) must be rejected.
         let sliced_vb = arr.slice(0..1).expect("slice VarBin");
         assert!(
             super::extract_retained_flat_dict(&sliced_vb).is_none(),
             "sliced VarBin sharing FlatDictBytesOwner must not return full FlatDict"
         );
 
-        // Canonicalized unsliced VarBinView with out-of-line views (>12 bytes)
-        // must extract, while a sliced VarBinView must be rejected.
         let mut ctx = vortex::session::VortexSession::empty().create_execution_ctx();
         let vbv = arr
             .clone()
@@ -3310,7 +3627,6 @@ mod tests {
             "sliced VarBinView must not return full FlatDict"
         );
 
-        // Masked VarBin with a NULL entry sharing FlatDictBytesOwner must be rejected.
         let masked_vb = VarBinArray::new(
             vb.offsets().clone(),
             vb.bytes().clone(),
@@ -3325,32 +3641,179 @@ mod tests {
         );
     }
 
-    /// Proves that `prepared_indexes` admits a wide-file `PreparedFileIndex`
-    /// larger than `prepared_indexes_bytes / 32` while strictly refusing
-    /// entries exceeding `prepared_indexes_bytes` without invoking `build`.
-    #[tokio::test]
-    async fn prepared_indexes_admits_wide_file_within_namespace_and_refuses_without_building() {
-        let budgets = ImmutableFileCacheBudgets {
-            unwrapped_segments_bytes: 1 << 20,
-            prepared_indexes_bytes: 64 << 20,
-            flat_dicts_bytes: 1 << 20,
-            dict_filters_bytes: 1 << 20,
-            conditions_bytes: 1 << 20,
-        };
-        let cache = ImmutableFileCache::with_budgets(budgets, None);
-        let t = tenant(0xF099);
+    /// Proves that `varbin_array_from_retained_flat_dict` returns identical
+    /// zero-copy buffer pointers across nullable and non-nullable `Utf8` and
+    /// `Binary` warm hits without re-validating UTF-8 or monotonic offsets, and
+    /// holds the `MetadataReservation` cleanly without any `Arc` reference cycle.
+    #[test]
+    fn flat_dict_varbin_views_reuse_buffers_without_revalidation_or_cycles() {
+        use vortex::array::arrays::varbin::VarBinArraySlotsExt as _;
+        use vortex::array::arrays::{Primitive, VarBin};
+        use vortex::array::dtype::{DType, Nullability};
 
-        // 32 MiB estimate exceeds `64 MiB / 32 = 2 MiB` but fits the
-        // `prepared_indexes` namespace ceiling (`64 MiB`).
-        let fits_key = PreparedIndexKey {
-            tenant_id: t,
-            object: ObjectIdentity::from_path("warehouse/hits/wide-000.vortex", None),
+        let oracle = crate::resources::OracleResources::for_test();
+        let used = || {
+            oracle
+                .snapshot()
+                .expect("snapshot")
+                .oracle_memory_used_bytes
         };
-        let built = Arc::new(AtomicUsize::new(0));
-        let built_fit = Arc::clone(&built);
-        let outcome = cache
-            .try_get_or_insert_prepared_index_async(fits_key, 32 << 20, None, || async move {
-                built_fit.fetch_add(1, Ordering::SeqCst);
+        let idle = used();
+        let cache = ImmutableFileCache::new(4 << 20, Some(oracle.metadata()));
+        let t = tenant();
+        let obj = ObjectIdentity::from_path("warehouse/flat-views/part-000.vortex", None);
+
+        for (col_id, is_binary, non_null_dt, null_dt) in [
+            (
+                1_u32,
+                false,
+                DType::Utf8(Nullability::NonNullable),
+                DType::Utf8(Nullability::Nullable),
+            ),
+            (
+                2_u32,
+                true,
+                DType::Binary(Nullability::NonNullable),
+                DType::Binary(Nullability::Nullable),
+            ),
+        ] {
+            let key = FlatDictKey {
+                tenant_id: t,
+                object: obj,
+                col_id,
+                dict_slice_id: 0,
+            };
+            let CacheOutcome::Cached(entry) = cache
+                .get_or_insert_flat_dict(key, 256, || -> Result<_, ()> {
+                    Ok(FlatDict {
+                        offsets: vortex::buffer::Buffer::<u32>::from(vec![0, 5, 11]),
+                        bytes: b"hello_world".to_vec(),
+                        is_sorted: true,
+                        empty_code: None,
+                        is_binary,
+                    })
+                })
+                .expect("admit flat dict")
+            else {
+                panic!("flat dict must be cached");
+            };
+            let expected_bytes_ptr = entry.value().bytes.as_ptr();
+            let expected_offsets_ptr = entry.value().offsets.as_ptr();
+
+            let before_first = VARBIN_ARRAY_BUILD_COUNT.load(Ordering::Relaxed);
+            let nn1 = super::varbin_array_from_retained_flat_dict(
+                super::RetainedFlatDict::Cached(Arc::clone(&entry)),
+                non_null_dt.clone(),
+            );
+            let nu1 = super::varbin_array_from_retained_flat_dict(
+                super::RetainedFlatDict::Cached(Arc::clone(&entry)),
+                null_dt.clone(),
+            );
+            let after_first = VARBIN_ARRAY_BUILD_COUNT.load(Ordering::Relaxed);
+            assert!(
+                after_first >= before_first + 2,
+                "cold non-nullable and nullable views must validate once each"
+            );
+
+            // Repeated warm hits must NOT invoke `VarBinArray::new` validation.
+            let nn2 = super::varbin_array_from_retained_flat_dict(
+                super::RetainedFlatDict::Cached(Arc::clone(&entry)),
+                non_null_dt.clone(),
+            );
+            let nu2 = super::varbin_array_from_retained_flat_dict(
+                super::RetainedFlatDict::Cached(Arc::clone(&entry)),
+                null_dt.clone(),
+            );
+            let after_warm = VARBIN_ARRAY_BUILD_COUNT.load(Ordering::Relaxed);
+            assert_eq!(
+                after_warm, after_first,
+                "warm hits must reuse cached validated VarBinArray without re-validating"
+            );
+
+            for (arr, expected_dt) in [
+                (&nn1, &non_null_dt),
+                (&nn2, &non_null_dt),
+                (&nu1, &null_dt),
+                (&nu2, &null_dt),
+            ] {
+                assert_eq!(arr.dtype(), expected_dt);
+                let vb = arr.as_opt::<VarBin>().expect("VarBin array");
+                assert_eq!(vb.bytes().as_ptr(), expected_bytes_ptr);
+                let offsets = vb
+                    .offsets()
+                    .as_opt::<Primitive>()
+                    .expect("Primitive offsets");
+                assert_eq!(offsets.as_slice::<u32>().as_ptr(), expected_offsets_ptr);
+                assert!(super::extract_retained_flat_dict(arr).is_some());
+            }
+
+            // Dropping cache + entry while holding only `nn2` keeps the reservation alive;
+            // dropping `nn2` (and siblings) releases the reservation completely (zero Arc cycle).
+            let charge = entry.retained_bytes();
+            cache.clear();
+            drop(entry);
+            drop(nn1);
+            drop(nu1);
+            drop(nu2);
+            assert!(
+                used() >= idle + charge,
+                "cached VarBinArray view must keep borrower-held reservation alive after eviction"
+            );
+            drop(nn2);
+            assert_eq!(
+                used(),
+                idle,
+                "dropping final cached VarBinArray view must release pool reservation with zero cycle"
+            );
+        }
+    }
+
+    /// Proves that segments, `68 MiB`-class dictionaries, and `30 MiB`-class
+    /// prepared indexes share one unified budget seamlessly with zero per-shard
+    /// wall, that oversized entries are refused without invoking `build`, and
+    /// that `evict_bytes` reclaims resident memory cleanly.
+    #[tokio::test]
+    async fn unified_budget_shares_large_dicts_indexes_and_segments_without_shard_wall() {
+        let budget = 128 << 20; // 128 MiB unified budget (no 1/32 = 4 MiB shard wall!)
+        let cache = ImmutableFileCache::new(budget, None);
+        assert_eq!(cache.limit_bytes(), budget);
+        let t = tenant();
+        let obj = ObjectIdentity::from_path("warehouse/hits/unified-000.vortex", None);
+
+        // 1. Admit 68 MiB-class FlatDict (> 128 MiB / 32 = 4 MiB, > 22% static split = 28 MiB).
+        let dict_key = FlatDictKey {
+            tenant_id: t,
+            object: obj,
+            col_id: 10,
+            dict_slice_id: 0,
+        };
+        let dict_bytes = 68 << 20;
+        let dict_outcome = cache
+            .try_get_or_insert_flat_dict_cancellable(dict_key, dict_bytes, None, || {
+                Ok::<_, ()>(FlatDict {
+                    offsets: vortex::buffer::Buffer::<u32>::from(vec![0, 4]),
+                    bytes: b"dict".to_vec(),
+                    is_sorted: true,
+                    empty_code: None,
+                    is_binary: false,
+                })
+            })
+            .expect("68 MiB-class dict must not error");
+        assert!(
+            matches!(dict_outcome, CacheAdmissionOutcome::Cached(_)),
+            "68 MiB-class dict must admit into 128 MiB unified cache without shard wall or static split"
+        );
+
+        // 2. Admit 30 MiB-class PreparedFileIndex (> 8% static split = 10 MiB).
+        let idx_key = PreparedIndexKey {
+            tenant_id: t,
+            object: obj,
+        };
+        let idx_built = Arc::new(AtomicUsize::new(0));
+        let idx_built_fit = Arc::clone(&idx_built);
+        let idx_outcome = cache
+            .try_get_or_insert_prepared_index_async(idx_key, 30 << 20, None, || async move {
+                idx_built_fit.fetch_add(1, Ordering::SeqCst);
                 Ok::<_, ()>(PreparedFileIndex {
                     row_count: 14_285_714,
                     granule_rows: 8_192,
@@ -3358,40 +3821,71 @@ mod tests {
                 })
             })
             .await
-            .expect("wide file within prepared_indexes_bytes must not error");
+            .expect("30 MiB-class index must not error");
         assert!(
-            matches!(outcome, super::CacheAdmissionOutcome::Cached(_)),
-            "32 MiB prepared index must be admitted into 64 MiB prepared_indexes namespace"
+            matches!(idx_outcome, CacheAdmissionOutcome::Cached(_)),
+            "30 MiB-class prepared index must admit into 128 MiB unified cache"
         );
-        assert_eq!(built.load(Ordering::SeqCst), 1);
+        assert_eq!(idx_built.load(Ordering::SeqCst), 1);
 
-        // 65 MiB estimate exceeds `prepared_indexes_bytes` (64 MiB): must
-        // return `Refused` without invoking `build`.
+        // 3. Admit 100 KiB UnwrappedSegments alongside both.
+        for seg_id in 0_u32..4 {
+            let seg_key = UnwrappedSegmentKey {
+                tenant_id: t,
+                object: obj,
+                segment_id: seg_id,
+            };
+            let seg_outcome = cache
+                .get_or_insert_unwrapped_segment(seg_key, 100 << 10, || -> Result<_, ()> {
+                    Ok(UnwrappedSegment {
+                        bytes: vortex::buffer::ByteBuffer::copy_from(vec![0x5A_u8; 100 << 10]),
+                    })
+                })
+                .expect("100 KiB segment");
+            assert!(seg_outcome.is_cached());
+        }
+        assert!(cache.get_flat_dict(&dict_key).is_some());
+        assert!(cache.get_prepared_index(&idx_key).is_some());
+
+        // 4. Oversized PreparedFileIndex (> 128 MiB unified budget) refuses BEFORE invoking build.
         let oversized_key = PreparedIndexKey {
             tenant_id: t,
             object: ObjectIdentity::from_path("warehouse/hits/oversized.vortex", None),
         };
-        let built_refused = Arc::clone(&built);
+        let idx_built_refused = Arc::clone(&idx_built);
         let refused = cache
-            .try_get_or_insert_prepared_index_async(oversized_key, 65 << 20, None, || async move {
-                built_refused.fetch_add(1, Ordering::SeqCst);
-                Ok::<_, ()>(PreparedFileIndex {
-                    row_count: 1,
-                    granule_rows: 8_192,
-                    columns: Vec::new(),
-                })
-            })
+            .try_get_or_insert_prepared_index_async(
+                oversized_key,
+                budget + 1,
+                None,
+                || async move {
+                    idx_built_refused.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, ()>(PreparedFileIndex {
+                        row_count: 1,
+                        granule_rows: 8_192,
+                        columns: Vec::new(),
+                    })
+                },
+            )
             .await
             .expect("refusal must return Ok(Refused)");
         assert!(
-            matches!(refused, super::CacheAdmissionOutcome::Refused),
-            "entry exceeding prepared_indexes_bytes must be refused"
+            matches!(refused, CacheAdmissionOutcome::Refused),
+            "entry exceeding unified budget must be refused"
         );
         assert_eq!(
-            built.load(Ordering::SeqCst),
+            idx_built.load(Ordering::SeqCst),
             1,
             "refused prepared index must never invoke build"
         );
         assert!(cache.stats()[1].refusals >= 1);
+
+        // 5. `evict_bytes` reclaims cold resident bytes cleanly.
+        let (resident_before, _) = cache.accounted_bytes();
+        assert!(resident_before > 400 << 10);
+        let freed = cache.evict_bytes(200 << 10);
+        assert!(freed >= 200 << 10);
+        let (resident_after, _) = cache.accounted_bytes();
+        assert_eq!(resident_after, resident_before - freed);
     }
 }

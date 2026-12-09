@@ -6,8 +6,6 @@
 //! Module of the `oracle` binary; see `main.rs` for the capability it proves
 //! and `support.rs` for the fixtures it shares.
 
-use std::sync::Arc;
-
 use arrow::array::{Array, Int64Array, LargeStringArray, StringArray, StringViewArray};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
@@ -43,9 +41,10 @@ const FULL_STRING_FALLBACK_ROWS_METRIC: &str = "full_string_fallback_rows";
 const WORK_DIAGNOSTICS_ENV: &str = "WYRD_ORACLE_WORK_DIAGNOSTICS";
 
 /// Schema for the cross-slice dictionary-group journey: non-null `id`,
-/// non-null `keep`, and nullable `val`.
+/// non-null `keep`, nullable `val`, and non-null `event_time` for hourly
+/// partitioning so two slices rewrite into two independent Forge files.
 fn dict_group_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+    timed_schema(&Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("keep", DataType::Boolean, false),
         Field::new("val", DataType::Utf8, true),
@@ -53,9 +52,10 @@ fn dict_group_schema() -> SchemaRef {
 }
 
 /// Renamed-column schema proving typed lowering rather than column-name
-/// matching: non-null `id`, non-null `active`, and nullable `label`.
+/// matching: non-null `id`, non-null `active`, nullable `label`, and non-null
+/// `event_time` for hourly partitioning.
 fn renamed_dict_group_schema() -> SchemaRef {
-    Arc::new(Schema::new(vec![
+    timed_schema(&Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("active", DataType::Boolean, false),
         Field::new("label", DataType::Utf8, true),
@@ -63,75 +63,90 @@ fn renamed_dict_group_schema() -> SchemaRef {
 }
 
 /// Encodes one deterministic row for [`dict_group_schema`].
-fn dict_group_row(id: i64, keep: bool, val: Option<&str>) -> Vec<u8> {
+fn dict_group_row(event_time: &str, id: i64, keep: bool, val: Option<&str>) -> Vec<u8> {
     serde_json::json!({
         "id": id,
         "keep": keep,
         "val": val,
+        "event_time": event_time,
     })
     .to_string()
     .into_bytes()
 }
 
 /// Encodes one deterministic row for [`renamed_dict_group_schema`].
-fn renamed_dict_group_row(id: i64, active: bool, label: Option<&str>) -> Vec<u8> {
+fn renamed_dict_group_row(event_time: &str, id: i64, active: bool, label: Option<&str>) -> Vec<u8> {
     serde_json::json!({
         "id": id,
         "active": active,
         "label": label,
+        "event_time": event_time,
     })
     .to_string()
     .into_bytes()
 }
 
-/// Builds File 1 rows (`["A", "a"]` dictionary with selected `A, a, NULL` plus
-/// 4 unselected repeats so `NDV / rows <= 0.65`).
-fn slice_one_rows(renamed: bool) -> Vec<Vec<u8>> {
-    let entries = [
+/// Builds File 1's two Scribe batches (`["A", "a"]` dictionary: batch 1 has
+/// selected `A, a, NULL`; batch 2 has 4 unselected repeats so `NDV / rows <= 0.65`
+/// and Forge's `SmallFiles` policy rewrites both files into one two-layer
+/// compacted Vortex file).
+fn slice_one_batches(renamed: bool, event_time: &str) -> [Vec<Vec<u8>>; 2] {
+    let encode = |(id, keep, val)| {
+        if renamed {
+            renamed_dict_group_row(event_time, id, keep, val)
+        } else {
+            dict_group_row(event_time, id, keep, val)
+        }
+    };
+    let selected = [
         (1_i64, true, Some("A")),
         (2, true, Some("a")),
         (3, true, None),
-        (4, false, Some("A")),
+    ]
+    .into_iter()
+    .map(encode)
+    .collect();
+    let repeats = [
+        (4_i64, false, Some("A")),
         (5, false, Some("A")),
         (6, false, Some("a")),
         (7, false, Some("a")),
-    ];
-    entries
-        .into_iter()
-        .map(|(id, keep, val)| {
-            if renamed {
-                renamed_dict_group_row(id, keep, val)
-            } else {
-                dict_group_row(id, keep, val)
-            }
-        })
-        .collect()
+    ]
+    .into_iter()
+    .map(encode)
+    .collect();
+    [selected, repeats]
 }
 
-/// Builds File 2 rows (`["a", "b"]` dictionary with selected `a, b` plus 4
-/// unselected repeats so `NDV / rows <= 0.65`).
-fn slice_two_rows(renamed: bool) -> Vec<Vec<u8>> {
-    let entries = [
-        (8_i64, true, Some("a")),
-        (9, true, Some("b")),
-        (10, false, Some("a")),
+/// Builds File 2's two Scribe batches (`["a", "b"]` dictionary: batch 1 has
+/// selected `a, b`; batch 2 has 4 unselected repeats so `NDV / rows <= 0.65`
+/// and Forge's `SmallFiles` policy rewrites both files into one two-layer
+/// compacted Vortex file).
+fn slice_two_batches(renamed: bool, event_time: &str) -> [Vec<Vec<u8>>; 2] {
+    let encode = |(id, keep, val)| {
+        if renamed {
+            renamed_dict_group_row(event_time, id, keep, val)
+        } else {
+            dict_group_row(event_time, id, keep, val)
+        }
+    };
+    let selected = [(8_i64, true, Some("a")), (9, true, Some("b"))]
+        .into_iter()
+        .map(encode)
+        .collect();
+    let repeats = [
+        (10_i64, false, Some("a")),
         (11, false, Some("a")),
         (12, false, Some("b")),
         (13, false, Some("b")),
-    ];
-    entries
-        .into_iter()
-        .map(|(id, keep, val)| {
-            if renamed {
-                renamed_dict_group_row(id, keep, val)
-            } else {
-                dict_group_row(id, keep, val)
-            }
-        })
-        .collect()
+    ]
+    .into_iter()
+    .map(encode)
+    .collect();
+    [selected, repeats]
 }
 
-/// Registers one tenant-owned table with `schema`.
+/// Registers one tenant-owned hourly-partitioned table with `schema`.
 ///
 /// # Errors
 ///
@@ -147,7 +162,41 @@ async fn register_schema_table(
         .iter()
         .map(|field| field.as_ref().clone())
         .collect();
-    register_table_with(server, tenant, table, fields).await
+    register(server, tenant, table, fields, Some(timed_layout())).await
+}
+
+/// Writes two distinct hourly partitions of two Scribe batches each, promotes
+/// all four sealed inputs, and waits for Forge to rewrite each partition into
+/// one two-layer compacted Vortex file (`["A", "a"]` and `["a", "b"]`).
+///
+/// # Errors
+///
+/// Returns ingest, flush, promotion, or Forge rewrite errors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture helper passing cluster, server, writer, and table identity"
+)]
+async fn write_and_rewrite_cross_slice_files(
+    cluster: &WyrdTestCluster,
+    server: &wyrd_testing::WyrdTestServer,
+    rw: &wyrd_testing::bifrost::write::BifrostWriter,
+    tenant: wyrd_spec::DataTenantId,
+    table: &str,
+    fqn: &str,
+    schema: &SchemaRef,
+    renamed: bool,
+) -> Result<(), JourneyError> {
+    for batch in slice_one_batches(renamed, "2026-10-06T00:00:01Z") {
+        rw.write(fqn, schema, batch).await?;
+        server.flush_bifrost().await?;
+    }
+    for batch in slice_two_batches(renamed, "2026-10-06T01:00:01Z") {
+        rw.write(fqn, schema, batch).await?;
+        server.flush_bifrost().await?;
+    }
+    compact_sealed_batch(cluster, tenant, table, 4).await?;
+    await_rewrite(cluster, server, &[(BifrostNamespace::Bifrost, table)]).await?;
+    Ok(())
 }
 
 /// Sums every `oracle_query_profile_count_total` counter sample in `delta`
@@ -370,15 +419,12 @@ async fn prove_cold_warm_and_renamed() -> Result<(), JourneyError> {
     register_schema_table(server, tenant, &table, &schema).await?;
     let rw = writer(server, "dict-group-lower-writer").await?;
 
-    // File 1: ["A", "a"] + unselected repeats.
-    rw.write(&fqn, &schema, slice_one_rows(false)).await?;
-    server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
-
-    // File 2: ["a", "b"] + unselected repeats.
-    rw.write(&fqn, &schema, slice_two_rows(false)).await?;
-    server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 2).await?;
+    // Two hourly partitions of 2 Scribe batches each -> Forge rewrites into 2
+    // two-layer compacted Vortex files (["A", "a"] and ["a", "b"]).
+    write_and_rewrite_cross_slice_files(
+        &cluster, server, &rw, tenant, &table, &fqn, &schema, false,
+    )
+    .await?;
     assert_persisted_cross_slice_dictionaries(server, tenant, &table, "val").await?;
     cluster.refresh_oracle_snapshots().await?;
 
@@ -461,14 +507,17 @@ async fn prove_cold_warm_and_renamed() -> Result<(), JourneyError> {
     let renamed_fqn = format!("bifrost.bifrost.{renamed_table}");
     let renamed_schema = renamed_dict_group_schema();
     register_schema_table(server, tenant, &renamed_table, &renamed_schema).await?;
-    rw.write(&renamed_fqn, &renamed_schema, slice_one_rows(true))
-        .await?;
-    server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &renamed_table, 1).await?;
-    rw.write(&renamed_fqn, &renamed_schema, slice_two_rows(true))
-        .await?;
-    server.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &renamed_table, 2).await?;
+    write_and_rewrite_cross_slice_files(
+        &cluster,
+        server,
+        &rw,
+        tenant,
+        &renamed_table,
+        &renamed_fqn,
+        &renamed_schema,
+        true,
+    )
+    .await?;
     assert_persisted_cross_slice_dictionaries(server, tenant, &renamed_table, "label").await?;
     cluster.refresh_oracle_snapshots().await?;
 
@@ -554,16 +603,13 @@ async fn prove_peer_cluster_follower() -> Result<(), JourneyError> {
     register_schema_table(ingest, tenant, &table, &schema).await?;
     let rw = writer_for_tenant(ingest, tenant, "dict-group-peer-writer").await?;
 
-    // Write and Forge-compact two separate two-layer Vortex objects so remote
-    // followers execute partial stages over real distinct slice-local
-    // dictionaries (["A", "a"] vs ["a", "b"]).
-    rw.write(&fqn, &schema, slice_one_rows(false)).await?;
-    ingest.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 1).await?;
-
-    rw.write(&fqn, &schema, slice_two_rows(false)).await?;
-    ingest.flush_bifrost().await?;
-    compact_sealed_batch(&cluster, tenant, &table, 2).await?;
+    // Write and Forge-rewrite two separate two-layer Vortex objects in distinct
+    // hourly partitions so remote followers execute partial stages over real
+    // distinct slice-local dictionaries (["A", "a"] vs ["a", "b"]).
+    write_and_rewrite_cross_slice_files(
+        &cluster, ingest, &rw, tenant, &table, &fqn, &schema, false,
+    )
+    .await?;
     assert_persisted_cross_slice_dictionaries(ingest, tenant, &table, "val").await?;
     cluster.refresh_oracle_snapshots().await?;
 

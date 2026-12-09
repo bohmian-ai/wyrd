@@ -313,15 +313,13 @@ impl FastNumericGate {
         let agg_idx = sc.output_col - num_key_cols;
         let has_tiebreaker = spec.sort_cols.len() > 1;
         match aggs.get(agg_idx) {
-            Some(AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. }) => {
-                Self::Count {
-                    agg_idx,
-                    descending: sc.descending,
-                    has_tiebreaker,
-                    threshold: 0,
-                    active: false,
-                }
-            }
+            Some(AggKind::CountStar | AggKind::Count { .. }) => Self::Count {
+                agg_idx,
+                descending: sc.descending,
+                has_tiebreaker,
+                threshold: 0,
+                active: false,
+            },
             Some(AggKind::Sum { output_type, .. })
                 if !matches!(
                     output_type,

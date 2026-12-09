@@ -5,7 +5,6 @@ use datafusion::common::hash_utils::LocalByteHasher;
 use datafusion::error::Result as DataFusionResult;
 
 use super::super::agg_state::TypedScatterCol;
-use super::super::count_distinct::DistinctPartitionChunks;
 use super::super::german_str::StrStore;
 use super::super::key_layout::GroupKey;
 use super::super::memory::{ScatterAccounting, TrackedReservation};
@@ -112,44 +111,31 @@ pub(crate) struct FlatRadixOutput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Single contiguous slab of scattered keys (and optional RLE run lengths).
     pub(crate) slab: FlatScatterSlab<K>,
-    /// Per-bucket grouped `COUNT(DISTINCT)` chunks (`len == spec.num_buckets`).
-    pub(crate) distinct: Vec<DistinctBucketList<K>>,
-    /// Total heap bytes retained across `flushed`, `slab`, and `distinct`.
+    /// Total heap bytes retained across `flushed` and `slab`.
     pub(crate) total_bytes: usize,
 }
 
-/// Per-bucket grouped `COUNT(DISTINCT)` chunks `(agg_idx, chunks, total_pairs)`.
-pub(crate) type DistinctBucketList<K> = Vec<(usize, DistinctPartitionChunks<K>, usize)>;
-
-/// One radix bucket holding flushed, scattered, and grouped `COUNT(DISTINCT)`
-/// chunks routed by a slice of `group_hash` bits.
+/// One radix bucket holding flushed and scattered chunks routed by a slice of
+/// `group_hash` bits.
 pub(crate) struct RadixBucket<K: GroupKey> {
     /// Pre-aggregated flushed rows routed to this bucket.
     pub(crate) flushed: FlushedPart<K>,
     /// Raw scattered rows routed to this bucket.
     pub(crate) scattered: PartitionScatter<K>,
-    /// Grouped `COUNT(DISTINCT)` chunks routed to this bucket (`(agg_idx, chunks, total_pairs)`).
-    pub(crate) distinct: DistinctBucketList<K>,
 }
 
 impl<K: GroupKey> RadixBucket<K> {
-    /// Returns `true` when this bucket holds no rows and no distinct pairs.
+    /// Returns `true` when this bucket holds no rows.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.flushed.keys.is_empty() && self.scattered.keys.is_empty() && self.distinct.is_empty()
+        self.flushed.keys.is_empty() && self.scattered.keys.is_empty()
     }
 
     /// Estimates heap bytes retained by this bucket.
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let dist_bytes: usize = self
-            .distinct
-            .iter()
-            .map(|(_, d, _)| d.allocated_bytes())
-            .sum();
         self.flushed
             .allocated_bytes()
             .saturating_add(self.scattered.allocated_bytes())
-            .saturating_add(dist_bytes)
     }
 }
 
@@ -413,8 +399,6 @@ pub(crate) struct RadixScatterInput<K: GroupKey> {
     pub(crate) flushed: Vec<FlushedPart<K>>,
     /// Raw scattered chunks to repartition.
     pub(crate) scattered: Vec<PartitionScatter<K>>,
-    /// Grouped `COUNT(DISTINCT)` chunks to repartition.
-    pub(crate) distinct: DistinctBucketList<K>,
     /// Power-of-two radix bit-slice specification (`num_buckets`, `shift`).
     pub(crate) spec: RadixSplitSpec,
     /// Retained local heap bytes outside the destination buckets being built.
@@ -428,8 +412,7 @@ pub(crate) struct RadixScatterInput<K: GroupKey> {
 /// power of two) by `(group_hash >> spec.shift) & (num_buckets - 1)`, stream-freeing
 /// each input chunk and charging `+6%` headroom against `tracked`.
 ///
-/// Returns `(sb_distinct, total_bytes_in_buckets)` where `total_bytes_in_buckets`
-/// equals `estimate_sb_bytes(dst.flushed, dst.scattered) + distinct_bytes`.
+/// Returns `total_bytes_in_buckets` equal to `estimate_sb_bytes(dst.flushed, dst.scattered)`.
 ///
 /// # Errors
 ///
@@ -440,7 +423,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
     dst: RadixScatterDst<'_, K>,
     ctx: &MergeContext<'_>,
     tracked: &mut TrackedReservation,
-) -> DataFusionResult<(Vec<DistinctBucketList<K>>, usize)> {
+) -> DataFusionResult<usize> {
     let spec = input.spec;
     let num_buckets = spec.num_buckets;
     debug_assert_eq!(num_buckets, dst.flushed.len());
@@ -585,34 +568,7 @@ pub(crate) fn scatter_into_radix_buckets_in_place<K: GroupKey>(
         accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
     }
     accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
-
-    let mut sb_distinct: Vec<DistinctBucketList<K>> =
-        (0..num_buckets).map(|_| Vec::new()).collect();
-    for (agg_idx, dchunks, total_pairs) in input.distinct.drain(..) {
-        let freed = dchunks.allocated_bytes();
-        let mut dist_accounting = ScatterAccounting {
-            tracked: accounting.tracked,
-            base_bytes: accounting
-                .base_bytes
-                .saturating_add(sb_bytes)
-                .saturating_add(dst.indices.capacity()),
-            ingest_res: accounting.ingest_res,
-        };
-        let (per_sb, added_bytes) =
-            dchunks.scatter_by_group_bits(spec, store, hasher, &mut dist_accounting)?;
-        if !input.release_ingest {
-            accounting.base_bytes = accounting.base_bytes.saturating_sub(freed);
-        }
-        sb_bytes = sb_bytes.saturating_add(added_bytes);
-        for (sb, chunk) in per_sb.into_iter().enumerate() {
-            if !chunk.is_empty() {
-                sb_distinct[sb].push((agg_idx, chunk, total_pairs));
-            }
-        }
-    }
-
-    accounting.sync_with(sb_bytes.saturating_add(dst.indices.capacity()))?;
-    Ok((sb_distinct, sb_bytes))
+    Ok(sb_bytes)
 }
 
 /// Scatters `input` chunks into freshly owned [`RadixBucket`]s (used by the
@@ -642,7 +598,7 @@ pub(crate) fn scatter_into_owned_buckets<K: GroupKey>(
         .allocated_bytes()
         .saturating_sub(scratch.sb_indices.capacity());
     input.base_bytes = input.base_bytes.saturating_add(scratch_other);
-    let (sb_distinct, _) = scatter_into_radix_buckets_in_place(
+    let _ = scatter_into_radix_buckets_in_place(
         input,
         RadixScatterDst {
             flushed: &mut sb_flushed,
@@ -655,11 +611,9 @@ pub(crate) fn scatter_into_owned_buckets<K: GroupKey>(
     let buckets: Vec<RadixBucket<K>> = sb_flushed
         .into_iter()
         .zip(sb_scattered)
-        .zip(sb_distinct)
-        .map(|((fl, sc), dist)| RadixBucket {
+        .map(|(fl, sc)| RadixBucket {
             flushed: fl,
             scattered: sc,
-            distinct: dist,
         })
         .collect();
     let actual_bytes = estimate_buckets_bytes(&buckets);
@@ -719,51 +673,6 @@ fn scatter_flushed_into_buckets<K: GroupKey>(
         accounting.sync_with(flushed_bytes)?;
     }
     Ok((sb_flushed, flushed_bytes))
-}
-
-/// Scatters grouped `COUNT(DISTINCT)` chunks into `spec.num_buckets` buckets,
-/// accounting for newly allocated distinct bytes against `accounting`.
-///
-/// # Errors
-///
-/// Returns a [`datafusion::error::DataFusionError`] if memory reservation hits
-/// the task pool limit.
-fn scatter_distinct_into_buckets<K: GroupKey>(
-    distinct: &mut DistinctBucketList<K>,
-    spec: RadixSplitSpec,
-    hash_ctx: (&StrStore<'_>, &LocalByteHasher),
-    accounting: &mut ScatterAccounting<'_>,
-    active_bytes: usize,
-    release_ingest: bool,
-) -> DataFusionResult<(Vec<DistinctBucketList<K>>, usize)> {
-    let (store, hasher) = hash_ctx;
-    let num_buckets = spec.num_buckets;
-    let mut sb_distinct: Vec<DistinctBucketList<K>> =
-        (0..num_buckets).map(|_| Vec::new()).collect();
-    let mut distinct_bytes = 0usize;
-    for (agg_idx, dchunks, total_pairs) in distinct.drain(..) {
-        let freed = dchunks.allocated_bytes();
-        let mut dist_accounting = ScatterAccounting {
-            tracked: accounting.tracked,
-            base_bytes: accounting
-                .base_bytes
-                .saturating_add(active_bytes)
-                .saturating_add(distinct_bytes),
-            ingest_res: accounting.ingest_res,
-        };
-        let (per_sb, added_bytes) =
-            dchunks.scatter_by_group_bits(spec, store, hasher, &mut dist_accounting)?;
-        if !release_ingest {
-            accounting.base_bytes = accounting.base_bytes.saturating_sub(freed);
-        }
-        distinct_bytes = distinct_bytes.saturating_add(added_bytes);
-        for (sb, chunk) in per_sb.into_iter().enumerate() {
-            if !chunk.is_empty() {
-                sb_distinct[sb].push((agg_idx, chunk, total_pairs));
-            }
-        }
-    }
-    Ok((sb_distinct, distinct_bytes))
 }
 
 /// Scatters zero-column (`cols.is_empty()`) `input` chunks into a single
@@ -905,21 +814,11 @@ pub(crate) fn scatter_into_flat_slab<K: GroupKey>(
         }
     };
 
-    let active_bytes = flushed_bytes.saturating_add(slab.allocated_bytes());
-    let (sb_distinct, distinct_bytes) = scatter_distinct_into_buckets(
-        &mut input.distinct,
-        spec,
-        (store, hasher),
-        &mut accounting,
-        active_bytes,
-        input.release_ingest,
-    )?;
-    let total_bytes = active_bytes.saturating_add(distinct_bytes);
+    let total_bytes = flushed_bytes.saturating_add(slab.allocated_bytes());
     accounting.sync_with(total_bytes)?;
     Ok(FlatRadixOutput {
         flushed: sb_flushed,
         slab,
-        distinct: sb_distinct,
         total_bytes,
     })
 }
@@ -935,7 +834,6 @@ pub(crate) fn scatter_into_flat_slab<K: GroupKey>(
 pub(crate) fn scatter_slice_into_flat_slab<K: GroupKey>(
     flushed: Option<FlushedPart<K>>,
     scattered: ScatteredSlice<'_, K>,
-    mut distinct: DistinctBucketList<K>,
     spec: RadixSplitSpec,
     base_bytes: usize,
     ctx: &MergeContext<'_>,
@@ -1045,21 +943,11 @@ pub(crate) fn scatter_slice_into_flat_slab<K: GroupKey>(
         }
     };
 
-    let active_bytes = flushed_bytes.saturating_add(slab.allocated_bytes());
-    let (sb_distinct, distinct_bytes) = scatter_distinct_into_buckets(
-        &mut distinct,
-        spec,
-        (store, hasher),
-        &mut accounting,
-        active_bytes,
-        false,
-    )?;
-    let total_bytes = active_bytes.saturating_add(distinct_bytes);
+    let total_bytes = flushed_bytes.saturating_add(slab.allocated_bytes());
     accounting.sync_with(total_bytes)?;
     Ok(FlatRadixOutput {
         flushed: sb_flushed,
         slab,
-        distinct: sb_distinct,
         total_bytes,
     })
 }
@@ -1108,7 +996,6 @@ mod tests {
             store: &store,
             hasher: &hasher,
             output_schema: &schema,
-            memory_pool: &pool,
             ingest_res: &ingest_res,
         };
 
@@ -1133,7 +1020,6 @@ mod tests {
             RadixScatterInput {
                 flushed: Vec::new(),
                 scattered: chunks,
-                distinct: Vec::new(),
                 spec,
                 base_bytes: 0,
                 release_ingest: false,
@@ -1182,7 +1068,6 @@ mod tests {
             RadixScatterInput {
                 flushed: Vec::new(),
                 scattered: vec![sp_rle, sp_plain],
-                distinct: Vec::new(),
                 spec,
                 base_bytes: 0,
                 release_ingest: false,
@@ -1267,7 +1152,6 @@ mod tests {
             store: &store,
             hasher: &hasher,
             output_schema: &output_schema,
-            memory_pool: &pool,
             ingest_res: &ingest_res,
         };
 
@@ -1285,9 +1169,7 @@ mod tests {
             PartitionInput {
                 flushed: Vec::new(),
                 scattered: vec![sp],
-                distinct: Vec::new(),
                 null_acc: None,
-                null_distinct: Vec::new(),
             }
         };
 
@@ -1386,7 +1268,6 @@ mod tests {
             store: &store,
             hasher: &hasher,
             output_schema: &schema,
-            memory_pool: &tight_pool,
             ingest_res: &ingest_res,
         };
 
@@ -1403,7 +1284,6 @@ mod tests {
             RadixScatterInput {
                 flushed: Vec::new(),
                 scattered: vec![sp],
-                distinct: Vec::new(),
                 spec,
                 base_bytes: 0,
                 release_ingest: false,
@@ -1427,7 +1307,6 @@ mod tests {
                 run_lens: &[],
                 cols: &[],
             },
-            Vec::new(),
             RadixSplitSpec {
                 num_buckets: 8,
                 shift: MERGE_RADIX_SHIFT + 4,

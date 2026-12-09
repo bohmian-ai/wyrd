@@ -174,12 +174,6 @@ impl CachedStrDict {
         (entry.gstr, entry.hash)
     }
 
-    /// Returns the number of entries in this dictionary.
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.lazy.len()
-    }
-
     /// Returns whether dictionary entry `idx` is non-null.
     #[inline]
     pub(crate) fn is_valid(&self, idx: usize) -> bool {

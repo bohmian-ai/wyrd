@@ -2709,18 +2709,6 @@ fn extract_tile_rider_state(
                 },
             }
         }
-        RiderKind::MinBytes { .. } => {
-            let col = get_col("MIN(bytes)")?;
-            Ok(RiderState::MinBytes(
-                col.extract_bytes(row)?.map(<[u8]>::to_vec),
-            ))
-        }
-        RiderKind::MaxBytes { .. } => {
-            let col = get_col("MAX(bytes)")?;
-            Ok(RiderState::MaxBytes(
-                col.extract_bytes(row)?.map(<[u8]>::to_vec),
-            ))
-        }
     }
 }
 
@@ -3198,14 +3186,6 @@ fn emit_rider_column(
             ));
             columns.push(emit_numeric_minmax_column(data_type, rider_idx, groups)?);
         }
-        RiderKind::MinBytes { data_type } | RiderKind::MaxBytes { data_type } => {
-            fields.push(Field::new(
-                format!("rider_{rider_idx}"),
-                data_type.clone(),
-                true,
-            ));
-            columns.push(emit_bytes_minmax_column(data_type, rider_idx, groups)?);
-        }
     }
     Ok(())
 }
@@ -3425,107 +3405,6 @@ fn emit_numeric_minmax_column(
         }
         other => Err(DataFusionError::Execution(format!(
             "unsupported numeric/temporal minmax rider type: {other:?}"
-        ))),
-    }
-}
-
-/// Extracts the byte slice from a `MinBytes` or `MaxBytes` rider state.
-fn extract_bytes_rider(
-    g: &MergedGroup<FusedGroupKey>,
-    rider_idx: usize,
-) -> DataFusionResult<Option<&[u8]>> {
-    match &g.riders[rider_idx] {
-        RiderState::MinBytes(v) | RiderState::MaxBytes(v) => Ok(v.as_deref()),
-        other => Err(DataFusionError::Internal(format!(
-            "mismatched bytes minmax state: {other:?}"
-        ))),
-    }
-}
-
-/// Emits a string or binary `MIN`/`MAX` column for `rider_idx`.
-fn emit_bytes_minmax_column(
-    dt: &DataType,
-    rider_idx: usize,
-    groups: &[MergedGroup<FusedGroupKey>],
-) -> DataFusionResult<ArrayRef> {
-    match dt {
-        DataType::Utf8 => {
-            let mut builder = StringBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => {
-                        let s = std::str::from_utf8(b).map_err(|e| {
-                            DataFusionError::Execution(format!("invalid UTF-8 rider value: {e}"))
-                        })?;
-                        builder.append_value(s);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeUtf8 => {
-            let mut builder = LargeStringBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => {
-                        let s = std::str::from_utf8(b).map_err(|e| {
-                            DataFusionError::Execution(format!("invalid UTF-8 rider value: {e}"))
-                        })?;
-                        builder.append_value(s);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::Utf8View => {
-            let mut builder = StringViewBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => {
-                        let s = std::str::from_utf8(b).map_err(|e| {
-                            DataFusionError::Execution(format!("invalid UTF-8 rider value: {e}"))
-                        })?;
-                        builder.append_value(s);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::Binary => {
-            let mut builder = BinaryBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => builder.append_value(b),
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::LargeBinary => {
-            let mut builder = LargeBinaryBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => builder.append_value(b),
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        DataType::BinaryView => {
-            let mut builder = BinaryViewBuilder::new();
-            for g in groups {
-                match extract_bytes_rider(g, rider_idx)? {
-                    Some(b) => builder.append_value(b),
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
-        }
-        other => Err(DataFusionError::Execution(format!(
-            "unsupported bytes minmax rider type: {other:?}"
         ))),
     }
 }

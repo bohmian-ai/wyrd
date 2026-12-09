@@ -191,9 +191,6 @@ impl PendingDictPreAgg {
         aggs: &[AggKind],
         scratch: &mut WorkerScratch<'_>,
     ) -> DataFusionResult<bool> {
-        if !state.has_no_distinct_streams() {
-            return Ok(false);
-        }
         let VortexColumn::Dict {
             codes,
             codes_validity,
@@ -962,7 +959,6 @@ fn aggs_share_same_dict(
     for agg in aggs {
         let proj_col = match agg {
             AggKind::CountStar => continue,
-            AggKind::CountDistinct { .. } => return false,
             AggKind::Count { proj_col, .. }
             | AggKind::Sum { proj_col, .. }
             | AggKind::Avg { proj_col, .. }

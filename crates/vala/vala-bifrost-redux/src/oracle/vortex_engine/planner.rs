@@ -687,8 +687,7 @@ fn resolve_agg_col_ref(agg: &mut AggKind, col_ref: Option<ColRef>, builder: &Col
         | AggKind::Min { proj_col, .. }
         | AggKind::Max { proj_col, .. }
         | AggKind::MinBytes { proj_col, .. }
-        | AggKind::MaxBytes { proj_col, .. }
-        | AggKind::CountDistinct { proj_col, .. } => *proj_col = resolved,
+        | AggKind::MaxBytes { proj_col, .. } => *proj_col = resolved,
     }
 }
 

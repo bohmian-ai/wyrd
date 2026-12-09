@@ -129,10 +129,9 @@ impl HavingPredicate {
     pub(crate) fn matches(&self, accs: &[AccSlot], aggs: &[AggKind]) -> bool {
         let slot = accs[self.agg_idx];
         match (&aggs[self.agg_idx], self.threshold) {
-            (
-                AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. },
-                HavingThreshold::I64(rhs),
-            ) => self.op.eval_ord(slot.lo.cast_signed(), rhs),
+            (AggKind::CountStar | AggKind::Count { .. }, HavingThreshold::I64(rhs)) => {
+                self.op.eval_ord(slot.lo.cast_signed(), rhs)
+            }
             (AggKind::Sum { output_type, .. }, HavingThreshold::I64(rhs))
                 if !matches!(
                     output_type,
@@ -256,7 +255,7 @@ fn unwrap_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<&ScalarValue> {
 /// finalized numeric representation, returning `None` if types disagree or `NaN`.
 fn literal_for_agg_kind(kind: &AggKind, val: &ScalarValue) -> Option<HavingThreshold> {
     match kind {
-        AggKind::CountStar | AggKind::Count { .. } | AggKind::CountDistinct { .. } => {
+        AggKind::CountStar | AggKind::Count { .. } => {
             scalar_as_exact_i64(val).map(HavingThreshold::I64)
         }
         AggKind::Sum { output_type, .. } => match output_type {

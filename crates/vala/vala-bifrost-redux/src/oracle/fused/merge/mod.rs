@@ -447,16 +447,6 @@ pub(crate) enum RiderKind {
         /// Input and output Arrow data type.
         data_type: DataType,
     },
-    /// `MIN(col)` over UTF-8 or binary string types.
-    MinBytes {
-        /// Input and output Arrow data type.
-        data_type: DataType,
-    },
-    /// `MAX(col)` over UTF-8 or binary string types.
-    MaxBytes {
-        /// Input and output Arrow data type.
-        data_type: DataType,
-    },
 }
 
 /// Per-group accumulator state for one ordinary rider aggregate (`SUM`, `COUNT`,
@@ -536,10 +526,6 @@ pub(crate) enum RiderState {
         /// Whether at least one non-null value has been accumulated.
         has_value: bool,
     },
-    /// Lexicographic byte-slice `MIN` accumulator.
-    MinBytes(Option<Vec<u8>>),
-    /// Lexicographic byte-slice `MAX` accumulator.
-    MaxBytes(Option<Vec<u8>>),
 }
 
 impl RiderState {
@@ -595,8 +581,6 @@ impl RiderState {
                     has_value: false,
                 },
             },
-            RiderKind::MinBytes { .. } => Self::MinBytes(None),
-            RiderKind::MaxBytes { .. } => Self::MaxBytes(None),
         }
     }
 
@@ -731,43 +715,22 @@ impl RiderState {
                     value: s_val,
                     has_value: s_has,
                 },
-            ) => {
-                if *s_has {
-                    if !*has_value || s_val.total_cmp(value) == Ordering::Greater {
-                        *value = *s_val;
-                    }
-                    *has_value = true;
+            ) if *s_has => {
+                if !*has_value || s_val.total_cmp(value) == Ordering::Greater {
+                    *value = *s_val;
                 }
+                *has_value = true;
             }
-            (Self::MinBytes(dst), Self::MinBytes(Some(src))) => match dst {
-                Some(cur) if src.as_slice() < cur.as_slice() => {
-                    cur.clear();
-                    cur.extend_from_slice(src);
-                }
-                None => *dst = Some(src.clone()),
-                Some(_) => {}
-            },
-            (Self::MaxBytes(dst), Self::MaxBytes(Some(src))) => match dst {
-                Some(cur) if src.as_slice() > cur.as_slice() => {
-                    cur.clear();
-                    cur.extend_from_slice(src);
-                }
-                None => *dst = Some(src.clone()),
-                Some(_) => {}
-            },
             _ => {}
         }
     }
 
-    /// Estimates extra heap bytes owned by variable-length `MIN`/`MAX` byte
-    /// buffers beyond `size_of::<Self>()`.
+    /// Estimates extra heap bytes owned by variable-length rider buffers
+    /// beyond `size_of::<Self>()`.
     #[inline]
     #[must_use]
     pub(crate) fn extra_heap_bytes(&self) -> usize {
-        match self {
-            Self::MinBytes(Some(v)) | Self::MaxBytes(Some(v)) => v.capacity(),
-            _ => 0,
-        }
+        0
     }
 }
 

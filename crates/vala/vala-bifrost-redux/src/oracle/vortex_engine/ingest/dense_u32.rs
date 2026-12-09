@@ -249,9 +249,6 @@ impl DenseU32Table {
         let num_aggs = self.num_aggs;
         let row_indices = selection.prefix_slice(slot_indices.len());
         for (agg_idx, kind) in aggs.iter().enumerate() {
-            if kind.is_count_distinct() {
-                continue;
-            }
             let handled = update_single_agg_direct(
                 &mut self.accs,
                 (num_aggs, agg_idx, kind),
@@ -476,7 +473,6 @@ fn update_single_agg_direct(
             }
         }
         AggKind::MinBytes { .. } | AggKind::MaxBytes { .. } => Ok(false),
-        AggKind::CountDistinct { .. } => Ok(true),
     }
 }
 

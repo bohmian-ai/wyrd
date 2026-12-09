@@ -48,16 +48,9 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::{FileScanConfig, FileSource};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::projection::{ProjectionExpr, ProjectionExprs};
-use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, PhysicalExpr, PhysicalSortExpr,
-};
+use datafusion::physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
-use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
-    execution_plan::{Boundedness, EmissionType},
-};
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use futures_util::StreamExt as _;
 use vortex::array::VortexSessionExecute as _;
 use vortex::buffer::Buffer;
@@ -72,12 +65,6 @@ use super::vector::{
     read_arrow_bytes, read_f64_col_row, read_i64_col_row, read_str_col_row, read_u64_col_row,
 };
 use crate::storage::DecodedOnPairCache;
-
-/// Maximum `LIMIT K` eligible for 2-phase late-materialization [`VortexTopKScanExec`].
-pub(crate) const MAX_TOP_K_SCAN_FETCH: usize = 10_000;
-
-/// Column name used for the synthetic `row_index()` column in Phase 1 scans.
-const ROW_INDEX_COL_NAME: &str = "__vortex_top_k_row_idx";
 
 /// Supported owned sort-key value for `<= K` Top-K heap entries.
 #[derive(Debug, Clone)]
@@ -138,33 +125,6 @@ impl SortVal {
             }
         }
     }
-}
-
-/// Returns `true` when `dt` is supported by [`SortVal`] comparison and direct emission.
-fn is_supported_sort_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Boolean
-            | DataType::Date32
-            | DataType::Date64
-            | DataType::Timestamp(_, _)
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Utf8View
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-    )
 }
 
 /// One candidate row inside a bounded Top-K max-heap (`heap.peek()` is the worst).
@@ -320,219 +280,6 @@ impl VortexTopKScanExec {
             spec: Arc::new(spec),
             properties: Arc::clone(&self.properties),
         })
-    }
-
-    /// Attempts to construct a [`VortexTopKScanExec`] replacing `SortExec(fetch)`
-    /// (and optional folded `ProjectionExec`) over a Vortex-backed `FileScanConfig`.
-    ///
-    /// When `output_projection` is `Some((output_schema, output_col_indices))`,
-    /// each `output_col_indices[c]` is the column index in `scan_schema` emitted
-    /// as column `c` of `output_schema`. Phase 2 then pushes down ONLY those
-    /// projected columns (skipping unused sort keys), and if every projected
-    /// column is already a sort key, Phase 2 is skipped completely.
-    ///
-    /// Returns `None` when `fetch == 0`, `fetch > MAX_TOP_K_SCAN_FETCH`,
-    /// `table_partition_cols` is non-empty, `output_col_count <= sort_col_count + 1`
-    /// (narrow projections stay on DataFusion's vectorized `SortExec(fetch=K)`),
-    /// any sort expression is not a simple comparable [`Column`], or Phase 1/2
-    /// projection pushdown is rejected.
-    #[must_use]
-    pub(crate) fn try_new(
-        sort_exprs: LexOrdering,
-        fetch: usize,
-        file_scan_config: FileScanConfig,
-        vortex_source: VortexSource,
-        scan_schema: SchemaRef,
-        output_projection: Option<(SchemaRef, Vec<usize>)>,
-    ) -> Option<Self> {
-        if fetch == 0 || fetch > MAX_TOP_K_SCAN_FETCH {
-            return None;
-        }
-        if !file_scan_config.table_partition_cols().is_empty() {
-            return None;
-        }
-        if sort_exprs.is_empty() {
-            return None;
-        }
-
-        let has_folded_projection = output_projection.is_some();
-        let (output_schema, output_col_indices) =
-            if let Some((out_schema, indices)) = output_projection {
-                if out_schema.fields().len() != indices.len() || indices.is_empty() {
-                    return None;
-                }
-                for (out_pos, &scan_idx) in indices.iter().enumerate() {
-                    let scan_field = scan_schema.fields().get(scan_idx)?;
-                    if out_schema.field(out_pos).data_type() != scan_field.data_type() {
-                        return None;
-                    }
-                }
-                (out_schema, indices)
-            } else {
-                let indices = (0..scan_schema.fields().len()).collect();
-                (Arc::clone(&scan_schema), indices)
-            };
-
-        if output_schema.fields().len() <= sort_exprs.len() + 1 {
-            return None;
-        }
-
-        // Map each sort expression to its column index in `scan_schema` and
-        // deduplicate narrow Phase 1 columns.
-        let mut narrow_scan_cols: Vec<usize> = Vec::with_capacity(sort_exprs.len());
-        let mut narrow_types: Vec<DataType> = Vec::with_capacity(sort_exprs.len());
-        let mut sort_narrow_indices: Vec<usize> = Vec::with_capacity(sort_exprs.len());
-        let mut sort_options: Vec<SortOptions> = Vec::with_capacity(sort_exprs.len());
-        let mut sort_scan_indices: Vec<usize> = Vec::with_capacity(sort_exprs.len());
-
-        for se in &sort_exprs {
-            let col = (se.expr.as_ref() as &dyn Any).downcast_ref::<Column>()?;
-            let scan_idx = col.index();
-            let field = scan_schema.fields().get(scan_idx)?;
-            let dt = field.data_type();
-            if !is_supported_sort_type(dt) {
-                return None;
-            }
-            let narrow_idx = if let Some(pos) = narrow_scan_cols.iter().position(|&c| c == scan_idx)
-            {
-                pos
-            } else {
-                let pos = narrow_scan_cols.len();
-                narrow_scan_cols.push(scan_idx);
-                narrow_types.push(dt.clone());
-                pos
-            };
-            sort_narrow_indices.push(narrow_idx);
-            sort_options.push(se.options);
-            sort_scan_indices.push(scan_idx);
-        }
-
-        // Check if every projected output column is covered by a sort key (skip Phase 2!).
-        let mut direct_map = Vec::with_capacity(output_col_indices.len());
-        let mut can_skip_phase2 = true;
-        for &scan_idx in &output_col_indices {
-            if let Some(sort_pos) = sort_scan_indices.iter().position(|&s| s == scan_idx) {
-                direct_map.push(sort_pos);
-            } else {
-                can_skip_phase2 = false;
-                break;
-            }
-        }
-        let direct_emit_map = can_skip_phase2.then_some(direct_map);
-
-        // Build Phase 1 narrow projection: `[sort_cols..., row_index()]`.
-        let mut proj_exprs: Vec<ProjectionExpr> = Vec::with_capacity(narrow_scan_cols.len() + 1);
-        for &scan_idx in &narrow_scan_cols {
-            let field = scan_schema.field(scan_idx);
-            proj_exprs.push(ProjectionExpr::new(
-                Arc::new(Column::new(field.name(), scan_idx)),
-                field.name().clone(),
-            ));
-        }
-        proj_exprs.push(ProjectionExpr::new(
-            vortex_datafusion::row_index(),
-            ROW_INDEX_COL_NAME,
-        ));
-        let narrow_proj = ProjectionExprs::from(proj_exprs);
-        let phase1_file_source = vortex_source.try_pushdown_projection(&narrow_proj).ok()??;
-        let phase1_source = phase1_file_source.downcast_ref::<VortexSource>()?.clone();
-
-        let mut phase1_config = file_scan_config.clone();
-        phase1_config.file_source = Arc::new(phase1_source.clone());
-
-        // Build predicate-free Phase 2 source projected strictly to the output columns.
-        let base_phase2_source = vortex_source.without_predicates();
-        let (phase2_source, phase2_config, phase2_col_remap) = if has_folded_projection
-            && direct_emit_map.is_none()
-        {
-            let mut unique_out_scan_cols: Vec<usize> = Vec::with_capacity(output_col_indices.len());
-            let mut remap: Vec<usize> = Vec::with_capacity(output_col_indices.len());
-            for &scan_idx in &output_col_indices {
-                let pos = if let Some(existing) =
-                    unique_out_scan_cols.iter().position(|&c| c == scan_idx)
-                {
-                    existing
-                } else {
-                    let p = unique_out_scan_cols.len();
-                    unique_out_scan_cols.push(scan_idx);
-                    p
-                };
-                remap.push(pos);
-            }
-            let p2_exprs: Vec<ProjectionExpr> = unique_out_scan_cols
-                .iter()
-                .map(|&scan_idx| {
-                    let field = scan_schema.field(scan_idx);
-                    ProjectionExpr::new(
-                        Arc::new(Column::new(field.name(), scan_idx)),
-                        field.name().clone(),
-                    )
-                })
-                .collect();
-            let p2_proj = ProjectionExprs::from(p2_exprs);
-            let p2_file_source = base_phase2_source
-                .try_pushdown_projection(&p2_proj)
-                .ok()??;
-            let p2_source = p2_file_source.downcast_ref::<VortexSource>()?.clone();
-            let mut p2_config = file_scan_config.clone();
-            p2_config.file_source = Arc::new(p2_source.clone());
-            (p2_source, p2_config, Some(remap))
-        } else {
-            let mut p2_config = file_scan_config.clone();
-            p2_config.file_source = Arc::new(base_phase2_source.clone());
-            (base_phase2_source, p2_config, None)
-        };
-
-        // Preserve only the leading prefix of `sort_exprs` still present in `output_schema`.
-        let output_ordering = if has_folded_projection {
-            let mut remapped_sort = Vec::with_capacity(sort_exprs.len());
-            for (se, &scan_idx) in sort_exprs.iter().zip(&sort_scan_indices) {
-                if let Some(out_pos) = output_col_indices.iter().position(|&c| c == scan_idx) {
-                    let out_name = output_schema.field(out_pos).name();
-                    remapped_sort.push(PhysicalSortExpr::new(
-                        Arc::new(Column::new(out_name, out_pos)),
-                        se.options,
-                    ));
-                } else {
-                    break;
-                }
-            }
-            LexOrdering::new(remapped_sort)
-        } else {
-            Some(sort_exprs.clone())
-        };
-
-        let eq_props = match &output_ordering {
-            Some(ord) => {
-                EquivalenceProperties::new_with_orderings(Arc::clone(&output_schema), [ord.clone()])
-            }
-            None => EquivalenceProperties::new(Arc::clone(&output_schema)),
-        };
-        let properties = Arc::new(PlanProperties::new(
-            eq_props,
-            Partitioning::UnknownPartitioning(1),
-            EmissionType::Final,
-            Boundedness::Bounded,
-        ));
-
-        let spec = Arc::new(TopKScanSpec {
-            file_scan_config,
-            phase1_source,
-            phase1_config,
-            phase2_source,
-            phase2_config,
-            phase2_col_remap,
-            output_schema,
-            sort_exprs,
-            output_ordering,
-            sort_options: Arc::from(sort_options),
-            sort_narrow_indices,
-            narrow_types,
-            direct_emit_map,
-            fetch,
-        });
-
-        Some(Self { spec, properties })
     }
 
     /// Returns the underlying [`FileScanConfig`] so `OracleQueryScanStats`

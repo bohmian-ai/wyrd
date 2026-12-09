@@ -143,6 +143,8 @@ impl BulkOrphanGcControl {
         self.pause();
         loop {
             let notified = self.inner.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.inner.in_flight.load(Ordering::SeqCst) == 0 {
                 return;
             }
@@ -871,5 +873,26 @@ mod tests {
             ..ForgeConfig::default()
         };
         assert!(zero.validate().is_err());
+    }
+
+    /// Verifies `BulkOrphanGcControl::pause_and_settle` pins and enables its
+    /// `Notify` waiter before checking `in_flight == 0` so a concurrent drop
+    /// of the final in-flight guard never loses a wakeup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_orphan_gc_pause_and_settle_does_not_lose_wakeup() {
+        for _ in 0..200 {
+            let control = BulkOrphanGcControl::default();
+            let guard = control.enter_in_flight();
+            let dropper = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(guard);
+            });
+            tokio::time::timeout(Duration::from_secs(5), control.pause_and_settle())
+                .await
+                .expect("pause_and_settle must not hang on lost wakeup");
+            dropper.await.expect("dropper join");
+            assert!(control.is_paused());
+            assert_eq!(control.in_flight(), 0);
+        }
     }
 }

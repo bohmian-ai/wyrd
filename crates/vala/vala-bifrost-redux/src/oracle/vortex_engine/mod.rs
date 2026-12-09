@@ -299,7 +299,7 @@ impl VortexAggregateExec {
         let shared_dicts = Arc::new(shared_dicts_reg);
         super::vortex_scan::bind_source_attempt_context(
             &spec.vortex_source,
-            attempt_cancel.unwrap_or_default(),
+            attempt_cancel,
             Some(Arc::clone(pool)),
         );
         let shared_eval = Arc::new(SharedDictEvalRegistry::with_onpair_cache(
@@ -1081,15 +1081,6 @@ impl ExecutionPlan for VortexAggregateExec {
             )));
         }
 
-        let attempt_cancel = super::bindings::bindings_for_task(&context)
-            .ok()
-            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
-            .unwrap_or_default();
-        super::vortex_scan::bind_plan_attempt_context(
-            self,
-            attempt_cancel,
-            Some(Arc::clone(context.memory_pool())),
-        );
         let ingest_cell = Arc::clone(&self.ingest);
         let spec = Arc::clone(&self.spec);
         let baseline = BaselineMetrics::new(&self.metrics, partition);

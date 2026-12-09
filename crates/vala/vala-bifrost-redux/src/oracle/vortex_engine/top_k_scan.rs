@@ -565,8 +565,7 @@ impl VortexTopKScanExec {
         let pool = context.memory_pool();
         let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
             .ok()
-            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
-            .unwrap_or_default();
+            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()));
         crate::oracle::vortex_scan::bind_source_attempt_context(
             &spec.phase1_source,
             attempt_cancel.clone(),
@@ -1529,15 +1528,6 @@ impl ExecutionPlan for VortexTopKScanExec {
                 "VortexTopKScanExec only has partition 0, got {partition}"
             )));
         }
-        let attempt_cancel = crate::oracle::bindings::bindings_for_task(&context)
-            .ok()
-            .and_then(|lock| lock.get().map(|b| b.grant().cancellation.clone()))
-            .unwrap_or_default();
-        crate::oracle::vortex_scan::bind_plan_attempt_context(
-            self,
-            attempt_cancel,
-            Some(Arc::clone(context.memory_pool())),
-        );
         let spec = Arc::clone(&self.spec);
         let schema = Arc::clone(&self.spec.output_schema);
         let fut = async move { Self::run_top_k(spec, context).await };

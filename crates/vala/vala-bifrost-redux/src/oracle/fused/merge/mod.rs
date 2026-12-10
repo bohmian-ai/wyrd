@@ -115,7 +115,14 @@ pub(crate) fn vec_growth_bytes_for<T>(vec: &Vec<T>, add: usize) -> usize {
     if needed <= vec.capacity() {
         return 0;
     }
-    let next_cap = vec.capacity().saturating_mul(2).max(4).max(needed);
+    let min_cap = if size_of::<T>() == 1 {
+        8
+    } else if size_of::<T>() <= 1_024 {
+        4
+    } else {
+        1
+    };
+    let next_cap = vec.capacity().saturating_mul(2).max(min_cap).max(needed);
     next_cap
         .saturating_sub(vec.capacity())
         .saturating_mul(size_of::<T>())
@@ -1546,33 +1553,92 @@ impl<'a, K: MergeGroupKey> BoundedTopKHeap<'a, K> {
         }
     }
 
-    /// Offers `group` to this bounded heap, evicting the current worst winner
-    /// if the heap is full and `group` ranks strictly earlier.
+    /// Offers `group` to this bounded heap, strictly pre-admitting any heap
+    /// container growth (including growth past 4,096 entries) and retained
+    /// group payload delta against `tracked` BEFORE mutating `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] if admitting the heap
+    /// container or retained group exceeds the query memory pool.
     #[inline]
-    pub(crate) fn offer(&mut self, group: MergedGroup<K>) {
+    pub(crate) fn try_offer(
+        &mut self,
+        group: MergedGroup<K>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+    ) -> DataFusionResult<()> {
         if self.keep == 0 {
-            return;
+            return Ok(());
         }
         if self.heap.len() < self.keep {
-            self.group_bytes = self.group_bytes.saturating_add(group.allocated_bytes());
+            let new_group_bytes = group.allocated_bytes();
+            let extra_container = if self.heap.len() == self.heap.capacity() {
+                let next_cap = self.heap.capacity().saturating_mul(2).max(4);
+                next_cap
+                    .saturating_sub(self.heap.capacity())
+                    .saturating_mul(size_of::<TopKHeapEntry<'a, K>>())
+            } else {
+                0
+            };
+            tracked.try_grow_to(
+                base_bytes
+                    .saturating_add(self.allocated_bytes())
+                    .saturating_add(extra_container)
+                    .saturating_add(new_group_bytes),
+            )?;
+            self.group_bytes = self.group_bytes.saturating_add(new_group_bytes);
             self.heap.push(TopKHeapEntry {
                 group,
                 spec: self.spec,
                 arena: self.arena,
             });
-            return;
+            return Ok(());
         }
+        let cur_alloc = self.allocated_bytes();
         if let Some(mut worst) = self.heap.peek_mut()
             && cmp_merged_group(&group, &worst.group, self.spec, self.arena) == Ordering::Less
         {
             let old_bytes = worst.group.allocated_bytes();
             let new_bytes = group.allocated_bytes();
+            if new_bytes > old_bytes {
+                tracked.try_grow_to(
+                    base_bytes
+                        .saturating_add(cur_alloc)
+                        .saturating_add(new_bytes - old_bytes),
+                )?;
+            }
             self.group_bytes = self
                 .group_bytes
                 .saturating_sub(old_bytes)
                 .saturating_add(new_bytes);
             worst.group = group;
         }
+        Ok(())
+    }
+
+    /// Offers every group in `groups` into this bounded heap, strictly
+    /// pre-admitting growth against `tracked` and polling `cancel` every
+    /// 4,096 groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DataFusionError::ResourcesExhausted`] on OOM or
+    /// [`DataFusionError::Execution`] on cancellation.
+    pub(crate) fn try_offer_all(
+        &mut self,
+        groups: impl IntoIterator<Item = MergedGroup<K>>,
+        tracked: &mut TrackedReservation,
+        base_bytes: usize,
+        cancel: Option<&CancellationToken>,
+    ) -> DataFusionResult<()> {
+        for (i, g) in groups.into_iter().enumerate() {
+            if i.is_multiple_of(4_096) && cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(DataFusionError::Execution("query cancelled".to_owned()));
+            }
+            self.try_offer(g, tracked, base_bytes)?;
+        }
+        Ok(())
     }
 
     /// Estimates heap bytes currently retained by this bounded Top-K heap.
@@ -1738,15 +1804,12 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         let out = table.try_drain_groups(&mut tracked, 0, ctx.cancel)?;
         drop(table);
         let final_groups = if let Some(tk) = effective_top_k {
+            let out_bytes = merged_groups_bytes(&out);
             tracked.try_grow_to(
-                tracked
-                    .reserved_bytes()
-                    .saturating_add(BoundedTopKHeap::<K>::initial_container_bytes(tk)),
+                out_bytes.saturating_add(BoundedTopKHeap::<K>::initial_container_bytes(tk)),
             )?;
             let mut heap = BoundedTopKHeap::new(tk, ctx.arena);
-            for g in out {
-                heap.offer(g);
-            }
+            heap.try_offer_all(out, &mut tracked, out_bytes, ctx.cancel)?;
             heap.into_sorted_groups()
         } else {
             out
@@ -1907,9 +1970,13 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
                                             sub_ctx.cancel,
                                         )?;
                                         if let Some(ref mut heap) = local_heap {
-                                            for g in drained {
-                                                heap.offer(g);
-                                            }
+                                            let drained_bytes = merged_groups_bytes(&drained);
+                                            heap.try_offer_all(
+                                                drained,
+                                                &mut w_tracked,
+                                                drained_bytes,
+                                                sub_ctx.cancel,
+                                            )?;
                                             local_groups_bytes = heap.allocated_bytes();
                                         } else {
                                             local_groups_bytes = local_groups_bytes
@@ -1966,9 +2033,7 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
             let mut worker_reservations = Vec::with_capacity(worker_results.len());
             for res in worker_results {
                 let (groups, w_res) = res?;
-                for g in groups {
-                    merged_heap.offer(g);
-                }
+                merged_heap.try_offer_all(groups, &mut tracked, 0, ctx.cancel)?;
                 if w_res.reserved_bytes() > 0 {
                     worker_reservations.push(w_res);
                 }
@@ -2067,9 +2132,13 @@ pub(crate) fn merge_partition_with_threshold<K: MergeGroupKey>(
         )?;
         let drained = table.try_drain_groups(&mut tracked, base_bytes, scattered_ctx.cancel)?;
         if let Some(ref mut heap) = serial_heap {
-            for g in drained {
-                heap.offer(g);
-            }
+            let drained_bytes = merged_groups_bytes(&drained);
+            heap.try_offer_all(
+                drained,
+                &mut tracked,
+                remaining_bucket_bytes.saturating_add(drained_bytes),
+                scattered_ctx.cancel,
+            )?;
             all_groups_bytes = heap.allocated_bytes();
         } else {
             all_groups_bytes = all_groups_bytes.saturating_add(merged_groups_bytes(&drained));

@@ -28,6 +28,9 @@ pub struct MockExpectation {
     expected: ProviderRequest,
 }
 
+type TokenCountQueue = Arc<Mutex<VecDeque<Result<InputTokenCount, ProviderError>>>>;
+type CompactionQueue = Arc<Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>>;
+
 /// Public provider mock backed by queued native responses, streams,
 /// token counts, and native compaction results.
 #[derive(Clone)]
@@ -35,8 +38,8 @@ pub struct MockProvider {
     name: ProviderName,
     responses: Arc<Mutex<VecDeque<MockExchange>>>,
     streams: Arc<Mutex<VecDeque<Result<ProviderStream, ProviderError>>>>,
-    token_counts: Arc<Mutex<VecDeque<Result<InputTokenCount, ProviderError>>>>,
-    compactions: Arc<Mutex<VecDeque<Result<Option<NativeCompactionResult>, ProviderError>>>>,
+    token_counts: TokenCountQueue,
+    compactions: CompactionQueue,
     echo: bool,
 }
 

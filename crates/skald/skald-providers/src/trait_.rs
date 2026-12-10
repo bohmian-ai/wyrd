@@ -50,7 +50,10 @@ pub trait ProviderClient: Send + Sync {
     /// Returns [`ProviderError::BadRequest`] when the request dialect or any of
     /// its media/content shapes cannot be accounted for with a hard bound, or a
     /// transport/status error if a remote counting endpoint is used.
-    async fn count_input_tokens(&self, request: &ProviderRequest) -> ProviderResult<InputTokenCount> {
+    async fn count_input_tokens(
+        &self,
+        request: &ProviderRequest,
+    ) -> ProviderResult<InputTokenCount> {
         skald_spec::calculate_request_input_tokens(request).map_err(
             |ContextAccountingError::Unsupported { dialect, reason }| {
                 ProviderError::bad_request(dialect, reason)

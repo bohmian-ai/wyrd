@@ -723,9 +723,7 @@ fn count_openai_responses_input(
     Ok(total)
 }
 
-fn count_anthropic_blocks(
-    blocks: &[AnthropicContentBlock],
-) -> Result<u64, ContextAccountingError> {
+fn count_anthropic_blocks(blocks: &[AnthropicContentBlock]) -> Result<u64, ContextAccountingError> {
     const DIALECT: &str = "anthropic_message";
     let mut total: u64 = 0;
 
@@ -827,7 +825,9 @@ fn count_anthropic_blocks(
     Ok(total)
 }
 
-fn count_anthropic_input(request: &AnthropicMessagesRequest) -> Result<u64, ContextAccountingError> {
+fn count_anthropic_input(
+    request: &AnthropicMessagesRequest,
+) -> Result<u64, ContextAccountingError> {
     let mut total: u64 = 4;
 
     if let Some(system) = &request.system {
@@ -1264,10 +1264,9 @@ mod tests {
             ]))
             .expect("parts decode"),
         );
-        let base64_usage = calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(
-            base64_req,
-        ))
-        .expect("base64 image request accounts");
+        let base64_usage =
+            calculate_request_context_usage(&ProviderRequest::OpenAiChatCompletion(base64_req))
+                .expect("base64 image request accounts");
         assert_eq!(base64_usage.input_tokens, full_usage.input_tokens);
 
         // Switching image detail to "low" reduces the image bound by (high - low).
@@ -1411,10 +1410,9 @@ mod tests {
         }))
         .expect("google request decodes");
 
-        let usage = calculate_request_context_usage(&ProviderRequest::GeminiGenerateContent(
-            req.clone(),
-        ))
-        .expect("google request accounts");
+        let usage =
+            calculate_request_context_usage(&ProviderRequest::GeminiGenerateContent(req.clone()))
+                .expect("google request accounts");
         assert_eq!(usage.reserved_output_tokens, 512);
         assert!(usage.input_tokens > GEMINI_IMAGE_CONSERVATIVE_TOKENS);
 

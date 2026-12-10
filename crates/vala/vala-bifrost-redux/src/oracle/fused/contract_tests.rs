@@ -15,6 +15,7 @@
 //! 4. Worker-scoped zero-alloc prepared-tile hot-loop proof across spawned
 //!    worker threads.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -113,9 +114,10 @@ impl ContractFixture {
             let mut payload_b = Vec::with_capacity(ROWS_PER_FILE);
 
             for row in 0..ROWS_PER_FILE {
-                let global_row = file_idx * ROWS_PER_FILE + row;
+                let jittered_row = file_idx * ROWS_PER_FILE + ((row * 37) % ROWS_PER_FILE);
                 user_ids.push(i64::try_from((file_idx * 100) + (row % 64)).expect("fits i64"));
-                event_times.push(1_700_000_000_i64 + i64::try_from(global_row).expect("fits i64"));
+                event_times
+                    .push(1_700_000_000_i64 + i64::try_from(jittered_row).expect("fits i64"));
                 vals.push(i64::try_from(row % 97).expect("fits i64"));
                 grps.push(format!("grp-{:02}", row % 16));
                 urls.push(format!(
@@ -317,14 +319,14 @@ const FUSED_OPERATOR_CONTRACTS: &[FusedOperatorContract] = &[
         name: "VortexTopKScanExec",
         sql: "SELECT event_time, payload_a, payload_b FROM t ORDER BY event_time ASC LIMIT 8",
         extract: find_operator::<VortexTopKScanExec>,
-        exercises_prepared_tile_hot_loop: false,
+        exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: None,
     },
     FusedOperatorContract {
         name: "FusedUnorderedLimitExec",
         sql: "SELECT user_id, phrase, COUNT(*) FROM t GROUP BY user_id, phrase LIMIT 2",
         extract: find_operator::<FusedUnorderedLimitExec>,
-        exercises_prepared_tile_hot_loop: false,
+        exercises_prepared_tile_hot_loop: true,
         bypass_pilot_path: Some("parts/part-0.vortex"),
     },
 ];
@@ -390,10 +392,16 @@ async fn wait_for_zero_settlement(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fused_operator_contract_stepped_oom_boundary_sweep() {
     let _iso = ZERO_ALLOC_ISOLATION.read().await;
+    let unique_names: HashSet<&str> = FUSED_OPERATOR_CONTRACTS.iter().map(|c| c.name).collect();
     assert_eq!(
         FUSED_OPERATOR_CONTRACTS.len(),
         6,
         "exhaustive contract table must cover all 6 fused operators"
+    );
+    assert_eq!(
+        unique_names.len(),
+        6,
+        "exhaustive contract table must contain 6 unique fused operator names, got {unique_names:?}"
     );
     let fixture = ContractFixture::build().await;
 
@@ -668,7 +676,8 @@ async fn fused_operator_contract_live_output_batch_reservation_retention() {
 
 /// Parametric contract proof (d): worker-scoped zero-alloc prepared-tile
 /// hot-loop proof across operators exercising prepared-tile scanning
-/// (`FusedScalarAggregateExec` and `FusedDistinctRidersExec`).
+/// (`FusedScalarAggregateExec`, `FusedDistinctRidersExec`, `VortexTopKScanExec`,
+/// and `FusedUnorderedLimitExec`).
 ///
 /// Runs each operator end-to-end via [`ExecutionPlan::execute`] on a
 /// multi-threaded Tokio runtime inside [`WorkerAllocScope`], asserting that
@@ -730,7 +739,7 @@ async fn fused_operator_contract_worker_scoped_zero_alloc_hot_loop() {
     }
 
     assert_eq!(
-        tested_ops, 2,
-        "expected both FusedScalarAggregateExec and FusedDistinctRidersExec to run worker-scoped zero-alloc hot-loop proof"
+        tested_ops, 4,
+        "expected FusedScalarAggregateExec, FusedDistinctRidersExec, VortexTopKScanExec, and FusedUnorderedLimitExec to run worker-scoped zero-alloc hot-loop proof"
     );
 }
